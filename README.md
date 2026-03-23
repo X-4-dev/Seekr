@@ -1,361 +1,361 @@
-![banner](https://raw.githubusercontent.com/mrusse/soularr/refs/heads/main/resources/banner.png)
+# Soularr — Changes & Improvements
 
-<h1 align="center">Soularr</h1>
-<p align="center">
-  A Python script that connects Lidarr with Soulseek!
-</p>
+This document covers every change made to the original Soularr script: bug fixes, behavioural improvements, and new configuration options. Changes are grouped by area. If you are updating from the original script, the [Config Reference](#config-reference) section at the bottom shows the complete updated `config.ini` with all new and removed keys clearly marked.
 
-<p align="center">
-  <a href="https://discord.gg/EznhgYBayN">
-    <img src="https://img.shields.io/discord/1292895470301220894?label=Discord&logo=discord&style=for-the-badge&cacheSeconds=60" alt="Join our Discord">
-  </a>
-</p>
+---
 
-# About
+## Bug Fixes
 
-Soularr reads all of your "wanted" albums/artists from Lidarr and downloads them using Slskd. It uses the libraries: [pyarr](https://github.com/totaldebug/pyarr) and [slskd-api](https://github.com/bigoulours/slskd-python-api) to make this happen. View the demo below!
+### PyarrResourceNotFound crash on album lookup
 
-![Soularr_small](https://github.com/user-attachments/assets/15c47a82-ddf2-40e3-b143-2ad7f570730f)
+**Problem:** Several places in the code called `lidarr.get_album(album_id)` with no error handling. If an album had been deleted from Lidarr since it was queued (manually removed, database reset, or a resume from a previous run), `pyarr` raised `PyarrResourceNotFound` and crashed the entire script.
 
-As downloads complete in Slskd the script will automatically tell Lidarr to import the files, making it a truly hands off process.
+**Fix:** All `lidarr.get_album()` calls are now wrapped in try/except. When an album can no longer be found in Lidarr, a warning is logged and the script continues rather than crashing. Affected locations: `delete_album`, `handle_rejected`, `move_files_to_import_folder`, `trigger_lidarr_import`.
 
-# Setup
+---
 
-## Install and configure Lidarr and Slskd
+### IndexError in release format check
 
-**Lidarr**
-[https://lidarr.audio/](https://lidarr.audio/)
+**Problem:** `choose_release` checked `release["format"][1]` to detect multi-disc releases (e.g. `"2xCD"`). If Lidarr returned a single-character format string (e.g. `"C"`), this raised an `IndexError`.
 
-Make sure Lidarr can see your Slskd download directory, if you are running Lidarr in a Docker container you may need to mount the directory. You will then need add it to your config (see "download_dir" under "Lidarr" in the example config).
+**Fix:** The length of the format string is checked before accessing index 1.
 
-**Slskd**
-[https://github.com/slskd/slskd](https://github.com/slskd/slskd)
+---
 
-The script requires an api key from Slskd. Take a look at their [docs](https://github.com/slskd/slskd/blob/master/docs/config.md#authentication) on how to set it up (all you have to do is add it to the yml file under `web, authentication, api_keys, my_api_key`).
+### ZeroDivisionError on empty albums
 
-## Docker
+**Problem:** `album_match` calculated an average match ratio by dividing by `len(counted)`. If Lidarr returned an album with zero tracks, `len(counted) == len(lidarr_tracks)` evaluated as `0 == 0 → True`, causing a division by zero.
 
-The best way to run the script is through Docker. A Docker image is available through [ghcr.io](https://github.com/mrusse/soularr/pkgs/container/soularr) and [dockerhub](https://hub.docker.com/r/mrusse08/soularr).
+**Fix:** A `len(counted) > 0` guard is added to the condition before the division.
 
-Assuming, your user and group is `1000:1000` and that you have a directory structure similar to the following:
+---
 
-```bash
-/
-├── Media
-│   ├── Downloads
-│   ├── Music
-│   └── slskd_downloads
-└── Containers
-    ├── lidarr
-    ├── slskd
-    └── soularr
-```
+### Infinite loop in Lidarr import command polling
 
-Where `Downloads` could be any music download directory, `slskd_downloads` is your slskd download directory, and finally `Music` is the location for you music files then an example docker run command might be:
+**Problem:** `trigger_lidarr_import` polled the Lidarr command status in a `while True` loop with no timeout. If Lidarr's command got stuck in a non-terminal state due to a network issue or internal Lidarr bug, the script would hang indefinitely.
 
-```shell
-docker run -d \
-  --name soularr \
-  --restart unless-stopped \
-  --hostname soularr \
-  -e TZ=ETC/UTC \
-  -e SCRIPT_INTERVAL=300 \
-  -v /Media/slskd_downloads:/downloads \
-  -v /Containers/soularr:/data \
-  --user 1000:1000 \
-  mrusse08/soularr:latest
-```
+**Fix:** A 300-second timeout is applied to the polling loop. If the command does not reach `completed` or `failed` within 300 seconds, an error is logged and the function returns early. Network errors during polling are also now caught and retried rather than crashing out of the loop.
 
-Or you can also set it up with the provided [Docker Compose](https://github.com/mrusse/soularr/blob/main/docker-compose.yml).
+---
 
-```yml
-services:
-  soularr:
-    image: mrusse08/soularr:latest
-    container_name: soularr
-    hostname: soularr
-    user: 1000:1000 # this should be set to your UID and GID, which can be determined via `id -u` and `id -g`, respectively
-    environment:
-      - TZ=Etc/UTC
-      - SCRIPT_INTERVAL=300 # Script interval in seconds
-    volumes:
-      # "You can set /downloads to whatever you want but will then need to change the Slskd download dir in your config file"
-      - /Media/slskd_downloads:/downloads
-      # Select where you are storing your config file.
-      # Leave "/data" since thats where the script expects the config file to be
-      - /Containers/soularr:/data
-    restart: unless-stopped
-```
+### Unhandled exception in directory cleanup
 
-Note: You **must** edit both volumes in the docker compose above.
+**Problem:** `cancel_and_delete` called `shutil.rmtree` with no error handling. A permissions error or locked file would raise an unhandled exception, aborting cleanup for all remaining files in the list.
 
-- `/path/to/slskd/downloads:/downloads`
+**Fix:** The `rmtree` call is wrapped in try/except with a warning log.
 
-  - This is where you put your Slskd downloads path.
+---
 
-  - You can point it to whatever dir you want but make sure to put the same dir in your config file under `[Slskd] -> download_dir`.
+### `handle_cancelled_or_aborted` infinite loop
 
-  - For example you could leave it as `/downloads` then in your config your entry would be `download_dir = /downloads`.
+**Problem:** When a file was cancelled or aborted and it was not the only file in the album (e.g. an `.nfo` file being rejected while audio files downloaded fine), the handler logged "skipping" but did not actually remove the file from the tracking list. On every subsequent 5-second poll cycle the cancelled file reappeared as a problem, causing the loop to spin indefinitely.
 
-- `/path/to/config/dir:/data`
+**Fix:** The cancelled file is now removed from `grab_list[album_id]["files"]` so it does not appear in future poll cycles. The album is only deleted entirely if every file was cancelled.
 
-  - This is where put the path you are storing your config file. It must point to `/data`.
+---
 
-You can also edit `SCRIPT_INTERVAL` to choose how often (in seconds) you want the script to run (default is every 300 seconds). Another thing to note is that by default the user is set to appropriate user on your system. If you wish to edit this change `user: 1000:1000` in the Docker compose to whatever you prefer. You can determine the user via the command `id -u` and the group vi `id -g`.
+### `handle_cancelled_or_aborted` implicit variable capture
 
-It is important that `lidarr` and `slskd` agree on the user/group. If they do not agree then it is unlikely you will have successful imports. Also, it is important to note that lidarr will need access to the downloads directory of slskd.
+**Problem:** Unlike the other two problem handlers, `handle_cancelled_or_aborted` captured the `file` variable implicitly from the enclosing `for file in problems` loop rather than taking it as a parameter. This was a latent bug: any future refactor that moved the call site would silently use a stale `file` from the last loop iteration.
 
-For a more complete example see the compose file bellow which contains `lidarr`, `slskd`, and `soularr`:
+**Fix:** The function signature is made consistent with `handle_timed_out_or_errored` and `handle_rejected` by taking `file` as an explicit parameter.
 
-```yml
-services:
-  lidarr:
-    image: ghcr.io/hotio/lidarr:latest
-    container_name: lidarr
-    hostname: lidarr
-    environment:
-      - TZ=ETC/UTC
-      - PUID=1000
-      - PGID=1000
-    volumes:
-      - /Containers/lidarr:/config
-      - /Media:/data
-    ports:
-      - 8686:8686
-    restart: unless-stopped
+---
 
-  slskd:
-    image: slskd/slskd
-    container_name: slskd
-    hostname: slskd
-    user: 1000:1000
-    environment:
-      - TZ=ETC/UTC
-      - SLSKD_REMOTE_CONFIGURATION=true
-    ports:
-      - 5030:5030
-      - 5031:5031
-      - 50300:50300
-    volumes:
-      - /Containers/slskd:/app
-      - /Media:/data
-    restart: unless-stopped
+### User rejection blocking never triggered
 
-  soularr:
-    image: mrusse08/soularr:latest
-    container_name: soularr
-    hostname: soularr
-    user: 1000:1000
-    environment:
-      - TZ=ETC/UTC
-      - SCRIPT_INTERVAL=300
-    volumes:
-      - /Media/slskd_downloads:/downloads
-      - /Container/soularr:/data
-    restart: unless-stopped
-```
+**Problem:** The rejection handler had three compounding bugs that meant users were almost never actually blocked:
 
-## Configure your config file
+1. On rejection, the file was re-enqueued to the **same user that just rejected it**, guaranteed to fail again immediately.
+2. `user_rejection_count` was only incremented **after 5 retries per album**, so the first 4 rejections per album were invisible to the block system.
+3. The threshold check required `max_user_rejections` *albums' worth* of 5 retries each before a block — far more rejections than intended.
 
-The config file has a bunch of different settings that affect how the script runs. Any lists in the config such as "accepted_countries" need to be comma separated with no spaces (e.g. `","` not `" , "` or `" ,"`).
+**Fix:** `handle_rejected` is rewritten. On any single rejection: the user's rejection count is incremented immediately, the user is blocked and persisted to `rejected_users.txt` if the count reaches `max_user_rejections`, and the album is deleted so it is re-searched on the next run against a different user. The retry-to-same-user loop is removed entirely.
 
-Given the directory structure above you can use the following configuration
+---
 
-**Example config:**
+### Completed downloads not removed from SLSKD
+
+**Problem:** After import, the script called `slskd.transfers.remove_download(username, id)` per file. This method does not exist on the `TransfersApi` object, raising `AttributeError: 'TransfersApi' object has no attribute 'remove_download'`. The error was logged at `DEBUG` level, making it invisible in normal operation.
+
+**Fix:** The per-file removal loop is replaced with a single `slskd.transfers.remove_completed_downloads()` call after all import threads have finished. This is the correct API method. The error level for removal failures is raised to `WARNING` so failures are visible in normal logs.
+
+---
+
+### Search deletion crash
+
+**Problem:** `slskd.searches.delete(search["id"])` had no error handling. If SLSKD had already auto-cleared the search (e.g. after a restart), the call raised an unhandled exception that could crash the run before any albums were processed.
+
+**Fix:** The call is wrapped in try/except with a warning log on failure.
+
+---
+
+### Download filter silently doing nothing due to whitespace
+
+**Problem:** Config values like `allowed_filetypes = flac, mp3` and `extensions_whitelist = txt, nfo, jpg` were split on commas without stripping whitespace, producing entries like `" mp3"` and `" nfo"`. Extension comparisons against these never matched, causing the entire filter to silently pass everything through.
+
+**Fix:** All comma-separated config values are stripped of whitespace on load.
+
+---
+
+### Download filter bypassed by SLSKD directory-level queueing
+
+**Problem:** The download filter removed unwanted files from the list sent to `slskd.transfers.enqueue()`. However, SLSKD operates at the directory level — when any file from a directory is requested, SLSKD queues *all* files in that directory, regardless of which specific files were listed. The pre-filter was therefore never effective.
+
+**Fix:** After enqueue, the script fetches the actual queue from SLSKD and cancels any file that was not in the originally requested list. The pre-filter is retained as it reduces what gets requested in the first place.
+
+---
+
+### Empty download list treated as success
+
+**Problem:** After filtering, if all files in a directory were unwanted and the filtered list was empty, `slskd_do_enqueue` returned `[]`. The caller checked `if downloads is not None`, which `[]` passes, causing the album to be added to `grab_list` with no files. The monitoring loop would immediately see it as complete and trigger a Lidarr import against an empty folder.
+
+**Fix:** The success check is changed to `if downloads is not None and len(downloads) > 0`.
+
+---
+
+### `extensions_whitelist` default included `nfo`
+
+**Problem:** The default value for `extensions_whitelist` was `"txt,nfo,jpg"`. This meant anyone with `use_extension_whitelist = true` but no explicit whitelist configured would be whitelisting the exact file type most commonly unwanted.
+
+**Fix:** The default is changed to `"txt,jpg"`. `nfo` must be explicitly added if wanted.
+
+---
+
+## Behavioural Improvements
+
+### Deferred downloads: queued albums no longer block importing
+
+**Previous behaviour:** The monitoring loop waited until every album in the grab list was either completed or timed out before returning to search. SLSKD commonly queues downloads for hours before they begin, meaning Soularr would sit doing nothing for the full `stalled_timeout` period.
+
+**New behaviour:** Albums are classified into three states each poll cycle:
+
+- **`not_started`** — no bytes transferred and no file is `InProgress`. The album is queued locally or remotely. It is skipped for this session, left in `grab_list.json`, and resumed automatically on the next run via `resume_in_progress_downloads`.
+- **`downloading`** — at least one `InProgress` file has `averageSpeed` at or above `stalled_speed_threshold`. Monitoring continues normally.
+- **`stalled`** — all `InProgress` files have `averageSpeed` below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. The album is cancelled and removed.
+
+The monitoring loop exits as soon as no `downloading` albums remain, immediately returning to the search cycle for new albums.
+
+---
+
+### Stall detection replaced with speed-based monitoring
+
+**Previous behaviour:** A `stalled_timeout` clock was started when a download began. If the album had not completed within `stalled_timeout` seconds, it was cancelled. This was a blunt instrument: a slow but progressing download would be cancelled just as readily as one that had genuinely stalled.
+
+**New behaviour:** Stall detection uses `averageSpeed` reported by SLSKD per file. An album is only considered stalled when all actively `InProgress` files have reported speed below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. A slow download that is making any measurable progress is left alone.
+
+The stall poll counter is stored on the album entry in `grab_list.json`, so it persists across restarts — an album that was slow in a previous run does not reset its counter on resume.
+
+**Removed config key:** `stalled_timeout`
+
+**New config keys:** `stalled_speed_threshold`, `stalled_speed_polls`
+
+---
+
+### Download candidate selection uses upload speed and free slot
+
+**Previous behaviour:** When multiple users matched an album, Soularr selected the user with the lowest current load (number of albums already being downloaded from them), with alphabetical username as a tiebreaker.
+
+**New behaviour:** The sort priority is:
+
+1. Lowest current load (fewest active downloads assigned to this user)
+2. Free upload slot first (`hasFreeUploadSlot = true` means no queue wait)
+3. Highest `uploadSpeed` (peer-reported, from search results — no additional API calls)
+4. Alphabetical username (stable tiebreaker)
+
+Both `hasFreeUploadSlot` and `uploadSpeed` are already present in every SLSKD search result, so this adds no extra API calls.
+
+---
+
+### Synology and macOS resource fork files are always filtered
+
+**Previous behaviour:** Resource fork files (`music.flac@SynoResource`, `@eaDir`, `._filename`) were not explicitly handled. They appeared in download queues from peers sharing from Synology NAS devices or macOS machines and were treated as normal files — getting queued, rejected, and causing monitoring loops.
+
+**New behaviour:** Three resource fork patterns are stripped unconditionally from every directory listing before any other filtering runs, regardless of the `download_filtering` setting:
+
+- `@SynoResource` — Synology NAS resource forks
+- `@eaDir` — Synology extended attribute directories
+- `._` prefix — macOS resource forks
+
+---
+
+### Rejected downloads no longer retry to the same user
+
+**Previous behaviour:** On a `Completed, Rejected` state, the script would re-enqueue the same file to the same user that had just rejected it. This always failed immediately and the retry loop ran up to 5 times before giving up.
+
+**New behaviour:** Any rejection immediately increments the rejecting user's count, optionally blocks them, deletes the album from the current grab list, and leaves it to be re-searched on the next run against a different user.
+
+---
+
+### In-progress downloads resume across restarts
+
+**Previous behaviour:** If Soularr was restarted mid-download, all in-progress downloads were abandoned and the albums were re-searched from scratch on the next run, potentially downloading duplicates or losing partially-completed files.
+
+**New behaviour:** On startup, `grab_list.json` is loaded from disk. Any downloads that were in progress when the script last exited are resumed via `monitor_downloads` before the new search cycle begins. Only after those are resolved does Soularr proceed to search for new albums.
+
+---
+
+### Unmonitoring in Lidarr happens before import, not after
+
+**Previous behaviour:** Albums were unmonitored in Lidarr after the import scan completed. If the scan failed or partially imported, Lidarr could re-queue the album.
+
+**New behaviour:** Albums are unmonitored in Lidarr immediately before the `DownloadedAlbumsScan` command is issued. If the scan fails, the folder is moved to `failed_imports/` for manual recovery with beets or other tools, and the album remains unmonitored so Lidarr does not re-queue it.
+
+---
+
+## Code Quality
+
+### `main()` refactored into focused functions
+
+The original `main()` was a single 150+ line function containing argument parsing, config loading, all 30+ config reads, runtime state initialisation, API client setup, resume logic, and the main search loop. It is now an ~40 line orchestrator that delegates to:
+
+- `parse_args()` — argument parsing
+- `setup_file_paths(args)` — all path globals
+- `load_and_validate_config()` — config reading and missing-file error handling
+- `load_settings(cfg)` — all config key reads
+- `setup_logging(cfg)` — logging initialisation
+- `initialize_runtime_state(cfg)` — cache reset and folder cache load
+- `initialize_api_clients()` — SLSKD and Lidarr client construction
+- `resume_in_progress_downloads()` — previous-run resume
+- `collect_wanted_records()` — Lidarr wanted record fetching
+- `run_grab_cycle(wanted_records)` — filter and grab
+- `report_final_results(failed_count)` — final log messages
+
+### `process_completed_album()` split into stages
+
+The single large function is split into:
+
+- `move_files_to_import_folder()` — moves files with rollback on failure
+- `cleanup_source_dirs()` — removes empty source directories
+- `write_audio_tags()` — writes album/disc metadata tags
+- `trigger_lidarr_import()` — posts the scan command and polls for completion
+
+### `grab_most_wanted()` bookkeeping extracted
+
+- `log_grab_summary()` — logs queued and initially failed albums
+- `deduplicate_failed_grab()` — deduplicates failed albums by ID
+- `log_failures()` — logs search and download failures
+- `update_denylist_from_results()` — updates and saves the search denylist
+- `write_failure_list()` — writes `failure_list.txt`
+- `unmonitor_all_failed_in_lidarr()` — safety-net unmonitor loop
+
+### `monitor_downloads()` problem handlers extracted
+
+The inline `match` cases are extracted into named inner functions with docstrings:
+
+- `handle_cancelled_or_aborted(file, problems)`
+- `handle_timed_out_or_errored(file, problems)`
+- `handle_rejected(file, problems)`
+
+### Section headers added throughout
+
+The file is divided into clearly labelled sections: Matching & Filtering, Release Selection, SLSKD Interactions, Search & Enqueue, Import & Post-Download Processing, Download Monitoring, Lidarr Queue & Records, Persistence, Utilities, Startup, Entry Point.
+
+---
+
+## Config Reference
+
+Complete updated `config.ini`. Changes from the original are annotated.
 
 ```ini
 [Lidarr]
-# Get from Lidarr: Settings > General > Security
-api_key = yourlidarrapikeygoeshere
-# URL Lidarr uses (e.g., what you use in your browser)
-host_url = http://lidarr:8686
-# Path to slskd downloads inside the Lidarr container
-download_dir = /data/slskd_downloads
-# If true, Lidarr won't auto-import from Slskd
-disable_sync = False
+api_key = your_lidarr_api_key
+host_url = http://localhost:8686
+download_dir = /path/to/lidarr/downloads
 
 [Slskd]
-# Create manually (see docs)
-api_key = yourslskdapikeygoeshere
-# URL Slskd uses
-host_url = http://slskd:5030
+api_key = your_slskd_api_key
+host_url = http://localhost:5030
+download_dir = /path/to/slskd/downloads
 url_base = /
-# Download path inside Slskd container
-download_dir = /downloads
-# Delete search after Soularr runs
-delete_searches = False
-# Max seconds to wait for downloads (prevents infinite hangs)
-stalled_timeout = 3600
+delete_searches = true
 
-[Release Settings]
-# Pick release with most common track count
-use_most_common_tracknum = True
-allow_multi_disc = True
-# Accepted release countries
-accepted_countries = Europe,Japan,United Kingdom,United States,[Worldwide],Australia,Canada
-# Don't check the region of the release
-skip_region_check = False 
-# Accepted formats
-accepted_formats = CD,Digital Media,Vinyl
+# CHANGED: stalled_timeout is removed.
+# Stall detection now uses transfer speed rather than a clock.
+
+# NEW: Minimum averageSpeed (bytes/sec) a file must maintain to not be
+# considered stalled. Default is 100 bytes/sec.
+stalled_speed_threshold = 100
+
+# NEW: Number of consecutive 5-second poll cycles where all InProgress files
+# are below stalled_speed_threshold before the album is declared stalled
+# and cancelled. Default of 12 = approximately 60 seconds of no progress.
+stalled_speed_polls = 12
+
+# Folder cache TTL in hours. Cached peer directory listings older than this
+# are discarded on startup.
+folder_cache_ttl_hours = 24
 
 [Search Settings]
+search_type = first_page
+# Options: first_page | incrementing_page | all
+search_source = missing
+# Options: missing | cutoff_unmet | all
+number_of_albums_to_grab = 10
+minimum_filename_match_ratio = 0.50
+album_prepend_artist = false
 search_timeout = 5000
 maximum_peer_queue = 50
-# Minimum upload speed (bits/sec)
 minimum_peer_upload_speed = 0
-# Minimum match ratio between Lidarr track and Soulseek filename
-minimum_filename_match_ratio = 0.8
-# Preferred file types and qualities (most to least preferred)
-# Use "flac" or "mp3" to ignore quality details
-allowed_filetypes = flac 24/192,flac 16/44.1,flac,mp3 320,mp3
-ignored_users = User1,User2,Fred,Bob
-# Prepend artist name when searching for albums
-album_prepend_artist = False
-track_prepend_artist = True
-# Search modes: all, incrementing_page, first_page
-# "all": search for every wanted record, "first_page": repeatedly searches the first page, "incrementing_page": starts with the first page and increments on each run.
-search_type = incrementing_page
-# Albums to process per run
-number_of_albums_to_grab = 10
-# Unmonitor album on failure; logs to failure_list.txt
-remove_wanted_on_failure = False
-# Blacklist words in album or track titles (case-insensitive)
-title_blacklist = Word1,word2
-# Blacklist words in search query (case-insensitive)
-search_blacklist = WordToStripFromSearch1,WordToStripFromSearch2
-# Lidarr search source: "missing" or "cutoff_unmet"
-search_source = missing
-# Enable search denylist to skip albums that repeatedly fail
-enable_search_denylist = False
-# Number of consecutive search failures before denylisting
+ignored_users =
+search_blacklist =
+title_blacklist =
+remove_wanted_on_failure = true
+enable_search_denylist = false
 max_search_failures = 3
 
+# Max number of rejected downloads from a single user before they are
+# permanently added to ignored_users and persisted to rejected_users.txt.
+# CHANGED: in the original, a user needed max_user_rejections * 5 rejections
+# to be blocked due to a retry loop. Now every rejection counts immediately.
+max_user_rejections = 3
+
+allowed_filetypes = flac,mp3
+# Supports quality attributes: flac, mp3, mp3 320, flac 24/96
+# FIXED: values are now whitespace-stripped on load, so "flac, mp3" works
+# correctly. Previously the space produced " mp3" which never matched.
+
 [Download Settings]
-download_filtering = True
-use_extension_whitelist = False
-extensions_whitelist = lrc,nfo,txt
+# When true, files not matching the allowed audio type (or extension whitelist)
+# are stripped from the download queue before enqueuing.
+# NOTE: SLSKD queues at directory level, so Soularr also cancels any extra
+# files SLSKD adds after enqueue that were not in the requested list.
+download_filtering = false
+use_extension_whitelist = false
+
+# CHANGED: default no longer includes 'nfo'. Previously the default whitelist
+# included the very file type most users want to block.
+# Only used when use_extension_whitelist = true.
+extensions_whitelist = txt,jpg
+
+[Release Settings]
+use_most_common_tracknum = true
+allow_multi_disc = true
+accepted_countries = Europe,Japan,United Kingdom,United States,[Worldwide],Australia,Canada
+accepted_formats = CD,Digital Media,Vinyl
+skip_region_check = false
 
 [Logging]
-# Passed to Python's logging.basicConfig()
-# See: https://docs.python.org/3/library/logging.html
+# Optional section. If omitted, defaults to INFO level with timestamp format.
 level = INFO
 format = [%(levelname)s|%(module)s|L%(lineno)d] %(asctime)s: %(message)s
 datefmt = %Y-%m-%dT%H:%M:%S%z
+# filename = /path/to/soularr.log
+# filemode = a
 ```
 
-[Full list of countries from Musicbrainz.](https://musicbrainz.org/doc/Release/Country)
+---
 
-[Full list of formats (also from Musicbrainz but for some reason they don't have a nice list)](https://pastebin.com/raw/pzGVUgaE)
+## Runtime Files
 
-An [example config](https://github.com/mrusse/soularr/blob/main/config.ini) is included in the repo.
+These files are written to the `--var-dir` directory (default: working directory, or `/data` in Docker).
 
-## Running Manually
-
-Install the requirements:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-You can simply run the script with:
-
-```bash
-python soularr.py
-```
-
-Note: the `config.ini` file needs to be in the same directory as `soularr.py`.
-
-### Scheduling the script
-
-Even if you are not using Docker you can still schedule the script. I have included an example bash script below that can be scheduled using a [cron job](https://crontab.guru/every-5-minutes).
-
-```bash
-#!/bin/bash
-cd /path/to/soularr/python/script
-
-dt=$(date '+%d/%m/%Y %H:%M:%S');
-echo "Starting Soularr! $dt"
-
-if ps aux | grep "[s]oularr.py" > /dev/null; then
-    echo "Soularr is already running. Exiting..."
-else
-    python soularr.py
-fi
-```
-
-**Example cron job setup:**
-
-Edit crontab file with
-
-```bash
-crontab -e
-```
-
-Then enter in your schedule followed by the command. For example:
-
-```cron
-*/5 * * * * /path/to/run.sh
-```
-
-This would run the bash script every 5 minutes.
-
-All of this is focused on Linux but the Python script runs fine on Windows as well. You can use things like the [Windows Task Scheduler](https://en.wikipedia.org/wiki/Windows_Task_Scheduler) to perform similar scheduling operations.
-
-## Logging
-
-There are some very basic options for logging found under the `[Logging]` section of the `config.ini` file. The defaults
-should be sensible for a typical logging scenario, but are still somewhat opinionated. Some users may not like how the
-log messages are formatted and would prefer a much simpler output than what is provided by default.
-
-For example, if you want the logs to only show the message and none of the other detailed information, edit the
-`[Logging]` section's `format` property to look like this:
-
-```ini
-[Logging]
-format = %(message)s
-```
-
-For more information on the options available for logging, including more options for changing how the messages are
-formatted, see the comments in the `[Logging]` section from the [example config.ini](#configure-your-config-file).
-
-### Log to a File
-
-Currently, the logs are only output to stdout which should be suitable for most users who just want a basic and simple
-set up for Soularr. For users running Soularr as a long-running process, or as part of a cronjob, or for any reason where
-logging to a file is desired, normal command-line tools can be used without needing to touch the logger's configuration.
-
-For example, the `tee` command on Linux and MacOS can be used to allow Soularr to log its output to both stdout and a
-file of your choosing (here the file `soularr.log` is used, but it can be any file you want):
-
-```sh
-python soularr.py 2>&1 | tee -a soularr.log
-```
-
-Or on Windows PowerShell using the similar `Tee-Object` cmdlet:
-
-```powershell
-python soularr.py 2>&1 | Tee-Object -FilePath soularr.log -Append
-```
-
-### View logs in WebUI
-
-[EricH9958](https://github.com/EricH9958) has made a log viewer that lets you monitor the Soularr logs in your browser! Check his repo out here:
-
-[https://github.com/EricH9958/Soularr-Dashboard](https://github.com/EricH9958/Soularr-Dashboard)
-
-### Advanced Logging Usage
-
-The current logging setup for Soularr is *very* simple and only allows for the most basic configuration options
-provided by [Python's builtin logging module](https://docs.python.org/3/library/logging.html). Logging was kept simple
-to avoid over-complicating things, and it seems like the desire for more advanced logging capabilities is currently
-quite low.
-
-**If you would like more advanced logging configuration options to be implemented** (such as configuring filters,
-formatters, handlers, additional streams, and multi-logger setups), consider submitting a feature request in
-[the official discord](https://discord.gg/EznhgYBayN) or [submitting an Issue in the GitHub repository itself](https://github.com/mrusse/soularr/issues).
-
-##
-
-<p align="center">
-  <a href='https://ko-fi.com/mrusse' target='_blank'><img height='35' style='border:0px;height:46px;' src='https://az743702.vo.msecnd.net/cdn/kofi3.png?v=0' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
-</p>
+| File | Purpose |
+|---|---|
+| `grab_list.json` | In-progress downloads. Persisted each poll cycle and resumed on restart. |
+| `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. |
+| `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
+| `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. |
+| `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
+| `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
+| `.soularr.lock` | Lock file preventing concurrent runs. Not used in Docker. |
