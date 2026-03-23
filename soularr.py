@@ -50,8 +50,9 @@ lidarr_download_dir = None
 slskd_download_dir = None
 lidarr_host_url = None
 slskd_host_url = None
-stalled_timeout = None
 delete_searches = None
+stalled_speed_threshold = None
+stalled_speed_polls = None
 slskd_url_base = None
 ignored_users = []
 search_type = None
@@ -919,9 +920,9 @@ def trigger_lidarr_import(album_data, failed_grab):
             continue
         if current_task["status"] in ("completed", "failed"):
             break
-        if (time.time() - poll_start) > stalled_timeout:
+        if (time.time() - poll_start) > 300:
             logger.error(
-                f"Timed out waiting for Lidarr import command {command['id']} after {stalled_timeout}s. "
+                f"Timed out waiting for Lidarr import command {command['id']} after 300s. "
                 "The import folder may need manual attention."
             )
             return
@@ -984,21 +985,66 @@ def process_completed_album(album_data, failed_grab):
 # Download Monitoring
 # ===========================================================================
 
-def album_has_started(files):
+def classify_album_state(album_entry):
     """
-    Returns True if any file in the album has begun transferring bytes or is actively
-    in progress. Files that are only queued (locally or remotely) with zero bytes
-    transferred are considered not started.
+    Classifies the current download state of an album into one of three states:
+
+    - "not_started": no file has any bytes transferred and none is InProgress.
+      The album is queued locally or remotely. Defer to the next run.
+
+    - "downloading": at least one InProgress file has averageSpeed above
+      stalled_speed_threshold, or the stall poll counter hasn't been exceeded yet.
+      Keep monitoring.
+
+    - "stalled": all InProgress files have reported averageSpeed below
+      stalled_speed_threshold for stalled_speed_polls consecutive poll cycles.
+      Cancel and remove the album.
+
+    The stall counter ("stall_polls") is stored directly on album_entry and
+    incremented each poll cycle where no file is making sufficient progress.
+    It is reset to zero as soon as any file is making progress.
     """
-    for f in files:
-        status = f.get("status")
-        if status is None:
-            continue
-        if status.get("bytesTransferred", 0) > 0:
-            return True
-        if "InProgress" in status.get("state", ""):
-            return True
-    return False
+    files = album_entry["files"]
+
+    # Determine whether any file has started at all
+    any_started = any(
+        f.get("status") and (
+            f["status"].get("bytesTransferred", 0) > 0
+            or "InProgress" in f["status"].get("state", "")
+        )
+        for f in files
+    )
+    if not any_started:
+        return "not_started"
+
+    # Check whether any InProgress file is making sufficient progress
+    in_progress_files = [
+        f for f in files
+        if f.get("status") and "InProgress" in f["status"].get("state", "")
+    ]
+    if not in_progress_files:
+        # All files are either done or in a terminal state — not stalled, let
+        # the normal completion/error handlers deal with it
+        return "downloading"
+
+    making_progress = any(
+        f["status"].get("averageSpeed", 0) >= stalled_speed_threshold
+        for f in in_progress_files
+    )
+
+    if making_progress:
+        album_entry["stall_polls"] = 0
+        return "downloading"
+
+    album_entry["stall_polls"] = album_entry.get("stall_polls", 0) + 1
+    if album_entry["stall_polls"] >= stalled_speed_polls:
+        return "stalled"
+
+    logger.debug(
+        f"Slow/stalled poll {album_entry['stall_polls']}/{stalled_speed_polls} "
+        f"for: {album_entry['title']} - {album_entry['artist']}"
+    )
+    return "downloading"
 
 
 def monitor_downloads(grab_list, failed_grab):
@@ -1113,64 +1159,64 @@ def monitor_downloads(grab_list, failed_grab):
 
     while True:
         for album_id in list(grab_list.keys()):
-            if slskd_download_status(grab_list[album_id]["files"]):
-                album_done, problems, queued = downloads_all_done(grab_list[album_id]["files"])
+            if not slskd_download_status(grab_list[album_id]["files"]):
+                continue
 
-                # If no file has started transferring, defer this album to the next
-                # run rather than blocking the current session. It stays in grab_list
-                # which is persisted to disk and resumed on next startup.
-                if not album_has_started(grab_list[album_id]["files"]):
-                    logger.debug(
-                        f"Album not yet started, deferring: "
-                        f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
+            album_done, problems, queued = downloads_all_done(grab_list[album_id]["files"])
+            state = classify_album_state(grab_list[album_id])
+
+            if state == "not_started":
+                logger.debug(
+                    f"Album not yet started, deferring: "
+                    f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
+                )
+                continue
+
+            if state == "stalled":
+                delete_album("Stalled (no transfer progress) for")
+                continue
+
+            # state == "downloading": handle problems or completion normally
+            if problems is not None:
+                logger.debug(f"Download problems detected for album_id: {album_id}")
+                for file in problems:
+                    logger.debug(f"Checking {file['filename']}")
+                    match file["status"]["state"]:
+                        case ("Completed, Cancelled" | "Completed, Aborted"):
+                            if handle_cancelled_or_aborted(file, problems):
+                                break
+                        case ("Completed, TimedOut" | "Completed, Errored"):
+                            if handle_timed_out_or_errored(file, problems):
+                                break
+                        case "Completed, Rejected":
+                            if handle_rejected(file, problems):
+                                break
+            else:
+                if album_done:
+                    album_data = grab_list[album_id]
+                    album_data["album_id"] = album_id
+                    logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
+                    t = threading.Thread(
+                        target=threaded_import,
+                        args=(album_data,),
+                        daemon=True
                     )
-                    continue
+                    t.start()
+                    import_threads.append(t)
+                    del grab_list[album_id]
 
-                if "count_start" not in grab_list[album_id]:
-                    grab_list[album_id]["count_start"] = time.time()
-                if (time.time() - grab_list[album_id]["count_start"]) >= stalled_timeout:
-                    delete_album("Stalled timeout waiting for download of")
-                    continue
-                if problems is not None:
-                    logger.debug(f"Download problems detected for album_id: {album_id}")
-                    for file in problems:
-                        logger.debug(f"Checking {file['filename']}")
-                        match file["status"]["state"]:
-                            case ("Completed, Cancelled" | "Completed, Aborted"):
-                                if handle_cancelled_or_aborted(file, problems):
-                                    break
-                            case ("Completed, TimedOut" | "Completed, Errored"):
-                                if handle_timed_out_or_errored(file, problems):
-                                    break
-                            case "Completed, Rejected":
-                                if handle_rejected(file, problems):
-                                    break
-                else:
-                    if album_done:
-                        album_data = grab_list[album_id]
-                        album_data["album_id"] = album_id
-                        logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
-                        t = threading.Thread(
-                            target=threaded_import,
-                            args=(album_data,),
-                            daemon=True
-                        )
-                        t.start()
-                        import_threads.append(t)
-                        del grab_list[album_id]
-
-        # Exit as soon as no albums are actively downloading.
-        # Albums still queued but not started remain in grab_list, are persisted
-        # to disk, and will be resumed on the next run.
-        started = [
+        # Exit once no album is actively downloading.
+        # not_started and stalled albums that survived are already persisted
+        # to grab_list.json and will be resumed on the next run.
+        active = [
             aid for aid in grab_list
-            if album_has_started(grab_list[aid]["files"])
+            if classify_album_state(grab_list[aid]) == "downloading"
         ]
-        if not started:
+        if not active:
             if grab_list:
                 logger.info(
-                    f"{len(grab_list)} album(s) still queued but not yet started — "
-                    "deferring to next run."
+                    f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
+                    "persisting for next run."
                 )
                 with grab_list_save_lock:
                     save_grab_list(grab_list_file_path, grab_list)
@@ -1645,7 +1691,7 @@ def load_and_validate_config():
 def load_settings(cfg):
     """Read all user-facing settings from the config into global variables."""
     global slskd_api_key, lidarr_api_key, lidarr_download_dir, slskd_download_dir
-    global lidarr_host_url, slskd_host_url, stalled_timeout
+    global lidarr_host_url, slskd_host_url, stalled_speed_threshold, stalled_speed_polls
     global delete_searches, slskd_url_base, ignored_users, max_user_rejections
     global search_blacklist, search_type, search_source, download_filtering
     global use_extension_whitelist, extensions_whitelist, search_sources
@@ -1662,7 +1708,13 @@ def load_settings(cfg):
     slskd_download_dir = cfg["Slskd"]["download_dir"]
     lidarr_host_url = cfg["Lidarr"]["host_url"]
     slskd_host_url = cfg["Slskd"]["host_url"]
-    stalled_timeout = cfg.getint("Slskd", "stalled_timeout", fallback=3600)
+    # Minimum averageSpeed (bytes/sec) a file must maintain to not count as stalled.
+    # Default: 100 bytes/sec — anything slower counts as no progress.
+    stalled_speed_threshold = cfg.getint("Slskd", "stalled_speed_threshold", fallback=100)
+    # Number of consecutive poll cycles all InProgress files must be below
+    # stalled_speed_threshold before the album is declared stalled and cancelled.
+    # At the 5-second poll interval, the default of 12 means ~60 seconds of no progress.
+    stalled_speed_polls = cfg.getint("Slskd", "stalled_speed_polls", fallback=12)
     delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
     slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
 
