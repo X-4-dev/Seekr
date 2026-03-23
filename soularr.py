@@ -534,7 +534,11 @@ def search_for_album(album):
     search_results = slskd.searches.search_responses(search["id"])
     logger.info(f"Search returned {len(search_results)} results")
     if delete_searches:
-        slskd.searches.delete(search["id"])
+        try:
+            slskd.searches.delete(search["id"])
+            logger.debug(f"Deleted search: {search['id']}")
+        except Exception:
+            logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
     if not len(search_results) > 0:
         return False
     if album_id not in search_cache:
@@ -963,7 +967,7 @@ def monitor_downloads(grab_list, failed_grab):
                 slskd.transfers.remove_download(username=file["username"], id=file["id"])
                 logger.debug(f"Removed completed download: {file['filename']}")
             except Exception:
-                logger.debug(f"Could not remove download: {file['filename']}", exc_info=True)
+                logger.warning(f"Could not remove download: {file['filename']}", exc_info=True)
         # Update persisted grab list now that this album is fully processed
         with grab_list_save_lock:
             save_grab_list(grab_list_file_path, grab_list)
