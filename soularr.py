@@ -985,6 +985,23 @@ def process_completed_album(album_data, failed_grab):
 # Download Monitoring
 # ===========================================================================
 
+def album_has_started(files):
+    """
+    Returns True if any file in the album has begun transferring bytes or is actively
+    in progress. Files that are only queued (locally or remotely) with zero bytes
+    transferred are considered not started.
+    """
+    for f in files:
+        status = f.get("status")
+        if status is None:
+            continue
+        if status.get("bytesTransferred", 0) > 0:
+            return True
+        if "InProgress" in status.get("state", ""):
+            return True
+    return False
+
+
 def monitor_downloads(grab_list, failed_grab):
     save_grab_list(grab_list_file_path, grab_list)
     import_threads = []
@@ -1153,15 +1170,22 @@ def monitor_downloads(grab_list, failed_grab):
         for album_id in list(grab_list.keys()):
             if slskd_download_status(grab_list[album_id]["files"]):
                 album_done, problems, queued = downloads_all_done(grab_list[album_id]["files"])
+
+                # If no file has started transferring, defer this album to the next
+                # run rather than blocking the current session. It stays in grab_list
+                # which is persisted to disk and resumed on next startup.
+                if not album_has_started(grab_list[album_id]["files"]):
+                    logger.debug(
+                        f"Album not yet started, deferring: "
+                        f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
+                    )
+                    continue
+
                 if "count_start" not in grab_list[album_id]:
                     grab_list[album_id]["count_start"] = time.time()
                 if (time.time() - grab_list[album_id]["count_start"]) >= stalled_timeout:
                     delete_album("Stalled timeout waiting for download of")
                     continue
-                if queued == len(grab_list[album_id]["files"]):
-                    if (time.time() - grab_list[album_id]["count_start"]) >= remote_queue_timeout:
-                        delete_album("Remote queue timeout waiting for download of")
-                        continue
                 if problems is not None:
                     logger.debug(f"Download problems detected for album_id: {album_id}")
                     for file in problems:
@@ -1189,7 +1213,22 @@ def monitor_downloads(grab_list, failed_grab):
                         t.start()
                         import_threads.append(t)
                         del grab_list[album_id]
-        if len(grab_list) < 1:
+
+        # Exit as soon as no albums are actively downloading.
+        # Albums still queued but not started remain in grab_list, are persisted
+        # to disk, and will be resumed on the next run.
+        started = [
+            aid for aid in grab_list
+            if album_has_started(grab_list[aid]["files"])
+        ]
+        if not started:
+            if grab_list:
+                logger.info(
+                    f"{len(grab_list)} album(s) still queued but not yet started — "
+                    "deferring to next run."
+                )
+                with grab_list_save_lock:
+                    save_grab_list(grab_list_file_path, grab_list)
             break
         time.sleep(5)
     logger.info(f"All downloads complete. Waiting for {len(import_threads)} import(s) to finish...")
@@ -1679,7 +1718,6 @@ def load_settings(cfg):
     lidarr_host_url = cfg["Lidarr"]["host_url"]
     slskd_host_url = cfg["Slskd"]["host_url"]
     stalled_timeout = cfg.getint("Slskd", "stalled_timeout", fallback=3600)
-    remote_queue_timeout = cfg.getint("Slskd", "remote_queue_timeout", fallback=300)
     delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
     slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
 
