@@ -961,13 +961,6 @@ def monitor_downloads(grab_list, failed_grab):
         if thread_failed:
             with failed_grab_lock:
                 failed_grab.extend(thread_failed)
-        # Remove this album's files from slskd immediately after import
-        for file in album_data["files"]:
-            try:
-                slskd.transfers.remove_download(username=file["username"], id=file["id"])
-                logger.debug(f"Removed completed download: {file['filename']}")
-            except Exception:
-                logger.warning(f"Could not remove download: {file['filename']}", exc_info=True)
         # Update persisted grab list now that this album is fully processed
         with grab_list_save_lock:
             save_grab_list(grab_list_file_path, grab_list)
@@ -1158,6 +1151,12 @@ def monitor_downloads(grab_list, failed_grab):
     for t in import_threads:
         t.join()
     logger.info("All imports complete.")
+    if import_threads:
+        try:
+            slskd.transfers.remove_completed_downloads()
+            logger.info("Removed completed downloads from SLSKD.")
+        except Exception:
+            logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
 
 
 def grab_most_wanted(albums):
