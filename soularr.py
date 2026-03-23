@@ -995,11 +995,18 @@ def monitor_downloads(grab_list, failed_grab):
             save_grab_list(grab_list_file_path, grab_list)
 
     def handle_cancelled_or_aborted(file, problems):
-        """Returns True if the album was deleted and the outer loop should break."""
-        logger.info(f"Download cancelled/aborted, skipping file: {file['filename']}")
+        """
+        Removes the cancelled/aborted file from tracking so it stops re-appearing
+        each poll cycle. Deletes the whole album only if every file was cancelled.
+        Returns True if the album was deleted and the outer loop should break.
+        """
         if len(problems) == len(grab_list[album_id]["files"]):
             delete_album("Failed grab of")
             return True
+        logger.info(f"Download cancelled/aborted, removing file from tracking: {file['filename']}")
+        grab_list[album_id]["files"] = [
+            f for f in grab_list[album_id]["files"] if f["filename"] != file["filename"]
+        ]
         return False
 
     def handle_timed_out_or_errored(file, problems):
