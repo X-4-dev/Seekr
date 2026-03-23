@@ -404,6 +404,12 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username):
                     directory = slskd.users.directory(username=username, directory=file_dir)[0]
                 else:
                     directory = slskd.users.directory(username=username, directory=file_dir)
+            except requests.exceptions.HTTPError as e:
+                logger.warning(
+                    f'SLSKD returned HTTP {e.response.status_code} fetching directory '
+                    f'"{file_dir}" from "{username}" — skipping this folder.'
+                )
+                continue
             except Exception:
                 logger.exception(f'Error getting directory from user: "{username}"')
                 broken_user.append(username)
@@ -553,6 +559,11 @@ def search_for_album(album):
         time.sleep(1)
         if (time.time() - start_time) > config.getint("Search Settings", "search_timeout", fallback=5000) / 1000:
             logger.error("Failed to perform search via SLSKD due to timeout on search results.")
+            if delete_searches:
+                try:
+                    slskd.searches.delete(search["id"])
+                except Exception:
+                    logger.warning(f"Failed to delete timed-out search {search['id']} from SLSKD", exc_info=True)
             return False
     search_results = slskd.searches.search_responses(search["id"])
     logger.info(f"Search returned {len(search_results)} results")
