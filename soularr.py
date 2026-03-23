@@ -51,7 +51,6 @@ slskd_download_dir = None
 lidarr_host_url = None
 slskd_host_url = None
 stalled_timeout = None
-remote_queue_timeout = None
 delete_searches = None
 slskd_url_base = None
 ignored_users = []
@@ -1087,84 +1086,30 @@ def monitor_downloads(grab_list, failed_grab):
 
     def handle_rejected(file, problems):
         """
-        Handles rejected downloads: retries a limited number of times, and auto-bans
-        users that reject too frequently. Returns True if the outer loop should break.
+        On any rejection, immediately increments the rejecting user's rejection count
+        and blocks them if the threshold is reached. Then deletes the album so it will
+        be re-searched on the next run and a different user can be tried.
+        Returns True always — a rejection always ends monitoring of this album.
         """
-        max_rejected_retries = 5
-        if len(problems) == len(grab_list[album_id]["files"]):
-            delete_album("Failed grab of")
-            return True
-        else:
-            if "rejected_retries" not in grab_list[album_id]:
-                grab_list[album_id]["rejected_retries"] = 0
-            if grab_list[album_id]["rejected_retries"] >= max_rejected_retries:
-                rejecting_user = file["username"]
-                user_rejection_count[rejecting_user] = user_rejection_count.get(rejecting_user, 0) + 1
-                logger.info(
-                    f"User {rejecting_user} rejection count: "
-                    f"{user_rejection_count[rejecting_user]}/{max_user_rejections}"
+        rejecting_user = file["username"]
+        user_rejection_count[rejecting_user] = user_rejection_count.get(rejecting_user, 0) + 1
+        logger.info(
+            f"User {rejecting_user} rejected a download "
+            f"({user_rejection_count[rejecting_user]}/{max_user_rejections}): {file['filename']}"
+        )
+        if user_rejection_count[rejecting_user] >= max_user_rejections:
+            if rejecting_user not in ignored_users:
+                ignored_users.append(rejecting_user)
+                save_rejected_users(
+                    rejected_users_path,
+                    load_rejected_users(rejected_users_path) + [rejecting_user]
                 )
-                if user_rejection_count[rejecting_user] >= max_user_rejections:
-                    if rejecting_user not in ignored_users:
-                        ignored_users.append(rejecting_user)
-                        save_rejected_users(rejected_users_path,
-                                            load_rejected_users(rejected_users_path) + [rejecting_user])
-                        logger.warning(
-                            f"User {rejecting_user} has been auto-added to ignored_users "
-                            f"after {user_rejection_count[rejecting_user]} rejected downloads"
-                        )
-                delete_album("Failed grab of")
-                return True
-            working_count = len(grab_list[album_id]["files"]) - len(problems)
-            for gfile in grab_list[album_id]["files"]:
-                if gfile["status"]["state"] in [
-                    "Completed, Succeeded",
-                    "Queued, Remotely",
-                    "Queued, Locally",
-                ]:
-                    working_count -= 1
-            if working_count == 0:
-                abort = False
-                for gfile in grab_list[album_id]["files"]:
-                    if gfile["filename"] == file["filename"]:
-                        size = file["size"]
-                        data_dict = [{"filename": file["filename"], "size": size}]
-                        logger.info(
-                            f"Download rejected (attempt {grab_list[album_id]['rejected_retries'] + 1}/{max_rejected_retries}). Requeue file: {file['filename']}")
-                        requeue = slskd_do_enqueue(
-                            file["username"],
-                            data_dict,
-                            file["file_dir"],
-                        )
-                        if requeue is not None:
-                            gfile["id"] = requeue[0]["id"]
-                            grab_list[album_id]["rejected_retries"] += 1
-                            _ = slskd_download_status(grab_list[album_id]["files"])
-                            abort = True
-                            break
-                        else:
-                            cancel_and_delete(grab_list[album_id]["files"])
-                            logger.info(
-                                f"Failed grab of Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
-                            del grab_list[album_id]
-                            try:
-                                failed_grab.append(lidarr.get_album(album_id))
-                            except Exception:
-                                logger.warning(
-                                    f"Could not fetch album {album_id} from Lidarr (may have been deleted). "
-                                    "Skipping failed_grab entry."
-                                )
-                            # Persist after inline deletion so restart doesn't resume a cancelled album
-                            save_grab_list(grab_list_file_path, grab_list)
-                            abort = True
-                            break
-                if abort:
-                    return True
-            else:
-                grab_list[album_id]["rejected_retries"] += 1
-                logger.info(
-                    f"Rejected file waiting on other downloads. Retry count: {grab_list[album_id]['rejected_retries']}/{max_rejected_retries}")
-        return False
+                logger.warning(
+                    f"User {rejecting_user} has been auto-added to ignored_users "
+                    f"after {user_rejection_count[rejecting_user]} rejected download(s)"
+                )
+        delete_album("Rejected download, re-queuing for next search run:")
+        return True
 
     while True:
         for album_id in list(grab_list.keys()):
@@ -1700,7 +1645,7 @@ def load_and_validate_config():
 def load_settings(cfg):
     """Read all user-facing settings from the config into global variables."""
     global slskd_api_key, lidarr_api_key, lidarr_download_dir, slskd_download_dir
-    global lidarr_host_url, slskd_host_url, stalled_timeout, remote_queue_timeout
+    global lidarr_host_url, slskd_host_url, stalled_timeout
     global delete_searches, slskd_url_base, ignored_users, max_user_rejections
     global search_blacklist, search_type, search_source, download_filtering
     global use_extension_whitelist, extensions_whitelist, search_sources
