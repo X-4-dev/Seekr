@@ -165,6 +165,14 @@ def sanitize_folder_name(folder_name):
     return valid_characters.strip()
 
 
+RESOURCE_FORK_PATTERNS = ("@SynoResource", "@eaDir", "._")
+
+def is_resource_fork(filename):
+    """Returns True for Synology and macOS resource fork files that should never be downloaded."""
+    bare = filename.split("\\")[-1]
+    return any(bare.startswith(p) or bare.endswith(p) for p in RESOURCE_FORK_PATTERNS)
+
+
 def download_filter(allowed_filetype, directory):
     """
     Filters the directory listing from SLSKD using the filetype whitelist.
@@ -173,6 +181,11 @@ def download_filter(allowed_filetype, directory):
     the same folders as the music files.
     """
     logger.debug("download_filtering")
+    # Always strip resource fork files regardless of download_filtering setting
+    resource_forks = [f["filename"] for f in directory["files"] if is_resource_fork(f["filename"])]
+    if resource_forks:
+        logger.debug(f"Stripping resource fork files: {resource_forks}")
+        directory["files"] = [f for f in directory["files"] if f["filename"] not in resource_forks]
     if download_filtering:
         whitelist = []
         if use_extension_whitelist:
@@ -414,6 +427,8 @@ def slskd_do_enqueue(username, files, file_dir):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
+    After enqueue, any files SLSKD queued from the same directory that weren't in the requested
+    list (e.g. .nfo, .jpg queued because SLSKD operates at directory level) are cancelled.
     """
     downloads = []
     try:
@@ -428,18 +443,26 @@ def slskd_do_enqueue(username, files, file_dir):
         except Exception:
             logger.warning(f"Failed to get download status for {username} after enqueue", exc_info=True)
             return None
-        for file in files:
-            for directory in download_list["directories"]:
-                if directory["directory"] == file_dir:
-                    for slskd_file in directory["files"]:
-                        if file["filename"] == slskd_file["filename"]:
-                            file_details = {}
-                            file_details["filename"] = file["filename"]
-                            file_details["id"] = slskd_file["id"]
-                            file_details["file_dir"] = file_dir
-                            file_details["username"] = username
-                            file_details["size"] = file["size"]
-                            downloads.append(file_details)
+        requested_filenames = {f["filename"] for f in files}
+        for directory in download_list["directories"]:
+            if directory["directory"] == file_dir:
+                for slskd_file in directory["files"]:
+                    if slskd_file["filename"] in requested_filenames:
+                        # This is a file we wanted — track it
+                        file_details = {}
+                        file_details["filename"] = slskd_file["filename"]
+                        file_details["id"] = slskd_file["id"]
+                        file_details["file_dir"] = file_dir
+                        file_details["username"] = username
+                        file_details["size"] = slskd_file["size"]
+                        downloads.append(file_details)
+                    else:
+                        # SLSKD queued this file but we didn't request it — cancel it
+                        logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
+                        try:
+                            slskd.transfers.cancel_download(username=username, id=slskd_file["id"])
+                        except Exception:
+                            logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
         return downloads
     else:
         return None
