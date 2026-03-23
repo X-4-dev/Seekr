@@ -600,7 +600,7 @@ def try_enqueue(all_tracks, results, allowed_filetype):
             directory["files"][i]["filename"] = file_dir + "\\" + directory["files"][i]["filename"]
         try:
             downloads = slskd_do_enqueue(username=username, files=directory["files"], file_dir=file_dir)
-            if downloads is not None:
+            if downloads is not None and len(downloads) > 0:
                 user_load[username] = user_load.get(username, 0) + 1
                 logger.info(f"Assigned to user: {username} (load now {user_load[username]})")
                 return True, downloads
@@ -681,7 +681,7 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
             directory["files"][i]["filename"] = file_dir + "\\" + directory["files"][i]["filename"]
         try:
             downloads = slskd_do_enqueue(username=username, files=directory["files"], file_dir=file_dir)
-            if downloads is not None:
+            if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]
                     file["disk_count"] = disk["disk_count"]
@@ -1672,7 +1672,7 @@ def load_settings(cfg):
     search_source = cfg.get("Search Settings", "search_source", fallback="missing").lower().strip()
     download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
     use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
-    extensions_whitelist = cfg.get("Download Settings", "extensions_whitelist", fallback="txt,nfo,jpg").split(",")
+    extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
     search_sources = [search_source] if search_source != "all" else ["missing", "cutoff_unmet"]
     minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
     page_size = cfg.getint("Search Settings", "number_of_albums_to_grab", fallback=10)
@@ -1689,7 +1689,7 @@ def load_settings(cfg):
     accepted_formats = cfg.get("Release Settings", "accepted_formats", fallback=default_accepted_formats).split(",")
 
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
-    allowed_filetypes = raw_filetypes.split(",") if "," in raw_filetypes else [raw_filetypes]
+    allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
 
 
 def initialize_runtime_state(cfg):
