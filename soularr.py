@@ -547,6 +547,8 @@ def search_for_album(album):
         username = result["username"]
         if username not in search_cache[album_id]:
             search_cache[album_id][username] = {}
+        search_cache[album_id][username]["uploadSpeed"] = result.get("uploadSpeed", 0)
+        search_cache[album_id][username]["hasFreeUploadSlot"] = result.get("hasFreeUploadSlot", False)
         logger.debug(f"Caching and truncating results for user: {username}")
         init_files = result["files"]
         for file in init_files:
@@ -579,12 +581,18 @@ def try_enqueue(all_tracks, results, allowed_filetype):
         album = lidarr.get_album(all_tracks[0]["albumId"])
         logger.debug(f"No candidates found for release of {album['artist']['artistName']} - {album['title']}")
         return False, None
-    # Sort candidates by current user load, ascending — least loaded first
-    # Falls back to alphabetical username for stable ordering on equal load
-    candidates.sort(key=lambda c: (user_load.get(c[0], 0), c[0]))
+    # Sort candidates by: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
+    candidates.sort(key=lambda c: (
+        user_load.get(c[0], 0),
+        not results[c[0]].get("hasFreeUploadSlot", False),
+        -results[c[0]].get("uploadSpeed", 0),
+        c[0],
+    ))
     logger.info(
         f"Found {len(candidates)} candidate(s), selecting least-loaded: "
-        f"{candidates[0][0]} (load {user_load.get(candidates[0][0], 0)})"
+        f"{candidates[0][0]} (load {user_load.get(candidates[0][0], 0)}, "
+        f"speed {results[candidates[0][0]].get('uploadSpeed', 0)}, "
+        f"free slot {results[candidates[0][0]].get('hasFreeUploadSlot', False)})"
     )
     for username, directory, file_dir in candidates:
         directory = download_filter(allowed_filetype, directory)
@@ -643,10 +651,17 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
                 disk_candidates.append((username, directory, file_dir))
         if not disk_candidates:
             return False, None
-        disk_candidates.sort(key=lambda c: (user_load.get(c[0], 0), c[0]))
+        disk_candidates.sort(key=lambda c: (
+            user_load.get(c[0], 0),
+            not results[c[0]].get("hasFreeUploadSlot", False),
+            -results[c[0]].get("uploadSpeed", 0),
+            c[0],
+        ))
         logger.info(
             f"Disk {disk['disk_no']}: {len(disk_candidates)} candidate(s), "
-            f"selecting least-loaded: {disk_candidates[0][0]} (load {user_load.get(disk_candidates[0][0], 0)})"
+            f"selecting least-loaded: {disk_candidates[0][0]} (load {user_load.get(disk_candidates[0][0], 0)}, "
+            f"speed {results[disk_candidates[0][0]].get('uploadSpeed', 0)}, "
+            f"free slot {results[disk_candidates[0][0]].get('hasFreeUploadSlot', False)})"
         )
         assigned = False
         for username, directory, file_dir in disk_candidates:
