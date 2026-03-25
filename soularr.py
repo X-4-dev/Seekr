@@ -17,8 +17,6 @@ import slskd_api
 from pyarr import LidarrAPI
 import requests
 import threading
-
-
 class EnvInterpolation(configparser.ExtendedInterpolation):
     """
     Interpolation which expands environment variables in values.
@@ -27,8 +25,6 @@ class EnvInterpolation(configparser.ExtendedInterpolation):
     def before_read(self, parser, section, option, value):
         value = super().before_read(parser, section, option, value)
         return os.path.expandvars(value)
-
-
 # Allows backwards compatibility for users updating an older version of Soularr
 # without using the new [Logging] section in the config.ini file.
 DEFAULT_LOGGING_CONF = {
@@ -36,13 +32,11 @@ DEFAULT_LOGGING_CONF = {
     "format": "[%(levelname)s|%(module)s|L%(lineno)d] %(asctime)s: %(message)s",
     "datefmt": "%Y-%m-%dT%H:%M:%S%z",
 }
-
 # === API Clients & Logging ===
 lidarr = None
 slskd = None
 config = None
 logger = logging.getLogger("soularr")
-
 # === Configuration Constants ===
 slskd_api_key = None
 lidarr_api_key = None
@@ -79,7 +73,6 @@ failure_file_path = None
 current_page_file_path = None
 denylist_file_path = None
 search_blacklist = []
-
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
@@ -120,7 +113,7 @@ def album_match(lidarr_tracks, slskd_tracks, username, filetype):
         if best_match > minimum_match_ratio:
             counted.append(lidarr_filename)
             total_match += best_match
-    if len(counted) == len(lidarr_tracks) and len(counted) > 0 and username not in ignored_users:
+    if len(counted) == len(lidarr_tracks) and len(counted) > 0:
         logger.info(f"Found match from user: {username} for {len(counted)} tracks! Track attributes: {filetype}")
         logger.info(f"Average sequence match ratio: {total_match / len(counted)}")
         logger.info("SUCCESSFUL MATCH")
@@ -405,6 +398,10 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username):
                 else:
                     directory = slskd.users.directory(username=username, directory=file_dir)
             except requests.exceptions.HTTPError as e:
+                # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
+                # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
+                # issue, not a connectivity problem, so skip this folder without marking
+                # the user broken and without printing a full traceback.
                 logger.warning(
                     f'SLSKD returned HTTP {e.response.status_code} fetching directory '
                     f'"{file_dir}" from "{username}" — skipping this folder.'
@@ -604,6 +601,9 @@ def try_enqueue(all_tracks, results, allowed_filetype):
     """
     candidates = []
     for username in results:
+        if username in ignored_users:
+            logger.debug(f"Skipping ignored user: {username}")
+            continue
         if allowed_filetype not in results[username]:
             continue
         logger.debug(f"Parsing result from user: {username}")
@@ -677,6 +677,9 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
     for disk in split_release:
         disk_candidates = []
         for username in tmp_results:
+            if username in ignored_users:
+                logger.debug(f"Skipping ignored user: {username}")
+                continue
             if allowed_filetype not in tmp_results[username]:
                 continue
             file_dirs = results[username][allowed_filetype]
@@ -959,20 +962,14 @@ def process_completed_album(album_data, failed_grab):
     import_folder_fullpath = os.path.join(slskd_download_dir, import_folder_name)
     lidarr_import_fullpath = os.path.join(lidarr_download_dir, import_folder_name)
     album_data["import_folder"] = lidarr_import_fullpath
-
     if not os.path.exists(import_folder_fullpath):
         os.mkdir(import_folder_fullpath)
-
     rm_dirs, move_ok = move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     if not move_ok:
         return
-
     cleanup_source_dirs(rm_dirs, import_folder_fullpath)
-
     logger.info(f"Attempting Lidarr import of {album_data['artist']} - {album_data['title']}")
-
     write_audio_tags(album_data)
-
     # Unmonitor before import so Lidarr won't re-queue it regardless of
     # whether the scan succeeds, fails, or partially imports.
     # beets (or manual intervention) can fix it from failed_imports/.
@@ -988,7 +985,6 @@ def process_completed_album(album_data, failed_grab):
         logger.exception(
             f"Failed to unmonitor album before import: {album_data['title']}"
         )
-
     trigger_lidarr_import(album_data, failed_grab)
 
 
@@ -999,24 +995,19 @@ def process_completed_album(album_data, failed_grab):
 def classify_album_state(album_entry):
     """
     Classifies the current download state of an album into one of three states:
-
     - "not_started": no file has any bytes transferred and none is InProgress.
       The album is queued locally or remotely. Defer to the next run.
-
     - "downloading": at least one InProgress file has averageSpeed above
       stalled_speed_threshold, or the stall poll counter hasn't been exceeded yet.
       Keep monitoring.
-
     - "stalled": all InProgress files have reported averageSpeed below
       stalled_speed_threshold for stalled_speed_polls consecutive poll cycles.
       Cancel and remove the album.
-
     The stall counter ("stall_polls") is stored directly on album_entry and
     incremented each poll cycle where no file is making sufficient progress.
     It is reset to zero as soon as any file is making progress.
     """
     files = album_entry["files"]
-
     # Determine whether any file has started at all
     any_started = any(
         f.get("status") and (
@@ -1027,7 +1018,6 @@ def classify_album_state(album_entry):
     )
     if not any_started:
         return "not_started"
-
     # Check whether any InProgress file is making sufficient progress
     in_progress_files = [
         f for f in files
@@ -1037,20 +1027,16 @@ def classify_album_state(album_entry):
         # All files are either done or in a terminal state — not stalled, let
         # the normal completion/error handlers deal with it
         return "downloading"
-
     making_progress = any(
         f["status"].get("averageSpeed", 0) >= stalled_speed_threshold
         for f in in_progress_files
     )
-
     if making_progress:
         album_entry["stall_polls"] = 0
         return "downloading"
-
     album_entry["stall_polls"] = album_entry.get("stall_polls", 0) + 1
     if album_entry["stall_polls"] >= stalled_speed_polls:
         return "stalled"
-
     logger.debug(
         f"Slow/stalled poll {album_entry['stall_polls']}/{stalled_speed_polls} "
         f"for: {album_entry['title']} - {album_entry['artist']}"
@@ -1172,21 +1158,17 @@ def monitor_downloads(grab_list, failed_grab):
         for album_id in list(grab_list.keys()):
             if not slskd_download_status(grab_list[album_id]["files"]):
                 continue
-
             album_done, problems, queued = downloads_all_done(grab_list[album_id]["files"])
             state = classify_album_state(grab_list[album_id])
-
             if state == "not_started":
                 logger.debug(
                     f"Album not yet started, deferring: "
                     f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
                 )
                 continue
-
             if state == "stalled":
                 delete_album("Stalled (no transfer progress) for")
                 continue
-
             # state == "downloading": handle problems or completion normally
             if problems is not None:
                 logger.debug(f"Download problems detected for album_id: {album_id}")
@@ -1215,7 +1197,6 @@ def monitor_downloads(grab_list, failed_grab):
                     t.start()
                     import_threads.append(t)
                     del grab_list[album_id]
-
         # Exit once no album is actively downloading.
         # not_started and stalled albums that survived are already persisted
         # to grab_list.json and will be resumed on the next run.
@@ -1255,25 +1236,17 @@ def grab_most_wanted(albums):
     When all completed, call Lidarr to import.
     """
     grab_list, failed_search, failed_grab = search_and_queue(albums)
-
     log_grab_summary(grab_list, failed_grab)
-
     logger.info(f"Waiting for downloads... monitor at: {''.join([slskd_host_url, slskd_url_base, 'downloads'])}")
     monitor_downloads(grab_list, failed_grab)
-
     failed_grab = deduplicate_failed_grab(failed_grab)
-
     log_failures(failed_search, failed_grab)
-
     all_failed = failed_search + failed_grab
-
     if enable_search_denylist:
         update_denylist_from_results(all_failed, grab_list)
-
     if remove_wanted_on_failure and len(all_failed) > 0:
         write_failure_list(all_failed)
         unmonitor_all_failed_in_lidarr(all_failed)
-
     return len(failed_search) + len(failed_grab)
 
 
@@ -1567,8 +1540,7 @@ def save_folder_cache(file_path, cache):
             stamped[username] = {}
             for folder, data in folders.items():
                 entry = dict(data)
-                if "cached_at" not in entry:
-                    entry["cached_at"] = now
+                entry["cached_at"] = now
                 stamped[username][folder] = entry
         with open(file_path, "w") as f:
             json.dump(stamped, f, indent=2)
