@@ -862,6 +862,14 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
         try:
             shutil.move(src_file, dst_file)
             moved_files_history.append((src_file, dst_file))
+        except FileNotFoundError:
+            # Source file is missing — most likely already moved by an external
+            # tool (e.g. beets). Log a clean warning and skip this file so the
+            # rest of the album can still be imported normally.
+            logger.warning(
+                f"Source file not found, skipping (may have been imported externally): {src_file}"
+            )
+            continue
         except Exception:
             logger.exception(f"Failed to move: {file['filename']} to temp location for import into Lidarr. Rolling back...")
             for src, dst in reversed(moved_files_history):
