@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 import argparse
-import math
 import re
 import os
 import sys
@@ -14,7 +13,6 @@ from datetime import datetime
 import copy
 import music_tag
 import slskd_api
-from pyarr import LidarrAPI
 import requests
 import threading
 class EnvInterpolation(configparser.ExtendedInterpolation):
@@ -33,44 +31,32 @@ DEFAULT_LOGGING_CONF = {
     "datefmt": "%Y-%m-%dT%H:%M:%S%z",
 }
 # === API Clients & Logging ===
-lidarr = None
 slskd = None
 config = None
 logger = logging.getLogger("soularr")
 # === Configuration Constants ===
 slskd_api_key = None
-lidarr_api_key = None
-lidarr_download_dir = None
 slskd_download_dir = None
-lidarr_host_url = None
 slskd_host_url = None
+discogsr_host_url = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
 slskd_url_base = None
 ignored_users = []
-search_type = None
-search_source = None
 download_filtering = None
 use_extension_whitelist = None
 extensions_whitelist = []
-search_sources = []
 minimum_match_ratio = None
-page_size = None
+max_albums_per_run = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
 max_user_rejections = None
-use_most_common_tracknum = None
-allow_multi_disc = None
-accepted_countries = []
-skip_region_check = None
-accepted_formats = []
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None
 failure_file_path = None
-current_page_file_path = None
 denylist_file_path = None
 search_blacklist = []
 # === Runtime State & Caches ===
@@ -88,32 +74,30 @@ grab_list_file_path = None
 # Matching & Filtering
 # ===========================================================================
 
-def album_match(lidarr_tracks, slskd_tracks, username, filetype):
+def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
     counted = []
     total_match = 0.0
-    lidarr_album = lidarr.get_album(lidarr_tracks[0]["albumId"])
-    lidarr_album_name = lidarr_album["title"]
-    for lidarr_track in lidarr_tracks:
-        lidarr_filename = lidarr_track["title"] + "." + filetype.split(" ")[0]
+    for wanted_track in wanted_tracks:
+        wanted_filename = wanted_track["title"] + "." + filetype.split(" ")[0]
         best_match = 0.0
         for slskd_track in slskd_tracks:
             slskd_filename = slskd_track["filename"]
             # Try to match the ratio with the exact filenames
-            ratio = difflib.SequenceMatcher(None, lidarr_filename, slskd_filename).ratio()
+            ratio = difflib.SequenceMatcher(None, wanted_filename, slskd_filename).ratio()
             # If ratio is a bad match try and split off (with " " as the separator) the garbage at the start of the slskd_filename and try again
-            ratio = check_ratio(" ", ratio, lidarr_filename, slskd_filename)
+            ratio = check_ratio(" ", ratio, wanted_filename, slskd_filename)
             # Same but with "_" as the separator
-            ratio = check_ratio("_", ratio, lidarr_filename, slskd_filename)
+            ratio = check_ratio("_", ratio, wanted_filename, slskd_filename)
             # Same checks but preappend album name.
-            ratio = check_ratio("", ratio, lidarr_album_name + " " + lidarr_filename, slskd_filename)
-            ratio = check_ratio(" ", ratio, lidarr_album_name + " " + lidarr_filename, slskd_filename)
-            ratio = check_ratio("_", ratio, lidarr_album_name + " " + lidarr_filename, slskd_filename)
+            ratio = check_ratio("", ratio, album_title + " " + wanted_filename, slskd_filename)
+            ratio = check_ratio(" ", ratio, album_title + " " + wanted_filename, slskd_filename)
+            ratio = check_ratio("_", ratio, album_title + " " + wanted_filename, slskd_filename)
             if ratio > best_match:
                 best_match = ratio
         if best_match > minimum_match_ratio:
-            counted.append(lidarr_filename)
+            counted.append(wanted_filename)
             total_match += best_match
-    if len(counted) == len(lidarr_tracks) and len(counted) > 0:
+    if len(counted) == len(wanted_tracks) and len(counted) > 0:
         logger.info(f"Found match from user: {username} for {len(counted)} tracks! Track attributes: {filetype}")
         logger.info(f"Average sequence match ratio: {total_match / len(counted)}")
         logger.info("SUCCESSFUL MATCH")
@@ -121,14 +105,14 @@ def album_match(lidarr_tracks, slskd_tracks, username, filetype):
     return False
 
 
-def check_ratio(separator, ratio, lidarr_filename, slskd_filename):
+def check_ratio(separator, ratio, wanted_filename, slskd_filename):
     if ratio < minimum_match_ratio:
         if separator != "":
-            lidarr_filename_word_count = len(lidarr_filename.split()) * -1
-            truncated_slskd_filename = " ".join(slskd_filename.split(separator)[lidarr_filename_word_count:])
-            ratio = difflib.SequenceMatcher(None, lidarr_filename, truncated_slskd_filename).ratio()
+            wanted_filename_word_count = len(wanted_filename.split()) * -1
+            truncated_slskd_filename = " ".join(slskd_filename.split(separator)[wanted_filename_word_count:])
+            ratio = difflib.SequenceMatcher(None, wanted_filename, truncated_slskd_filename).ratio()
         else:
-            ratio = difflib.SequenceMatcher(None, lidarr_filename, slskd_filename).ratio()
+            ratio = difflib.SequenceMatcher(None, wanted_filename, slskd_filename).ratio()
         return ratio
     return ratio
 
@@ -225,21 +209,13 @@ def filter_list(albums):
                 temp_list.append(copy.deepcopy(album))
             else:
                 logger.info(
-                    f"Skipping denylisted album: {album['artist']['artistName']} - {album['title']} (ID: {album['id']})")
-                # Always unmonitor denylisted albums unconditionally
-                try:
-                    album_data = lidarr.get_album(album["id"])
-                    album_data["monitored"] = False
-                    lidarr.upd_album(album_data)
-                    logger.info(f"Unmonitored in Lidarr: {album['artist']['artistName']} - {album['title']}")
-                except Exception:
-                    logger.exception(f"Failed to unmonitor album in Lidarr: {album['title']}")
+                    f"Skipping denylisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
     else:
         temp_list = copy.deepcopy(albums)
     list_to_download = []
     for album in temp_list:
         if is_blacklisted(album["title"]):
-            logger.info(f"Skipping blacklisted album: {album['artist']['artistName']} - {album['title']} (ID: {album['id']}")
+            logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']}")
             continue
         else:
             list_to_download.append(album)
@@ -250,67 +226,8 @@ def filter_list(albums):
 
 
 # ===========================================================================
-# Release Selection
+# File Type Verification
 # ===========================================================================
-
-def release_trackcount_mode(releases):
-    track_count = {}
-    for release in releases:
-        trackcount = release["trackCount"]
-        if trackcount in track_count:
-            track_count[trackcount] += 1
-        else:
-            track_count[trackcount] = 1
-    most_common_trackcount = None
-    max_count = 0
-    for trackcount, count in track_count.items():
-        if count > max_count:
-            max_count = count
-            most_common_trackcount = trackcount
-    return most_common_trackcount
-
-
-def choose_release(artist_name, releases):
-    most_common_trackcount = release_trackcount_mode(releases)
-    for release in releases:
-        country = release["country"][0] if release["country"] else None
-        if len(release["format"]) > 1 and release["format"][1] == "x" and allow_multi_disc:
-            format_accepted = release["format"].split("x", 1)[1] in accepted_formats
-        else:
-            format_accepted = release["format"] in accepted_formats
-        if use_most_common_tracknum:
-            if release["trackCount"] == most_common_trackcount:
-                track_count_bool = True
-            else:
-                track_count_bool = False
-        else:
-            track_count_bool = True
-        if (skip_region_check or country in accepted_countries) and format_accepted and release["status"] == "Official" and track_count_bool:
-            logger.info(
-                ", ".join(
-                    [
-                        f"Selected release for {artist_name}: {release['status']}",
-                        str(country),
-                        release["format"],
-                        f"Mediums: {release['mediumCount']}",
-                        f"Tracks: {release['trackCount']}",
-                        f"ID: {release['id']}",
-                    ]
-                )
-            )
-            return release
-    if use_most_common_tracknum:
-        for release in releases:
-            if release["trackCount"] == most_common_trackcount:
-                logger.info(f"Falling back to release for {artist_name}: ID: {release['id']}, Tracks: {release['trackCount']}")
-                return release
-        else:
-            default_release = releases[0]
-    else:
-        default_release = releases[0]
-    logger.info(f"Falling back to default release for {artist_name}: ID: {default_release['id']}, Tracks: {default_release['trackCount']}")
-    return default_release
-
 
 def verify_filetype(file, allowed_filetype):
     current_filetype = file["filename"].split(".")[-1]
@@ -375,7 +292,7 @@ def cancel_and_delete(files):
                 logger.warning(f"Failed to delete directory {delete_path}", exc_info=True)
 
 
-def check_for_match(tracks, allowed_filetype, file_dirs, username):
+def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
     """
     Does the actual match checking on a single disk/album.
     """
@@ -419,7 +336,7 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username):
         track_num = len(tracks)
         tracks_info = album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
-            if album_match(tracks, directory["files"], username, allowed_filetype):
+            if album_match(tracks, directory["files"], username, allowed_filetype, album_title):
                 return True, directory, file_dir
             else:
                 continue
@@ -520,7 +437,7 @@ def downloads_all_done(downloads):
 
 def search_for_album(album):
     album_title = album["title"]
-    artist_name = album["artist"]["artistName"]
+    artist_name = album["artistName"]
     album_id = album["id"]
     if len(album_title) == 1:
         query = artist_name + " " + album_title
@@ -593,12 +510,14 @@ def search_for_album(album):
     return True
 
 
-def try_enqueue(all_tracks, results, allowed_filetype):
+def try_enqueue(album, all_tracks, results, allowed_filetype):
     """
     Single album match and enqueue.
     Collects all valid matches then picks the least-loaded user
     to distribute bandwidth across peers.
     """
+    album_title = album["title"]
+    artist_name = album["artistName"]
     candidates = []
     for username in results:
         if username in ignored_users:
@@ -608,12 +527,11 @@ def try_enqueue(all_tracks, results, allowed_filetype):
             continue
         logger.debug(f"Parsing result from user: {username}")
         file_dirs = results[username][allowed_filetype]
-        found, directory, file_dir = check_for_match(all_tracks, allowed_filetype, file_dirs, username)
+        found, directory, file_dir = check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title)
         if found:
             candidates.append((username, directory, file_dir))
     if not candidates:
-        album = lidarr.get_album(all_tracks[0]["albumId"])
-        logger.debug(f"No candidates found for release of {album['artist']['artistName']} - {album['title']}")
+        logger.debug(f"No candidates found for {artist_name} - {album_title}")
         return False, None
     # Sort candidates by: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
     candidates.sort(key=lambda c: (
@@ -639,39 +557,37 @@ def try_enqueue(all_tracks, results, allowed_filetype):
                 logger.info(f"Assigned to user: {username} (load now {user_load[username]})")
                 return True, downloads
             else:
-                album = lidarr.get_album(all_tracks[0]["albumId"])
                 logger.info(
                     f"Failed to enqueue download to slskd for "
-                    f"{album['artist']['artistName']} - {album['title']} from {username}, trying next candidate..."
+                    f"{artist_name} - {album_title} from {username}, trying next candidate..."
                 )
         except Exception as e:
-            album = lidarr.get_album(all_tracks[0]["albumId"])
             logger.warning(f"Exception enqueueing tracks: {e}")
             logger.info(
                 f"Exception enqueueing download to slskd for "
-                f"{album['artist']['artistName']} - {album['title']} from {username}, trying next candidate..."
+                f"{artist_name} - {album_title} from {username}, trying next candidate..."
             )
-    album = lidarr.get_album(all_tracks[0]["albumId"])
-    logger.info(f"All candidates exhausted for {album['artist']['artistName']} - {album['title']}")
+    logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     return False, None
 
 
-def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
+def try_multi_enqueue(album, results, allowed_filetype):
     """
     Multi-disk/media path. Collects all valid per-disk candidates
     and assigns each disk to the least-loaded available user.
     """
+    album_title = album["title"]
+    artist_name = album["artistName"]
+    media = album["media"]
     split_release = []
     tmp_results = copy.deepcopy(results)
-    for media in release["media"]:
-        disk = {}
-        disk["source"] = None
-        disk["tracks"] = []
-        disk["disk_no"] = media["mediumNumber"]
-        disk["disk_count"] = len(release["media"])
-        for track in all_tracks:
-            if track["mediumNumber"] == media["mediumNumber"]:
-                disk["tracks"].append(track)
+    for medium in media:
+        disk = {
+            "source": None,
+            "tracks": medium["tracks"],
+            "disk_no": medium["mediumNumber"],
+            "disk_count": len(media),
+        }
         split_release.append(disk)
     total = len(split_release)
     for disk in split_release:
@@ -683,7 +599,7 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
             if allowed_filetype not in tmp_results[username]:
                 continue
             file_dirs = results[username][allowed_filetype]
-            found, directory, file_dir = check_for_match(disk["tracks"], allowed_filetype, file_dirs, username)
+            found, directory, file_dir = check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title)
             if found:
                 disk_candidates.append((username, directory, file_dir))
         if not disk_candidates:
@@ -726,20 +642,18 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
                 user_load[username] = user_load.get(username, 0) + 1
                 enqueued += 1
             else:
-                album = lidarr.get_album(all_tracks[0]["albumId"])
                 logger.info(
                     f"Failed to enqueue download to slskd for "
-                    f"{album['artist']['artistName']} - {album['title']} from {username}"
+                    f"{artist_name} - {album_title} from {username}"
                 )
                 if len(all_downloads) > 0:
                     cancel_and_delete(all_downloads)
                 return False, None
         except Exception:
-            album = lidarr.get_album(all_tracks[0]["albumId"])
             logger.exception("Exception enqueueing tracks")
             logger.info(
                 f"Exception enqueueing download to slskd for "
-                f"{album['artist']['artistName']} - {album['title']} from {username}"
+                f"{artist_name} - {album_title} from {username}"
             )
             if len(all_downloads) > 0:
                 cancel_and_delete(all_downloads)
@@ -754,57 +668,32 @@ def try_multi_enqueue(release, all_tracks, results, allowed_filetype):
 
 def find_download(album, grab_list):
     """
-    This does the main loop over search results and user directories.
-    It has two paths it can take: one is the "single album" path,
-    the other is the multi-media path.
+    Main loop over search results and user directories. Tries the single-album
+    path first; falls back to the multi-disk path if the album has more than
+    one medium.
     """
     album_id = album["id"]
-    artist_name = album["artist"]["artistName"]
-    artist_id = album["artistId"]
     results = search_cache[album_id]
+    media = album["media"]
+    # Flatten all tracks from all media for the single-album path
+    all_tracks = [track for medium in media for track in medium["tracks"]]
     for allowed_filetype in allowed_filetypes:
         logger.info(f"Checking for Quality: {allowed_filetype}")
-        releases = lidarr.get_album(album_id)["releases"]
-        num_releases = len(releases)
-        for _ in range(0, num_releases):
-            if len(releases) == 0:
-                break
-            release = choose_release(artist_name, releases)
-            releases.remove(release)
-            release_id = release["id"]
-            all_tracks = lidarr.get_tracks(artistId=artist_id, albumId=album_id, albumReleaseId=release_id)
-            found, downloads = try_enqueue(all_tracks, results, allowed_filetype)
-            if found:
-                grab_list[album_id] = {}
-                grab_list[album_id]["files"] = downloads
-                grab_list[album_id]["filetype"] = allowed_filetype
-                grab_list[album_id]["title"] = album["title"]
-                grab_list[album_id]["artist"] = artist_name
-                grab_list[album_id]["year"] = album["releaseDate"][0:4]
-                return True
-            elif len(release["media"]) > 1:
-                found, downloads = try_multi_enqueue(release, all_tracks, results, allowed_filetype)
-                if found:
-                    grab_list[album_id] = {}
-                    grab_list[album_id]["files"] = downloads
-                    grab_list[album_id]["filetype"] = allowed_filetype
-                    grab_list[album_id]["title"] = album["title"]
-                    grab_list[album_id]["artist"] = artist_name
-                    grab_list[album_id]["year"] = album["releaseDate"][0:4]
-                    return True
-    logger.info(f"No valid match found across all releases for {album['title']} - {artist_name}")
+        found, downloads = try_enqueue(album, all_tracks, results, allowed_filetype)
+        if not found and len(media) > 1:
+            found, downloads = try_multi_enqueue(album, results, allowed_filetype)
+        if found:
+            grab_list[album_id] = {
+                "files": downloads,
+                "filetype": allowed_filetype,
+                "title": album["title"],
+                "artist": album["artistName"],
+                "year": album["releaseDate"][0:4],
+                "release_type": album.get("release_type", "Album"),
+            }
+            return True
+    logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
     return False
-
-
-def unmonitor_album_in_lidarr(album, reason_log_prefix):
-    """Unmonitors an album in Lidarr and logs the result."""
-    try:
-        album_data = lidarr.get_album(album["id"])
-        album_data["monitored"] = False
-        lidarr.upd_album(album_data)
-        logger.info(f"{reason_log_prefix}: {album['artist']['artistName']} - {album['title']}")
-    except Exception:
-        logger.exception(f"Failed to unmonitor album in Lidarr: {album['title']}")
 
 
 def search_and_queue(albums):
@@ -815,10 +704,8 @@ def search_and_queue(albums):
         if search_for_album(album):
             if not find_download(album, grab_list):
                 failed_grab.append(album)
-                unmonitor_album_in_lidarr(album, "Unmonitored in Lidarr (no match found)")
         else:
             failed_search.append(album)
-            unmonitor_album_in_lidarr(album, "Unmonitored in Lidarr (no search results)")
     return grab_list, failed_search, failed_grab
 
 
@@ -826,19 +713,13 @@ def search_and_queue(albums):
 # Import & Post-Download Processing
 # ===========================================================================
 
-def move_failed_import(src_path):
-    failed_imports_dir = os.path.join(slskd_download_dir, "failed_imports")
-    if not os.path.exists(failed_imports_dir):
-        os.makedirs(failed_imports_dir)
-    folder_name = os.path.basename(src_path)
-    target_path = os.path.join(failed_imports_dir, folder_name)
-    counter = 1
-    while os.path.exists(target_path):
-        target_path = os.path.join(failed_imports_dir, f"{folder_name}_{counter}")
-        counter += 1
-    if os.path.exists(src_path):
-        shutil.move(src_path, target_path)
-        logger.info(f"Failed import moved to: {target_path}")
+def _failed_entry_from_album_data(album_data):
+    """Build a minimal failed_grab-shaped dict (id/title/artistName) from in-flight album_data."""
+    return {
+        "id": album_data["album_id"],
+        "title": album_data["title"],
+        "artistName": album_data["artist"],
+    }
 
 
 def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab):
@@ -871,7 +752,7 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
             )
             continue
         except Exception:
-            logger.exception(f"Failed to move: {file['filename']} to temp location for import into Lidarr. Rolling back...")
+            logger.exception(f"Failed to move: {file['filename']} to staging folder. Rolling back...")
             for src, dst in reversed(moved_files_history):
                 try:
                     shutil.move(dst, src)
@@ -880,14 +761,8 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
             try:
                 os.rmdir(import_folder_fullpath)
             except OSError:
-                logger.warning(f"Could not remove temp import directory {import_folder_fullpath}")
-            try:
-                failed_grab.append(lidarr.get_album(album_data["album_id"]))
-            except Exception:
-                logger.warning(
-                    f"Could not fetch album {album_data['album_id']} from Lidarr (may have been deleted). "
-                    "Skipping failed_grab entry."
-                )
+                logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
+            failed_grab.append(_failed_entry_from_album_data(album_data))
             return rm_dirs, False
     return rm_dirs, True
 
@@ -921,79 +796,26 @@ def write_audio_tags(album_data):
             logger.exception(f"Error writing tags for: {file['import_path']}")
 
 
-def trigger_lidarr_import(album_data, failed_grab):
-    """
-    Issues a DownloadedAlbumsScan command to Lidarr and waits for completion.
-    Moves the folder to failed_imports/ if Lidarr reports a failure.
-    """
-    command = lidarr.post_command(
-        name="DownloadedAlbumsScan",
-        path=album_data["import_folder"],
-    )
-    logger.info(f"Starting Lidarr import for: {album_data['title']} ID: {command['id']}")
-    poll_start = time.time()
-    current_task = None
-    while True:
-        try:
-            current_task = lidarr.get_command(command["id"])
-        except Exception:
-            logger.warning(f"Error polling Lidarr command {command['id']}, will retry...")
-            time.sleep(2)
-            continue
-        if current_task["status"] in ("completed", "failed"):
-            break
-        if (time.time() - poll_start) > 300:
-            logger.error(
-                f"Timed out waiting for Lidarr import command {command['id']} after 300s. "
-                "The import folder may need manual attention."
-            )
-            return
-        time.sleep(2)
-    try:
-        logger.info(f"{current_task['commandName']} {current_task['message']} from: {current_task['body']['path']}")
-        if "Failed" in current_task["message"]:
-            move_failed_import(current_task["body"]["path"])
-            try:
-                failed_grab.append(lidarr.get_album(album_data["album_id"]))
-            except Exception:
-                logger.warning(
-                    f"Could not fetch album {album_data['album_id']} from Lidarr (may have been deleted). "
-                    "Skipping failed_grab entry."
-                )
-    except Exception:
-        logger.exception("Error printing lidarr task message")
-        logger.error(current_task)
-
-
 def process_completed_album(album_data, failed_grab):
-    import_folder_name = sanitize_folder_name(album_data["artist"] + " - " + album_data["title"] + " (" + album_data["year"] + ")")
+    release_type = album_data.get("release_type", "Album")
+    folder_name = album_data["artist"] + " - " + album_data["title"] + " (" + album_data["year"] + ")"
+    if release_type and release_type != "Album":
+        folder_name += f" [{release_type}]"
+    import_folder_name = sanitize_folder_name(folder_name)
     import_folder_fullpath = os.path.join(slskd_download_dir, import_folder_name)
-    lidarr_import_fullpath = os.path.join(lidarr_download_dir, import_folder_name)
-    album_data["import_folder"] = lidarr_import_fullpath
+    album_data["import_folder"] = import_folder_fullpath
     if not os.path.exists(import_folder_fullpath):
         os.mkdir(import_folder_fullpath)
     rm_dirs, move_ok = move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     if not move_ok:
         return
     cleanup_source_dirs(rm_dirs, import_folder_fullpath)
-    logger.info(f"Attempting Lidarr import of {album_data['artist']} - {album_data['title']}")
     write_audio_tags(album_data)
-    # Unmonitor before import so Lidarr won't re-queue it regardless of
-    # whether the scan succeeds, fails, or partially imports.
-    # beets (or manual intervention) can fix it from failed_imports/.
-    try:
-        album_lidarr_data = lidarr.get_album(album_data["album_id"])
-        album_lidarr_data["monitored"] = False
-        lidarr.upd_album(album_lidarr_data)
-        logger.info(
-            f"Unmonitored in Lidarr before import: "
-            f"{album_data['artist']} - {album_data['title']}"
-        )
-    except Exception:
-        logger.exception(
-            f"Failed to unmonitor album before import: {album_data['title']}"
-        )
-    trigger_lidarr_import(album_data, failed_grab)
+    logger.info(
+        f"Staged for import: {album_data['artist']} - {album_data['title']} "
+        f"({release_type}) at {import_folder_fullpath}"
+    )
+    delete_from_wanted(album_data["album_id"])
 
 
 # ===========================================================================
@@ -1073,15 +895,13 @@ def monitor_downloads(grab_list, failed_grab):
     def delete_album(reason):
         cancel_and_delete(grab_list[album_id]["files"])
         logger.info(f"{reason} Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
-        del grab_list[album_id]
-        try:
-            failed_grab.append(lidarr.get_album(album_id))
-        except Exception:
-            logger.warning(
-                f"Could not fetch album {album_id} from Lidarr (may have been deleted). "
-                "Skipping failed_grab entry."
-            )
+        failed_grab.append({
+            "id": album_id,
+            "title": grab_list[album_id]["title"],
+            "artistName": grab_list[album_id]["artist"],
+        })
         with grab_list_save_lock:
+            del grab_list[album_id]
             save_grab_list(grab_list_file_path, grab_list)
 
     def handle_cancelled_or_aborted(file, problems):
@@ -1197,6 +1017,8 @@ def monitor_downloads(grab_list, failed_grab):
                     album_data = grab_list[album_id]
                     album_data["album_id"] = album_id
                     logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
+                    with grab_list_save_lock:
+                        del grab_list[album_id]
                     t = threading.Thread(
                         target=threaded_import,
                         args=(album_data,),
@@ -1204,7 +1026,6 @@ def monitor_downloads(grab_list, failed_grab):
                     )
                     t.start()
                     import_threads.append(t)
-                    del grab_list[album_id]
         # Exit once no album is actively downloading.
         # not_started and stalled albums that survived are already persisted
         # to grab_list.json and will be resumed on the next run.
@@ -1241,7 +1062,11 @@ def grab_most_wanted(albums):
     Perform coarse search -> check search results for a match -> enqueue download.
     After that has happened for all downloads it shifts to monitoring:
     Monitor download, perform retries and/or requeues.
-    When all completed, call Lidarr to import.
+    When all completed, files are staged in slskd_download_dir for an external
+    importer (e.g. beets) to pick up.
+    Successful albums are deleted from discogsr's wanted list at staging time.
+    Failed albums are deleted from discogsr only when remove_wanted_on_failure
+    is set AND (denylist disabled OR the album has hit max_search_failures).
     """
     grab_list, failed_search, failed_grab = search_and_queue(albums)
     log_grab_summary(grab_list, failed_grab)
@@ -1253,9 +1078,41 @@ def grab_most_wanted(albums):
     if enable_search_denylist:
         update_denylist_from_results(all_failed, grab_list)
     if remove_wanted_on_failure and len(all_failed) > 0:
-        write_failure_list(all_failed)
-        unmonitor_all_failed_in_lidarr(all_failed)
+        purge_failed_from_wanted(all_failed)
     return len(failed_search) + len(failed_grab)
+
+
+def purge_failed_from_wanted(all_failed):
+    """
+    Deletes failed albums from discogsr's wanted list. If the denylist is
+    enabled, only deletes albums that have now hit max_search_failures —
+    a single transient failure won't permanently drop an album.
+    Writes a record of every DELETE'd album to failure_list.txt.
+    """
+    if enable_search_denylist:
+        denylist = load_search_denylist(denylist_file_path)
+        to_delete = [
+            album for album in all_failed
+            if is_search_denylisted(denylist, album["id"], max_search_failures)
+        ]
+        if len(to_delete) < len(all_failed):
+            logger.info(
+                f"{len(all_failed) - len(to_delete)} failure(s) below max_search_failures "
+                f"threshold — leaving in discogsr wanted list for retry"
+            )
+    else:
+        to_delete = all_failed
+    if not to_delete:
+        return
+    deleted = []
+    for album in to_delete:
+        if delete_from_wanted(album["id"]):
+            deleted.append(album)
+    if deleted:
+        with open(failure_file_path, "w") as f:
+            for album in deleted:
+                f.write(f"{album['artistName']} - {album['title']}\n")
+        logger.info(f"Removed {len(deleted)} failed album(s) from discogsr wanted list; record written to {failure_file_path}")
 
 
 def log_grab_summary(grab_list, failed_grab):
@@ -1266,7 +1123,7 @@ def log_grab_summary(grab_list, failed_grab):
         logger.info(f"Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
     logger.info(f"Failed to find in search: {len(failed_grab)}")
     for album in failed_grab:
-        logger.info(f"Album: {album['title']} Artist: {album['artist']['artistName']}")
+        logger.info(f"Album: {album['title']} Artist: {album['artistName']}")
 
 
 def deduplicate_failed_grab(failed_grab):
@@ -1285,9 +1142,9 @@ def deduplicate_failed_grab(failed_grab):
 def log_failures(failed_search, failed_grab):
     """Logs all search and download failures."""
     for album in failed_search:
-        logger.info(f"Search failed for Album: {album['title']} - Artist: {album['artist']['artistName']}")
+        logger.info(f"Search failed for Album: {album['title']} - Artist: {album['artistName']}")
     for album in failed_grab:
-        logger.info(f"Download failed for Album: {album['title']} - Artist: {album['artist']['artistName']}")
+        logger.info(f"Download failed for Album: {album['title']} - Artist: {album['artistName']}")
 
 
 def update_denylist_from_results(all_failed, grab_list):
@@ -1300,137 +1157,51 @@ def update_denylist_from_results(all_failed, grab_list):
     save_search_denylist(denylist_file_path, denylist)
 
 
-def write_failure_list(all_failed):
-    """Writes a plain-text failure list to disk."""
-    with open(failure_file_path, "w") as f:
-        for album in all_failed:
-            f.write(f"{album['artist']['artistName']} - {album['title']}\n")
-
-
-def unmonitor_all_failed_in_lidarr(all_failed):
-    """
-    Unmonitors all failed albums in Lidarr.
-    Acts as a safety net for download failures that slipped through earlier unmonitor calls.
-    """
-    for album in all_failed:
-        try:
-            album_data = lidarr.get_album(album["id"])
-            album_data["monitored"] = False
-            lidarr.upd_album(album_data)
-            logger.info(f"Unmonitored in Lidarr: {album['artist']['artistName']} - {album['title']}")
-        except Exception:
-            logger.exception(f"Failed to unmonitor album in Lidarr: {album['title']}")
-
-
 # ===========================================================================
-# Lidarr Queue & Records
+# Discogsr Wanted Records
 # ===========================================================================
 
-def get_current_page(path: str, default_page=1) -> int:
-    if os.path.exists(path):
-        with open(path, "r") as file:
-            page_string = file.read().strip()
-            if page_string:
-                return int(page_string)
-            else:
-                with open(path, "w") as file:
-                    file.write(str(default_page))
-                return default_page
-    else:
-        with open(path, "w") as file:
-            file.write(str(default_page))
-        return default_page
-
-
-def update_current_page(path: str, page: str) -> None:
-    with open(path, "w") as file:
-        file.write(page)
-
-
-def get_records(missing: bool) -> list:
+def delete_from_wanted(album_id):
+    """
+    Removes an album from discogsr's wanted list. Never raises — a discogsr
+    blip should not crash the run. Returns True on success, False otherwise.
+    """
+    url = discogsr_host_url.rstrip("/") + f"/albums/{album_id}/wanted"
     try:
-        wanted = lidarr.get_wanted(
-            page_size=page_size,
-            sort_dir="ascending",
-            sort_key="albums.title",
-            missing=missing,
-        )
-    except (ConnectionError, requests.exceptions.ConnectionError) as ex:
-        logger.error(f"An error occurred when attempting to get records: {ex}")
+        response = requests.delete(url, timeout=10)
+        response.raise_for_status()
+        logger.info(f"Removed album {album_id} from discogsr wanted list")
+        return True
+    except requests.exceptions.RequestException as ex:
+        logger.warning(f"Failed to remove album {album_id} from discogsr wanted list: {ex}")
+        return False
+
+
+def get_records() -> list:
+    """
+    Fetches the full wanted list from discogsr. The endpoint returns the
+    entire list in a single JSON response with no pagination; if max_albums_per_run
+    is configured we truncate the result locally.
+    """
+    url = discogsr_host_url.rstrip("/") + "/wanted"
+    try:
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        records = response.json()
+    except requests.exceptions.RequestException as ex:
+        logger.error(f"Failed to fetch wanted records from discogsr at {url}: {ex}")
         return []
-    total_wanted = wanted["totalRecords"]
-    wanted_records = []
-    if search_type == "all":
-        page = 1
-        while len(wanted_records) < total_wanted:
-            try:
-                wanted = lidarr.get_wanted(
-                    page=page,
-                    page_size=page_size,
-                    sort_dir="ascending",
-                    sort_key="albums.title",
-                    missing=missing,
-                )
-            except ConnectionError as ex:
-                logger.error(f"Failed to grab record: {ex}")
-            wanted_records.extend(wanted["records"])
-            page += 1
-    elif search_type == "incrementing_page":
-        page = get_current_page(current_page_file_path)
-        try:
-            wanted_records = lidarr.get_wanted(
-                page=page,
-                page_size=page_size,
-                sort_dir="ascending",
-                sort_key="albums.title",
-                missing=missing,
-            )["records"]
-        except ConnectionError as ex:
-            logger.error(f"Failed to grab record: {ex}")
-        page = 1 if page >= math.ceil(total_wanted / page_size) else page + 1
-        update_current_page(current_page_file_path, str(page))
-    elif search_type == "first_page":
-        wanted_records = wanted["records"]
-    else:
-        if os.path.exists(lock_file_path) and not is_docker():
-            os.remove(lock_file_path)
-        raise ValueError(f"[Search Settings] - {search_type = } is not valid")
-    try:
-        queued_records = lidarr.get_queue(sort_dir="ascending", sort_key="albums.title")
-        total_queued = queued_records["totalRecords"]
-        current_queue = queued_records["records"]
-        if queued_records["pageSize"] < total_queued:
-            page = 2
-            while len(current_queue) < total_queued:
-                try:
-                    next_page = lidarr.get_queue(page=page, sort_key="albums.title", sort_dir="ascending")
-                except ConnectionError as ex:
-                    logger.error(f"Failed to get queue details: {ex}")
-                    break
-                current_queue.extend(next_page["records"])
-                page += 1
-        queued_album_ids = []
-        for record in current_queue:
-            if "albumId" in record:
-                queued_album_ids.append(record["albumId"])
-            else:
-                logger.warning(f"Dropping entry due to missing key in keylist: [{record.keys()}]")
-        wanted_records_not_queued = []
-        for record in wanted_records:
-            for release in record["releases"]:
-                if release["albumId"] in queued_album_ids:
-                    logger.info(f"Skipping record '{record['title']}' because it's already in download queue")
-                    break
-            else:
-                wanted_records_not_queued.append(record)
-        if len(wanted_records_not_queued) > 0:
-            wanted_records = wanted_records_not_queued
-        else:
-            logger.info("No records wanted that aren't already queued")
-            wanted_records = []
-    except ConnectionError as ex:
-        logger.error(f"Failed to get queue details so not filtering based on queue: {ex}")
-    return wanted_records
+    except ValueError as ex:
+        logger.error(f"Discogsr returned invalid JSON from {url}: {ex}")
+        return []
+    if not isinstance(records, list):
+        logger.error(f"Discogsr returned unexpected payload type {type(records).__name__}; expected list")
+        return []
+    logger.info(f"Fetched {len(records)} wanted record(s) from discogsr")
+    if max_albums_per_run > 0 and len(records) > max_albums_per_run:
+        logger.info(f"Truncating to first {max_albums_per_run} record(s) per max_albums_per_run setting")
+        records = records[:max_albums_per_run]
+    return records
 
 
 # ===========================================================================
@@ -1588,9 +1359,20 @@ def is_docker():
 
 
 def slskd_version_check(version, target="0.22.2"):
-    version_tuple = tuple(map(int, version.split(".")[:3]))
-    target_tuple = tuple(map(int, target.split(".")[:3]))
-    return version_tuple > target_tuple
+    def parse(v):
+        parts = []
+        for component in v.split(".")[:3]:
+            # Strip anything non-numeric (handles "0.22.2-rc1", "0.22.2+build", etc.)
+            digits = re.match(r"\d+", component)
+            parts.append(int(digits.group()) if digits else 0)
+        # Pad to 3 components in case of short versions like "0.22"
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts)
+    try:
+        return parse(version) > parse(target)
+    except Exception:
+        return False
 
 
 def setup_logging(config):
@@ -1609,7 +1391,7 @@ def setup_logging(config):
 def parse_args():
     """Parse and return command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="""Soularr reads all of your "wanted" albums/artists from Lidarr and downloads them using Slskd"""
+        description="""Soularr reads all of your "wanted" albums from discogsr and downloads them using Slskd"""
     )
     default_data_directory = os.getcwd()
     if is_docker():
@@ -1642,12 +1424,11 @@ def parse_args():
 
 def setup_file_paths(args):
     """Set all global file path variables derived from the parsed args."""
-    global lock_file_path, config_file_path, failure_file_path, current_page_file_path
+    global lock_file_path, config_file_path, failure_file_path
     global denylist_file_path, rejected_users_path, folder_cache_path, grab_list_file_path
     lock_file_path = os.path.join(args.var_dir, ".soularr.lock")
     config_file_path = os.path.join(args.config_dir, "config.ini")
     failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
-    current_page_file_path = os.path.join(args.var_dir, ".current_page.txt")
     denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
     rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
     folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
@@ -1681,24 +1462,22 @@ def load_and_validate_config():
 
 def load_settings(cfg):
     """Read all user-facing settings from the config into global variables."""
-    global slskd_api_key, lidarr_api_key, lidarr_download_dir, slskd_download_dir
-    global lidarr_host_url, slskd_host_url, stalled_speed_threshold, stalled_speed_polls
+    global slskd_api_key, slskd_download_dir
+    global slskd_host_url, discogsr_host_url
+    global stalled_speed_threshold, stalled_speed_polls
     global delete_searches, slskd_url_base, ignored_users, max_user_rejections
-    global search_blacklist, search_type, search_source, download_filtering
-    global use_extension_whitelist, extensions_whitelist, search_sources
-    global minimum_match_ratio, page_size, remove_wanted_on_failure
-    global enable_search_denylist, max_search_failures, use_most_common_tracknum
-    global allow_multi_disc, accepted_countries, skip_region_check
-    global accepted_formats, allowed_filetypes, config
+    global search_blacklist, download_filtering
+    global use_extension_whitelist, extensions_whitelist
+    global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
+    global enable_search_denylist, max_search_failures
+    global allowed_filetypes, config
 
     config = cfg
 
     slskd_api_key = cfg["Slskd"]["api_key"]
-    lidarr_api_key = cfg["Lidarr"]["api_key"]
-    lidarr_download_dir = cfg["Lidarr"]["download_dir"]
     slskd_download_dir = cfg["Slskd"]["download_dir"]
-    lidarr_host_url = cfg["Lidarr"]["host_url"]
     slskd_host_url = cfg["Slskd"]["host_url"]
+    discogsr_host_url = cfg["Discogsr"]["host_url"]
     # Minimum averageSpeed (bytes/sec) a file must maintain to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.
     stalled_speed_threshold = cfg.getint("Slskd", "stalled_speed_threshold", fallback=100)
@@ -1717,25 +1496,16 @@ def load_settings(cfg):
 
     max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
     search_blacklist = [w.strip() for w in cfg.get("Search Settings", "search_blacklist", fallback="").split(",") if w.strip()]
-    search_type = cfg.get("Search Settings", "search_type", fallback="first_page").lower().strip()
-    search_source = cfg.get("Search Settings", "search_source", fallback="missing").lower().strip()
     download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
     use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
     extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
-    search_sources = [search_source] if search_source != "all" else ["missing", "cutoff_unmet"]
     minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
-    page_size = cfg.getint("Search Settings", "number_of_albums_to_grab", fallback=10)
+    # Cap on how many wanted records we'll process per run (0 = unlimited).
+    # Discogsr returns the full list in one response, so this just caps locally.
+    max_albums_per_run = cfg.getint("Search Settings", "max_albums_per_run", fallback=0)
     remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)
-    use_most_common_tracknum = cfg.getboolean("Release Settings", "use_most_common_tracknum", fallback=True)
-    allow_multi_disc = cfg.getboolean("Release Settings", "allow_multi_disc", fallback=True)
-
-    default_accepted_countries = "Europe,Japan,United Kingdom,United States,[Worldwide],Australia,Canada"
-    default_accepted_formats = "CD,Digital Media,Vinyl"
-    accepted_countries = cfg.get("Release Settings", "accepted_countries", fallback=default_accepted_countries).split(",")
-    skip_region_check = cfg.getboolean("Release Settings", "skip_region_check", fallback=False)
-    accepted_formats = cfg.get("Release Settings", "accepted_formats", fallback=default_accepted_formats).split(",")
 
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
     allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
@@ -1755,10 +1525,9 @@ def initialize_runtime_state(cfg):
 
 
 def initialize_api_clients():
-    """Instantiate and assign the global Lidarr and SLSKD API client objects."""
-    global slskd, lidarr
+    """Instantiate and assign the global SLSKD API client object."""
+    global slskd
     slskd = slskd_api.SlskdClient(host=slskd_host_url, api_key=slskd_api_key, url_base=slskd_url_base)
-    lidarr = LidarrAPI(lidarr_host_url, lidarr_api_key)
 
 
 def resume_in_progress_downloads():
@@ -1774,25 +1543,11 @@ def resume_in_progress_downloads():
     monitor_downloads(persisted_grab_list, resume_failed)
     if os.path.exists(grab_list_file_path):
         os.remove(grab_list_file_path)
-    if remove_wanted_on_failure and resume_failed:
-        for album in resume_failed:
-            try:
-                album_data = lidarr.get_album(album["id"])
-                album_data["monitored"] = False
-                lidarr.upd_album(album_data)
-                logger.info(f"Unmonitored resumed failure in Lidarr: {album['artist']['artistName']} - {album['title']}")
-            except Exception:
-                logger.exception(f"Failed to unmonitor resumed album: {album['title']}")
 
 
 def collect_wanted_records():
-    """Fetch all wanted records from every configured search source and return them."""
-    wanted_records = []
-    for source in search_sources:
-        logger.debug(f"Getting records from {source}")
-        missing = source == "missing"
-        wanted_records.extend(get_records(missing))
-    return wanted_records
+    """Fetch the wanted records from discogsr."""
+    return get_records()
 
 
 def run_grab_cycle(wanted_records):
@@ -1845,12 +1600,7 @@ def main():
 
         resume_in_progress_downloads()
 
-        try:
-            wanted_records = collect_wanted_records()
-        except ValueError as ex:
-            logger.error(f"An error occurred: {ex}")
-            logger.error("Exiting...")
-            sys.exit(0)
+        wanted_records = collect_wanted_records()
 
         if len(wanted_records) > 0:
             try:
@@ -1873,3 +1623,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
