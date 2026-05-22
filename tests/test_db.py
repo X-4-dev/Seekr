@@ -1,0 +1,341 @@
+"""Smoke tests for db.Database — schema bring-up, artist/album CRUD,
+ownership + monitor-mode interaction, and the recent get_artists(q=…)
+SQL filter. Uses a temp-file SQLite database (not :memory:) because
+the thread-local connection cache opens its own connection per thread
+and :memory: instances aren't shared across connections."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from db import VALID_RELEASE_TYPES, Database
+
+
+def _album_record(
+    title: str,
+    year: int | None = 2000,
+    *,
+    release_type: str = "Album",
+    source: str = "discogs",
+    source_priority: int = 0,
+    discogs_master_id: int | None = None,
+    mb_release_group_id: str | None = None,
+    deezer_album_id: int | None = None,
+    thumb: str | None = None,
+) -> dict:
+    """Build an upsert_albums payload row with all required keys."""
+    return {
+        "title": title,
+        "year": year,
+        "thumb": thumb,
+        "release_type": release_type,
+        "source": source,
+        "source_priority": source_priority,
+        "discogs_master_id": discogs_master_id,
+        "mb_release_group_id": mb_release_group_id,
+        "deezer_album_id": deezer_album_id,
+    }
+
+
+class _DBFixture(unittest.TestCase):
+    """Base class that gives each test a fresh on-disk database."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "test.db"
+        self.db = Database(str(self.db_path))
+        self.db.init()
+
+    def tearDown(self):
+        # Close the cached connection so Windows can delete the file +
+        # WAL sidecars when the TemporaryDirectory cleans up.
+        self.db.close()
+        self._tmp.cleanup()
+
+
+class InitTest(_DBFixture):
+    def test_init_creates_tables(self):
+        with self.db._ro() as conn:
+            tables = {
+                r["name"] for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        self.assertIn("artists", tables)
+        self.assertIn("albums", tables)
+        self.assertIn("tracks", tables)
+        self.assertIn("schema_migrations", tables)
+
+    def test_init_is_idempotent(self):
+        # Re-running init() must not re-apply migrations.
+        self.db.init()
+        with self.db._ro() as conn:
+            applied = conn.execute(
+                "SELECT COUNT(*) AS n FROM schema_migrations"
+            ).fetchone()["n"]
+        self.assertGreaterEqual(applied, 2)  # 001 + 002
+
+
+class AddArtistTest(_DBFixture):
+    def test_first_insert_returns_created_true(self):
+        aid, created = self.db.add_artist(
+            source="discogs", source_artist_id="123", name="Test Artist",
+        )
+        self.assertTrue(created)
+        self.assertIsInstance(aid, int)
+
+    def test_duplicate_source_pair_returns_created_false(self):
+        aid1, _ = self.db.add_artist(
+            source="discogs", source_artist_id="123", name="Test Artist",
+        )
+        aid2, created = self.db.add_artist(
+            source="discogs", source_artist_id="123", name="Test Artist",
+        )
+        self.assertEqual(aid1, aid2)
+        self.assertFalse(created)
+
+    def test_cross_ref_collision_returns_existing_id(self):
+        # First row anchored on Discogs; second tries to anchor on MB
+        # but supplies the same discogs_id cross-reference. The UNIQUE
+        # partial index on discogs_id triggers the IntegrityError path
+        # in add_artist, which falls back to a cross-ref lookup.
+        aid1, _ = self.db.add_artist(
+            source="discogs", source_artist_id="123",
+            name="Test Artist", discogs_id=123,
+        )
+        aid2, created = self.db.add_artist(
+            source="musicbrainz",
+            source_artist_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            name="Test Artist (MB)", discogs_id=123,
+        )
+        self.assertEqual(aid1, aid2)
+        self.assertFalse(created)
+
+    def test_invalid_source_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.add_artist(
+                source="invalid", source_artist_id="1", name="X",
+            )
+
+    def test_invalid_monitor_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.add_artist(
+                source="discogs", source_artist_id="1",
+                name="X", monitor_mode="invalid",
+            )
+
+    def test_empty_source_artist_id_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.add_artist(
+                source="discogs", source_artist_id="", name="X",
+            )
+
+
+class FindByCrossRefTest(_DBFixture):
+    def test_finds_by_each_cross_ref(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="123", name="Test",
+            discogs_id=123,
+            mb_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            deezer_id=456,
+        )
+        for kwargs in (
+            {"discogs_id": 123},
+            {"mb_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+            {"deezer_id": 456},
+        ):
+            with self.subTest(kwargs=kwargs):
+                row = self.db.find_artist_by_any_cross_ref(**kwargs)
+                self.assertIsNotNone(row)
+                self.assertEqual(row["id"], aid)
+
+    def test_no_cross_refs_returns_none(self):
+        self.assertIsNone(self.db.find_artist_by_any_cross_ref())
+
+    def test_unknown_cross_ref_returns_none(self):
+        self.assertIsNone(
+            self.db.find_artist_by_any_cross_ref(discogs_id=99999)
+        )
+
+
+class UpsertAlbumsTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="123", name="Test Artist",
+        )
+
+    def test_insert_then_dedup_by_normalized_title(self):
+        self.db.upsert_albums(self.aid, [
+            _album_record("Dummy", 1994, source="discogs", source_priority=0),
+        ])
+        # Same album, different title casing/punctuation, lower-priority source.
+        self.db.upsert_albums(self.aid, [
+            _album_record(
+                "DUMMY!", 1994,
+                source="musicbrainz", source_priority=1,
+                mb_release_group_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            ),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        # source_priority=0 (discogs) wins over =1 (mb) for the title.
+        self.assertEqual(albums[0]["title"], "Dummy")
+        # mb_release_group_id is COALESCEd in from the second pass.
+        self.assertEqual(
+            albums[0]["mb_release_group_id"],
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        )
+
+    def test_year_validation_drops_non_numeric(self):
+        # The hardening from PR1 #7: a non-numeric `year` must drop
+        # cleanly rather than abort the whole batch.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Good", 1994),
+            _album_record("Bad", "not-a-year"),  # type: ignore[arg-type]
+        ])
+        albums = {a["title"]: a for a in self.db.get_albums_for_artist(self.aid)}
+        self.assertEqual(albums["Good"]["year"], 1994)
+        self.assertIsNone(albums["Bad"]["year"])
+
+    def test_year_validation_drops_out_of_range(self):
+        self.db.upsert_albums(self.aid, [
+            _album_record("Old", 1800),
+            _album_record("Future", 9999),
+            _album_record("Normal", 2000),
+        ])
+        years = {a["title"]: a["year"] for a in self.db.get_albums_for_artist(self.aid)}
+        self.assertIsNone(years["Old"])
+        self.assertIsNone(years["Future"])
+        self.assertEqual(years["Normal"], 2000)
+
+    def test_unknown_release_type_dropped(self):
+        # The album with the bogus type is skipped; the valid one lands.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Bogus", release_type="NotARealType"),
+            _album_record("Real", release_type="Album"),
+        ])
+        titles = {a["title"] for a in self.db.get_albums_for_artist(self.aid)}
+        self.assertEqual(titles, {"Real"})
+
+    def test_musicbrainz_wins_release_type_override(self):
+        # MB wins on release_type regardless of source_priority.
+        self.db.upsert_albums(self.aid, [
+            _album_record(
+                "X", 2000, release_type="Album",
+                source="discogs", source_priority=0,
+            ),
+        ])
+        self.db.upsert_albums(self.aid, [
+            _album_record(
+                "X", 2000, release_type="Compilation",
+                source="musicbrainz", source_priority=1,
+            ),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["release_type"], "Compilation")
+
+
+class OwnershipAndMonitorTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Test", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("First", 2000),
+            _album_record("Second", 2001),
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.first_id = next(r["id"] for r in rows if r["title"] == "First")
+        self.second_id = next(r["id"] for r in rows if r["title"] == "Second")
+
+    def test_set_owned_true_clears_monitored_and_locks_override(self):
+        self.db.set_owned(self.first_id, True)
+        row = self.db.get_album(self.first_id)
+        self.assertEqual(row["owned"], 1)
+        self.assertEqual(row["monitored"], 0)
+        self.assertEqual(row["monitor_override"], 1)
+
+    def test_set_owned_false_restores_monitored_for_all_mode(self):
+        self.db.set_owned(self.first_id, True)
+        self.db.set_owned(self.first_id, False)
+        row = self.db.get_album(self.first_id)
+        self.assertEqual(row["owned"], 0)
+        # monitor_mode='all' on the artist -> monitored restored.
+        self.assertEqual(row["monitored"], 1)
+        self.assertEqual(row["monitor_override"], 0)
+
+    def test_monitor_mode_flip_skips_overridden_rows(self):
+        # Lock the second album as owned, then flip mode to 'none'.
+        # The locked row must NOT change; the unlocked row must.
+        self.db.set_owned(self.second_id, True)
+        ok = self.db.set_monitor_mode(self.aid, "none")
+        self.assertTrue(ok)
+
+        first = self.db.get_album(self.first_id)
+        second = self.db.get_album(self.second_id)
+        self.assertEqual(first["monitored"], 0)         # got flipped
+        self.assertEqual(first["monitor_override"], 0)
+        self.assertEqual(second["monitored"], 0)        # already off
+        self.assertEqual(second["monitor_override"], 1)  # still locked
+
+    def test_monitor_mode_flip_to_all_re_monitors(self):
+        # Start mode=all (the setUp default), flip to none, then back to all.
+        self.db.set_monitor_mode(self.aid, "none")
+        self.db.set_monitor_mode(self.aid, "all")
+        for aid in (self.first_id, self.second_id):
+            row = self.db.get_album(aid)
+            self.assertEqual(row["monitored"], 1)
+
+    def test_set_monitor_mode_missing_artist_returns_false(self):
+        self.assertFalse(self.db.set_monitor_mode(999_999, "none"))
+
+
+class GetArtistsFilterTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        for sid, name in (
+            ("1", "Portishead"),
+            ("2", "Massive Attack"),
+            ("3", "Tricky"),
+            ("4", "Björk"),
+        ):
+            self.db.add_artist(source="discogs", source_artist_id=sid, name=name)
+
+    def test_no_filter_returns_all_sorted(self):
+        artists = self.db.get_artists()
+        self.assertEqual([a["name"] for a in artists],
+                         ["Björk", "Massive Attack", "Portishead", "Tricky"])
+
+    def test_filter_case_insensitive_substring(self):
+        artists = self.db.get_artists(q="ATTACK")
+        self.assertEqual(len(artists), 1)
+        self.assertEqual(artists[0]["name"], "Massive Attack")
+
+    def test_filter_no_match(self):
+        self.assertEqual(self.db.get_artists(q="nonexistent"), [])
+
+    def test_filter_escapes_like_wildcards(self):
+        # A literal '%' in the query must NOT act as a wildcard.
+        self.assertEqual(self.db.get_artists(q="%"), [])
+        # A literal '_' in the query must also be inert.
+        self.assertEqual(self.db.get_artists(q="_"), [])
+
+
+class ReleaseTypeVocabTest(unittest.TestCase):
+    """Sanity check that the Python-side vocab matches what the README
+    documents — these are referenced from sources/*.py classifiers."""
+
+    def test_expected_types_present(self):
+        for t in ("Album", "EP", "Single", "Compilation", "Live",
+                  "Soundtrack", "Remix", "Mixtape", "Demo", "Other"):
+            self.assertIn(t, VALID_RELEASE_TYPES)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,108 @@
+"""Smoke tests for matching.py — normalize_title, find_matching_album,
+YEAR_DIR_RE. These are the pure-function backbone of every importer's
+"is this album in our DB?" decision, so a regression here silently
+breaks ownership matching across the entire app."""
+
+from __future__ import annotations
+
+import unittest
+
+from matching import YEAR_DIR_RE, find_matching_album, normalize_title
+
+
+class NormalizeTitleTest(unittest.TestCase):
+    def test_ligature_folding(self):
+        self.assertEqual(normalize_title("Mötley Crüe"), "motley crue")
+        self.assertEqual(normalize_title("Ágætis byrjun"), "agaetis byrjun")
+        self.assertEqual(normalize_title("Sigur Rós"), "sigur ros")
+        self.assertEqual(normalize_title("Björk"), "bjork")
+
+    def test_underscore_stripping(self):
+        # Filesystem-sanitized "4:00 AM" lands on disk as "4_00 AM";
+        # both must normalize to the same canonical form.
+        self.assertEqual(normalize_title("4:00 AM"), normalize_title("4_00 AM"))
+        self.assertEqual(normalize_title("4:00 AM"), "400 am")
+
+    def test_punctuation_drop(self):
+        self.assertEqual(normalize_title("Hello, World!"), "hello world")
+        self.assertEqual(normalize_title("OK Computer"), "ok computer")
+
+    def test_whitespace_collapse(self):
+        self.assertEqual(normalize_title("foo   bar"), "foo bar")
+        self.assertEqual(
+            normalize_title("  leading and trailing  "),
+            "leading and trailing",
+        )
+
+    def test_casefold(self):
+        self.assertEqual(
+            normalize_title("PORTISHEAD"),
+            normalize_title("Portishead"),
+        )
+
+
+class FindMatchingAlbumTest(unittest.TestCase):
+    def test_exact_with_year_in_tolerance_wins(self):
+        candidates = [
+            {"title": "Dummy", "year": 1994},
+            {"title": "Dummy (Deluxe)", "year": 2008},
+        ]
+        m = find_matching_album("Dummy", 1994, candidates)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["year"], 1994)
+
+    def test_year_within_tolerance(self):
+        # ±1 year tolerance (reissue drift).
+        candidates = [{"title": "Dummy", "year": 1995}]
+        m = find_matching_album("Dummy", 1994, candidates)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["year"], 1995)
+
+    def test_exact_title_falls_through_year_mismatch(self):
+        candidates = [{"title": "Dummy", "year": 2008}]  # 14yr drift
+        m = find_matching_album("Dummy", 1994, candidates)
+        self.assertIsNotNone(m)  # still matches on title alone
+
+    def test_substring_fallback_picks_shortest(self):
+        candidates = [
+            {"title": "Dummy (Special Edition Bonus Disc)", "year": 2008},
+            {"title": "Dummy (Reissue)", "year": 2008},
+        ]
+        m = find_matching_album("Dummy", 1994, candidates)
+        self.assertEqual(m["title"], "Dummy (Reissue)")
+
+    def test_no_match_returns_none(self):
+        self.assertIsNone(
+            find_matching_album("Unrelated", None, [{"title": "Foo"}])
+        )
+
+    def test_empty_candidates(self):
+        self.assertIsNone(find_matching_album("Anything", 2000, []))
+
+    def test_accent_insensitive_match(self):
+        candidates = [{"title": "Cafe Tacuba", "year": 1992}]
+        m = find_matching_album("Café Tacuba", 1992, candidates)
+        self.assertIsNotNone(m)
+
+
+class YearDirRegexTest(unittest.TestCase):
+    def test_with_year(self):
+        m = YEAR_DIR_RE.match("Dummy (1994)")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "Dummy")
+        self.assertEqual(m.group(2), "1994")
+
+    def test_with_trailing_whitespace(self):
+        m = YEAR_DIR_RE.match("Dummy (1994)  ")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "Dummy")
+
+    def test_without_year(self):
+        self.assertIsNone(YEAR_DIR_RE.match("Just a Title"))
+
+    def test_non_four_digit_year_rejected(self):
+        self.assertIsNone(YEAR_DIR_RE.match("Dummy (94)"))
+
+
+if __name__ == "__main__":
+    unittest.main()

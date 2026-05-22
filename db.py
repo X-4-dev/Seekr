@@ -86,6 +86,19 @@ class Database:
     def init(self) -> None:
         migrations.run(self._connect())
 
+    def close(self) -> None:
+        """Close the calling thread's cached connection if one is open.
+
+        Safe to call repeatedly. Other threads' cached connections are
+        untouched; they'll be released when those threads exit. Mainly
+        useful for tests that need to delete the underlying DB file —
+        on Windows the file can't be removed while a handle is open.
+        """
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._tls.conn = None
+
     # ------------------------------------------------------------------
     # Artists
     # ------------------------------------------------------------------

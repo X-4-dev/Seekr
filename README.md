@@ -785,6 +785,18 @@ pip install -r requirements-cli.txt
 
 `requests` alone is enough for the everyday commands (`add`, `sync`, `want`, `scan`, etc.); `mutagen` and `tqdm` are lazy-imported the first time `seekr import-collection` runs, and the CLI prints a clear `pip install` hint if they're missing.
 
+### Running the smoke tests
+
+The project ships a small stdlib `unittest` suite covering the pure helpers (title normalisation, album matching, duration parsing, Spotify URL parsing), the `Database` schema + ownership/monitor-mode interactions, and the CLI's inline helpers (tag-ID classification, summary rendering). It is not a comprehensive functional test suite — it's a safety net against silent regressions in the bits of code that touch user data.
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt   # Linux/macOS: .venv/bin/python
+.venv/Scripts/python -m unittest discover -v
+```
+
+Runs in ~3 seconds, no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
+
 ---
 
 ## Extending seekr

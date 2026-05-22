@@ -1,0 +1,36 @@
+# Virtualenvs
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.so
+
+# Build artifacts
+*.egg-info/
+dist/
+build/
+
+# Local databases (data lives in the bind-mounted volume)
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Secrets / local config
+.env
+.env.local
+
+# Test/IDE noise
+.pytest_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+.claude/
+.DS_Store
+*.swp
+*.swo
