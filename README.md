@@ -1,8 +1,8 @@
-# seekr
+# Seekr
 
 [![tests](https://github.com/X-4-dev/Seekr/actions/workflows/test.yml/badge.svg)](https://github.com/X-4-dev/Seekr/actions)
 
-seekr is a self-hosted music collection tracker. You tell it which artists you follow; it pulls their full discographies from Discogs, MusicBrainz, and Deezer, tracks which albums you own, and gives you a list of everything you're still missing.
+Seekr is a self-hosted music collection tracker. You tell it which artists you follow; it pulls their full discographies from Discogs, MusicBrainz, and Deezer, tracks which albums you own, and gives you a list of everything you're still missing.
 
 The core use case is a **wanted list**: mark artists or individual albums as wanted, and seekr returns those releases with full track listings, ready to hand off to a download client or shopping list.
 
