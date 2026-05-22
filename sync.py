@@ -30,6 +30,13 @@ from sources.musicbrainz import MusicBrainzClient
 
 log = logging.getLogger(__name__)
 
+MAX_PARALLEL_ARTISTS = 64
+
+
+def _clamp_workers(n: int) -> int:
+    return max(1, min(n, MAX_PARALLEL_ARTISTS))
+
+
 def _default_parallel_artists() -> int:
     """
     Default worker count tracks PROXY_IP_COUNT when set, otherwise 4.
@@ -37,17 +44,21 @@ def _default_parallel_artists() -> int:
     The rate-limit floors in 'proxy' mode are scaled per-IP, so matching
     workers to IPs gives each worker one IP's worth of throughput on average
     without contending excessively on the shared rate-limiter sleep.
+
+    Result is clamped to [1, MAX_PARALLEL_ARTISTS] so an oversized env
+    value can't smuggle in a worker count past the same bound the
+    /sync endpoint enforces on explicit input.
     """
     raw = os.environ.get("MAX_WORKERS", "").strip()
     if raw:
         try:
-            return max(1, int(raw))
+            return _clamp_workers(int(raw))
         except ValueError:
             log.warning("ignoring invalid MAX_WORKERS=%r", raw)
     ip_raw = os.environ.get("PROXY_IP_COUNT", "").strip()
     if ip_raw:
         try:
-            return max(1, int(ip_raw))
+            return _clamp_workers(int(ip_raw))
         except ValueError:
             pass
     return 4

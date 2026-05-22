@@ -226,11 +226,7 @@ def health():
 
 @app.get("/artists")
 def list_artists(q: Optional[str] = Query(None)):
-    artists = db.get_artists()
-    if q:
-        q_lower = q.lower()
-        artists = [a for a in artists if q_lower in a["name"].lower()]
-    return artists
+    return db.get_artists(q=q)
 
 
 # IMPORTANT: literal-path routes (/artists/search, /artists/search/releases/...)
@@ -641,11 +637,11 @@ def full_sync(
         return {"status": "sync_already_running"}
 
     # Resolve effective worker count: explicit ?workers= wins, else fall
-    # back to the env-driven default computed at import time. Clamp to
-    # the same range as the Query() validator so future env changes can't
-    # smuggle in an out-of-range value behind the route's back.
+    # back to the env-driven default. Both inputs are already bounded
+    # ([1,64] via the Query validator above, and via _clamp_workers when
+    # DEFAULT_PARALLEL_ARTISTS is computed at import time), so no
+    # additional clamp is needed here.
     effective_workers = workers if workers is not None else DEFAULT_PARALLEL_ARTISTS
-    effective_workers = max(1, min(effective_workers, 64))
 
     # Tolerate the obvious wildcard syntaxes the user might type.
     clean_prefix: Optional[str] = None

@@ -44,45 +44,47 @@ def _now() -> str:
 class Database:
     def __init__(self, path: str):
         self.path = path
+        # One sqlite3 connection per Python thread, cached for the
+        # thread's lifetime. SQLite connections are not safe to share
+        # across threads without serialisation; thread-local storage
+        # gives each worker its own without the per-call connect/PRAGMA
+        # round-trip the original code paid. WAL mode lets these
+        # connections read concurrently; writes are still serialised by
+        # the module-level _write_lock.
+        self._tls = threading.local()
 
     # ------------------------------------------------------------------
     # Connection helpers
     # ------------------------------------------------------------------
 
     def _connect(self) -> sqlite3.Connection:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            return conn
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
+        self._tls.conn = conn
         return conn
 
     @contextmanager
     def _ro(self) -> Iterator[sqlite3.Connection]:
-        """Read-only connection. No locking needed (WAL allows concurrent readers)."""
-        conn = self._connect()
-        try:
-            yield conn
-        finally:
-            conn.close()
+        """Read connection. No locking needed — WAL allows concurrent
+        readers and each thread holds its own cached connection."""
+        yield self._connect()
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         """Write transaction. Holds the global write lock for its duration."""
         with _write_lock:
             conn = self._connect()
-            try:
-                with conn:
-                    yield conn
-            finally:
-                conn.close()
+            with conn:
+                yield conn
 
     def init(self) -> None:
-        conn = self._connect()
-        try:
-            migrations.run(conn)
-        finally:
-            conn.close()
+        migrations.run(self._connect())
 
     # ------------------------------------------------------------------
     # Artists
@@ -182,11 +184,28 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_artists(self) -> list[dict]:
+    def get_artists(self, q: Optional[str] = None) -> list[dict]:
+        """Return all artists, optionally filtered by a case-insensitive
+        substring match on ``name``.
+
+        ``q`` is treated as a literal substring — '%' and '_' in user
+        input are escaped so they don't act as LIKE wildcards.
+        """
         with self._ro() as conn:
-            rows = conn.execute(
-                "SELECT * FROM artists ORDER BY name"
-            ).fetchall()
+            if q:
+                needle = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                rows = conn.execute(
+                    """
+                    SELECT * FROM artists
+                    WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE
+                    ORDER BY name
+                    """,
+                    (f"%{needle}%",),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM artists ORDER BY name"
+                ).fetchall()
             return [dict(r) for r in rows]
 
     def find_artist_by_any_cross_ref(
