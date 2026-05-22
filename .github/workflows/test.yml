@@ -55,3 +55,34 @@ jobs:
 
       - name: Run smoke tests
         run: python -m unittest discover -v
+
+  build:
+    runs-on: ubuntu-latest
+    needs: unittest
+    # Only push images for merges to main. PRs run the unittest job for
+    # feedback but don't have access to REGISTRY_PASSWORD anyway.
+    if: github.event_name == 'push'
+    env:
+      # Hard-coded image ref. github.repository would resolve to
+      # 'admin/Seekr' on this instance — registries reject uppercase
+      # repository names, so a dynamic name would need an extra
+      # lowercasing step. Single-project repo; just inline it.
+      IMAGE: registry.example/seekr
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to registry
+        # REGISTRY_USERNAME / REGISTRY_PASSWORD live in Gitea repo
+        # secrets (Settings → Actions → Secrets). Without them the push
+        # step would fail with 'unauthorized: authentication required'.
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login registry.example -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+
+      - name: Build image
+        # --pull keeps the python:3.12-alpine base in sync with upstream
+        # security updates, matching the behaviour of build_seekr.sh.
+        run: docker build --pull -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
+
+      - name: Push image
+        run: |
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
