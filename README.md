@@ -797,6 +797,8 @@ python -m venv .venv
 
 Runs in ~3 seconds, no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
 
+The same suite runs in CI on every push and pull request to `main` via `.github/workflows/test.yml`. The workflow file lives under `.github/workflows/` because that path is recognised by both GitHub Actions and Gitea/Forgejo Actions, so the same file works on either host.
+
 ---
 
 ## Extending seekr

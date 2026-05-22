@@ -1,0 +1,47 @@
+# CI: run the stdlib unittest smoke suite on every push + PR.
+#
+# Path layout (.github/workflows/) is recognised by both GitHub Actions
+# and Gitea/Forgejo Actions, so this file works on either host without
+# modification.
+#
+# Python is pinned to 3.12 to match the runtime image (Dockerfile uses
+# python:3.12-alpine). The tests have no third-party dependencies of
+# their own; requirements.txt is installed because the project modules
+# they import (sources/, sync.py, etc.) transitively need requests +
+# fastapi.
+
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel an in-flight run if a new commit lands on the same ref —
+# saves runner minutes when force-pushing or rapid-fire pushes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run smoke tests
+        run: python -m unittest discover -v
