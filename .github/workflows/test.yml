@@ -27,6 +27,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Diagnose CA mount
+        # One-shot diagnostic: prove what the runner-side bind-mount is
+        # actually producing inside the container. Remove once the mount
+        # is verified working.
+        run: |
+          set +e
+          echo "=== /usr/local/share/ca-certificates/ (what update-ca-certificates scans) ==="
+          ls -la /usr/local/share/ca-certificates/ 2>&1
+          echo "=== /etc/ssl/certs/ — listing first 5 + count ==="
+          ls /etc/ssl/certs/ | head -5
+          echo "total: $(ls /etc/ssl/certs/ | wc -l)"
+          echo "=== Anything mounted into the container that mentions 'ca' ==="
+          mount | grep -i ca || echo "(no ca-related mounts in this container's view)"
+          echo "=== Gitea TLS chain as the container sees it ==="
+          echo | openssl s_client -connect git.example.net:443 -servername git.example.net 2>/dev/null \
+            | openssl x509 -noout -issuer -subject 2>&1 \
+            || echo "(openssl handshake failed)"
+          echo "=== curl to Gitea WITH verification ==="
+          curl -sS -o /dev/null -w "verified: HTTP %{http_code}\n" https://git.example.net/api/v1/version 2>&1
+          echo "=== curl to Gitea WITHOUT verification (sanity check) ==="
+          curl -sS -k -o /dev/null -w "skip-verify: HTTP %{http_code}\n" https://git.example.net/api/v1/version 2>&1
+
       - name: Trust internal CA
         run: update-ca-certificates
 
