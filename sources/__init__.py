@@ -21,6 +21,10 @@ from typing import Optional
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import (
+    ConnectTimeoutError as _Urllib3ConnectTimeoutError,
+    ReadTimeoutError as _Urllib3ReadTimeoutError,
+)
 from urllib3.util.retry import Retry
 
 log = logging.getLogger(__name__)
@@ -217,7 +221,7 @@ class BaseClient:
             )
             return None
         except requests.RequestException as exc:
-            # urllib3 wraps MaxRetryError around the underlying cause; sniff
+            # urllib3 wraps MaxRetryError around the underlying cause; check
             # it so we can log a useful timeout value even after retries.
             #
             # NOTE: urllib3's inner WARNING lines say "read timeout=X" even
@@ -229,11 +233,10 @@ class BaseClient:
             kind = "failed"
             limit_str = ""
             cause = getattr(exc, "__cause__", None) or exc
-            cause_repr = repr(cause)
-            if "ConnectTimeoutError" in cause_repr:
+            if isinstance(cause, _Urllib3ConnectTimeoutError):
                 kind = "connect timeout (all retries exhausted)"
                 limit_str = f" (per-attempt limit={self.timeout[0]}s)"
-            elif "ReadTimeoutError" in cause_repr:
+            elif isinstance(cause, _Urllib3ReadTimeoutError):
                 kind = "read timeout (all retries exhausted)"
                 limit_str = f" (per-attempt limit={self.timeout[1]}s)"
             log.warning("GET %s %s%s: %s", url, kind, limit_str, exc)

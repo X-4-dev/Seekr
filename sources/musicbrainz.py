@@ -106,7 +106,7 @@ class MusicBrainzClient(BaseClient):
         if token:
             self.session.headers["Authorization"] = f"Bearer {token}"
 
-    def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
+    def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {"fmt": "json"}
         if params:
             merged.update(params)
@@ -118,7 +118,7 @@ class MusicBrainzClient(BaseClient):
     # ------------------------------------------------------------------
 
     def resolve_artist(self, name: str) -> Optional[str]:
-        data = self._get(
+        data = self.get(
             "/artist",
             params={"query": f'artist:"{name}"', "limit": 5},
         ) or {}
@@ -150,7 +150,7 @@ class MusicBrainzClient(BaseClient):
         """Yield release groups for an MB artist, paginating through all results."""
         offset = 0
         while True:
-            data = self._get(
+            data = self.get(
                 "/release-group",
                 params={
                     "artist": mb_artist_id,
@@ -197,7 +197,7 @@ class MusicBrainzClient(BaseClient):
         Fetch tracks for a release group by picking the earliest Official
         release (avoids reissue bonus tracks).
         """
-        rg = self._get(
+        rg = self.get(
             f"/release-group/{release_group_id}",
             params={"inc": "releases"},
         )
@@ -219,7 +219,7 @@ class MusicBrainzClient(BaseClient):
         if not release_id:
             return None
 
-        rel = self._get(
+        rel = self.get(
             f"/release/{release_id}",
             params={"inc": "recordings+media"},
         )

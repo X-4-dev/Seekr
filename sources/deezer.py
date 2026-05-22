@@ -74,7 +74,7 @@ class DeezerClient(BaseClient):
         super().__init__(**kwargs)
         self._token = token
 
-    def _get(self, url: str, params: Optional[dict] = None) -> Optional[dict]:
+    def get(self, url: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {}
         if self._token:
             merged["access_token"] = self._token
@@ -88,7 +88,7 @@ class DeezerClient(BaseClient):
     # ------------------------------------------------------------------
 
     def resolve_artist(self, name: str) -> Optional[int]:
-        data = self._get(
+        data = self.get(
             "/search/artist",
             params={"q": name, "limit": 5},
         ) or {}
@@ -130,7 +130,7 @@ class DeezerClient(BaseClient):
         params: dict = {"limit": 100}
 
         while url:
-            data = self._get(url, params=params)
+            data = self.get(url, params=params)
             if not data:
                 return
 
@@ -173,7 +173,7 @@ class DeezerClient(BaseClient):
     # ------------------------------------------------------------------
 
     def fetch_tracks(self, deezer_album_id: int) -> Optional[list[RemoteTrack]]:
-        data = self._get(
+        data = self.get(
             f"/album/{deezer_album_id}/tracks",
             params={"limit": 200},
         )

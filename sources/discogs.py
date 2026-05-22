@@ -73,7 +73,7 @@ class DiscogsClient(BaseClient):
         if token:
             self.session.headers["Authorization"] = f"Discogs token={token}"
 
-    def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
+    def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         url = path if path.startswith("http") else f"{API_BASE}{path}"
         return self.get_json(
             url,
@@ -86,7 +86,7 @@ class DiscogsClient(BaseClient):
     # ------------------------------------------------------------------
 
     def search_artists(self, query: str, per_page: int = 10) -> list[dict]:
-        data = self._get(
+        data = self.get(
             "/database/search",
             params={"q": query, "type": "artist", "per_page": per_page},
         ) or {}
@@ -155,7 +155,7 @@ class DiscogsClient(BaseClient):
         """
         page = 1
         while True:
-            data = self._get(
+            data = self.get(
                 f"/artists/{artist_id}/releases",
                 params={
                     "sort": "year",
@@ -199,7 +199,7 @@ class DiscogsClient(BaseClient):
     # ------------------------------------------------------------------
 
     def fetch_tracks(self, master_id: int) -> Optional[list[RemoteTrack]]:
-        data = self._get(f"/masters/{master_id}")
+        data = self.get(f"/masters/{master_id}")
         if not data:
             return None
 

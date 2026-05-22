@@ -342,8 +342,13 @@ class Database:
                 )
                 continue
             year = rec.get("year")
-            if year is not None and not (1900 <= int(year) <= 2100):
-                year = None
+            if year is not None:
+                try:
+                    y = int(year)
+                except (TypeError, ValueError):
+                    year = None
+                else:
+                    year = y if 1900 <= y <= 2100 else None
 
             rows.append((
                 artist_id,
@@ -478,6 +483,20 @@ class Database:
     # ------------------------------------------------------------------
 
     def set_owned(self, album_id: int, owned: bool, *, force_monitor: bool = False) -> None:
+        """Toggle an album's owned state.
+
+        On owning, monitored is cleared (the album drops off /missing and
+        /wanted) and monitor_override is set so a later monitor-mode flip
+        leaves the album alone. On unowning, monitor_override is cleared
+        and monitored is restored to whatever the artist's current
+        monitor_mode prescribes ('all' -> 1, otherwise 0).
+
+        The `wanted` flag is deliberately preserved across own/unown — the
+        endpoints filter wanted on `monitored=1 AND owned=0` so an owned
+        album with wanted=1 is invisible, but if the user un-owns it the
+        wanted intent comes back. Mirrors the same preservation done by
+        set_monitor_mode.
+        """
         with self._tx() as conn:
             if owned:
                 monitored = 1 if force_monitor else 0
@@ -674,10 +693,11 @@ class Database:
                     """,
                     normalized,
                 )
+            now = _now()
             conn.execute(
                 "UPDATE albums SET tracks_synced_at = ?, updated_at = ? "
                 "WHERE id = ?",
-                (_now(), _now(), album_id),
+                (now, now, album_id),
             )
 
     def update_album_source_id(

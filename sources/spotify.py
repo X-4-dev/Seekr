@@ -52,7 +52,13 @@ def parse_playlist_arg(arg: str) -> str:
 
     if raw.startswith(("http://", "https://")):
         parsed = urlparse(raw)
-        if "spotify.com" not in (parsed.netloc or ""):
+        host = (parsed.hostname or "").lower()
+        # Strict host check: exact match or a *.spotify.com subdomain.
+        # Substring matching ("spotify.com" in netloc) would accept hosts
+        # like 'evil-spotify.com.attacker' that happen to embed the
+        # literal — harmless today (only the ID is extracted, never the
+        # URL fetched) but a footgun if the parsed URL is ever used as-is.
+        if host != "spotify.com" and not host.endswith(".spotify.com"):
             raise ValueError(f"not a spotify.com URL: {arg!r}")
         parts = [p for p in (parsed.path or "").split("/") if p]
         if "playlist" in parts:

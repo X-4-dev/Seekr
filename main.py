@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 import threading
 import uuid
@@ -22,11 +23,9 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Query,
-    Security,
     status,
 )
 from fastapi.responses import JSONResponse
-from fastapi.security import APIKeyHeader
 from pydantic import BaseModel
 
 from db import Database
@@ -106,26 +105,12 @@ _SPOTIFY_MAX_JOBS = 50
 # ---------------------------------------------------------------------------
 
 SEEKR_API_KEY = os.environ.get("SEEKR_API_KEY", "")
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-# Paths that bypass API key auth.
-_PUBLIC_PATHS = frozenset({"/health", "/docs", "/openapi.json", "/redoc"})
-
-
-async def verify_api_key(key: Optional[str] = Security(_api_key_header)):
-    """
-    Dependency form, retained for explicit use if needed. Most routes
-    inherit auth via the middleware below; this is a no-op when no key
-    is configured.
-    """
-    if SEEKR_API_KEY and not secrets.compare_digest(
-        key or "",
-        SEEKR_API_KEY,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid or missing API key",
-        )
+# Paths that bypass API key auth. /health stays unauthenticated so
+# orchestrator probes can hit it without credentials; the docs surface is
+# auth-gated when SEEKR_API_KEY is set so the API is not enumerable on a
+# protected deployment.
+_PUBLIC_PATHS = frozenset({"/health"})
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +254,7 @@ def search_artist_releases(
     # is intentionally `discogs_id` (not `artist_id`) because this route
     # talks directly to the Discogs API — the integer here is literally a
     # Discogs artist ID, not a local DB primary key.
-    return sources.discogs._get(
+    return sources.discogs.get(
         f"/artists/{discogs_id}/releases",
         params={
             "sort": "year",
@@ -481,18 +466,28 @@ def _shape_artist_response(body: Optional[dict], id_key: str) -> dict:
 @app.get("/sources/discogs/artists/{discogs_id}")
 def lookup_discogs_artist(discogs_id: int):
     try:
-        body = sources.discogs._get(f"/artists/{discogs_id}")
+        body = sources.discogs.get(f"/artists/{discogs_id}")
     except Exception:
         log.exception("Discogs lookup failed for id=%s", discogs_id)
         raise HTTPException(502, "Discogs lookup failed")
     return _shape_artist_response(body, id_key="id")
 
 
+_MB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
 @app.get("/sources/musicbrainz/artists/{mb_id}")
 def lookup_musicbrainz_artist(mb_id: str):
-    # _get already injects fmt=json.
+    # mb_id is interpolated into the upstream URL path, so reject anything
+    # that isn't a literal MBID before issuing the request.
+    if not _MB_UUID_RE.match(mb_id):
+        raise HTTPException(400, "Invalid MusicBrainz id")
+    # MusicBrainzClient.get already injects fmt=json.
     try:
-        body = sources.musicbrainz._get(f"/artist/{mb_id}")
+        body = sources.musicbrainz.get(f"/artist/{mb_id}")
     except Exception:
         log.exception("MusicBrainz lookup failed for id=%s", mb_id)
         raise HTTPException(502, "MusicBrainz lookup failed")
@@ -502,12 +497,12 @@ def lookup_musicbrainz_artist(mb_id: str):
 @app.get("/sources/deezer/artists/{deezer_id}")
 def lookup_deezer_artist(deezer_id: int):
     try:
-        body = sources.deezer._get(f"/artist/{deezer_id}")
+        body = sources.deezer.get(f"/artist/{deezer_id}")
     except Exception:
         log.exception("Deezer lookup failed for id=%s", deezer_id)
         raise HTTPException(502, "Deezer lookup failed")
     # Deezer signals "not found" with HTTP 200 + {"error": {...}}.
-    # If _get already collapses that to None we hit the standard 404 path;
+    # If get() already collapses that to None we hit the standard 404 path;
     # but defensively check for the error envelope here too.
     if body and body.get("error"):
         raise HTTPException(404, "Artist not found on source")

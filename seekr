@@ -1905,7 +1905,9 @@ def parse_playlist_arg(arg: str) -> str:
 
     if raw.startswith(("http://", "https://")):
         parsed = urlparse(raw)
-        if "spotify.com" not in (parsed.netloc or ""):
+        host = (parsed.hostname or "").lower()
+        # Strict host check — keep in sync with sources/spotify.py.
+        if host != "spotify.com" and not host.endswith(".spotify.com"):
             raise SystemExit(f"not a spotify.com URL: {arg!r}")
         parts = [p for p in (parsed.path or "").split("/") if p]
         if "playlist" in parts:
