@@ -1,0 +1,644 @@
+"""
+sync.py - Per-artist sync orchestration.
+
+Coordinates the three source clients to fetch an artist's full discography
+and then fetch tracks for any monitored, unowned albums. Each source has
+its own rate limiter so multiple artists can sync in parallel — concurrency
+is bounded by `max_workers` in `sync_all_artists`.
+
+Track-fetch source priority follows the user-configured SOURCE_PRIORITY,
+not a hard-coded order. The first source that returns a non-empty track
+list wins.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from db import Database
+from matching import normalize_title
+from sources import RemoteAlbum, RemoteTrack
+from sources.deezer import DeezerClient
+from sources.discogs import DiscogsClient
+from sources.musicbrainz import MusicBrainzClient
+
+log = logging.getLogger(__name__)
+
+def _default_parallel_artists() -> int:
+    """
+    Default worker count tracks PROXY_IP_COUNT when set, otherwise 4.
+
+    The rate-limit floors in 'proxy' mode are scaled per-IP, so matching
+    workers to IPs gives each worker one IP's worth of throughput on average
+    without contending excessively on the shared rate-limiter sleep.
+    """
+    raw = os.environ.get("MAX_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            log.warning("ignoring invalid MAX_WORKERS=%r", raw)
+    ip_raw = os.environ.get("PROXY_IP_COUNT", "").strip()
+    if ip_raw:
+        try:
+            return max(1, int(ip_raw))
+        except ValueError:
+            pass
+    return 4
+
+
+DEFAULT_PARALLEL_ARTISTS = _default_parallel_artists()
+
+# Duration format: integer followed by a unit. Supported units:
+#   s = seconds, m = minutes, h = hours, d = days, w = weeks
+# A unit is required — a bare integer is rejected.
+_DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhdw])\s*$", re.IGNORECASE)
+_DURATION_UNITS = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+}
+
+
+def parse_duration(value: str) -> timedelta:
+    """
+    Parse a duration string like "7d", "12h", "30m" into a timedelta.
+
+    Requires an explicit unit (s/m/h/d/w); a bare integer is rejected.
+    Raises ValueError on unparseable input. Whitespace around the value
+    is tolerated.
+    """
+    if not value:
+        raise ValueError("empty duration")
+    m = _DURATION_RE.match(value)
+    if not m:
+        raise ValueError(
+            f"unparseable duration {value!r}; "
+            "expected an integer followed by a unit, e.g. '7d', "
+            "'12h', '30m', '45s', '2w'"
+        )
+    n = int(m.group(1))
+    unit = m.group(2).lower()
+    return timedelta(seconds=n * _DURATION_UNITS[unit])
+
+
+# ---------------------------------------------------------------------------
+# SourceRegistry: holds clients + source priority configuration.
+# ---------------------------------------------------------------------------
+
+
+class SourceRegistry:
+    """
+    Owns the three source clients and exposes priority configuration.
+
+    Priority is configured via the SOURCE_PRIORITY env var, default
+    'discogs,musicbrainz,deezer'. Lower index = higher priority.
+    """
+
+    def __init__(
+        self,
+        *,
+        discogs_token: str,
+        mb_token: str,
+        deezer_token: str,
+        user_agent: str,
+        mb_user_agent: str,
+        priority_str: str,
+        proxy_url: Optional[str] = None,
+        rate_limit_profile: str = "default",
+        proxy_ip_count: int = 1,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+    ):
+        client_kwargs = {
+            "proxy_url": proxy_url,
+            "rate_limit_profile": rate_limit_profile,
+            "proxy_ip_count": proxy_ip_count,
+            "connect_timeout": connect_timeout,
+            "read_timeout": read_timeout,
+        }
+        self.discogs = DiscogsClient(discogs_token, user_agent, **client_kwargs)
+        self.musicbrainz = MusicBrainzClient(mb_token, mb_user_agent, **client_kwargs)
+        self.deezer = DeezerClient(deezer_token, user_agent, **client_kwargs)
+
+        self._priority = {
+            name.strip().lower(): idx
+            for idx, name in enumerate(priority_str.split(","))
+            if name.strip()
+        }
+        self._default_priority = len(self._priority)
+
+    def priority(self, source: str) -> int:
+        return self._priority.get(source.lower(), self._default_priority)
+
+    def ordered_sources(self) -> list[str]:
+        """Sources ordered by priority (highest first)."""
+        items = list(self._priority.items())
+        items.sort(key=lambda kv: kv[1])
+        return [name for name, _ in items]
+
+    def close(self) -> None:
+        self.discogs.close()
+        self.musicbrainz.close()
+        self.deezer.close()
+
+
+# ---------------------------------------------------------------------------
+# Per-source album collection
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(slots=True)
+class SyncReport:
+    artist_name: str
+    albums_synced: int = 0
+    tracks_fetched: int = 0
+    errors: list[str] = dataclasses.field(default_factory=list)
+
+
+def _collect_discogs(
+    sources: SourceRegistry,
+    discogs_id: int,
+) -> list[dict]:
+    priority = sources.priority("discogs")
+    out: list[dict] = []
+    for album, master_id in sources.discogs.list_albums(discogs_id):
+        out.append({
+            "title": album.title,
+            "year": album.year,
+            "thumb": album.thumb,
+            "release_type": album.release_type,
+            "source": "discogs",
+            "source_priority": priority,
+            "discogs_master_id": master_id,
+            "mb_release_group_id": None,
+            "deezer_album_id": None,
+        })
+    return out
+
+
+def _collect_musicbrainz(
+    sources: SourceRegistry,
+    mb_id: str,
+) -> list[dict]:
+    priority = sources.priority("musicbrainz")
+    out: list[dict] = []
+    for album in sources.musicbrainz.list_albums(mb_id):
+        out.append({
+            "title": album.title,
+            "year": album.year,
+            "thumb": album.thumb,
+            "release_type": album.release_type,
+            "source": "musicbrainz",
+            "source_priority": priority,
+            "discogs_master_id": None,
+            "mb_release_group_id": album.source_album_id,
+            "deezer_album_id": None,
+        })
+    return out
+
+
+def _collect_deezer(
+    sources: SourceRegistry,
+    deezer_id: int,
+) -> tuple[list[dict], dict[str, int]]:
+    """Returns (album dicts, deezer catalog used later for track fetching)."""
+    priority = sources.priority("deezer")
+    out: list[dict] = []
+    catalog: dict[str, int] = {}
+    for album, deezer_album_id in sources.deezer.list_albums_with_catalog(deezer_id):
+        out.append({
+            "title": album.title,
+            "year": album.year,
+            "thumb": album.thumb,
+            "release_type": album.release_type,
+            "source": "deezer",
+            "source_priority": priority,
+            "discogs_master_id": None,
+            "mb_release_group_id": None,
+            "deezer_album_id": deezer_album_id,
+        })
+        if deezer_album_id:
+            catalog[normalize_title(album.title)] = deezer_album_id
+    return out, catalog
+
+
+# ---------------------------------------------------------------------------
+# Track fetching
+# ---------------------------------------------------------------------------
+
+
+def _fetch_tracks_for_album(
+    sources: SourceRegistry,
+    db: Database,
+    album: dict,
+    artist: dict,
+    deezer_catalog: Optional[dict[str, int]],
+) -> Optional[list[RemoteTrack]]:
+    """
+    Try each source in priority order until one returns tracks.
+
+    Side effects: stores any newly resolved source IDs (deezer_album_id,
+    mb_release_group_id) on the album row.
+    """
+    album_id = album["id"]
+
+    for source_name in sources.ordered_sources():
+        tracks: Optional[list[RemoteTrack]] = None
+
+        if source_name == "deezer":
+            deezer_album_id = album.get("deezer_album_id")
+            if not deezer_album_id and deezer_catalog is not None:
+                normalized = normalize_title(album["title"])
+                deezer_album_id = deezer_catalog.get(normalized)
+                if deezer_album_id:
+                    db.update_album_source_id(
+                        album_id, "deezer_album_id", deezer_album_id,
+                    )
+            if deezer_album_id:
+                tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
+
+        elif source_name == "discogs":
+            master_id = album.get("discogs_master_id")
+            if master_id:
+                tracks = sources.discogs.fetch_tracks(int(master_id))
+
+        elif source_name == "musicbrainz":
+            mb_rg_id = album.get("mb_release_group_id")
+            if mb_rg_id:
+                tracks = sources.musicbrainz.fetch_tracks(mb_rg_id)
+
+        if tracks:
+            return tracks
+
+    return None
+
+
+def _fetch_tracks_for_artist(
+    sources: SourceRegistry,
+    db: Database,
+    artist: dict,
+    missing: list[dict],
+    deezer_catalog: Optional[dict[str, int]],
+) -> int:
+    """Fetch tracks for all missing albums of an artist. Returns count fetched."""
+    fetched = 0
+    for album in missing:
+        if album.get("tracks_synced_at"):
+            continue
+
+        try:
+            tracks = _fetch_tracks_for_album(
+                sources, db, album, artist, deezer_catalog,
+            )
+        except Exception:
+            log.exception(
+                "track fetch failed: %s — %s",
+                artist["name"], album["title"],
+            )
+            continue
+
+        if tracks:
+            db.save_tracks(
+                album["id"],
+                [{
+                    "medium_number": t.medium_number,
+                    "position": t.position,
+                    "title": t.title,
+                } for t in tracks],
+            )
+            fetched += 1
+
+    return fetched
+
+
+# ---------------------------------------------------------------------------
+# Track-only fetch (no album list re-sync)
+# ---------------------------------------------------------------------------
+
+
+def fetch_tracks_only_for_artist(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+) -> int:
+    """
+    Fetch tracks for an artist's monitored/unowned albums that don't have
+    tracks yet, WITHOUT re-paginating their discography from any source.
+
+    The Deezer catalog is only built lazily, and only if at least one album
+    is missing both a deezer_album_id and (already has) no tracks. This
+    avoids the expensive full Deezer pagination when all albums already
+    have either a deezer_album_id set or tracks via another source.
+    """
+    artist = db.get_artist(artist_id)
+    if not artist:
+        raise ValueError(f"artist {artist_id} not found")
+
+    missing = [
+        a for a in db.get_missing_albums_raw(artist_id)
+        if not a.get("tracks_synced_at")
+    ]
+    if not missing:
+        return 0
+
+    # Lazily build the Deezer catalog only if needed: any album missing
+    # tracks AND missing deezer_album_id, when the artist has a deezer_id.
+    deezer_catalog: Optional[dict[str, int]] = None
+    if artist.get("deezer_id") and any(
+        not a.get("deezer_album_id") for a in missing
+    ):
+        try:
+            deezer_catalog = sources.deezer.build_catalog(artist["deezer_id"])
+        except Exception:
+            log.exception("deezer catalog build failed for %s", artist["name"])
+            deezer_catalog = None
+
+    return _fetch_tracks_for_artist(sources, db, artist, missing, deezer_catalog)
+
+
+# ---------------------------------------------------------------------------
+# Per-artist sync
+# ---------------------------------------------------------------------------
+
+
+def sync_artist(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    *,
+    fetch_tracks: bool = True,
+) -> SyncReport:
+    """
+    Sync one artist's full discography across all configured sources, then
+    optionally fetch tracks for any monitored/unowned albums missing them.
+
+    `artist_id` is the local DB primary key. Each source is consulted only
+    if the corresponding cross-reference ID is populated on the artist row
+    (discogs_id, mb_id, deezer_id). Artists anchored on a single source
+    will simply skip the others — sync isn't an error in that case.
+    """
+    artist = db.get_artist(artist_id)
+    if not artist:
+        raise ValueError(f"artist {artist_id} not found")
+
+    report = SyncReport(artist_name=artist["name"])
+
+    # ----- Discogs -----
+    # Guard: artists anchored on MB or Deezer may not have a Discogs
+    # cross-reference yet. Skip cleanly in that case — sync.py used to
+    # run this branch unconditionally because discogs_id was the PK and
+    # therefore always present.
+    if artist.get("discogs_id"):
+        try:
+            discogs_records = _collect_discogs(sources, artist["discogs_id"])
+            db.upsert_albums(artist_id, discogs_records)
+            report.albums_synced += len(discogs_records)
+        except Exception as exc:
+            log.exception("discogs sync failed for %s", artist["name"])
+            report.errors.append(f"discogs: {exc}")
+
+    # ----- MusicBrainz -----
+    if artist.get("mb_id"):
+        try:
+            mb_records = _collect_musicbrainz(sources, artist["mb_id"])
+            db.upsert_albums(artist_id, mb_records)
+            report.albums_synced += len(mb_records)
+        except Exception as exc:
+            log.exception("musicbrainz sync failed for %s", artist["name"])
+            report.errors.append(f"musicbrainz: {exc}")
+
+    # ----- Deezer -----
+    deezer_catalog: Optional[dict[str, int]] = None
+    if artist.get("deezer_id"):
+        try:
+            dz_records, deezer_catalog = _collect_deezer(
+                sources, artist["deezer_id"],
+            )
+            db.upsert_albums(artist_id, dz_records)
+            report.albums_synced += len(dz_records)
+        except Exception as exc:
+            log.exception("deezer sync failed for %s", artist["name"])
+            report.errors.append(f"deezer: {exc}")
+
+    # Re-load artist after possible updates, and fetch tracks. The
+    # synced_at stamp is deliberately placed AFTER track fetching so it
+    # reflects "fully synced" rather than "album list pulled" — the
+    # --skip-synced-within filter depends on this invariant.
+    fully_complete = True
+    if fetch_tracks:
+        refreshed = db.get_artist(artist_id) or artist
+        missing = db.get_missing_albums_raw(artist_id)
+        report.tracks_fetched = _fetch_tracks_for_artist(
+            sources, db, refreshed, missing, deezer_catalog,
+        )
+        # Re-check: did we leave any monitored albums without tracks?
+        # If so, this sync isn't actually "complete" and we shouldn't
+        # stamp synced_at — leaving it null/stale means the next pass
+        # of --skip-synced-within will pick this artist up.
+        if db.artist_needs_track_sync(artist_id):
+            fully_complete = False
+
+    if fully_complete and not report.errors:
+        db.update_artist_synced_at(artist_id)
+    else:
+        log.info(
+            "%s: NOT stamping synced_at (errors=%d, "
+            "incomplete_tracks=%s)",
+            artist["name"], len(report.errors), not fully_complete,
+        )
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Bulk sync
+# ---------------------------------------------------------------------------
+
+
+def sync_all_artists(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    max_workers: int = DEFAULT_PARALLEL_ARTISTS,
+    name_prefix: Optional[str] = None,
+    skip_synced_within: Optional[timedelta] = None,
+) -> list[SyncReport]:
+    """
+    Sync every artist in parallel, bounded by `max_workers`.
+
+    Filters (all applied with AND semantics — an artist must pass every
+    configured filter to be synced):
+      - name_prefix: case-insensitive name prefix match.
+      - skip_synced_within: skip artists whose synced_at is more recent
+        than `now - skip_synced_within`. Artists with no synced_at
+        (never synced) always pass this filter.
+
+    Each artist's sync is mostly serial against its sources (rate limits),
+    but artists themselves run concurrently. Discogs is the bottleneck and
+    its limit is per-IP (60 req/min): with PROXY_IP_COUNT=N and the 'proxy'
+    rate profile, aggregate throughput scales to ~60N req/min. Set workers
+    equal to N for balanced load across the rotator's IPs.
+    """
+    artists = db.get_artists()
+    total = len(artists)
+
+    filters_applied: list[str] = []
+
+    if name_prefix:
+        # Case-insensitive prefix match. Strip both sides to tolerate
+        # incidental whitespace from CLI quoting.
+        needle = name_prefix.strip().casefold()
+        artists = [a for a in artists if a["name"].casefold().startswith(needle)]
+        filters_applied.append(f"prefix={name_prefix!r}")
+
+    skipped_recent = 0
+    if skip_synced_within is not None:
+        cutoff = datetime.now(timezone.utc) - skip_synced_within
+        cutoff_iso = cutoff.isoformat()
+
+        kept = []
+        for a in artists:
+            synced_at = a.get("synced_at")
+            # Null synced_at means never synced — always include.
+            if synced_at and synced_at >= cutoff_iso:
+                skipped_recent += 1
+                continue
+            kept.append(a)
+        artists = kept
+        filters_applied.append(
+            f"skip_synced_within={skip_synced_within} "
+            f"(skipped {skipped_recent} recently-synced)"
+        )
+
+    if not artists:
+        log.info(
+            "sync: no artists matched (out of %d total)%s",
+            total,
+            " — " + ", ".join(filters_applied) if filters_applied else "",
+        )
+        return []
+
+    log.info(
+        "sync: %d artists (of %d), %d workers%s",
+        len(artists), total, max_workers,
+        " — " + ", ".join(filters_applied) if filters_applied else "",
+    )
+
+    reports: list[SyncReport] = []
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="sync") as ex:
+        futures = {
+            ex.submit(sync_artist, sources, db, a["id"]): a
+            for a in artists
+        }
+        for i, fut in enumerate(as_completed(futures), 1):
+            artist = futures[fut]
+            try:
+                rep = fut.result()
+                reports.append(rep)
+                log.info(
+                    "[%d/%d] %s: %d albums, %d tracks%s",
+                    i, len(artists), rep.artist_name,
+                    rep.albums_synced, rep.tracks_fetched,
+                    f", errors: {len(rep.errors)}" if rep.errors else "",
+                )
+            except Exception:
+                log.exception(
+                    "[%d/%d] sync failed: %s",
+                    i, len(artists), artist["name"],
+                )
+                reports.append(SyncReport(
+                    artist_name=artist["name"],
+                    errors=["unhandled exception"],
+                ))
+
+    return reports
+
+
+# ---------------------------------------------------------------------------
+# Single-album track fetch (for the API endpoint)
+# ---------------------------------------------------------------------------
+
+
+def fetch_tracks_for_single_album(
+    sources: SourceRegistry,
+    db: Database,
+    album_id: int,
+) -> Optional[list[RemoteTrack]]:
+    album = db.get_album(album_id)
+    if not album:
+        return None
+    artist = db.get_artist(album["artist_id"])
+    if not artist:
+        return None
+    return _fetch_tracks_for_album(sources, db, album, artist, deezer_catalog=None)
+
+
+# ---------------------------------------------------------------------------
+# Convenience constructor from env
+# ---------------------------------------------------------------------------
+
+
+def build_sources_from_env() -> SourceRegistry:
+    def _optional_float(name: str) -> Optional[float]:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            log.warning("ignoring invalid %s=%r", name, raw)
+            return None
+
+    def _optional_int(name: str, default: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            log.warning("ignoring invalid %s=%r, using %d", name, raw, default)
+            return default
+
+    return SourceRegistry(
+        discogs_token=os.environ.get("DISCOGS_TOKEN", ""),
+        mb_token=os.environ.get("MB_TOKEN", ""),
+        deezer_token=os.environ.get("DEEZER_TOKEN", ""),
+        user_agent=os.environ.get(
+            "USER_AGENT",
+            "seekr/2.0 +https://github.com/seekr",
+        ),
+        mb_user_agent=os.environ.get(
+            "MB_USER_AGENT",
+            "seekr/2.0 ( seekr@example.com )",
+        ),
+        priority_str=os.environ.get(
+            "SOURCE_PRIORITY",
+            "discogs,musicbrainz,deezer",
+        ),
+        # Optional outbound HTTP proxy. Applied to all three source clients.
+        # Single URL — the upstream rotator is expected to handle IP cycling.
+        proxy_url=os.environ.get("PROXY_URL") or None,
+        # 'default' = single-IP citizen rates; 'proxy' = per-IP floor divided
+        # by PROXY_IP_COUNT so aggregate throughput across the rotator's IPs
+        # stays at one request per per-IP-floor per IP. All three sources
+        # are per-IP throttled (verified empirically).
+        rate_limit_profile=os.environ.get("RATE_LIMIT_PROFILE", "default"),
+        # Number of upstream IPs the proxy rotates across. Used to scale the
+        # 'proxy' rate-limit floors. Set to match your VPN/HAProxy upstream
+        # pool size. Default 1 = no multiplier (safe for direct connections).
+        proxy_ip_count=_optional_int("PROXY_IP_COUNT", 1),
+        # Per-request HTTP timeouts in seconds. Connect timeout should be
+        # short (fail fast on dead hosts); read timeout should be generous
+        # because paginated endpoints can take a long time server-side.
+        connect_timeout=_optional_float("HTTP_CONNECT_TIMEOUT"),
+        read_timeout=_optional_float("HTTP_READ_TIMEOUT"),
+    )

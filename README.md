@@ -1,0 +1,823 @@
+# seekr
+
+seekr is a self-hosted music collection tracker. You tell it which artists you follow; it pulls their full discographies from Discogs, MusicBrainz, and Deezer, tracks which albums you own, and gives you a list of everything you're still missing.
+
+The core use case is a **wanted list**: mark artists or individual albums as wanted, and seekr returns those releases with full track listings, ready to hand off to a download client or shopping list.
+
+Artists are source-agnostic — each is anchored on whichever service first identified them (Discogs, MusicBrainz, or Deezer) and cross-referenced to the others opportunistically. This means an artist who only exists on MusicBrainz or Deezer can still be tracked without a matching Discogs entry.
+
+---
+
+## Table of contents
+
+- [How it works](#how-it-works)
+- [Limitations](#limitations)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [Tuning workers and rate limits](#tuning-workers-and-rate-limits)
+- [Walkthrough: from artist to wanted list](#walkthrough-from-artist-to-wanted-list)
+- [CLI reference](#cli-reference)
+- [API reference](#api-reference)
+- [Importers](#importers)
+- [Troubleshooting](#troubleshooting)
+- [Data & backups](#data--backups)
+- [Project structure](#project-structure)
+- [Architecture](#architecture)
+- [Local development](#local-development)
+- [Extending seekr](#extending-seekr)
+
+---
+
+## How it works
+
+1. **Add an artist** — seekr anchors them on one of three sources (Discogs, MusicBrainz, or Deezer), then cross-resolves the remaining sources by name so all three IDs end up on the row when possible.
+2. **Sync** — albums are upserted into a local SQLite database. Duplicate titles from different sources are merged, with the highest-priority source winning. Release types are normalised across sources to one of: Album, EP, Single, Compilation, Live, Soundtrack, Remix, Mixtape, Demo, or Other. All releases are kept — nothing is filtered. MusicBrainz wins on release-type classification (it has the richest vocabulary) while other metadata follows the configured source priority.
+3. **Ownership** — mark albums as owned via the API, CLI, or by importing a tagged music collection (which reads tag IDs for accurate artist resolution). Owned albums drop out of the missing/wanted lists.
+4. **Wanted list** — mark artists or albums as wanted. seekr fetches track listings for those albums (trying each configured source in priority order) and exposes them via `/wanted`.
+
+Track listings are fetched lazily — only for monitored, unowned albums — and only when a wanted flag is set or a sync is triggered.
+
+---
+
+## Limitations
+
+- **No push notifications** — there's no webhook or notification system. You poll `/wanted` or run the CLI to check for new releases.
+- **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through an IP-rotating proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
+- **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`, Spotify importer) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
+- **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
+- **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
+- **Only public Spotify playlists** — the Spotify importer uses Client Credentials auth, which can only read public playlists.
+- **No UI** — seekr is an API + CLI only. There's no built-in web interface.
+- **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock and `BackgroundTasks`-based scheduler assume one process; do not scale this horizontally.
+
+---
+
+## Quick start
+
+```bash
+# 1. Copy the example env file and add your Discogs token
+cp env.example .env
+# (edit .env and set DISCOGS_TOKEN at minimum)
+
+# 2. Start the server
+docker compose up -d
+```
+
+The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
+
+> **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
+
+---
+
+## Configuration
+
+All configuration is via environment variables. Copy `env.example` to `.env` to get started.
+
+| Variable | Required | Description |
+|---|---|---|
+| `DISCOGS_TOKEN` | Yes | [Discogs personal access token](https://www.discogs.com/settings/developers) |
+| `MB_TOKEN` | No | MusicBrainz token — unauthenticated requests work but are more aggressively rate-limited |
+| `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
+| `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
+| `SEEKR_API_KEY` | No | Shared secret — if set, all requests must include `X-API-Key: <value>` |
+| `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
+| `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
+| `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
+| `PROXY_URL` | No | Route all outbound HTTP through this proxy. Designed for an IP-rotating proxy (e.g. HAProxy round-robin over Wireguard tunnels). All three sources are per-IP throttled, so N rotating IPs lift each source's ceiling by ~N. |
+| `RATE_LIMIT_PROFILE` | No | `default` (single-IP citizen rates) or `proxy` (per-IP floors scaled by `PROXY_IP_COUNT` so aggregate throughput tracks the rotator's pool size) |
+| `PROXY_IP_COUNT` | No | Number of upstream IPs the proxy rotates across. Scales `proxy`-mode rate floors so each upstream stays within its per-IP ceiling. Default: `1` (no scaling). |
+| `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
+| `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
+| `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
+| `SPOTIFY_CLIENT_ID` | No¹ | Spotify Client ID — only needed for `import-spotify` |
+| `SPOTIFY_CLIENT_SECRET` | No¹ | Spotify Client Secret — only needed for `import-spotify` |
+
+¹ Both Spotify variables must be set together to use the Spotify importer. They are read by the **server** (the Spotify import runs inside the container behind `POST /import/spotify`), so they belong in `.env` rather than in the CLI host's shell.
+
+Data is persisted to `./data/` via a Docker volume.
+
+---
+
+## Tuning workers and rate limits
+
+The default config is safe for a single-IP machine syncing one artist at a time. The fastest legitimate way to scale up is to route seekr through an IP-rotating proxy: each source's rate limit is enforced per source IP, so N rotating upstream IPs deliver roughly N× the per-source ceiling.
+
+### How the tuning works
+
+Three knobs interact, and only one of them needs explicit attention in most cases:
+
+1. **`PROXY_URL`** — points at the rotating proxy (e.g. HAProxy load-balancing across Wireguard tunnels to a commercial VPN).
+2. **`RATE_LIMIT_PROFILE=proxy`** — switches each source client from single-IP floors to per-IP floors that get divided by the IP count, so aggregate throughput across the rotator stays within each upstream's per-IP ceiling.
+3. **`PROXY_IP_COUNT`** — the divisor. Tell seekr how many IPs the rotator is delivering and the floors auto-scale.
+
+`MAX_WORKERS` (the parallel sync worker count) defaults to `PROXY_IP_COUNT`, so a single env var controls both the rate floor and the concurrency. Override `MAX_WORKERS` only when you want them to diverge (e.g. push higher concurrency than IP count for a one-time bulk load).
+
+### Per-IP floors used in proxy mode
+
+| Source | Per-IP floor | Reasoning |
+|---|---|---|
+| Discogs | 1.0s (60/min) | Documented per-IP limit, verified empirically. The tightest of the three. |
+| MusicBrainz | 1.0s (60/min) | Documented "be a good citizen" rate. Their server is more lenient in practice but we stay at docs. |
+| Deezer | 0.1s (600/min) | Documented ~50 req/5sec per IP. |
+
+With `PROXY_IP_COUNT=6` these become aggregate floors of 0.17s for Discogs, 0.17s for MB, and 0.017s for Deezer — delivering roughly 360/min, 360/min, and 3600/min respectively when the rotator spreads load evenly.
+
+### Recipes
+
+**Initial bulk sync with 6 rotating IPs**
+
+```env
+PROXY_URL=http://your-haproxy:port
+RATE_LIMIT_PROFILE=proxy
+PROXY_IP_COUNT=6
+# MAX_WORKERS unset — auto-tracks PROXY_IP_COUNT
+```
+
+A library that would take a week on a single IP shrinks to roughly a day at this setting.
+
+**Scaling down to 3 IPs later**
+
+```env
+PROXY_IP_COUNT=3
+```
+
+Floors and worker count re-scale automatically. No other changes.
+
+**Direct connection (no proxy)**
+
+```env
+PROXY_URL=
+# RATE_LIMIT_PROFILE and PROXY_IP_COUNT both ignored when PROXY_URL is unset.
+```
+
+Or set `RATE_LIMIT_PROFILE=default` explicitly.
+
+**Push harder during a one-time backfill**
+
+```env
+PROXY_IP_COUNT=6
+MAX_WORKERS=12   # twice the IP count
+```
+
+This raises concurrency without changing the per-IP floors, which can help when worker phases drift out of sync and one source briefly has slack while another is saturated. Watch the logs — if you see persistent 429/503 responses, dial `MAX_WORKERS` back to `PROXY_IP_COUNT`.
+
+### Verifying your topology
+
+Two sanity checks before relying on the multiplier:
+
+1. **Confirm the proxy actually rotates per request.** Run from inside the container or from any host that can reach the proxy:
+
+   ```bash
+   for i in $(seq 1 6); do
+     curl -s -x "$PROXY_URL" https://api.ipify.org
+     echo
+   done
+   ```
+
+   You should see different IPs across calls (or cycling through your full pool). If they're all the same, HAProxy is sticking to one upstream — likely a `balance source` or connection-level config issue.
+
+2. **Measure the actual achievable rate.** Watch `docker logs -f seekr` during a real sync — the per-artist log lines (`[i/N] <name>: <albums> albums, <tracks> tracks`) give you a wall-clock-throughput floor without needing a separate probe. If the multiplier doesn't show up, the rotator is almost certainly not actually rotating per request (see check #1).
+
+### When the limits aren't the bottleneck
+
+A note of realism: even at 6 IPs the Discogs ceiling of ~360/min remains the dominant constraint, because each artist sync makes several Discogs calls (artist lookup + paginated releases + master lookups). MusicBrainz and Deezer per-IP floors are loose enough that they won't be exercised in steady-state sync. Tuning their floors lower has no measurable effect; tuning `PROXY_IP_COUNT` upward does, linearly, until Discogs caps you again.
+
+---
+
+## Walkthrough: from artist to wanted list
+
+This section traces what actually happens inside seekr, step by step, so you can understand the data model without reading the code.
+
+### Step 1 — Adding an artist
+
+Adding an artist requires identifying them by `source` and `source_artist_id` — the source-native identifier on Discogs, MusicBrainz, or Deezer. The CLI and importers do this for you; calling `POST /artists` directly requires you to supply both.
+
+When an artist is added, seekr does three things immediately:
+
+1. **Insert the row** — anchored on the supplied source, with optional cross-references to the other two sources.
+2. **Cross-source ID resolution** — if cross-references weren't supplied, the server searches MusicBrainz and Deezer by name to fill in any missing IDs. These let later syncs pull discographies from sources beyond the anchoring one.
+3. **Initial discography sync** — immediately fetches the artist's full release list from each source for which an ID is known. See Step 2.
+
+The artist is stored with a `monitor_mode` you choose at add-time:
+
+| Mode | Meaning |
+|---|---|
+| `all` | Every release is automatically monitored (the default) |
+| `selected` | Only releases you manually flag are monitored |
+| `none` | The artist is tracked but no releases are monitored — useful for ownership scanning without generating a wanted list |
+
+### Step 2 — Building the discography
+
+For each source, seekr pages through the artist's releases and writes them into the local database. A few things happen during this process:
+
+**Release types** — all releases are kept; nothing is filtered out at sync time. Each release is normalised to one of: Album, EP, Single, Compilation, Live, Soundtrack, Remix, Mixtape, Demo, or Other. MusicBrainz wins release-type classification on merged records (it has the richest vocabulary); other sources contribute best-effort types. The `monitored` and `owned` flags — not the release type — control what surfaces in the missing/wanted lists.
+
+**Deduplication** — releases from different sources are matched by normalised title (lowercased, punctuation stripped, accents folded). If Discogs and MusicBrainz both report "Dummy", they become a single database row, not two. The row keeps the metadata (title, year, release type) from whichever source has higher priority.
+
+**The `monitored` flag** is set at insert time based on the artist's `monitor_mode`:
+- `monitor_mode = all` → every album starts with `monitored = 1`
+- `monitor_mode = selected` or `none` → every album starts with `monitored = 0`
+
+`monitored` controls whether an album appears in the missing list. Unmonitored albums are stored in the database but invisible to the wanted workflow.
+
+### Step 3 — Marking ownership
+
+seekr tracks which albums you already have via the `owned` flag. There are three ways to set it:
+
+- **Manually** — `seekr own <album_id>` or `POST /albums/{id}/own`
+- **Filesystem scan** — `seekr scan /path/to/music` walks your music directory, matches folder names against the database by artist and album title, and marks matched albums as owned. Requires artists to already be monitored.
+- **Collection importer** — reads MusicBrainz, Discogs, or Deezer artist IDs from MP3 tag frames (written by beets at tagging time) to identify each album's contributing artist(s) accurately, then adds any artist not yet monitored and marks the album owned. Multi-value tags (collaborations) fan out: the album is registered under each contributing artist's discography.
+
+When an album is marked owned, it is also set `monitored = 0`. Owned albums disappear from the missing and wanted lists automatically — you already have them.
+
+### Step 4 — The missing list
+
+`GET /artists/{id}/missing` returns albums where `monitored = 1` and `owned = 0`. This is the gap between what you're tracking and what you own. Track listings are included in the response if they've been fetched.
+
+### Step 5 — Marking wanted and fetching tracks
+
+The `wanted` flag is a separate layer on top of monitored/missing. It signals "I actively want to find this" rather than just "this is missing".
+
+When you run `seekr want artist "Portishead"` (or `POST /artists/{id}/wanted`), seekr:
+
+1. Checks whether any monitored, unowned albums are missing track listings
+2. If so, fetches tracks for those albums — trying each source in priority order (Discogs → MusicBrainz → Deezer by default), using the first that returns results
+3. Sets `wanted = 1` on all monitored, unowned albums for that artist
+
+Track fetching uses the source IDs resolved during sync: Discogs master IDs, MusicBrainz release group IDs, or Deezer album IDs. This is why track listings appear on the wanted list without a separate manual step.
+
+You can also mark individual albums wanted with `seekr want album <id>`, which does the same track fetch for just that album.
+
+### Step 6 — The wanted list
+
+`GET /wanted` returns every album where `wanted = 1`, `monitored = 1`, and `owned = 0`. Each entry includes the full track listing nested by disc, grouped by artist. This is the endpoint designed to be consumed by a download client or shopping list.
+
+`GET /wanted/artists` returns a summary: just the artists that have at least one wanted album, with a count.
+
+### Flag summary
+
+| Flag | Set when | Cleared when |
+|---|---|---|
+| `monitored` | Album inserted with the parent artist in `monitor_mode = all`; or manually flagged in `selected` mode | Album marked as owned |
+| `owned` | Marked owned via API, scan, or importer | Manually unmarked (`set_owned(album_id, False)` — no DELETE endpoint currently exposed) |
+| `wanted` | You explicitly mark the artist or album as wanted | Manually unmarked; or album marked as owned |
+
+An album only appears on the wanted list when all three conditions align: `monitored = 1`, `owned = 0`, `wanted = 1`.
+
+> `monitor_mode` is set at artist-creation time and can be changed afterwards via `PUT /artists/{id}/monitor-mode` (or `seekr monitor-mode <artist> <mode>`). Changing it backfills `albums.monitored` to match the new mode — every album in `all`, none in `selected`/`none` — except albums whose `monitor_override` flag is set (currently, owned albums), which are left untouched. The `wanted` flag is preserved across a mode change: an album that becomes unmonitored simply drops off the wanted list, and switching back to `all` restores it.
+
+---
+
+## CLI reference
+
+The `seekr` CLI talks to the API and is the easiest way to manage your library day-to-day.
+
+```bash
+# Configure the server URL (default: http://localhost:8000)
+export SEEKR_URL=http://localhost:8000
+export SEEKR_API_KEY=your_key   # if auth is enabled
+export SEEKR_MUSIC_ROOT=/music  # default path for `seekr scan`
+```
+
+```bash
+seekr search <query>                   # Search Discogs for artists (already-monitored hits are flagged "[monitored]")
+seekr add <name_or_id> [...]           # Add artists to monitor
+seekr remove <name_or_id> [...]        # Stop monitoring artists (deletes albums + tracks)
+
+seekr artists                          # List monitored artists
+seekr artists <query>                  # Filter by name
+seekr albums <name_or_id>              # List all albums for an artist
+seekr missing <name_or_id>             # List unowned monitored albums
+
+seekr sync <name_or_id> [...]          # Sync specific artists
+seekr sync --all                       # Sync all artists
+seekr sync 'B*'                        # Sync all artists starting with B
+seekr sync --all --skip-synced-within 7d  # Skip recently synced artists
+
+seekr want artist <name_or_id> [...]   # Mark all missing albums as wanted
+seekr want album <album_id> [...]      # Mark specific albums as wanted
+seekr unwant artist <name_or_id> [...] # Unmark all albums for an artist
+seekr unwant album <album_id> [...]    # Unmark specific albums
+
+seekr wanted                           # List all wanted releases (with tracks)
+seekr wanted artists                   # List artists with wanted releases
+
+seekr own <album_id> [...]             # Mark albums as owned
+seekr scan [path]                      # Scan filesystem and mark owned
+
+seekr import-collection <path>         # Bulk-import a tagged music library
+                                       #   (reads source IDs from MP3 tags)
+seekr import-spotify <url|uri|id>      # Import artists from a Spotify playlist
+seekr import-spotify --status <job_id> # Re-attach to a running/finished import
+```
+
+**Examples:**
+
+```bash
+seekr add "Hybrid" "Logistics" 5129
+seekr want artist "Apollo 440" "Hybrid"
+seekr missing "Apollo 440"
+seekr import-collection /music --workers 4
+seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
+```
+
+> **Shell globbing for sync prefixes:** wrap prefixes in quotes — `'B*'` or `"B*"` — to prevent your shell from expanding the `*` into local filenames before it reaches seekr.
+
+> **Identifiers:** numeric `<id>` arguments to `remove`/`sync`/`albums`/`missing`/`want`/`unwant` are the **local artist ID** as printed in the `ID` column of `seekr artists` — *not* a Discogs/MusicBrainz/Deezer ID. The one exception is `seekr add`, where a numeric arg is a Discogs ID (looked up via Discogs search, since the artist isn't in your library yet). `<album_id>` is always the local album ID as printed by `seekr albums`.
+
+---
+
+## API reference
+
+If API key auth is enabled, add `-H "X-API-Key: YOUR_KEY"` to every request below.
+
+Interactive Swagger docs: `http://localhost:8000/docs`. OpenAPI schema: `/openapi.json`.
+
+### Health
+
+```bash
+# Unauthenticated liveness/readiness probe — verifies DB is reachable.
+curl http://localhost:8000/health
+# => {"status": "ok"}  (200) or 503 if the DB is unreachable
+```
+
+The `/health`, `/docs`, `/openapi.json`, and `/redoc` paths bypass API key auth so orchestrator probes and humans can hit them.
+
+### Artists
+
+```bash
+# List all monitored artists
+curl http://localhost:8000/artists
+
+# Filter by name
+curl "http://localhost:8000/artists?q=port"
+
+# Get a single artist by local id
+curl http://localhost:8000/artists/42
+
+# Search Discogs for an artist (name search)
+curl "http://localhost:8000/artists/search?q=Portishead"
+
+# Browse an artist's Discogs releases (paginated; path param is a Discogs ID, NOT a local id)
+curl "http://localhost:8000/artists/search/releases/123456?page=1&per_page=50"
+
+# Add an artist to monitor (triggers initial sync)
+# 'source' must be 'discogs', 'musicbrainz', or 'deezer'.
+# 'source_artist_id' is the identifier on that source (UUID for MB, integer otherwise).
+# Cross-references (discogs_id, mb_id, deezer_id) are optional — when omitted the
+# server attempts name-based resolution on the missing sources.
+curl -X POST http://localhost:8000/artists \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source": "discogs",
+    "source_artist_id": "123456",
+    "name": "Portishead",
+    "discogs_id": 123456,
+    "monitor_mode": "all"
+  }'
+
+# Sync a single artist (albums + tracks)
+curl -X POST http://localhost:8000/artists/42/sync
+
+# Mark all missing albums for an artist as wanted (fetches tracks if needed)
+curl -X POST http://localhost:8000/artists/42/wanted
+
+# Unmark all wanted albums for an artist
+curl -X DELETE http://localhost:8000/artists/42/wanted
+
+# Remove an artist entirely (cascades to their albums and tracks)
+curl -X DELETE http://localhost:8000/artists/42
+
+# Change an artist's monitor mode (backfills albums.monitored)
+curl -X PUT http://localhost:8000/artists/42/monitor-mode \
+  -H "Content-Type: application/json" \
+  -d '{"monitor_mode": "selected"}'
+```
+
+`monitor_mode` options: `all` (monitor every release), `selected` (manual selection), `none` (track only). It is set at artist-creation time and can be changed afterwards via `PUT /artists/{id}/monitor-mode`, which backfills `albums.monitored` to match (owned albums excepted).
+
+`POST /artists` is idempotent at the (`discogs_id` / `mb_id` / `deezer_id`) layer: if any provided cross-reference already matches an existing row, the server returns **409 Conflict** with a structured detail carrying the existing artist's local id:
+
+```json
+{ "detail": { "detail": "Artist already monitored", "artist_id": 42 } }
+```
+
+Importers use this to recover from races without losing track of which artist they intended to add.
+
+> **Path parameter naming:** the `{artist_id}` in routes above is the **local DB primary key** assigned at insert time, returned in the `id` field on `/artists` and in the `artist_id` field on the `POST /artists` response. It is **not** the Discogs ID. The one exception is `/artists/search/releases/{discogs_id}` which is a raw passthrough to the Discogs API — that route takes a Discogs ID because Discogs's API does.
+
+### Source-direct artist lookup
+
+These three endpoints proxy the underlying source's "get artist by ID" call. Used internally by the collection importer to disambiguate which source a tag-embedded numeric ID belongs to by comparing the returned name against the directory name.
+
+```bash
+# Get the canonical name for an artist on each source
+curl http://localhost:8000/sources/discogs/artists/123456
+curl http://localhost:8000/sources/musicbrainz/artists/8538e728-ca0b-4321-b7e5-cff6565dd4c0
+curl http://localhost:8000/sources/deezer/artists/123456
+
+# All three return: {"id": ..., "name": ...} on hit, 404 on miss, 502 on transient error.
+```
+
+### Albums
+
+```bash
+# List all albums for an artist (artist_id = local DB id)
+curl http://localhost:8000/artists/42/albums
+
+# List monitored albums not yet owned (with track listings)
+curl http://localhost:8000/artists/42/missing
+
+# Mark an album as owned
+curl -X POST http://localhost:8000/albums/100/own
+
+# Mark a specific album as wanted
+curl -X POST http://localhost:8000/albums/100/wanted
+
+# Unmark a specific album as wanted
+curl -X DELETE http://localhost:8000/albums/100/wanted
+
+# Fetch and store tracks for a single album
+curl -X POST http://localhost:8000/albums/100/tracks
+```
+
+### Wanted
+
+```bash
+# List all wanted missing albums (with full track listings)
+curl http://localhost:8000/wanted
+
+# List artists that have at least one wanted album
+curl http://localhost:8000/wanted/artists
+```
+
+### Sync
+
+```bash
+# Trigger a full background sync of all artists
+curl -X POST http://localhost:8000/sync
+
+# Sync with options: 8 workers, only artists starting with "B"
+curl -X POST "http://localhost:8000/sync?workers=8&prefix=B"
+
+# Skip artists already synced in the last 7 days
+curl -X POST "http://localhost:8000/sync?skip_synced_within=7d"
+```
+
+`workers` (1–64) overrides the default for this request only. When omitted, the default is computed at server startup from (in order): `MAX_WORKERS` env var, then `PROXY_IP_COUNT` env var, then `4`. The response echoes the value actually used in its `workers` field.
+
+`skip_synced_within` accepts a number followed by a unit: `s`, `m`, `h`, `d`, or `w` (e.g. `12h`, `30m`, `7d`). Artists that have never been synced are always included regardless of this setting.
+
+Only one full sync runs at a time; subsequent `POST /sync` calls return `{"status": "sync_already_running"}` until the in-flight job finishes.
+
+### Import
+
+```bash
+# Kick off a Spotify playlist import. Returns immediately with a job_id;
+# the actual work runs in a background thread. `playlist` accepts a full
+# open.spotify.com URL, a spotify:playlist:<id> URI, or a bare 22-char ID.
+curl -X POST http://localhost:8000/import/spotify \
+  -H "Content-Type: application/json" \
+  -d '{"playlist": "37i9dQZF1DXcBWIGoYBM5M", "dry_run": false, "workers": 2}'
+# => {"status": "started", "job_id": "a231869e2c22", ...}
+
+# Poll the job — returns {status, progress, result|null, error|null, ...}.
+# `status` is one of: queued, running, ok, error.
+curl http://localhost:8000/import/spotify/a231869e2c22
+
+# List recent import jobs (most-recent first; capped at 50 in memory).
+curl http://localhost:8000/import/spotify
+```
+
+Requires `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` to be set on the server. Without them, `POST /import/spotify` returns 400. Jobs are stored in process memory and do not survive a container restart — a job that was running when the container restarts will appear gone (404 on the GET). Track listing fetches happen during the import for every newly-monitored artist, so a large playlist can take a long time against Discogs's per-IP rate limit.
+
+---
+
+## Importers
+
+### Filesystem scan
+
+Scan a local music folder and mark albums as owned. Expects the standard `Artist/Album (Year)/` directory layout. Artists must already be monitored — this importer never creates artists, only matches existing rows by name.
+
+```bash
+seekr scan /path/to/music [--dry-run]
+```
+
+`seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
+
+#### `mark_owned.py` — standalone equivalent
+
+A standalone equivalent ships as `mark_owned.py` for environments where you don't want the full CLI on hand — e.g. a one-off `cron` job on a NAS, a recovery script, or any host where only `requests` + the `matching.py` module are easily available. It does exactly what `seekr scan` does, with the same algorithm and the same `matching.py` normaliser, so identical input produces identical matches.
+
+```bash
+python mark_owned.py /path/to/music --api http://localhost:8000 [--dry-run] [--api-key KEY]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--api` | `http://localhost:8000` | seekr base URL |
+| `--api-key` | — | API key if server auth is enabled |
+| `--dry-run` | off | Preview without writing |
+
+**Why two implementations?** `mark_owned.py` and `seekr scan` are deliberately independent. `seekr scan` reads its config from the shared `SEEKR_URL` / `SEEKR_API_KEY` environment variables and goes through the CLI's retrying `SeekrClient` HTTP wrapper, which depends on the rest of the single-file CLI being on disk. `mark_owned.py` is a self-contained ~170-line script with no dependency on the CLI script; it can be `scp`'d to any host with Python + `requests` + the project's `matching.py` and run on its own. The two share `matching.py`, so changes to title normalisation affect both, but neither imports the other.
+
+**When to use which:**
+- On any host that already has the `seekr` CLI installed → use `seekr scan`. It's shorter, picks up your env vars, and gets the same retry behaviour as every other CLI command.
+- On a minimal host (NAS, container, recovery shell) where shipping the full CLI is overkill → use `mark_owned.py`. It needs only `requests` and the project's `matching.py` to run.
+
+### Collection importer
+
+Bulk-import a music library tagged by [beets](https://beets.io/) (or any tagger that writes MusicBrainz / Discogs / Deezer artist IDs into ID3 frames). Reads source IDs from MP3 file tags to identify each album's contributing artist(s), then adds those artists if they aren't yet monitored and marks the album as owned.
+
+The filesystem walk is the slow part (minutes on a large library) and is cached per music root under `$XDG_CACHE_HOME/seekr/` (or `~/.cache/seekr/`) — subsequent runs reuse the scan and jump straight to the import work. Pass `--rebuild-cache` after adding or removing albums to refresh it.
+
+Expects the standard beets path format:
+```
+$albumartist/$album ($year)/disc-track title.mp3
+e.g. Portishead/Dummy (1994)/1-01 Mysterons.mp3
+```
+
+**How it resolves artists:**
+
+For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artist Id` as fallback) from one representative MP3 file. beets writes a single value when the source was MusicBrainz (a UUID), or a numeric ID when the source was Discogs or Deezer.
+
+- **UUID** → resolved via MusicBrainz; artist anchored on `source=musicbrainz`.
+- **Numeric** → probed against Discogs and Deezer in parallel; whichever returned name matches the directory name wins. (Required because Discogs and Deezer use overlapping numeric ID spaces and the same integer may exist on both with totally unrelated artists.)
+- **Multi-value tag** (semicolon-separated, used by beets for collaborations like "Artist A vs Artist B") → each contributing artist is resolved and added separately. The album is marked owned under each artist's discography.
+- **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour).
+
+Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row.
+
+`seekr import-collection` is implemented inline in the `seekr` CLI (no separate `import_collection.py` module). The server URL and API key come from the standard `SEEKR_URL` / `SEEKR_API_KEY` environment variables — the same ones the rest of the CLI reads — not from per-command flags.
+
+```bash
+pip install -r requirements-cli.txt   # adds mutagen + tqdm
+export SEEKR_URL=http://localhost:8000
+export SEEKR_API_KEY=...               # only if server auth is enabled
+
+seekr import-collection /path/to/music --monitor-mode none --workers 4
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` | off | Preview without writing |
+| `--workers` | `2` | Parallel workers (capped to 64) |
+| `--monitor-mode` | `none` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
+| `--rebuild-cache` | off | Ignore any cached scan and walk the filesystem fresh |
+| `--verbose` | off | Debug logging |
+
+The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled.
+
+**Scan cache location.** `$XDG_CACHE_HOME/seekr/scan-<hash>.json` (or `~/.cache/seekr/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither location is writable). The cache key is a hash of the absolute music-root path, so multiple roots cache independently and switching between them doesn't invalidate either. Delete the file or pass `--rebuild-cache` to force a fresh walk.
+
+### Spotify playlist importer
+
+Import every artist from a public Spotify playlist. Artists not yet monitored are added and synced; all missing albums are marked as wanted with track listings fetched.
+
+Unlike the collection importer, the Spotify importer has only artist names to work with (Spotify doesn't expose third-party IDs), so it resolves each artist via Discogs name search — see the "Name-based cross-source resolution is approximate" limitation above.
+
+The actual import runs **inside the seekr container**, behind `POST /import/spotify`. The CLI kicks off a job, polls its status, and prints the summary when it finishes. Set the credentials in `.env` (or however else the container picks up env vars) — there's no CLI-host configuration any more.
+
+Requires a Spotify app — create one at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) (no callback URL or scopes needed; uses the Client Credentials flow). Set both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in `.env` and restart the container so the server picks them up.
+
+```bash
+# Via the CLI (server must have the Spotify creds in its env)
+seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
+
+# Detach with Ctrl-C — the import keeps running on the server.
+# Reattach later with --status to keep watching it:
+seekr import-spotify --status a231869e2c22
+
+# Or directly against the API
+curl -X POST http://localhost:8000/import/spotify \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: YOUR_KEY" \
+  -d '{"playlist": "37i9dQZF1DXcBWIGoYBM5M", "workers": 2}'
+```
+
+Accepts a full `open.spotify.com` URL, a `spotify:playlist:<id>` URI, or a bare 22-character playlist ID. The CLI validates the format locally before contacting the server, so typos give an immediate error.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` | off | Resolve and report, but don't write to the DB |
+| `--workers` | `2` | Parallel workers on the server. Discogs's 1 req/sec/IP floor caps useful parallelism at ~2 on a single-IP setup; raise it only if you've configured `PROXY_URL`. |
+| `--poll-interval` | `2.0` | Seconds between status polls from the CLI |
+| `--status JOB_ID` | — | Re-attach to a running or finished job instead of kicking off a new one. Mutually exclusive with the playlist argument. |
+| `--verbose` | off | Debug logging on the CLI side. The server's per-artist log lines always go to the container logs (`docker logs -f seekr`). |
+
+---
+
+## Troubleshooting
+
+**`docker compose up` fails with "env file not found"**
+Compose requires a `.env` file because `docker-compose.yaml` declares `env_file: - .env`. Run `cp env.example .env` and set at minimum `DISCOGS_TOKEN`.
+
+**Sync seems stuck / very slow**
+Each source throttles by source IP — Discogs at 60/min is the tightest. A large library (hundreds of artists) can take many hours against a single IP. Progress is in the container logs: `docker logs -f seekr`. To accelerate, route through an IP-rotating proxy and set `PROXY_IP_COUNT` to your upstream pool size — see [Tuning workers and rate limits](#tuning-workers-and-rate-limits) for the full recipe.
+
+**`urllib3` warns about "read timeout"**
+`urllib3` sometimes labels connect timeouts as "read timeout=X" in its warnings — the value reported is actually the connect timeout. If you see these frequently under load, raise `HTTP_CONNECT_TIMEOUT` (default 10s) rather than `HTTP_READ_TIMEOUT`.
+
+**Wrong MusicBrainz or Deezer artist resolved**
+This only happens with name-based addition (the CLI `add` command, Spotify importer, or `POST /artists` without cross-references supplied). The collection importer reads source IDs directly from file tags so it isn't subject to name ambiguity. To correct an incorrect cross-reference manually, edit `artists.mb_id` / `artists.deezer_id` directly in the SQLite DB — seekr doesn't currently expose a corrective API.
+
+**Healthcheck failing / container restarting**
+`/health` checks SQLite is reachable. The most common cause of failures is permissions on the `./data` volume — the container runs as UID 1000 and needs write access. `chown -R 1000:1000 ./data` on the host typically resolves it.
+
+**`401`/`403` everywhere after setting `SEEKR_API_KEY`**
+Every request except `/health` and the docs paths needs `X-API-Key: <value>`. Don't forget to set `SEEKR_API_KEY` in your CLI environment as well as the server's `.env`.
+
+**Albums showing up twice for the same release**
+The deduplicator matches by normalised title. Significantly different editions ("Dummy" vs "Dummy: Deluxe Edition" with parenthetical suffixes) will be treated as different albums. There's no built-in merge — manual cleanup in the DB is required.
+
+---
+
+## Data & backups
+
+The entire application state lives in a single SQLite file.
+
+| Mode | DB location |
+|---|---|
+| Docker (default) | `./data/seekr.db` on the host (mapped to `/data/seekr.db` in the container) |
+| Local dev (default) | `./seekr.db` next to your working directory |
+| Override | Set `SEEKR_DB_PATH` to any path you like |
+
+SQLite runs in WAL mode, so the live directory may also contain `seekr.db-wal` and `seekr.db-shm` files. For a safe hot backup, use the SQLite `.backup` command or `sqlite3 seekr.db ".backup '/path/to/backup.db'"` — copying just the `.db` file while the server is running can lose recent writes.
+
+To restore: stop the container, replace the file, restart. The schema migration runner will run any new migrations idempotently on startup; downgrading to an older codebase against a newer DB is not supported.
+
+There's no separate config to back up — all settings are environment variables.
+
+---
+
+## Project structure
+
+```
+.
+├── main.py               # FastAPI app: routes, auth middleware, lifespan
+├── sync.py               # Per-artist + bulk sync orchestration, source registry
+├── db.py                 # SQLite data access layer (writes serialised via lock)
+├── migrations.py         # Idempotent schema migrations
+├── matching.py           # Title normalisation + cross-source album matching
+├── import_spotify.py     # Spotify playlist importer (server-side; called by
+│                         #   POST /import/spotify — NOT a host script)
+├── sources/              # Source clients
+│   ├── __init__.py       #   BaseClient + RateLimiter + RemoteAlbum/RemoteTrack
+│   ├── discogs.py        #   Discogs client
+│   ├── musicbrainz.py    #   MusicBrainz client
+│   ├── deezer.py         #   Deezer client
+│   └── spotify.py        #   Spotify Web API client (Client Credentials)
+│
+├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
+│                         #   Self-contained: includes the HTTP client,
+│                         #   `seekr scan` filesystem importer, and
+│                         #   `seekr import-collection` tag-aware importer
+│                         #   all inline. Only stdlib + `requests` needed
+│                         #   for the core commands; mutagen + tqdm are
+│                         #   lazy-imported by `import-collection`.
+├── mark_owned.py         # Standalone host-side filesystem-scan importer
+│                         #   (equivalent to `seekr scan`; kept for direct
+│                         #   `python mark_owned.py` invocation without
+│                         #   the full CLI).
+│
+├── Dockerfile            # Multi-stage Alpine build, non-root user, tini PID 1
+├── docker-compose.yaml   # Single-service compose with /data volume + healthcheck
+├── build_seekr.sh        # Build & push to a private registry
+├── env.example           # Annotated env-var template
+├── requirements.txt      # Server runtime dependencies
+└── requirements-cli.txt  # Minimal deps for the `seekr` CLI on a host machine
+```
+
+> **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer`, `sources.spotify` regardless.
+
+---
+
+## Architecture
+
+### Process model
+
+The server is a single uvicorn worker. Background work (full syncs, Spotify imports) runs via FastAPI `BackgroundTasks` in the same process. This is deliberate:
+
+- A module-level `threading.Lock` (`_full_sync_lock`) prevents overlapping full syncs. Spotify imports run with no equivalent lock — multiple concurrent imports are allowed, and the per-job worker pool plus the DB write lock keep them consistent.
+- All writes go through `db._tx()` which acquires a module-level write lock before opening a `BEGIN IMMEDIATE` transaction. Concurrent writers from multiple threads serialise cleanly.
+- Background-job state for Spotify imports (status, progress, summary) lives in a module-level `OrderedDict` capped at 50 entries. It is not persisted — restarting the container clears it.
+- Scaling horizontally would break all of these. Keep `--workers 1`.
+
+### Data flow: `POST /artists`
+
+```
+HTTP request
+    │ {source, source_artist_id, name, [discogs_id], [mb_id], [deezer_id], monitor_mode}
+    ▼
+main.add_artist
+    ├─► db.find_artist_by_any_cross_ref       (idempotency check; 409 if already present)
+    ├─► sources.musicbrainz.resolve_artist    (name → MB ID — only if mb_id not supplied)
+    ├─► sources.deezer.resolve_artist         (name → Deezer ID — only if deezer_id not supplied)
+    ├─► db.add_artist                         (returns new local id)
+    └─► sync.sync_artist(artist_id)
+            ├─► _collect_discogs     ─┐ (only if discogs_id present)
+            ├─► _collect_musicbrainz ─┼─► merge by normalised title
+            ├─► _collect_deezer       ┘   (source_priority wins)
+            ├─► db.upsert_albums
+            └─► _fetch_tracks_for_artist (only if monitored & unowned)
+                    └─► tries each source in priority order
+```
+
+If the sync raises, `add_artist` calls `db.remove_artist(artist_id)` to roll back the row — no half-added artists.
+
+Each source's `_collect_*` step is guarded by whether the corresponding cross-reference ID is present on the artist row. An artist anchored on MusicBrainz with no Discogs or Deezer IDs will only sync from MusicBrainz; that's the expected behaviour for artists who don't exist on all three services.
+
+### Source clients
+
+Each client in `sources/` subclasses `BaseClient`, which provides:
+
+- A `requests.Session` with retry-on-5xx and connection pooling.
+- A per-client `RateLimiter` that sleeps the calling thread when over the configured budget.
+- Common (connect, read) timeout handling driven by `HTTP_CONNECT_TIMEOUT` / `HTTP_READ_TIMEOUT`.
+
+The `RateLimiter` locks only when reading/writing the counter — the actual `time.sleep()` happens outside the lock, so concurrent threads serialise their sleeps independently rather than pile up behind a single lock.
+
+Rate-limit floors come from `RATE_LIMIT_PROFILE`:
+- `default` — single-IP citizen rates (safe for all three sources from one machine).
+- `proxy` — per-source floors scaled by `PROXY_IP_COUNT`, intended for use with an IP-rotating proxy via `PROXY_URL`. **All three sources throttle per-IP** (verified empirically by the project's rate-limit probe), so the aggregate ceiling lifts by ~N for N rotating IPs.
+
+### Source priority
+
+`SOURCE_PRIORITY` (default `discogs,musicbrainz,deezer`) controls two things:
+
+1. **Album metadata wins** — when two sources report the same album (matched by normalised title), the higher-priority source's title/year/thumb are kept. **`release_type` is an exception**: MusicBrainz always wins for it, regardless of source priority, because MB is the only source with a rich type vocabulary (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other on top of Album/EP/Single).
+2. **Track fetch order** — when fetching track listings, sources are tried in priority order; the first one that returns a non-empty list wins.
+
+Cross-source IDs are stored once per album, so re-fetching tracks doesn't re-resolve them.
+
+### Schema migrations
+
+`migrations.py` is an append-only list of `(name, function, manages_own_tx)` migrations. A `schema_migrations` table tracks which have already run. Migrations execute at startup via `db.init()`. To add one, **append** a new function to `MIGRATIONS` — never reorder or delete existing entries.
+
+Currently shipped migrations:
+
+| # | Name | What it does |
+|---|---|---|
+| 001 | `initial_schema` | Creates the `artists`, `albums`, and `tracks` tables together with their indexes, in one place. (Earlier per-step migrations were folded into this before the source-agnostic schema was introduced.) |
+| 002 | `unique_cross_refs` | Replaces the non-unique partial indexes on `artists.discogs_id` / `mb_id` / `deezer_id` with **UNIQUE** partial indexes. The non-unique form left it possible for two `artists` rows to point at the same external artist if two `POST /artists` requests raced past the application-level pre-check before either insert landed — common during collection imports, where collaborations cause the same contributing artist to be resolved from multiple albums in parallel. The unique form forces the second insert to fail hard at the DB layer; `db.add_artist` catches the `IntegrityError`, looks up the existing row by any cross-ref, and returns its `id` — so the caller's "ensure this artist is monitored" intent is satisfied either way. |
+
+The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
+
+### Importers vs server
+
+There are two filesystem-walking importers and one playlist importer for Spotify. The split between host-side and server-side reflects a hard constraint: the container doesn't mount the music directory, so anything that walks the filesystem has to run wherever the music lives.
+
+- **`seekr scan` and `seekr import-collection` are host-side**, and both are implemented **inline inside the single-file `seekr` CLI script** — not in separate Python modules. They drive the server purely through its HTTP API (the same `SeekrClient` HTTP wrapper that powers the rest of the CLI), so the container does not need to know they exist. They run on whatever machine can both read the music files and reach the server's HTTP port.
+
+  `mark_owned.py` is a small standalone equivalent of `seekr scan` (same algorithm, same `matching.py` dependency) kept around so a user can run `python mark_owned.py /path` without installing the full CLI. The two implementations are intentionally independent so changes to one don't silently affect the other; `seekr scan` is the supported path.
+
+- **`import_spotify.py` runs inside the server.** Spotify is a network source with no filesystem involvement, and the server already has the source clients (Discogs/MusicBrainz/Deezer) wired up — so doing the work in-process against `db` and `sources` directly is far simpler than the HTTP-dance the CLI used to do. The endpoint is `POST /import/spotify`; the CLI's `seekr import-spotify` is a thin wrapper that starts the job and polls its status. Detaching with Ctrl-C leaves the job running on the server; reattach with `seekr import-spotify --status <job_id>`.
+
+Spotify import jobs live in process memory (a capped OrderedDict, last 50) — they don't survive a container restart. A job that was running when the container restarts will appear gone (404 on the status GET) and the partial work it did is whatever made it into the DB before the restart.
+
+---
+
+## Local development
+
+```bash
+pip install -r requirements.txt
+DISCOGS_TOKEN=your_token uvicorn main:app --reload
+```
+
+Useful tips:
+
+- The database is created automatically as `seekr.db` on first run. Schema migrations run automatically on startup. Override the location with `SEEKR_DB_PATH`.
+- `uvicorn --reload` is fine for iterating on routes, but be aware that the in-memory `_full_sync_lock` and `_spotify_jobs` registry are reset on every reload — don't trust the "already running" guard or any `--status` reattach across hot reloads.
+- Logs go to stdout, formatted with timestamps. uvicorn's own loggers are reconfigured at startup to match the rest of the app's format — see the top of `main.py`.
+- The interactive API docs at `/docs` are the fastest way to explore endpoints during development.
+
+To run the `seekr` CLI (and its inline `scan` / `import-collection` importers) on a different machine from the server, install just `requirements-cli.txt`:
+
+```bash
+pip install -r requirements-cli.txt
+```
+
+`requests` alone is enough for the everyday commands (`add`, `sync`, `want`, `scan`, etc.); `mutagen` and `tqdm` are lazy-imported the first time `seekr import-collection` runs, and the CLI prints a clear `pip install` hint if they're missing.
+
+---
+
+## Extending seekr
+
+### Adding a new source
+
+1. Create `sources/<name>.py` with a client class that subclasses `BaseClient`.
+2. Implement the minimum surface: `resolve_artist(name) -> Optional[external_id]`, list-albums-for-artist, and `fetch_tracks(external_id) -> Optional[list[RemoteTrack]]`.
+3. Add a `<name>_id` column to the `artists` table via a new migration and update the `source` `CHECK` constraint to include the new name. (Also add an index on the new column following the pattern of `idx_artists_mb_id`.)
+4. Wire the client into `SourceRegistry` in `sync.py` and add a `_collect_<name>` helper alongside the existing `_collect_discogs` / `_collect_musicbrainz` / `_collect_deezer`. Guard the call in `sync_artist` on `if artist.get("<name>_id"):` so artists without that cross-reference don't crash.
+5. Add a `/sources/<name>/artists/{<name>_id}` lookup endpoint in `main.py` (mirror the existing `lookup_discogs_artist` / `lookup_musicbrainz_artist` / `lookup_deezer_artist` shape). If host-side importers need to resolve artists by ID on the new source, also add a matching `fetch_<name>_artist` helper to the `seekr` CLI alongside the existing `fetch_discogs_artist` / `fetch_mb_artist` / `fetch_deezer_artist` helpers (they live in the `§ client` section of the single-file CLI).
+6. Add the new source's name to the `SOURCE_PRIORITY` parsing default.
+
+### Adding a new HTTP route
+
+1. Add the route to `main.py`. Place literal-path routes (`/artists/search/...`) **before** any variable route on the same prefix (`/artists/{artist_id}`) — FastAPI matches in registration order.
+2. Read/write the database through the `db` instance only — never open a SQLite connection directly. The write lock matters.
+3. If the route triggers a long-running operation, return immediately and dispatch via `BackgroundTasks`. Wrap with a non-blocking lock if it must not overlap with itself (see `_full_sync_lock` for the pattern).
+
+### Adding a migration
+
+Append a new `_mNNN_description` function to the `MIGRATIONS` list in `migrations.py`. Each function takes a `sqlite3.Connection` and runs whatever DDL/DML it needs. Do not modify existing migrations — production databases will already have them applied. If your migration needs to toggle `PRAGMA foreign_keys` (e.g. for a table rebuild), set the third tuple element to `True` and manage your own transactions.

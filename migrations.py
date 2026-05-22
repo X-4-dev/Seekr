@@ -1,0 +1,260 @@
+"""
+migrations.py - SQLite schema migrations for seekr.
+
+The migration system is small, idempotent, and append-only. Each migration
+has a stable name; when it has been applied to a DB, its name is recorded
+in the `schema_migrations` table so it never runs twice.
+
+History note: this file previously contained migrations 001-006 which
+incrementally evolved an older Discogs-only schema. Those migrations have
+been folded into the current `_m001_initial_schema` ahead of public
+release; the production schema is now defined in one place. Future schema
+changes are appended as m002, m003, etc.
+
+Schema overview:
+  - artists: source-agnostic. A row exists for each unique
+    (source, source_artist_id) pair, where source is one of
+    'discogs' | 'musicbrainz' | 'deezer'. Cross-reference columns
+    `discogs_id`, `mb_id`, `deezer_id` are populated opportunistically by
+    sync when an artist can be resolved on additional sources.
+  - albums: keyed by local `id`, referencing artists via `artist_id`
+    (the artists local PK, not any external ID).
+  - tracks: keyed by local `id`, referencing albums via `album_id`.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from typing import Callable
+
+log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Migration tracking
+# ---------------------------------------------------------------------------
+
+
+def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
+    """Create the schema_migrations bookkeeping table if missing."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+
+
+def _already_applied(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _record(conn: sqlite3.Connection, name: str) -> None:
+    conn.execute(
+        "INSERT INTO schema_migrations (name) VALUES (?)", (name,)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration 001: initial schema (consolidated)
+# ---------------------------------------------------------------------------
+
+
+def _m001_initial_schema(conn: sqlite3.Connection) -> None:
+    """Create the full seekr schema on a fresh DB.
+
+    Idempotent via IF NOT EXISTS — re-running is safe, but the migration
+    runner also gates this via schema_migrations so it normally won't.
+    """
+    conn.executescript(
+        """
+        -- ------------------------------------------------------------
+        -- artists
+        --
+        -- Source-agnostic. Each row represents a single artist as
+        -- known to one specific source. The local `id` is the PK that
+        -- albums (and any future tables) reference. `discogs_id`,
+        -- `mb_id`, `deezer_id` are cross-references populated when the
+        -- artist can be resolved on the respective service; they're
+        -- always nullable.
+        -- ------------------------------------------------------------
+        CREATE TABLE IF NOT EXISTS artists (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            source            TEXT    NOT NULL,
+            source_artist_id  TEXT    NOT NULL,
+            name              TEXT    NOT NULL,
+            profile           TEXT,
+            thumb             TEXT,
+            discogs_id        INTEGER,
+            mb_id             TEXT,
+            deezer_id         INTEGER,
+            monitor_mode      TEXT    NOT NULL DEFAULT 'all',
+            added_at          TEXT    NOT NULL,
+            synced_at         TEXT,
+            UNIQUE(source, source_artist_id),
+            CHECK(monitor_mode IN ('all','selected','none')),
+            CHECK(source IN ('discogs','musicbrainz','deezer'))
+        );
+
+        -- Helpful partial indexes on the cross-reference columns so we
+        -- can quickly find an existing artist by any known ID during
+        -- import-time dedup.
+        CREATE INDEX IF NOT EXISTS idx_artists_discogs_id
+            ON artists(discogs_id) WHERE discogs_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_artists_mb_id
+            ON artists(mb_id) WHERE mb_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_artists_deezer_id
+            ON artists(deezer_id) WHERE deezer_id IS NOT NULL;
+
+        -- ------------------------------------------------------------
+        -- albums
+        --
+        -- Many-to-one to artists via artist_id. (Multi-artist
+        -- collaborations are represented by inserting the same album
+        -- under each contributing artist; the UNIQUE constraint on
+        -- (artist_id, normalized_title) lets the same release exist
+        -- once per contributing artist without conflict.)
+        -- ------------------------------------------------------------
+        CREATE TABLE IF NOT EXISTS albums (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            artist_id           INTEGER NOT NULL
+                REFERENCES artists(id) ON DELETE CASCADE,
+            title               TEXT    NOT NULL,
+            normalized_title    TEXT    NOT NULL,
+            year                INTEGER,
+            thumb               TEXT,
+            release_type        TEXT    NOT NULL,
+            source              TEXT    NOT NULL,
+            source_priority     INTEGER NOT NULL,
+            owned               INTEGER NOT NULL DEFAULT 0,
+            monitored           INTEGER NOT NULL DEFAULT 0,
+            monitor_override    INTEGER NOT NULL DEFAULT 0,
+            added_at            TEXT    NOT NULL,
+            tracks_synced_at    TEXT,
+            discogs_master_id   INTEGER,
+            mb_release_group_id TEXT,
+            deezer_album_id     INTEGER,
+            wanted              INTEGER NOT NULL DEFAULT 0,
+            updated_at          TEXT,
+            UNIQUE(artist_id, normalized_title),
+            CHECK(release_type IN (
+                'Album','EP','Single',
+                'Compilation','Live','Soundtrack',
+                'Remix','Mixtape','Demo','Other'
+            ))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_albums_artist_owned_monitored
+            ON albums(artist_id, monitored, owned);
+
+        -- Partial index: only the wanted-album working set, which is
+        -- what most wanted-listing queries touch.
+        CREATE INDEX IF NOT EXISTS idx_albums_wanted
+            ON albums(wanted, monitored, owned)
+            WHERE wanted = 1;
+
+        -- ------------------------------------------------------------
+        -- tracks
+        --
+        -- Many-to-one to albums. medium_number + position uniquely
+        -- identify a track within its album.
+        -- ------------------------------------------------------------
+        CREATE TABLE IF NOT EXISTS tracks (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            album_id      INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            medium_number INTEGER NOT NULL DEFAULT 1,
+            position      INTEGER NOT NULL,
+            title         TEXT    NOT NULL,
+            UNIQUE(album_id, medium_number, position)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tracks_album_id ON tracks(album_id);
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration 002: enforce uniqueness on artist cross-references
+#
+# m001 had plain (non-unique) partial indexes on discogs_id / mb_id /
+# deezer_id. That left it possible to have two `artists` rows pointing at
+# the same external artist when concurrent POST /artists requests both
+# passed the application-level pre-check before either commit landed —
+# common during collection imports where collaborations cause the same
+# contributing artist to be resolved from multiple albums in parallel.
+#
+# The structural fix is a UNIQUE partial index per cross-ref column so
+# the second insert hard-fails at the DB level and the caller can
+# re-lookup to recover the existing row's id.
+# ---------------------------------------------------------------------------
+
+
+def _m002_unique_cross_refs(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_artists_discogs_id;
+        DROP INDEX IF EXISTS idx_artists_mb_id;
+        DROP INDEX IF EXISTS idx_artists_deezer_id;
+
+        CREATE UNIQUE INDEX idx_artists_discogs_id
+            ON artists(discogs_id) WHERE discogs_id IS NOT NULL;
+        CREATE UNIQUE INDEX idx_artists_mb_id
+            ON artists(mb_id) WHERE mb_id IS NOT NULL;
+        CREATE UNIQUE INDEX idx_artists_deezer_id
+            ON artists(deezer_id) WHERE deezer_id IS NOT NULL;
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# Registry
+#
+# Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
+# reserved for future migrations that need to toggle PRAGMA foreign_keys
+# (which can't be done inside a transaction). When True, the migration is
+# responsible for its own BEGIN/COMMIT/ROLLBACK and for calling _record().
+# ---------------------------------------------------------------------------
+
+MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
+    ("001_initial_schema", _m001_initial_schema, False),
+    ("002_unique_cross_refs", _m002_unique_cross_refs, False),
+]
+
+
+def run(conn: sqlite3.Connection) -> None:
+    """Run all pending migrations in order."""
+    _ensure_migrations_table(conn)
+
+    for entry in MIGRATIONS:
+        # Tolerate the legacy 2-tuple form for forward compatibility with
+        # any external callers (defaults to managed transaction).
+        if len(entry) == 3:
+            name, fn, manages_own_tx = entry
+        else:
+            name, fn = entry  # type: ignore[misc]
+            manages_own_tx = False
+
+        if _already_applied(conn, name):
+            continue
+        log.info("Applying migration: %s", name)
+
+        if manages_own_tx:
+            # Migration handles its own transactional safety and is
+            # responsible for calling _record() on success.
+            fn(conn)
+            # Safety net: if a self-managed migration forgot to record
+            # itself, do it here so we never silently re-run it.
+            if not _already_applied(conn, name):
+                with conn:
+                    _record(conn, name)
+        else:
+            with conn:
+                fn(conn)
+                _record(conn, name)

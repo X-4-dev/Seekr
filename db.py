@@ -1,0 +1,696 @@
+"""
+db.py - SQLite data access layer.
+
+Conventions:
+  - All writes go through `_tx()`, which yields a connection inside a
+    BEGIN IMMEDIATE transaction guarded by a module-level write lock.
+  - Reads use `_ro()` and do not hold the write lock.
+  - SQLite is opened with WAL + busy_timeout for concurrency.
+
+The lock is necessary because sqlite3 in WAL mode allows concurrent readers
+but only one writer at a time; the lock serializes our writers cleanly
+instead of relying on busy_timeout retries.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Iterator, Optional
+
+import migrations
+from matching import normalize_title
+
+log = logging.getLogger(__name__)
+
+VALID_MONITOR_MODES = {"all", "selected", "none"}
+VALID_RELEASE_TYPES = {
+    "Album", "EP", "Single",
+    "Compilation", "Live", "Soundtrack",
+    "Remix", "Mixtape", "Demo", "Other",
+}
+VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
+
+_write_lock = threading.Lock()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+
+    # ------------------------------------------------------------------
+    # Connection helpers
+    # ------------------------------------------------------------------
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=10000")
+        return conn
+
+    @contextmanager
+    def _ro(self) -> Iterator[sqlite3.Connection]:
+        """Read-only connection. No locking needed (WAL allows concurrent readers)."""
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        """Write transaction. Holds the global write lock for its duration."""
+        with _write_lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+
+    def init(self) -> None:
+        conn = self._connect()
+        try:
+            migrations.run(conn)
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Artists
+    # ------------------------------------------------------------------
+
+    def add_artist(
+        self,
+        *,
+        source: str,
+        source_artist_id: str,
+        name: str,
+        profile: Optional[str] = None,
+        thumb: Optional[str] = None,
+        discogs_id: Optional[int] = None,
+        mb_id: Optional[str] = None,
+        deezer_id: Optional[int] = None,
+        monitor_mode: str = "all",
+    ) -> tuple[int, bool]:
+        """Insert an artist anchored on one of the three sources.
+
+        Returns ``(local_id, created)``. ``created`` is True when a new
+        row was inserted, False when an existing row was returned
+        instead — either because the exact (source, source_artist_id)
+        was already present, or because a concurrent insert won a
+        cross-ref race. Callers use ``created`` to decide whether an
+        initial sync is needed: re-running it for an already-known
+        artist is wasted work.
+
+        `source_artist_id` is TEXT so it can hold both UUIDs (MB) and
+        integer IDs (Discogs, Deezer) in the same column.
+        """
+        if monitor_mode not in VALID_MONITOR_MODES:
+            raise ValueError(f"invalid monitor_mode: {monitor_mode}")
+        if source not in VALID_SOURCES:
+            raise ValueError(f"invalid source: {source}")
+        if not source_artist_id:
+            raise ValueError("source_artist_id is required")
+
+        with self._tx() as conn:
+            # Idempotency: if a row with this (source, source_artist_id)
+            # already exists, return its id and skip the insert. The DB
+            # also enforces this via UNIQUE constraint; doing it
+            # explicitly here lets us return the id either way.
+            existing = conn.execute(
+                """
+                SELECT id FROM artists
+                WHERE source = ? AND source_artist_id = ?
+                """,
+                (source, source_artist_id),
+            ).fetchone()
+            if existing:
+                return existing["id"], False
+
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO artists
+                        (source, source_artist_id, name, profile, thumb,
+                         discogs_id, mb_id, deezer_id,
+                         monitor_mode, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (source, source_artist_id, name, profile, thumb,
+                     discogs_id, mb_id, deezer_id,
+                     monitor_mode, _now()),
+                )
+                return cur.lastrowid, True
+            except sqlite3.IntegrityError:
+                # A concurrent insert landed first under a different
+                # (source, source_artist_id) but pointing at the same
+                # cross-ref (discogs_id / mb_id / deezer_id). Find that
+                # row and return its id — the caller's intent ("ensure
+                # this artist is monitored") is satisfied either way.
+                row = conn.execute(
+                    """
+                    SELECT id FROM artists
+                    WHERE (? IS NOT NULL AND discogs_id = ?)
+                       OR (? IS NOT NULL AND mb_id = ?)
+                       OR (? IS NOT NULL AND deezer_id = ?)
+                    LIMIT 1
+                    """,
+                    (discogs_id, discogs_id,
+                     mb_id, mb_id,
+                     deezer_id, deezer_id),
+                ).fetchone()
+                if row:
+                    return row["id"], False
+                # No cross-ref match — re-raise; something else
+                # violated a constraint and we shouldn't swallow it.
+                raise
+
+    def get_artist(self, artist_id: int) -> Optional[dict]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_artists(self) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT * FROM artists ORDER BY name"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def find_artist_by_any_cross_ref(
+        self,
+        *,
+        discogs_id: Optional[int] = None,
+        mb_id: Optional[str] = None,
+        deezer_id: Optional[int] = None,
+    ) -> Optional[dict]:
+        """Return the artist row matching ANY of the provided cross-refs,
+        or None if no match.
+
+        Raises ValueError if different cross-refs match different rows.
+        That should be vanishingly rare in practice (same person tagged
+        with conflicting IDs across sources) and a hard fail is safer
+        than silently merging or duplicating.
+
+        Used by the importer's dedup logic in Step 7: given a newly-
+        resolved artist with one or more known IDs, find any existing
+        row that matches, so we can attach albums to it rather than
+        creating a duplicate.
+        """
+        criteria = []
+        params: list = []
+        if discogs_id is not None:
+            criteria.append(("discogs_id = ?", discogs_id))
+        if mb_id is not None:
+            criteria.append(("mb_id = ?", mb_id))
+        if deezer_id is not None:
+            criteria.append(("deezer_id = ?", deezer_id))
+        if not criteria:
+            return None
+
+        where = " OR ".join(c[0] for c in criteria)
+        params = [c[1] for c in criteria]
+
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM artists WHERE {where}",
+                params,
+            ).fetchall()
+
+        if not rows:
+            return None
+        if len(rows) == 1:
+            return dict(rows[0])
+
+        # Multiple rows matched — different cross-refs pointed at
+        # different artists. Refuse to guess.
+        ids = sorted({r["id"] for r in rows})
+        raise ValueError(
+            f"cross-ref conflict: provided IDs "
+            f"(discogs_id={discogs_id!r}, mb_id={mb_id!r}, "
+            f"deezer_id={deezer_id!r}) match multiple existing artist "
+            f"rows: {ids}. Manual reconciliation required."
+        )
+
+    def remove_artist(self, artist_id: int) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM artists WHERE id = ?",
+                (artist_id,),
+            )
+
+    def update_artist_synced_at(self, artist_id: int) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET synced_at = ? WHERE id = ?",
+                (_now(), artist_id),
+            )
+
+    def set_monitor_mode(self, artist_id: int, monitor_mode: str) -> bool:
+        """Set an artist's monitor_mode and backfill albums.monitored.
+
+        Returns False if no such artist exists, True otherwise.
+
+        The album backfill mirrors the rule applied at insert time
+        (see add_artist / upsert_albums): in 'all' mode every album is
+        monitored; in 'selected'/'none' it is not. Rows with
+        monitor_override = 1 are left untouched — that flag marks an
+        album whose monitored state was set deliberately (currently by
+        set_owned) and must not be clobbered by a mode flip.
+
+        The `wanted` flag is deliberately NOT cleared when an album
+        becomes unmonitored: the album simply drops off /wanted (which
+        requires monitored = 1), and flipping the mode back to 'all'
+        restores it. This preserves the user's wanted intent across a
+        round-trip.
+        """
+        if monitor_mode not in VALID_MONITOR_MODES:
+            raise ValueError(f"invalid monitor_mode: {monitor_mode}")
+
+        new_monitored = 1 if monitor_mode == "all" else 0
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            if not exists:
+                return False
+
+            now = _now()
+            conn.execute(
+                "UPDATE artists SET monitor_mode = ? WHERE id = ?",
+                (monitor_mode, artist_id),
+            )
+            conn.execute(
+                """
+                UPDATE albums SET monitored = ?, updated_at = ?
+                WHERE artist_id = ? AND monitor_override = 0
+                """,
+                (new_monitored, now, artist_id),
+            )
+            return True
+
+    # ------------------------------------------------------------------
+    # Album upsert (batched)
+    # ------------------------------------------------------------------
+
+    def upsert_albums(
+        self,
+        artist_id: int,
+        records: list[dict],
+    ) -> None:
+        """
+        Upsert a batch of albums in a single transaction.
+
+        Each record must have the keys:
+            title, year (or None), thumb (or None), release_type,
+            source, source_priority,
+            discogs_master_id (or None), mb_release_group_id (or None),
+            deezer_album_id (or None)
+        """
+        if not records:
+            return
+
+        rows = []
+        now = _now()
+
+        with self._ro() as conn:
+            mode_row = conn.execute(
+                "SELECT monitor_mode FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+        monitor_mode = mode_row["monitor_mode"] if mode_row else "all"
+        default_monitored = 1 if monitor_mode == "all" else 0
+
+        for rec in records:
+            if rec["release_type"] not in VALID_RELEASE_TYPES:
+                log.warning(
+                    "Dropping album %r from %s: unknown release_type %r",
+                    rec.get("title"), rec.get("source"), rec.get("release_type"),
+                )
+                continue
+            year = rec.get("year")
+            if year is not None and not (1900 <= int(year) <= 2100):
+                year = None
+
+            rows.append((
+                artist_id,
+                rec["title"],
+                normalize_title(rec["title"]),
+                year,
+                rec.get("thumb"),
+                rec["release_type"],
+                rec["source"],
+                rec["source_priority"],
+                default_monitored,
+                now,
+                now,
+                rec.get("discogs_master_id"),
+                rec.get("mb_release_group_id"),
+                rec.get("deezer_album_id"),
+            ))
+
+        if not rows:
+            return
+
+        with self._tx() as conn:
+            conn.executemany(
+                """
+                INSERT INTO albums (
+                    artist_id,
+                    title, normalized_title,
+                    year, thumb,
+                    release_type,
+                    source, source_priority,
+                    owned, monitored, monitor_override,
+                    added_at, updated_at,
+                    tracks_synced_at,
+                    discogs_master_id, mb_release_group_id, deezer_album_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?)
+
+                ON CONFLICT(artist_id, normalized_title) DO UPDATE SET
+                    title = CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.title ELSE albums.title END,
+                    year = CASE
+                        WHEN albums.year IS NULL THEN excluded.year
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.year ELSE albums.year END,
+                    release_type = CASE
+                        -- MusicBrainz has the richest type vocabulary
+                        -- (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other
+                        -- in addition to Album/EP/Single), so its label wins
+                        -- regardless of source_priority. If neither side is
+                        -- MB, fall back to source_priority like other columns.
+                        WHEN excluded.source = 'musicbrainz' THEN excluded.release_type
+                        WHEN albums.source   = 'musicbrainz' THEN albums.release_type
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.release_type ELSE albums.release_type END,
+                    thumb = CASE
+                        WHEN albums.thumb IS NULL OR albums.thumb = ''
+                        THEN excluded.thumb
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.thumb ELSE albums.thumb END,
+                    source = CASE
+                        WHEN excluded.source_priority <= albums.source_priority
+                        THEN excluded.source ELSE albums.source END,
+                    source_priority =
+                        MIN(albums.source_priority, excluded.source_priority),
+                    discogs_master_id =
+                        COALESCE(excluded.discogs_master_id, albums.discogs_master_id),
+                    mb_release_group_id =
+                        COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id),
+                    deezer_album_id =
+                        COALESCE(excluded.deezer_album_id, albums.deezer_album_id),
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+
+    # ------------------------------------------------------------------
+    # Album reads
+    # ------------------------------------------------------------------
+
+    def get_album(self, album_id: int) -> Optional[dict]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM albums WHERE id = ?",
+                (album_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_albums_for_artist(self, artist_id: int) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM albums
+                WHERE artist_id = ?
+                ORDER BY year ASC, title ASC
+                """,
+                (artist_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM albums
+                WHERE artist_id = ?
+                  AND monitored = 1
+                  AND owned = 0
+                ORDER BY year ASC, title ASC
+                """,
+                (artist_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def artist_needs_track_sync(self, artist_id: int) -> bool:
+        with self._ro() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM albums
+                WHERE artist_id = ?
+                  AND monitored = 1
+                  AND owned = 0
+                  AND tracks_synced_at IS NULL
+                LIMIT 1
+                """,
+                (artist_id,),
+            ).fetchone()
+            return row is not None
+
+    # ------------------------------------------------------------------
+    # Ownership / wanted
+    # ------------------------------------------------------------------
+
+    def set_owned(self, album_id: int, owned: bool, *, force_monitor: bool = False) -> None:
+        with self._tx() as conn:
+            if owned:
+                monitored = 1 if force_monitor else 0
+                conn.execute(
+                    """
+                    UPDATE albums SET
+                        owned = 1, monitored = ?, monitor_override = 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (monitored, _now(), album_id),
+                )
+            else:
+                row = conn.execute(
+                    """
+                    SELECT ar.monitor_mode FROM albums a
+                    JOIN artists ar ON ar.id = a.artist_id
+                    WHERE a.id = ?
+                    """,
+                    (album_id,),
+                ).fetchone()
+                monitored = 1 if row and row["monitor_mode"] == "all" else 0
+                conn.execute(
+                    """
+                    UPDATE albums SET
+                        owned = 0, monitored = ?, monitor_override = 0,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (monitored, _now(), album_id),
+                )
+
+    def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                UPDATE albums SET wanted = ?, updated_at = ?
+                WHERE artist_id = ?
+                  AND monitored = 1 AND owned = 0
+                """,
+                (1 if wanted else 0, _now(), artist_id),
+            )
+
+    def set_album_wanted(self, album_id: int, wanted: bool) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?",
+                (1 if wanted else 0, _now(), album_id),
+            )
+
+    def get_wanted_artists(self) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT ar.id, ar.name, ar.thumb,
+                       COUNT(al.id) AS wanted_albums
+                FROM artists ar
+                JOIN albums al ON al.artist_id = ar.id
+                WHERE al.wanted = 1
+                  AND al.monitored = 1 AND al.owned = 0
+                GROUP BY ar.id
+                ORDER BY ar.name
+                """,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Album presentation (with nested tracks)
+    # ------------------------------------------------------------------
+
+    def _hydrate_albums_with_tracks(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[sqlite3.Row],
+    ) -> list[dict]:
+        if not rows:
+            return []
+
+        ids = [row["id"] for row in rows]
+        placeholders = ",".join("?" * len(ids))
+        track_rows = conn.execute(
+            f"""
+            SELECT album_id, medium_number, position, title
+            FROM tracks
+            WHERE album_id IN ({placeholders})
+            ORDER BY album_id, medium_number, position
+            """,
+            ids,
+        ).fetchall()
+
+        tracks_by_album: dict[int, dict[int, list]] = {}
+        for tr in track_rows:
+            album_media = tracks_by_album.setdefault(tr["album_id"], {})
+            mn = tr["medium_number"]
+            album_media.setdefault(mn, []).append({
+                "title": tr["title"],
+                "albumId": tr["album_id"],
+                "mediumNumber": mn,
+            })
+
+        results = []
+        for row in rows:
+            album = {
+                "id": row["id"],
+                "title": row["title"],
+                "releaseDate": f"{row['year']}-01-01" if row["year"] else None,
+                "release_type": row["release_type"],
+                "artistName": row["artist_name"],
+                "media": [],
+            }
+            media_map = tracks_by_album.get(row["id"], {})
+            for mn in sorted(media_map):
+                album["media"].append({
+                    "mediumNumber": mn,
+                    "tracks": media_map[mn],
+                })
+            results.append(album)
+        return results
+
+    def get_missing_albums(self, artist_id: int) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT al.id, al.title, al.year, al.release_type,
+                       ar.name AS artist_name
+                FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.artist_id = ?
+                  AND al.monitored = 1 AND al.owned = 0
+                ORDER BY al.year ASC, al.title ASC
+                """,
+                (artist_id,),
+            ).fetchall()
+            return self._hydrate_albums_with_tracks(conn, rows)
+
+    def get_all_wanted_missing(self) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT al.id, al.title, al.year, al.release_type,
+                       ar.name AS artist_name
+                FROM albums al
+                JOIN artists ar ON ar.id = al.artist_id
+                WHERE al.wanted = 1
+                  AND al.monitored = 1 AND al.owned = 0
+                ORDER BY ar.name ASC, al.year ASC, al.title ASC
+                """,
+            ).fetchall()
+            return self._hydrate_albums_with_tracks(conn, rows)
+
+    # ------------------------------------------------------------------
+    # Tracks
+    # ------------------------------------------------------------------
+
+    def save_tracks(self, album_id: int, tracks: list[dict]) -> None:
+        """Replace all tracks for an album and stamp tracks_synced_at.
+
+        Positions are renumbered per medium when the source produced
+        duplicate or non-positive positions. This is a safety net for
+        ALL sources: the unique key on (album_id, medium_number,
+        position) would otherwise let a plain INSERT collide. The
+        MusicBrainz and Deezer parsers emit position=0 for unparseable
+        values and do no per-medium renumbering of their own, so without
+        this guard a colliding track would be silently lost.
+
+        Renumbering preserves input order and only kicks in for a medium
+        that actually has a collision or a non-positive position — a
+        clean tracklist keeps its source positions verbatim.
+        """
+        # Group by medium, preserving input order within each medium.
+        by_medium: dict[int, list[dict]] = {}
+        for t in tracks:
+            by_medium.setdefault(t["medium_number"], []).append(t)
+
+        normalized: list[tuple] = []
+        for medium, items in by_medium.items():
+            positions = [t["position"] for t in items]
+            needs_renumber = (
+                len(positions) != len(set(positions))
+                or any(p <= 0 for p in positions)
+            )
+            for i, t in enumerate(items, start=1):
+                pos = i if needs_renumber else t["position"]
+                normalized.append((album_id, medium, pos, t["title"]))
+
+        with self._tx() as conn:
+            conn.execute("DELETE FROM tracks WHERE album_id = ?", (album_id,))
+            if normalized:
+                conn.executemany(
+                    """
+                    INSERT INTO tracks
+                        (album_id, medium_number, position, title)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    normalized,
+                )
+            conn.execute(
+                "UPDATE albums SET tracks_synced_at = ?, updated_at = ? "
+                "WHERE id = ?",
+                (_now(), _now(), album_id),
+            )
+
+    def update_album_source_id(
+        self,
+        album_id: int,
+        column: str,
+        value,
+    ) -> None:
+        valid = {"discogs_master_id", "mb_release_group_id", "deezer_album_id"}
+        if column not in valid:
+            raise ValueError(f"invalid column: {column}")
+        with self._tx() as conn:
+            conn.execute(
+                f"UPDATE albums SET {column} = ?, updated_at = ? WHERE id = ?",
+                (value, _now(), album_id),
+            )

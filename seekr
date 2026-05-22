@@ -1,0 +1,2105 @@
+#!/usr/bin/env python3
+"""
+seekr - Single-file command-line client for seekr.
+
+Usage:
+    seekr search <query>                     Search Discogs for artists
+    seekr add <name_or_discogs_id> [...]     Add artists (names or Discogs IDs).
+                                                Numeric arg here is a Discogs ID
+                                                (looked up via Discogs search).
+    seekr remove <name_or_id> [...]          Remove artists
+    seekr monitor-mode <name_or_id> [...] <mode>
+                                             Set monitor mode for artists.
+                                                <mode> is all | selected | none.
+                                                'all' monitors every album;
+                                                'selected'/'none' monitor none
+                                                (owned albums are unaffected).
+    seekr sync <name_or_id> [...]            Sync artists (albums + tracks)
+    seekr sync --all                         Full background sync
+    seekr sync 'B*'                          Sync all artists starting with B
+                                                (quote to escape shell glob)
+    seekr sync --all --skip-synced-within 7d Skip artists synced in the last
+                                                7 days. Format: Ns/Nm/Nh/Nd/Nw.
+                                                Works with --all or 'B*'.
+
+    seekr artists                            List all monitored artists
+    seekr artists <query>                    Filter monitored artists by name
+    seekr albums <name_or_id>                List albums for an artist
+    seekr missing <name_or_id>               List missing albums for an artist
+
+    seekr want artist <name_or_id> [...]     Mark all missing albums as wanted
+    seekr want album <album_id> [...]        Mark specific albums as wanted
+    seekr unwant artist <name_or_id> [...]   Unmark all albums for artist
+    seekr unwant album <album_id> [...]      Unmark specific albums
+
+    seekr wanted                             List all wanted releases
+    seekr wanted artists                     List artists with wanted releases
+
+    seekr own <album_id> [...]               Mark albums as owned
+    seekr scan [path]                        Scan filesystem and mark owned
+
+Identifiers:
+    Numeric <id> args (in remove/sync/albums/missing/want/unwant) refer to
+    the LOCAL artist ID as printed in the ID column of `seekr artists` —
+    NOT a Discogs/MusicBrainz/Deezer ID. The one exception is `seekr add`,
+    where a numeric arg is a Discogs ID (looked up via Discogs search).
+    <album_id> is always the local album ID as printed by `seekr albums`.
+
+    seekr import-collection <path>           Import a tagged music collection
+                                                (reads source IDs from MP3 tags
+                                                for accurate cross-source artist
+                                                resolution). Requires `mutagen`
+                                                and `tqdm`. The filesystem scan
+                                                is cached per music root; pass
+                                                --rebuild-cache to force a
+                                                fresh scan.
+
+    seekr import-spotify <url|uri|id>        Import artists from a Spotify
+                                                playlist and mark all their
+                                                missing albums as wanted.
+                                                Accepts open.spotify.com URLs,
+                                                spotify:playlist:<id> URIs,
+                                                or bare 22-char playlist IDs.
+                                                Runs server-side; the server
+                                                needs SPOTIFY_CLIENT_ID and
+                                                SPOTIFY_CLIENT_SECRET set.
+
+    seekr import-spotify --status <job_id>   Re-attach to a running or
+                                                completed Spotify-import job
+                                                (e.g. after Ctrl-C detach).
+
+Examples:
+    seekr add "Hybrid" "Logistics" 5129
+    seekr want artist "Apollo 440" "Hybrid"
+    seekr missing "Apollo 440"
+    seekr scan /music
+    seekr import-collection /music --workers 4
+    seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
+
+Configuration:
+    SEEKR_URL                base URL of the seekr server
+                             (default: http://localhost:8000)
+    SEEKR_API_KEY            API key if server authentication is enabled
+    SEEKR_MUSIC_ROOT         default path for `seekr scan` with no argument
+
+    `import-spotify` requires SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET
+    to be set on the SERVER (not the CLI host) — the import runs inside
+    the container against /import/spotify. Create an app at
+    https://developer.spotify.com/dashboard
+
+Dependencies:
+    Always required:  requests
+    For `import-collection`:  mutagen, tqdm
+
+    Lazy-imported per-subcommand — `seekr search` works on a host with
+    only `requests` installed; the import-collection importer prints a
+    clear pip-install hint if its extra deps are missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import sys
+import threading
+import unicodedata
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, Optional, TypeVar
+from urllib.parse import urlencode, urlparse
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+BASE_URL = os.environ.get("SEEKR_URL", "http://localhost:8000").rstrip("/")
+API_KEY = os.environ.get("SEEKR_API_KEY", "")
+MUSIC_ROOT = os.environ.get("SEEKR_MUSIC_ROOT", "")
+
+MUSIC_EXTENSIONS = {
+    ".mp3", ".flac", ".m4a", ".ogg", ".opus",
+    ".wav", ".aiff", ".wv", ".ape",
+}
+
+log = logging.getLogger("seekr")
+
+
+def _setup_logging(verbose: bool = False) -> None:
+    """Configure root logging. Idempotent."""
+    if logging.getLogger().handlers:
+        return
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+
+# ===========================================================================
+# § matching — title normalization + cross-source album matching
+#
+# Duplicated from server-side matching.py so this CLI is a single self-
+# contained file. Keep behaviour identical: any change here must also land
+# in matching.py (the server uses the same canonical form for its
+# normalized_title column).
+# ===========================================================================
+
+_PUNCT_RE = re.compile(r"[^\w\s]")
+_WHITESPACE_RE = re.compile(r"\s+")
+YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+
+YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
+
+# Ligatures and special characters that NFKD doesn't decompose. These need
+# explicit folding so e.g. "Mötley Crüe" ↔ "Motley Crue" and
+# "Ágætis byrjun" ↔ "Agaetis byrjun" can match.
+_LIGATURE_MAP = str.maketrans({
+    "æ": "ae", "Æ": "ae",
+    "œ": "oe", "Œ": "oe",
+    "ß": "ss",
+    "ø": "o",  "Ø": "o",
+    "đ": "d",  "Đ": "d",
+    "ð": "d",  "Ð": "d",
+    "ł": "l",  "Ł": "l",
+    "þ": "th", "Þ": "th",
+    "ı": "i",
+})
+
+
+def normalize_title(value: str) -> str:
+    """Canonical normalization for matching. See matching.py for the full
+    rationale; in brief: ligature fold -> NFKD -> strip combining marks ->
+    casefold -> drop underscores then other punctuation -> collapse ws."""
+    value = value.translate(_LIGATURE_MAP)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = value.casefold()
+    value = value.replace("_", "")
+    value = _PUNCT_RE.sub("", value)
+    value = _WHITESPACE_RE.sub(" ", value).strip()
+    return value
+
+
+_T = TypeVar("_T", bound=dict)
+
+
+def find_matching_album(
+    local_title: str,
+    local_year: Optional[int],
+    candidates: Iterable[_T],
+    title_key: str = "title",
+    year_key: str = "year",
+) -> Optional[_T]:
+    """Match a local album against a list of remote candidates.
+
+    Strategy (deterministic, in priority order):
+      1. Exact normalized-title match with year within tolerance
+      2. Exact normalized-title match (year ignored)
+      3. Substring match (shortest title wins — most specific)
+    """
+    local_norm = normalize_title(local_title)
+
+    exact_year: list[_T] = []
+    exact_title: list[_T] = []
+    substring: list[_T] = []
+
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+
+        remote_norm = normalize_title(title)
+
+        if remote_norm == local_norm:
+            exact_title.append(candidate)
+            remote_year = candidate.get(year_key)
+            if (
+                local_year
+                and remote_year
+                and abs(int(remote_year) - int(local_year)) <= YEAR_TOLERANCE
+            ):
+                exact_year.append(candidate)
+        elif local_norm in remote_norm or remote_norm in local_norm:
+            substring.append(candidate)
+
+    if exact_year:
+        return min(exact_year, key=lambda c: (c.get(year_key) or 9999))
+    if exact_title:
+        return min(exact_title, key=lambda c: (c.get(year_key) or 9999))
+    if substring:
+        return min(substring, key=lambda c: len(c.get(title_key, "")))
+    return None
+
+
+def artist_lookup_key(name: str) -> str:
+    """Normalize an artist name for use as a dict key.
+
+    Unicode NFC + casefold handles the macOS-vs-Linux filename normalization
+    drift (macOS prefers NFD on disk, Discogs returns NFC, and casefold
+    alone treats them as different strings).
+    """
+    return unicodedata.normalize("NFC", name).casefold().strip()
+
+
+# ===========================================================================
+# § client — typed-failure HTTP wrapper around the seekr API
+#
+# Two layers:
+#  - SeekrClient: returns _RequestFailed sentinels instead of raising, so
+#    importers can distinguish "no results" from a transient blip.
+#  - api_get / api_post / api_delete: thin wrappers that exit(1) on
+#    failure, for simple CLI commands where exception-as-exit is fine.
+# ===========================================================================
+
+
+class _RequestFailed:
+    """Sentinel for HTTP failures with structured status info.
+
+    status_code: 0 for network errors, 4xx/5xx otherwise.
+    body: parsed JSON when available — the 409 from POST /artists carries
+          the existing artist_id, useful for resuming after a race.
+    """
+    __slots__ = ("status_code", "detail", "body")
+
+    def __init__(
+        self,
+        status_code: int = 0,
+        detail: str = "",
+        body: Optional[dict] = None,
+    ):
+        self.status_code = status_code
+        self.detail = detail
+        self.body = body or {}
+
+    def __bool__(self) -> bool:
+        return False
+
+    def __repr__(self) -> str:
+        return f"<RequestFailed status={self.status_code} detail={self.detail!r}>"
+
+    @property
+    def is_transient(self) -> bool:
+        return self.status_code == 0 or self.status_code >= 500
+
+
+def request_failed(result: Any) -> bool:
+    """True if result is a _RequestFailed of any status."""
+    return isinstance(result, _RequestFailed)
+
+
+@dataclass(slots=True)
+class ArtistRecord:
+    """Local representation of a monitored artist."""
+    artist_id: int
+    name: str
+    discogs_id: Optional[int] = None
+    mb_id: Optional[str] = None
+    deezer_id: Optional[int] = None
+
+
+class SeekrClient:
+    """Retrying, never-raises HTTP client. Returns _RequestFailed instead
+    of raising; use request_failed() to test."""
+
+    DEFAULT_TIMEOUT = 300
+    DEFAULT_POOL_SIZE = 32
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        timeout: int = DEFAULT_TIMEOUT,
+        pool_size: int = DEFAULT_POOL_SIZE,
+        user_agent: str = "seekr-cli/3.0",
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+        self.session = requests.Session()
+        retry = Retry(
+            total=5, connect=5, read=5,
+            backoff_factor=0.5,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset(["GET", "POST", "DELETE"]),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(
+            max_retries=retry,
+            pool_connections=pool_size,
+            pool_maxsize=pool_size,
+        )
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+        self.session.headers.update({
+            "Accept": "application/json",
+            "User-Agent": user_agent,
+        })
+        if api_key:
+            self.session.headers["X-API-Key"] = api_key
+
+    def close(self) -> None:
+        self.session.close()
+
+    def _request(self, method: str, path: str, **kwargs) -> Any:
+        url = f"{self.base_url}{path}"
+        try:
+            resp = self.session.request(method, url, timeout=self.timeout, **kwargs)
+        except requests.RequestException as exc:
+            log.error("HTTP %s %s: %s", method, path, exc)
+            return _RequestFailed(status_code=0, detail=str(exc))
+
+        if resp.status_code >= 400:
+            detail = ""
+            parsed_body: Optional[dict] = None
+            try:
+                parsed_body = resp.json()
+                if isinstance(parsed_body, dict):
+                    detail = parsed_body.get("detail", "")
+                else:
+                    detail = resp.text[:300]
+                    parsed_body = None
+            except Exception:
+                detail = resp.text[:300]
+            log.error("%s %s -> %s: %s", method, path, resp.status_code, detail)
+            return _RequestFailed(
+                status_code=resp.status_code,
+                detail=str(detail),
+                body=parsed_body,
+            )
+
+        if resp.status_code == 204:
+            return {}
+        try:
+            return resp.json()
+        except ValueError:
+            log.error("%s %s returned non-JSON body", method, path)
+            return _RequestFailed(status_code=resp.status_code, detail="non-JSON response")
+
+    def get(self, path: str, **params):
+        return self._request("GET", path, params=params or None)
+
+    def post(self, path: str, payload: Optional[dict] = None):
+        return self._request("POST", path, json=payload)
+
+    def put(self, path: str, payload: Optional[dict] = None):
+        return self._request("PUT", path, json=payload)
+
+    def delete(self, path: str):
+        return self._request("DELETE", path)
+
+
+# ---------------------------------------------------------------------------
+# Module-level shared client for CLI commands.
+#
+# Built lazily so `seekr --help` doesn't even need the network to import.
+# ---------------------------------------------------------------------------
+
+_client: Optional[SeekrClient] = None
+
+
+def client() -> SeekrClient:
+    global _client
+    if _client is None:
+        _client = SeekrClient(BASE_URL, api_key=API_KEY)
+    return _client
+
+
+def error(msg: str) -> None:
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def api_get(path: str, params: Optional[dict] = None) -> Any:
+    """GET that exits the CLI on failure. For simple commands."""
+    result = client().get(path, **(params or {}))
+    if request_failed(result):
+        error(f"GET {path} failed ({result.status_code}): {result.detail or 'request failed'}")
+    return result
+
+
+def api_post(path: str, payload: Optional[dict] = None) -> Any:
+    """POST that exits the CLI on failure. For simple commands."""
+    result = client().post(path, payload)
+    if request_failed(result):
+        error(f"POST {path} failed ({result.status_code}): {result.detail or 'request failed'}")
+    return result
+
+
+def api_put(path: str, payload: Optional[dict] = None) -> Any:
+    """PUT that exits the CLI on failure. For simple commands."""
+    result = client().put(path, payload)
+    if request_failed(result):
+        error(f"PUT {path} failed ({result.status_code}): {result.detail or 'request failed'}")
+    return result
+
+
+def api_delete(path: str) -> Any:
+    """DELETE that exits the CLI on failure. For simple commands."""
+    result = client().delete(path)
+    if request_failed(result):
+        error(f"DELETE {path} failed ({result.status_code}): {result.detail or 'request failed'}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Bulk-load helpers (used by importers — never exit-on-failure path)
+# ---------------------------------------------------------------------------
+
+
+def _make_record(a: dict) -> Optional[ArtistRecord]:
+    """Best-effort decode of an /artists API row."""
+    try:
+        artist_id = int(a["id"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    name = a.get("name") or ""
+    if not name:
+        return None
+    raw_d = a.get("discogs_id")
+    raw_dz = a.get("deezer_id")
+    return ArtistRecord(
+        artist_id=artist_id,
+        name=name,
+        discogs_id=int(raw_d) if raw_d is not None else None,
+        mb_id=a.get("mb_id") or None,
+        deezer_id=int(raw_dz) if raw_dz is not None else None,
+    )
+
+
+def get_monitored_artists(c: SeekrClient) -> dict[str, ArtistRecord]:
+    """Load every monitored artist keyed by NFC+casefolded name.
+
+    Raises SystemExit on API failure — treating failure as "no artists
+    monitored" would silently re-add every artist on next import.
+    """
+    artists = c.get("/artists")
+    if request_failed(artists):
+        log.error("could not fetch monitored artists — aborting to avoid duplicates")
+        raise SystemExit(2)
+    out: dict[str, ArtistRecord] = {}
+    for a in artists or []:
+        rec = _make_record(a)
+        if rec is not None:
+            out[artist_lookup_key(rec.name)] = rec
+    return out
+
+
+def get_monitored_artists_by_cross_ref(
+    c: SeekrClient,
+) -> tuple[
+    dict[int, ArtistRecord],
+    dict[str, ArtistRecord],
+    dict[int, ArtistRecord],
+]:
+    """Load every monitored artist into three lookup tables keyed by each
+    cross-reference ID — Discogs, MusicBrainz, Deezer."""
+    artists = c.get("/artists")
+    if request_failed(artists):
+        log.error("could not fetch monitored artists — aborting to avoid duplicates")
+        raise SystemExit(2)
+
+    by_discogs: dict[int, ArtistRecord] = {}
+    by_mb: dict[str, ArtistRecord] = {}
+    by_deezer: dict[int, ArtistRecord] = {}
+
+    for a in artists or []:
+        rec = _make_record(a)
+        if rec is None:
+            continue
+        if rec.discogs_id is not None:
+            by_discogs[rec.discogs_id] = rec
+        if rec.mb_id:
+            by_mb[rec.mb_id] = rec
+        if rec.deezer_id is not None:
+            by_deezer[rec.deezer_id] = rec
+    return by_discogs, by_mb, by_deezer
+
+
+def search_artist(c: SeekrClient, name: str) -> Any:
+    """Discogs artist search via the seekr API with disambiguation.
+
+    Prefers exact normalized-title hits; if the local name has no
+    parenthesized suffix, prefers Discogs results that also have none
+    (avoids "Nirvana" matching the "Nirvana (2)" disambiguation entry).
+    """
+    results = c.get("/artists/search", q=name)
+    if request_failed(results):
+        return results
+    if not results:
+        return None
+
+    target = normalize_title(name)
+    local_has_suffix = "(" in name
+
+    exact = [r for r in results
+             if r.get("name") and normalize_title(r["name"]) == target]
+    if exact:
+        if not local_has_suffix:
+            no_suffix = [r for r in exact if "(" not in (r.get("name") or "")]
+            if no_suffix:
+                return no_suffix[0]
+        return exact[0]
+    return results[0]
+
+
+def _fetch_source_artist(c: SeekrClient, path: str) -> Any:
+    """200 -> dict, 404 -> None, anything else -> _RequestFailed."""
+    res = c.get(path)
+    if request_failed(res):
+        if res.status_code == 404:
+            return None
+        return res
+    return res
+
+
+def fetch_discogs_artist(c: SeekrClient, discogs_id: int) -> Any:
+    return _fetch_source_artist(c, f"/sources/discogs/artists/{discogs_id}")
+
+
+def fetch_mb_artist(c: SeekrClient, mb_id: str) -> Any:
+    return _fetch_source_artist(c, f"/sources/musicbrainz/artists/{mb_id}")
+
+
+def fetch_deezer_artist(c: SeekrClient, deezer_id: int) -> Any:
+    return _fetch_source_artist(c, f"/sources/deezer/artists/{deezer_id}")
+
+
+def _existing_id_from_409(failed: _RequestFailed) -> Optional[int]:
+    """409 body shape: {"detail": {..., "artist_id": N}}."""
+    body = failed.body or {}
+    inner = body.get("detail")
+    if isinstance(inner, dict):
+        raw = inner.get("artist_id")
+        if isinstance(raw, int):
+            return raw
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+# ===========================================================================
+# § CLI commands — the original `seekr` script's subcommand handlers,
+# now driving SeekrClient directly via api_get/api_post/api_delete.
+# ===========================================================================
+
+
+def resolve_artist(name_or_id: str) -> dict:
+    """Resolve a name or local artist id to a monitored artist dict.
+
+    Numeric input is interpreted as the local artist id (as printed in
+    the ID column of `seekr artists`), NOT a Discogs / MB / Deezer ID.
+    """
+    if name_or_id.isdigit():
+        result = client().get(f"/artists/{name_or_id}")
+        if request_failed(result):
+            if result.status_code == 404:
+                error(
+                    f"No monitored artist with local id {name_or_id}. "
+                    f"Numeric arguments are local IDs (see the ID column "
+                    f"in `seekr artists`), not Discogs / MB / Deezer IDs."
+                )
+            error(f"GET /artists/{name_or_id} failed ({result.status_code}): "
+                  f"{result.detail or 'request failed'}")
+        return result
+
+    artists = api_get("/artists", params={"q": name_or_id})
+    if not artists:
+        error(f"No monitored artist matching '{name_or_id}'")
+    if len(artists) == 1:
+        return artists[0]
+
+    print(f"Multiple matches for '{name_or_id}':")
+    for a in artists:
+        print(f"  {a['id']}  {a['name']}")
+    error("Be more specific or use the local artist id (see `seekr artists`)")
+
+
+def resolve_artists(args: list[str]) -> list[dict]:
+    return [resolve_artist(arg) for arg in args]
+
+
+def fmt_year(year) -> str:
+    return str(year) if year else "????"
+
+
+def cmd_search(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr search <query>")
+
+    query = " ".join(args)
+    results = api_get("/artists/search", params={"q": query})
+
+    if not results:
+        print("No results found.")
+        return
+
+    # Build the set of Discogs IDs we already monitor. Artists anchored
+    # on MusicBrainz or Deezer can have a NULL discogs_id; those must be
+    # excluded or `None` would land in the set and mis-flag results.
+    monitored = {
+        a["discogs_id"] for a in api_get("/artists")
+        if a.get("discogs_id")
+    }
+    for r in results:
+        status = " [monitored]" if r["discogs_id"] in monitored else ""
+        print(f"  {r['discogs_id']}  {r['name']}{status}")
+
+
+def _add_discogs_artist(match: dict) -> None:
+    """POST a Discogs search result to /artists.
+
+    The server anchors the artist on Discogs: `source` is 'discogs' and
+    `source_artist_id` is the Discogs ID as a string. `discogs_id` is
+    also sent as the integer cross-reference. The server name-resolves
+    MusicBrainz and Deezer itself when those cross-refs are absent.
+    """
+    discogs_id = match["discogs_id"]
+    print(f"Adding {match['name']} ({discogs_id})...")
+    result = api_post("/artists", {
+        "source": "discogs",
+        "source_artist_id": str(discogs_id),
+        "name": match["name"],
+        "thumb": match.get("thumb"),
+        "discogs_id": discogs_id,
+    })
+    print(f"  Added. Albums synced: {result.get('albums_synced', 0)}")
+
+
+def cmd_add(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr add <name_or_id> [...]")
+
+    for arg in args:
+        if arg.isdigit():
+            results = api_get("/artists/search", params={"q": arg})
+            match = next((r for r in results if r["discogs_id"] == int(arg)), None)
+            if not match:
+                match = {"discogs_id": int(arg), "name": f"Artist {arg}"}
+            _add_discogs_artist(match)
+        else:
+            results = api_get("/artists/search", params={"q": arg})
+            if not results:
+                print(f"  Not found on Discogs: {arg}")
+                continue
+
+            match = results[0]
+            for r in results:
+                if r["name"].lower() == arg.lower():
+                    match = r
+                    break
+            _add_discogs_artist(match)
+
+
+def cmd_remove(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr remove <name_or_id> [...]")
+
+    for artist in resolve_artists(args):
+        print(f"Removing {artist['name']}...")
+        api_delete(f"/artists/{artist['id']}")
+        print("  Removed.")
+
+
+_MONITOR_MODES = ("all", "selected", "none")
+
+
+def cmd_monitor_mode(args: list[str]) -> None:
+    if len(args) < 2:
+        error("Usage: seekr monitor-mode <name_or_id> <all|selected|none>")
+
+    mode = args[-1]
+    if mode not in _MONITOR_MODES:
+        error(f"Invalid mode {mode!r}. Must be one of: "
+              f"{', '.join(_MONITOR_MODES)}")
+
+    for artist in resolve_artists(args[:-1]):
+        api_put(
+            f"/artists/{artist['id']}/monitor-mode",
+            {"monitor_mode": mode},
+        )
+        print(f"{artist['name']}: monitor mode set to {mode}")
+
+
+def _extract_flag(args: list[str], name: str) -> tuple[list[str], Optional[str]]:
+    """Pull a `--name VALUE` or `--name=VALUE` flag out of an arg list."""
+    out: list[str] = []
+    value: Optional[str] = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == name:
+            if i + 1 >= len(args):
+                error(f"{name} requires a value")
+            value = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith(name + "="):
+            value = arg[len(name) + 1:]
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out, value
+
+
+def cmd_sync(args: list[str]) -> None:
+    args, skip_within = _extract_flag(args, "--skip-synced-within")
+
+    if not args:
+        error("Usage: seekr sync <name_or_id> [...]\n"
+              "       seekr sync --all [--skip-synced-within 7d]\n"
+              "       seekr sync 'B*' [--skip-synced-within 7d]\n"
+              "       (quote the wildcard to escape the shell)")
+
+    def _query(extra: Optional[dict] = None) -> str:
+        params = dict(extra or {})
+        if skip_within:
+            params["skip_synced_within"] = skip_within
+        return ("?" + urlencode(params)) if params else ""
+
+    if args == ["--all"]:
+        result = api_post(f"/sync{_query()}")
+        status = result.get("status", "unknown")
+        msg = f"Full sync: {status}"
+        if result.get("skip_synced_within"):
+            msg += f" (skipping artists synced within {result['skip_synced_within']})"
+        print(msg)
+        print("Monitor progress with: docker logs -f seekr")
+        return
+
+    if len(args) == 1 and args[0].endswith("*"):
+        prefix = args[0].rstrip("*")
+        if not prefix:
+            error("Empty prefix. Use --all to sync everything, "
+                  "or provide at least one character before the *.")
+        result = api_post(f"/sync{_query({'prefix': prefix})}")
+        status = result.get("status", "unknown")
+        resolved = result.get("prefix", prefix)
+        msg = f"Prefix sync ({resolved!r}): {status}"
+        if result.get("skip_synced_within"):
+            msg += f" (skipping artists synced within {result['skip_synced_within']})"
+        print(msg)
+        print("Monitor progress with: docker logs -f seekr")
+        return
+
+    if skip_within:
+        error("--skip-synced-within is only valid with --all or a prefix "
+              "(e.g. 'B*'). It has no effect when syncing specific artists.")
+
+    for artist in resolve_artists(args):
+        print(f"Syncing {artist['name']}...")
+        result = api_post(f"/artists/{artist['id']}/sync")
+        print(f"  Albums: {result.get('albums_synced', 0)}, "
+              f"Tracks fetched: {result.get('tracks_fetched', 0)}")
+
+
+def cmd_artists(args: list[str]) -> None:
+    artists = (
+        api_get("/artists", params={"q": " ".join(args)})
+        if args else api_get("/artists")
+    )
+
+    if not artists:
+        print("No artists found.")
+        return
+
+    print(f"{'ID':>10}  {'Name'}")
+    print(f"{'':->10}  {'':->40}")
+    for a in artists:
+        print(f"{a['id']:>10}  {a['name']}")
+    print(f"\n{len(artists)} artist(s)")
+
+
+def cmd_albums(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr albums <name_or_id>")
+
+    artist = resolve_artist(args[0])
+    albums = api_get(f"/artists/{artist['id']}/albums")
+
+    if not albums:
+        print(f"No albums for {artist['name']}.")
+        return
+
+    print(f"\n{artist['name']}:")
+    print(f"{'ID':>8}  {'Year':>4}  {'Type':>11}  {'Own':>3}  Title")
+    print(f"{'':->8}  {'':->4}  {'':->11}  {'':->3}  {'':->40}")
+    for a in albums:
+        owned = " ✓ " if a["owned"] else "   "
+        print(f"{a['id']:>8}  {fmt_year(a['year']):>4}  {a['release_type']:>11}  {owned}  {a['title']}")
+    print(f"\n{len(albums)} album(s)")
+
+
+def cmd_missing(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr missing <name_or_id>")
+
+    artist = resolve_artist(args[0])
+    missing = api_get(f"/artists/{artist['id']}/missing")
+
+    if not missing:
+        print(f"No missing albums for {artist['name']}.")
+        return
+
+    print(f"\n{artist['name']} — {len(missing)} missing album(s):")
+    for a in missing:
+        year = a.get("releaseDate", "")[:4] if a.get("releaseDate") else "????"
+        tracks = sum(len(m.get("tracks", [])) for m in a.get("media", []))
+        discs = len(a.get("media", []))
+        track_info = f"  [{discs} disc(s), {tracks} track(s)]" if tracks else ""
+        print(f"  {a['id']:>8}  {year}  {a['title']}{track_info}")
+
+
+def cmd_want(args: list[str]) -> None:
+    if len(args) < 2:
+        error("Usage: seekr want artist <name_or_id> [...]\n"
+              "       seekr want album <album_id> [...]")
+
+    kind, targets = args[0], args[1:]
+
+    if kind == "artist":
+        for artist in resolve_artists(targets):
+            print(f"Marking {artist['name']} as wanted...")
+            result = api_post(f"/artists/{artist['id']}/wanted")
+            print(f"  Done. Tracks fetched: {result.get('tracks_fetched', 0)}")
+
+    elif kind == "album":
+        for album_id in targets:
+            if not album_id.isdigit():
+                print(f"  Skipping '{album_id}' — album IDs must be numeric")
+                continue
+            print(f"Marking album {album_id} as wanted...")
+            api_post(f"/albums/{album_id}/wanted")
+            print("  Done.")
+    else:
+        error(f"Unknown type '{kind}'. Use 'artist' or 'album'.")
+
+
+def cmd_unwant(args: list[str]) -> None:
+    if len(args) < 2:
+        error("Usage: seekr unwant artist <name_or_id> [...]\n"
+              "       seekr unwant album <album_id> [...]")
+
+    kind, targets = args[0], args[1:]
+
+    if kind == "artist":
+        for artist in resolve_artists(targets):
+            print(f"Unmarking {artist['name']}...")
+            api_delete(f"/artists/{artist['id']}/wanted")
+            print("  Done.")
+
+    elif kind == "album":
+        for album_id in targets:
+            if not album_id.isdigit():
+                print(f"  Skipping '{album_id}' — album IDs must be numeric")
+                continue
+            print(f"Unmarking album {album_id}...")
+            api_delete(f"/albums/{album_id}/wanted")
+            print("  Done.")
+    else:
+        error(f"Unknown type '{kind}'. Use 'artist' or 'album'.")
+
+
+def cmd_wanted(args: list[str]) -> None:
+    if args and args[0] == "artists":
+        artists = api_get("/wanted/artists")
+        if not artists:
+            print("No wanted artists.")
+            return
+
+        print(f"{'ID':>10}  {'Albums':>6}  Name")
+        print(f"{'':->10}  {'':->6}  {'':->40}")
+        for a in artists:
+            print(f"{a['id']:>10}  {a['wanted_albums']:>6}  {a['name']}")
+        print(f"\n{len(artists)} artist(s)")
+        return
+
+    wanted = api_get("/wanted")
+    if not wanted:
+        print("No wanted releases.")
+        return
+
+    current_artist = None
+    for a in wanted:
+        artist = a.get("artistName", "Unknown")
+        if artist != current_artist:
+            current_artist = artist
+            print(f"\n{artist}:")
+
+        year = a.get("releaseDate", "")[:4] if a.get("releaseDate") else "????"
+        tracks = sum(len(m.get("tracks", [])) for m in a.get("media", []))
+        discs = len(a.get("media", []))
+        track_info = f"  [{discs}×{tracks}t]" if tracks else ""
+        print(f"  {a['id']:>8}  {year}  {a['title']}{track_info}")
+
+    print(f"\n{len(wanted)} release(s)")
+
+
+def cmd_own(args: list[str]) -> None:
+    if not args:
+        error("Usage: seekr own <album_id> [...]")
+
+    for album_id in args:
+        if not album_id.isdigit():
+            print(f"  Skipping '{album_id}' — album IDs must be numeric")
+            continue
+        result = api_post(f"/albums/{album_id}/own")
+        print(f"Album {album_id}: {result.get('status', 'unknown')}")
+
+
+# ===========================================================================
+# § scan — filesystem -> mark owned
+#
+# Lightweight: assumes artists are already in the DB. No Discogs lookups,
+# no artist creation. For full collection import (with artist creation
+# from tagged music) use `seekr import-collection`.
+# ===========================================================================
+
+
+def _contains_audio_files(path: Path) -> bool:
+    try:
+        for candidate in path.rglob("*"):
+            if candidate.is_file() and candidate.suffix.lower() in MUSIC_EXTENSIONS:
+                return True
+    except (PermissionError, OSError):
+        pass
+    return False
+
+
+def _run_scan(music_root: Path, dry_run: bool) -> int:
+    c = client()
+
+    artists_resp = c.get("/artists")
+    if request_failed(artists_resp):
+        log.error("could not fetch /artists (HTTP %d %s)",
+                  artists_resp.status_code, artists_resp.detail)
+        return 2
+    artist_lookup = {artist_lookup_key(a["name"]): a for a in artists_resp}
+    log.info("loaded %d artists from API", len(artist_lookup))
+
+    stats: dict[str, int] = defaultdict(int)
+
+    artist_dirs = sorted(
+        d for d in music_root.iterdir()
+        if d.is_dir() and not d.name.startswith(".")
+    )
+
+    for artist_dir in artist_dirs:
+        artist_name = artist_dir.name.strip()
+        artist = artist_lookup.get(artist_lookup_key(artist_name))
+        if not artist:
+            stats["artists_not_in_db"] += 1
+            continue
+
+        api_albums = c.get(f"/artists/{artist['id']}/albums")
+        if request_failed(api_albums):
+            log.warning("failed albums for %s: HTTP %d",
+                        artist_name, api_albums.status_code)
+            stats["artists_failed"] += 1
+            continue
+
+        try:
+            album_dirs = sorted(
+                d for d in artist_dir.iterdir()
+                if d.is_dir() and not d.name.startswith(".")
+            )
+        except (PermissionError, OSError):
+            continue
+
+        for album_dir in album_dirs:
+            if not _contains_audio_files(album_dir):
+                continue
+
+            raw = album_dir.name.strip()
+            m = YEAR_DIR_RE.match(raw)
+            if m:
+                title = m.group(1).strip()
+                year = int(m.group(2))
+            else:
+                title = raw
+                year = None
+
+            matched = find_matching_album(title, year, api_albums)
+            if not matched:
+                log.warning("no match: %s — %s", artist_name, title)
+                stats["albums_not_matched"] += 1
+                continue
+
+            if matched.get("owned"):
+                stats["albums_already_owned"] += 1
+                continue
+
+            if dry_run:
+                log.info("[DRY] would mark owned: %s — %s",
+                         artist_name, matched["title"])
+                stats["albums_marked_owned"] += 1
+                continue
+
+            res = c.post(f"/albums/{matched['id']}/own")
+            if request_failed(res):
+                log.error("failed: %s — %s (HTTP %d)",
+                          artist_name, matched["title"], res.status_code)
+                stats["albums_failed"] += 1
+                continue
+            log.info("marked owned: %s — %s", artist_name, matched["title"])
+            stats["albums_marked_owned"] += 1
+
+    print("\n" + "=" * 60)
+    print("OWNERSHIP SUMMARY")
+    print("=" * 60)
+    for k, v in sorted(stats.items()):
+        print(f"{k.replace('_', ' ').title():35} {v}")
+    return 0
+
+
+def cmd_scan(args: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="seekr scan")
+    p.add_argument("music_root", nargs="?", default=MUSIC_ROOT or None)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--verbose", action="store_true")
+    ns = p.parse_args(args)
+
+    if not ns.music_root:
+        error("Usage: seekr scan <path>\n"
+              "   or: set SEEKR_MUSIC_ROOT environment variable")
+
+    _setup_logging(verbose=ns.verbose)
+
+    root = Path(ns.music_root).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        error(f"invalid music root: {root}")
+
+    sys.exit(_run_scan(root, dry_run=ns.dry_run))
+
+
+# ===========================================================================
+# § import-collection — tagged music library importer
+#
+# Reads MusicBrainz/Discogs/Deezer IDs from MP3 tags for accurate cross-
+# source artist resolution; falls back to Discogs name search when tags
+# are absent or unresolvable. Requires `mutagen` and `tqdm` — both
+# lazy-imported on first call so other commands work without them.
+# ===========================================================================
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+# Skip these well-known "various artists" / compilation IDs — importing
+# them as a single artist creates a row with tens of thousands of
+# attached albums.
+_VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
+
+_ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
+_TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
+
+
+def _require_collection_deps() -> tuple[Any, Any, Any]:
+    """Lazy-import mutagen + tqdm; print install hint and exit if missing."""
+    try:
+        from mutagen.id3 import ID3, ID3NoHeaderError  # noqa: WPS433
+        from tqdm import tqdm  # noqa: WPS433
+    except ImportError as exc:
+        missing = exc.name or "mutagen/tqdm"
+        error(
+            f"`seekr import-collection` needs the `{missing}` package.\n"
+            f"  Install both with:  pip install mutagen tqdm"
+        )
+    return ID3, ID3NoHeaderError, tqdm
+
+
+def _split_multi_value(raw: str) -> list[str]:
+    """beets multi-value tags are semicolon-separated; some taggers use
+    '/'. Try ';' first; fall back to '/' only for non-UUID strings."""
+    if not raw:
+        return []
+    if ";" in raw:
+        parts = [p.strip() for p in raw.split(";")]
+    elif "/" in raw and not _UUID_RE.match(raw.strip()):
+        parts = [p.strip() for p in raw.split("/")]
+    else:
+        parts = [raw.strip()]
+    return [p for p in parts if p]
+
+
+def _classify_id(value: str) -> str:
+    v = value.strip()
+    if not v:
+        return "unknown"
+    if _UUID_RE.match(v):
+        return "musicbrainz"
+    if v.isdigit():
+        return "numeric"
+    return "unknown"
+
+
+def _first_audio_file(album_dir: Path) -> Optional[Path]:
+    try:
+        candidates = sorted(
+            p for p in album_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in MUSIC_EXTENSIONS
+        )
+        return candidates[0] if candidates else None
+    except (PermissionError, OSError):
+        return None
+
+
+def _read_artist_ids_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
+    """Extract MusicBrainz Album Artist Id (preferred) or Artist Id from
+    an MP3's ID3v2 tags. Only handles MP3; other formats return []."""
+    try:
+        tags = ID3(str(path))
+    except (ID3NoHeaderError, Exception):
+        return []
+
+    album_artist: list[str] = []
+    track_artist: list[str] = []
+    for frame in tags.getall("TXXX"):
+        desc = (frame.desc or "").strip().lower()
+        if desc == _ALBUM_ARTIST_ID_DESC:
+            try:
+                album_artist = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+        elif desc == _TRACK_ARTIST_ID_DESC and not track_artist:
+            try:
+                track_artist = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+    return album_artist or track_artist
+
+
+def _name_matches(api_name: str, dir_name: str) -> bool:
+    if not api_name or not dir_name:
+        return False
+    nfc = lambda s: unicodedata.normalize("NFC", s).casefold().strip()
+    return nfc(api_name) == nfc(dir_name)
+
+
+@dataclass(slots=True)
+class AlbumMeta:
+    title: str
+    year: Optional[int]
+    path: str
+    artist_ids: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ResolvedArtist:
+    """One resolved (or to-be-added) artist with cross-references."""
+    source: str  # 'discogs' | 'musicbrainz' | 'deezer'
+    source_artist_id: str
+    name: str
+    discogs_id: Optional[int] = None
+    mb_id: Optional[str] = None
+    deezer_id: Optional[int] = None
+    thumb: Optional[str] = None
+
+
+def _parse_collection(
+    root: Path, ID3, ID3NoHeaderError,
+) -> dict[str, dict[str, AlbumMeta]]:
+    collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
+
+    artist_dirs = sorted(
+        d for d in root.iterdir()
+        if d.is_dir() and not d.name.startswith(".")
+    )
+
+    for artist_dir in artist_dirs:
+        artist_name = artist_dir.name.strip()
+
+        try:
+            album_dirs = sorted(
+                d for d in artist_dir.iterdir()
+                if d.is_dir() and not d.name.startswith(".")
+            )
+        except (PermissionError, OSError) as exc:
+            log.warning("Cannot inspect %s: %s", artist_dir, exc)
+            continue
+
+        audio_in_root = any(
+            f.is_file() and f.suffix.lower() in MUSIC_EXTENSIONS
+            for f in artist_dir.iterdir()
+        )
+
+        for album_dir in album_dirs:
+            if not _contains_audio_files(album_dir):
+                continue
+
+            raw = album_dir.name.strip()
+            m = YEAR_DIR_RE.match(raw)
+            if m:
+                title = m.group(1).strip()
+                year = int(m.group(2))
+            else:
+                title = raw
+                year = None
+
+            sample = _first_audio_file(album_dir)
+            artist_ids = (
+                _read_artist_ids_from_file(sample, ID3, ID3NoHeaderError)
+                if sample else []
+            )
+
+            existing = collection[artist_name].get(title)
+            cand = AlbumMeta(
+                title=title, year=year, path=str(album_dir),
+                artist_ids=artist_ids,
+            )
+            if existing is None or (existing.year is None and year is not None):
+                collection[artist_name][title] = cand
+
+        if artist_name not in collection or not collection[artist_name]:
+            collection.pop(artist_name, None)
+            if audio_in_root:
+                log.warning("skipping %r: audio files in artist root rather "
+                            "than album subdirectories", artist_dir.name)
+            elif album_dirs:
+                log.warning("skipping %r: %d subdirectories but none contain audio",
+                            artist_dir.name, len(album_dirs))
+            else:
+                log.warning("skipping %r: no album subdirectories", artist_dir.name)
+
+    return collection
+
+
+# ---------------------------------------------------------------------------
+# Scan cache — the filesystem walk in _parse_collection is the slow part of
+# import-collection (minutes on a large library). Cache its output keyed by
+# the music root so iterating on the import logic doesn't pay that cost on
+# every run. --rebuild-cache forces a fresh scan.
+# ---------------------------------------------------------------------------
+
+_SCAN_CACHE_VERSION = 1
+
+
+def _scan_cache_path(music_root: Path) -> Path:
+    import hashlib
+    import tempfile
+
+    base = Path(os.environ.get("XDG_CACHE_HOME")
+                or Path.home() / ".cache") / "seekr"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        base = Path(tempfile.gettempdir()) / "seekr"
+        base.mkdir(parents=True, exist_ok=True)
+
+    key = hashlib.sha1(str(music_root).encode("utf-8")).hexdigest()[:16]
+    return base / f"scan-{key}.json"
+
+
+def _load_scan_cache(
+    music_root: Path,
+) -> Optional[dict[str, dict[str, AlbumMeta]]]:
+    import json
+
+    path = _scan_cache_path(music_root)
+    if not path.exists():
+        return None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("ignoring unreadable scan cache %s: %s", path, exc)
+        return None
+
+    if data.get("version") != _SCAN_CACHE_VERSION:
+        return None
+    if data.get("music_root") != str(music_root):
+        return None
+
+    collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
+    for artist, albums in data.get("collection", {}).items():
+        for title, meta in albums.items():
+            collection[artist][title] = AlbumMeta(
+                title=meta["title"],
+                year=meta.get("year"),
+                path=meta["path"],
+                artist_ids=list(meta.get("artist_ids") or []),
+            )
+    return collection
+
+
+def _save_scan_cache(
+    music_root: Path, collection: dict[str, dict[str, AlbumMeta]],
+) -> None:
+    import json
+
+    path = _scan_cache_path(music_root)
+    payload = {
+        "version": _SCAN_CACHE_VERSION,
+        "music_root": str(music_root),
+        "collection": {
+            artist: {
+                title: {
+                    "title": meta.title,
+                    "year": meta.year,
+                    "path": meta.path,
+                    "artist_ids": list(meta.artist_ids),
+                }
+                for title, meta in albums.items()
+            }
+            for artist, albums in collection.items()
+        },
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        tmp.replace(path)
+    except OSError as exc:
+        log.warning("could not write scan cache %s: %s", path, exc)
+        tmp.unlink(missing_ok=True)
+
+
+@dataclass
+class _CollectionCtx:
+    client: SeekrClient
+    dry_run: bool
+    monitor_mode: str
+    monitored_by_discogs: dict[int, ArtistRecord]
+    monitored_by_mb: dict[str, ArtistRecord]
+    monitored_by_deezer: dict[int, ArtistRecord]
+    monitored_by_name: dict[str, ArtistRecord]
+    monitored_lock: threading.Lock
+    stats: dict[str, int]
+    stats_lock: threading.Lock
+    unmatched: list[tuple[str, str, Optional[int]]]
+    unmatched_lock: threading.Lock
+
+
+def _bump(ctx, key: str, n: int = 1) -> None:
+    with ctx.stats_lock:
+        ctx.stats[key] = ctx.stats.get(key, 0) + n
+
+
+def _record_unmatched_album(ctx, artist: str, title: str, year: Optional[int]) -> None:
+    with ctx.unmatched_lock:
+        ctx.unmatched.append((artist, title, year))
+
+
+def _resolve_tag_id(
+    ctx: _CollectionCtx, tag_id: str, dir_name: str,
+) -> Optional[ResolvedArtist]:
+    """Resolve a single tag-extracted ID to a ResolvedArtist."""
+    cls = _classify_id(tag_id)
+    if cls == "musicbrainz":
+        if tag_id in _VA_MB_UUIDS:
+            _bump(ctx, "albums_skipped_various_artists")
+            return None
+        body = fetch_mb_artist(ctx.client, tag_id)
+        if request_failed(body):
+            _bump(ctx, "tag_resolve_api_failures")
+            return None
+        if body is None:
+            _bump(ctx, "tag_resolve_mb_404")
+            return None
+        return ResolvedArtist(
+            source="musicbrainz", source_artist_id=tag_id,
+            name=body["name"], mb_id=tag_id,
+        )
+
+    if cls == "numeric":
+        n = int(tag_id)
+        deezer_body = fetch_deezer_artist(ctx.client, n)
+        discogs_body = fetch_discogs_artist(ctx.client, n)
+
+        deezer_ok = (
+            not request_failed(deezer_body) and deezer_body is not None
+            and _name_matches(deezer_body.get("name", ""), dir_name)
+        )
+        discogs_ok = (
+            not request_failed(discogs_body) and discogs_body is not None
+            and _name_matches(discogs_body.get("name", ""), dir_name)
+        )
+
+        if deezer_ok and not discogs_ok:
+            return ResolvedArtist(
+                source="deezer", source_artist_id=str(n),
+                name=deezer_body["name"], deezer_id=n,
+            )
+        if discogs_ok and not deezer_ok:
+            return ResolvedArtist(
+                source="discogs", source_artist_id=str(n),
+                name=discogs_body["name"], discogs_id=n,
+            )
+        if discogs_ok and deezer_ok:
+            log.warning("tag id %s matches on both Discogs and Deezer for %s; "
+                        "preferring Discogs", tag_id, dir_name)
+            return ResolvedArtist(
+                source="discogs", source_artist_id=str(n),
+                name=discogs_body["name"], discogs_id=n, deezer_id=n,
+            )
+
+        if request_failed(deezer_body) or request_failed(discogs_body):
+            _bump(ctx, "tag_resolve_api_failures")
+        else:
+            _bump(ctx, "tag_resolve_name_mismatch")
+        return None
+
+    _bump(ctx, "tag_resolve_unknown_format")
+    return None
+
+
+def _cache_hit_for_tag_id(
+    ctx: _CollectionCtx, tag_id: str,
+) -> Optional[ArtistRecord]:
+    """Check the in-memory cache for an artist already monitored under
+    this raw tag id. Tags are either MB UUIDs or numeric IDs (which may
+    be Discogs or Deezer). We probe whichever caches apply.
+
+    Doing this BEFORE _resolve_tag_id avoids a Deezer + Discogs API
+    round-trip for every collaboration credit where the contributing
+    artist is already monitored. Resolution stays as the second line
+    of defence for cache misses, and the existing dedup check inside
+    monitored_lock still handles the (rare) race where two workers
+    resolve the same artist from different anchors simultaneously.
+    """
+    cls = _classify_id(tag_id)
+    if cls == "musicbrainz":
+        return ctx.monitored_by_mb.get(tag_id)
+    if cls == "numeric":
+        n = int(tag_id)
+        # A numeric tag is either a Discogs or Deezer ID; we don't know
+        # which without resolving. Probe both caches — at most one will
+        # hit, and a coincidental collision (same integer used as a
+        # Discogs ID for one artist and a Deezer ID for another) is
+        # vanishingly unlikely in practice.
+        rec = ctx.monitored_by_discogs.get(n)
+        if rec is not None:
+            return rec
+        return ctx.monitored_by_deezer.get(n)
+    return None
+
+
+def _resolved_from_cached(rec: ArtistRecord) -> ResolvedArtist:
+    """Build a ResolvedArtist from a cache hit so the rest of the
+    pipeline (dedup inside monitored_lock, album linkage) works
+    unchanged. Source/source_artist_id pick whichever cross-ref the
+    cached record carries, preferring Discogs to match the importer's
+    usual anchor choice."""
+    if rec.discogs_id is not None:
+        source, sid = "discogs", str(rec.discogs_id)
+    elif rec.mb_id:
+        source, sid = "musicbrainz", rec.mb_id
+    elif rec.deezer_id is not None:
+        source, sid = "deezer", str(rec.deezer_id)
+    else:
+        # Shouldn't happen — every ArtistRecord placed in the cache has
+        # at least one cross-ref set. Fall back to a name-only stub so
+        # _lookup_existing_artist will still match by reference.
+        source, sid = "discogs", ""
+    return ResolvedArtist(
+        source=source, source_artist_id=sid, name=rec.name,
+        discogs_id=rec.discogs_id, mb_id=rec.mb_id, deezer_id=rec.deezer_id,
+    )
+
+
+def _resolve_from_tags(
+    ctx: _CollectionCtx, tag_ids: list[str], dir_name: str,
+) -> list[ResolvedArtist]:
+    """Resolve all IDs in a (possibly multi-value) tag."""
+    out: list[ResolvedArtist] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for tag_id in tag_ids:
+        # Cheap cache probe first — for collaborations where one of the
+        # contributing artists is already monitored, this saves the
+        # Deezer + Discogs API calls inside _resolve_tag_id.
+        cached = _cache_hit_for_tag_id(ctx, tag_id)
+        if cached is not None:
+            resolved = _resolved_from_cached(cached)
+            _bump(ctx, "tag_resolve_cache_hits")
+        else:
+            resolved = _resolve_tag_id(ctx, tag_id, dir_name)
+            if resolved is None:
+                continue
+        key = (resolved.source, resolved.source_artist_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append(resolved)
+    return out
+
+
+def _resolve_from_name(
+    ctx: _CollectionCtx, dir_name: str,
+) -> Optional[ResolvedArtist]:
+    """Fall back to Discogs name search when no tag-based ID resolved."""
+    log.info("falling back to Discogs name search: %s", dir_name)
+    match = search_artist(ctx.client, dir_name)
+    if request_failed(match):
+        _bump(ctx, "name_search_api_failures")
+        return None
+    if not match:
+        _bump(ctx, "name_search_no_results")
+        return None
+    discogs_id = int(match["discogs_id"])
+    return ResolvedArtist(
+        source="discogs", source_artist_id=str(discogs_id),
+        name=match["name"], discogs_id=discogs_id, thumb=match.get("thumb"),
+    )
+
+
+def _lookup_existing_artist(
+    ctx: _CollectionCtx, resolved: ResolvedArtist,
+) -> Optional[ArtistRecord]:
+    if resolved.discogs_id is not None:
+        rec = ctx.monitored_by_discogs.get(resolved.discogs_id)
+        if rec:
+            return rec
+    if resolved.mb_id:
+        rec = ctx.monitored_by_mb.get(resolved.mb_id)
+        if rec:
+            return rec
+    if resolved.deezer_id is not None:
+        rec = ctx.monitored_by_deezer.get(resolved.deezer_id)
+        if rec:
+            return rec
+    return None
+
+
+def _register_in_cache(ctx: _CollectionCtx, rec: ArtistRecord) -> None:
+    """Caller holds ctx.monitored_lock."""
+    if rec.discogs_id is not None:
+        ctx.monitored_by_discogs[rec.discogs_id] = rec
+    if rec.mb_id:
+        ctx.monitored_by_mb[rec.mb_id] = rec
+    if rec.deezer_id is not None:
+        ctx.monitored_by_deezer[rec.deezer_id] = rec
+    ctx.monitored_by_name[artist_lookup_key(rec.name)] = rec
+
+
+def _add_resolved_artist(
+    ctx: _CollectionCtx, resolved: ResolvedArtist,
+) -> Optional[int]:
+    """POST /artists for a resolved artist. Returns local artist_id or None."""
+    if ctx.dry_run:
+        log.info("[DRY] would add: %s (%s/%s)",
+                 resolved.name, resolved.source, resolved.source_artist_id)
+        _register_in_cache(ctx, ArtistRecord(
+            artist_id=-1, name=resolved.name,
+            discogs_id=resolved.discogs_id,
+            mb_id=resolved.mb_id, deezer_id=resolved.deezer_id,
+        ))
+        _bump(ctx, "artists_added")
+        return -1
+
+    payload: dict[str, Any] = {
+        "source": resolved.source,
+        "source_artist_id": resolved.source_artist_id,
+        "name": resolved.name,
+        "thumb": resolved.thumb,
+        "monitor_mode": ctx.monitor_mode,
+    }
+    if resolved.discogs_id is not None:
+        payload["discogs_id"] = resolved.discogs_id
+    if resolved.mb_id:
+        payload["mb_id"] = resolved.mb_id
+    if resolved.deezer_id is not None:
+        payload["deezer_id"] = resolved.deezer_id
+
+    created = ctx.client.post("/artists", payload)
+    if request_failed(created):
+        if created.status_code == 409:
+            existing_id = _existing_id_from_409(created)
+            if existing_id is None:
+                _bump(ctx, "artists_api_failures")
+                return None
+            log.info("artist already monitored on server: %s (artist_id=%d)",
+                     resolved.name, existing_id)
+            _register_in_cache(ctx, ArtistRecord(
+                artist_id=existing_id, name=resolved.name,
+                discogs_id=resolved.discogs_id,
+                mb_id=resolved.mb_id, deezer_id=resolved.deezer_id,
+            ))
+            _bump(ctx, "artists_already_monitored")
+            return existing_id
+        if created.is_transient:
+            log.error("transient adding %s: %s",
+                      resolved.name, created.detail or f"HTTP {created.status_code}")
+            _bump(ctx, "artists_api_failures")
+        else:
+            log.error("permanent adding %s: HTTP %d %s",
+                      resolved.name, created.status_code, created.detail)
+            _bump(ctx, "artists_add_rejected")
+        return None
+
+    artist_id = int(created["artist_id"])
+    log.info("added: %s (artist_id=%d, synced %d albums)",
+             resolved.name, artist_id, created.get("albums_synced", 0))
+    _register_in_cache(ctx, ArtistRecord(
+        artist_id=artist_id, name=resolved.name,
+        discogs_id=resolved.discogs_id,
+        mb_id=resolved.mb_id, deezer_id=resolved.deezer_id,
+    ))
+    _bump(ctx, "artists_added")
+    return artist_id
+
+
+def _resolve_or_add_for_album(
+    ctx: _CollectionCtx, artist_dir_name: str, album: AlbumMeta,
+) -> list[int]:
+    """For one album: resolve contributing artist(s) and ensure each is
+    monitored. Returns the list of local artist_ids to link the album to."""
+    resolved_list: list[ResolvedArtist] = []
+    if album.artist_ids:
+        resolved_list = _resolve_from_tags(ctx, album.artist_ids, artist_dir_name)
+        if resolved_list:
+            _bump(ctx, "albums_resolved_via_tags")
+
+    if not resolved_list:
+        if not album.artist_ids:
+            _bump(ctx, "albums_with_no_tag_ids")
+        resolved_one = _resolve_from_name(ctx, artist_dir_name)
+        if resolved_one is None:
+            return []
+        resolved_list = [resolved_one]
+        _bump(ctx, "albums_resolved_via_name_search")
+
+    artist_ids: list[int] = []
+    with ctx.monitored_lock:
+        for resolved in resolved_list:
+            existing = _lookup_existing_artist(ctx, resolved)
+            if existing:
+                _bump(ctx, "artists_already_monitored")
+                artist_ids.append(existing.artist_id)
+                continue
+            added_id = _add_resolved_artist(ctx, resolved)
+            if added_id is not None:
+                artist_ids.append(added_id)
+    return artist_ids
+
+
+def _process_collection_artist(
+    ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
+) -> None:
+    """Process one filesystem artist directory."""
+    albums_by_artist: dict[int, list[dict]] = {}
+
+    for album in albums.values():
+        artist_ids = _resolve_or_add_for_album(ctx, artist_name, album)
+        if not artist_ids:
+            log.warning("could not resolve any artist for %s — %s",
+                        artist_name, album.title)
+            _record_unmatched_album(ctx, artist_name, album.title, album.year)
+            continue
+
+        if -1 in artist_ids:
+            log.info("[DRY] would mark owned across %d artist(s): %s — %s",
+                     len(artist_ids), artist_name, album.title)
+            _bump(ctx, "albums_marked_owned")
+            continue
+
+        matched_anywhere = False
+        for aid in artist_ids:
+            if aid not in albums_by_artist:
+                resp = ctx.client.get(f"/artists/{aid}/albums")
+                if request_failed(resp):
+                    log.error("failed to fetch albums for artist_id=%d (HTTP %d %s)",
+                              aid, resp.status_code, resp.detail)
+                    _bump(ctx, "artists_api_failures")
+                    albums_by_artist[aid] = []
+                    continue
+                albums_by_artist[aid] = resp or []
+
+            matched = find_matching_album(album.title, album.year, albums_by_artist[aid])
+            if not matched:
+                continue
+            matched_anywhere = True
+
+            if matched.get("owned"):
+                _bump(ctx, "albums_already_owned")
+                continue
+
+            result = ctx.client.post(f"/albums/{matched['id']}/own")
+            if request_failed(result):
+                log.error("failed to mark owned: %s — %s (HTTP %d %s)",
+                          artist_name, matched["title"],
+                          result.status_code, result.detail)
+                _bump(ctx, "albums_failed")
+                continue
+            _bump(ctx, "albums_marked_owned")
+
+        if not matched_anywhere:
+            log.warning("no album match across %d artist(s): %s — %s",
+                        len(artist_ids), artist_name, album.title)
+            _bump(ctx, "albums_not_matched")
+            _record_unmatched_album(ctx, artist_name, album.title, album.year)
+
+
+def _run_import_collection(
+    music_root: Path, *, dry_run: bool, workers: int, monitor_mode: str,
+    rebuild_cache: bool = False,
+) -> int:
+    ID3, ID3NoHeaderError, tqdm = _require_collection_deps()
+
+    collection: Optional[dict[str, dict[str, AlbumMeta]]] = None
+    if not rebuild_cache:
+        collection = _load_scan_cache(music_root)
+        if collection is not None:
+            log.info("using cached scan for %s (pass --rebuild-cache to refresh)",
+                     music_root)
+
+    if collection is None:
+        log.info("scanning: %s", music_root)
+        collection = _parse_collection(music_root, ID3, ID3NoHeaderError)
+        if collection:
+            _save_scan_cache(music_root, collection)
+
+    if not collection:
+        log.error("no albums detected")
+        return 1
+
+    total_artists = len(collection)
+    total_albums = sum(len(v) for v in collection.values())
+    log.info("found %d artists, %d albums", total_artists, total_albums)
+
+    c = SeekrClient(BASE_URL, api_key=API_KEY, user_agent="seekr-importer/3.0")
+    try:
+        by_discogs, by_mb, by_deezer = get_monitored_artists_by_cross_ref(c)
+        by_name: dict[str, ArtistRecord] = {}
+        seen: set[int] = set()
+        for tbl in (by_discogs.values(), by_mb.values(), by_deezer.values()):
+            for rec in tbl:
+                if id(rec) in seen:
+                    continue
+                seen.add(id(rec))
+                by_name[artist_lookup_key(rec.name)] = rec
+
+        ctx = _CollectionCtx(
+            client=c, dry_run=dry_run, monitor_mode=monitor_mode,
+            monitored_by_discogs=by_discogs,
+            monitored_by_mb=by_mb,
+            monitored_by_deezer=by_deezer,
+            monitored_by_name=by_name,
+            monitored_lock=threading.Lock(),
+            stats={
+                "artists_added": 0,
+                "artists_already_monitored": 0,
+                "artists_add_rejected": 0,
+                "artists_api_failures": 0,
+                "albums_resolved_via_tags": 0,
+                "albums_resolved_via_name_search": 0,
+                "albums_with_no_tag_ids": 0,
+                "albums_skipped_various_artists": 0,
+                "albums_marked_owned": 0,
+                "albums_already_owned": 0,
+                "albums_not_matched": 0,
+                "albums_failed": 0,
+                "tag_resolve_api_failures": 0,
+                "tag_resolve_mb_404": 0,
+                "tag_resolve_name_mismatch": 0,
+                "tag_resolve_unknown_format": 0,
+                "name_search_api_failures": 0,
+                "name_search_no_results": 0,
+            },
+            stats_lock=threading.Lock(),
+            unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+        progress = tqdm(total=total_artists, desc="Artists", unit="artist",
+                        dynamic_ncols=True)
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {
+                ex.submit(_process_collection_artist, ctx, name, albums): name
+                for name, albums in sorted(collection.items())
+            }
+            for fut in as_completed(futs):
+                exc = fut.exception()
+                if exc:
+                    log.error("worker failed for %s: %s", futs[fut], exc)
+                progress.update(1)
+
+        progress.close()
+
+        print("\n" + "=" * 60)
+        print("IMPORT SUMMARY")
+        print("=" * 60)
+        for k, v in ctx.stats.items():
+            print(f"{k.replace('_', ' ').title():35} {v}")
+
+        if ctx.unmatched:
+            print("\nUNMATCHED ALBUMS")
+            print("-" * 60)
+            for artist, album, year in sorted(ctx.unmatched):
+                suffix = f" ({year})" if year else ""
+                print(f"{artist} — {album}{suffix}")
+
+        return 0
+    finally:
+        c.close()
+
+
+def cmd_import_collection(args: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="seekr import-collection")
+    p.add_argument("music_root")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--monitor-mode", default="none",
+                   choices=["none", "all", "selected"])
+    p.add_argument("--rebuild-cache", action="store_true",
+                   help="ignore any cached scan and walk the filesystem fresh")
+    p.add_argument("--verbose", action="store_true")
+    ns = p.parse_args(args)
+
+    _setup_logging(verbose=ns.verbose)
+
+    root = Path(ns.music_root).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        error(f"invalid music root: {root}")
+
+    sys.exit(_run_import_collection(
+        root,
+        dry_run=ns.dry_run,
+        workers=max(1, min(ns.workers, 64)),
+        monitor_mode=ns.monitor_mode,
+        rebuild_cache=ns.rebuild_cache,
+    ))
+
+
+# ===========================================================================
+# § import-spotify — Spotify playlist importer (server-side execution)
+#
+# The CLI used to do all the work itself: auth to Spotify, paginate the
+# playlist, search Discogs for each artist, POST /artists, POST
+# /artists/<id>/wanted. That logic now lives on the server behind
+# `POST /import/spotify`. The CLI's job here is just: parse the playlist
+# arg (locally, for a fast error), kick off the job, poll until done.
+# ===========================================================================
+
+
+_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
+
+
+def parse_playlist_arg(arg: str) -> str:
+    """Extract a Spotify playlist ID from a URL, URI, or bare ID.
+
+    Done client-side so a typo gives an immediate local error instead of
+    a 400 round-trip. The server also validates (the two implementations
+    must stay in sync — keep this trivial).
+    """
+    raw = arg.strip()
+
+    if raw.startswith("spotify:"):
+        parts = raw.split(":")
+        if len(parts) == 3 and parts[1] == "playlist":
+            candidate = parts[2]
+            if _PLAYLIST_ID_RE.match(candidate):
+                return candidate
+        raise SystemExit(f"unrecognised Spotify URI: {arg!r}")
+
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if "spotify.com" not in (parsed.netloc or ""):
+            raise SystemExit(f"not a spotify.com URL: {arg!r}")
+        parts = [p for p in (parsed.path or "").split("/") if p]
+        if "playlist" in parts:
+            idx = parts.index("playlist")
+            if idx + 1 < len(parts):
+                candidate = parts[idx + 1]
+                if _PLAYLIST_ID_RE.match(candidate):
+                    return candidate
+        raise SystemExit(f"could not find a playlist ID in URL: {arg!r}")
+
+    if _PLAYLIST_ID_RE.match(raw):
+        return raw
+
+    raise SystemExit(
+        f"could not parse {arg!r} as a Spotify playlist ID, URI, or URL"
+    )
+
+
+def _print_spotify_summary(result: dict) -> None:
+    """Format the server's import result the same way the old client did."""
+    print("\n" + "=" * 60)
+    name = result.get("playlist_name") or "(unknown)"
+    print(f"SPOTIFY IMPORT SUMMARY — {name!r}")
+    print("=" * 60)
+    stats = result.get("stats") or {}
+    for k, v in stats.items():
+        print(f"{k.replace('_', ' ').title():35} {v}")
+
+    unmatched = result.get("unmatched_artists") or []
+    if unmatched:
+        print("\nUNMATCHED ARTISTS (not added)")
+        print("-" * 60)
+        for name in unmatched:
+            print(f"  {name}")
+
+
+def cmd_import_spotify(args: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="seekr import-spotify")
+    p.add_argument("playlist", nargs="?",
+                   help="Spotify playlist URL, URI, or 22-char ID")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument(
+        "--poll-interval", type=float, default=2.0,
+        help="Seconds between status polls (default: 2.0)",
+    )
+    p.add_argument(
+        "--status", metavar="JOB_ID",
+        help="Re-attach to an in-flight or completed job by id and poll "
+             "it until done. Mutually exclusive with PLAYLIST.",
+    )
+    ns = p.parse_args(args)
+
+    _setup_logging(verbose=ns.verbose)
+
+    if ns.status and ns.playlist:
+        error("--status and PLAYLIST are mutually exclusive")
+    if not ns.status and not ns.playlist:
+        error("provide a playlist (URL/URI/ID) or --status JOB_ID")
+
+    if ns.status:
+        job_id = ns.status
+        log.info("re-attaching to job %s", job_id)
+    else:
+        # Local validation so a typo doesn't even hit the network.
+        playlist_id = parse_playlist_arg(ns.playlist)
+
+        # Kick off the job.
+        started = api_post("/import/spotify", {
+            "playlist": playlist_id,
+            "dry_run": ns.dry_run,
+            "workers": max(1, min(ns.workers, 64)),
+        })
+        job_id = started.get("job_id")
+        if not job_id:
+            error(f"server did not return a job_id: {started!r}")
+        log.info("import job %s queued for playlist %s", job_id, playlist_id)
+
+    _poll_spotify_job(job_id, poll_interval=ns.poll_interval)
+
+
+def _poll_spotify_job(job_id: str, *, poll_interval: float) -> None:
+    """Poll a job until terminal, then print its summary. Exits the
+    process — does not return on success."""
+    import time
+
+    # Cap consecutive transient poll failures so a permanently-dead
+    # server doesn't get a CLI that polls forever. SeekrClient already
+    # retries 5xx/429 inside one call; this ceiling counts failures
+    # after those retries have been exhausted.
+    MAX_CONSECUTIVE_FAILURES = 10
+    consecutive_failures = 0
+
+    last_done = -1
+    last_total = -1
+    interval = max(0.25, poll_interval)
+
+    while True:
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            print()
+            log.info(
+                "detached from job %s (still running on server). "
+                "Reattach with: seekr import-spotify --status %s",
+                job_id, job_id,
+            )
+            sys.exit(130)
+
+        # Tolerant poll: a single transient failure shouldn't abort a
+        # long-running watch. Hard 4xx (e.g. 404 if the job was evicted)
+        # still exits immediately.
+        result = client().get(f"/import/spotify/{job_id}")
+        if request_failed(result):
+            if result.status_code == 404:
+                error(f"job {job_id} no longer known to the server "
+                      f"(evicted from history?)")
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                error(f"gave up after {MAX_CONSECUTIVE_FAILURES} consecutive "
+                      f"poll failures (last: HTTP {result.status_code} "
+                      f"{result.detail or ''}). Re-attach with: "
+                      f"seekr import-spotify --status {job_id}")
+            log.warning(
+                "poll failed (HTTP %d %s); %d/%d before giving up",
+                result.status_code, result.detail or "",
+                consecutive_failures, MAX_CONSECUTIVE_FAILURES,
+            )
+            continue
+
+        consecutive_failures = 0
+        snap = result
+        status = snap.get("status")
+        prog = snap.get("progress") or {}
+        done = prog.get("done", 0)
+        total = prog.get("total", 0)
+
+        if (done, total) != (last_done, last_total):
+            if total:
+                print(f"  [{done}/{total}] artists processed...",
+                      file=sys.stderr, flush=True)
+            last_done, last_total = done, total
+
+        if status == "ok":
+            _print_spotify_summary(snap.get("result") or {})
+            sys.exit(0)
+        if status == "error":
+            error(f"import failed: {snap.get('error') or 'unknown error'}")
+        # else: status in ("queued", "running") — keep polling
+
+
+
+# ===========================================================================
+# § main
+# ===========================================================================
+
+
+COMMANDS = {
+    "search": cmd_search,
+    "add": cmd_add,
+    "remove": cmd_remove,
+    "monitor-mode": cmd_monitor_mode,
+    "sync": cmd_sync,
+    "artists": cmd_artists,
+    "albums": cmd_albums,
+    "missing": cmd_missing,
+    "want": cmd_want,
+    "unwant": cmd_unwant,
+    "wanted": cmd_wanted,
+    "own": cmd_own,
+    "scan": cmd_scan,
+    "import-collection": cmd_import_collection,
+    "import-spotify": cmd_import_spotify,
+}
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        sys.exit(0)
+
+    cmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    if cmd not in COMMANDS:
+        print(f"Unknown command: {cmd}")
+        print(f"Available: {', '.join(COMMANDS)}")
+        sys.exit(1)
+
+    # Quick commands don't need a configured logger; importers set up their
+    # own with the --verbose flag.
+    COMMANDS[cmd](args)
+
+
+if __name__ == "__main__":
+    main()

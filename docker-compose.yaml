@@ -1,0 +1,28 @@
+services:
+  seekr:
+    build: .
+    image: seekr:latest
+    container_name: seekr
+    restart: unless-stopped
+
+    ports:
+      - "8000:8000"
+
+    # All environment configuration lives in .env. See .env.example for the
+    # full list of supported variables and their defaults. env_file is more
+    # straightforward than `${VAR:-}` substitution: changes to .env are
+    # picked up on the next `docker compose up -d` (the container will be
+    # recreated automatically when env_file changes are detected).
+    env_file:
+      - .env
+
+    volumes:
+      # SQLite DB persists here. Back this up if you care about your data.
+      - ./data:/data
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

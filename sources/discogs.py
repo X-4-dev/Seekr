@@ -1,0 +1,314 @@
+"""
+Discogs source client.
+
+Discogs's /artists/{id}/releases response has patchy format data on
+master releases — most items just come through as 'Album'. We do
+best-effort sniffing on format names/descriptions for Compilation,
+Live, Remix, Mixtape, Soundtrack, Demo, but MusicBrainz remains the
+canonical source for release-type classification via the priority
+override in db.upsert_albums.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Iterator, Optional
+
+from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
+
+log = logging.getLogger(__name__)
+
+API_BASE = "https://api.discogs.com"
+SOURCE_NAME = "discogs"
+
+# Per-IP floor: Discogs throttles 60 req/min PER SOURCE IP (verified
+# empirically by the rate-limit probe — earlier comments here claimed the
+# limit was per-token, which is wrong). One request per second per IP.
+_DISCOGS_PER_IP_FLOOR = 1.0
+
+# Rate limiter profiles. 'default' = single-IP citizen mode; 'proxy' = floor
+# scaled by the number of upstream IPs the proxy rotates across, so the
+# aggregate rate stays at ~(1 / per-IP-floor) per IP. The 'proxy' floor is
+# computed at construction time from proxy_ip_count, so changing the IP
+# count is a single env-var flip.
+_RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=5.0, headroom=10)
+
+
+def _proxy_profile(ip_count: int) -> dict:
+    # Cap at 1 so callers can pass any value without an outer guard.
+    n = max(ip_count, 1)
+    return dict(
+        min_sleep=_DISCOGS_PER_IP_FLOOR / n,
+        max_sleep=5.0 / n,
+        headroom=10,
+    )
+
+
+class DiscogsClient(BaseClient):
+    def __init__(
+        self,
+        token: str,
+        user_agent: str,
+        *,
+        proxy_url: Optional[str] = None,
+        rate_limit_profile: str = "default",
+        proxy_ip_count: int = 1,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+    ):
+        if rate_limit_profile == "proxy":
+            cfg = _proxy_profile(proxy_ip_count)
+        else:
+            cfg = _RATE_PROFILE_DEFAULT
+        kwargs = {
+            "user_agent": user_agent,
+            "rate_limiter": RateLimiter(**cfg),
+            "proxy_url": proxy_url,
+        }
+        if connect_timeout is not None:
+            kwargs["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        super().__init__(**kwargs)
+        if token:
+            self.session.headers["Authorization"] = f"Discogs token={token}"
+
+    def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        return self.get_json(
+            url,
+            params=params,
+            rate_limit_header="X-Discogs-Ratelimit-Remaining",
+        )
+
+    # ------------------------------------------------------------------
+    # Artist search
+    # ------------------------------------------------------------------
+
+    def search_artists(self, query: str, per_page: int = 10) -> list[dict]:
+        data = self._get(
+            "/database/search",
+            params={"q": query, "type": "artist", "per_page": per_page},
+        ) or {}
+
+        results = []
+        for r in data.get("results", []):
+            rid = r.get("id")
+            if not rid:
+                continue
+            results.append({
+                "discogs_id": rid,
+                "name": r.get("title", ""),
+                "thumb": r.get("thumb"),
+            })
+        return results
+
+    # ------------------------------------------------------------------
+    # Release listing
+    # ------------------------------------------------------------------
+
+    def _classify_release(self, item: dict) -> str:
+        """
+        Best-effort release-type detection from /artists/{id}/releases.
+
+        Discogs's format data on master entries is sparse, but format
+        descriptions occasionally carry category hints like 'Compilation',
+        'Live', 'Remix', 'Mixtape', 'Soundtrack', 'Demo'. We sniff those
+        when present; fall back to Album otherwise. MusicBrainz takes
+        precedence on merged records via the source-priority override in
+        db.upsert_albums.
+
+        Order matters: Single/EP are checked first because they're the
+        most format-specific. The richer categories (Live, Remix, …) come
+        next so e.g. a 'Live Album' wins as Live rather than Album.
+        """
+        descs: list[str] = []
+        names: list[str] = []
+        for fmt in item.get("formats") or []:
+            names.append((fmt.get("name") or "").lower())
+            descs.extend(d.lower() for d in (fmt.get("descriptions") or []))
+
+        if "single" in descs or "single" in names:
+            return "Single"
+        if "ep" in descs or "ep" in names:
+            return "EP"
+        if "compilation" in descs:
+            return "Compilation"
+        if "live" in descs:
+            return "Live"
+        if "soundtrack" in descs:
+            return "Soundtrack"
+        if "remix" in descs or "remixes" in descs:
+            return "Remix"
+        if "mixtape" in descs:
+            return "Mixtape"
+        if "demo" in descs:
+            return "Demo"
+        return "Album"
+
+    def list_albums(self, artist_id: int) -> Iterator[tuple[RemoteAlbum, int]]:
+        """
+        Yield (album, master_id) tuples for an artist's master releases.
+
+        master_id is returned separately because it's needed later for
+        track fetching but isn't part of the canonical RemoteAlbum shape.
+        """
+        page = 1
+        while True:
+            data = self._get(
+                f"/artists/{artist_id}/releases",
+                params={
+                    "sort": "year",
+                    "sort_order": "asc",
+                    "per_page": 100,
+                    "page": page,
+                },
+            )
+            if not data:
+                return
+
+            for item in data.get("releases", []):
+                if item.get("role") not in (None, "Main"):
+                    continue
+                if item.get("type") != "master":
+                    continue
+
+                master_id = item.get("id")
+                year = item.get("year") or None
+                if year is not None and not (1900 <= year <= 2100):
+                    year = None
+
+                yield (
+                    RemoteAlbum(
+                        title=item.get("title", "Unknown"),
+                        year=year,
+                        release_type=self._classify_release(item),
+                        thumb=item.get("thumb"),
+                        source_album_id=str(master_id) if master_id else None,
+                    ),
+                    master_id,
+                )
+
+            pagination = data.get("pagination") or {}
+            if page >= pagination.get("pages", 1):
+                return
+            page += 1
+
+    # ------------------------------------------------------------------
+    # Track fetching
+    # ------------------------------------------------------------------
+
+    def fetch_tracks(self, master_id: int) -> Optional[list[RemoteTrack]]:
+        data = self._get(f"/masters/{master_id}")
+        if not data:
+            return None
+
+        tracklist = data.get("tracklist") or []
+        if not tracklist:
+            return None
+
+        return _parse_tracklist(tracklist)
+
+
+# ---------------------------------------------------------------------------
+# Tracklist parsing
+# ---------------------------------------------------------------------------
+
+# A=1, B=1, C=2, D=2, E=3, F=3, ...
+def _vinyl_side_to_medium(letter: str) -> int:
+    idx = ord(letter.upper()) - ord("A")
+    return (idx // 2) + 1
+
+
+def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
+    """
+    Parse a Discogs position string into (medium, position_within_medium).
+
+    Examples:
+        '1-01' -> (1, 1)
+        '2-03' -> (2, 3)
+        'A1'   -> (1, 1)   # side A of LP
+        'C2'   -> (2, 2)   # side C of double LP
+        '5'    -> (default_medium, 5)
+        ''     -> (default_medium, None)  # caller assigns sequentially
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return default_medium, None
+
+    if "-" in raw:
+        parts = raw.split("-", 1)
+        if parts[0].isdigit():
+            try:
+                return int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+
+    if raw[0].isalpha():
+        medium = _vinyl_side_to_medium(raw[0])
+        rest = raw[1:].lstrip(".")
+        try:
+            return medium, int(rest) if rest else None
+        except ValueError:
+            return medium, None
+
+    try:
+        return default_medium, int(raw)
+    except ValueError:
+        return default_medium, None
+
+
+def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
+    """
+    Parse a Discogs tracklist into normalized RemoteTrack entries.
+
+    Medium is derived from track positions ('2-03' -> medium 2, 'C1' ->
+    medium 2). Headings are NOT used to bump the medium counter: on
+    Discogs masters, headings are overwhelmingly section labels ('Bonus
+    Tracks', suite names) rather than disc breaks, and bumping on every
+    heading mis-splits single-disc albums into multi-disc ones. Genuine
+    multi-disc releases encode the disc in the position string, which
+    _parse_position already handles. Tracks with no medium hint default
+    to medium 1.
+
+    Tracks without a parsable position are numbered sequentially within
+    their inferred medium; remaining per-medium collisions fall back to
+    full sequential renumbering. (db.save_tracks also renumbers as a
+    final safety net, but doing it here keeps the source data clean.)
+    """
+    tracks: list[RemoteTrack] = []
+
+    for entry in tracklist:
+        if entry.get("type_") != "track":
+            # headings, index entries, etc. — skipped, never counted.
+            continue
+
+        medium, pos = _parse_position(entry.get("position", ""), 1)
+        tracks.append(RemoteTrack(
+            medium_number=medium,
+            position=pos if pos is not None else 0,
+            title=entry.get("title", "Unknown"),
+        ))
+
+    # Renumber positions sequentially within each medium where missing/zero,
+    # and ensure all positions are unique per medium (some Discogs data has
+    # duplicate positions for hidden tracks etc).
+    per_medium: dict[int, int] = {}
+    for track in tracks:
+        per_medium[track.medium_number] = per_medium.get(track.medium_number, 0) + 1
+        if track.position <= 0:
+            track.position = per_medium[track.medium_number]
+
+    # Resolve duplicates: if positions collide within a medium, fall back to
+    # sequential numbering for that medium.
+    by_medium: dict[int, list[RemoteTrack]] = {}
+    for t in tracks:
+        by_medium.setdefault(t.medium_number, []).append(t)
+
+    for medium, items in by_medium.items():
+        positions = [t.position for t in items]
+        if len(positions) != len(set(positions)):
+            for i, t in enumerate(items, start=1):
+                t.position = i
+
+    return tracks

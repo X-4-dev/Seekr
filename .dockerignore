@@ -1,0 +1,48 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.so
+.Python
+
+# Virtualenvs
+env/
+venv/
+ENV/
+.venv/
+
+# Build artifacts
+*.egg-info/
+dist/
+build/
+
+# Local DBs (we use a volume)
+*.db
+*.db-wal
+*.db-shm
+data/
+
+# Secrets / local config
+.env
+.env.local
+
+# Test/IDE noise
+.pytest_cache/
+.coverage
+htmlcov/
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+# Git
+.git/
+.gitignore
+.github/
+
+# Docs / dev files
+README.md
+*.md
+docker-compose*.yaml
+Dockerfile
+.dockerignore

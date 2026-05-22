@@ -1,0 +1,15 @@
+# Dependencies for the host-side `seekr` CLI.
+#
+# Only `requests` is required for basic use (search, add, sync, want, scan,
+# etc.). The two importer subcommands lazy-import their extra deps and
+# print a clear pip-install hint if they're missing.
+
+requests>=2.31.0
+
+# Required by:
+#   seekr import-collection  (collection importer; reads MP3 ID3v2 tags)
+mutagen>=1.47.0
+
+# Required by:
+#   seekr import-collection
+tqdm>=4.66.0

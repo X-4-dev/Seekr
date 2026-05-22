@@ -1,0 +1,255 @@
+"""
+MusicBrainz source client.
+
+MB has a strict 1 req/sec limit. We respect this with a min_sleep of 1.0
+in the rate limiter, and use long-form User-Agent headers per their TOS.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Iterator, Optional
+
+from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
+
+log = logging.getLogger(__name__)
+
+API_BASE = "https://musicbrainz.org/ws/2"
+SOURCE_NAME = "musicbrainz"
+
+# Map MB primary-type to our vocabulary.
+_PRIMARY_MAP = {
+    "album":     "Album",
+    "single":    "Single",
+    "ep":        "EP",
+    "broadcast": "Other",
+    "other":     "Other",
+}
+
+# Secondary types are more specific than primary; when present, they win.
+# Maps MB's secondary-type names to our vocabulary.
+_SECONDARY_MAP = {
+    "Compilation":     "Compilation",
+    "Live":            "Live",
+    "Soundtrack":      "Soundtrack",
+    "Remix":           "Remix",
+    "Demo":            "Demo",
+    "Mixtape/Street":  "Mixtape",
+    "DJ-mix":          "Mixtape",
+    "Interview":       "Other",
+    "Spokenword":      "Other",
+    "Audio drama":     "Other",
+    "Audiobook":       "Other",
+    "Field recording": "Other",
+}
+
+# Server-side type filter — explicit allowlist matching the categories we
+# accept. MB applies this as an OR over primary+secondary type names, so
+# we get all the buckets without paging through categories we'd discard.
+_MB_TYPE_FILTER = (
+    "album|single|ep|compilation|live|soundtrack|remix"
+    "|demo|mixtape/street|dj-mix"
+)
+
+# Per-IP floor: MB documents 1 req/sec PER IP, and is strict about it. We
+# stay at the documented floor per-IP and let a rotating proxy multiply the
+# aggregate rate by spreading requests across N IPs. (The probe showed MB
+# was being generous in practice — sustained ~160/min per IP — but we don't
+# need to push it.)
+_MB_PER_IP_FLOOR = 1.0
+
+# Rate limiter profiles. Default = single-IP citizen mode. Proxy = floor
+# scaled by IP count so that aggregate-across-IPs respects the per-IP cap.
+_RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
+
+
+def _proxy_profile(ip_count: int) -> dict:
+    n = max(ip_count, 1)
+    return dict(
+        min_sleep=_MB_PER_IP_FLOOR / n,
+        max_sleep=2.0 / n,
+        headroom=0,
+    )
+
+
+class MusicBrainzClient(BaseClient):
+    def __init__(
+        self,
+        token: str,
+        user_agent: str,
+        *,
+        proxy_url: Optional[str] = None,
+        rate_limit_profile: str = "default",
+        proxy_ip_count: int = 1,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+    ):
+        if rate_limit_profile == "proxy":
+            cfg = _proxy_profile(proxy_ip_count)
+        else:
+            cfg = _RATE_PROFILE_DEFAULT
+        kwargs = {
+            "user_agent": user_agent,
+            "rate_limiter": RateLimiter(**cfg),
+            "proxy_url": proxy_url,
+            # MB's TLS terminator aggressively closes pooled connections
+            # under load, causing intermittent SSL WRONG_VERSION_NUMBER
+            # errors. Force a fresh handshake each request — at MB's
+            # 1 req/sec rate limit the overhead is negligible.
+            "disable_keepalive": True,
+        }
+        if connect_timeout is not None:
+            kwargs["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        super().__init__(**kwargs)
+        if token:
+            self.session.headers["Authorization"] = f"Bearer {token}"
+
+    def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
+        merged = {"fmt": "json"}
+        if params:
+            merged.update(params)
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        return self.get_json(url, params=merged)
+
+    # ------------------------------------------------------------------
+    # Artist resolution
+    # ------------------------------------------------------------------
+
+    def resolve_artist(self, name: str) -> Optional[str]:
+        data = self._get(
+            "/artist",
+            params={"query": f'artist:"{name}"', "limit": 5},
+        ) or {}
+
+        artists = data.get("artists") or []
+        if not artists:
+            return None
+
+        lowered = name.lower()
+        for artist in artists:
+            if (artist.get("name") or "").lower() == lowered:
+                return artist.get("id")
+        return artists[0].get("id")
+
+    # ------------------------------------------------------------------
+    # Release group listing
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _classify(rg: dict) -> str:
+        # Secondary types are more specific — prefer them when present.
+        for sec in rg.get("secondary-types") or []:
+            if sec in _SECONDARY_MAP:
+                return _SECONDARY_MAP[sec]
+        primary = (rg.get("primary-type") or "").lower()
+        return _PRIMARY_MAP.get(primary, "Other")
+
+    def list_albums(self, mb_artist_id: str) -> Iterator[RemoteAlbum]:
+        """Yield release groups for an MB artist, paginating through all results."""
+        offset = 0
+        while True:
+            data = self._get(
+                "/release-group",
+                params={
+                    "artist": mb_artist_id,
+                    "type": _MB_TYPE_FILTER,
+                    "limit": 100,
+                    "offset": offset,
+                },
+            )
+            if not data:
+                return
+
+            groups = data.get("release-groups") or []
+            total = data.get("release-group-count", 0)
+
+            if not groups:
+                return
+
+            for rg in groups:
+                rtype = self._classify(rg)
+
+                raw_date = rg.get("first-release-date") or ""
+                year = int(raw_date[:4]) if raw_date[:4].isdigit() else None
+                if year is not None and not (1900 <= year <= 2100):
+                    year = None
+
+                yield RemoteAlbum(
+                    title=rg.get("title", "Unknown"),
+                    year=year,
+                    release_type=rtype,
+                    thumb=None,
+                    source_album_id=rg.get("id"),
+                )
+
+            offset += len(groups)
+            if offset >= total:
+                return
+
+    # ------------------------------------------------------------------
+    # Track fetching
+    # ------------------------------------------------------------------
+
+    def fetch_tracks(self, release_group_id: str) -> Optional[list[RemoteTrack]]:
+        """
+        Fetch tracks for a release group by picking the earliest Official
+        release (avoids reissue bonus tracks).
+        """
+        rg = self._get(
+            f"/release-group/{release_group_id}",
+            params={"inc": "releases"},
+        )
+        if not rg:
+            return None
+
+        releases = rg.get("releases") or []
+        if not releases:
+            return None
+
+        # Prefer earliest Official release; fall back to earliest of any status.
+        def _release_sort_key(r: dict) -> tuple:
+            status = r.get("status") or ""
+            date = r.get("date") or "9999"
+            return (status != "Official", date)
+
+        releases_sorted = sorted(releases, key=_release_sort_key)
+        release_id = releases_sorted[0].get("id")
+        if not release_id:
+            return None
+
+        rel = self._get(
+            f"/release/{release_id}",
+            params={"inc": "recordings+media"},
+        )
+        if not rel:
+            return None
+
+        tracks: list[RemoteTrack] = []
+        for medium in rel.get("media") or []:
+            mn = medium.get("position", 1)
+            try:
+                mn = int(mn)
+            except (TypeError, ValueError):
+                mn = 1
+
+            for track in medium.get("tracks") or medium.get("track-list") or []:
+                pos_raw = track.get("position") or track.get("number") or 0
+                try:
+                    pos = int(pos_raw)
+                except (TypeError, ValueError):
+                    pos = 0
+
+                title = (
+                    track.get("title")
+                    or (track.get("recording") or {}).get("title")
+                    or "Unknown"
+                )
+                tracks.append(RemoteTrack(
+                    medium_number=mn,
+                    position=pos,
+                    title=title,
+                ))
+
+        return tracks if tracks else None
