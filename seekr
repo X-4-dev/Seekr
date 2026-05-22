@@ -52,7 +52,12 @@ Identifiers:
                                                 and `tqdm`. The filesystem scan
                                                 is cached per music root; pass
                                                 --rebuild-cache to force a
-                                                fresh scan.
+                                                fresh scan. Every run also
+                                                writes its summary to a
+                                                timestamped file under
+                                                $XDG_CACHE_HOME/seekr/import-
+                                                summaries/ (override with
+                                                --summary-file PATH).
 
     seekr import-spotify <url|uri|id>        Import artists from a Spotify
                                                 playlist and mark all their
@@ -1381,6 +1386,90 @@ def _scan_cache_path(music_root: Path) -> Path:
     return base / f"scan-{key}.json"
 
 
+def _default_summary_path() -> Path:
+    """Default location for the post-import summary file.
+
+    Lives in ``$XDG_CACHE_HOME/seekr/import-summaries/`` (sibling to the
+    scan cache so users have one directory to look in) and is timestamped
+    so successive runs preserve history. Falls back to the system temp
+    directory if the cache root can't be created.
+    """
+    import tempfile
+    from datetime import datetime
+
+    base = Path(os.environ.get("XDG_CACHE_HOME")
+                or Path.home() / ".cache") / "seekr" / "import-summaries"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        base = Path(tempfile.gettempdir()) / "seekr" / "import-summaries"
+        base.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return base / f"import-collection-{ts}.txt"
+
+
+def _render_import_summary(
+    *,
+    music_root: Path,
+    dry_run: bool,
+    workers: int,
+    monitor_mode: str,
+    rebuild_cache: bool,
+    total_artists: int,
+    total_albums: int,
+    stats: dict[str, int],
+    unmatched: list[tuple[str, str, Optional[int]]],
+) -> str:
+    """Build the import-summary text. Same body for stdout and file.
+
+    Stdout and the on-disk file share this rendering so they don't drift.
+    The leading run-context block (timestamp, music root, flags) makes
+    the file self-describing when read back later out of context.
+    """
+    from datetime import datetime
+
+    lines: list[str] = []
+    lines.append("=" * 60)
+    lines.append("IMPORT SUMMARY")
+    lines.append("=" * 60)
+    lines.append(f"Generated:     {datetime.now().isoformat(timespec='seconds')}")
+    lines.append(f"Music root:    {music_root}")
+    lines.append(f"Dry run:       {dry_run}")
+    lines.append(f"Workers:       {workers}")
+    lines.append(f"Monitor mode:  {monitor_mode}")
+    lines.append(f"Rebuild cache: {rebuild_cache}")
+    lines.append(f"Scanned:       {total_artists} artist(s), {total_albums} album(s)")
+    lines.append("-" * 60)
+    for k, v in stats.items():
+        lines.append(f"{k.replace('_', ' ').title():35} {v}")
+
+    if unmatched:
+        lines.append("")
+        lines.append("UNMATCHED ALBUMS")
+        lines.append("-" * 60)
+        for artist, album, year in sorted(unmatched):
+            suffix = f" ({year})" if year else ""
+            lines.append(f"{artist} — {album}{suffix}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_summary_file(path: Path, body: str) -> Optional[Path]:
+    """Write the summary atomically; return the resolved path or None
+    on failure. Failures are logged but don't abort the import."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(body)
+        tmp.replace(path)
+        return path
+    except OSError as exc:
+        log.warning("could not write summary file %s: %s", path, exc)
+        return None
+
+
 def _load_scan_cache(
     music_root: Path,
 ) -> Optional[dict[str, dict[str, AlbumMeta]]]:
@@ -1956,7 +2045,7 @@ def _process_collection_artist(
 
 def _run_import_collection(
     music_root: Path, *, dry_run: bool, workers: int, monitor_mode: str,
-    rebuild_cache: bool = False,
+    rebuild_cache: bool = False, summary_file: Optional[Path] = None,
 ) -> int:
     ID3, ID3NoHeaderError, tqdm = _require_collection_deps()
 
@@ -2048,18 +2137,25 @@ def _run_import_collection(
 
         progress.close()
 
-        print("\n" + "=" * 60)
-        print("IMPORT SUMMARY")
-        print("=" * 60)
-        for k, v in ctx.stats.items():
-            print(f"{k.replace('_', ' ').title():35} {v}")
+        summary_body = _render_import_summary(
+            music_root=music_root,
+            dry_run=dry_run,
+            workers=workers,
+            monitor_mode=monitor_mode,
+            rebuild_cache=rebuild_cache,
+            total_artists=total_artists,
+            total_albums=total_albums,
+            stats=ctx.stats,
+            unmatched=ctx.unmatched,
+        )
+        # Stdout gets a leading blank line to separate the summary from
+        # tqdm's final progress redraw; the file copy doesn't need it.
+        print("\n" + summary_body, end="")
 
-        if ctx.unmatched:
-            print("\nUNMATCHED ALBUMS")
-            print("-" * 60)
-            for artist, album, year in sorted(ctx.unmatched):
-                suffix = f" ({year})" if year else ""
-                print(f"{artist} — {album}{suffix}")
+        target = summary_file or _default_summary_path()
+        written = _write_summary_file(target, summary_body)
+        if written is not None:
+            print(f"\nSummary written to: {written}")
 
         return 0
     finally:
@@ -2075,6 +2171,12 @@ def cmd_import_collection(args: list[str]) -> None:
                    choices=["none", "all", "selected"])
     p.add_argument("--rebuild-cache", action="store_true",
                    help="ignore any cached scan and walk the filesystem fresh")
+    p.add_argument(
+        "--summary-file", metavar="PATH",
+        help="write the post-import summary to this path. Default: a "
+             "timestamped file under $XDG_CACHE_HOME/seekr/import-summaries/ "
+             "(or ~/.cache/seekr/import-summaries/).",
+    )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
 
@@ -2084,12 +2186,17 @@ def cmd_import_collection(args: list[str]) -> None:
     if not root.exists() or not root.is_dir():
         error(f"invalid music root: {root}")
 
+    summary_file: Optional[Path] = None
+    if ns.summary_file:
+        summary_file = Path(ns.summary_file).expanduser().resolve()
+
     sys.exit(_run_import_collection(
         root,
         dry_run=ns.dry_run,
         workers=max(1, min(ns.workers, 64)),
         monitor_mode=ns.monitor_mode,
         rebuild_cache=ns.rebuild_cache,
+        summary_file=summary_file,
     ))
 
 

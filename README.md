@@ -553,9 +553,12 @@ seekr import-collection /path/to/music --monitor-mode none --workers 4
 | `--workers` | `2` | Parallel workers (capped to 64) |
 | `--monitor-mode` | `none` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
 | `--rebuild-cache` | off | Ignore any cached scan and walk the filesystem fresh |
+| `--summary-file` | timestamped default | Write the post-import summary to this path instead of the default location |
 | `--verbose` | off | Debug logging |
 
 The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled.
+
+**Summary file.** Every successful run writes the same summary it prints to stdout to a file as well — by default `$XDG_CACHE_HOME/seekr/import-summaries/import-collection-<YYYYMMDD-HHMMSS>.txt` (or `~/.cache/seekr/import-summaries/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither is writable). The CLI prints the resolved path at the end of the run. Override the location entirely with `--summary-file PATH`. The file is timestamped per run so history is preserved; delete the directory periodically if you don't want it growing.
 
 **Scan cache location.** `$XDG_CACHE_HOME/seekr/scan-<hash>.json` (or `~/.cache/seekr/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither location is writable). The cache key is a hash of the absolute music-root path, so multiple roots cache independently and switching between them doesn't invalidate either. Delete the file or pass `--rebuild-cache` to force a fresh walk.
 
