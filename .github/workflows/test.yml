@@ -36,6 +36,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Probe TLS trust to Gitea
+        # Diagnostic: does the runner image now trust the mkcert
+        # root used by git.example.net? curl exits non-zero on cert
+        # chain failure, so this step fails loudly when trust is
+        # still broken without touching the GIT_SSL_NO_VERIFY
+        # stopgap above. Drop this step (and the env var) once
+        # we confirm a green run here.
+        run: curl -v https://git.example.net/ -o /dev/null
+
       - uses: actions/checkout@v4
 
       - name: Set up Python
