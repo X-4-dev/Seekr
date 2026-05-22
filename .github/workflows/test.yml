@@ -37,13 +37,23 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Probe TLS trust to Gitea
-        # Diagnostic: does the runner image now trust the mkcert
-        # root used by git.example.net? curl exits non-zero on cert
-        # chain failure, so this step fails loudly when trust is
-        # still broken without touching the GIT_SSL_NO_VERIFY
-        # stopgap above. Drop this step (and the env var) once
-        # we confirm a green run here.
-        run: curl -v https://git.example.net/ -o /dev/null
+        # Diagnostic: the mkcert root is mounted into the
+        # act_runner daemon container — but is it propagating
+        # into the job container, and is the CA bundle picking
+        # it up? Don't fail the step on the curl error itself
+        # (|| true) so we always see the ls + bundle-grep
+        # output too. Drop this step (and GIT_SSL_NO_VERIFY)
+        # once curl returns 0 here.
+        run: |
+          echo "=== /usr/local/share/ca-certificates/ ==="
+          ls -la /usr/local/share/ca-certificates/ || true
+          echo "=== mkcert in bundle? ==="
+          grep -c "mkcert" /etc/ssl/certs/ca-certificates.crt || echo "0 matches"
+          echo "=== curl to git.example.net ==="
+          curl -v https://git.example.net/ -o /dev/null || true
+          echo "=== rerun curl after update-ca-certificates ==="
+          update-ca-certificates 2>&1 | tail -5 || true
+          curl -fsS https://git.example.net/ -o /dev/null && echo "TLS trust OK after update-ca-certificates"
 
       - uses: actions/checkout@v4
 
