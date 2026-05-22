@@ -18,8 +18,6 @@ on:
   pull_request:
     branches: [main]
 
-# Cancel an in-flight run if a new commit lands on the same ref —
-# saves runner minutes when force-pushing or rapid-fire pushes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -29,6 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Trust internal CA
+        run: update-ca-certificates
+
       - uses: actions/checkout@v4
 
       - name: Set up Python
