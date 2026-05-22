@@ -505,26 +505,6 @@ seekr scan /path/to/music [--dry-run]
 
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 
-#### `mark_owned.py` — standalone equivalent
-
-A standalone equivalent ships as `mark_owned.py` for environments where you don't want the full CLI on hand — e.g. a one-off `cron` job on a NAS, a recovery script, or any host where only `requests` + the `matching.py` module are easily available. It does exactly what `seekr scan` does, with the same algorithm and the same `matching.py` normaliser, so identical input produces identical matches.
-
-```bash
-python mark_owned.py /path/to/music --api http://localhost:8000 [--dry-run] [--api-key KEY]
-```
-
-| Flag | Default | Description |
-|---|---|---|
-| `--api` | `http://localhost:8000` | seekr base URL |
-| `--api-key` | — | API key if server auth is enabled |
-| `--dry-run` | off | Preview without writing |
-
-**Why two implementations?** `mark_owned.py` and `seekr scan` are deliberately independent. `seekr scan` reads its config from the shared `SEEKR_URL` / `SEEKR_API_KEY` environment variables and goes through the CLI's retrying `SeekrClient` HTTP wrapper, which depends on the rest of the single-file CLI being on disk. `mark_owned.py` is a self-contained ~170-line script with no dependency on the CLI script; it can be `scp`'d to any host with Python + `requests` + the project's `matching.py` and run on its own. The two share `matching.py`, so changes to title normalisation affect both, but neither imports the other.
-
-**When to use which:**
-- On any host that already has the `seekr` CLI installed → use `seekr scan`. It's shorter, picks up your env vars, and gets the same retry behaviour as every other CLI command.
-- On a minimal host (NAS, container, recovery shell) where shipping the full CLI is overkill → use `mark_owned.py`. It needs only `requests` and the project's `matching.py` to run.
-
 ### Collection importer
 
 Bulk-import a music library tagged by [beets](https://beets.io/) (or any tagger that writes MusicBrainz / Discogs / Deezer artist IDs into ID3 frames). Reads source IDs from MP3 file tags to identify each album's contributing artist(s), then adds those artists if they aren't yet monitored and marks the album as owned.
@@ -547,6 +527,15 @@ For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artis
 - **Tagless** or unresolvable → falls back to searching Discogs by directory name (the pre-tag-based behaviour).
 
 Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row.
+
+**How it matches albums to owned:**
+
+Once the artist is resolved, the importer reads two more tag frames per album to decide which row in seekr's DB the folder corresponds to:
+
+- `MusicBrainz Release Group Id` — matches seekr's `mb_release_group_id` column directly, no API call. beets writes this for MB-sourced imports, so MB-sourced libraries resolve owned-album status for free.
+- `MusicBrainz Album Id` — beets's unified album-ID field, populated regardless of backend (UUID for MB, numeric for Discogs/Deezer). The importer resolves it via the server: UUIDs map to release-group via MusicBrainz; numeric IDs are probed against both Discogs (release → master) and Deezer (album) in parallel and disambiguated by title, mirroring the artist resolver's pattern.
+
+If no tagged ID resolves, the importer falls back to title/year matching against the artist's full album list — the pre-tag-based behaviour. The summary breaks this down via `albums_matched_via_tag_id` and `albums_matched_via_title` so you can see which path is carrying your library.
 
 `seekr import-collection` is implemented inline in the `seekr` CLI (no separate `import_collection.py` module). The server URL and API key come from the standard `SEEKR_URL` / `SEEKR_API_KEY` environment variables — the same ones the rest of the CLI reads — not from per-command flags.
 
@@ -675,10 +664,6 @@ There's no separate config to back up — all settings are environment variables
 │                         #   all inline. Only stdlib + `requests` needed
 │                         #   for the core commands; mutagen + tqdm are
 │                         #   lazy-imported by `import-collection`.
-├── mark_owned.py         # Standalone host-side filesystem-scan importer
-│                         #   (equivalent to `seekr scan`; kept for direct
-│                         #   `python mark_owned.py` invocation without
-│                         #   the full CLI).
 │
 ├── Dockerfile            # Multi-stage Alpine build, non-root user, tini PID 1
 ├── docker-compose.yaml   # Single-service compose with /data volume + healthcheck
@@ -768,8 +753,6 @@ The third tuple element (`manages_own_tx`) is reserved for migrations that need 
 There are two filesystem-walking importers and one playlist importer for Spotify. The split between host-side and server-side reflects a hard constraint: the container doesn't mount the music directory, so anything that walks the filesystem has to run wherever the music lives.
 
 - **`seekr scan` and `seekr import-collection` are host-side**, and both are implemented **inline inside the single-file `seekr` CLI script** — not in separate Python modules. They drive the server purely through its HTTP API (the same `SeekrClient` HTTP wrapper that powers the rest of the CLI), so the container does not need to know they exist. They run on whatever machine can both read the music files and reach the server's HTTP port.
-
-  `mark_owned.py` is a small standalone equivalent of `seekr scan` (same algorithm, same `matching.py` dependency) kept around so a user can run `python mark_owned.py /path` without installing the full CLI. The two implementations are intentionally independent so changes to one don't silently affect the other; `seekr scan` is the supported path.
 
 - **`import_spotify.py` runs inside the server.** Spotify is a network source with no filesystem involvement, and the server already has the source clients (Discogs/MusicBrainz/Deezer) wired up — so doing the work in-process against `db` and `sources` directly is far simpler than the HTTP-dance the CLI used to do. The endpoint is `POST /import/spotify`; the CLI's `seekr import-spotify` is a thin wrapper that starts the job and polls its status. Detaching with Ctrl-C leaves the job running on the server; reattach with `seekr import-spotify --status <job_id>`.
 

@@ -506,6 +506,79 @@ def lookup_deezer_artist(deezer_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Source-direct release/album lookup
+#
+# Used by the collection importer to translate album-level IDs read from
+# file tags into the canonical IDs seekr stores on the albums table:
+#   - MB release  UUID    -> mb_release_group_id
+#   - Discogs release int -> discogs_master_id  (null for standalone releases)
+#   - Deezer album int    -> deezer_album_id    (identity; only used so the
+#                                                importer can disambiguate a
+#                                                numeric tag by title match)
+# 404 means "this source has no such release / album"; transient failures
+# surface as 502 so the importer can retry rather than silently misclassify.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/sources/musicbrainz/releases/{release_id}")
+def lookup_musicbrainz_release(release_id: str):
+    # MBIDs are UUIDs; reject anything that isn't one before path interpolation.
+    if not _MB_UUID_RE.match(release_id):
+        raise HTTPException(400, "Invalid MusicBrainz release id")
+    try:
+        body = sources.musicbrainz.get(
+            f"/release/{release_id}",
+            params={"inc": "release-groups"},
+        )
+    except Exception:
+        log.exception("MusicBrainz release lookup failed for id=%s", release_id)
+        raise HTTPException(502, "MusicBrainz release lookup failed")
+    if not body:
+        raise HTTPException(404, "Release not found on source")
+    rg = body.get("release-group") or {}
+    rg_id = rg.get("id")
+    title = body.get("title")
+    if not title or not rg_id:
+        raise HTTPException(404, "Release not found on source")
+    return {"id": body.get("id"), "title": title, "release_group_id": rg_id}
+
+
+@app.get("/sources/discogs/releases/{release_id}")
+def lookup_discogs_release(release_id: int):
+    try:
+        body = sources.discogs.get(f"/releases/{release_id}")
+    except Exception:
+        log.exception("Discogs release lookup failed for id=%s", release_id)
+        raise HTTPException(502, "Discogs release lookup failed")
+    if not body:
+        raise HTTPException(404, "Release not found on source")
+    title = body.get("title")
+    if not title:
+        raise HTTPException(404, "Release not found on source")
+    # master_id is 0/missing on standalone releases. Expose null so the
+    # importer can recognise "no master to match against".
+    master_id = body.get("master_id") or None
+    return {"id": body.get("id"), "title": title, "master_id": master_id}
+
+
+@app.get("/sources/deezer/albums/{album_id}")
+def lookup_deezer_album(album_id: int):
+    try:
+        body = sources.deezer.get(f"/album/{album_id}")
+    except Exception:
+        log.exception("Deezer album lookup failed for id=%s", album_id)
+        raise HTTPException(502, "Deezer album lookup failed")
+    if body and body.get("error"):
+        raise HTTPException(404, "Album not found on source")
+    if not body:
+        raise HTTPException(404, "Album not found on source")
+    title = body.get("title")
+    if not title:
+        raise HTTPException(404, "Album not found on source")
+    return {"id": body.get("id"), "title": title}
+
+
+# ---------------------------------------------------------------------------
 # Album endpoints
 # ---------------------------------------------------------------------------
 

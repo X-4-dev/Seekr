@@ -571,6 +571,21 @@ def fetch_deezer_artist(c: SeekrClient, deezer_id: int) -> Any:
     return _fetch_source_artist(c, f"/sources/deezer/artists/{deezer_id}")
 
 
+def fetch_mb_release(c: SeekrClient, mb_release_id: str) -> Any:
+    """200 -> {id, title, release_group_id}; 404 -> None; else _RequestFailed."""
+    return _fetch_source_artist(c, f"/sources/musicbrainz/releases/{mb_release_id}")
+
+
+def fetch_discogs_release(c: SeekrClient, discogs_release_id: int) -> Any:
+    """200 -> {id, title, master_id|None}; 404 -> None; else _RequestFailed."""
+    return _fetch_source_artist(c, f"/sources/discogs/releases/{discogs_release_id}")
+
+
+def fetch_deezer_album(c: SeekrClient, deezer_album_id: int) -> Any:
+    """200 -> {id, title}; 404 -> None; else _RequestFailed."""
+    return _fetch_source_artist(c, f"/sources/deezer/albums/{deezer_album_id}")
+
+
 def _existing_id_from_409(failed: _RequestFailed) -> Optional[int]:
     """409 body shape: {"detail": {..., "artist_id": N}}."""
     body = failed.body or {}
@@ -1104,6 +1119,15 @@ _VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
 
+# Album-level ID frames. `MusicBrainz Release Group Id` matches seekr's
+# `mb_release_group_id` column directly (free shortcut, no API call). The
+# beets-unified `MusicBrainz Album Id` field can hold an MB release UUID,
+# a Discogs release ID, or a Deezer album ID depending on which source
+# beets used at import — the importer resolves these via the server's
+# /sources/.../releases and /sources/deezer/albums endpoints.
+_ALBUM_RELEASE_GROUP_ID_DESC = "musicbrainz release group id"
+_ALBUM_ID_DESC = "musicbrainz album id"
+
 
 def _require_collection_deps() -> tuple[Any, Any, Any]:
     """Lazy-import mutagen + tqdm; print install hint and exit if missing."""
@@ -1180,6 +1204,43 @@ def _read_artist_ids_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
     return album_artist or track_artist
 
 
+def _read_album_ids_from_file(
+    path: Path, ID3, ID3NoHeaderError,
+) -> tuple[list[str], list[str]]:
+    """Extract album-level IDs from an MP3's ID3v2 tags.
+
+    Returns ``(release_group_ids, album_ids)``. Either list may be empty.
+
+    `release_group_ids` is the direct-match shortcut — it points at
+    seekr's ``mb_release_group_id`` column with no API call.
+
+    `album_ids` is beets's unified ``TXXX:MusicBrainz Album Id`` value,
+    which can carry an MB release UUID, a Discogs release ID, or a
+    Deezer album ID depending on which source beets imported from. The
+    importer resolves these via the server's source-lookup endpoints.
+    """
+    try:
+        tags = ID3(str(path))
+    except (ID3NoHeaderError, Exception):
+        return [], []
+
+    rg_ids: list[str] = []
+    album_ids: list[str] = []
+    for frame in tags.getall("TXXX"):
+        desc = (frame.desc or "").strip().lower()
+        if desc == _ALBUM_RELEASE_GROUP_ID_DESC and not rg_ids:
+            try:
+                rg_ids = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+        elif desc == _ALBUM_ID_DESC and not album_ids:
+            try:
+                album_ids = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+    return rg_ids, album_ids
+
+
 def _name_matches(api_name: str, dir_name: str) -> bool:
     if not api_name or not dir_name:
         return False
@@ -1193,6 +1254,13 @@ class AlbumMeta:
     year: Optional[int]
     path: str
     artist_ids: list[str] = field(default_factory=list)
+    # Album-level IDs extracted from tags. `mb_release_group_ids` maps
+    # directly to seekr's mb_release_group_id column. `tag_album_ids`
+    # holds beets's unified TXXX:MusicBrainz Album Id value, which can be
+    # an MB release UUID, a Discogs release id, or a Deezer album id —
+    # the importer resolves these via the server.
+    mb_release_group_ids: list[str] = field(default_factory=list)
+    tag_album_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1248,15 +1316,24 @@ def _parse_collection(
                 year = None
 
             sample = _first_audio_file(album_dir)
-            artist_ids = (
-                _read_artist_ids_from_file(sample, ID3, ID3NoHeaderError)
-                if sample else []
-            )
+            if sample:
+                artist_ids = _read_artist_ids_from_file(
+                    sample, ID3, ID3NoHeaderError,
+                )
+                rg_ids, tag_album_ids = _read_album_ids_from_file(
+                    sample, ID3, ID3NoHeaderError,
+                )
+            else:
+                artist_ids = []
+                rg_ids = []
+                tag_album_ids = []
 
             existing = collection[artist_name].get(title)
             cand = AlbumMeta(
                 title=title, year=year, path=str(album_dir),
                 artist_ids=artist_ids,
+                mb_release_group_ids=rg_ids,
+                tag_album_ids=tag_album_ids,
             )
             if existing is None or (existing.year is None and year is not None):
                 collection[artist_name][title] = cand
@@ -1282,7 +1359,10 @@ def _parse_collection(
 # every run. --rebuild-cache forces a fresh scan.
 # ---------------------------------------------------------------------------
 
-_SCAN_CACHE_VERSION = 1
+# Bumped from 1 -> 2 when AlbumMeta gained the album-level tag-ID fields
+# (mb_release_group_ids, tag_album_ids). A v1 cache is missing those and is
+# silently rejected by _load_scan_cache, forcing a fresh filesystem scan.
+_SCAN_CACHE_VERSION = 2
 
 
 def _scan_cache_path(music_root: Path) -> Path:
@@ -1329,6 +1409,10 @@ def _load_scan_cache(
                 year=meta.get("year"),
                 path=meta["path"],
                 artist_ids=list(meta.get("artist_ids") or []),
+                mb_release_group_ids=list(
+                    meta.get("mb_release_group_ids") or []
+                ),
+                tag_album_ids=list(meta.get("tag_album_ids") or []),
             )
     return collection
 
@@ -1349,6 +1433,8 @@ def _save_scan_cache(
                     "year": meta.year,
                     "path": meta.path,
                     "artist_ids": list(meta.artist_ids),
+                    "mb_release_group_ids": list(meta.mb_release_group_ids),
+                    "tag_album_ids": list(meta.tag_album_ids),
                 }
                 for title, meta in albums.items()
             }
@@ -1683,6 +1769,122 @@ def _resolve_or_add_for_album(
     return artist_ids
 
 
+def _resolve_album_tag_id(
+    ctx: _CollectionCtx, tag_id: str, album_title: str,
+) -> Optional[dict]:
+    """Resolve one album-level tag ID to a canonical seekr-DB key.
+
+    Returns a single-key dict, one of:
+      {"mb_release_group_id": "<uuid>"}
+      {"discogs_master_id": <int>}
+      {"deezer_album_id": <int>}
+    or None if the tag couldn't be resolved.
+
+    Mirrors _resolve_tag_id for artists: UUIDs hit MB; numerics probe
+    both Discogs (release -> master) and Deezer (album -> album) and
+    disambiguate by comparing the API-returned title against the album
+    directory's title.
+    """
+    cls = _classify_id(tag_id)
+    if cls == "musicbrainz":
+        body = fetch_mb_release(ctx.client, tag_id)
+        if request_failed(body):
+            _bump(ctx, "album_tag_resolve_api_failures")
+            return None
+        if body is None:
+            _bump(ctx, "album_tag_resolve_mb_404")
+            return None
+        rg_id = body.get("release_group_id")
+        if not rg_id:
+            return None
+        return {"mb_release_group_id": rg_id}
+
+    if cls == "numeric":
+        n = int(tag_id)
+        deezer_body = fetch_deezer_album(ctx.client, n)
+        discogs_body = fetch_discogs_release(ctx.client, n)
+
+        deezer_ok = (
+            not request_failed(deezer_body) and deezer_body is not None
+            and _name_matches(deezer_body.get("title", ""), album_title)
+        )
+        discogs_ok = (
+            not request_failed(discogs_body) and discogs_body is not None
+            and _name_matches(discogs_body.get("title", ""), album_title)
+        )
+
+        if discogs_ok and not deezer_ok:
+            master_id = discogs_body.get("master_id")
+            if not master_id:
+                # Standalone Discogs release — seekr only stores masters,
+                # so there's nothing to compare against. Title match may
+                # still rescue it.
+                _bump(ctx, "album_tag_resolve_discogs_standalone")
+                return None
+            return {"discogs_master_id": int(master_id)}
+        if deezer_ok and not discogs_ok:
+            return {"deezer_album_id": int(deezer_body["id"])}
+        if discogs_ok and deezer_ok:
+            log.warning(
+                "album tag id %s matches on both Discogs and Deezer for %r; "
+                "preferring Discogs", tag_id, album_title,
+            )
+            master_id = discogs_body.get("master_id")
+            if master_id:
+                return {"discogs_master_id": int(master_id)}
+            return {"deezer_album_id": int(deezer_body["id"])}
+
+        if request_failed(deezer_body) or request_failed(discogs_body):
+            _bump(ctx, "album_tag_resolve_api_failures")
+        else:
+            _bump(ctx, "album_tag_resolve_title_mismatch")
+        return None
+
+    _bump(ctx, "album_tag_resolve_unknown_format")
+    return None
+
+
+def _match_album_by_tag_ids(
+    ctx: _CollectionCtx, album: AlbumMeta, candidates: list[dict],
+) -> Optional[dict]:
+    """Match an album row from the artist's API list via tag-extracted IDs.
+
+    Strategy:
+      1. Direct match on TXXX:MusicBrainz Release Group Id — beets writes
+         this for MB-sourced imports and it maps 1:1 to seekr's
+         mb_release_group_id column with no API call.
+      2. Resolve any TXXX:MusicBrainz Album Id values (beets's unified
+         field; may be an MB release UUID, a Discogs release id, or a
+         Deezer album id) via the server and match the canonical key
+         against the candidate set.
+
+    Returns the first matching candidate, or None. The caller then
+    falls back to find_matching_album for title/year matching.
+    """
+    if not candidates:
+        return None
+
+    # 1. Direct release-group match.
+    if album.mb_release_group_ids:
+        rg_set = set(album.mb_release_group_ids)
+        for c in candidates:
+            cid = c.get("mb_release_group_id")
+            if cid and cid in rg_set:
+                return c
+
+    # 2. Resolve beets-unified album IDs.
+    for tag_id in album.tag_album_ids:
+        resolved = _resolve_album_tag_id(ctx, tag_id, album.title)
+        if resolved is None:
+            continue
+        for c in candidates:
+            for key, val in resolved.items():
+                if c.get(key) == val:
+                    return c
+
+    return None
+
+
 def _process_collection_artist(
     ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
 ) -> None:
@@ -1715,10 +1917,22 @@ def _process_collection_artist(
                     continue
                 albums_by_artist[aid] = resp or []
 
-            matched = find_matching_album(album.title, album.year, albums_by_artist[aid])
+            # Tag-based ID match first (free for MB-sourced beets imports;
+            # one API call per resolved tag for Discogs/Deezer-sourced).
+            matched = _match_album_by_tag_ids(ctx, album, albums_by_artist[aid])
+            matched_via_tag = matched is not None
+            if matched is None:
+                matched = find_matching_album(
+                    album.title, album.year, albums_by_artist[aid],
+                )
             if not matched:
                 continue
             matched_anywhere = True
+
+            if matched_via_tag:
+                _bump(ctx, "albums_matched_via_tag_id")
+            else:
+                _bump(ctx, "albums_matched_via_title")
 
             if matched.get("owned"):
                 _bump(ctx, "albums_already_owned")
@@ -1799,10 +2013,17 @@ def _run_import_collection(
                 "albums_already_owned": 0,
                 "albums_not_matched": 0,
                 "albums_failed": 0,
+                "albums_matched_via_tag_id": 0,
+                "albums_matched_via_title": 0,
                 "tag_resolve_api_failures": 0,
                 "tag_resolve_mb_404": 0,
                 "tag_resolve_name_mismatch": 0,
                 "tag_resolve_unknown_format": 0,
+                "album_tag_resolve_api_failures": 0,
+                "album_tag_resolve_mb_404": 0,
+                "album_tag_resolve_title_mismatch": 0,
+                "album_tag_resolve_unknown_format": 0,
+                "album_tag_resolve_discogs_standalone": 0,
                 "name_search_api_failures": 0,
                 "name_search_no_results": 0,
             },
