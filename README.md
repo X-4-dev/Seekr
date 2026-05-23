@@ -558,7 +558,7 @@ seekr import-collection /path/to/music --monitor-mode none --workers 4
 | `--summary-file` | timestamped default | Write the post-import summary to this path instead of the default location |
 | `--verbose` | off | Debug logging |
 
-The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled.
+The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `albums_skipped_compilation_name`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled. `albums_skipped_compilation_name` counts albums in bucket folders (`Compilations`, `Various Artists`, …) that skipped the Discogs name-search fallback — extend `_SKIP_ARTIST_NAMES` in the `seekr` script to add more such folder names.
 
 **Summary file.** Every successful run writes the same summary it prints to stdout to a file as well — by default `$XDG_CACHE_HOME/seekr/import-summaries/import-collection-<YYYYMMDD-HHMMSS>.txt` (or `~/.cache/seekr/import-summaries/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither is writable). The CLI prints the resolved path at the end of the run. Override the location entirely with `--summary-file PATH`. The file is timestamped per run so history is preserved; delete the directory periodically if you don't want it growing.
 

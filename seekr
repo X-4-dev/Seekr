@@ -1133,6 +1133,23 @@ _UUID_RE = re.compile(
 # attached albums.
 _VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
 
+# Folder names that denote a compilation / various-artists bucket rather than a
+# real artist. The _VA_MB_UUIDS set above skips these when they carry the VA
+# *tag*; this set is the by-name equivalent for the Discogs name-search
+# fallback. Without it, an untagged (or VA-tagged) folder like "Compilations"
+# burns one rate-limited search per album and at best resolves to a junk
+# artist row. Compared via artist_lookup_key, so case/whitespace/Unicode
+# variants all match. Extend as needed for other bucket folder names.
+_SKIP_ARTIST_NAMES = frozenset(
+    artist_lookup_key(n) for n in (
+        "Various Artists",
+        "Various",
+        "VA",
+        "Compilations",
+        "Compilation",
+    )
+)
+
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
 
@@ -1759,6 +1776,14 @@ def _resolve_from_name(
     ctx: _CollectionCtx, dir_name: str,
 ) -> Optional[ResolvedArtist]:
     """Fall back to Discogs name search when no tag-based ID resolved."""
+    # Compilation / various-artists bucket folders aren't real artists.
+    # Skip the name search outright — it only wastes a rate-limited Discogs
+    # call and, at best, resolves to a junk artist row. Mirrors the
+    # _VA_MB_UUIDS tag skip in _resolve_tag_id, but keyed on the folder name.
+    if artist_lookup_key(dir_name) in _SKIP_ARTIST_NAMES:
+        _bump(ctx, "albums_skipped_compilation_name")
+        log.debug("skipping name-search fallback for bucket folder: %s", dir_name)
+        return None
     log.info("falling back to Discogs name search: %s", dir_name)
     match = search_artist(ctx.client, dir_name)
     if request_failed(match):
@@ -2144,6 +2169,7 @@ def _run_import_collection(
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,
                 "albums_skipped_various_artists": 0,
+                "albums_skipped_compilation_name": 0,
                 "albums_marked_owned": 0,
                 "albums_already_owned": 0,
                 "albums_not_matched": 0,

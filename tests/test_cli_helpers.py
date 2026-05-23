@@ -233,6 +233,41 @@ class DefaultImportWorkersTest(unittest.TestCase):
         )
 
 
+class ResolveFromNameSkipTest(unittest.TestCase):
+    """Compilation / various-artists bucket folders skip the Discogs
+    name-search fallback (the by-name analog of the _VA_MB_UUIDS tag skip),
+    so an untagged bucket folder doesn't burn a rate-limited search per album."""
+
+    @staticmethod
+    def _ctx():
+        return SimpleNamespace(stats={}, stats_lock=threading.Lock(), client=None)
+
+    def test_skips_known_bucket_names(self):
+        # Spans the configured set plus case/whitespace variants to prove
+        # the artist_lookup_key normalization is doing the matching.
+        for name in ("Compilations", "compilations", "  Various Artists ",
+                     "VA", "Various", "Compilation"):
+            with self.subTest(name=name):
+                ctx = self._ctx()
+                with patch.object(cli, "search_artist") as m:
+                    self.assertIsNone(cli._resolve_from_name(ctx, name))
+                m.assert_not_called()
+                self.assertEqual(
+                    ctx.stats.get("albums_skipped_compilation_name"), 1,
+                )
+
+    def test_real_artist_reaches_search(self):
+        ctx = self._ctx()
+        with patch.object(
+            cli, "search_artist",
+            return_value={"discogs_id": 1, "name": "Radiohead", "thumb": None},
+        ) as m:
+            result = cli._resolve_from_name(ctx, "Radiohead")
+        m.assert_called_once()
+        self.assertEqual(result.discogs_id, 1)
+        self.assertEqual(ctx.stats.get("albums_skipped_compilation_name"), None)
+
+
 class ParsePlaylistArgDuplicationTest(unittest.TestCase):
     """The CLI ships its own copy of parse_playlist_arg (the comment in
     the source acknowledges this). Verify the CLI copy stays in sync
