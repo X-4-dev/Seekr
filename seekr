@@ -1145,6 +1145,7 @@ _SKIP_ARTIST_NAMES = frozenset(
         "Various Artists",
         "Various",
         "VA",
+        "#Compilations",
         "Compilations",
         "Compilation",
     )
