@@ -191,6 +191,48 @@ class DefaultSummaryPathTest(unittest.TestCase):
                 os.environ.update(monkeypatched)
 
 
+class DefaultImportWorkersTest(unittest.TestCase):
+    """import-collection's --workers default tracks the proxy pool the same
+    way sync.py:_default_parallel_artists does for /sync: MAX_WORKERS, then
+    PROXY_IP_COUNT, then the conservative constant floor."""
+
+    def _resolve(self, **env):
+        # Empty string reads as unset to the resolver (it .strip()s and
+        # checks truthiness), so default both keys to "" unless overridden.
+        full = {"MAX_WORKERS": "", "PROXY_IP_COUNT": ""}
+        full.update(env)
+        with patch.dict(os.environ, full, clear=False):
+            return cli._default_import_workers()
+
+    def test_falls_back_to_constant_when_unset(self):
+        self.assertEqual(self._resolve(), cli.DEFAULT_IMPORT_WORKERS)
+
+    def test_tracks_proxy_ip_count(self):
+        self.assertEqual(self._resolve(PROXY_IP_COUNT="6"), 6)
+
+    def test_max_workers_takes_precedence(self):
+        self.assertEqual(self._resolve(MAX_WORKERS="10", PROXY_IP_COUNT="6"), 10)
+
+    def test_clamped_to_max(self):
+        self.assertEqual(
+            self._resolve(PROXY_IP_COUNT="999"), cli.MAX_IMPORT_WORKERS,
+        )
+
+    def test_clamped_to_floor_of_one(self):
+        self.assertEqual(self._resolve(MAX_WORKERS="0"), 1)
+
+    def test_invalid_max_workers_falls_through_to_ip_count(self):
+        self.assertEqual(
+            self._resolve(MAX_WORKERS="abc", PROXY_IP_COUNT="6"), 6,
+        )
+
+    def test_invalid_values_fall_back_to_constant(self):
+        self.assertEqual(
+            self._resolve(MAX_WORKERS="abc", PROXY_IP_COUNT="xyz"),
+            cli.DEFAULT_IMPORT_WORKERS,
+        )
+
+
 class ParsePlaylistArgDuplicationTest(unittest.TestCase):
     """The CLI ships its own copy of parse_playlist_arg (the comment in
     the source acknowledges this). Verify the CLI copy stays in sync

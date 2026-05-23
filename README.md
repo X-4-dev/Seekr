@@ -552,7 +552,7 @@ seekr import-collection /path/to/music --monitor-mode none --workers 4
 | Flag | Default | Description |
 |---|---|---|
 | `--dry-run` | off | Preview without writing |
-| `--workers` | `2` | Parallel workers (capped to 64) |
+| `--workers` | `MAX_WORKERS`, else `PROXY_IP_COUNT`, else `2` | Client-side parallel workers (capped to 64). When omitted it tracks the proxy pool the same way `/sync` does, so a single `PROXY_IP_COUNT` flip scales both. The per-artist work is I/O-latency-bound, so values at or somewhat above your IP count keep every upstream IP busy. |
 | `--monitor-mode` | `none` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
 | `--rebuild-cache` | off | Ignore any cached scan and walk the filesystem fresh |
 | `--summary-file` | timestamped default | Write the post-import summary to this path instead of the default location |

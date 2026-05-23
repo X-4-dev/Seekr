@@ -2208,11 +2208,54 @@ def _run_import_collection(
         c.close()
 
 
+# import-collection's client-side concurrency. Unlike the server /sync
+# endpoint (which derives its worker count in sync.py:_default_parallel_artists),
+# this importer ran at a fixed 2 regardless of the proxy pool size. The work is
+# I/O-latency-bound — each artist is a serial chain of proxied upstream calls —
+# so matching workers to the rotator's IP count keeps every IP busy instead of
+# leaving most idle. The env resolution order mirrors the server's so a single
+# PROXY_IP_COUNT flip scales both the importer and /sync together.
+DEFAULT_IMPORT_WORKERS = 2
+MAX_IMPORT_WORKERS = 64
+
+
+def _clamp_import_workers(n: int) -> int:
+    return max(1, min(n, MAX_IMPORT_WORKERS))
+
+
+def _default_import_workers() -> int:
+    """Resolve the default --workers value from the environment.
+
+    Order: MAX_WORKERS, then PROXY_IP_COUNT, then DEFAULT_IMPORT_WORKERS
+    (the conservative single-IP floor). Mirrors sync.py:_default_parallel_artists
+    so the same env var scales the importer and /sync. Clamped to
+    [1, MAX_IMPORT_WORKERS]; an invalid value is warned about and skipped.
+    """
+    raw = os.environ.get("MAX_WORKERS", "").strip()
+    if raw:
+        try:
+            return _clamp_import_workers(int(raw))
+        except ValueError:
+            log.warning("ignoring invalid MAX_WORKERS=%r", raw)
+    ip_raw = os.environ.get("PROXY_IP_COUNT", "").strip()
+    if ip_raw:
+        try:
+            return _clamp_import_workers(int(ip_raw))
+        except ValueError:
+            log.warning("ignoring invalid PROXY_IP_COUNT=%r", ip_raw)
+    return DEFAULT_IMPORT_WORKERS
+
+
 def cmd_import_collection(args: list[str]) -> None:
     p = argparse.ArgumentParser(prog="seekr import-collection")
     p.add_argument("music_root")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--workers", type=int, default=2)
+    p.add_argument(
+        "--workers", type=int, default=None,
+        help="client-side concurrency. Default: MAX_WORKERS, else "
+             f"PROXY_IP_COUNT, else {DEFAULT_IMPORT_WORKERS} "
+             f"(clamped to 1-{MAX_IMPORT_WORKERS}).",
+    )
     p.add_argument("--monitor-mode", default="none",
                    choices=["none", "all", "selected"])
     p.add_argument("--rebuild-cache", action="store_true",
@@ -2228,6 +2271,12 @@ def cmd_import_collection(args: list[str]) -> None:
 
     _setup_logging(verbose=ns.verbose)
 
+    workers = (
+        _clamp_import_workers(ns.workers)
+        if ns.workers is not None
+        else _default_import_workers()
+    )
+
     root = Path(ns.music_root).expanduser().resolve()
     if not root.exists() or not root.is_dir():
         error(f"invalid music root: {root}")
@@ -2239,7 +2288,7 @@ def cmd_import_collection(args: list[str]) -> None:
     sys.exit(_run_import_collection(
         root,
         dry_run=ns.dry_run,
-        workers=max(1, min(ns.workers, 64)),
+        workers=workers,
         monitor_mode=ns.monitor_mode,
         rebuild_cache=ns.rebuild_cache,
         summary_file=summary_file,
