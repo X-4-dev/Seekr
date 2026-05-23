@@ -9,7 +9,7 @@
 	# their own; requirements.txt is installed because the project modules
 	# they import (sources/, sync.py, etc.) transitively need requests +
 	# fastapi.
-	name: tests
+    name: tests
 	
 	on:
 	  push:
