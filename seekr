@@ -125,7 +125,7 @@ from urllib3.util.retry import Retry
 # Configuration
 # ---------------------------------------------------------------------------
 
-BASE_URL = os.environ.get("SEEKR_URL", "http://localhost:8000").rstrip("/")
+BASE_URL = os.environ.get("SEEKR_URL", "http://100.64.10.10:8001").rstrip("/")
 API_KEY = os.environ.get("SEEKR_API_KEY", "")
 MUSIC_ROOT = os.environ.get("SEEKR_MUSIC_ROOT", "")
 
