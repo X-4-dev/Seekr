@@ -260,8 +260,13 @@ def _diff_against_db(
     """Compare source records against DB rows keyed by normalized_title."""
     if not records:
         return
+
+    id_cols = ("mb_release_group_id", "discogs_master_id", "deezer_album_id")
+
     not_in_db: list[dict] = []
-    in_db_no_id: list[tuple[dict, dict]] = []  # (record, db_row) where IDs disagree
+    # (record, db_row, mismatched_col, source_value) — the DB row matched by
+    # title but does not carry the id this source returned for it.
+    id_disagrees: list[tuple[dict, dict, str, object]] = []
     matched = 0
     for rec in records:
         norm = normalize_title(rec["title"])
@@ -271,36 +276,58 @@ def _diff_against_db(
             continue
         matched += 1
         # Did the merge propagate this source's ID into the DB row?
-        for src_col in ("mb_release_group_id", "discogs_master_id", "deezer_album_id"):
+        for src_col in id_cols:
             src_val = rec.get(src_col)
             if src_val is None:
                 continue
             if all(r.get(src_col) != src_val for r in db_rows):
-                in_db_no_id.append((rec, db_rows[0]))
+                id_disagrees.append((rec, db_rows[0], src_col, src_val))
                 break
+
+    # Source-side normalized-title collisions: two distinct release groups /
+    # masters / albums whose titles normalize to the same string. The DB
+    # enforces UNIQUE(artist_id, normalized_title), so these collapse into ONE
+    # row that can hold only a single id — the other(s) then surface in
+    # id_disagrees with the DB row carrying the *twin's* id (not NULL). This is
+    # the usual, benign cause of an "id disagrees" hit; a NULL db value is the
+    # one to actually worry about.
+    src_by_norm: dict[str, list[dict]] = {}
+    for rec in records:
+        src_by_norm.setdefault(normalize_title(rec["title"]), []).append(rec)
+    collisions = {k: v for k, v in src_by_norm.items() if len(v) > 1}
 
     print(f"     [{label}] matched by normalized_title:   {matched}/{len(records)}")
     print(f"     [{label}] in source but NOT in DB:       {len(not_in_db)}")
     for rec in not_in_db[:5]:
-        ids = ", ".join(
-            f"{k}={rec[k]}" for k in ("mb_release_group_id", "discogs_master_id", "deezer_album_id")
-            if rec.get(k) is not None
-        )
+        ids = ", ".join(f"{k}={rec[k]}" for k in id_cols if rec.get(k) is not None)
         print(f"       title={rec['title']!r}  year={rec.get('year')}  {ids}")
     if len(not_in_db) > 5:
         print(f"       ... and {len(not_in_db) - 5} more")
+
     print(
-        f"     [{label}] in DB but missing this source's ID on the DB row: "
-        f"{len(in_db_no_id)}"
+        f"     [{label}] in DB but the DB row's id disagrees (NULL or mismatch): "
+        f"{len(id_disagrees)}"
     )
-    for rec, db_row in in_db_no_id[:5]:
+    for rec, db_row, col, src_val in id_disagrees[:5]:
         print(
-            f"       title={rec['title']!r}  src_ids="
-            f"{[k for k in ('mb_release_group_id','discogs_master_id','deezer_album_id') if rec.get(k)]}"
-            f"  db_row.id={db_row['id']} db_src={db_row['source']!r}"
+            f"       title={rec['title']!r}  {col}: source={src_val} "
+            f"db_row={db_row.get(col)!r}  "
+            f"(db_row.id={db_row['id']} db_src={db_row['source']!r})"
         )
-    if len(in_db_no_id) > 5:
-        print(f"       ... and {len(in_db_no_id) - 5} more")
+    if len(id_disagrees) > 5:
+        print(f"       ... and {len(id_disagrees) - 5} more")
+
+    print(
+        f"     [{label}] source records colliding on normalized_title: "
+        f"{len(collisions)}"
+    )
+    for norm, recs in list(collisions.items())[:5]:
+        print(f"       norm={norm!r} ({len(recs)} records):")
+        for rec in recs:
+            sid = next((f"{k}={rec[k]}" for k in id_cols if rec.get(k)), "(no id)")
+            print(f"         title={rec['title']!r}  {sid}")
+    if len(collisions) > 5:
+        print(f"       ... and {len(collisions) - 5} more")
 
 
 # ---------------------------------------------------------------------------
