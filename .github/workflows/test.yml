@@ -54,7 +54,6 @@
 	
 	      - name: Run smoke tests
 	        run: python -m unittest discover -v
-	        run: python -m unittest discover -v
 	
 	  build:
 	    runs-on: ubuntu-latest
