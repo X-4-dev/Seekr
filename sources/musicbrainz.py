@@ -17,6 +17,13 @@ log = logging.getLogger(__name__)
 API_BASE = "https://musicbrainz.org/ws/2"
 SOURCE_NAME = "musicbrainz"
 
+
+class MusicBrainzError(RuntimeError):
+    """Raised when an MB call that should have data fails at the transport
+    layer. Lets sync_artist distinguish 'transport failed' from 'artist
+    legitimately has no release groups' — the latter is a 200 OK with
+    an empty list and should NOT raise."""
+
 # Map MB primary-type to our vocabulary.
 _PRIMARY_MAP = {
     "album":     "Album",
@@ -42,14 +49,6 @@ _SECONDARY_MAP = {
     "Audiobook":       "Other",
     "Field recording": "Other",
 }
-
-# Server-side type filter — explicit allowlist matching the categories we
-# accept. MB applies this as an OR over primary+secondary type names, so
-# we get all the buckets without paging through categories we'd discard.
-_MB_TYPE_FILTER = (
-    "album|single|ep|compilation|live|soundtrack|remix"
-    "|demo|mixtape/street|dj-mix"
-)
 
 # Per-IP floor: MB documents 1 req/sec PER IP, and is strict about it. We
 # stay at the documented floor per-IP and let a rotating proxy multiply the
@@ -147,20 +146,36 @@ class MusicBrainzClient(BaseClient):
         return _PRIMARY_MAP.get(primary, "Other")
 
     def list_albums(self, mb_artist_id: str) -> Iterator[RemoteAlbum]:
-        """Yield release groups for an MB artist, paginating through all results."""
+        """Yield release groups for an MB artist, paginating through all results.
+
+        Raises MusicBrainzError on HTTP/transport failure so callers don't
+        confuse "request failed" with "artist has no releases" — sync.py
+        catches this and refuses to stamp synced_at. (Earlier versions
+        returned silently on failure, which let a broken server-side type
+        filter look identical to "artist has 0 release groups" across
+        14k+ artists.)
+
+        Filtering by release-type is done client-side in _classify rather
+        than via the API's type= param: MB's browse endpoint does not
+        accept pipe-delimited type lists, and the per-record cost of
+        pulling and discarding the few categories we'd drop is negligible
+        compared with the 1 req/sec floor.
+        """
         offset = 0
         while True:
             data = self.get(
                 "/release-group",
                 params={
                     "artist": mb_artist_id,
-                    "type": _MB_TYPE_FILTER,
                     "limit": 100,
                     "offset": offset,
                 },
             )
-            if not data:
-                return
+            if data is None:
+                raise MusicBrainzError(
+                    f"MB /release-group request failed for artist={mb_artist_id} "
+                    f"offset={offset}"
+                )
 
             groups = data.get("release-groups") or []
             total = data.get("release-group-count", 0)

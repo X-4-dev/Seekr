@@ -423,6 +423,16 @@ def sync_artist(
             mb_records = _collect_musicbrainz(sources, artist["mb_id"])
             db.upsert_albums(artist_id, mb_records)
             report.albums_synced += len(mb_records)
+            # A real artist with a valid mb_id virtually always has at least
+            # one release group. Zero here is a strong signal of a config or
+            # API-shape bug (e.g. a server-side type filter MB doesn't accept),
+            # so surface it loudly rather than letting it look like success.
+            if not mb_records:
+                log.warning(
+                    "MB returned 0 release groups for %s (mb_id=%s) — "
+                    "verify list_albums query shape",
+                    artist["name"], artist["mb_id"],
+                )
         except Exception as exc:
             log.exception("musicbrainz sync failed for %s", artist["name"])
             report.errors.append(f"musicbrainz: {exc}")
