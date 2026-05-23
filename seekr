@@ -352,7 +352,14 @@ class SeekrClient:
     def close(self) -> None:
         self.session.close()
 
-    def _request(self, method: str, path: str, **kwargs) -> Any:
+    def _request(
+        self, method: str, path: str,
+        *, tolerate: tuple[int, ...] = (), **kwargs,
+    ) -> Any:
+        """`tolerate` lists status codes the caller expects and handles
+        itself (e.g. 404 on a source-probe lookup that legitimately misses
+        on the wrong service). Tolerated statuses still return _RequestFailed,
+        but log at DEBUG instead of ERROR so they don't masquerade as failures."""
         url = f"{self.base_url}{path}"
         try:
             resp = self.session.request(method, url, timeout=self.timeout, **kwargs)
@@ -372,7 +379,8 @@ class SeekrClient:
                     parsed_body = None
             except Exception:
                 detail = resp.text[:300]
-            log.error("%s %s -> %s: %s", method, path, resp.status_code, detail)
+            level = logging.DEBUG if resp.status_code in tolerate else logging.ERROR
+            log.log(level, "%s %s -> %s: %s", method, path, resp.status_code, detail)
             return _RequestFailed(
                 status_code=resp.status_code,
                 detail=str(detail),
@@ -387,8 +395,8 @@ class SeekrClient:
             log.error("%s %s returned non-JSON body", method, path)
             return _RequestFailed(status_code=resp.status_code, detail="non-JSON response")
 
-    def get(self, path: str, **params):
-        return self._request("GET", path, params=params or None)
+    def get(self, path: str, *, tolerate: tuple[int, ...] = (), **params):
+        return self._request("GET", path, params=params or None, tolerate=tolerate)
 
     def post(self, path: str, payload: Optional[dict] = None):
         return self._request("POST", path, json=payload)
@@ -555,8 +563,12 @@ def search_artist(c: SeekrClient, name: str) -> Any:
 
 
 def _fetch_source_artist(c: SeekrClient, path: str) -> Any:
-    """200 -> dict, 404 -> None, anything else -> _RequestFailed."""
-    res = c.get(path)
+    """200 -> dict, 404 -> None, anything else -> _RequestFailed.
+
+    404 is expected here: numeric ids are probed against BOTH Discogs and
+    Deezer to discover which service owns the id, so a miss on the wrong
+    one is normal. Tolerate it so the probe logs at DEBUG, not ERROR."""
+    res = c.get(path, tolerate=(404,))
     if request_failed(res):
         if res.status_code == 404:
             return None

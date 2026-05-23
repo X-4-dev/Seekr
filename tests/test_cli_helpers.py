@@ -7,6 +7,7 @@ Once loaded, the helpers are plain Python and testable like any module."""
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import sys
 import threading
@@ -402,6 +403,58 @@ class ResolveAlbumTagIdTest(unittest.TestCase):
         )
         self.assertIsNone(r)
         self.assertEqual(ctx.stats.get("album_tag_resolve_title_mismatch"), 1)
+
+
+class _FakeResp:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+class RequestTolerateLogLevelTest(unittest.TestCase):
+    """A `tolerate`d status code (e.g. 404 on a source-probe lookup that
+    legitimately misses on the wrong service) must still return a
+    _RequestFailed but log at DEBUG, so the dual-API disambiguation probes
+    don't flood the reimport log with ERROR lines that aren't failures."""
+
+    def _client_returning(self, status_code, body):
+        c = cli.SeekrClient("http://test")
+        c.session = SimpleNamespace(
+            request=lambda *a, **k: _FakeResp(status_code, body),
+        )
+        return c
+
+    def _levels_for(self, records, needle):
+        return {r.levelno for r in records if needle in r.getMessage()}
+
+    def test_tolerated_404_logs_debug_not_error(self):
+        c = self._client_returning(404, {"detail": "Artist not found on source"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/sources/discogs/artists/10159994", tolerate=(404,))
+        self.assertTrue(cli.request_failed(res))
+        self.assertEqual(res.status_code, 404)
+        levels = self._levels_for(cm.records, "discogs/artists")
+        self.assertIn(logging.DEBUG, levels)
+        self.assertNotIn(logging.ERROR, levels)
+
+    def test_untolerated_404_still_logs_error(self):
+        c = self._client_returning(404, {"detail": "nope"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/artists/999")
+        self.assertEqual(res.status_code, 404)
+        self.assertIn(logging.ERROR, self._levels_for(cm.records, "/artists/999"))
+
+    def test_tolerate_does_not_cover_other_statuses(self):
+        # A 500 stays an ERROR even when 404 is tolerated.
+        c = self._client_returning(500, {"detail": "boom"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/sources/discogs/artists/1", tolerate=(404,))
+        self.assertEqual(res.status_code, 500)
+        self.assertIn(logging.ERROR, self._levels_for(cm.records, "discogs/artists/1"))
 
 
 if __name__ == "__main__":
