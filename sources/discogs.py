@@ -21,6 +21,16 @@ log = logging.getLogger(__name__)
 API_BASE = "https://api.discogs.com"
 SOURCE_NAME = "discogs"
 
+
+class DiscogsError(RuntimeError):
+    """Raised when a Discogs call that should have data fails at the
+    transport layer. Mirrors MusicBrainzError: lets sync_artist tell
+    'request failed' apart from 'artist legitimately has no master
+    releases' — the latter is a 200 OK with an empty list and must NOT
+    raise. sync.py catches this and refuses to stamp synced_at, so the
+    artist is retried rather than recorded as fully synced with a
+    truncated discography."""
+
 # Per-IP floor: Discogs throttles 60 req/min PER SOURCE IP (verified
 # empirically by the rate-limit probe — earlier comments here claimed the
 # limit was per-token, which is wrong). One request per second per IP.
@@ -152,6 +162,12 @@ class DiscogsClient(BaseClient):
 
         master_id is returned separately because it's needed later for
         track fetching but isn't part of the canonical RemoteAlbum shape.
+
+        Raises DiscogsError on HTTP/transport failure (including a failure
+        partway through pagination) so a dropped request can't silently
+        truncate the discography and let sync_artist stamp synced_at. A
+        legitimate 200-OK with no master releases yields nothing without
+        raising. (Mirrors MusicBrainz.list_albums.)
         """
         page = 1
         while True:
@@ -164,8 +180,11 @@ class DiscogsClient(BaseClient):
                     "page": page,
                 },
             )
-            if not data:
-                return
+            if data is None:
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases request failed "
+                    f"at page={page}"
+                )
 
             for item in data.get("releases", []):
                 if item.get("role") not in (None, "Main"):

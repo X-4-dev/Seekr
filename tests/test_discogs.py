@@ -1,0 +1,288 @@
+"""Tests for sources/discogs.py.
+
+Discogs has no resolve_artist (it's historically the anchor source, found
+via search_artists), so unlike test_deezer/test_musicbrainz there's no
+name-matching to guard. The bug-prone surface here is instead:
+
+  - list_albums filtering (role=Main, type=master) and pagination
+  - _classify_release format/description sniffing
+  - tracklist parsing: vinyl-side -> medium mapping, disc/position parsing,
+    heading skipping, and the missing/duplicate position renumbering
+
+These are mostly pure functions, so the tests exercise them directly.
+
+list_albums raises DiscogsError on a transport failure (get() -> None),
+matching MusicBrainz.list_albums, so a dropped request can't silently
+truncate a discography and let sync stamp synced_at. A legitimate 200-OK
+with no master releases still yields nothing without raising.
+"""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch
+
+from sources.discogs import (
+    DiscogsClient,
+    DiscogsError,
+    _parse_position,
+    _parse_tracklist,
+    _vinyl_side_to_medium,
+)
+
+
+def _make_client() -> DiscogsClient:
+    return DiscogsClient(token="", user_agent="seekr-test/1.0 ( test@example.com )")
+
+
+def _master(id_, title, year=2000, role="Main", formats=None):
+    return {
+        "id": id_,
+        "title": title,
+        "year": year,
+        "type": "master",
+        "role": role,
+        "formats": formats or [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# list_albums
+# ---------------------------------------------------------------------------
+
+
+class ListAlbumsTest(unittest.TestCase):
+    def _list(self, pages):
+        """pages: list of response dicts returned in sequence by get()."""
+        client = _make_client()
+        with patch.object(client, "get", side_effect=pages):
+            return list(client.list_albums(123))
+
+    def test_raises_on_transport_failure(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_raises_on_failure_partway_through_pagination(self):
+        """A page-2 failure must raise, not silently truncate the
+        discography after page 1's results."""
+        page1 = {"releases": [_master(1, "A")], "pagination": {"pages": 2}}
+        client = _make_client()
+        with patch.object(client, "get", side_effect=[page1, None]):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_empty_releases_does_not_raise(self):
+        """A legitimate 200-OK with no master releases yields nothing."""
+        result = self._list([{"releases": [], "pagination": {"pages": 1}}])
+        self.assertEqual(result, [])
+
+    def test_yields_album_and_master_id(self):
+        result = self._list([{
+            "releases": [_master(555, "The Record", year=1999)],
+            "pagination": {"pages": 1},
+        }])
+        self.assertEqual(len(result), 1)
+        album, master_id = result[0]
+        self.assertEqual(master_id, 555)
+        self.assertEqual(album.title, "The Record")
+        self.assertEqual(album.year, 1999)
+        self.assertEqual(album.source_album_id, "555")
+
+    def test_skips_non_master_and_non_main(self):
+        result = self._list([{
+            "releases": [
+                _master(1, "Keep — master/Main"),
+                {"id": 2, "title": "Release not master", "type": "release",
+                 "role": "Main"},
+                {"id": 3, "title": "Appearance", "type": "master",
+                 "role": "Appearance"},
+            ],
+            "pagination": {"pages": 1},
+        }])
+        self.assertEqual([m for _, m in result], [1])
+
+    def test_bad_year_clamped_to_none(self):
+        result = self._list([{
+            "releases": [_master(1, "Future", year=3050)],
+            "pagination": {"pages": 1},
+        }])
+        self.assertIsNone(result[0][0].year)
+
+    def test_paginates_across_pages(self):
+        page1 = {
+            "releases": [_master(1, "A")],
+            "pagination": {"pages": 2},
+        }
+        page2 = {
+            "releases": [_master(2, "B")],
+            "pagination": {"pages": 2},
+        }
+        result = self._list([page1, page2])
+        self.assertEqual([m for _, m in result], [1, 2])
+
+
+# ---------------------------------------------------------------------------
+# _classify_release
+# ---------------------------------------------------------------------------
+
+
+class ClassifyReleaseTest(unittest.TestCase):
+    def setUp(self):
+        self.client = _make_client()
+
+    def _classify(self, *, names=(), descs=()):
+        item = {"formats": [{
+            "name": names[0] if names else "",
+            "descriptions": list(descs),
+        }]}
+        return self.client._classify_release(item)
+
+    def test_defaults_to_album(self):
+        self.assertEqual(self._classify(), "Album")
+
+    def test_single_and_ep_take_precedence(self):
+        self.assertEqual(self._classify(descs=["Single", "Compilation"]), "Single")
+        self.assertEqual(self._classify(descs=["EP", "Live"]), "EP")
+
+    def test_richer_categories(self):
+        self.assertEqual(self._classify(descs=["Compilation"]), "Compilation")
+        self.assertEqual(self._classify(descs=["Live"]), "Live")
+        self.assertEqual(self._classify(descs=["Soundtrack"]), "Soundtrack")
+        self.assertEqual(self._classify(descs=["Remixes"]), "Remix")
+        self.assertEqual(self._classify(descs=["Mixtape"]), "Mixtape")
+        self.assertEqual(self._classify(descs=["Demo"]), "Demo")
+
+    def test_name_field_also_sniffed_for_single(self):
+        self.assertEqual(self._classify(names=["Single"]), "Single")
+
+
+# ---------------------------------------------------------------------------
+# Position / medium parsing
+# ---------------------------------------------------------------------------
+
+
+class ParsePositionTest(unittest.TestCase):
+    def test_disc_dash_form(self):
+        self.assertEqual(_parse_position("1-01", 1), (1, 1))
+        self.assertEqual(_parse_position("2-03", 1), (2, 3))
+
+    def test_vinyl_side_form(self):
+        self.assertEqual(_parse_position("A1", 9), (1, 1))
+        self.assertEqual(_parse_position("C2", 9), (2, 2))
+
+    def test_plain_number_uses_default_medium(self):
+        self.assertEqual(_parse_position("5", 1), (1, 5))
+
+    def test_empty_yields_none_position(self):
+        self.assertEqual(_parse_position("", 1), (1, None))
+
+    def test_unparsable_remainder(self):
+        # vinyl letter but junk after it -> medium known, position None
+        self.assertEqual(_parse_position("A", 1), (1, None))
+
+
+class VinylSideTest(unittest.TestCase):
+    def test_side_to_medium(self):
+        self.assertEqual(_vinyl_side_to_medium("A"), 1)
+        self.assertEqual(_vinyl_side_to_medium("B"), 1)
+        self.assertEqual(_vinyl_side_to_medium("C"), 2)
+        self.assertEqual(_vinyl_side_to_medium("D"), 2)
+        self.assertEqual(_vinyl_side_to_medium("E"), 3)
+
+
+# ---------------------------------------------------------------------------
+# Tracklist parsing
+# ---------------------------------------------------------------------------
+
+
+class ParseTracklistTest(unittest.TestCase):
+    def test_headings_skipped(self):
+        tl = [
+            {"type_": "heading", "title": "Bonus Tracks", "position": ""},
+            {"type_": "track", "title": "Song", "position": "1"},
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0].title, "Song")
+
+    def test_medium_derived_from_position(self):
+        tl = [
+            {"type_": "track", "title": "a", "position": "1-01"},
+            {"type_": "track", "title": "b", "position": "2-01"},
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([(t.medium_number, t.position) for t in tracks],
+                         [(1, 1), (2, 1)])
+
+    def test_missing_positions_numbered_sequentially(self):
+        tl = [
+            {"type_": "track", "title": "a", "position": ""},
+            {"type_": "track", "title": "b", "position": ""},
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.position for t in tracks], [1, 2])
+
+    def test_duplicate_positions_renumbered(self):
+        tl = [
+            {"type_": "track", "title": "a", "position": "A1"},
+            {"type_": "track", "title": "b", "position": "A1"},
+        ]
+        tracks = _parse_tracklist(tl)
+        # Both parse to medium 1 pos 1; collision -> sequential 1,2.
+        self.assertEqual([t.position for t in tracks], [1, 2])
+        self.assertTrue(all(t.medium_number == 1 for t in tracks))
+
+
+# ---------------------------------------------------------------------------
+# fetch_tracks
+# ---------------------------------------------------------------------------
+
+
+class FetchTracksTest(unittest.TestCase):
+    def _fetch(self, response):
+        client = _make_client()
+        with patch.object(client, "get", return_value=response):
+            return client.fetch_tracks(42)
+
+    def test_none_on_transport_failure(self):
+        self.assertIsNone(self._fetch(None))
+
+    def test_none_on_empty_tracklist(self):
+        self.assertIsNone(self._fetch({"tracklist": []}))
+
+    def test_parses_tracklist(self):
+        tracks = self._fetch({"tracklist": [
+            {"type_": "track", "title": "Intro", "position": "1"},
+            {"type_": "track", "title": "Outro", "position": "2"},
+        ]})
+        self.assertEqual([t.title for t in tracks], ["Intro", "Outro"])
+
+
+# ---------------------------------------------------------------------------
+# search_artists
+# ---------------------------------------------------------------------------
+
+
+class SearchArtistsTest(unittest.TestCase):
+    def _search(self, response):
+        client = _make_client()
+        with patch.object(client, "get", return_value=response):
+            return client.search_artists("query")
+
+    def test_maps_fields_and_skips_idless(self):
+        results = self._search({"results": [
+            {"id": 7, "title": "Real Artist", "thumb": "t.jpg"},
+            {"title": "No ID here"},  # dropped
+        ]})
+        self.assertEqual(results, [
+            {"discogs_id": 7, "name": "Real Artist", "thumb": "t.jpg"},
+        ])
+
+    def test_empty_on_none(self):
+        self.assertEqual(self._search(None), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
