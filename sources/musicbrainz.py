@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Iterator, Optional
 
+from matching import normalize_title
+
 from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
 
 log = logging.getLogger(__name__)
@@ -117,20 +119,50 @@ class MusicBrainzClient(BaseClient):
     # ------------------------------------------------------------------
 
     def resolve_artist(self, name: str) -> Optional[str]:
+        """Resolve an artist name to an MB artist id (UUID).
+
+        Matching uses normalize_title (the codebase's accent/ligature/
+        punctuation folding) rather than a raw .lower() compare, so curly vs
+        straight quotes, en-dash vs hyphen, and accent differences between
+        our tags and MB's catalog still match. Among name matches, the
+        highest search `score` wins. With no normalized match the top hit is
+        a guess — MB already sorts by score, so we keep the best-scoring
+        result but log it so the pick is auditable rather than silent.
+
+        (This mirrors the Deezer resolve_artist fix. For the collection
+        importer mb_id comes from tags and bypasses this path; it's still
+        used by the Spotify importer and any add-by-name flow.)
+        """
         data = self.get(
             "/artist",
-            params={"query": f'artist:"{name}"', "limit": 5},
+            params={"query": f'artist:"{name}"', "limit": 10},
         ) or {}
 
         artists = data.get("artists") or []
         if not artists:
             return None
 
-        lowered = name.lower()
-        for artist in artists:
-            if (artist.get("name") or "").lower() == lowered:
-                return artist.get("id")
-        return artists[0].get("id")
+        def _score(a: dict) -> int:
+            try:
+                return int(a.get("score") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        target = normalize_title(name)
+        exact = [
+            a for a in artists
+            if normalize_title(a.get("name") or "") == target
+        ]
+        if exact:
+            return max(exact, key=_score).get("id")
+
+        best = max(artists, key=_score)
+        log.warning(
+            "MB resolve_artist: no normalized name match for %r; "
+            "best-effort pick %r (id=%s, score=%s)",
+            name, best.get("name"), best.get("id"), best.get("score"),
+        )
+        return best.get("id")
 
     # ------------------------------------------------------------------
     # Release group listing

@@ -87,5 +87,61 @@ class ListAlbumsQueryShapeTest(unittest.TestCase):
         self.assertEqual(captured[0].get("limit"), 100)
 
 
+class ResolveArtistTest(unittest.TestCase):
+    """resolve_artist shares the shape of the Deezer fix: normalize_title
+    comparison instead of raw .lower(), and a logged best-effort fallback
+    (ranked by MB search `score`) instead of a blind artists[0]."""
+
+    def _resolve(self, name, artists):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"artists": artists}):
+            return client.resolve_artist(name)
+
+    @staticmethod
+    def _artist(uuid, name, score=0):
+        return {"id": uuid, "name": name, "score": score}
+
+    def test_none_when_no_results(self):
+        self.assertIsNone(self._resolve("Nobody", []))
+
+    def test_punctuation_insensitive_match(self):
+        rid = self._resolve(
+            "Rag’n’Bone Man",                                  # curly U+2019
+            [self._artist("uuid-rag", "Rag'n'Bone Man", score=100)],
+        )
+        self.assertEqual(rid, "uuid-rag")
+
+    def test_score_breaks_ties_among_same_name(self):
+        rid = self._resolve(
+            "The Beatles",
+            [
+                self._artist("uuid-low", "The Beatles", score=50),
+                self._artist("uuid-high", "The Beatles", score=100),
+            ],
+        )
+        self.assertEqual(rid, "uuid-high")
+
+    def test_no_name_match_picks_best_score_not_first(self):
+        rid = self._resolve(
+            "Unmatchable Name",
+            [
+                self._artist("uuid-a", "Something Else", score=40),
+                self._artist("uuid-b", "Another Thing", score=90),
+            ],
+        )
+        self.assertEqual(rid, "uuid-b")
+
+    def test_score_as_string_is_coerced(self):
+        """MB has historically returned score as a string; must not crash."""
+        rid = self._resolve(
+            "Mismatch",
+            [
+                self._artist("uuid-a", "X", score="55"),
+                self._artist("uuid-b", "Y", score="80"),
+            ],
+        )
+        self.assertEqual(rid, "uuid-b")
+
+
 if __name__ == "__main__":
     unittest.main()
