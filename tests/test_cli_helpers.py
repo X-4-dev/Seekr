@@ -9,9 +9,12 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+import threading
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -203,6 +206,202 @@ class ParsePlaylistArgDuplicationTest(unittest.TestCase):
         ):
             with self.subTest(arg=arg):
                 self.assertEqual(cli.parse_playlist_arg(arg), server_parse(arg))
+
+
+class NameMatchesTest(unittest.TestCase):
+    def test_exact_case_insensitive(self):
+        self.assertTrue(cli._name_matches("$uicideboy$", "$UICIDEBOY$"))
+
+    def test_unicode_nfc_normalised(self):
+        # NFC-composed vs decomposed "é" must compare equal.
+        self.assertTrue(cli._name_matches("Beyoncé", "Beyoncé"))
+
+    def test_empty_is_false(self):
+        self.assertFalse(cli._name_matches("", "x"))
+        self.assertFalse(cli._name_matches("x", ""))
+
+    def test_distinct_names(self):
+        self.assertFalse(cli._name_matches("$uicideboy$", "$uicideboy$, Germ"))
+
+
+class NameMatchesCreditTest(unittest.TestCase):
+    """Regression guard for the collaboration-folder resolution bug: a
+    numeric (Deezer/Discogs) artist-id tag identifies one contributor, but
+    the directory is named for the whole credit, so exact-matching the
+    resolved name against the full folder name wrongly rejected a correct
+    id (tag_resolve_name_mismatch) — sending the album to a name-search
+    fallback that found the wrong artist or none."""
+
+    def test_comma_collaboration_component_matches(self):
+        # The reported case: $uicideboy$ × Germ EP.
+        self.assertTrue(
+            cli._name_matches_credit("$uicideboy$", "$uicideboy$, Germ")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Germ", "$uicideboy$, Germ")
+        )
+
+    def test_ampersand_and_feat_separators(self):
+        self.assertTrue(
+            cli._name_matches_credit("Jay-Z", "Jay-Z & Kanye West")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Drake", "Future feat. Drake")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Future", "Future ft. Drake")
+        )
+
+    def test_full_name_still_matches(self):
+        # Falls through to the plain exact match when there's no split.
+        self.assertTrue(cli._name_matches_credit("Portishead", "Portishead"))
+
+    def test_slash_not_split(self):
+        # '/' is intentionally NOT a separator: "AC/DC" is one artist, so a
+        # resolved "AC" must NOT satisfy a folder named "AC/DC".
+        self.assertFalse(cli._name_matches_credit("AC", "AC/DC"))
+
+    def test_non_component_name_rejected(self):
+        # A name that's neither the whole credit nor a component stays a miss.
+        self.assertFalse(
+            cli._name_matches_credit("Some Other Artist", "$uicideboy$, Germ")
+        )
+
+
+def _ctx():
+    """Minimal _CollectionCtx stand-in for the resolver helpers: they only
+    touch .client (patched away) and the stats counter via _bump."""
+    return SimpleNamespace(client=None, stats={}, stats_lock=threading.Lock())
+
+
+class ResolveTagIdTest(unittest.TestCase):
+    """The both-APIs disambiguation for numeric artist-id tags.
+
+    beets writes a non-MB source's id into TXXX:MusicBrainz Album Artist Id,
+    and a bare integer is ambiguous: it could be a Deezer artist id OR a
+    Discogs artist id (the same integer can be valid on both). _resolve_tag_id
+    must probe BOTH and disambiguate by name; if neither matches it must
+    decline rather than guess. This matrix was previously untested."""
+
+    def _resolve(self, tag_id, dir_name, *, deezer=None, discogs=None):
+        ctx = _ctx()
+        with patch.object(cli, "fetch_deezer_artist", return_value=deezer), \
+             patch.object(cli, "fetch_discogs_artist", return_value=discogs):
+            result = cli._resolve_tag_id(ctx, tag_id, dir_name)
+        return result, ctx
+
+    def test_deezer_only(self):
+        r, _ = self._resolve(
+            "10159994", "$uicideboy$",
+            deezer={"name": "$uicideboy$"}, discogs=None,
+        )
+        self.assertEqual(r.source, "deezer")
+        self.assertEqual(r.deezer_id, 10159994)
+        self.assertIsNone(r.discogs_id)
+
+    def test_discogs_only(self):
+        r, _ = self._resolve(
+            "555", "Some Band",
+            deezer=None, discogs={"name": "Some Band"},
+        )
+        self.assertEqual(r.source, "discogs")
+        self.assertEqual(r.discogs_id, 555)
+        self.assertIsNone(r.deezer_id)
+
+    def test_both_match_prefers_discogs(self):
+        # Same integer is a valid artist on both services and both names
+        # match — prefer Discogs, but keep the Deezer id as a cross-ref.
+        r, _ = self._resolve(
+            "777", "Collision",
+            deezer={"name": "Collision"}, discogs={"name": "Collision"},
+        )
+        self.assertEqual(r.source, "discogs")
+        self.assertEqual(r.discogs_id, 777)
+        self.assertEqual(r.deezer_id, 777)
+
+    def test_neither_name_matches_declines(self):
+        r, ctx = self._resolve(
+            "888", "Wanted Name",
+            deezer={"name": "Wrong A"}, discogs={"name": "Wrong B"},
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("tag_resolve_name_mismatch"), 1)
+
+    def test_both_not_found_declines(self):
+        r, _ = self._resolve("999", "Nobody", deezer=None, discogs=None)
+        self.assertIsNone(r)
+
+    def test_collaboration_folder_resolves_via_component(self):
+        # Integration of the _name_matches_credit fix: the Deezer name is one
+        # contributor of a multi-artist folder. Must resolve, not decline.
+        r, _ = self._resolve(
+            "10159994", "$uicideboy$, Germ",
+            deezer={"name": "$uicideboy$"}, discogs=None,
+        )
+        self.assertEqual(r.source, "deezer")
+        self.assertEqual(r.deezer_id, 10159994)
+
+    def test_uuid_takes_mb_path_without_probing_numeric_apis(self):
+        uuid = "ef326b3d-61f0-4379-aca0-21237d696d63"
+        ctx = _ctx()
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "$uicideboy$"}) as mb, \
+             patch.object(cli, "fetch_deezer_artist") as dz, \
+             patch.object(cli, "fetch_discogs_artist") as dg:
+            r = cli._resolve_tag_id(ctx, uuid, "$uicideboy$")
+        self.assertEqual(r.source, "musicbrainz")
+        self.assertEqual(r.mb_id, uuid)
+        mb.assert_called_once()
+        dz.assert_not_called()
+        dg.assert_not_called()
+
+
+class ResolveAlbumTagIdTest(unittest.TestCase):
+    """Same both-APIs disambiguation for numeric album-id tags, keyed on the
+    album title instead of the artist name. Discogs releases resolve to their
+    master; a standalone Discogs release (no master) declines because seekr
+    only stores masters."""
+
+    def _resolve(self, tag_id, album_title, *, deezer=None, discogs=None):
+        ctx = _ctx()
+        with patch.object(cli, "fetch_deezer_album", return_value=deezer), \
+             patch.object(cli, "fetch_discogs_release", return_value=discogs):
+            result = cli._resolve_album_tag_id(ctx, tag_id, album_title)
+        return result, ctx
+
+    def test_deezer_album(self):
+        r, _ = self._resolve(
+            "381580037", "DIRTIESTNASTIEST$UICIDE",
+            deezer={"id": 381580037, "title": "DIRTIESTNASTIEST$UICIDE"},
+            discogs=None,
+        )
+        self.assertEqual(r, {"deezer_album_id": 381580037})
+
+    def test_discogs_release_resolves_to_master(self):
+        r, _ = self._resolve(
+            "12345", "The Record",
+            deezer=None,
+            discogs={"id": 12345, "title": "The Record", "master_id": 555},
+        )
+        self.assertEqual(r, {"discogs_master_id": 555})
+
+    def test_discogs_standalone_declines(self):
+        r, ctx = self._resolve(
+            "12345", "The Record",
+            deezer=None,
+            discogs={"id": 12345, "title": "The Record", "master_id": None},
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("album_tag_resolve_discogs_standalone"), 1)
+
+    def test_title_mismatch_declines(self):
+        r, ctx = self._resolve(
+            "12345", "Wanted Title",
+            deezer={"id": 12345, "title": "Different"},
+            discogs=None,
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("album_tag_resolve_title_mismatch"), 1)
 
 
 if __name__ == "__main__":
