@@ -44,7 +44,7 @@ Track listings are fetched lazily — only for monitored, unowned albums — and
 ## Limitations
 
 - **No push notifications** — there's no webhook or notification system. You poll `/wanted` or run the CLI to check for new releases.
-- **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through an IP-rotating proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
+- **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through a multi-IP sticky proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
 - **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`, Spotify importer) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
 - **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
@@ -85,9 +85,10 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
 | `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
 | `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
-| `PROXY_URL` | No | Route all outbound HTTP through this proxy. Designed for an IP-rotating proxy (e.g. HAProxy round-robin over Wireguard tunnels). All three sources are per-IP throttled, so N rotating IPs lift each source's ceiling by ~N. |
-| `RATE_LIMIT_PROFILE` | No | `default` (single-IP citizen rates) or `proxy` (per-IP floors scaled by `PROXY_IP_COUNT` so aggregate throughput tracks the rotator's pool size) |
-| `PROXY_IP_COUNT` | No | Number of upstream IPs the proxy rotates across. Scales `proxy`-mode rate floors so each upstream stays within its per-IP ceiling. Default: `1` (no scaling). |
+| `PROXY_URL` | No | Route all outbound HTTP through this proxy. Designed for a connection-bound sticky proxy (e.g. HAProxy over Wireguard tunnels) that pins each persistent connection to one exit IP. All three sources are per-IP throttled, so N upstream IPs lift each source's ceiling by ~N. |
+| `RATE_LIMIT_PROFILE` | No | `default` (single-IP citizen rates, one lane) or `proxy` (one lane per upstream IP, each a persistent connection throttled at that source's per-IP floor) |
+| `PROXY_IP_COUNT` | No | Number of upstream IPs the proxy exposes. In `proxy` mode this **is** the lane count — set it to equal your real pool size. Default: `1` (single lane). |
+| `PROXY_VERIFY_LANES` | No | Set to `1` to run a startup self-check (proxy mode only) that opens `PROXY_IP_COUNT` simultaneous connections and warns if fewer distinct exit IPs are seen than lanes. Advisory; never blocks startup. Echo endpoint via `PROXY_VERIFY_ECHO_URL` (default api.ipify.org). |
 | `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
@@ -102,17 +103,19 @@ Data is persisted to `./data/` via a Docker volume.
 
 ## Tuning workers and rate limits
 
-The default config is safe for a single-IP machine syncing one artist at a time. The fastest legitimate way to scale up is to route seekr through an IP-rotating proxy: each source's rate limit is enforced per source IP, so N rotating upstream IPs deliver roughly N× the per-source ceiling.
+The default config is safe for a single-IP machine syncing one artist at a time. The fastest legitimate way to scale up is to route seekr through a connection-bound sticky proxy: each source's rate limit is enforced per source IP, so N upstream IPs deliver roughly N× the per-source ceiling.
 
 ### How the tuning works
 
+In `proxy` mode each source opens **one lane per upstream IP** — a lane is a persistent connection that, behind a connection-bound sticky proxy, pins to a single exit IP for its lifetime. Each lane is throttled at that source's raw per-IP floor, so every IP independently stays within its cap *regardless of how requests are distributed*. (This is why there's no division: throttling happens per lane, and one lane owns one IP.)
+
 Three knobs interact, and only one of them needs explicit attention in most cases:
 
-1. **`PROXY_URL`** — points at the rotating proxy (e.g. HAProxy load-balancing across Wireguard tunnels to a commercial VPN).
-2. **`RATE_LIMIT_PROFILE=proxy`** — switches each source client from single-IP floors to per-IP floors that get divided by the IP count, so aggregate throughput across the rotator stays within each upstream's per-IP ceiling.
-3. **`PROXY_IP_COUNT`** — the divisor. Tell seekr how many IPs the rotator is delivering and the floors auto-scale.
+1. **`PROXY_URL`** — points at the sticky proxy (e.g. HAProxy over Wireguard tunnels to a commercial VPN). Use `balance leastconn` so a reopened lane refills a vacated backend rather than doubling onto a live one.
+2. **`RATE_LIMIT_PROFILE=proxy`** — switches each source from a single citizen lane to one lane per IP, each at the per-IP floor. Requires `PROXY_URL` (without it, the clients fall back to a single lane and log a warning).
+3. **`PROXY_IP_COUNT`** — the lane count. Set it to **equal** your real upstream pool size. Too high over-subscribes (two lanes share an IP at 2× its rate → ban risk); too low idles IPs.
 
-`MAX_WORKERS` (the parallel sync worker count) defaults to `PROXY_IP_COUNT`, so a single env var controls both the rate floor and the concurrency. Override `MAX_WORKERS` only when you want them to diverge (e.g. push higher concurrency than IP count for a one-time bulk load).
+`MAX_WORKERS` (the parallel sync worker count) defaults to `PROXY_IP_COUNT`, so a single env var controls both lane count and concurrency. Override `MAX_WORKERS` only when you want them to diverge (e.g. push higher concurrency than IP count for a one-time bulk load).
 
 ### Per-IP floors used in proxy mode
 
@@ -122,11 +125,11 @@ Three knobs interact, and only one of them needs explicit attention in most case
 | MusicBrainz | 1.0s (60/min) | Documented "be a good citizen" rate. Their server is more lenient in practice but we stay at docs. |
 | Deezer | 0.1s (600/min) | Documented ~50 req/5sec per IP. |
 
-With `PROXY_IP_COUNT=6` these become aggregate floors of 0.17s for Discogs, 0.17s for MB, and 0.017s for Deezer — delivering roughly 360/min, 360/min, and 3600/min respectively when the rotator spreads load evenly.
+With `PROXY_IP_COUNT=6` you get 6 lanes per source, each running at its per-IP floor — an aggregate of roughly 360/min for Discogs, 360/min for MB, and 3600/min for Deezer, with each individual IP still capped at its per-IP rate. (Deezer's per-lane floor is the 0.1s per-IP value; its single-lane `default` mode uses a more conservative 0.2s.)
 
 ### Recipes
 
-**Initial bulk sync with 6 rotating IPs**
+**Initial bulk sync with 6 upstream IPs**
 
 ```env
 PROXY_URL=http://your-haproxy:port
@@ -167,18 +170,16 @@ This raises concurrency without changing the per-IP floors, which can help when 
 
 Two sanity checks before relying on the multiplier:
 
-1. **Confirm the proxy actually rotates per request.** Run from inside the container or from any host that can reach the proxy:
+1. **Confirm the proxy exposes `PROXY_IP_COUNT` distinct exit IPs at once.** A lane only helps if simultaneous lanes land on *different* IPs. The bundled diagnostic measures exactly this from inside the container:
 
    ```bash
-   for i in $(seq 1 6); do
-     curl -s -x "$PROXY_URL" https://api.ipify.org
-     echo
-   done
+   python diagnose_proxy.py concurrent       # uses PROXY_URL / PROXY_IP_COUNT
+   python diagnose_proxy.py sticky           # confirms one connection keeps its IP
    ```
 
-   You should see different IPs across calls (or cycling through your full pool). If they're all the same, HAProxy is sticking to one upstream — likely a `balance source` or connection-level config issue.
+   `concurrent` should report as many distinct IPs as lanes. If it reports fewer, lower `PROXY_IP_COUNT` to match (or add upstreams) — otherwise two lanes share an IP and exceed its rate cap. You can also have seekr run this check at startup with `PROXY_VERIFY_LANES=1` (it warns and continues). Re-run after any change to your VPN/HAProxy pool.
 
-2. **Measure the actual achievable rate.** Watch `docker logs -f seekr` during a real sync — the per-artist log lines (`[i/N] <name>: <albums> albums, <tracks> tracks`) give you a wall-clock-throughput floor without needing a separate probe. If the multiplier doesn't show up, the rotator is almost certainly not actually rotating per request (see check #1).
+2. **Measure the actual achievable rate.** Watch `docker logs -f seekr` during a real sync — the per-artist log lines (`[i/N] <name>: <albums> albums, <tracks> tracks`) give you a wall-clock-throughput floor without needing a separate probe. If the multiplier doesn't show up, the proxy is likely not handing distinct IPs to concurrent lanes (see check #1).
 
 ### When the limits aren't the bottleneck
 
@@ -607,7 +608,7 @@ Accepts a full `open.spotify.com` URL, a `spotify:playlist:<id>` URI, or a bare 
 Compose requires a `.env` file because `docker-compose.yaml` declares `env_file: - .env`. Run `cp env.example .env` and set at minimum `DISCOGS_TOKEN`.
 
 **Sync seems stuck / very slow**
-Each source throttles by source IP — Discogs at 60/min is the tightest. A large library (hundreds of artists) can take many hours against a single IP. Progress is in the container logs: `docker logs -f seekr`. To accelerate, route through an IP-rotating proxy and set `PROXY_IP_COUNT` to your upstream pool size — see [Tuning workers and rate limits](#tuning-workers-and-rate-limits) for the full recipe.
+Each source throttles by source IP — Discogs at 60/min is the tightest. A large library (hundreds of artists) can take many hours against a single IP. Progress is in the container logs: `docker logs -f seekr`. To accelerate, route through a multi-IP sticky proxy and set `PROXY_IP_COUNT` to your upstream pool size — see [Tuning workers and rate limits](#tuning-workers-and-rate-limits) for the full recipe.
 
 **`urllib3` warns about "read timeout"**
 `urllib3` sometimes labels connect timeouts as "read timeout=X" in its warnings — the value reported is actually the connect timeout. If you see these frequently under load, raise `HTTP_CONNECT_TIMEOUT` (default 10s) rather than `HTTP_READ_TIMEOUT`.
@@ -656,7 +657,7 @@ There's no separate config to back up — all settings are environment variables
 ├── import_spotify.py     # Spotify playlist importer (server-side; called by
 │                         #   POST /import/spotify — NOT a host script)
 ├── sources/              # Source clients
-│   ├── __init__.py       #   BaseClient + RateLimiter + RemoteAlbum/RemoteTrack
+│   ├── __init__.py       #   BaseClient + LanePool + RateLimiter + RemoteAlbum/RemoteTrack
 │   ├── discogs.py        #   Discogs client
 │   ├── musicbrainz.py    #   MusicBrainz client
 │   ├── deezer.py         #   Deezer client
@@ -721,15 +722,14 @@ Each source's `_collect_*` step is guarded by whether the corresponding cross-re
 
 Each client in `sources/` subclasses `BaseClient`, which provides:
 
-- A `requests.Session` with retry-on-5xx and connection pooling.
-- A per-client `RateLimiter` that sleeps the calling thread when over the configured budget.
+- A `LanePool` of N lanes. Each lane is a `requests.Session` holding one persistent connection (with retry-on-5xx) plus its own `RateLimiter`. `get_json` borrows a lane for the whole call — including the 429 `Retry-After` re-GET, so the retry stays on the same IP — and the checkout queue caps in-flight requests to N.
 - Common (connect, read) timeout handling driven by `HTTP_CONNECT_TIMEOUT` / `HTTP_READ_TIMEOUT`.
 
 The `RateLimiter` locks only when reading/writing the counter — the actual `time.sleep()` happens outside the lock, so concurrent threads serialise their sleeps independently rather than pile up behind a single lock.
 
-Rate-limit floors come from `RATE_LIMIT_PROFILE`:
-- `default` — single-IP citizen rates (safe for all three sources from one machine).
-- `proxy` — per-source floors scaled by `PROXY_IP_COUNT`, intended for use with an IP-rotating proxy via `PROXY_URL`. **All three sources throttle per-IP** (verified empirically by the project's rate-limit probe), so the aggregate ceiling lifts by ~N for N rotating IPs.
+Lane count and floors come from `RATE_LIMIT_PROFILE`:
+- `default` — one lane at single-IP citizen rates (safe for all three sources from one machine).
+- `proxy` — N = `PROXY_IP_COUNT` lanes, each a persistent connection throttled at that source's per-IP floor. Behind a connection-bound sticky proxy each lane pins to one exit IP, so per-lane throttling caps each IP directly — no division, and the aggregate ceiling lifts by ~N for N IPs. **All three sources throttle per-IP** (verified empirically by the project's rate-limit probe).
 
 ### Source priority
 
