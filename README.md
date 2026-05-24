@@ -146,13 +146,14 @@ A library that would take a week on a single IP shrinks to roughly a day at this
 PROXY_IP_COUNT=3
 ```
 
-Floors and worker count re-scale automatically. No other changes.
+Lane count and worker count re-scale automatically. No other changes — but re-run `diagnose_proxy.py concurrent` to confirm the pool still exposes at least that many distinct IPs.
 
 **Direct connection (no proxy)**
 
 ```env
 PROXY_URL=
-# RATE_LIMIT_PROFILE and PROXY_IP_COUNT both ignored when PROXY_URL is unset.
+# With PROXY_URL unset, the clients always run single-lane. RATE_LIMIT_PROFILE=proxy
+# without a PROXY_URL falls back to one lane and logs a warning at startup.
 ```
 
 Or set `RATE_LIMIT_PROFILE=default` explicitly.
