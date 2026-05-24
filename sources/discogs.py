@@ -72,16 +72,19 @@ class DiscogsClient(BaseClient):
             cfg = _RATE_PROFILE_DEFAULT
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": 1,
             "proxy_url": proxy_url,
+            # Applied to every lane's session by BaseClient.
+            "default_headers": (
+                {"Authorization": f"Discogs token={token}"} if token else None
+            ),
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
-        if token:
-            self.session.headers["Authorization"] = f"Discogs token={token}"
 
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         url = path if path.startswith("http") else f"{API_BASE}{path}"

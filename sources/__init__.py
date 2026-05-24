@@ -9,15 +9,27 @@ Rate limiter design:
   - Lock protects ONLY the counter read/write, never the HTTP call itself.
   - Sleep happens outside the lock so concurrent threads can serialize their
     sleeps independently rather than blocking each other.
+
+Lane model:
+  - BaseClient owns a LanePool of N lanes. A lane is a persistent connection
+    (pool_maxsize=1) with its own RateLimiter. Behind a connection-bound
+    sticky proxy each lane pins to one exit IP for its lifetime, so throttling
+    a lane at the per-IP floor caps that IP regardless of concurrency.
+  - get_json borrows a lane for the whole call (including the 429 retry, so it
+    stays on the same IP) and the checkout queue caps in-flight requests to N.
+  - N = the proxy IP count when proxied, else 1 — which is exactly the old
+    single-session behaviour.
 """
 
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Iterator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -38,7 +50,6 @@ log = logging.getLogger(__name__)
 # than waiting.
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 30
-POOL_SIZE = 16
 
 
 @dataclass(slots=True)
@@ -121,24 +132,90 @@ class RateLimiter:
             self._remaining = value
 
 
+@dataclass(slots=True)
+class Lane:
+    """One persistent connection plus its own rate limiter. Behind a
+    connection-bound sticky proxy a lane pins to a single exit IP for its
+    lifetime, so pacing the lane paces that IP."""
+
+    session: requests.Session
+    limiter: RateLimiter
+
+
+class LanePool:
+    """A fixed set of lanes, checked out one request at a time.
+
+    borrow() hands out a free lane and blocks when all are busy, so in-flight
+    requests never exceed the lane count and a lane's single connection is
+    never used concurrently (which would spawn an ephemeral connection on a
+    different IP and break per-IP accounting).
+    """
+
+    def __init__(self, lanes: list[Lane]):
+        self._lanes = lanes
+        self._free: "queue.Queue[Lane]" = queue.Queue()
+        for lane in lanes:
+            self._free.put(lane)
+
+    @contextmanager
+    def borrow(self) -> Iterator[Lane]:
+        lane = self._free.get()
+        try:
+            yield lane
+        finally:
+            self._free.put(lane)
+
+    def close(self) -> None:
+        for lane in self._lanes:
+            lane.session.close()
+
+
 class BaseClient:
-    """Shared HTTP plumbing: retries, pooling, structured GET with rate limiting."""
+    """Shared HTTP plumbing: retries, per-lane pooling, structured GET with
+    rate limiting. Owns a LanePool of N lanes (N = proxy IP count when
+    proxied, else 1 — equivalent to the old single-session client)."""
 
     def __init__(
         self,
         *,
         user_agent: str,
-        rate_limiter: RateLimiter,
+        rate_limiter_factory: Callable[[], RateLimiter],
+        lane_count: int = 1,
         connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
         proxy_url: Optional[str] = None,
         disable_keepalive: bool = False,
+        default_headers: Optional[dict] = None,
     ):
-        self.rate_limiter = rate_limiter
         # requests accepts a (connect, read) tuple directly.
         self.timeout = (connect_timeout, read_timeout)
 
-        self.session = requests.Session()
+        # Each lane gets its OWN session (one pinned connection) and its OWN
+        # rate limiter (built fresh from the factory), so per-lane throttling
+        # maps one-to-one onto per-IP throttling behind a sticky proxy.
+        lanes = [
+            Lane(
+                session=self._build_session(
+                    user_agent=user_agent,
+                    proxy_url=proxy_url,
+                    disable_keepalive=disable_keepalive,
+                    default_headers=default_headers,
+                ),
+                limiter=rate_limiter_factory(),
+            )
+            for _ in range(max(1, lane_count))
+        ]
+        self._pool = LanePool(lanes)
+
+    @staticmethod
+    def _build_session(
+        *,
+        user_agent: str,
+        proxy_url: Optional[str],
+        disable_keepalive: bool,
+        default_headers: Optional[dict],
+    ) -> requests.Session:
+        session = requests.Session()
         retry = Retry(
             # total caps ALL retry types combined (connect + read + status).
             # Keep it high enough that a flurry of mixed failures doesn't
@@ -158,15 +235,25 @@ class BaseClient:
             # Don't raise on retryable status codes — let our handler decide.
             raise_on_status=False,
         )
+        # One connection per lane: a lane pins to a single exit IP, so its pool
+        # holds exactly one connection. pool_block=True makes any accidental
+        # concurrent reuse wait rather than open an ephemeral second connection
+        # (which would draw a different IP and break per-IP accounting) — the
+        # LanePool checkout already guarantees one-at-a-time use, so this is a
+        # belt-and-suspenders guard. Each source talks to a single API host, so
+        # one cached pool (pool_connections=1) is sufficient.
         adapter = HTTPAdapter(
             max_retries=retry,
-            pool_connections=POOL_SIZE,
-            pool_maxsize=POOL_SIZE,
+            pool_connections=1,
+            pool_maxsize=1,
+            pool_block=True,
         )
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
-        self.session.headers["User-Agent"] = user_agent
-        self.session.headers["Accept"] = "application/json"
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        session.headers["User-Agent"] = user_agent
+        session.headers["Accept"] = "application/json"
+        if default_headers:
+            session.headers.update(default_headers)
 
         if disable_keepalive:
             # Force a fresh TCP/TLS connection for every request. Useful
@@ -175,15 +262,16 @@ class BaseClient:
             # SSLError(WRONG_VERSION_NUMBER) when urllib3 sends on a
             # half-closed socket. Costs one TLS handshake per request,
             # but at MB's 1 req/sec limit that's negligible overhead.
-            self.session.headers["Connection"] = "close"
+            session.headers["Connection"] = "close"
 
         if proxy_url:
             # Single URL applies to both schemes. Upstream rotator handles
             # IP cycling; we just forward.
-            self.session.proxies = {"http": proxy_url, "https": proxy_url}
+            session.proxies = {"http": proxy_url, "https": proxy_url}
+        return session
 
     def close(self) -> None:
-        self.session.close()
+        self._pool.close()
 
     def get_json(
         self,
@@ -195,81 +283,84 @@ class BaseClient:
         """
         GET a URL, return parsed JSON or None on failure.
 
-        Honours the source's rate limiter and Retry-After on 429 responses.
-        Logs and returns None on permanent failures rather than raising —
-        sync loops should be resilient to single-call failures.
+        Borrows one lane for the whole call — including the 429 Retry-After
+        re-GET — so the retry stays on the same connection/IP, which is what
+        the per-IP Retry-After penalty expects. Honours the lane's rate limiter
+        and logs + returns None on permanent failures rather than raising, so
+        sync loops stay resilient to single-call failures.
         """
-        self.rate_limiter.acquire()
+        with self._pool.borrow() as lane:
+            lane.limiter.acquire()
 
-        try:
-            resp = self.session.get(
-                url,
-                params=params,
-                headers=headers,
-                timeout=self.timeout,
-            )
-        except requests.exceptions.ConnectTimeout as exc:
-            log.warning(
-                "GET %s connect timeout (limit=%ss): %s",
-                url, self.timeout[0], exc,
-            )
-            return None
-        except requests.exceptions.ReadTimeout as exc:
-            log.warning(
-                "GET %s read timeout (limit=%ss): %s",
-                url, self.timeout[1], exc,
-            )
-            return None
-        except requests.RequestException as exc:
-            # urllib3 wraps MaxRetryError around the underlying cause; check
-            # it so we can log a useful timeout value even after retries.
-            #
-            # NOTE: urllib3's inner WARNING lines say "read timeout=X" even
-            # when the underlying failure was a connect-phase timeout during
-            # TLS handshake or connection validation (it formats the message
-            # from `conn.timeout`, which equals the connect_timeout at that
-            # point in the code). Don't trust urllib3's labels — trust the
-            # exception class.
-            kind = "failed"
-            limit_str = ""
-            cause = getattr(exc, "__cause__", None) or exc
-            if isinstance(cause, _Urllib3ConnectTimeoutError):
-                kind = "connect timeout (all retries exhausted)"
-                limit_str = f" (per-attempt limit={self.timeout[0]}s)"
-            elif isinstance(cause, _Urllib3ReadTimeoutError):
-                kind = "read timeout (all retries exhausted)"
-                limit_str = f" (per-attempt limit={self.timeout[1]}s)"
-            log.warning("GET %s %s%s: %s", url, kind, limit_str, exc)
-            return None
-
-        if resp.status_code == 429:
-            retry_after = resp.headers.get("Retry-After", "60")
             try:
-                wait = int(retry_after)
-            except ValueError:
-                wait = 60
-            log.warning("Rate limited on %s, sleeping %ss", url, wait)
-            time.sleep(wait)
-            try:
-                resp = self.session.get(
+                resp = lane.session.get(
                     url,
                     params=params,
                     headers=headers,
                     timeout=self.timeout,
                 )
+            except requests.exceptions.ConnectTimeout as exc:
+                log.warning(
+                    "GET %s connect timeout (limit=%ss): %s",
+                    url, self.timeout[0], exc,
+                )
+                return None
+            except requests.exceptions.ReadTimeout as exc:
+                log.warning(
+                    "GET %s read timeout (limit=%ss): %s",
+                    url, self.timeout[1], exc,
+                )
+                return None
             except requests.RequestException as exc:
-                log.warning("GET %s retry failed: %s", url, exc)
+                # urllib3 wraps MaxRetryError around the underlying cause; check
+                # it so we can log a useful timeout value even after retries.
+                #
+                # NOTE: urllib3's inner WARNING lines say "read timeout=X" even
+                # when the underlying failure was a connect-phase timeout during
+                # TLS handshake or connection validation (it formats the message
+                # from `conn.timeout`, which equals the connect_timeout at that
+                # point in the code). Don't trust urllib3's labels — trust the
+                # exception class.
+                kind = "failed"
+                limit_str = ""
+                cause = getattr(exc, "__cause__", None) or exc
+                if isinstance(cause, _Urllib3ConnectTimeoutError):
+                    kind = "connect timeout (all retries exhausted)"
+                    limit_str = f" (per-attempt limit={self.timeout[0]}s)"
+                elif isinstance(cause, _Urllib3ReadTimeoutError):
+                    kind = "read timeout (all retries exhausted)"
+                    limit_str = f" (per-attempt limit={self.timeout[1]}s)"
+                log.warning("GET %s %s%s: %s", url, kind, limit_str, exc)
                 return None
 
-        if rate_limit_header:
-            self.rate_limiter.update_from_headers(resp.headers.get(rate_limit_header))
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After", "60")
+                try:
+                    wait = int(retry_after)
+                except ValueError:
+                    wait = 60
+                log.warning("Rate limited on %s, sleeping %ss", url, wait)
+                time.sleep(wait)
+                try:
+                    resp = lane.session.get(
+                        url,
+                        params=params,
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+                except requests.RequestException as exc:
+                    log.warning("GET %s retry failed: %s", url, exc)
+                    return None
 
-        if resp.status_code >= 400:
-            log.warning("GET %s -> %s: %s", url, resp.status_code, resp.text[:200])
-            return None
+            if rate_limit_header:
+                lane.limiter.update_from_headers(resp.headers.get(rate_limit_header))
 
-        try:
-            return resp.json()
-        except ValueError:
-            log.warning("GET %s returned non-JSON body", url)
-            return None
+            if resp.status_code >= 400:
+                log.warning("GET %s -> %s: %s", url, resp.status_code, resp.text[:200])
+                return None
+
+            try:
+                return resp.json()
+            except ValueError:
+                log.warning("GET %s returned non-JSON body", url)
+                return None

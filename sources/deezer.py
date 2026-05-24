@@ -64,7 +64,8 @@ class DeezerClient(BaseClient):
             cfg = _RATE_PROFILE_DEFAULT
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": 1,
             "proxy_url": proxy_url,
         }
         if connect_timeout is not None:

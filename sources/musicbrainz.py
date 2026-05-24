@@ -91,7 +91,8 @@ class MusicBrainzClient(BaseClient):
             cfg = _RATE_PROFILE_DEFAULT
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": 1,
             "proxy_url": proxy_url,
             # On DIRECT connections, MB's TLS terminator aggressively closes
             # pooled connections under load, causing intermittent SSL
@@ -106,14 +107,14 @@ class MusicBrainzClient(BaseClient):
             # same WRONG_VERSION_NUMBER) or stalls the handshake (surfacing as
             # connect-phase timeouts). So keep keepalive only when proxied.
             "disable_keepalive": proxy_url is None,
+            # Applied to every lane's session by BaseClient.
+            "default_headers": {"Authorization": f"Bearer {token}"} if token else None,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
-        if token:
-            self.session.headers["Authorization"] = f"Bearer {token}"
 
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {"fmt": "json"}
