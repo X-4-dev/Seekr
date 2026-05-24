@@ -93,11 +93,19 @@ class MusicBrainzClient(BaseClient):
             "user_agent": user_agent,
             "rate_limiter": RateLimiter(**cfg),
             "proxy_url": proxy_url,
-            # MB's TLS terminator aggressively closes pooled connections
-            # under load, causing intermittent SSL WRONG_VERSION_NUMBER
-            # errors. Force a fresh handshake each request — at MB's
-            # 1 req/sec rate limit the overhead is negligible.
-            "disable_keepalive": True,
+            # On DIRECT connections, MB's TLS terminator aggressively closes
+            # pooled connections under load, causing intermittent SSL
+            # WRONG_VERSION_NUMBER errors when urllib3 sends on a half-closed
+            # socket — so we force a fresh handshake per request (negligible
+            # at MB's 1 req/sec floor).
+            #
+            # Through a PROXY this backfires: Connection: close means a new
+            # CONNECT tunnel + full TLS handshake on every request, which
+            # multiplies connection-setup load on the rotator and is exactly
+            # when a flaky proxy returns plaintext errors (reproducing the
+            # same WRONG_VERSION_NUMBER) or stalls the handshake (surfacing as
+            # connect-phase timeouts). So keep keepalive only when proxied.
+            "disable_keepalive": proxy_url is None,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
