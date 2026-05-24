@@ -59,18 +59,13 @@ _SECONDARY_MAP = {
 # need to push it.)
 _MB_PER_IP_FLOOR = 1.0
 
-# Rate limiter profiles. Default = single-IP citizen mode. Proxy = floor
-# scaled by IP count so that aggregate-across-IPs respects the per-IP cap.
+# Rate limiter profiles. 'default' = single-IP citizen mode (one lane).
+# 'proxy' = one lane per upstream IP (lane_count = PROXY_IP_COUNT), each lane a
+# persistent connection throttled at the per-IP floor. A lane pins to one exit
+# IP behind a connection-bound sticky proxy, so there is no division by IP
+# count — per-lane throttling caps each IP directly.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
-
-
-def _proxy_profile(ip_count: int) -> dict:
-    n = max(ip_count, 1)
-    return dict(
-        min_sleep=_MB_PER_IP_FLOOR / n,
-        max_sleep=2.0 / n,
-        headroom=0,
-    )
+_RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 
 
 class MusicBrainzClient(BaseClient):
@@ -85,14 +80,13 @@ class MusicBrainzClient(BaseClient):
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
-        if rate_limit_profile == "proxy":
-            cfg = _proxy_profile(proxy_ip_count)
-        else:
-            cfg = _RATE_PROFILE_DEFAULT
+        proxied = bool(proxy_url) and rate_limit_profile == "proxy"
+        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+        lane_count = max(1, proxy_ip_count) if proxied else 1
         kwargs = {
             "user_agent": user_agent,
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
-            "lane_count": 1,
+            "lane_count": lane_count,
             "proxy_url": proxy_url,
             # On DIRECT connections, MB's TLS terminator aggressively closes
             # pooled connections under load, causing intermittent SSL

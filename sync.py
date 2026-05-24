@@ -129,6 +129,15 @@ class SourceRegistry:
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
+        if rate_limit_profile == "proxy" and not proxy_url:
+            # Without a proxy, 'proxy' mode's N lanes would all exit the one
+            # real IP at N x its per-IP floor — a ban vector. The clients fall
+            # back to a single lane in this case; warn so the misconfig is
+            # visible rather than silently throttling at 1x.
+            log.warning(
+                "RATE_LIMIT_PROFILE=proxy but PROXY_URL is unset; running "
+                "single-lane. Set PROXY_URL to enable per-IP lanes."
+            )
         client_kwargs = {
             "proxy_url": proxy_url,
             "rate_limit_profile": rate_limit_profile,
@@ -726,16 +735,18 @@ def build_sources_from_env() -> SourceRegistry:
             "discogs,musicbrainz,deezer",
         ),
         # Optional outbound HTTP proxy. Applied to all three source clients.
-        # Single URL — the upstream rotator is expected to handle IP cycling.
+        # Single URL — a connection-bound sticky proxy pins each persistent
+        # connection to one exit IP for its lifetime.
         proxy_url=os.environ.get("PROXY_URL") or None,
-        # 'default' = single-IP citizen rates; 'proxy' = per-IP floor divided
-        # by PROXY_IP_COUNT so aggregate throughput across the rotator's IPs
-        # stays at one request per per-IP-floor per IP. All three sources
-        # are per-IP throttled (verified empirically).
+        # 'default' = single-IP citizen rates (one lane). 'proxy' = one lane
+        # per upstream IP (lane_count = PROXY_IP_COUNT), each lane a persistent
+        # connection throttled at the per-IP floor. Requires PROXY_URL. All
+        # three sources are per-IP throttled (verified empirically).
         rate_limit_profile=os.environ.get("RATE_LIMIT_PROFILE", "default"),
-        # Number of upstream IPs the proxy rotates across. Used to scale the
-        # 'proxy' rate-limit floors. Set to match your VPN/HAProxy upstream
-        # pool size. Default 1 = no multiplier (safe for direct connections).
+        # Number of upstream IPs the proxy exposes. In 'proxy' mode this is the
+        # lane count — set it to EQUAL your VPN/HAProxy pool size. Too high
+        # over-subscribes (two lanes share an IP -> 2x its rate); too low idles
+        # IPs. Default 1 = single lane (safe for direct connections).
         proxy_ip_count=_optional_int("PROXY_IP_COUNT", 1),
         # Per-request HTTP timeouts in seconds. Connect timeout should be
         # short (fail fast on dead hosts); read timeout should be generous
