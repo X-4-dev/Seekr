@@ -23,10 +23,12 @@ Lane model:
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Iterator, Optional
@@ -364,3 +366,69 @@ class BaseClient:
             except ValueError:
                 log.warning("GET %s returned non-JSON body", url)
                 return None
+
+
+# ---------------------------------------------------------------------------
+# Proxy lane self-check
+# ---------------------------------------------------------------------------
+
+
+def _parse_exit_ip(text: str) -> Optional[str]:
+    """Pull an IP out of an echo endpoint body — JSON ({"ip":...}/{"origin":...})
+    or plain text (first line)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+        if isinstance(data, str):
+            return data.strip()
+        if isinstance(data, dict):
+            for key in ("ip", "origin", "address", "query"):
+                if data.get(key):
+                    return str(data[key]).strip()
+    except (ValueError, TypeError):
+        pass
+    return text.splitlines()[0].strip()
+
+
+def probe_exit_ips(
+    proxy_url: str,
+    count: int,
+    *,
+    echo_url: str,
+    timeout: float = 10.0,
+) -> list[Optional[str]]:
+    """Open `count` simultaneous connections through `proxy_url` and return
+    each one's reported exit IP (None on failure).
+
+    Verifies a connection-bound sticky proxy actually exposes `count` distinct
+    exit IPs at once, before per-lane throttling trusts that it does. Fully
+    self-contained — fresh sessions with their own pools, never touches the
+    source clients — and never raises.
+    """
+    count = max(1, count)
+    barrier = threading.Barrier(count)
+    results: list[Optional[str]] = [None] * count
+
+    def _worker(i: int) -> None:
+        session = requests.Session()
+        session.proxies = {"http": proxy_url, "https": proxy_url}
+        try:
+            # Align the connection opens so the proxy must hand out `count`
+            # backends concurrently rather than reuse one.
+            try:
+                barrier.wait(timeout=timeout)
+            except threading.BrokenBarrierError:
+                pass
+            resp = session.get(echo_url, timeout=(timeout, timeout))
+            if resp.status_code == 200:
+                results[i] = _parse_exit_ip(resp.text)
+        except requests.RequestException:
+            pass
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=count, thread_name_prefix="ipprobe") as ex:
+        list(ex.map(_worker, range(count)))
+    return results

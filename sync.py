@@ -23,7 +23,7 @@ from typing import Optional
 
 from db import Database
 from matching import normalize_title
-from sources import RemoteAlbum, RemoteTrack
+from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.musicbrainz import MusicBrainzClient
@@ -697,6 +697,46 @@ def fetch_tracks_for_single_album(
 # ---------------------------------------------------------------------------
 
 
+def _verify_proxy_lanes(proxy_url: str, lane_count: int) -> None:
+    """Probe the proxy for simultaneous distinct exit IPs and warn if it
+    exposes fewer than `lane_count`.
+
+    Fewer distinct IPs than lanes means two lanes share one exit IP and each
+    still throttles at the full per-IP floor — so that IP gets hit at >1x its
+    cap (the over-subscription ban vector). Advisory only: it logs and returns,
+    never blocks startup. Gated by PROXY_VERIFY_LANES at the call site.
+    """
+    echo_url = os.environ.get(
+        "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json"
+    )
+    try:
+        results = probe_exit_ips(proxy_url, lane_count, echo_url=echo_url)
+    except Exception:
+        log.warning("proxy lane self-check failed to run", exc_info=True)
+        return
+
+    distinct = {ip for ip in results if ip}
+    if not distinct:
+        log.warning(
+            "proxy lane self-check: could not read any exit IP from %s "
+            "(check PROXY_VERIFY_ECHO_URL / connectivity); skipping",
+            echo_url,
+        )
+    elif len(distinct) < lane_count:
+        log.warning(
+            "proxy lane self-check: %d lanes configured but only %d distinct "
+            "exit IP(s) seen concurrently (%s) — lanes will SHARE IPs and "
+            "exceed per-IP rate limits. Lower PROXY_IP_COUNT to %d or add "
+            "upstreams.",
+            lane_count, len(distinct), ", ".join(sorted(distinct)), len(distinct),
+        )
+    else:
+        log.info(
+            "proxy lane self-check: %d distinct exit IP(s) for %d lanes — OK",
+            len(distinct), lane_count,
+        )
+
+
 def build_sources_from_env() -> SourceRegistry:
     def _optional_float(name: str) -> Optional[float]:
         raw = os.environ.get(name, "").strip()
@@ -718,7 +758,14 @@ def build_sources_from_env() -> SourceRegistry:
             log.warning("ignoring invalid %s=%r, using %d", name, raw, default)
             return default
 
-    return SourceRegistry(
+    def _env_flag(name: str) -> bool:
+        return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+    proxy_url = os.environ.get("PROXY_URL") or None
+    rate_limit_profile = os.environ.get("RATE_LIMIT_PROFILE", "default")
+    proxy_ip_count = _optional_int("PROXY_IP_COUNT", 1)
+
+    registry = SourceRegistry(
         discogs_token=os.environ.get("DISCOGS_TOKEN", ""),
         mb_token=os.environ.get("MB_TOKEN", ""),
         deezer_token=os.environ.get("DEEZER_TOKEN", ""),
@@ -737,20 +784,32 @@ def build_sources_from_env() -> SourceRegistry:
         # Optional outbound HTTP proxy. Applied to all three source clients.
         # Single URL — a connection-bound sticky proxy pins each persistent
         # connection to one exit IP for its lifetime.
-        proxy_url=os.environ.get("PROXY_URL") or None,
+        proxy_url=proxy_url,
         # 'default' = single-IP citizen rates (one lane). 'proxy' = one lane
         # per upstream IP (lane_count = PROXY_IP_COUNT), each lane a persistent
         # connection throttled at the per-IP floor. Requires PROXY_URL. All
         # three sources are per-IP throttled (verified empirically).
-        rate_limit_profile=os.environ.get("RATE_LIMIT_PROFILE", "default"),
+        rate_limit_profile=rate_limit_profile,
         # Number of upstream IPs the proxy exposes. In 'proxy' mode this is the
         # lane count — set it to EQUAL your VPN/HAProxy pool size. Too high
         # over-subscribes (two lanes share an IP -> 2x its rate); too low idles
         # IPs. Default 1 = single lane (safe for direct connections).
-        proxy_ip_count=_optional_int("PROXY_IP_COUNT", 1),
+        proxy_ip_count=proxy_ip_count,
         # Per-request HTTP timeouts in seconds. Connect timeout should be
         # short (fail fast on dead hosts); read timeout should be generous
         # because paginated endpoints can take a long time server-side.
         connect_timeout=_optional_float("HTTP_CONNECT_TIMEOUT"),
         read_timeout=_optional_float("HTTP_READ_TIMEOUT"),
     )
+
+    # Opt-in self-check: confirm the proxy really exposes one distinct exit IP
+    # per lane before per-lane throttling trusts that it does. Advisory — logs
+    # and continues, never blocks startup. Skipped for single-lane configs.
+    if (
+        proxy_url
+        and rate_limit_profile == "proxy"
+        and proxy_ip_count > 1
+        and _env_flag("PROXY_VERIFY_LANES")
+    ):
+        _verify_proxy_lanes(proxy_url, proxy_ip_count)
+    return registry
