@@ -23,7 +23,7 @@ from typing import Optional
 
 from db import Database
 from matching import normalize_title
-from sources import RemoteAlbum, RemoteTrack
+from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.musicbrainz import MusicBrainzClient
@@ -129,6 +129,15 @@ class SourceRegistry:
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
+        if rate_limit_profile == "proxy" and not proxy_url:
+            # Without a proxy, 'proxy' mode's N lanes would all exit the one
+            # real IP at N x its per-IP floor — a ban vector. The clients fall
+            # back to a single lane in this case; warn so the misconfig is
+            # visible rather than silently throttling at 1x.
+            log.warning(
+                "RATE_LIMIT_PROFILE=proxy but PROXY_URL is unset; running "
+                "single-lane. Set PROXY_URL to enable per-IP lanes."
+            )
         client_kwargs = {
             "proxy_url": proxy_url,
             "rate_limit_profile": rate_limit_profile,
@@ -293,42 +302,99 @@ def _fetch_tracks_for_album(
     return None
 
 
+def _fetch_one_album_tracks(
+    sources: SourceRegistry,
+    db: Database,
+    artist: dict,
+    album: dict,
+    deezer_catalog: Optional[dict[str, int]],
+) -> bool:
+    """Fetch and persist tracks for a single album. Returns True if saved.
+
+    Swallows and logs every error so one bad album never aborts the
+    surrounding batch. This matters now that albums are fetched
+    concurrently: an exception escaping here would surface via
+    future.result() and break the result tally for the whole artist.
+    """
+    try:
+        tracks = _fetch_tracks_for_album(
+            sources, db, album, artist, deezer_catalog,
+        )
+        if not tracks:
+            return False
+        db.save_tracks(
+            album["id"],
+            [{
+                "medium_number": t.medium_number,
+                "position": t.position,
+                "title": t.title,
+            } for t in tracks],
+        )
+        return True
+    except Exception:
+        log.exception(
+            "track fetch failed: %s — %s",
+            artist["name"], album["title"],
+        )
+        return False
+
+
 def _fetch_tracks_for_artist(
     sources: SourceRegistry,
     db: Database,
     artist: dict,
     missing: list[dict],
     deezer_catalog: Optional[dict[str, int]],
+    *,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> int:
-    """Fetch tracks for all missing albums of an artist. Returns count fetched."""
-    fetched = 0
-    for album in missing:
-        if album.get("tracks_synced_at"):
-            continue
+    """Fetch tracks for all missing albums of an artist. Returns count fetched.
 
-        try:
-            tracks = _fetch_tracks_for_album(
-                sources, db, album, artist, deezer_catalog,
-            )
-        except Exception:
-            log.exception(
-                "track fetch failed: %s — %s",
-                artist["name"], album["title"],
-            )
-            continue
+    Albums are fetched concurrently rather than one at a time. Track
+    fetching is the proxy-bound bottleneck (one or two rate-limited HTTP
+    round-trips per album), so serial per-album fetching left most of the
+    proxy's IPs idle whenever an artist had many missing albums.
 
-        if tracks:
-            db.save_tracks(
-                album["id"],
-                [{
-                    "medium_number": t.medium_number,
-                    "position": t.position,
-                    "title": t.title,
-                } for t in tracks],
-            )
-            fetched += 1
+    When `executor` is supplied (the bulk-sync path), this artist's albums
+    are submitted into that SHARED pool, so total track-fetch concurrency is
+    bounded globally across all artists — a single prolific artist saturates
+    the proxy instead of trickling its albums out one per rate-limit tick.
+    When it is None (the single-artist API paths), a short-lived local pool
+    bounded by DEFAULT_PARALLEL_ARTISTS is used.
 
-    return fetched
+    Concurrent album fetches are safe: each pool thread gets its own SQLite
+    connection, and the DB write paths (save_tracks, update_album_source_id)
+    serialize on the Database write lock. Oversubscribing threads past the
+    rate-limit ceiling is harmless — the per-source RateLimiter serializes
+    globally, so surplus threads simply queue in acquire().
+    """
+    todo = [a for a in missing if not a.get("tracks_synced_at")]
+    if not todo:
+        return 0
+
+    # One album and no shared pool: run inline — a pool would be pure
+    # overhead for a single fetch.
+    if executor is None and len(todo) == 1:
+        return int(_fetch_one_album_tracks(
+            sources, db, artist, todo[0], deezer_catalog,
+        ))
+
+    def _submit(ex: ThreadPoolExecutor) -> int:
+        futures = [
+            ex.submit(
+                _fetch_one_album_tracks,
+                sources, db, artist, album, deezer_catalog,
+            )
+            for album in todo
+        ]
+        return sum(1 for f in as_completed(futures) if f.result())
+
+    if executor is not None:
+        return _submit(executor)
+
+    workers = _clamp_workers(min(len(todo), DEFAULT_PARALLEL_ARTISTS))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="trk") as ex:
+        return _submit(ex)
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +453,7 @@ def sync_artist(
     artist_id: int,
     *,
     fetch_tracks: bool = True,
+    album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
@@ -460,6 +527,7 @@ def sync_artist(
         missing = db.get_missing_albums_raw(artist_id)
         report.tracks_fetched = _fetch_tracks_for_artist(
             sources, db, refreshed, missing, deezer_catalog,
+            executor=album_executor,
         )
         # Re-check: did we leave any monitored albums without tracks?
         # If so, this sync isn't actually "complete" and we shouldn't
@@ -503,11 +571,23 @@ def sync_all_artists(
         than `now - skip_synced_within`. Artists with no synced_at
         (never synced) always pass this filter.
 
-    Each artist's sync is mostly serial against its sources (rate limits),
-    but artists themselves run concurrently. Discogs is the bottleneck and
-    its limit is per-IP (60 req/min): with PROXY_IP_COUNT=N and the 'proxy'
-    rate profile, aggregate throughput scales to ~60N req/min. Set workers
-    equal to N for balanced load across the rotator's IPs.
+    Concurrency has two tiers, both bounded by `max_workers`:
+      - The artist pool runs up to `max_workers` artists' discography pulls
+        concurrently.
+      - A single SHARED album-fetch pool (also `max_workers` threads) handles
+        track fetching for every artist. Routing all artists' album fetches
+        through one pool keeps `max_workers` requests in flight regardless of
+        how albums cluster — a single prolific artist saturates the proxy
+        instead of fetching its albums serially while other IPs idle.
+
+    Each request is still serialized by the per-source RateLimiter, so the
+    aggregate rate never exceeds the configured per-IP floor × PROXY_IP_COUNT
+    (Discogs' 60 req/min per IP → ~60N req/min). Because the limiter caps the
+    true request rate, the album pool can be oversubscribed relative to the
+    IP count to hide per-request latency without risking a rate violation —
+    surplus threads simply block in acquire(). Set `max_workers` above
+    PROXY_IP_COUNT (via MAX_WORKERS) when per-request latency exceeds the
+    per-IP floor, which is the common case behind a proxy.
     """
     artists = db.get_artists()
     total = len(artists)
@@ -555,31 +635,40 @@ def sync_all_artists(
     )
 
     reports: list[SyncReport] = []
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="sync") as ex:
-        futures = {
-            ex.submit(sync_artist, sources, db, a["id"]): a
-            for a in artists
-        }
-        for i, fut in enumerate(as_completed(futures), 1):
-            artist = futures[fut]
-            try:
-                rep = fut.result()
-                reports.append(rep)
-                log.info(
-                    "[%d/%d] %s: %d albums, %d tracks%s",
-                    i, len(artists), rep.artist_name,
-                    rep.albums_synced, rep.tracks_fetched,
-                    f", errors: {len(rep.errors)}" if rep.errors else "",
-                )
-            except Exception:
-                log.exception(
-                    "[%d/%d] sync failed: %s",
-                    i, len(artists), artist["name"],
-                )
-                reports.append(SyncReport(
-                    artist_name=artist["name"],
-                    errors=["unhandled exception"],
-                ))
+    # The shared album pool is created OUTSIDE (and so outlives) the artist
+    # pool: the inner `with` drains every artist task before the album pool
+    # shuts down, guaranteeing no album future is left orphaned. No deadlock
+    # is possible because album tasks never submit back into either pool.
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="trk",
+    ) as album_ex:
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="sync",
+        ) as ex:
+            futures = {
+                ex.submit(sync_artist, sources, db, a["id"], album_executor=album_ex): a
+                for a in artists
+            }
+            for i, fut in enumerate(as_completed(futures), 1):
+                artist = futures[fut]
+                try:
+                    rep = fut.result()
+                    reports.append(rep)
+                    log.info(
+                        "[%d/%d] %s: %d albums, %d tracks%s",
+                        i, len(artists), rep.artist_name,
+                        rep.albums_synced, rep.tracks_fetched,
+                        f", errors: {len(rep.errors)}" if rep.errors else "",
+                    )
+                except Exception:
+                    log.exception(
+                        "[%d/%d] sync failed: %s",
+                        i, len(artists), artist["name"],
+                    )
+                    reports.append(SyncReport(
+                        artist_name=artist["name"],
+                        errors=["unhandled exception"],
+                    ))
 
     return reports
 
@@ -608,6 +697,46 @@ def fetch_tracks_for_single_album(
 # ---------------------------------------------------------------------------
 
 
+def _verify_proxy_lanes(proxy_url: str, lane_count: int) -> None:
+    """Probe the proxy for simultaneous distinct exit IPs and warn if it
+    exposes fewer than `lane_count`.
+
+    Fewer distinct IPs than lanes means two lanes share one exit IP and each
+    still throttles at the full per-IP floor — so that IP gets hit at >1x its
+    cap (the over-subscription ban vector). Advisory only: it logs and returns,
+    never blocks startup. Gated by PROXY_VERIFY_LANES at the call site.
+    """
+    echo_url = os.environ.get(
+        "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json"
+    )
+    try:
+        results = probe_exit_ips(proxy_url, lane_count, echo_url=echo_url)
+    except Exception:
+        log.warning("proxy lane self-check failed to run", exc_info=True)
+        return
+
+    distinct = {ip for ip in results if ip}
+    if not distinct:
+        log.warning(
+            "proxy lane self-check: could not read any exit IP from %s "
+            "(check PROXY_VERIFY_ECHO_URL / connectivity); skipping",
+            echo_url,
+        )
+    elif len(distinct) < lane_count:
+        log.warning(
+            "proxy lane self-check: %d lanes configured but only %d distinct "
+            "exit IP(s) seen concurrently (%s) — lanes will SHARE IPs and "
+            "exceed per-IP rate limits. Lower PROXY_IP_COUNT to %d or add "
+            "upstreams.",
+            lane_count, len(distinct), ", ".join(sorted(distinct)), len(distinct),
+        )
+    else:
+        log.info(
+            "proxy lane self-check: %d distinct exit IP(s) for %d lanes — OK",
+            len(distinct), lane_count,
+        )
+
+
 def build_sources_from_env() -> SourceRegistry:
     def _optional_float(name: str) -> Optional[float]:
         raw = os.environ.get(name, "").strip()
@@ -629,7 +758,14 @@ def build_sources_from_env() -> SourceRegistry:
             log.warning("ignoring invalid %s=%r, using %d", name, raw, default)
             return default
 
-    return SourceRegistry(
+    def _env_flag(name: str) -> bool:
+        return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+    proxy_url = os.environ.get("PROXY_URL") or None
+    rate_limit_profile = os.environ.get("RATE_LIMIT_PROFILE", "default")
+    proxy_ip_count = _optional_int("PROXY_IP_COUNT", 1)
+
+    registry = SourceRegistry(
         discogs_token=os.environ.get("DISCOGS_TOKEN", ""),
         mb_token=os.environ.get("MB_TOKEN", ""),
         deezer_token=os.environ.get("DEEZER_TOKEN", ""),
@@ -646,20 +782,34 @@ def build_sources_from_env() -> SourceRegistry:
             "discogs,musicbrainz,deezer",
         ),
         # Optional outbound HTTP proxy. Applied to all three source clients.
-        # Single URL — the upstream rotator is expected to handle IP cycling.
-        proxy_url=os.environ.get("PROXY_URL") or None,
-        # 'default' = single-IP citizen rates; 'proxy' = per-IP floor divided
-        # by PROXY_IP_COUNT so aggregate throughput across the rotator's IPs
-        # stays at one request per per-IP-floor per IP. All three sources
-        # are per-IP throttled (verified empirically).
-        rate_limit_profile=os.environ.get("RATE_LIMIT_PROFILE", "default"),
-        # Number of upstream IPs the proxy rotates across. Used to scale the
-        # 'proxy' rate-limit floors. Set to match your VPN/HAProxy upstream
-        # pool size. Default 1 = no multiplier (safe for direct connections).
-        proxy_ip_count=_optional_int("PROXY_IP_COUNT", 1),
+        # Single URL — a connection-bound sticky proxy pins each persistent
+        # connection to one exit IP for its lifetime.
+        proxy_url=proxy_url,
+        # 'default' = single-IP citizen rates (one lane). 'proxy' = one lane
+        # per upstream IP (lane_count = PROXY_IP_COUNT), each lane a persistent
+        # connection throttled at the per-IP floor. Requires PROXY_URL. All
+        # three sources are per-IP throttled (verified empirically).
+        rate_limit_profile=rate_limit_profile,
+        # Number of upstream IPs the proxy exposes. In 'proxy' mode this is the
+        # lane count — set it to EQUAL your VPN/HAProxy pool size. Too high
+        # over-subscribes (two lanes share an IP -> 2x its rate); too low idles
+        # IPs. Default 1 = single lane (safe for direct connections).
+        proxy_ip_count=proxy_ip_count,
         # Per-request HTTP timeouts in seconds. Connect timeout should be
         # short (fail fast on dead hosts); read timeout should be generous
         # because paginated endpoints can take a long time server-side.
         connect_timeout=_optional_float("HTTP_CONNECT_TIMEOUT"),
         read_timeout=_optional_float("HTTP_READ_TIMEOUT"),
     )
+
+    # Opt-in self-check: confirm the proxy really exposes one distinct exit IP
+    # per lane before per-lane throttling trusts that it does. Advisory — logs
+    # and continues, never blocks startup. Skipped for single-lane configs.
+    if (
+        proxy_url
+        and rate_limit_profile == "proxy"
+        and proxy_ip_count > 1
+        and _env_flag("PROXY_VERIFY_LANES")
+    ):
+        _verify_proxy_lanes(proxy_url, proxy_ip_count)
+    return registry

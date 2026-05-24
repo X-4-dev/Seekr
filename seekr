@@ -125,7 +125,7 @@ from urllib3.util.retry import Retry
 # Configuration
 # ---------------------------------------------------------------------------
 
-BASE_URL = os.environ.get("SEEKR_URL", "http://localhost:8000").rstrip("/")
+BASE_URL = os.environ.get("SEEKR_URL", "http://100.64.10.10:8001").rstrip("/")
 API_KEY = os.environ.get("SEEKR_API_KEY", "")
 MUSIC_ROOT = os.environ.get("SEEKR_MUSIC_ROOT", "")
 
@@ -352,7 +352,14 @@ class SeekrClient:
     def close(self) -> None:
         self.session.close()
 
-    def _request(self, method: str, path: str, **kwargs) -> Any:
+    def _request(
+        self, method: str, path: str,
+        *, tolerate: tuple[int, ...] = (), **kwargs,
+    ) -> Any:
+        """`tolerate` lists status codes the caller expects and handles
+        itself (e.g. 404 on a source-probe lookup that legitimately misses
+        on the wrong service). Tolerated statuses still return _RequestFailed,
+        but log at DEBUG instead of ERROR so they don't masquerade as failures."""
         url = f"{self.base_url}{path}"
         try:
             resp = self.session.request(method, url, timeout=self.timeout, **kwargs)
@@ -372,7 +379,8 @@ class SeekrClient:
                     parsed_body = None
             except Exception:
                 detail = resp.text[:300]
-            log.error("%s %s -> %s: %s", method, path, resp.status_code, detail)
+            level = logging.DEBUG if resp.status_code in tolerate else logging.ERROR
+            log.log(level, "%s %s -> %s: %s", method, path, resp.status_code, detail)
             return _RequestFailed(
                 status_code=resp.status_code,
                 detail=str(detail),
@@ -387,8 +395,8 @@ class SeekrClient:
             log.error("%s %s returned non-JSON body", method, path)
             return _RequestFailed(status_code=resp.status_code, detail="non-JSON response")
 
-    def get(self, path: str, **params):
-        return self._request("GET", path, params=params or None)
+    def get(self, path: str, *, tolerate: tuple[int, ...] = (), **params):
+        return self._request("GET", path, params=params or None, tolerate=tolerate)
 
     def post(self, path: str, payload: Optional[dict] = None):
         return self._request("POST", path, json=payload)
@@ -555,8 +563,12 @@ def search_artist(c: SeekrClient, name: str) -> Any:
 
 
 def _fetch_source_artist(c: SeekrClient, path: str) -> Any:
-    """200 -> dict, 404 -> None, anything else -> _RequestFailed."""
-    res = c.get(path)
+    """200 -> dict, 404 -> None, anything else -> _RequestFailed.
+
+    404 is expected here: numeric ids are probed against BOTH Discogs and
+    Deezer to discover which service owns the id, so a miss on the wrong
+    one is normal. Tolerate it so the probe logs at DEBUG, not ERROR."""
+    res = c.get(path, tolerate=(404,))
     if request_failed(res):
         if res.status_code == 404:
             return None
@@ -1121,6 +1133,24 @@ _UUID_RE = re.compile(
 # attached albums.
 _VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
 
+# Folder names that denote a compilation / various-artists bucket rather than a
+# real artist. The _VA_MB_UUIDS set above skips these when they carry the VA
+# *tag*; this set is the by-name equivalent for the Discogs name-search
+# fallback. Without it, an untagged (or VA-tagged) folder like "Compilations"
+# burns one rate-limited search per album and at best resolves to a junk
+# artist row. Compared via artist_lookup_key, so case/whitespace/Unicode
+# variants all match. Extend as needed for other bucket folder names.
+_SKIP_ARTIST_NAMES = frozenset(
+    artist_lookup_key(n) for n in (
+        "Various Artists",
+        "Various",
+        "VA",
+        "#Compilations",
+        "Compilations",
+        "Compilation",
+    )
+)
+
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
 
@@ -1251,6 +1281,40 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
         return False
     nfc = lambda s: unicodedata.normalize("NFC", s).casefold().strip()
     return nfc(api_name) == nfc(dir_name)
+
+
+# Separators that join multiple artists in a collection directory name,
+# e.g. "$uicideboy$, Germ", "Jay-Z & Kanye West", "Future feat. Drake".
+# Two classes: punctuation (optional surrounding whitespace) and word
+# markers (which MUST be whitespace-delimited so they can't match inside a
+# name like "Defeated"). Deliberately conservative: '/' is excluded (it
+# appears in names like "AC/DC"), as are "and"/"with"/"x" (too common
+# inside real artist names).
+_COLLAB_SEP_RE = re.compile(
+    r"\s*[,;&×]\s*"
+    r"|\s+(?:feat|ft|featuring|vs)\.?\s+",
+    re.IGNORECASE,
+)
+
+
+def _name_matches_credit(api_name: str, dir_name: str) -> bool:
+    """Like _name_matches, but tolerant of multi-artist (collaboration)
+    directory names.
+
+    A numeric (Deezer/Discogs) artist-id tag identifies ONE contributor,
+    but the directory for a collaboration is named for the whole credit —
+    e.g. "$uicideboy$, Germ". Disambiguating that id by exact-matching the
+    resolved artist name against the full directory name then fails, and a
+    correct, explicit id gets rejected (tag_resolve_name_mismatch). So when
+    the directory name parses into multiple credited artists, also match
+    against any single component.
+    """
+    if _name_matches(api_name, dir_name):
+        return True
+    parts = [p for p in _COLLAB_SEP_RE.split(dir_name) if p.strip()]
+    if len(parts) <= 1:
+        return False
+    return any(_name_matches(api_name, p) for p in parts)
 
 
 @dataclass(slots=True)
@@ -1594,11 +1658,11 @@ def _resolve_tag_id(
 
         deezer_ok = (
             not request_failed(deezer_body) and deezer_body is not None
-            and _name_matches(deezer_body.get("name", ""), dir_name)
+            and _name_matches_credit(deezer_body.get("name", ""), dir_name)
         )
         discogs_ok = (
             not request_failed(discogs_body) and discogs_body is not None
-            and _name_matches(discogs_body.get("name", ""), dir_name)
+            and _name_matches_credit(discogs_body.get("name", ""), dir_name)
         )
 
         if deezer_ok and not discogs_ok:
@@ -1713,6 +1777,14 @@ def _resolve_from_name(
     ctx: _CollectionCtx, dir_name: str,
 ) -> Optional[ResolvedArtist]:
     """Fall back to Discogs name search when no tag-based ID resolved."""
+    # Compilation / various-artists bucket folders aren't real artists.
+    # Skip the name search outright — it only wastes a rate-limited Discogs
+    # call and, at best, resolves to a junk artist row. Mirrors the
+    # _VA_MB_UUIDS tag skip in _resolve_tag_id, but keyed on the folder name.
+    if artist_lookup_key(dir_name) in _SKIP_ARTIST_NAMES:
+        _bump(ctx, "albums_skipped_compilation_name")
+        log.debug("skipping name-search fallback for bucket folder: %s", dir_name)
+        return None
     log.info("falling back to Discogs name search: %s", dir_name)
     match = search_artist(ctx.client, dir_name)
     if request_failed(match):
@@ -2098,6 +2170,7 @@ def _run_import_collection(
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,
                 "albums_skipped_various_artists": 0,
+                "albums_skipped_compilation_name": 0,
                 "albums_marked_owned": 0,
                 "albums_already_owned": 0,
                 "albums_not_matched": 0,
@@ -2162,11 +2235,54 @@ def _run_import_collection(
         c.close()
 
 
+# import-collection's client-side concurrency. Unlike the server /sync
+# endpoint (which derives its worker count in sync.py:_default_parallel_artists),
+# this importer ran at a fixed 2 regardless of the proxy pool size. The work is
+# I/O-latency-bound — each artist is a serial chain of proxied upstream calls —
+# so matching workers to the rotator's IP count keeps every IP busy instead of
+# leaving most idle. The env resolution order mirrors the server's so a single
+# PROXY_IP_COUNT flip scales both the importer and /sync together.
+DEFAULT_IMPORT_WORKERS = 2
+MAX_IMPORT_WORKERS = 64
+
+
+def _clamp_import_workers(n: int) -> int:
+    return max(1, min(n, MAX_IMPORT_WORKERS))
+
+
+def _default_import_workers() -> int:
+    """Resolve the default --workers value from the environment.
+
+    Order: MAX_WORKERS, then PROXY_IP_COUNT, then DEFAULT_IMPORT_WORKERS
+    (the conservative single-IP floor). Mirrors sync.py:_default_parallel_artists
+    so the same env var scales the importer and /sync. Clamped to
+    [1, MAX_IMPORT_WORKERS]; an invalid value is warned about and skipped.
+    """
+    raw = os.environ.get("MAX_WORKERS", "").strip()
+    if raw:
+        try:
+            return _clamp_import_workers(int(raw))
+        except ValueError:
+            log.warning("ignoring invalid MAX_WORKERS=%r", raw)
+    ip_raw = os.environ.get("PROXY_IP_COUNT", "").strip()
+    if ip_raw:
+        try:
+            return _clamp_import_workers(int(ip_raw))
+        except ValueError:
+            log.warning("ignoring invalid PROXY_IP_COUNT=%r", ip_raw)
+    return DEFAULT_IMPORT_WORKERS
+
+
 def cmd_import_collection(args: list[str]) -> None:
     p = argparse.ArgumentParser(prog="seekr import-collection")
     p.add_argument("music_root")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--workers", type=int, default=2)
+    p.add_argument(
+        "--workers", type=int, default=None,
+        help="client-side concurrency. Default: MAX_WORKERS, else "
+             f"PROXY_IP_COUNT, else {DEFAULT_IMPORT_WORKERS} "
+             f"(clamped to 1-{MAX_IMPORT_WORKERS}).",
+    )
     p.add_argument("--monitor-mode", default="none",
                    choices=["none", "all", "selected"])
     p.add_argument("--rebuild-cache", action="store_true",
@@ -2182,6 +2298,12 @@ def cmd_import_collection(args: list[str]) -> None:
 
     _setup_logging(verbose=ns.verbose)
 
+    workers = (
+        _clamp_import_workers(ns.workers)
+        if ns.workers is not None
+        else _default_import_workers()
+    )
+
     root = Path(ns.music_root).expanduser().resolve()
     if not root.exists() or not root.is_dir():
         error(f"invalid music root: {root}")
@@ -2193,7 +2315,7 @@ def cmd_import_collection(args: list[str]) -> None:
     sys.exit(_run_import_collection(
         root,
         dry_run=ns.dry_run,
-        workers=max(1, min(ns.workers, 64)),
+        workers=workers,
         monitor_mode=ns.monitor_mode,
         rebuild_cache=ns.rebuild_cache,
         summary_file=summary_file,

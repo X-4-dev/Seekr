@@ -21,27 +21,33 @@ log = logging.getLogger(__name__)
 API_BASE = "https://api.discogs.com"
 SOURCE_NAME = "discogs"
 
+
+class DiscogsError(RuntimeError):
+    """Raised when a Discogs call that should have data fails at the
+    transport layer. Mirrors MusicBrainzError: lets sync_artist tell
+    'request failed' apart from 'artist legitimately has no master
+    releases' — the latter is a 200 OK with an empty list and must NOT
+    raise. sync.py catches this and refuses to stamp synced_at, so the
+    artist is retried rather than recorded as fully synced with a
+    truncated discography."""
+
 # Per-IP floor: Discogs throttles 60 req/min PER SOURCE IP (verified
 # empirically by the rate-limit probe — earlier comments here claimed the
 # limit was per-token, which is wrong). One request per second per IP.
 _DISCOGS_PER_IP_FLOOR = 1.0
 
-# Rate limiter profiles. 'default' = single-IP citizen mode; 'proxy' = floor
-# scaled by the number of upstream IPs the proxy rotates across, so the
-# aggregate rate stays at ~(1 / per-IP-floor) per IP. The 'proxy' floor is
-# computed at construction time from proxy_ip_count, so changing the IP
-# count is a single env-var flip.
+# Rate limiter profiles. 'default' = single-IP citizen mode (one lane).
+# 'proxy' = one lane per upstream IP (lane_count = PROXY_IP_COUNT), each lane a
+# persistent connection throttled at the per-IP floor. Because a lane pins to
+# one exit IP behind a connection-bound sticky proxy, per-lane throttling caps
+# each IP directly — no division by IP count, and the aggregate is naturally
+# (1 / per-IP-floor) * IP count.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=5.0, headroom=10)
 
-
-def _proxy_profile(ip_count: int) -> dict:
-    # Cap at 1 so callers can pass any value without an outer guard.
-    n = max(ip_count, 1)
-    return dict(
-        min_sleep=_DISCOGS_PER_IP_FLOOR / n,
-        max_sleep=5.0 / n,
-        headroom=10,
-    )
+# Per-lane = per-IP: one lane owns one IP, so it runs at the raw per-IP floor.
+_RATE_PROFILE_PER_LANE = dict(
+    min_sleep=_DISCOGS_PER_IP_FLOOR, max_sleep=5.0, headroom=10,
+)
 
 
 class DiscogsClient(BaseClient):
@@ -56,22 +62,24 @@ class DiscogsClient(BaseClient):
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
-        if rate_limit_profile == "proxy":
-            cfg = _proxy_profile(proxy_ip_count)
-        else:
-            cfg = _RATE_PROFILE_DEFAULT
+        proxied = bool(proxy_url) and rate_limit_profile == "proxy"
+        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+        lane_count = max(1, proxy_ip_count) if proxied else 1
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": lane_count,
             "proxy_url": proxy_url,
+            # Applied to every lane's session by BaseClient.
+            "default_headers": (
+                {"Authorization": f"Discogs token={token}"} if token else None
+            ),
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
-        if token:
-            self.session.headers["Authorization"] = f"Discogs token={token}"
 
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         url = path if path.startswith("http") else f"{API_BASE}{path}"
@@ -152,6 +160,12 @@ class DiscogsClient(BaseClient):
 
         master_id is returned separately because it's needed later for
         track fetching but isn't part of the canonical RemoteAlbum shape.
+
+        Raises DiscogsError on HTTP/transport failure (including a failure
+        partway through pagination) so a dropped request can't silently
+        truncate the discography and let sync_artist stamp synced_at. A
+        legitimate 200-OK with no master releases yields nothing without
+        raising. (Mirrors MusicBrainz.list_albums.)
         """
         page = 1
         while True:
@@ -164,8 +178,11 @@ class DiscogsClient(BaseClient):
                     "page": page,
                 },
             )
-            if not data:
-                return
+            if data is None:
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases request failed "
+                    f"at page={page}"
+                )
 
             for item in data.get("releases", []):
                 if item.get("role") not in (None, "Main"):

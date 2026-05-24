@@ -32,18 +32,13 @@ _TYPE_MAP = {
 # avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
 _DEEZER_PER_IP_FLOOR = 0.1
 
-# Rate limiter profiles. Default = single-IP citizen mode. Proxy = floor
-# scaled by IP count so aggregate-across-IPs respects the per-IP cap.
+# Rate limiter profiles. 'default' = single-IP citizen mode (one lane, a
+# conservative 0.2s). 'proxy' = one lane per upstream IP (lane_count =
+# PROXY_IP_COUNT), each lane a persistent connection throttled at the per-IP
+# floor (0.1s). A lane pins to one exit IP behind a connection-bound sticky
+# proxy, so there is no division by IP count.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=0.2, max_sleep=1.0, headroom=0)
-
-
-def _proxy_profile(ip_count: int) -> dict:
-    n = max(ip_count, 1)
-    return dict(
-        min_sleep=_DEEZER_PER_IP_FLOOR / n,
-        max_sleep=1.0 / n,
-        headroom=0,
-    )
+_RATE_PROFILE_PER_LANE = dict(min_sleep=_DEEZER_PER_IP_FLOOR, max_sleep=1.0, headroom=0)
 
 
 class DeezerClient(BaseClient):
@@ -58,13 +53,13 @@ class DeezerClient(BaseClient):
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
-        if rate_limit_profile == "proxy":
-            cfg = _proxy_profile(proxy_ip_count)
-        else:
-            cfg = _RATE_PROFILE_DEFAULT
+        proxied = bool(proxy_url) and rate_limit_profile == "proxy"
+        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+        lane_count = max(1, proxy_ip_count) if proxied else 1
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": lane_count,
             "proxy_url": proxy_url,
         }
         if connect_timeout is not None:
@@ -88,20 +83,55 @@ class DeezerClient(BaseClient):
     # ------------------------------------------------------------------
 
     def resolve_artist(self, name: str) -> Optional[int]:
+        """Resolve an artist name to a Deezer artist id.
+
+        Matching uses normalize_title (the same accent/ligature/punctuation
+        folding the rest of the codebase uses) rather than a raw .lower()
+        compare, so curly vs straight quotes, en-dash vs hyphen, and accent
+        differences between our tags and Deezer's catalog still match
+        (e.g. "Rag'n'Bone Man", "Bachman–Turner Overdrive", "Aoife O'Donovan").
+
+        Among same-name candidates, prefer the one with the largest catalog:
+        Deezer often carries a populated canonical artist plus thin duplicate
+        / tribute / karaoke pages under an identical display name (e.g. a
+        real "Cat Stevens" alongside an empty one). The old code returned
+        whichever appeared first, which silently anchored artists to a page
+        with no discography — they then synced zero albums and never got a
+        deezer_album_id on any row.
+        """
         data = self.get(
             "/search/artist",
-            params={"q": name, "limit": 5},
+            params={"q": name, "limit": 10},
         ) or {}
 
         results = data.get("data") or []
         if not results:
             return None
 
-        lowered = name.lower()
-        for r in results:
-            if (r.get("name") or "").lower() == lowered:
-                return r.get("id")
-        return results[0].get("id")
+        def _catalog_size(r: dict) -> tuple[int, int]:
+            return (r.get("nb_album") or 0, r.get("nb_fan") or 0)
+
+        target = normalize_title(name)
+        exact = [
+            r for r in results
+            if normalize_title(r.get("name") or "") == target
+        ]
+        if exact:
+            return max(exact, key=_catalog_size).get("id")
+
+        # No normalized name match — accents/punctuation Deezer spells
+        # differently, or a non-Latin name vs a romanized catalog entry
+        # ("かめりあ" -> "Camellia"). The top hit is a guess either way, so
+        # bias it toward a result with a real discography rather than an
+        # empty topic page, and log it so these picks are auditable instead
+        # of silently wrong.
+        best = max(results, key=_catalog_size)
+        log.warning(
+            "Deezer resolve_artist: no normalized name match for %r; "
+            "best-effort pick %r (id=%s, nb_album=%s)",
+            name, best.get("name"), best.get("id"), best.get("nb_album"),
+        )
+        return best.get("id")
 
     # ------------------------------------------------------------------
     # Album listing (with catalog capture)

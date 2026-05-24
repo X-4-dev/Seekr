@@ -7,11 +7,15 @@ Once loaded, the helpers are plain Python and testable like any module."""
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import sys
+import threading
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -187,6 +191,83 @@ class DefaultSummaryPathTest(unittest.TestCase):
                 os.environ.update(monkeypatched)
 
 
+class DefaultImportWorkersTest(unittest.TestCase):
+    """import-collection's --workers default tracks the proxy pool the same
+    way sync.py:_default_parallel_artists does for /sync: MAX_WORKERS, then
+    PROXY_IP_COUNT, then the conservative constant floor."""
+
+    def _resolve(self, **env):
+        # Empty string reads as unset to the resolver (it .strip()s and
+        # checks truthiness), so default both keys to "" unless overridden.
+        full = {"MAX_WORKERS": "", "PROXY_IP_COUNT": ""}
+        full.update(env)
+        with patch.dict(os.environ, full, clear=False):
+            return cli._default_import_workers()
+
+    def test_falls_back_to_constant_when_unset(self):
+        self.assertEqual(self._resolve(), cli.DEFAULT_IMPORT_WORKERS)
+
+    def test_tracks_proxy_ip_count(self):
+        self.assertEqual(self._resolve(PROXY_IP_COUNT="6"), 6)
+
+    def test_max_workers_takes_precedence(self):
+        self.assertEqual(self._resolve(MAX_WORKERS="10", PROXY_IP_COUNT="6"), 10)
+
+    def test_clamped_to_max(self):
+        self.assertEqual(
+            self._resolve(PROXY_IP_COUNT="999"), cli.MAX_IMPORT_WORKERS,
+        )
+
+    def test_clamped_to_floor_of_one(self):
+        self.assertEqual(self._resolve(MAX_WORKERS="0"), 1)
+
+    def test_invalid_max_workers_falls_through_to_ip_count(self):
+        self.assertEqual(
+            self._resolve(MAX_WORKERS="abc", PROXY_IP_COUNT="6"), 6,
+        )
+
+    def test_invalid_values_fall_back_to_constant(self):
+        self.assertEqual(
+            self._resolve(MAX_WORKERS="abc", PROXY_IP_COUNT="xyz"),
+            cli.DEFAULT_IMPORT_WORKERS,
+        )
+
+
+class ResolveFromNameSkipTest(unittest.TestCase):
+    """Compilation / various-artists bucket folders skip the Discogs
+    name-search fallback (the by-name analog of the _VA_MB_UUIDS tag skip),
+    so an untagged bucket folder doesn't burn a rate-limited search per album."""
+
+    @staticmethod
+    def _ctx():
+        return SimpleNamespace(stats={}, stats_lock=threading.Lock(), client=None)
+
+    def test_skips_known_bucket_names(self):
+        # Spans the configured set plus case/whitespace variants to prove
+        # the artist_lookup_key normalization is doing the matching.
+        for name in ("Compilations", "compilations", "  Various Artists ",
+                     "VA", "Various", "Compilation"):
+            with self.subTest(name=name):
+                ctx = self._ctx()
+                with patch.object(cli, "search_artist") as m:
+                    self.assertIsNone(cli._resolve_from_name(ctx, name))
+                m.assert_not_called()
+                self.assertEqual(
+                    ctx.stats.get("albums_skipped_compilation_name"), 1,
+                )
+
+    def test_real_artist_reaches_search(self):
+        ctx = self._ctx()
+        with patch.object(
+            cli, "search_artist",
+            return_value={"discogs_id": 1, "name": "Radiohead", "thumb": None},
+        ) as m:
+            result = cli._resolve_from_name(ctx, "Radiohead")
+        m.assert_called_once()
+        self.assertEqual(result.discogs_id, 1)
+        self.assertEqual(ctx.stats.get("albums_skipped_compilation_name"), None)
+
+
 class ParsePlaylistArgDuplicationTest(unittest.TestCase):
     """The CLI ships its own copy of parse_playlist_arg (the comment in
     the source acknowledges this). Verify the CLI copy stays in sync
@@ -203,6 +284,254 @@ class ParsePlaylistArgDuplicationTest(unittest.TestCase):
         ):
             with self.subTest(arg=arg):
                 self.assertEqual(cli.parse_playlist_arg(arg), server_parse(arg))
+
+
+class NameMatchesTest(unittest.TestCase):
+    def test_exact_case_insensitive(self):
+        self.assertTrue(cli._name_matches("$uicideboy$", "$UICIDEBOY$"))
+
+    def test_unicode_nfc_normalised(self):
+        # NFC-composed vs decomposed "é" must compare equal.
+        self.assertTrue(cli._name_matches("Beyoncé", "Beyoncé"))
+
+    def test_empty_is_false(self):
+        self.assertFalse(cli._name_matches("", "x"))
+        self.assertFalse(cli._name_matches("x", ""))
+
+    def test_distinct_names(self):
+        self.assertFalse(cli._name_matches("$uicideboy$", "$uicideboy$, Germ"))
+
+
+class NameMatchesCreditTest(unittest.TestCase):
+    """Regression guard for the collaboration-folder resolution bug: a
+    numeric (Deezer/Discogs) artist-id tag identifies one contributor, but
+    the directory is named for the whole credit, so exact-matching the
+    resolved name against the full folder name wrongly rejected a correct
+    id (tag_resolve_name_mismatch) — sending the album to a name-search
+    fallback that found the wrong artist or none."""
+
+    def test_comma_collaboration_component_matches(self):
+        # The reported case: $uicideboy$ × Germ EP.
+        self.assertTrue(
+            cli._name_matches_credit("$uicideboy$", "$uicideboy$, Germ")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Germ", "$uicideboy$, Germ")
+        )
+
+    def test_ampersand_and_feat_separators(self):
+        self.assertTrue(
+            cli._name_matches_credit("Jay-Z", "Jay-Z & Kanye West")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Drake", "Future feat. Drake")
+        )
+        self.assertTrue(
+            cli._name_matches_credit("Future", "Future ft. Drake")
+        )
+
+    def test_full_name_still_matches(self):
+        # Falls through to the plain exact match when there's no split.
+        self.assertTrue(cli._name_matches_credit("Portishead", "Portishead"))
+
+    def test_slash_not_split(self):
+        # '/' is intentionally NOT a separator: "AC/DC" is one artist, so a
+        # resolved "AC" must NOT satisfy a folder named "AC/DC".
+        self.assertFalse(cli._name_matches_credit("AC", "AC/DC"))
+
+    def test_non_component_name_rejected(self):
+        # A name that's neither the whole credit nor a component stays a miss.
+        self.assertFalse(
+            cli._name_matches_credit("Some Other Artist", "$uicideboy$, Germ")
+        )
+
+
+def _ctx():
+    """Minimal _CollectionCtx stand-in for the resolver helpers: they only
+    touch .client (patched away) and the stats counter via _bump."""
+    return SimpleNamespace(client=None, stats={}, stats_lock=threading.Lock())
+
+
+class ResolveTagIdTest(unittest.TestCase):
+    """The both-APIs disambiguation for numeric artist-id tags.
+
+    beets writes a non-MB source's id into TXXX:MusicBrainz Album Artist Id,
+    and a bare integer is ambiguous: it could be a Deezer artist id OR a
+    Discogs artist id (the same integer can be valid on both). _resolve_tag_id
+    must probe BOTH and disambiguate by name; if neither matches it must
+    decline rather than guess. This matrix was previously untested."""
+
+    def _resolve(self, tag_id, dir_name, *, deezer=None, discogs=None):
+        ctx = _ctx()
+        with patch.object(cli, "fetch_deezer_artist", return_value=deezer), \
+             patch.object(cli, "fetch_discogs_artist", return_value=discogs):
+            result = cli._resolve_tag_id(ctx, tag_id, dir_name)
+        return result, ctx
+
+    def test_deezer_only(self):
+        r, _ = self._resolve(
+            "10159994", "$uicideboy$",
+            deezer={"name": "$uicideboy$"}, discogs=None,
+        )
+        self.assertEqual(r.source, "deezer")
+        self.assertEqual(r.deezer_id, 10159994)
+        self.assertIsNone(r.discogs_id)
+
+    def test_discogs_only(self):
+        r, _ = self._resolve(
+            "555", "Some Band",
+            deezer=None, discogs={"name": "Some Band"},
+        )
+        self.assertEqual(r.source, "discogs")
+        self.assertEqual(r.discogs_id, 555)
+        self.assertIsNone(r.deezer_id)
+
+    def test_both_match_prefers_discogs(self):
+        # Same integer is a valid artist on both services and both names
+        # match — prefer Discogs, but keep the Deezer id as a cross-ref.
+        r, _ = self._resolve(
+            "777", "Collision",
+            deezer={"name": "Collision"}, discogs={"name": "Collision"},
+        )
+        self.assertEqual(r.source, "discogs")
+        self.assertEqual(r.discogs_id, 777)
+        self.assertEqual(r.deezer_id, 777)
+
+    def test_neither_name_matches_declines(self):
+        r, ctx = self._resolve(
+            "888", "Wanted Name",
+            deezer={"name": "Wrong A"}, discogs={"name": "Wrong B"},
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("tag_resolve_name_mismatch"), 1)
+
+    def test_both_not_found_declines(self):
+        r, _ = self._resolve("999", "Nobody", deezer=None, discogs=None)
+        self.assertIsNone(r)
+
+    def test_collaboration_folder_resolves_via_component(self):
+        # Integration of the _name_matches_credit fix: the Deezer name is one
+        # contributor of a multi-artist folder. Must resolve, not decline.
+        r, _ = self._resolve(
+            "10159994", "$uicideboy$, Germ",
+            deezer={"name": "$uicideboy$"}, discogs=None,
+        )
+        self.assertEqual(r.source, "deezer")
+        self.assertEqual(r.deezer_id, 10159994)
+
+    def test_uuid_takes_mb_path_without_probing_numeric_apis(self):
+        uuid = "ef326b3d-61f0-4379-aca0-21237d696d63"
+        ctx = _ctx()
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "$uicideboy$"}) as mb, \
+             patch.object(cli, "fetch_deezer_artist") as dz, \
+             patch.object(cli, "fetch_discogs_artist") as dg:
+            r = cli._resolve_tag_id(ctx, uuid, "$uicideboy$")
+        self.assertEqual(r.source, "musicbrainz")
+        self.assertEqual(r.mb_id, uuid)
+        mb.assert_called_once()
+        dz.assert_not_called()
+        dg.assert_not_called()
+
+
+class ResolveAlbumTagIdTest(unittest.TestCase):
+    """Same both-APIs disambiguation for numeric album-id tags, keyed on the
+    album title instead of the artist name. Discogs releases resolve to their
+    master; a standalone Discogs release (no master) declines because seekr
+    only stores masters."""
+
+    def _resolve(self, tag_id, album_title, *, deezer=None, discogs=None):
+        ctx = _ctx()
+        with patch.object(cli, "fetch_deezer_album", return_value=deezer), \
+             patch.object(cli, "fetch_discogs_release", return_value=discogs):
+            result = cli._resolve_album_tag_id(ctx, tag_id, album_title)
+        return result, ctx
+
+    def test_deezer_album(self):
+        r, _ = self._resolve(
+            "381580037", "DIRTIESTNASTIEST$UICIDE",
+            deezer={"id": 381580037, "title": "DIRTIESTNASTIEST$UICIDE"},
+            discogs=None,
+        )
+        self.assertEqual(r, {"deezer_album_id": 381580037})
+
+    def test_discogs_release_resolves_to_master(self):
+        r, _ = self._resolve(
+            "12345", "The Record",
+            deezer=None,
+            discogs={"id": 12345, "title": "The Record", "master_id": 555},
+        )
+        self.assertEqual(r, {"discogs_master_id": 555})
+
+    def test_discogs_standalone_declines(self):
+        r, ctx = self._resolve(
+            "12345", "The Record",
+            deezer=None,
+            discogs={"id": 12345, "title": "The Record", "master_id": None},
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("album_tag_resolve_discogs_standalone"), 1)
+
+    def test_title_mismatch_declines(self):
+        r, ctx = self._resolve(
+            "12345", "Wanted Title",
+            deezer={"id": 12345, "title": "Different"},
+            discogs=None,
+        )
+        self.assertIsNone(r)
+        self.assertEqual(ctx.stats.get("album_tag_resolve_title_mismatch"), 1)
+
+
+class _FakeResp:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+        self.text = str(body)
+
+    def json(self):
+        return self._body
+
+
+class RequestTolerateLogLevelTest(unittest.TestCase):
+    """A `tolerate`d status code (e.g. 404 on a source-probe lookup that
+    legitimately misses on the wrong service) must still return a
+    _RequestFailed but log at DEBUG, so the dual-API disambiguation probes
+    don't flood the reimport log with ERROR lines that aren't failures."""
+
+    def _client_returning(self, status_code, body):
+        c = cli.SeekrClient("http://test")
+        c.session = SimpleNamespace(
+            request=lambda *a, **k: _FakeResp(status_code, body),
+        )
+        return c
+
+    def _levels_for(self, records, needle):
+        return {r.levelno for r in records if needle in r.getMessage()}
+
+    def test_tolerated_404_logs_debug_not_error(self):
+        c = self._client_returning(404, {"detail": "Artist not found on source"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/sources/discogs/artists/10159994", tolerate=(404,))
+        self.assertTrue(cli.request_failed(res))
+        self.assertEqual(res.status_code, 404)
+        levels = self._levels_for(cm.records, "discogs/artists")
+        self.assertIn(logging.DEBUG, levels)
+        self.assertNotIn(logging.ERROR, levels)
+
+    def test_untolerated_404_still_logs_error(self):
+        c = self._client_returning(404, {"detail": "nope"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/artists/999")
+        self.assertEqual(res.status_code, 404)
+        self.assertIn(logging.ERROR, self._levels_for(cm.records, "/artists/999"))
+
+    def test_tolerate_does_not_cover_other_statuses(self):
+        # A 500 stays an ERROR even when 404 is tolerated.
+        c = self._client_returning(500, {"detail": "boom"})
+        with self.assertLogs(cli.log, level="DEBUG") as cm:
+            res = c.get("/sources/discogs/artists/1", tolerate=(404,))
+        self.assertEqual(res.status_code, 500)
+        self.assertIn(logging.ERROR, self._levels_for(cm.records, "discogs/artists/1"))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 from typing import Iterator, Optional
 
+from matching import normalize_title
+
 from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
 
 log = logging.getLogger(__name__)
@@ -57,18 +59,13 @@ _SECONDARY_MAP = {
 # need to push it.)
 _MB_PER_IP_FLOOR = 1.0
 
-# Rate limiter profiles. Default = single-IP citizen mode. Proxy = floor
-# scaled by IP count so that aggregate-across-IPs respects the per-IP cap.
+# Rate limiter profiles. 'default' = single-IP citizen mode (one lane).
+# 'proxy' = one lane per upstream IP (lane_count = PROXY_IP_COUNT), each lane a
+# persistent connection throttled at the per-IP floor. A lane pins to one exit
+# IP behind a connection-bound sticky proxy, so there is no division by IP
+# count — per-lane throttling caps each IP directly.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
-
-
-def _proxy_profile(ip_count: int) -> dict:
-    n = max(ip_count, 1)
-    return dict(
-        min_sleep=_MB_PER_IP_FLOOR / n,
-        max_sleep=2.0 / n,
-        headroom=0,
-    )
+_RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 
 
 class MusicBrainzClient(BaseClient):
@@ -83,27 +80,35 @@ class MusicBrainzClient(BaseClient):
         connect_timeout: Optional[float] = None,
         read_timeout: Optional[float] = None,
     ):
-        if rate_limit_profile == "proxy":
-            cfg = _proxy_profile(proxy_ip_count)
-        else:
-            cfg = _RATE_PROFILE_DEFAULT
+        proxied = bool(proxy_url) and rate_limit_profile == "proxy"
+        cfg = _RATE_PROFILE_PER_LANE if proxied else _RATE_PROFILE_DEFAULT
+        lane_count = max(1, proxy_ip_count) if proxied else 1
         kwargs = {
             "user_agent": user_agent,
-            "rate_limiter": RateLimiter(**cfg),
+            "rate_limiter_factory": lambda: RateLimiter(**cfg),
+            "lane_count": lane_count,
             "proxy_url": proxy_url,
-            # MB's TLS terminator aggressively closes pooled connections
-            # under load, causing intermittent SSL WRONG_VERSION_NUMBER
-            # errors. Force a fresh handshake each request — at MB's
-            # 1 req/sec rate limit the overhead is negligible.
-            "disable_keepalive": True,
+            # On DIRECT connections, MB's TLS terminator aggressively closes
+            # pooled connections under load, causing intermittent SSL
+            # WRONG_VERSION_NUMBER errors when urllib3 sends on a half-closed
+            # socket — so we force a fresh handshake per request (negligible
+            # at MB's 1 req/sec floor).
+            #
+            # Through a PROXY this backfires: Connection: close means a new
+            # CONNECT tunnel + full TLS handshake on every request, which
+            # multiplies connection-setup load on the rotator and is exactly
+            # when a flaky proxy returns plaintext errors (reproducing the
+            # same WRONG_VERSION_NUMBER) or stalls the handshake (surfacing as
+            # connect-phase timeouts). So keep keepalive only when proxied.
+            "disable_keepalive": proxy_url is None,
+            # Applied to every lane's session by BaseClient.
+            "default_headers": {"Authorization": f"Bearer {token}"} if token else None,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
         if read_timeout is not None:
             kwargs["read_timeout"] = read_timeout
         super().__init__(**kwargs)
-        if token:
-            self.session.headers["Authorization"] = f"Bearer {token}"
 
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         merged = {"fmt": "json"}
@@ -117,20 +122,50 @@ class MusicBrainzClient(BaseClient):
     # ------------------------------------------------------------------
 
     def resolve_artist(self, name: str) -> Optional[str]:
+        """Resolve an artist name to an MB artist id (UUID).
+
+        Matching uses normalize_title (the codebase's accent/ligature/
+        punctuation folding) rather than a raw .lower() compare, so curly vs
+        straight quotes, en-dash vs hyphen, and accent differences between
+        our tags and MB's catalog still match. Among name matches, the
+        highest search `score` wins. With no normalized match the top hit is
+        a guess — MB already sorts by score, so we keep the best-scoring
+        result but log it so the pick is auditable rather than silent.
+
+        (This mirrors the Deezer resolve_artist fix. For the collection
+        importer mb_id comes from tags and bypasses this path; it's still
+        used by the Spotify importer and any add-by-name flow.)
+        """
         data = self.get(
             "/artist",
-            params={"query": f'artist:"{name}"', "limit": 5},
+            params={"query": f'artist:"{name}"', "limit": 10},
         ) or {}
 
         artists = data.get("artists") or []
         if not artists:
             return None
 
-        lowered = name.lower()
-        for artist in artists:
-            if (artist.get("name") or "").lower() == lowered:
-                return artist.get("id")
-        return artists[0].get("id")
+        def _score(a: dict) -> int:
+            try:
+                return int(a.get("score") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        target = normalize_title(name)
+        exact = [
+            a for a in artists
+            if normalize_title(a.get("name") or "") == target
+        ]
+        if exact:
+            return max(exact, key=_score).get("id")
+
+        best = max(artists, key=_score)
+        log.warning(
+            "MB resolve_artist: no normalized name match for %r; "
+            "best-effort pick %r (id=%s, score=%s)",
+            name, best.get("name"), best.get("id"), best.get("score"),
+        )
+        return best.get("id")
 
     # ------------------------------------------------------------------
     # Release group listing
