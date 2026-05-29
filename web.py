@@ -506,16 +506,44 @@ def album_tracks(request: Request, album_id: int):
 # ---------------------------------------------------------------------------
 
 
-@router.get("/ui/wanted", include_in_schema=False)
-def wanted(request: Request):
-    rows = request.app.state.db.get_all_wanted_missing()
+def _wanted_context(db) -> dict:
+    """Group the wanted-missing albums by artist and tally the totals the
+    Wanted view shows (per-artist counts come from each group's length)."""
+    rows = db.get_all_wanted_missing()
     # rows arrive ordered by artistName, so groupby cleanly buckets them.
     groups = [(name, list(items)) for name, items in groupby(
         rows, key=lambda a: a["artistName"]
     )]
+    return {"groups": groups, "total": len(rows)}
+
+
+def _wanted_fragment(request: Request, db) -> Response:
+    """Render just the wanted list + counts — the HTMX swap target the
+    remove-selected action replaces after un-wanting albums."""
     return templates.TemplateResponse(
-        request, "wanted.html", _ctx(request, nav_active="wanted", groups=groups)
+        request, "_wanted_list.html", _wanted_context(db)
     )
+
+
+@router.get("/ui/wanted", include_in_schema=False)
+def wanted(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "wanted.html",
+        _ctx(request, nav_active="wanted", **_wanted_context(request.app.state.db)),
+    )
+
+
+@router.post("/ui/wanted/remove", include_in_schema=False)
+def remove_wanted(request: Request, album_ids: list[int] = Form(default=[])):
+    """Un-want the selected albums (drops them from the Wanted view without
+    touching ownership), then re-render the list with refreshed counts."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    for album_id in album_ids:
+        db.set_album_wanted(album_id, False)
+    return _wanted_fragment(request, db)
 
 
 # ---------------------------------------------------------------------------

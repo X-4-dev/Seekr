@@ -1,0 +1,52 @@
+{% if not groups %}
+  <p class="muted">Nothing wanted yet. Open an artist and mark albums wanted.</p>
+{% else %}
+<div class="wanted-summary">
+  <strong>{{ total }}</strong> wanted release{{ '' if total == 1 else 's' }}
+  across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
+</div>
+<form class="wanted-form"
+      hx-post="/ui/wanted/remove" hx-target="#wanted-wrap" hx-swap="innerHTML">
+  <div class="wanted-toolbar">
+    <label class="inline">
+      <input type="checkbox" id="select-all-wanted"> Select all
+    </label>
+    <button type="submit" class="danger">Remove selected</button>
+  </div>
+  {% for artist_name, albums in groups %}
+  <section class="wanted-group">
+    <h2>{{ artist_name }} <span class="muted count">({{ albums|length }})</span></h2>
+    <ul>
+      {% for al in albums %}
+      <li>
+        <label class="wanted-check">
+          <input type="checkbox" name="album_ids" value="{{ al.id }}">
+        </label>
+        <details class="album-tracks">
+          <summary>
+            {{ al.title }}
+            {% if al.releaseDate %}<span class="muted">({{ al.releaseDate[:4] }})</span>{% endif %}
+            <span class="badge">{{ al.release_type }}</span>
+          </summary>
+          {% if al.media %}
+            {% for medium in al.media %}
+              {% if al.media|length > 1 %}
+                <p class="medium-label muted">Disc {{ medium.mediumNumber }}</p>
+              {% endif %}
+              <ol class="tracklist">
+                {% for tr in medium.tracks %}
+                <li>{{ tr.title }}</li>
+                {% endfor %}
+              </ol>
+            {% endfor %}
+          {% else %}
+            <p class="muted tracklist-empty">No track listing available.</p>
+          {% endif %}
+        </details>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+</form>
+{% endif %}

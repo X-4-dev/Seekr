@@ -245,10 +245,34 @@ button.danger { background: var(--error); }
 .stats li { color: var(--muted); font-size: 0.88rem; }
 
 /* wanted */
+.wanted-summary { margin: 0.25rem 0 0.75rem; color: var(--muted); }
+.wanted-summary strong { color: var(--fg); }
+.wanted-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin: 0 0 1rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+.wanted-toolbar label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  display: inline-flex;
+}
 .wanted-group { margin-bottom: 1.25rem; }
 .wanted-group h2 { font-size: 1.05rem; margin-bottom: 0.3rem; }
-.wanted-group ul { margin: 0; padding-left: 1.2rem; }
-.wanted-group li { padding: 0.15rem 0; }
+.wanted-group h2 .count { font-size: 0.85rem; font-weight: 400; }
+.wanted-group ul { margin: 0; padding-left: 0; list-style: none; }
+.wanted-group li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  padding: 0.15rem 0;
+}
+.wanted-check { display: inline-flex; }
+.wanted-group li .album-tracks { flex: 1; }
 
 .album-tracks > summary {
   cursor: pointer;

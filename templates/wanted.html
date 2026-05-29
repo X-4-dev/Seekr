@@ -2,40 +2,16 @@
 {% block title %}Wanted — seekr{% endblock %}
 {% block content %}
 <h1>Wanted</h1>
-{% if not groups %}
-  <p class="muted">Nothing wanted yet. Open an artist and mark albums wanted.</p>
-{% else %}
-{% for artist_name, albums in groups %}
-  <section class="wanted-group">
-    <h2>{{ artist_name }}</h2>
-    <ul>
-      {% for al in albums %}
-      <li>
-        <details class="album-tracks">
-          <summary>
-            {{ al.title }}
-            {% if al.releaseDate %}<span class="muted">({{ al.releaseDate[:4] }})</span>{% endif %}
-            <span class="badge">{{ al.release_type }}</span>
-          </summary>
-          {% if al.media %}
-            {% for medium in al.media %}
-              {% if al.media|length > 1 %}
-                <p class="medium-label muted">Disc {{ medium.mediumNumber }}</p>
-              {% endif %}
-              <ol class="tracklist">
-                {% for tr in medium.tracks %}
-                <li>{{ tr.title }}</li>
-                {% endfor %}
-              </ol>
-            {% endfor %}
-          {% else %}
-            <p class="muted tracklist-empty">No track listing available.</p>
-          {% endif %}
-        </details>
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-{% endfor %}
-{% endif %}
+<div id="wanted-wrap">
+  {% include "_wanted_list.html" %}
+</div>
+{# Delegated so it keeps working after the form is swapped in by HTMX. #}
+<script>
+  document.addEventListener("change", function (e) {
+    if (e.target.id !== "select-all-wanted") return;
+    document
+      .querySelectorAll('#wanted-wrap input[name="album_ids"]')
+      .forEach(function (cb) { cb.checked = e.target.checked; });
+  });
+</script>
 {% endblock %}

@@ -286,6 +286,49 @@ class UiPostTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
 
+    def _wanted_album(self, artist="A"):
+        aid = self._artist(artist)
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.set_album_wanted(album_id, True)
+        return album_id
+
+    def test_remove_wanted_unwants_selected(self):
+        album_id = self._wanted_album()
+        self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/wanted/remove", headers=_HEADERS,
+                data={"album_ids": [album_id]},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_all_wanted_missing(), [])
+        self.assertEqual(self.db.get_album(album_id)["owned"], 0)  # ownership untouched
+
+    def test_remove_wanted_403_without_csrf(self):
+        r = self.client.post(
+            "/ui/wanted/remove", headers=_HEADERS, data={"album_ids": [1]},
+        )
+        self.assertEqual(r.status_code, 403)
+
+    def test_remove_wanted_empty_selection_is_noop(self):
+        self._wanted_album()
+        with self._no_csrf():
+            r = self.client.post("/ui/wanted/remove", headers=_HEADERS, data={})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
+
+    def test_wanted_page_shows_counts(self):
+        self._wanted_album("Aphex Twin")
+        r = self.client.get("/ui/wanted", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Aphex Twin", r.text)
+        self.assertIn("wanted release", r.text)
+
     def test_delete_artist_redirects(self):
         aid = self._artist("A")
         with self._no_csrf():
