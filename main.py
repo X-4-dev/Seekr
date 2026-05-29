@@ -16,6 +16,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import (
@@ -25,12 +26,16 @@ from fastapi import (
     Query,
     status,
 )
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
 from db import Database
 from import_spotify import run_spotify_import
 from sources.spotify import SpotifyError, parse_playlist_arg
+from web import router as web_router
+from webauth import auth_outcome
 from sync import (
     SourceRegistry,
     DEFAULT_PARALLEL_ARTISTS,
@@ -102,15 +107,50 @@ _SPOTIFY_MAX_JOBS = 50
 
 # ---------------------------------------------------------------------------
 # Auth
+#
+# The request-gating decision lives in webauth.auth_outcome (pure, unit
+# tested). /health stays unauthenticated for orchestrator probes; UI page
+# navigations without a session are redirected to /login; the JSON API is
+# gated by X-API-Key exactly as before, and stays open when SEEKR_API_KEY
+# is unset. A valid UI session also authorises API calls so HTMX can ride
+# the session cookie instead of carrying the key.
 # ---------------------------------------------------------------------------
 
 SEEKR_API_KEY = os.environ.get("SEEKR_API_KEY", "")
 
-# Paths that bypass API key auth. /health stays unauthenticated so
-# orchestrator probes can hit it without credentials; the docs surface is
-# auth-gated when SEEKR_API_KEY is set so the API is not enumerable on a
-# protected deployment.
-_PUBLIC_PATHS = frozenset({"/health"})
+
+def _load_or_create_session_secret() -> str:
+    """Return the cookie-signing secret, generating and persisting one on
+    first run. An explicit SEEKR_SESSION_SECRET wins; otherwise a random
+    secret is stored next to the DB so sessions survive restarts. If the
+    location is unwritable we fall back to an ephemeral secret — the
+    server still starts, but sessions won't outlive the process."""
+    explicit = os.environ.get("SEEKR_SESSION_SECRET")
+    if explicit:
+        return explicit
+    db_path = os.environ.get("SEEKR_DB_PATH", "seekr.db")
+    secret_path = Path(db_path).resolve().parent / ".seekr_session_secret"
+    try:
+        if secret_path.exists():
+            existing = secret_path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        generated = secrets.token_urlsafe(48)
+        secret_path.write_text(generated, encoding="utf-8")
+        try:
+            os.chmod(secret_path, 0o600)
+        except OSError:
+            pass  # filesystem without POSIX perms (e.g. some Windows FS)
+        return generated
+    except OSError:
+        log.warning(
+            "could not persist session secret at %s; using an ephemeral "
+            "secret (sessions will not survive a restart)", secret_path,
+        )
+        return secrets.token_urlsafe(48)
+
+
+_SESSION_SECRET = _load_or_create_session_secret()
 
 
 # ---------------------------------------------------------------------------
@@ -179,22 +219,52 @@ app = FastAPI(
 
 
 @app.middleware("http")
-async def _api_key_middleware(request, call_next):
-    """
-    Enforce X-API-Key on every route except /health and the docs.
+async def _auth_middleware(request, call_next):
+    """Gate every request via webauth.auth_outcome.
 
-    A middleware (rather than a per-route dependency) lets /health stay
-    unauthenticated for orchestrator probes regardless of how many routes
-    we add. No-op when SEEKR_API_KEY is unset.
+    A middleware (rather than per-route dependencies) lets /health and
+    /static stay open regardless of how many routes we add. Browser
+    navigations needing a UI session are redirected to /login; API
+    callers without a valid key get a 403; everything authorised, public,
+    or open (no key configured) passes through.
     """
-    if SEEKR_API_KEY and request.url.path not in _PUBLIC_PATHS:
-        provided = request.headers.get("X-API-Key", "")
-        if not secrets.compare_digest(provided, SEEKR_API_KEY):
-            return JSONResponse(
-                status_code=status.HTTP_403_FORBIDDEN,
-                content={"detail": "Invalid or missing API key"},
-            )
+    outcome = auth_outcome(
+        request.url.path,
+        authed=bool(request.session.get("authed")),
+        api_key=SEEKR_API_KEY,
+        provided_key=request.headers.get("X-API-Key", ""),
+    )
+    if outcome == "login":
+        return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
+    if outcome == "deny":
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Invalid or missing API key"},
+        )
     return await call_next(request)
+
+
+# SessionMiddleware must wrap _auth_middleware so request.session is
+# populated before it runs. add_middleware prepends, so the middleware
+# added LAST is outermost — registering Session here (after the decorator
+# above already registered the auth middleware) puts it on the outside.
+# https_only=True is safe because seekr always runs behind TLS.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=_SESSION_SECRET,
+    https_only=True,
+    same_site="lax",
+)
+
+# Server-rendered UI (HTMX + Jinja2): /ui, /login, /logout + /static.
+# The JSON API paths are untouched; the UI never collides with them.
+app.state.db = db
+app.mount(
+    "/static",
+    StaticFiles(directory=str(Path(__file__).parent / "static")),
+    name="static",
+)
+app.include_router(web_router)
 
 
 # ---------------------------------------------------------------------------

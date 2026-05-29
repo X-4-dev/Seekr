@@ -23,6 +23,7 @@ data/
 # Secrets / local config
 .env
 .env.local
+.seekr_session_secret
 
 # Test/IDE noise
 .pytest_cache/
