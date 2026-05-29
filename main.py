@@ -205,6 +205,7 @@ async def lifespan(app: FastAPI):
     global sources
     db.init()
     sources = build_sources_from_env()
+    app.state.sources = sources  # read by the web UI routes (web.py)
     try:
         yield
     finally:

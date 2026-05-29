@@ -1,0 +1,14 @@
+{% if not albums %}
+  <p class="muted">No albums synced yet.</p>
+{% else %}
+<table class="albums">
+  <thead>
+    <tr><th>Year</th><th>Title</th><th>Type</th><th>Status</th></tr>
+  </thead>
+  <tbody>
+    {% for album in albums %}
+      {% include "_album_row.html" %}
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}

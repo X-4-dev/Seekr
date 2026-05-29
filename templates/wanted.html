@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Wanted — seekr{% endblock %}
+{% block content %}
+<h1>Wanted</h1>
+{% if not groups %}
+  <p class="muted">Nothing wanted yet. Open an artist and mark albums wanted.</p>
+{% else %}
+{% for artist_name, albums in groups %}
+  <section class="wanted-group">
+    <h2>{{ artist_name }}</h2>
+    <ul>
+      {% for al in albums %}
+      <li>
+        {{ al.title }}
+        {% if al.releaseDate %}<span class="muted">({{ al.releaseDate[:4] }})</span>{% endif %}
+        <span class="badge">{{ al.release_type }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+{% endfor %}
+{% endif %}
+{% endblock %}

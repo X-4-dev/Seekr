@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Add artist — seekr{% endblock %}
+{% block content %}
+<h1>Add artist</h1>
+<input class="search" type="search" name="q" placeholder="Search Discogs…"
+       autocomplete="off" autofocus
+       hx-get="/ui/partials/discogs-search"
+       hx-trigger="input changed delay:300ms, search"
+       hx-target="#search-results">
+<div id="search-results"></div>
+{% endblock %}

@@ -1,0 +1,12 @@
+{% if not artists %}
+  <p class="muted">No artists. <a href="/ui/add">Add one.</a></p>
+{% else %}
+<ul class="artist-list">
+  {% for a in artists %}
+  <li>
+    <a href="/ui/artists/{{ a.id }}">{{ a.name }}</a>
+    <span class="badge">{{ a.monitor_mode }}</span>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}

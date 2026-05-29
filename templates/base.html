@@ -7,10 +7,20 @@
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/htmx.min.js" defer></script>
 </head>
-<body>
+<body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <header class="topbar">
     <a class="brand" href="/ui">seekr</a>
-    {% block nav %}{% endblock %}
+    {% if nav_active is defined %}
+    <nav class="nav">
+      <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
+      <a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add</a>
+      <a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>
+      <form method="post" action="/logout" class="logout">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="link">Sign out</button>
+      </form>
+    </nav>
+    {% endif %}
   </header>
   <main class="container">
     {% block content %}{% endblock %}

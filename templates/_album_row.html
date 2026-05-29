@@ -1,0 +1,30 @@
+<tr id="album-{{ album.id }}">
+  <td class="year">{{ album.year or '—' }}</td>
+  <td>{{ album.title }}</td>
+  <td><span class="badge">{{ album.release_type }}</span></td>
+  <td class="actions">
+    {% if album.owned %}
+      <span class="badge owned">Owned</span>
+      <button class="link"
+              hx-post="/ui/albums/{{ album.id }}/own"
+              hx-target="#album-{{ album.id }}" hx-swap="outerHTML">un-own</button>
+    {% else %}
+      <button class="link"
+              hx-post="/ui/albums/{{ album.id }}/own"
+              hx-target="#album-{{ album.id }}" hx-swap="outerHTML">own</button>
+      {% if album.monitored %}
+        {% if album.wanted %}
+          <button class="badge wanted"
+                  hx-post="/ui/albums/{{ album.id }}/wanted"
+                  hx-target="#album-{{ album.id }}" hx-swap="outerHTML">Wanted ✓</button>
+        {% else %}
+          <button class="link"
+                  hx-post="/ui/albums/{{ album.id }}/wanted"
+                  hx-target="#album-{{ album.id }}" hx-swap="outerHTML">want</button>
+        {% endif %}
+      {% else %}
+        <span class="muted">unmonitored</span>
+      {% endif %}
+    {% endif %}
+  </td>
+</tr>
