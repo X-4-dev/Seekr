@@ -143,5 +143,88 @@ class ResolveArtistTest(unittest.TestCase):
         self.assertEqual(rid, "uuid-b")
 
 
+class ClassifyTest(unittest.TestCase):
+    """_classify prefers a recognised secondary type over the primary."""
+
+    def test_secondary_type_wins(self):
+        rg = {"primary-type": "Album", "secondary-types": ["Compilation"]}
+        self.assertEqual(MusicBrainzClient._classify(rg), "Compilation")
+
+    def test_primary_type_when_no_secondary(self):
+        rg = {"primary-type": "Album", "secondary-types": []}
+        self.assertEqual(MusicBrainzClient._classify(rg), "Album")
+
+    def test_unknown_primary_is_other(self):
+        self.assertEqual(MusicBrainzClient._classify({"primary-type": "Mystery"}), "Other")
+
+
+class ListAlbumsParseTest(unittest.TestCase):
+    def test_parses_and_paginates(self):
+        client = _make_client()
+        page1 = {
+            "release-group-count": 2,
+            "release-groups": [
+                {"id": "rg1", "title": "First", "primary-type": "Album",
+                 "first-release-date": "1994-08-22"},
+            ],
+        }
+        page2 = {
+            "release-group-count": 2,
+            "release-groups": [
+                {"id": "rg2", "title": "Second", "primary-type": "EP",
+                 "first-release-date": "1700"},  # out-of-range year -> None
+            ],
+        }
+        with patch.object(client, "get", side_effect=[page1, page2]):
+            albums = list(client.list_albums("artist-uuid"))
+        self.assertEqual([a.title for a in albums], ["First", "Second"])
+        self.assertEqual(albums[0].year, 1994)
+        self.assertEqual(albums[0].source_album_id, "rg1")
+        self.assertEqual(albums[1].release_type, "EP")
+        self.assertIsNone(albums[1].year)
+
+
+class FetchTracksTest(unittest.TestCase):
+    def test_picks_earliest_official_and_parses_media(self):
+        client = _make_client()
+        rg_body = {"releases": [
+            {"id": "rel-late", "status": "Official", "date": "2010"},
+            {"id": "rel-early", "status": "Official", "date": "1994"},
+        ]}
+        rel_body = {"media": [
+            {"position": 1, "tracks": [
+                {"position": 1, "title": "Mysterons"},
+                {"position": 2, "recording": {"title": "Sour Times"}},  # title via recording
+            ]},
+            {"position": 2, "tracks": [
+                {"position": 1, "title": "Disc2"},
+            ]},
+        ]}
+        captured = []
+
+        def fake_get(path, params=None):
+            captured.append(path)
+            return rg_body if path.startswith("/release-group/") else rel_body
+
+        with patch.object(client, "get", side_effect=fake_get):
+            tracks = client.fetch_tracks("rg-id")
+
+        # The earliest Official release (1994) was chosen.
+        self.assertIn("/release/rel-early", captured[1])
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual(tracks[1].title, "Sour Times")  # from recording fallback
+        self.assertEqual(tracks[2].medium_number, 2)
+
+    def test_none_when_rg_missing(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertIsNone(client.fetch_tracks("rg"))
+
+    def test_none_when_no_releases(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"releases": []}):
+            self.assertIsNone(client.fetch_tracks("rg"))
+
+
 if __name__ == "__main__":
     unittest.main()
