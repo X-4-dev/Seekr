@@ -1,0 +1,7 @@
+<div id="sync-status"{% if running %} hx-get="/ui/partials/sync-status" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    <span class="badge wanted">Full sync running…</span>
+  {% else %}
+    <span class="badge">Idle</span>
+  {% endif %}
+</div>

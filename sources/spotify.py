@@ -19,8 +19,8 @@ import base64
 import logging
 import re
 from dataclasses import dataclass
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Callable, Optional
+from urllib.parse import urlencode, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -29,7 +29,11 @@ from urllib3.util.retry import Retry
 log = logging.getLogger(__name__)
 
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 SPOTIFY_API_BASE = "https://api.spotify.com/v1"
+
+# Scopes needed to read a logged-in user's own and collaborative playlists.
+SPOTIFY_OAUTH_SCOPES = "playlist-read-private playlist-read-collaborative"
 
 _PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 
@@ -90,8 +94,70 @@ class SpotifyError(Exception):
     """Anything raised by SpotifyClient. Server code turns these into 502s."""
 
 
+def build_authorize_url(
+    client_id: str, redirect_uri: str, state: str,
+    scope: str = SPOTIFY_OAUTH_SCOPES,
+) -> str:
+    """Build the Spotify Authorization Code consent URL the browser is
+    redirected to when a user clicks "Connect to Spotify"."""
+    params = {
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "scope": scope,
+    }
+    return f"{SPOTIFY_AUTHORIZE_URL}?{urlencode(params)}"
+
+
+def exchange_code(
+    client_id: str, client_secret: str, code: str, redirect_uri: str,
+) -> dict:
+    """Exchange an authorization code for tokens. Returns the full token
+    response (access_token + refresh_token + ...). Raises SpotifyError on
+    any non-200 or a response missing the tokens."""
+    b64 = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    try:
+        resp = requests.post(
+            SPOTIFY_TOKEN_URL,
+            headers={
+                "Authorization": f"Basic {b64}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+            },
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise SpotifyError(f"Spotify token exchange request failed: {exc}") from exc
+    if resp.status_code != 200:
+        raise SpotifyError(
+            f"Spotify token exchange failed ({resp.status_code}): "
+            f"{resp.text[:300]}"
+        )
+    body = resp.json()
+    if not body.get("access_token") or not body.get("refresh_token"):
+        raise SpotifyError(
+            f"Spotify token exchange response missing tokens: {body!r}"
+        )
+    return body
+
+
 class SpotifyClient:
-    """Client Credentials flow only — sees public playlists only.
+    """Spotify Web API client.
+
+    Two auth modes:
+      - Client Credentials (default): app-only token, sees public
+        playlists only. Subject to the app-owner-must-be-Premium gate on
+        some playlists.
+      - Authorization Code: pass a user's `refresh_token` (captured by the
+        web UI's connect flow) to make requests as that user — private and
+        collaborative playlists become visible and the Premium gate no
+        longer applies. Spotify may hand back a rotated refresh token on
+        refresh; `on_token_refresh` is invoked so the caller can persist it.
 
     Re-authenticates once on 401 (token expired mid-fetch); after that a
     second 401 raises SpotifyError rather than looping forever.
@@ -102,6 +168,8 @@ class SpotifyClient:
         client_id: str,
         client_secret: str,
         *,
+        refresh_token: Optional[str] = None,
+        on_token_refresh: Optional[Callable[[str], None]] = None,
         user_agent: str = "seekr-spotify/3.0",
     ):
         if not client_id or not client_secret:
@@ -112,6 +180,8 @@ class SpotifyClient:
             )
         self._client_id = client_id
         self._client_secret = client_secret
+        self._refresh_token = refresh_token
+        self._on_token_refresh = on_token_refresh
         self._token: Optional[str] = None
 
         self.session = requests.Session()
@@ -134,13 +204,20 @@ class SpotifyClient:
     def _authenticate(self) -> None:
         creds = f"{self._client_id}:{self._client_secret}".encode()
         b64 = base64.b64encode(creds).decode()
+        if self._refresh_token:
+            data = {
+                "grant_type": "refresh_token",
+                "refresh_token": self._refresh_token,
+            }
+        else:
+            data = {"grant_type": "client_credentials"}
         resp = self.session.post(
             SPOTIFY_TOKEN_URL,
             headers={
                 "Authorization": f"Basic {b64}",
                 "Content-Type": "application/x-www-form-urlencoded",
             },
-            data={"grant_type": "client_credentials"},
+            data=data,
             timeout=30,
         )
         if resp.status_code != 200:
@@ -155,6 +232,16 @@ class SpotifyClient:
                 f"Spotify auth response missing access_token: {body!r}"
             )
         self._token = token
+
+        # Spotify may rotate the refresh token; persist the new one if so.
+        new_refresh = body.get("refresh_token")
+        if new_refresh and new_refresh != self._refresh_token:
+            self._refresh_token = new_refresh
+            if self._on_token_refresh is not None:
+                try:
+                    self._on_token_refresh(new_refresh)
+                except Exception:
+                    log.exception("on_token_refresh callback failed")
 
     def _get(
         self,

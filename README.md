@@ -67,6 +67,8 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, triggering a full sync, and Spotify playlist import — including connecting your own Spotify account so imports run as you (private playlists, no app-owner Premium requirement). Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
 
 ---
@@ -81,7 +83,11 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `MB_TOKEN` | No | MusicBrainz token — unauthenticated requests work but are more aggressively rate-limited |
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
-| `SEEKR_API_KEY` | No | Shared secret — if set, all requests must include `X-API-Key: <value>` |
+| `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
+| `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
+| `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
+| `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
+| `SEEKR_PUBLIC_URL` | No | Public `https` base URL seekr is reached at (no trailing slash). Required only for the Spotify "Connect" OAuth flow, which builds its redirect URI from it. |
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
 | `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
 | `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
@@ -574,7 +580,9 @@ Unlike the collection importer, the Spotify importer has only artist names to wo
 
 The actual import runs **inside the seekr container**, behind `POST /import/spotify`. The CLI kicks off a job, polls its status, and prints the summary when it finishes. Set the credentials in `.env` (or however else the container picks up env vars) — there's no CLI-host configuration any more.
 
-Requires a Spotify app — create one at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) (no callback URL or scopes needed; uses the Client Credentials flow). Set both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in `.env` and restart the container so the server picks them up.
+Requires a Spotify app — create one at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard). Set both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in `.env` and restart the container so the server picks them up.
+
+By default the importer uses the **Client Credentials flow** (no callback URL or scopes needed), which reaches **public playlists only** and is subject to Spotify's "app owner must have Premium" gate on some playlists. To import **private/collaborative** playlists and bypass that gate, open the web UI's **Settings → Connect to Spotify** and authorize your account (Authorization Code flow). That needs `SEEKR_PUBLIC_URL` set and the redirect URI shown on the Settings page registered in your dashboard app. Once connected, both the UI and the `POST /import/spotify` API run imports as your user.
 
 ```bash
 # Via the CLI (server must have the Spotify creds in its env)

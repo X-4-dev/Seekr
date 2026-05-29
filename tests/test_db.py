@@ -337,5 +337,29 @@ class ReleaseTypeVocabTest(unittest.TestCase):
             self.assertIn(t, VALID_RELEASE_TYPES)
 
 
+class SettingsTest(_DBFixture):
+    """The m003 key/value settings store backing the Spotify OAuth token."""
+
+    def test_missing_key_returns_none(self):
+        self.assertIsNone(self.db.get_setting("nope"))
+
+    def test_set_then_get(self):
+        self.db.set_setting("spotify_refresh_token", "abc123")
+        self.assertEqual(self.db.get_setting("spotify_refresh_token"), "abc123")
+
+    def test_set_overwrites(self):
+        self.db.set_setting("k", "v1")
+        self.db.set_setting("k", "v2")
+        self.assertEqual(self.db.get_setting("k"), "v2")
+
+    def test_delete(self):
+        self.db.set_setting("k", "v")
+        self.db.delete_setting("k")
+        self.assertIsNone(self.db.get_setting("k"))
+
+    def test_delete_missing_is_noop(self):
+        self.db.delete_setting("never-existed")  # must not raise
+
+
 if __name__ == "__main__":
     unittest.main()

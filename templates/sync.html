@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Sync — seekr{% endblock %}
+{% block content %}
+<h1>Full sync</h1>
+<p class="muted">
+  Re-fetches every monitored artist's discography from the configured
+  sources. Long-running and rate-limited; progress shows in the container
+  logs.
+</p>
+<div class="controls">
+  <button hx-post="/ui/sync/start" hx-target="#sync-status" hx-swap="outerHTML">
+    Start full sync
+  </button>
+</div>
+<div id="sync-status" hx-get="/ui/partials/sync-status"
+     hx-trigger="load" hx-swap="outerHTML"></div>
+{% endblock %}
