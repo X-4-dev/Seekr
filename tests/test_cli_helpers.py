@@ -96,6 +96,47 @@ class SplitMultiValueTest(unittest.TestCase):
         )
 
 
+class ResolveTrackScopeTest(unittest.TestCase):
+    """`seekr sync` maps the three mutually-exclusive track-scope flags
+    onto the API's `tracks` value, defaulting to 'missing' (the historic
+    behaviour where owned-album tracks are skipped)."""
+
+    def test_default_is_missing(self):
+        args, scope = cli._resolve_track_scope(["--all"])
+        self.assertEqual(scope, "missing")
+        self.assertEqual(args, ["--all"])
+
+    def test_missing_flag(self):
+        args, scope = cli._resolve_track_scope(["X", "--missing-tracks"])
+        self.assertEqual(scope, "missing")
+        self.assertEqual(args, ["X"])
+
+    def test_owned_flag(self):
+        args, scope = cli._resolve_track_scope(["--owned-tracks", "X"])
+        self.assertEqual(scope, "owned")
+        self.assertEqual(args, ["X"])
+
+    def test_all_flag(self):
+        args, scope = cli._resolve_track_scope(["X", "--all-tracks", "Y"])
+        self.assertEqual(scope, "all")
+        self.assertEqual(args, ["X", "Y"])
+
+    def test_mutually_exclusive_rejected(self):
+        # error() exits the process; assert that rather than a return value.
+        with self.assertRaises(SystemExit):
+            cli._resolve_track_scope(["--owned-tracks", "--all-tracks"])
+
+    def test_extract_bool_flag_absent(self):
+        args, present = cli._extract_bool_flag(["a", "b"], "--flag")
+        self.assertFalse(present)
+        self.assertEqual(args, ["a", "b"])
+
+    def test_extract_bool_flag_present_removes_all(self):
+        args, present = cli._extract_bool_flag(["a", "--flag", "b", "--flag"], "--flag")
+        self.assertTrue(present)
+        self.assertEqual(args, ["a", "b"])
+
+
 class CliNormalizeTitleTest(unittest.TestCase):
     """The CLI ships its own copy of normalize_title (intentional, so
     the CLI is a single self-contained file). Verify it produces the

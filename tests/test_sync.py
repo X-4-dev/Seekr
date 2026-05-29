@@ -7,9 +7,14 @@ full-sync invocation."""
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
 
+import sync
+from db import Database
 from sync import MAX_PARALLEL_ARTISTS, _clamp_workers, parse_duration
 
 
@@ -57,6 +62,76 @@ class ClampWorkersTest(unittest.TestCase):
     def test_above_ceiling_clamped_to_max(self):
         self.assertEqual(_clamp_workers(999), MAX_PARALLEL_ARTISTS)
         self.assertEqual(_clamp_workers(MAX_PARALLEL_ARTISTS + 1), MAX_PARALLEL_ARTISTS)
+
+
+def _album_record(title: str, year: int = 2000) -> dict:
+    return {
+        "title": title, "year": year, "thumb": None,
+        "release_type": "Album", "source": "discogs", "source_priority": 0,
+        "discogs_master_id": 1, "mb_release_group_id": None,
+        "deezer_album_id": None,
+    }
+
+
+class FetchTracksScopeTest(unittest.TestCase):
+    """track_scope selects which albums fetch_tracks_only_for_artist feeds
+    into the track fetcher. We patch the fetcher itself and assert on the
+    album set it was handed — this exercises the full scope plumbing
+    (CLI/API value -> db.get_track_candidates -> fetch) without needing to
+    mock the source clients."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Test", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Missing"), _album_record("Owned"),
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        owned_id = next(r["id"] for r in rows if r["title"] == "Owned")
+        self.db.set_owned(owned_id, True)
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _selected_titles(self, scope: str) -> set[str]:
+        captured: dict[str, set[str]] = {}
+
+        def fake_fetch(sources, db, artist, missing, deezer_catalog, **kw):
+            captured["titles"] = {a["title"] for a in missing}
+            return len(missing)
+
+        with patch.object(sync, "_fetch_tracks_for_artist", side_effect=fake_fetch):
+            sync.fetch_tracks_only_for_artist(
+                None, self.db, self.aid, track_scope=scope,
+            )
+        return captured.get("titles", set())
+
+    def test_missing_scope(self):
+        self.assertEqual(self._selected_titles("missing"), {"Missing"})
+
+    def test_owned_scope(self):
+        self.assertEqual(self._selected_titles("owned"), {"Owned"})
+
+    def test_all_scope(self):
+        self.assertEqual(self._selected_titles("all"), {"Missing", "Owned"})
+
+    def test_default_is_missing(self):
+        # No track_scope passed -> the historic missing-only behaviour.
+        captured: dict[str, set[str]] = {}
+
+        def fake_fetch(sources, db, artist, missing, deezer_catalog, **kw):
+            captured["titles"] = {a["title"] for a in missing}
+            return 0
+
+        with patch.object(sync, "_fetch_tracks_for_artist", side_effect=fake_fetch):
+            sync.fetch_tracks_only_for_artist(None, self.db, self.aid)
+        self.assertEqual(captured.get("titles"), {"Missing"})
 
 
 if __name__ == "__main__":

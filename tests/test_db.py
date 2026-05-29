@@ -296,6 +296,57 @@ class OwnershipAndMonitorTest(_DBFixture):
         self.assertFalse(self.db.set_monitor_mode(999_999, "none"))
 
 
+class TrackCandidatesTest(_DBFixture):
+    """get_track_candidates selects the album set a track fetch should
+    target for each scope: missing (monitored/unowned), owned, and all
+    (the union). Owned albums are excluded from 'missing' so the historic
+    lazy-loading-avoidance default is preserved."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Test", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Missing", 2000),
+            _album_record("Owned", 2001),
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.missing_id = next(r["id"] for r in rows if r["title"] == "Missing")
+        self.owned_id = next(r["id"] for r in rows if r["title"] == "Owned")
+        # Owning clears monitored, so "Owned" leaves the missing scope.
+        self.db.set_owned(self.owned_id, True)
+
+    def _titles(self, scope):
+        return {a["title"] for a in self.db.get_track_candidates(self.aid, scope)}
+
+    def test_missing_scope_excludes_owned(self):
+        self.assertEqual(self._titles("missing"), {"Missing"})
+
+    def test_owned_scope_only_owned(self):
+        self.assertEqual(self._titles("owned"), {"Owned"})
+
+    def test_all_scope_is_union(self):
+        self.assertEqual(self._titles("all"), {"Missing", "Owned"})
+
+    def test_default_scope_is_missing(self):
+        self.assertEqual(
+            {a["title"] for a in self.db.get_track_candidates(self.aid)},
+            {"Missing"},
+        )
+
+    def test_missing_albums_raw_matches_missing_scope(self):
+        self.assertEqual(
+            {a["title"] for a in self.db.get_missing_albums_raw(self.aid)},
+            self._titles("missing"),
+        )
+
+    def test_unknown_scope_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.get_track_candidates(self.aid, "bogus")
+
+
 class GetArtistsFilterTest(_DBFixture):
     def setUp(self):
         super().setUp()

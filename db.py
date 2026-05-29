@@ -481,19 +481,54 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
+    # Track-fetch scopes. Maps a scope name to the SQL predicate selecting
+    # which albums are candidates for track fetching:
+    #   missing -> monitored, unowned albums (the historic default; owned
+    #              albums were deliberately skipped to avoid lazy-loading
+    #              tracks for music the user already has).
+    #   owned   -> albums the user owns.
+    #   all     -> the union of the two.
+    _TRACK_SCOPE_PREDICATES = {
+        "missing": "monitored = 1 AND owned = 0",
+        "owned": "owned = 1",
+        "all": "((monitored = 1 AND owned = 0) OR owned = 1)",
+    }
+
+    @classmethod
+    def _track_scope_predicate(cls, scope: str) -> str:
+        try:
+            return cls._TRACK_SCOPE_PREDICATES[scope]
+        except KeyError:
+            raise ValueError(
+                f"unknown track scope {scope!r}; "
+                f"expected one of {sorted(cls._TRACK_SCOPE_PREDICATES)}"
+            )
+
+    def get_track_candidates(
+        self, artist_id: int, scope: str = "missing",
+    ) -> list[dict]:
+        """Albums eligible for track fetching under `scope`.
+
+        See _TRACK_SCOPE_PREDICATES for the scope semantics. Callers still
+        filter out albums that already have tracks (tracks_synced_at set);
+        this returns the full candidate set so that filter stays in one
+        place (sync._fetch_tracks_for_artist).
+        """
+        predicate = self._track_scope_predicate(scope)
         with self._ro() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM albums
                 WHERE artist_id = ?
-                  AND monitored = 1
-                  AND owned = 0
+                  AND {predicate}
                 ORDER BY year ASC, title ASC
                 """,
                 (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
+        return self.get_track_candidates(artist_id, "missing")
 
     def artist_needs_track_sync(self, artist_id: int) -> bool:
         with self._ro() as conn:

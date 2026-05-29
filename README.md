@@ -37,7 +37,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 3. **Ownership** — mark albums as owned via the API, CLI, or by importing a tagged music collection (which reads tag IDs for accurate artist resolution). Owned albums drop out of the missing/wanted lists.
 4. **Wanted list** — mark artists or albums as wanted. seekr fetches track listings for those albums (trying each configured source in priority order) and exposes them via `/wanted`.
 
-Track listings are fetched lazily — only for monitored, unowned albums — and only when a wanted flag is set or a sync is triggered.
+Track listings are fetched lazily — by default only for monitored, unowned albums — and only when a wanted flag is set or a sync is triggered. Owned albums are skipped by default (you already have them), but a sync can opt into fetching their track listings too: `seekr sync ... --owned-tracks` (owned only) or `--all-tracks` (owned + missing). See the [CLI](#cli-reference) and [Sync API](#sync) sections.
 
 ---
 
@@ -303,6 +303,8 @@ seekr sync <name_or_id> [...]          # Sync specific artists
 seekr sync --all                       # Sync all artists
 seekr sync 'B*'                        # Sync all artists starting with B
 seekr sync --all --skip-synced-within 7d  # Skip recently synced artists
+seekr sync --all --owned-tracks        # Also fetch tracks for owned albums
+seekr sync --all --all-tracks          # Fetch tracks for owned + missing albums
 
 seekr want artist <name_or_id> [...]   # Mark all missing albums as wanted
 seekr want album <album_id> [...]      # Mark specific albums as wanted
@@ -330,6 +332,8 @@ seekr missing "Apollo 440"
 seekr import-collection /music --workers 4
 seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
 ```
+
+> **Track scope for sync:** `seekr sync` fetches track listings only for monitored, unowned albums by default. Three mutually-exclusive flags change which albums get tracks: `--missing-tracks` (the default), `--owned-tracks` (albums you own), and `--all-tracks` (both). They work with every sync form (`--all`, a `'B*'` prefix, or named artists). Owned-album tracks are skipped by default because you already have them — `--owned-tracks`/`--all-tracks` on a full sync can trigger a large one-time backfill of track listings across your owned library, bounded by the per-source rate limits.
 
 > **Shell globbing for sync prefixes:** wrap prefixes in quotes — `'B*'` or `"B*"` — to prevent your shell from expanding the `*` into local filenames before it reaches seekr.
 
@@ -472,11 +476,20 @@ curl -X POST "http://localhost:8000/sync?workers=8&prefix=B"
 
 # Skip artists already synced in the last 7 days
 curl -X POST "http://localhost:8000/sync?skip_synced_within=7d"
+
+# Also fetch track listings for owned albums (default fetches missing only)
+curl -X POST "http://localhost:8000/sync?tracks=owned"
+curl -X POST "http://localhost:8000/sync?tracks=all"
+
+# The single-artist sync takes the same parameter
+curl -X POST "http://localhost:8000/artists/42/sync?tracks=all"
 ```
 
 `workers` (1–64) overrides the default for this request only. When omitted, the default is computed at server startup from (in order): `MAX_WORKERS` env var, then `PROXY_IP_COUNT` env var, then `4`. The response echoes the value actually used in its `workers` field.
 
 `skip_synced_within` accepts a number followed by a unit: `s`, `m`, `h`, `d`, or `w` (e.g. `12h`, `30m`, `7d`). Artists that have never been synced are always included regardless of this setting.
+
+`tracks` selects which albums get track listings fetched: `missing` (default — monitored, unowned), `owned` (albums you own), or `all` (both). Accepted by both `POST /sync` and `POST /artists/{id}/sync`. The "fully synced" stamp used by `skip_synced_within` is unaffected — it always tracks missing-album completeness, so an owned album with no tracks available from any source can't keep an artist perpetually unstamped. `owned`/`all` on a full sync can be a large one-time backfill against the per-IP rate limits.
 
 Only one full sync runs at a time; subsequent `POST /sync` calls return `{"status": "sync_already_running"}` until the in-flight job finishes.
 
