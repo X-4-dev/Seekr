@@ -214,6 +214,28 @@ def _m002_unique_cross_refs(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 003: key/value settings
+#
+# A small server-side store for runtime state that isn't artist/album data —
+# currently the Spotify OAuth refresh token captured by the web UI's
+# "Connect to Spotify" flow. Kept generic (key/value) so future settings
+# don't each need a column or migration.
+# ---------------------------------------------------------------------------
+
+
+def _m003_settings(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key        TEXT PRIMARY KEY,
+            value      TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -225,6 +247,7 @@ def _m002_unique_cross_refs(conn: sqlite3.Connection) -> None:
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
+    ("003_settings", _m003_settings, False),
 ]
 
 

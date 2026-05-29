@@ -383,6 +383,8 @@ def run_spotify_import(
     dry_run: bool = False,
     workers: int = 2,
     progress: Optional[Callable[[int, int], None]] = None,
+    spotify_refresh_token: Optional[str] = None,
+    on_token_refresh: Optional[Callable[[str], None]] = None,
 ) -> SpotifyImportResult:
     """Drive a full Spotify import. Synchronous — caller is responsible
     for running this in a thread (the FastAPI endpoint dispatches it
@@ -393,7 +395,12 @@ def run_spotify_import(
     job status record. Exceptions raised by it are logged and swallowed
     so a misbehaving callback doesn't abort the import.
     """
-    spotify = SpotifyClient(spotify_client_id, spotify_client_secret)
+    spotify = SpotifyClient(
+        spotify_client_id,
+        spotify_client_secret,
+        refresh_token=spotify_refresh_token,
+        on_token_refresh=on_token_refresh,
+    )
     try:
         meta = spotify.playlist_meta(playlist_id)
         playlist_name = meta.get("name", "(unknown)")

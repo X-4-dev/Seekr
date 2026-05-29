@@ -871,6 +871,7 @@ def start_spotify_import(
         playlist_id=playlist_id,
         dry_run=body.dry_run,
         workers=workers,
+        refresh_token=db.get_setting(spotify_jobs.REFRESH_TOKEN_KEY),
     )
     return {
         "status": "started",

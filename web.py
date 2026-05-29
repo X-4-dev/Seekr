@@ -29,7 +29,12 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 import spotify_jobs
-from sources.spotify import parse_playlist_arg
+from sources.spotify import (
+    SpotifyError,
+    build_authorize_url,
+    exchange_code,
+    parse_playlist_arg,
+)
 from sync import (
     DEFAULT_PARALLEL_ARTISTS,
     fetch_tracks_only_for_artist,
@@ -42,6 +47,30 @@ log = logging.getLogger(__name__)
 SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
+# Public base URL (https) seekr is reached at, used to build the OAuth
+# redirect URI. Required for the Spotify connect flow; the redirect URI
+# below must be registered verbatim in the Spotify dashboard app.
+SEEKR_PUBLIC_URL = os.environ.get("SEEKR_PUBLIC_URL", "").rstrip("/")
+
+# Status messages surfaced on the settings page after the OAuth round-trip.
+_SPOTIFY_STATUS_MESSAGES = {
+    "connected": "Connected to Spotify.",
+    "disconnected": "Disconnected from Spotify.",
+    "denied": "Spotify authorization was denied.",
+    "badstate": "Could not verify the request — please try connecting again.",
+    "nocode": "Spotify did not return an authorization code.",
+    "exchangefail": "Token exchange failed — check the app credentials and "
+                    "that the redirect URI matches your Spotify dashboard.",
+    "notready": "Set SPOTIFY_CLIENT_ID/SECRET and SEEKR_PUBLIC_URL first.",
+}
+
+
+def _spotify_configured() -> bool:
+    return bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET)
+
+
+def _spotify_redirect_uri() -> str:
+    return f"{SEEKR_PUBLIC_URL}/ui/settings/spotify/callback"
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -436,17 +465,19 @@ def import_start(
             request, "_import_progress.html", {"job": None, "error": str(exc)}
         )
     dry = bool(dry_run)
+    db = request.app.state.db
     job_id = spotify_jobs.new_job(playlist_id, dry, 2)
     background_tasks.add_task(
         spotify_jobs.run_job,
         job_id,
-        db=request.app.state.db,
+        db=db,
         sources=request.app.state.sources,
         client_id=SPOTIFY_CLIENT_ID,
         client_secret=SPOTIFY_CLIENT_SECRET,
         playlist_id=playlist_id,
         dry_run=dry,
         workers=2,
+        refresh_token=db.get_setting(spotify_jobs.REFRESH_TOKEN_KEY),
     )
     return templates.TemplateResponse(
         request,
@@ -461,4 +492,92 @@ def partial_import(request: Request, job_id: str):
         request,
         "_import_progress.html",
         {"job": spotify_jobs.snapshot(job_id), "error": None},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Settings + Spotify OAuth (Authorization Code)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/settings", include_in_schema=False)
+def settings_page(request: Request):
+    connected = (
+        request.app.state.db.get_setting(spotify_jobs.REFRESH_TOKEN_KEY)
+        is not None
+    )
+    message = _SPOTIFY_STATUS_MESSAGES.get(request.query_params.get("spotify", ""))
+    return templates.TemplateResponse(
+        request,
+        "settings.html",
+        _ctx(
+            request,
+            nav_active="settings",
+            spotify_configured=_spotify_configured(),
+            public_url_set=bool(SEEKR_PUBLIC_URL),
+            redirect_uri=_spotify_redirect_uri() if SEEKR_PUBLIC_URL else "",
+            connected=connected,
+            message=message,
+        ),
+    )
+
+
+@router.get("/ui/settings/spotify/connect", include_in_schema=False)
+def spotify_connect(request: Request):
+    if not _spotify_configured() or not SEEKR_PUBLIC_URL:
+        return RedirectResponse(
+            "/ui/settings?spotify=notready", status_code=_SEE_OTHER
+        )
+    state = secrets.token_urlsafe(24)
+    request.session["spotify_oauth_state"] = state
+    url = build_authorize_url(SPOTIFY_CLIENT_ID, _spotify_redirect_uri(), state)
+    return RedirectResponse(url, status_code=_SEE_OTHER)
+
+
+@router.get("/ui/settings/spotify/callback", include_in_schema=False)
+def spotify_callback(
+    request: Request, code: str = "", state: str = "", error: str = ""
+):
+    # Single-use state: pop it so a replayed callback can't reuse it.
+    expected = request.session.pop("spotify_oauth_state", None)
+    if error:
+        log.warning("Spotify OAuth returned error: %s", error)
+        return RedirectResponse(
+            "/ui/settings?spotify=denied", status_code=_SEE_OTHER
+        )
+    if not expected or not state or not secrets.compare_digest(state, expected):
+        return RedirectResponse(
+            "/ui/settings?spotify=badstate", status_code=_SEE_OTHER
+        )
+    if not code:
+        return RedirectResponse(
+            "/ui/settings?spotify=nocode", status_code=_SEE_OTHER
+        )
+    try:
+        tokens = exchange_code(
+            SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET, code,
+            _spotify_redirect_uri(),
+        )
+    except SpotifyError as exc:
+        # Ordinary config error (bad creds / redirect URI mismatch), not a
+        # bug — a warning, not a traceback.
+        log.warning("Spotify token exchange failed: %s", exc)
+        return RedirectResponse(
+            "/ui/settings?spotify=exchangefail", status_code=_SEE_OTHER
+        )
+    request.app.state.db.set_setting(
+        spotify_jobs.REFRESH_TOKEN_KEY, tokens["refresh_token"]
+    )
+    return RedirectResponse(
+        "/ui/settings?spotify=connected", status_code=_SEE_OTHER
+    )
+
+
+@router.post("/ui/settings/spotify/disconnect", include_in_schema=False)
+def spotify_disconnect(request: Request, csrf: str = Form("")):
+    if not _csrf_value_ok(request, csrf):
+        return RedirectResponse("/ui/settings", status_code=_SEE_OTHER)
+    request.app.state.db.delete_setting(spotify_jobs.REFRESH_TOKEN_KEY)
+    return RedirectResponse(
+        "/ui/settings?spotify=disconnected", status_code=_SEE_OTHER
     )

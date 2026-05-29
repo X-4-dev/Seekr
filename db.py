@@ -680,6 +680,34 @@ class Database:
             return self._hydrate_albums_with_tracks(conn, rows)
 
     # ------------------------------------------------------------------
+    # Settings (key/value)
+    # ------------------------------------------------------------------
+
+    def get_setting(self, key: str) -> Optional[str]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row else None
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, _now()),
+            )
+
+    def delete_setting(self, key: str) -> None:
+        with self._tx() as conn:
+            conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    # ------------------------------------------------------------------
     # Tracks
     # ------------------------------------------------------------------
 

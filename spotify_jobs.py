@@ -26,6 +26,10 @@ _MAX_JOBS = 50
 _jobs: "OrderedDict[str, dict]" = OrderedDict()
 _lock = threading.Lock()
 
+# db settings key under which the Spotify OAuth refresh token is stored
+# once a user connects their account via the web UI.
+REFRESH_TOKEN_KEY = "spotify_refresh_token"
+
 # Job statuses that are still in flight (UI keeps polling while in this set).
 ACTIVE_STATUSES = frozenset({"queued", "running"})
 
@@ -103,11 +107,21 @@ def run_job(
     playlist_id: str,
     dry_run: bool,
     workers: int,
+    refresh_token: Optional[str] = None,
 ) -> None:
     """Background worker body: run the import and record result/error.
-    Suitable as a FastAPI BackgroundTasks target."""
+    Suitable as a FastAPI BackgroundTasks target.
+
+    When `refresh_token` is set the import runs as the connected Spotify
+    user (private playlists, no Premium gate); any rotated refresh token
+    is persisted back to the settings store."""
     def _on_progress(done: int, total: int) -> None:
         update_job(job_id, progress={"done": done, "total": total})
+
+    on_token_refresh = None
+    if refresh_token:
+        def on_token_refresh(new_rt: str) -> None:
+            db.set_setting(REFRESH_TOKEN_KEY, new_rt)
 
     update_job(job_id, status="running")
     try:
@@ -120,6 +134,8 @@ def run_job(
             dry_run=dry_run,
             workers=workers,
             progress=_on_progress,
+            spotify_refresh_token=refresh_token,
+            on_token_refresh=on_token_refresh,
         )
         update_job(
             job_id,
