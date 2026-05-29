@@ -1,3 +1,4 @@
+<tbody id="album-group-{{ album.id }}" class="album-group">
 <tr id="album-{{ album.id }}">
   <td class="year">{{ album.year or '—' }}</td>
   <td>{{ album.title }}</td>
@@ -10,20 +11,24 @@
       <span class="badge owned">Owned</span>
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"
-              hx-target="#album-{{ album.id }}" hx-swap="outerHTML">un-own</button>
+              hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+              hx-include="#owned-filter">un-own</button>
     {% else %}
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"
-              hx-target="#album-{{ album.id }}" hx-swap="outerHTML">own</button>
+              hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+              hx-include="#owned-filter">own</button>
       {% if album.monitored %}
         {% if album.wanted %}
           <button class="badge wanted"
                   hx-post="/ui/albums/{{ album.id }}/wanted"
-                  hx-target="#album-{{ album.id }}" hx-swap="outerHTML">Wanted ✓</button>
+                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+                  hx-include="#owned-filter">Wanted ✓</button>
         {% else %}
           <button class="link"
                   hx-post="/ui/albums/{{ album.id }}/wanted"
-                  hx-target="#album-{{ album.id }}" hx-swap="outerHTML">want</button>
+                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+                  hx-include="#owned-filter">want</button>
         {% endif %}
       {% else %}
         <span class="muted">unmonitored</span>
@@ -32,3 +37,4 @@
   </td>
 </tr>
 <tr class="tracks-row"><td colspan="4" id="tracks-{{ album.id }}"></td></tr>
+</tbody>

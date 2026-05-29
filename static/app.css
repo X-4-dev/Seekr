@@ -157,6 +157,34 @@ code {
 }
 button.danger { background: var(--error); }
 
+/* album filter + sortable headers */
+.album-filter { margin: 0.25rem 0 0.5rem; }
+.album-filter label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  display: inline-flex;
+}
+.album-filter select {
+  padding: 0.35rem 0.5rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+}
+.albums th.sortable { padding: 0; }
+.albums th.sortable a {
+  display: block;
+  padding: 0.45rem 0.5rem;
+  color: var(--muted);
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+}
+.albums th.sortable a:hover { color: var(--fg); }
+.albums th.sorted a { color: var(--fg); }
+.sort-arrow { font-size: 0.7rem; }
+
 /* albums table */
 .albums { width: 100%; border-collapse: collapse; }
 .albums th, .albums td {
