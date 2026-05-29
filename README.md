@@ -82,7 +82,8 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
 | `SEEKR_API_KEY` | No | Shared secret — if set, all requests must include `X-API-Key: <value>` |
-| `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr expects to run behind TLS — session cookies are `Secure`. |
+| `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
+| `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
 | `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
 | `SEEKR_PUBLIC_URL` | No | Public `https` base URL seekr is reached at (no trailing slash). Required only for the Spotify "Connect" OAuth flow, which builds its redirect URI from it. |
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |

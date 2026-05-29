@@ -109,6 +109,17 @@ SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 SEEKR_API_KEY = os.environ.get("SEEKR_API_KEY", "")
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Session cookies are marked Secure (TLS-only) by default. For local HTTP
+# testing — where a browser won't send a Secure cookie back over
+# http://localhost — set SEEKR_INSECURE_COOKIES=1 to drop the Secure flag.
+# Never enable this on a network-exposed deployment.
+_COOKIE_SECURE = not _env_flag("SEEKR_INSECURE_COOKIES")
+
+
 def _load_or_create_session_secret() -> str:
     """Return the cookie-signing secret, generating and persisting one on
     first run. An explicit SEEKR_SESSION_SECRET wins; otherwise a random
@@ -239,11 +250,12 @@ async def _auth_middleware(request, call_next):
 # populated before it runs. add_middleware prepends, so the middleware
 # added LAST is outermost — registering Session here (after the decorator
 # above already registered the auth middleware) puts it on the outside.
-# https_only=True is safe because seekr always runs behind TLS.
+# Cookies are Secure by default (seekr is meant to run behind TLS);
+# SEEKR_INSECURE_COOKIES=1 relaxes that for local HTTP testing.
 app.add_middleware(
     SessionMiddleware,
     secret_key=_SESSION_SECRET,
-    https_only=True,
+    https_only=_COOKIE_SECURE,
     same_site="lax",
 )
 
