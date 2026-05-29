@@ -235,7 +235,7 @@ For each source, seekr pages through the artist's releases and writes them into 
 seekr tracks which albums you already have via the `owned` flag. There are three ways to set it:
 
 - **Manually** — `seekr own <album_id>` or `POST /albums/{id}/own`
-- **Filesystem scan** — `seekr scan /path/to/music` walks your music directory, matches folder names against the database by artist and album title, and marks matched albums as owned. Requires artists to already be monitored.
+- **Filesystem scan** — `seekr scan /path/to/music` walks your music directory, matches folder names against the database by artist and album title, and marks matched albums as owned. Artist folders not yet in the database are resolved and added the same way the collection importer does (MusicBrainz/Discogs/Deezer IDs from the album's tags first, Discogs name search as a fallback), then their albums are marked owned in the same pass. Pass `--no-add-artists` to skip unknown artists instead.
 - **Collection importer** — reads MusicBrainz, Discogs, or Deezer artist IDs from MP3 tag frames (written by beets at tagging time) to identify each album's contributing artist(s) accurately, then adds any artist not yet monitored and marks the album owned. Multi-value tags (collaborations) fan out: the album is registered under each contributing artist's discography.
 
 When an album is marked owned, it is also set `monitored = 0`. Owned albums disappear from the missing and wanted lists automatically — you already have them.
@@ -315,7 +315,8 @@ seekr wanted                           # List all wanted releases (with tracks)
 seekr wanted artists                   # List artists with wanted releases
 
 seekr own <album_id> [...]             # Mark albums as owned
-seekr scan [path]                      # Scan filesystem and mark owned
+seekr scan [path]                      # Scan filesystem, add missing artists,
+                                       #   and mark owned (--no-add-artists to skip)
 
 seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
@@ -520,11 +521,19 @@ Requires `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` to be set on the server
 
 ### Filesystem scan
 
-Scan a local music folder and mark albums as owned. Expects the standard `Artist/Album (Year)/` directory layout. Artists must already be monitored — this importer never creates artists, only matches existing rows by name.
+Scan a local music folder and mark albums as owned. Expects the standard `Artist/Album (Year)/` directory layout.
+
+Artist folders that aren't yet monitored are resolved and added the same way the [collection importer](#collection-importer) does — MusicBrainz/Discogs/Deezer IDs read from the album's tags first, Discogs name search as a fallback — and their albums are marked owned in the same pass. Unlike `import-collection`, `mutagen` is optional here: without it, missing artists are resolved by name search only. Pass `--no-add-artists` for the old behaviour (skip any artist not already in the DB).
 
 ```bash
-seekr scan /path/to/music [--dry-run]
+seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|all|selected]
 ```
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--dry-run` | off | Report what would be added/marked owned without changing anything |
+| `--no-add-artists` | off | Skip directories whose artist isn't already monitored (no resolution, no Discogs/MB/Deezer lookups) |
+| `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 
@@ -567,14 +576,14 @@ pip install -r requirements-cli.txt   # adds mutagen + tqdm
 export SEEKR_URL=http://localhost:8000
 export SEEKR_API_KEY=...               # only if server auth is enabled
 
-seekr import-collection /path/to/music --monitor-mode none --workers 4
+seekr import-collection /path/to/music --monitor-mode all --workers 4
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `--dry-run` | off | Preview without writing |
 | `--workers` | `MAX_WORKERS`, else `PROXY_IP_COUNT`, else `2` | Client-side parallel workers (capped to 64). When omitted it tracks the proxy pool the same way `/sync` does, so a single `PROXY_IP_COUNT` flip scales both. The per-artist work is I/O-latency-bound, so values at or somewhat above your IP count keep every upstream IP busy. |
-| `--monitor-mode` | `none` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
+| `--monitor-mode` | `all` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
 | `--rebuild-cache` | off | Ignore any cached scan and walk the filesystem fresh |
 | `--summary-file` | timestamped default | Write the post-import summary to this path instead of the default location |
 | `--verbose` | off | Debug logging |

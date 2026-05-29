@@ -47,7 +47,15 @@ Usage:
     seekr wanted artists                     List artists with wanted releases
 
     seekr own <album_id> [...]               Mark albums as owned
-    seekr scan [path]                        Scan filesystem and mark owned
+    seekr scan [path]                        Scan filesystem and mark owned.
+                                                Artist folders not yet in the DB
+                                                are resolved and added the same
+                                                way import-collection does (tag
+                                                IDs first, Discogs name search
+                                                fallback). Use --no-add-artists
+                                                to skip unknown artists instead,
+                                                and --monitor-mode to set the
+                                                mode for added artists.
 
 Identifiers:
     Numeric <id> args (in remove/sync/albums/missing/want/unwant) refer to
@@ -1037,11 +1045,18 @@ def cmd_own(args: list[str]) -> None:
 
 
 # ===========================================================================
-# § scan — filesystem -> mark owned
+# § scan — filesystem -> mark owned (+ add missing artists)
 #
-# Lightweight: assumes artists are already in the DB. No Discogs lookups,
-# no artist creation. For full collection import (with artist creation
-# from tagged music) use `seekr import-collection`.
+# Walks a music_root of <artist>/<album> directories and marks matching
+# albums owned. Artist directories not yet in the DB are resolved and added
+# the same way `seekr import-collection` does — MusicBrainz/Discogs/Deezer
+# IDs read from the album's tags first, Discogs name search as a fallback —
+# reusing the resolve/add helpers in the import-collection section below.
+# Pass --no-add-artists for the old lightweight behaviour (skip unknowns).
+#
+# Unlike import-collection, mutagen is optional here: without it, missing
+# artists are resolved by name search only. For a full tagged-library
+# import (including album-level tag matching) use `seekr import-collection`.
 # ===========================================================================
 
 
@@ -1055,7 +1070,135 @@ def _contains_audio_files(path: Path) -> bool:
     return False
 
 
-def _run_scan(music_root: Path, dry_run: bool) -> int:
+def _try_import_id3() -> tuple[Any, Any]:
+    """Best-effort import of mutagen's ID3 reader for scan's artist-add
+    path. scan works with only `requests` installed, so a missing mutagen
+    degrades to name-search resolution rather than erroring (unlike
+    import-collection, which requires it). Returns (ID3, ID3NoHeaderError)
+    or (None, None) when mutagen isn't available."""
+    try:
+        from mutagen.id3 import ID3, ID3NoHeaderError  # noqa: WPS433
+        return ID3, ID3NoHeaderError
+    except ImportError:
+        return None, None
+
+
+def _read_artist_dir_tag_ids(
+    album_dirs: list[Path], ID3, ID3NoHeaderError,
+) -> list[str]:
+    """Read MusicBrainz/Discogs/Deezer artist-ID tags from the first audio
+    file found under an artist's album directories, so scan can resolve a
+    missing artist by tag the way import-collection does. Returns [] when
+    no taggable file is found."""
+    for album_dir in album_dirs:
+        sample = _first_audio_file(album_dir)
+        if sample is None:
+            continue
+        tag_ids = _read_artist_ids_from_file(sample, ID3, ID3NoHeaderError)
+        if tag_ids:
+            return tag_ids
+    return []
+
+
+def _scan_resolve_and_add(
+    ctx: "_CollectionCtx", artist_name: str, tag_ids: list[str],
+) -> list[int]:
+    """Resolve an artist directory absent from the DB and add it the same
+    way import-collection does — tag IDs (MB/Discogs/Deezer) first, Discogs
+    name search as the fallback — via the shared resolve/add helpers. The
+    add itself (and its 409/transient/permanent handling and stats) is
+    `_add_resolved_artist`, exactly as the importer uses it.
+
+    Returns the local artist_id(s) now monitored for this directory — one
+    in the common case, several when a collaboration folder's tags name
+    multiple contributors (or [-1] under --dry-run)."""
+    resolved_list = _resolve_from_tags(ctx, tag_ids, artist_name) if tag_ids else []
+    if not resolved_list:
+        resolved_one = _resolve_from_name(ctx, artist_name)
+        if resolved_one is None:
+            return []
+        resolved_list = [resolved_one]
+
+    artist_ids: list[int] = []
+    with ctx.monitored_lock:
+        for resolved in resolved_list:
+            existing = _lookup_existing_artist(ctx, resolved)
+            if existing is not None:
+                artist_ids.append(existing.artist_id)
+                continue
+            added_id = _add_resolved_artist(ctx, resolved)
+            if added_id is not None:
+                artist_ids.append(added_id)
+    return artist_ids
+
+
+def _scan_mark_owned_for_dir(
+    ctx: "_CollectionCtx", artist_name: str,
+    album_dirs: list[Path], artist_ids: list[int],
+) -> None:
+    """Match each album directory against the monitored album(s) of any of
+    the given artist_ids and mark the match owned. A directory matched
+    under the first artist that owns it (collaboration folders resolve to
+    several artist_ids; the album lives under each)."""
+    c = ctx.client
+    albums_by_artist: dict[int, list] = {}
+
+    for album_dir in album_dirs:
+        if not _contains_audio_files(album_dir):
+            continue
+
+        raw = album_dir.name.strip()
+        m = YEAR_DIR_RE.match(raw)
+        if m:
+            title = m.group(1).strip()
+            year: Optional[int] = int(m.group(2))
+        else:
+            title = raw
+            year = None
+
+        matched = None
+        for aid in artist_ids:
+            if aid not in albums_by_artist:
+                resp = c.get(f"/artists/{aid}/albums")
+                if request_failed(resp):
+                    log.warning("failed albums for artist_id=%d: HTTP %d",
+                                aid, resp.status_code)
+                    _bump(ctx, "artists_failed")
+                    albums_by_artist[aid] = []
+                    continue
+                albums_by_artist[aid] = resp or []
+            matched = find_matching_album(title, year, albums_by_artist[aid])
+            if matched:
+                break
+
+        if not matched:
+            log.warning("no match: %s — %s", artist_name, title)
+            _bump(ctx, "albums_not_matched")
+            continue
+
+        if matched.get("owned"):
+            _bump(ctx, "albums_already_owned")
+            continue
+
+        if ctx.dry_run:
+            log.info("[DRY] would mark owned: %s — %s", artist_name, matched["title"])
+            _bump(ctx, "albums_marked_owned")
+            continue
+
+        res = c.post(f"/albums/{matched['id']}/own")
+        if request_failed(res):
+            log.error("failed: %s — %s (HTTP %d)",
+                      artist_name, matched["title"], res.status_code)
+            _bump(ctx, "albums_failed")
+            continue
+        log.info("marked owned: %s — %s", artist_name, matched["title"])
+        _bump(ctx, "albums_marked_owned")
+
+
+def _run_scan(
+    music_root: Path, *, dry_run: bool,
+    add_artists: bool = True, monitor_mode: str = "all",
+) -> int:
     c = client()
 
     artists_resp = c.get("/artists")
@@ -1063,10 +1206,41 @@ def _run_scan(music_root: Path, dry_run: bool) -> int:
         log.error("could not fetch /artists (HTTP %d %s)",
                   artists_resp.status_code, artists_resp.detail)
         return 2
-    artist_lookup = {artist_lookup_key(a["name"]): a for a in artists_resp}
-    log.info("loaded %d artists from API", len(artist_lookup))
+
+    # One pass over /artists builds both the by-name fast path (for already
+    # monitored directories) and the cross-ref caches the import-collection
+    # resolver uses for dedup when adding a missing artist.
+    by_name: dict[str, ArtistRecord] = {}
+    by_discogs: dict[int, ArtistRecord] = {}
+    by_mb: dict[str, ArtistRecord] = {}
+    by_deezer: dict[int, ArtistRecord] = {}
+    for a in artists_resp or []:
+        rec = _make_record(a)
+        if rec is None:
+            continue
+        by_name[artist_lookup_key(rec.name)] = rec
+        if rec.discogs_id is not None:
+            by_discogs[rec.discogs_id] = rec
+        if rec.mb_id:
+            by_mb[rec.mb_id] = rec
+        if rec.deezer_id is not None:
+            by_deezer[rec.deezer_id] = rec
+    log.info("loaded %d artists from API", len(by_name))
 
     stats: dict[str, int] = defaultdict(int)
+    ctx = _CollectionCtx(
+        client=c, dry_run=dry_run, monitor_mode=monitor_mode,
+        monitored_by_discogs=by_discogs, monitored_by_mb=by_mb,
+        monitored_by_deezer=by_deezer, monitored_by_name=by_name,
+        monitored_lock=threading.Lock(), stats=stats,
+        stats_lock=threading.Lock(), unmatched=[],
+        unmatched_lock=threading.Lock(),
+    )
+
+    ID3, ID3NoHeaderError = _try_import_id3() if add_artists else (None, None)
+    if add_artists and ID3 is None:
+        log.warning("mutagen not installed — new artists will be resolved by "
+                    "name search only (install mutagen for tag-based matching)")
 
     artist_dirs = sorted(
         d for d in music_root.iterdir()
@@ -1075,18 +1249,6 @@ def _run_scan(music_root: Path, dry_run: bool) -> int:
 
     for artist_dir in artist_dirs:
         artist_name = artist_dir.name.strip()
-        artist = artist_lookup.get(artist_lookup_key(artist_name))
-        if not artist:
-            stats["artists_not_in_db"] += 1
-            continue
-
-        api_albums = c.get(f"/artists/{artist['id']}/albums")
-        if request_failed(api_albums):
-            log.warning("failed albums for %s: HTTP %d",
-                        artist_name, api_albums.status_code)
-            stats["artists_failed"] += 1
-            continue
-
         try:
             album_dirs = sorted(
                 d for d in artist_dir.iterdir()
@@ -1095,46 +1257,33 @@ def _run_scan(music_root: Path, dry_run: bool) -> int:
         except (PermissionError, OSError):
             continue
 
-        for album_dir in album_dirs:
-            if not _contains_audio_files(album_dir):
+        rec = by_name.get(artist_lookup_key(artist_name))
+        if rec is not None:
+            artist_ids = [rec.artist_id]
+        elif not add_artists:
+            stats["artists_not_in_db"] += 1
+            continue
+        else:
+            tag_ids = (
+                _read_artist_dir_tag_ids(album_dirs, ID3, ID3NoHeaderError)
+                if ID3 is not None else []
+            )
+            artist_ids = _scan_resolve_and_add(ctx, artist_name, tag_ids)
+            if not artist_ids:
+                log.warning("could not resolve/add artist: %s", artist_name)
+                stats["artists_not_added"] += 1
+                continue
+            # A dry-run add returns the -1 placeholder, so there's no real
+            # artist on the server to fetch albums from — report and move on.
+            if artist_ids == [-1]:
+                log.info("[DRY] would add artist then mark its albums owned: %s",
+                         artist_name)
                 continue
 
-            raw = album_dir.name.strip()
-            m = YEAR_DIR_RE.match(raw)
-            if m:
-                title = m.group(1).strip()
-                year = int(m.group(2))
-            else:
-                title = raw
-                year = None
-
-            matched = find_matching_album(title, year, api_albums)
-            if not matched:
-                log.warning("no match: %s — %s", artist_name, title)
-                stats["albums_not_matched"] += 1
-                continue
-
-            if matched.get("owned"):
-                stats["albums_already_owned"] += 1
-                continue
-
-            if dry_run:
-                log.info("[DRY] would mark owned: %s — %s",
-                         artist_name, matched["title"])
-                stats["albums_marked_owned"] += 1
-                continue
-
-            res = c.post(f"/albums/{matched['id']}/own")
-            if request_failed(res):
-                log.error("failed: %s — %s (HTTP %d)",
-                          artist_name, matched["title"], res.status_code)
-                stats["albums_failed"] += 1
-                continue
-            log.info("marked owned: %s — %s", artist_name, matched["title"])
-            stats["albums_marked_owned"] += 1
+        _scan_mark_owned_for_dir(ctx, artist_name, album_dirs, artist_ids)
 
     print("\n" + "=" * 60)
-    print("OWNERSHIP SUMMARY")
+    print("SCAN SUMMARY")
     print("=" * 60)
     for k, v in sorted(stats.items()):
         print(f"{k.replace('_', ' ').title():35} {v}")
@@ -1145,6 +1294,17 @@ def cmd_scan(args: list[str]) -> None:
     p = argparse.ArgumentParser(prog="seekr scan")
     p.add_argument("music_root", nargs="?", default=MUSIC_ROOT or None)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--no-add-artists", dest="add_artists", action="store_false",
+        help="skip directories whose artist isn't already in the DB "
+             "(the old lightweight behaviour) instead of resolving and "
+             "adding them the way import-collection does.",
+    )
+    p.add_argument(
+        "--monitor-mode", default="all", choices=["none", "all", "selected"],
+        help="monitor mode for any artists added during the scan "
+             "(default: all).",
+    )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
 
@@ -1158,7 +1318,10 @@ def cmd_scan(args: list[str]) -> None:
     if not root.exists() or not root.is_dir():
         error(f"invalid music root: {root}")
 
-    sys.exit(_run_scan(root, dry_run=ns.dry_run))
+    sys.exit(_run_scan(
+        root, dry_run=ns.dry_run,
+        add_artists=ns.add_artists, monitor_mode=ns.monitor_mode,
+    ))
 
 
 # ===========================================================================
@@ -2331,7 +2494,7 @@ def cmd_import_collection(args: list[str]) -> None:
              f"PROXY_IP_COUNT, else {DEFAULT_IMPORT_WORKERS} "
              f"(clamped to 1-{MAX_IMPORT_WORKERS}).",
     )
-    p.add_argument("--monitor-mode", default="none",
+    p.add_argument("--monitor-mode", default="all",
                    choices=["none", "all", "selected"])
     p.add_argument("--rebuild-cache", action="store_true",
                    help="ignore any cached scan and walk the filesystem fresh")

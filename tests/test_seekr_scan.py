@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import threading
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -68,21 +69,38 @@ class ArtistLookupKeyTest(unittest.TestCase):
 
 
 class _FakeClient:
-    def __init__(self, artists, albums_by_id, *, post_ok=True):
+    def __init__(
+        self, artists, albums_by_id, *, post_ok=True,
+        search=None, add_response=None,
+    ):
         self._artists = artists
         self._albums = albums_by_id
         self.posts: list[str] = []
         self._post_ok = post_ok
+        # Discogs name-search results + the POST /artists response, used by
+        # the add-missing-artist path. Default to "no search hits" so tests
+        # that don't opt in see an unknown artist simply not get added.
+        self._search = search if search is not None else []
+        self._add_response = add_response or {"artist_id": 999, "albums_synced": 0}
+        self.added_payloads: list[dict] = []
 
-    def get(self, path):
+    def get(self, path, *, tolerate=(), **params):
         if path == "/artists":
             return self._artists
+        if path == "/artists/search":
+            return self._search
         # /artists/{id}/albums
         aid = int(path.split("/")[2])
         return self._albums.get(aid, [])
 
-    def post(self, path):
+    def post(self, path, payload=None):
         self.posts.append(path)
+        if path == "/artists":
+            self.added_payloads.append(payload)
+            if not self._post_ok:
+                return cli._RequestFailed(500, "boom")
+            resp = self._add_response
+            return resp() if callable(resp) else resp
         if self._post_ok:
             return {"status": "ok"}
         return cli._RequestFailed(500, "boom")
@@ -136,12 +154,63 @@ class RunScanTest(unittest.TestCase):
             cli._run_scan(self.root, dry_run=False)
         self.assertEqual(fake.posts, [])
 
-    def test_artist_not_in_db_skipped(self):
+    def test_artist_not_in_db_skipped_with_no_add(self):
+        # --no-add-artists keeps the old lightweight behaviour: unknown
+        # artists are skipped without any resolution attempt.
         _music_tree(self.root, {"Unknown Artist": ["Some Album (2000)"]})
         fake = _FakeClient(artists=[], albums_by_id={})
         with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False, add_artists=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.posts, [])
+
+    def test_unresolvable_unknown_artist_not_added(self):
+        # Default behaviour: try to add, but a name search with no hits
+        # leaves the artist unadded (and no albums marked).
+        _music_tree(self.root, {"Unknown Artist": ["Some Album (2000)"]})
+        fake = _FakeClient(artists=[], albums_by_id={}, search=[])
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3", return_value=(None, None)):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
+        self.assertEqual(fake.added_payloads, [])
+        self.assertEqual(fake.posts, [])
+
+    def test_unknown_artist_resolved_added_and_marked_owned(self):
+        # Default behaviour: an unknown artist is resolved via Discogs name
+        # search, added the import-collection way, then its album marked owned.
+        _music_tree(self.root, {"Boards of Canada": ["Geogaddi (2002)"]})
+        fake = _FakeClient(
+            artists=[],
+            albums_by_id={
+                2: [{"id": 22, "title": "Geogaddi", "year": 2002, "owned": 0}],
+            },
+            search=[{"name": "Boards of Canada", "discogs_id": 20, "thumb": None}],
+            add_response={"artist_id": 2, "albums_synced": 1},
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3", return_value=(None, None)):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(fake.added_payloads), 1)
+        self.assertEqual(fake.added_payloads[0]["discogs_id"], 20)
+        # Default monitor mode for scan-added artists is "all".
+        self.assertEqual(fake.added_payloads[0]["monitor_mode"], "all")
+        self.assertIn("/artists", fake.posts)
+        self.assertIn("/albums/22/own", fake.posts)
+
+    def test_dry_run_does_not_add_unknown_artist(self):
+        _music_tree(self.root, {"Boards of Canada": ["Geogaddi (2002)"]})
+        fake = _FakeClient(
+            artists=[],
+            albums_by_id={},
+            search=[{"name": "Boards of Canada", "discogs_id": 20}],
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3", return_value=(None, None)):
+            rc = cli._run_scan(self.root, dry_run=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.added_payloads, [])
         self.assertEqual(fake.posts, [])
 
     def test_album_without_audio_skipped(self):
@@ -174,6 +243,53 @@ class ContainsAudioTest(unittest.TestCase):
             d = Path(tmp)
             (d / "notes.txt").write_text("x")
             self.assertFalse(cli._contains_audio_files(d))
+
+
+class ScanResolveAndAddTest(unittest.TestCase):
+    """The helper that resolves+adds a missing artist the import-collection
+    way. Reuses the shared resolve/add helpers, so this mainly covers the
+    name-search fallback, cross-ref dedup, and the dry-run placeholder."""
+
+    def _ctx(self, client, *, dry_run=False, **caches):
+        return cli._CollectionCtx(
+            client=client, dry_run=dry_run, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_name_search_fallback_when_no_tags(self):
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Aphex Twin", "discogs_id": 5, "thumb": None}],
+            add_response={"artist_id": 42, "albums_synced": 3},
+        )
+        ctx = self._ctx(fake)
+        self.assertEqual(cli._scan_resolve_and_add(ctx, "Aphex Twin", []), [42])
+        self.assertEqual(ctx.stats.get("artists_added"), 1)
+
+    def test_existing_cross_ref_reused_not_readded(self):
+        rec = cli.ArtistRecord(artist_id=7, name="Aphex Twin", discogs_id=5)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Aphex Twin", "discogs_id": 5, "thumb": None}],
+        )
+        ctx = self._ctx(fake, by_discogs={5: rec})
+        self.assertEqual(cli._scan_resolve_and_add(ctx, "Aphex Twin", []), [7])
+        self.assertEqual(fake.added_payloads, [])  # dedup: no POST /artists
+
+    def test_dry_run_returns_placeholder(self):
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Aphex Twin", "discogs_id": 5}],
+        )
+        ctx = self._ctx(fake, dry_run=True)
+        self.assertEqual(cli._scan_resolve_and_add(ctx, "Aphex Twin", []), [-1])
+        self.assertEqual(fake.added_payloads, [])
 
 
 class CmdScanValidationTest(unittest.TestCase):
