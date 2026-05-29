@@ -296,6 +296,57 @@ class OwnershipAndMonitorTest(_DBFixture):
         self.assertFalse(self.db.set_monitor_mode(999_999, "none"))
 
 
+class TrackCandidatesTest(_DBFixture):
+    """get_track_candidates selects the album set a track fetch should
+    target for each scope: missing (monitored/unowned), owned, and all
+    (the union). Owned albums are excluded from 'missing' so the historic
+    lazy-loading-avoidance default is preserved."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Test", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Missing", 2000),
+            _album_record("Owned", 2001),
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.missing_id = next(r["id"] for r in rows if r["title"] == "Missing")
+        self.owned_id = next(r["id"] for r in rows if r["title"] == "Owned")
+        # Owning clears monitored, so "Owned" leaves the missing scope.
+        self.db.set_owned(self.owned_id, True)
+
+    def _titles(self, scope):
+        return {a["title"] for a in self.db.get_track_candidates(self.aid, scope)}
+
+    def test_missing_scope_excludes_owned(self):
+        self.assertEqual(self._titles("missing"), {"Missing"})
+
+    def test_owned_scope_only_owned(self):
+        self.assertEqual(self._titles("owned"), {"Owned"})
+
+    def test_all_scope_is_union(self):
+        self.assertEqual(self._titles("all"), {"Missing", "Owned"})
+
+    def test_default_scope_is_missing(self):
+        self.assertEqual(
+            {a["title"] for a in self.db.get_track_candidates(self.aid)},
+            {"Missing"},
+        )
+
+    def test_missing_albums_raw_matches_missing_scope(self):
+        self.assertEqual(
+            {a["title"] for a in self.db.get_missing_albums_raw(self.aid)},
+            self._titles("missing"),
+        )
+
+    def test_unknown_scope_rejected(self):
+        with self.assertRaises(ValueError):
+            self.db.get_track_candidates(self.aid, "bogus")
+
+
 class GetArtistsFilterTest(_DBFixture):
     def setUp(self):
         super().setUp()
@@ -325,6 +376,187 @@ class GetArtistsFilterTest(_DBFixture):
         self.assertEqual(self.db.get_artists(q="%"), [])
         # A literal '_' in the query must also be inert.
         self.assertEqual(self.db.get_artists(q="_"), [])
+
+
+class SaveTracksTest(_DBFixture):
+    """save_tracks replaces an album's tracks, stamps tracks_synced_at, and
+    renumbers positions per-medium only when the source emitted duplicate or
+    non-positive positions (the safety net against the unique-key collision
+    that would otherwise silently drop a track)."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.db.upsert_albums(self.aid, [_album_record("Album")])
+        self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def _titles_in_order(self):
+        media = self.db.get_album_tracks(self.album_id)
+        return [t["title"] for m in media for t in m["tracks"]]
+
+    def test_clean_positions_preserved(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"},
+            {"medium_number": 1, "position": 2, "title": "Two"},
+        ])
+        self.assertEqual(self._titles_in_order(), ["One", "Two"])
+        self.assertIsNotNone(self.db.get_album(self.album_id)["tracks_synced_at"])
+
+    def test_duplicate_positions_renumbered_in_order(self):
+        # Both position=0 -> renumber 1,2 in input order; neither dropped.
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 0, "title": "First"},
+            {"medium_number": 1, "position": 0, "title": "Second"},
+        ])
+        self.assertEqual(self._titles_in_order(), ["First", "Second"])
+
+    def test_multi_medium_grouped(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "D1T1"},
+            {"medium_number": 2, "position": 1, "title": "D2T1"},
+        ])
+        media = self.db.get_album_tracks(self.album_id)
+        self.assertEqual([m["mediumNumber"] for m in media], [1, 2])
+
+    def test_replaces_existing_tracks(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "Old"},
+        ])
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "New"},
+        ])
+        self.assertEqual(self._titles_in_order(), ["New"])
+
+    def test_empty_tracklist_still_stamps(self):
+        self.db.save_tracks(self.album_id, [])
+        self.assertEqual(self.db.get_album_tracks(self.album_id), [])
+        self.assertIsNotNone(self.db.get_album(self.album_id)["tracks_synced_at"])
+
+
+class WantedAndHydrationTest(_DBFixture):
+    """The presentation queries that nest tracks under media and the
+    wanted/missing aggregates the API exposes."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Artist A", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Wanted One", 2000),
+            _album_record("Plain", 2001),
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.wanted_id = next(r["id"] for r in rows if r["title"] == "Wanted One")
+        self.db.save_tracks(self.wanted_id, [
+            {"medium_number": 1, "position": 1, "title": "T1"},
+        ])
+
+    def test_get_missing_albums_hydrates_tracks(self):
+        missing = self.db.get_missing_albums(self.aid)
+        self.assertEqual({a["title"] for a in missing}, {"Wanted One", "Plain"})
+        wanted = next(a for a in missing if a["title"] == "Wanted One")
+        self.assertEqual(wanted["media"][0]["tracks"][0]["title"], "T1")
+        self.assertEqual(wanted["artistName"], "Artist A")
+        self.assertEqual(wanted["releaseDate"], "2000-01-01")
+
+    def test_set_album_wanted_surfaces_in_aggregate(self):
+        self.db.set_album_wanted(self.wanted_id, True)
+        all_wanted = self.db.get_all_wanted_missing()
+        self.assertEqual([a["title"] for a in all_wanted], ["Wanted One"])
+
+    def test_set_wanted_for_artist_marks_all_missing(self):
+        self.db.set_wanted_for_artist(self.aid, True)
+        all_wanted = self.db.get_all_wanted_missing()
+        self.assertEqual(
+            {a["title"] for a in all_wanted}, {"Wanted One", "Plain"},
+        )
+
+    def test_get_wanted_artists_counts(self):
+        self.db.set_wanted_for_artist(self.aid, True)
+        artists = self.db.get_wanted_artists()
+        self.assertEqual(len(artists), 1)
+        self.assertEqual(artists[0]["name"], "Artist A")
+        self.assertEqual(artists[0]["wanted_albums"], 2)
+
+    def test_owned_album_excluded_from_wanted(self):
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.db.set_owned(self.wanted_id, True)  # owning clears monitored
+        all_wanted = self.db.get_all_wanted_missing()
+        self.assertEqual([a["title"] for a in all_wanted], ["Plain"])
+
+    def test_null_year_yields_null_release_date(self):
+        self.db.upsert_albums(self.aid, [_album_record("NoYear", None)])
+        rows = self.db.get_missing_albums(self.aid)
+        no_year = next(a for a in rows if a["title"] == "NoYear")
+        self.assertIsNone(no_year["releaseDate"])
+
+
+class UpdateAlbumSourceIdTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.db.upsert_albums(self.aid, [_album_record("Album")])
+        self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def test_sets_valid_column(self):
+        self.db.update_album_source_id(self.album_id, "deezer_album_id", 999)
+        self.assertEqual(self.db.get_album(self.album_id)["deezer_album_id"], 999)
+
+    def test_rejects_unknown_column(self):
+        with self.assertRaises(ValueError):
+            self.db.update_album_source_id(self.album_id, "evil_column", 1)
+
+
+class SetOwnedForceMonitorTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1",
+            name="Test", monitor_mode="all",
+        )
+        self.db.upsert_albums(self.aid, [_album_record("Album")])
+        self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def test_force_monitor_keeps_monitored_on_own(self):
+        # The owned-track-sync use case wants owned albums to stay monitored.
+        self.db.set_owned(self.album_id, True, force_monitor=True)
+        row = self.db.get_album(self.album_id)
+        self.assertEqual(row["owned"], 1)
+        self.assertEqual(row["monitored"], 1)
+        self.assertEqual(row["monitor_override"], 1)
+
+
+class RemoveArtistCascadeTest(_DBFixture):
+    def test_remove_cascades_to_albums_and_tracks(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.db.upsert_albums(aid, [_album_record("Album")])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "T1"},
+        ])
+        self.db.remove_artist(aid)
+        self.assertIsNone(self.db.get_artist(aid))
+        self.assertEqual(self.db.get_albums_for_artist(aid), [])
+        # Tracks gone too (FK ON DELETE CASCADE).
+        self.assertEqual(self.db.get_album_tracks(album_id), [])
+
+
+class UpdateSyncedAtTest(_DBFixture):
+    def test_stamps_synced_at(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.assertIsNone(self.db.get_artist(aid)["synced_at"])
+        self.db.update_artist_synced_at(aid)
+        self.assertIsNotNone(self.db.get_artist(aid)["synced_at"])
 
 
 class ReleaseTypeVocabTest(unittest.TestCase):

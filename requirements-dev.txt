@@ -1,0 +1,10 @@
+# Dev/test-only dependencies (not needed at runtime).
+#
+# Installed by CI on top of requirements.txt before running the test suite.
+# httpx backs starlette's TestClient, which the web/API route tests use to
+# exercise main.py + web.py through the real ASGI stack. coverage measures
+# how much of the codebase the suite exercises.
+-r requirements.txt
+
+httpx>=0.27.0
+coverage>=7.0.0

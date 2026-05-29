@@ -406,10 +406,16 @@ def fetch_tracks_only_for_artist(
     sources: SourceRegistry,
     db: Database,
     artist_id: int,
+    *,
+    track_scope: str = "missing",
 ) -> int:
     """
-    Fetch tracks for an artist's monitored/unowned albums that don't have
-    tracks yet, WITHOUT re-paginating their discography from any source.
+    Fetch tracks for an artist's albums (selected by `track_scope`) that
+    don't have tracks yet, WITHOUT re-paginating their discography from any
+    source.
+
+    `track_scope` is one of "missing" (monitored/unowned, the default),
+    "owned", or "all" — see db.get_track_candidates.
 
     The Deezer catalog is only built lazily, and only if at least one album
     is missing both a deezer_album_id and (already has) no tracks. This
@@ -421,7 +427,7 @@ def fetch_tracks_only_for_artist(
         raise ValueError(f"artist {artist_id} not found")
 
     missing = [
-        a for a in db.get_missing_albums_raw(artist_id)
+        a for a in db.get_track_candidates(artist_id, track_scope)
         if not a.get("tracks_synced_at")
     ]
     if not missing:
@@ -453,11 +459,19 @@ def sync_artist(
     artist_id: int,
     *,
     fetch_tracks: bool = True,
+    track_scope: str = "missing",
     album_executor: Optional[ThreadPoolExecutor] = None,
 ) -> SyncReport:
     """
     Sync one artist's full discography across all configured sources, then
-    optionally fetch tracks for any monitored/unowned albums missing them.
+    optionally fetch tracks for its albums missing them.
+
+    `track_scope` selects which albums get tracks: "missing" (monitored/
+    unowned, the default), "owned", or "all". It only widens what we attempt
+    to fetch — the synced_at completeness check below stays "missing"-only
+    (see the artist_needs_track_sync call) so that an owned album with no
+    tracks available from any source can't permanently block synced_at and
+    break the --skip-synced-within filter.
 
     `artist_id` is the local DB primary key. Each source is consulted only
     if the corresponding cross-reference ID is populated on the artist row
@@ -524,7 +538,7 @@ def sync_artist(
     fully_complete = True
     if fetch_tracks:
         refreshed = db.get_artist(artist_id) or artist
-        missing = db.get_missing_albums_raw(artist_id)
+        missing = db.get_track_candidates(artist_id, track_scope)
         report.tracks_fetched = _fetch_tracks_for_artist(
             sources, db, refreshed, missing, deezer_catalog,
             executor=album_executor,
@@ -560,6 +574,7 @@ def sync_all_artists(
     max_workers: int = DEFAULT_PARALLEL_ARTISTS,
     name_prefix: Optional[str] = None,
     skip_synced_within: Optional[timedelta] = None,
+    track_scope: str = "missing",
 ) -> list[SyncReport]:
     """
     Sync every artist in parallel, bounded by `max_workers`.
@@ -646,7 +661,10 @@ def sync_all_artists(
             max_workers=max_workers, thread_name_prefix="sync",
         ) as ex:
             futures = {
-                ex.submit(sync_artist, sources, db, a["id"], album_executor=album_ex): a
+                ex.submit(
+                    sync_artist, sources, db, a["id"],
+                    track_scope=track_scope, album_executor=album_ex,
+                ): a
                 for a in artists
             }
             for i, fut in enumerate(as_completed(futures), 1):

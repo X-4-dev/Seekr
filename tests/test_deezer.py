@@ -93,5 +93,94 @@ class ResolveArtistTest(unittest.TestCase):
         self.assertEqual(rid, 2)
 
 
+class ListAlbumsTest(unittest.TestCase):
+    """list_albums_with_catalog normalises Deezer's record_type ->
+    release_type, parses the 4-digit year (rejecting out-of-range), and
+    follows the `next` pagination cursor."""
+
+    def test_parses_fields_and_type_map(self):
+        client = _make_client()
+        page = {
+            "data": [
+                {"id": 5, "title": "LP", "record_type": "album",
+                 "release_date": "1994-08-22", "cover_medium": "c"},
+                {"id": 6, "title": "An EP", "record_type": "ep",
+                 "release_date": "2001-01-01"},
+                {"id": 7, "title": "Single", "record_type": "single",
+                 "release_date": ""},
+                {"id": 8, "title": "Weird", "record_type": "mystery",
+                 "release_date": "1700-01-01"},  # out-of-range year
+            ],
+        }
+        with patch.object(client, "get", return_value=page):
+            out = list(client.list_albums_with_catalog(123))
+        albums = {a.title: (a, aid) for a, aid in out}
+        self.assertEqual(albums["LP"][0].release_type, "Album")
+        self.assertEqual(albums["LP"][0].year, 1994)
+        self.assertEqual(albums["An EP"][0].release_type, "EP")
+        self.assertEqual(albums["Single"][0].release_type, "Single")
+        self.assertIsNone(albums["Single"][0].year)  # empty release_date
+        self.assertEqual(albums["Weird"][0].release_type, "Other")  # unknown type
+        self.assertIsNone(albums["Weird"][0].year)  # year out of range -> None
+        self.assertEqual(albums["LP"][1], 5)  # deezer_album_id
+
+    def test_pagination_follows_next(self):
+        client = _make_client()
+        page1 = {"data": [{"id": 1, "title": "A", "record_type": "album"}],
+                 "next": "https://api.deezer.com/next"}
+        page2 = {"data": [{"id": 2, "title": "B", "record_type": "album"}]}
+        with patch.object(client, "get", side_effect=[page1, page2]):
+            out = list(client.list_albums_with_catalog(123))
+        self.assertEqual([a.title for a, _ in out], ["A", "B"])
+
+    def test_empty_response_stops(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(list(client.list_albums_with_catalog(123)), [])
+
+    def test_build_catalog_maps_normalized_title(self):
+        client = _make_client()
+        page = {"data": [
+            {"id": 50, "title": "Dummy!", "record_type": "album"},
+        ]}
+        with patch.object(client, "get", return_value=page):
+            catalog = client.build_catalog(123)
+        from matching import normalize_title
+        self.assertEqual(catalog[normalize_title("Dummy!")], 50)
+
+
+class FetchTracksTest(unittest.TestCase):
+    def test_parses_tracks(self):
+        client = _make_client()
+        body = {"data": [
+            {"title": "One", "disk_number": 1, "track_position": 1},
+            {"title": "Two", "disk_number": 1, "track_position": 2},
+            {"title": "Disc2", "disk_number": 2, "track_position": 1},
+        ]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(999)
+        self.assertEqual(len(tracks), 3)
+        self.assertEqual(tracks[0].title, "One")
+        self.assertEqual(tracks[2].medium_number, 2)
+
+    def test_defaults_for_missing_position_fields(self):
+        client = _make_client()
+        body = {"data": [{"title": "X"}]}  # no disk_number / track_position
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertEqual(tracks[0].medium_number, 1)
+        self.assertEqual(tracks[0].position, 0)
+
+    def test_none_when_no_data(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertIsNone(client.fetch_tracks(1))
+
+    def test_none_when_empty_track_list(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": []}):
+            self.assertIsNone(client.fetch_tracks(1))
+
+
 if __name__ == "__main__":
     unittest.main()

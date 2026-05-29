@@ -21,6 +21,17 @@ Usage:
     seekr sync --all --skip-synced-within 7d Skip artists synced in the last
                                                 7 days. Format: Ns/Nm/Nh/Nd/Nw.
                                                 Works with --all or 'B*'.
+    seekr sync ... [--missing-tracks | --owned-tracks | --all-tracks]
+                                             Which albums to fetch tracks for.
+                                                --missing-tracks (default) =
+                                                monitored, unowned albums;
+                                                --owned-tracks = albums you own;
+                                                --all-tracks = both. Owned-album
+                                                tracks are skipped by default;
+                                                --owned-tracks/--all-tracks on a
+                                                full sync can backfill a lot.
+                                                The three flags are mutually
+                                                exclusive.
 
     seekr artists                            List all monitored artists
     seekr artists <query>                    Filter monitored artists by name
@@ -783,19 +794,50 @@ def _extract_flag(args: list[str], name: str) -> tuple[list[str], Optional[str]]
     return out, value
 
 
+def _extract_bool_flag(args: list[str], name: str) -> tuple[list[str], bool]:
+    """Pull a valueless `--name` flag out of an arg list. Returns the
+    remaining args and whether the flag was present."""
+    if name in args:
+        return [a for a in args if a != name], True
+    return args, False
+
+
+def _resolve_track_scope(args: list[str]) -> tuple[list[str], str]:
+    """Pull the mutually-exclusive track-scope flags out of `args` and map
+    them to the API's `tracks` value. Defaults to "missing"."""
+    args, missing = _extract_bool_flag(args, "--missing-tracks")
+    args, owned = _extract_bool_flag(args, "--owned-tracks")
+    args, all_ = _extract_bool_flag(args, "--all-tracks")
+    chosen = [
+        name for name, on in (
+            ("missing", missing), ("owned", owned), ("all", all_),
+        ) if on
+    ]
+    if len(chosen) > 1:
+        error("--missing-tracks, --owned-tracks and --all-tracks are "
+              "mutually exclusive; pass at most one.")
+    return args, chosen[0] if chosen else "missing"
+
+
 def cmd_sync(args: list[str]) -> None:
     args, skip_within = _extract_flag(args, "--skip-synced-within")
+    args, track_scope = _resolve_track_scope(args)
 
     if not args:
         error("Usage: seekr sync <name_or_id> [...]\n"
               "       seekr sync --all [--skip-synced-within 7d]\n"
               "       seekr sync 'B*' [--skip-synced-within 7d]\n"
+              "       [--missing-tracks | --owned-tracks | --all-tracks]\n"
               "       (quote the wildcard to escape the shell)")
 
     def _query(extra: Optional[dict] = None) -> str:
         params = dict(extra or {})
         if skip_within:
             params["skip_synced_within"] = skip_within
+        # Always send tracks so the scope is explicit on the wire; the
+        # server defaults to "missing" too, so omitting it would be
+        # equivalent, but sending it keeps the request self-describing.
+        params["tracks"] = track_scope
         return ("?" + urlencode(params)) if params else ""
 
     if args == ["--all"]:
@@ -804,6 +846,8 @@ def cmd_sync(args: list[str]) -> None:
         msg = f"Full sync: {status}"
         if result.get("skip_synced_within"):
             msg += f" (skipping artists synced within {result['skip_synced_within']})"
+        if track_scope != "missing":
+            msg += f" (tracks: {track_scope})"
         print(msg)
         print("Monitor progress with: docker logs -f seekr")
         return
@@ -819,6 +863,8 @@ def cmd_sync(args: list[str]) -> None:
         msg = f"Prefix sync ({resolved!r}): {status}"
         if result.get("skip_synced_within"):
             msg += f" (skipping artists synced within {result['skip_synced_within']})"
+        if track_scope != "missing":
+            msg += f" (tracks: {track_scope})"
         print(msg)
         print("Monitor progress with: docker logs -f seekr")
         return
@@ -829,7 +875,9 @@ def cmd_sync(args: list[str]) -> None:
 
     for artist in resolve_artists(args):
         print(f"Syncing {artist['name']}...")
-        result = api_post(f"/artists/{artist['id']}/sync")
+        result = api_post(
+            f"/artists/{artist['id']}/sync?{urlencode({'tracks': track_scope})}"
+        )
         print(f"  Albums: {result.get('albums_synced', 0)}, "
               f"Tracks fetched: {result.get('tracks_fetched', 0)}")
 

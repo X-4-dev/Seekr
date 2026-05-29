@@ -428,12 +428,22 @@ def add_artist(body: ArtistAddRequest):
 
 
 @app.post("/artists/{artist_id}/sync")
-def sync_single(artist_id: int):
+def sync_single(
+    artist_id: int,
+    tracks: Literal["missing", "owned", "all"] = Query(
+        "missing",
+        description=(
+            "Which albums to fetch tracks for. 'missing' (default) = "
+            "monitored, unowned albums; 'owned' = albums you own; 'all' = "
+            "both. Owned-album tracks are skipped by default (lazy loading)."
+        ),
+    ),
+):
     if not db.get_artist(artist_id):
         raise HTTPException(404, "Artist not found")
 
     try:
-        report = sync_artist(sources, db, artist_id)
+        report = sync_artist(sources, db, artist_id, track_scope=tracks)
     except Exception as exc:
         log.exception("sync failed for %s", artist_id)
         raise HTTPException(500, f"Sync failed: {exc}")
@@ -779,6 +789,15 @@ def full_sync(
         ),
         examples=["7d", "24h", "30m"],
     ),
+    tracks: Literal["missing", "owned", "all"] = Query(
+        "missing",
+        description=(
+            "Which albums to fetch tracks for across the synced artists. "
+            "'missing' (default) = monitored, unowned albums; 'owned' = "
+            "albums you own; 'all' = both. 'owned'/'all' can trigger a large "
+            "one-time backfill of track listings for your owned library."
+        ),
+    ),
 ):
     if not _full_sync_lock.acquire(blocking=False):
         return {"status": "sync_already_running"}
@@ -810,6 +829,7 @@ def full_sync(
                 max_workers=effective_workers,
                 name_prefix=clean_prefix,
                 skip_synced_within=skip_within,
+                track_scope=tracks,
             )
         finally:
             _full_sync_lock.release()
@@ -820,6 +840,7 @@ def full_sync(
         "workers": effective_workers,
         "prefix": clean_prefix,
         "skip_synced_within": str(skip_within) if skip_within else None,
+        "tracks": tracks,
     }
 
 
