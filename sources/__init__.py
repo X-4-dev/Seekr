@@ -302,13 +302,13 @@ class BaseClient:
                     timeout=self.timeout,
                 )
             except requests.exceptions.ConnectTimeout as exc:
-                log.warning(
+                log.error(
                     "GET %s connect timeout (limit=%ss): %s",
                     url, self.timeout[0], exc,
                 )
                 return None
             except requests.exceptions.ReadTimeout as exc:
-                log.warning(
+                log.error(
                     "GET %s read timeout (limit=%ss): %s",
                     url, self.timeout[1], exc,
                 )
@@ -332,7 +332,7 @@ class BaseClient:
                 elif isinstance(cause, _Urllib3ReadTimeoutError):
                     kind = "read timeout (all retries exhausted)"
                     limit_str = f" (per-attempt limit={self.timeout[1]}s)"
-                log.warning("GET %s %s%s: %s", url, kind, limit_str, exc)
+                log.error("GET %s %s%s: %s", url, kind, limit_str, exc)
                 return None
 
             if resp.status_code == 429:
@@ -351,7 +351,7 @@ class BaseClient:
                         timeout=self.timeout,
                     )
                 except requests.RequestException as exc:
-                    log.warning("GET %s retry failed: %s", url, exc)
+                    log.error("GET %s retry failed: %s", url, exc)
                     return None
 
             if rate_limit_header:

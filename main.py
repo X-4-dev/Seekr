@@ -72,6 +72,15 @@ def _propagate_to_root(name: str) -> None:
 for _name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
     _propagate_to_root(_name)
 
+# urllib3 logs a WARNING for every individual retry attempt ("Retrying
+# (...) after connection broken by ..."), which floods the logs during
+# syncs against flaky/rate-limited hosts. We don't care about transient
+# retries — only the final outcome — and sources.get_json already logs a
+# WARNING when all retries are exhausted. Raise the connectionpool logger
+# to ERROR so the per-attempt noise is suppressed while genuine errors
+# still surface.
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
+
 log = logging.getLogger(__name__)
 
 

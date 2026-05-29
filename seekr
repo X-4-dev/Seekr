@@ -164,6 +164,13 @@ def _setup_logging(verbose: bool = False) -> None:
         level=logging.DEBUG if verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
+    # urllib3 logs a WARNING for every individual retry attempt ("Retrying
+    # (...) after connection broken by ..."), which floods the logs against
+    # a flaky/rate-limited server. We only care about the final outcome —
+    # SeekrClient._request already logs at ERROR when all retries are
+    # exhausted — so raise the connectionpool logger to ERROR to drop the
+    # per-attempt noise while genuine errors still surface.
+    logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
 
 # ===========================================================================
