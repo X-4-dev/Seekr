@@ -368,6 +368,18 @@ def toggle_album_wanted(request: Request, album_id: int):
     )
 
 
+@router.get("/ui/albums/{album_id}/tracks", include_in_schema=False)
+def album_tracks(request: Request, album_id: int):
+    db = request.app.state.db
+    if db.get_album(album_id) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return templates.TemplateResponse(
+        request,
+        "_album_tracks.html",
+        {"album_id": album_id, "media": db.get_album_tracks(album_id)},
+    )
+
+
 # ---------------------------------------------------------------------------
 # Wanted
 # ---------------------------------------------------------------------------

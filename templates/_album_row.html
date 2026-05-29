@@ -3,6 +3,9 @@
   <td>{{ album.title }}</td>
   <td><span class="badge">{{ album.release_type }}</span></td>
   <td class="actions">
+    <button class="link"
+            hx-get="/ui/albums/{{ album.id }}/tracks"
+            hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
     {% if album.owned %}
       <span class="badge owned">Owned</span>
       <button class="link"
@@ -28,3 +31,4 @@
     {% endif %}
   </td>
 </tr>
+<tr class="tracks-row"><td colspan="4" id="tracks-{{ album.id }}"></td></tr>

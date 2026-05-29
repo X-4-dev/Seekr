@@ -711,6 +711,34 @@ class Database:
     # Tracks
     # ------------------------------------------------------------------
 
+    def get_album_tracks(self, album_id: int) -> list[dict]:
+        """Return one album's tracks grouped by medium, in the same
+        {mediumNumber, tracks: [{title, ...}]} shape that
+        _hydrate_albums_with_tracks produces for the list views."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT medium_number, position, title
+                FROM tracks
+                WHERE album_id = ?
+                ORDER BY medium_number, position
+                """,
+                (album_id,),
+            ).fetchall()
+
+        media: dict[int, list] = {}
+        for tr in rows:
+            mn = tr["medium_number"]
+            media.setdefault(mn, []).append({
+                "title": tr["title"],
+                "albumId": album_id,
+                "mediumNumber": mn,
+            })
+        return [
+            {"mediumNumber": mn, "tracks": media[mn]}
+            for mn in sorted(media)
+        ]
+
     def save_tracks(self, album_id: int, tracks: list[dict]) -> None:
         """Replace all tracks for an album and stamp tracks_synced_at.
 
