@@ -24,7 +24,15 @@ import secrets
 from itertools import groupby
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Form, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Form,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
@@ -108,12 +116,62 @@ def _ctx(request: Request, **extra) -> dict:
     return ctx
 
 
-def _albums_fragment(request: Request, db, artist: dict) -> Response:
+# Sort keys exposed by the album table's column headers, mapped to a
+# Python sort key over the album dicts. Year sorts albums without a year
+# last (in ascending order); ties fall back to title for a stable view.
+_ALBUM_SORTS = {
+    "year": lambda a: (a["year"] is None, a["year"] or 0, (a["title"] or "").lower()),
+    "title": lambda a: (a["title"] or "").lower(),
+    "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
+}
+_OWNED_FILTERS = ("all", "owned", "missing")
+
+
+def _prepare_albums(
+    db, artist_id: int, sort: str, direction: str, owned: str
+) -> tuple[list[dict], str, str, str]:
+    """Fetch an artist's albums and apply the requested owned-filter and
+    column sort. Returns the albums plus the normalized (sort, direction,
+    owned) so callers can echo valid state back into the template."""
+    if sort not in _ALBUM_SORTS:
+        sort = "year"
+    if direction not in ("asc", "desc"):
+        direction = "asc"
+    if owned not in _OWNED_FILTERS:
+        owned = "all"
+
+    albums = db.get_albums_for_artist(artist_id)
+    if owned == "owned":
+        albums = [a for a in albums if a["owned"]]
+    elif owned == "missing":
+        albums = [a for a in albums if not a["owned"]]
+    albums.sort(key=_ALBUM_SORTS[sort], reverse=(direction == "desc"))
+    return albums, sort, direction, owned
+
+
+def _albums_fragment(
+    request: Request,
+    db,
+    artist: dict,
+    sort: str = "year",
+    direction: str = "asc",
+    owned: str = "all",
+) -> Response:
     """Render just the albums table — the HTMX swap target shared by the
-    monitor-mode and want-all actions."""
-    albums = db.get_albums_for_artist(artist["id"])
+    sort/filter controls and the monitor-mode and want-all actions."""
+    albums, sort, direction, owned = _prepare_albums(
+        db, artist["id"], sort, direction, owned
+    )
     return templates.TemplateResponse(
-        request, "_albums_table.html", {"artist": artist, "albums": albums}
+        request,
+        "_albums_table.html",
+        {
+            "artist": artist,
+            "albums": albums,
+            "sort": sort,
+            "dir": direction,
+            "owned": owned,
+        },
     )
 
 
@@ -284,22 +342,59 @@ def add_artist(
 
 
 @router.get("/ui/artists/{artist_id}", include_in_schema=False)
-def artist_detail(request: Request, artist_id: int):
+def artist_detail(
+    request: Request,
+    artist_id: int,
+    sort: str = "year",
+    direction: str = Query("asc", alias="dir"),
+    owned: str = "all",
+):
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
         return RedirectResponse("/ui", status_code=_SEE_OTHER)
-    albums = db.get_albums_for_artist(artist_id)
+    albums, sort, direction, owned = _prepare_albums(
+        db, artist_id, sort, direction, owned
+    )
     return templates.TemplateResponse(
         request,
         "artist_detail.html",
-        _ctx(request, nav_active="library", artist=artist, albums=albums),
+        _ctx(
+            request,
+            nav_active="library",
+            artist=artist,
+            albums=albums,
+            sort=sort,
+            dir=direction,
+            owned=owned,
+        ),
     )
+
+
+@router.get("/ui/artists/{artist_id}/albums", include_in_schema=False)
+def artist_albums(
+    request: Request,
+    artist_id: int,
+    sort: str = "year",
+    direction: str = Query("asc", alias="dir"),
+    owned: str = "all",
+):
+    """HTMX fragment behind the sort-header links and the owned filter."""
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return _albums_fragment(request, db, artist, sort, direction, owned)
 
 
 @router.post("/ui/artists/{artist_id}/monitor-mode", include_in_schema=False)
 def set_monitor_mode(
-    request: Request, artist_id: int, monitor_mode: str = Form(...)
+    request: Request,
+    artist_id: int,
+    monitor_mode: str = Form(...),
+    sort: str = Form("year"),
+    direction: str = Form("asc", alias="dir"),
+    owned: str = Form("all"),
 ):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -308,11 +403,19 @@ def set_monitor_mode(
     db = request.app.state.db
     if not db.set_monitor_mode(artist_id, monitor_mode):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    return _albums_fragment(request, db, db.get_artist(artist_id))
+    return _albums_fragment(
+        request, db, db.get_artist(artist_id), sort, direction, owned
+    )
 
 
 @router.post("/ui/artists/{artist_id}/wanted", include_in_schema=False)
-def mark_all_wanted(request: Request, artist_id: int):
+def mark_all_wanted(
+    request: Request,
+    artist_id: int,
+    sort: str = Form("year"),
+    direction: str = Form("asc", alias="dir"),
+    owned: str = Form("all"),
+):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
@@ -327,7 +430,7 @@ def mark_all_wanted(request: Request, artist_id: int):
         except Exception:
             log.exception("track fetch failed for %s", artist["name"])
     db.set_wanted_for_artist(artist_id, True)
-    return _albums_fragment(request, db, artist)
+    return _albums_fragment(request, db, artist, sort, direction, owned)
 
 
 @router.post("/ui/artists/{artist_id}/delete", include_in_schema=False)
@@ -340,8 +443,30 @@ def delete_artist(request: Request, artist_id: int, csrf: str = Form("")):
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
 
 
+def _matches_owned_filter(album: dict, owned: str) -> bool:
+    """Whether an album still belongs in the table under the active
+    owned-filter. Toggling own can move an album out of the 'owned' or
+    'missing' view; the wanted toggle never affects ownership so it stays."""
+    if owned == "owned":
+        return bool(album["owned"])
+    if owned == "missing":
+        return not album["owned"]
+    return True
+
+
+def _album_row_or_remove(request: Request, album: dict, owned: str) -> Response:
+    """Re-render the album's row group, or — if it no longer matches the
+    active filter — an empty 200 so the HTMX outerHTML swap drops it.
+    (A 204 would tell HTMX to skip the swap, leaving a stale row.)"""
+    if not _matches_owned_filter(album, owned):
+        return Response(content=b"", media_type="text/html")
+    return templates.TemplateResponse(
+        request, "_album_row.html", {"album": album}
+    )
+
+
 @router.post("/ui/albums/{album_id}/own", include_in_schema=False)
-def toggle_owned(request: Request, album_id: int):
+def toggle_owned(request: Request, album_id: int, owned: str = Form("all")):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
@@ -349,13 +474,11 @@ def toggle_owned(request: Request, album_id: int):
     if album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     db.set_owned(album_id, not album["owned"])
-    return templates.TemplateResponse(
-        request, "_album_row.html", {"album": db.get_album(album_id)}
-    )
+    return _album_row_or_remove(request, db.get_album(album_id), owned)
 
 
 @router.post("/ui/albums/{album_id}/wanted", include_in_schema=False)
-def toggle_album_wanted(request: Request, album_id: int):
+def toggle_album_wanted(request: Request, album_id: int, owned: str = Form("all")):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
@@ -363,8 +486,18 @@ def toggle_album_wanted(request: Request, album_id: int):
     if album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     db.set_album_wanted(album_id, not album["wanted"])
+    return _album_row_or_remove(request, db.get_album(album_id), owned)
+
+
+@router.get("/ui/albums/{album_id}/tracks", include_in_schema=False)
+def album_tracks(request: Request, album_id: int):
+    db = request.app.state.db
+    if db.get_album(album_id) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
     return templates.TemplateResponse(
-        request, "_album_row.html", {"album": db.get_album(album_id)}
+        request,
+        "_album_tracks.html",
+        {"album_id": album_id, "media": db.get_album_tracks(album_id)},
     )
 
 

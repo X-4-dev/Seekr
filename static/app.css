@@ -157,6 +157,34 @@ code {
 }
 button.danger { background: var(--error); }
 
+/* album filter + sortable headers */
+.album-filter { margin: 0.25rem 0 0.5rem; }
+.album-filter label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  display: inline-flex;
+}
+.album-filter select {
+  padding: 0.35rem 0.5rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+}
+.albums th.sortable { padding: 0; }
+.albums th.sortable a {
+  display: block;
+  padding: 0.45rem 0.5rem;
+  color: var(--muted);
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+}
+.albums th.sortable a:hover { color: var(--fg); }
+.albums th.sorted a { color: var(--fg); }
+.sort-arrow { font-size: 0.7rem; }
+
 /* albums table */
 .albums { width: 100%; border-collapse: collapse; }
 .albums th, .albums td {
@@ -221,3 +249,26 @@ button.danger { background: var(--error); }
 .wanted-group h2 { font-size: 1.05rem; margin-bottom: 0.3rem; }
 .wanted-group ul { margin: 0; padding-left: 1.2rem; }
 .wanted-group li { padding: 0.15rem 0; }
+
+.album-tracks > summary {
+  cursor: pointer;
+  list-style-position: outside;
+}
+.album-tracks > summary:hover { color: var(--accent); }
+.album-tracks[open] > summary { color: var(--fg); }
+
+/* tracklists (shared: wanted disclosure + artist-detail expander) */
+.medium-label { margin: 0.4rem 0 0.1rem; font-size: 0.82rem; }
+.tracklist {
+  margin: 0.25rem 0 0.5rem;
+  padding-left: 1.4rem;
+  color: var(--muted);
+}
+.tracklist li { padding: 0.05rem 0; }
+.tracklist-empty { margin: 0.3rem 0 0.5rem; font-size: 0.88rem; }
+
+/* artist-detail album tracks expander row */
+.tracks-row > td { padding: 0 0.5rem; border-bottom: 1px solid var(--border); }
+.tracks-row > td:empty { padding: 0; border-bottom: 0; }
+.album-tracks-panel { padding: 0.25rem 0 0.5rem; }
+.album-tracks-hide { display: inline-block; margin-bottom: 0.25rem; }

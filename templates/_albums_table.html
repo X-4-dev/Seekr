@@ -1,14 +1,46 @@
+{% macro sort_th(key, label) %}
+  {% set active = (sort == key) %}
+  {% set next_dir = 'desc' if (active and dir == 'asc') else 'asc' %}
+  <th class="sortable {{ 'sorted' if active else '' }}">
+    <a hx-get="/ui/artists/{{ artist.id }}/albums"
+       hx-target="#albums-wrap" hx-swap="innerHTML"
+       hx-vals='{"sort": "{{ key }}", "dir": "{{ next_dir }}"}'
+       hx-include="#owned-filter">
+      {{ label }}{% if active %} <span class="sort-arrow">{{ '▲' if dir == 'asc' else '▼' }}</span>{% endif %}
+    </a>
+  </th>
+{% endmacro %}
+
+<div class="album-filter">
+  <label class="inline">Show
+    <select id="owned-filter" name="owned"
+            hx-get="/ui/artists/{{ artist.id }}/albums"
+            hx-target="#albums-wrap" hx-swap="innerHTML"
+            hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}"}'>
+      <option value="all" {{ 'selected' if owned == 'all' else '' }}>All</option>
+      <option value="owned" {{ 'selected' if owned == 'owned' else '' }}>Owned</option>
+      <option value="missing" {{ 'selected' if owned == 'missing' else '' }}>Missing</option>
+    </select>
+  </label>
+</div>
+{# State for the page-level monitor-mode / want-all controls to preserve via hx-include. #}
+<input type="hidden" id="sort-state" name="sort" value="{{ sort }}">
+<input type="hidden" id="dir-state" name="dir" value="{{ dir }}">
+
 {% if not albums %}
-  <p class="muted">No albums synced yet.</p>
+  <p class="muted">{{ 'No albums match this filter.' if owned != 'all' else 'No albums synced yet.' }}</p>
 {% else %}
 <table class="albums">
   <thead>
-    <tr><th>Year</th><th>Title</th><th>Type</th><th>Status</th></tr>
+    <tr>
+      {{ sort_th('year', 'Year') }}
+      {{ sort_th('title', 'Title') }}
+      {{ sort_th('type', 'Type') }}
+      <th>Status</th>
+    </tr>
   </thead>
-  <tbody>
-    {% for album in albums %}
-      {% include "_album_row.html" %}
-    {% endfor %}
-  </tbody>
+  {% for album in albums %}
+    {% include "_album_row.html" %}
+  {% endfor %}
 </table>
 {% endif %}

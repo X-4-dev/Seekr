@@ -1,0 +1,18 @@
+<div class="album-tracks-panel">
+  <button class="link album-tracks-hide"
+          hx-on:click="this.closest('td').replaceChildren()">hide ▲</button>
+  {% if media %}
+    {% for medium in media %}
+      {% if media|length > 1 %}
+        <p class="medium-label muted">Disc {{ medium.mediumNumber }}</p>
+      {% endif %}
+      <ol class="tracklist">
+        {% for tr in medium.tracks %}
+        <li>{{ tr.title }}</li>
+        {% endfor %}
+      </ol>
+    {% endfor %}
+  {% else %}
+    <p class="muted tracklist-empty">No track listing available.</p>
+  {% endif %}
+</div>

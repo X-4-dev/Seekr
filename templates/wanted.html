@@ -11,9 +11,27 @@
     <ul>
       {% for al in albums %}
       <li>
-        {{ al.title }}
-        {% if al.releaseDate %}<span class="muted">({{ al.releaseDate[:4] }})</span>{% endif %}
-        <span class="badge">{{ al.release_type }}</span>
+        <details class="album-tracks">
+          <summary>
+            {{ al.title }}
+            {% if al.releaseDate %}<span class="muted">({{ al.releaseDate[:4] }})</span>{% endif %}
+            <span class="badge">{{ al.release_type }}</span>
+          </summary>
+          {% if al.media %}
+            {% for medium in al.media %}
+              {% if al.media|length > 1 %}
+                <p class="medium-label muted">Disc {{ medium.mediumNumber }}</p>
+              {% endif %}
+              <ol class="tracklist">
+                {% for tr in medium.tracks %}
+                <li>{{ tr.title }}</li>
+                {% endfor %}
+              </ol>
+            {% endfor %}
+          {% else %}
+            <p class="muted tracklist-empty">No track listing available.</p>
+          {% endif %}
+        </details>
       </li>
       {% endfor %}
     </ul>
