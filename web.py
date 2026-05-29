@@ -24,15 +24,24 @@ import secrets
 from itertools import groupby
 from pathlib import Path
 
-from fastapi import APIRouter, Form, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Form, Request, Response, status
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from sync import fetch_tracks_only_for_artist, sync_artist
+import spotify_jobs
+from sources.spotify import parse_playlist_arg
+from sync import (
+    DEFAULT_PARALLEL_ARTISTS,
+    fetch_tracks_only_for_artist,
+    sync_all_artists,
+    sync_artist,
+)
 
 log = logging.getLogger(__name__)
 
 SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
+SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
+SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -344,4 +353,112 @@ def wanted(request: Request):
     )]
     return templates.TemplateResponse(
         request, "wanted.html", _ctx(request, nav_active="wanted", groups=groups)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Full sync
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/sync", include_in_schema=False)
+def sync_page(request: Request):
+    running = request.app.state.full_sync_lock.locked()
+    return templates.TemplateResponse(
+        request, "sync.html", _ctx(request, nav_active="sync", running=running)
+    )
+
+
+@router.get("/ui/partials/sync-status", include_in_schema=False)
+def partial_sync_status(request: Request):
+    running = request.app.state.full_sync_lock.locked()
+    return templates.TemplateResponse(
+        request, "_sync_status.html", {"running": running}
+    )
+
+
+@router.post("/ui/sync/start", include_in_schema=False)
+def sync_start(request: Request, background_tasks: BackgroundTasks):
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    lock = request.app.state.full_sync_lock
+    db = request.app.state.db
+    sources = request.app.state.sources
+    # Mirror main.full_sync: acquire non-blocking; if a sync is already
+    # running, fall through and just report the running state.
+    if lock.acquire(blocking=False):
+        def _run() -> None:
+            try:
+                sync_all_artists(sources, db, max_workers=DEFAULT_PARALLEL_ARTISTS)
+            finally:
+                lock.release()
+        background_tasks.add_task(_run)
+    return templates.TemplateResponse(
+        request, "_sync_status.html", {"running": lock.locked()}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spotify import
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/import", include_in_schema=False)
+def import_page(request: Request):
+    configured = bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET)
+    return templates.TemplateResponse(
+        request,
+        "import.html",
+        _ctx(request, nav_active="import", configured=configured),
+    )
+
+
+@router.post("/ui/import/start", include_in_schema=False)
+def import_start(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    playlist: str = Form(""),
+    dry_run: str = Form(""),
+):
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        return templates.TemplateResponse(
+            request,
+            "_import_progress.html",
+            {"job": None, "error": "Spotify is not configured on this server "
+             "(set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET)."},
+        )
+    try:
+        playlist_id = parse_playlist_arg(playlist)
+    except ValueError as exc:
+        return templates.TemplateResponse(
+            request, "_import_progress.html", {"job": None, "error": str(exc)}
+        )
+    dry = bool(dry_run)
+    job_id = spotify_jobs.new_job(playlist_id, dry, 2)
+    background_tasks.add_task(
+        spotify_jobs.run_job,
+        job_id,
+        db=request.app.state.db,
+        sources=request.app.state.sources,
+        client_id=SPOTIFY_CLIENT_ID,
+        client_secret=SPOTIFY_CLIENT_SECRET,
+        playlist_id=playlist_id,
+        dry_run=dry,
+        workers=2,
+    )
+    return templates.TemplateResponse(
+        request,
+        "_import_progress.html",
+        {"job": spotify_jobs.snapshot(job_id), "error": None},
+    )
+
+
+@router.get("/ui/partials/import/{job_id}", include_in_schema=False)
+def partial_import(request: Request, job_id: str):
+    return templates.TemplateResponse(
+        request,
+        "_import_progress.html",
+        {"job": spotify_jobs.snapshot(job_id), "error": None},
     )

@@ -12,10 +12,7 @@ import os
 import re
 import secrets
 import threading
-import uuid
-from collections import OrderedDict
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -31,9 +28,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
+import spotify_jobs
 from db import Database
-from import_spotify import run_spotify_import
-from sources.spotify import SpotifyError, parse_playlist_arg
+from sources.spotify import parse_playlist_arg
 from web import router as web_router
 from webauth import auth_outcome
 from sync import (
@@ -89,20 +86,13 @@ _full_sync_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# Spotify import jobs
+# Spotify import config
 #
-# Background jobs are tracked in an in-process OrderedDict keyed by a
-# uuid. We cap retention at MAX_JOBS so a long-running container doesn't
-# accumulate state without bound; older finished jobs drop off the back.
-# This is single-process state — same constraint as _full_sync_lock.
+# The job registry itself lives in spotify_jobs (shared with the web UI).
 # ---------------------------------------------------------------------------
 
 SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
-
-_spotify_jobs: "OrderedDict[str, dict]" = OrderedDict()
-_spotify_jobs_lock = threading.Lock()
-_SPOTIFY_MAX_JOBS = 50
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +250,7 @@ app.add_middleware(
 # Server-rendered UI (HTMX + Jinja2): /ui, /login, /logout + /static.
 # The JSON API paths are untouched; the UI never collides with them.
 app.state.db = db
+app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
 app.mount(
     "/static",
     StaticFiles(directory=str(Path(__file__).parent / "static")),
@@ -820,6 +811,12 @@ def full_sync(
     }
 
 
+@app.get("/sync/status")
+def sync_status():
+    """Whether a full sync is currently running. Cheap; the UI polls it."""
+    return {"running": _full_sync_lock.locked()}
+
+
 # ---------------------------------------------------------------------------
 # Spotify playlist import
 #
@@ -845,53 +842,6 @@ class SpotifyImportRequest(BaseModel):
     workers: int = 2
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _new_spotify_job(playlist_id: str, dry_run: bool, workers: int) -> str:
-    """Register a new job record and return its id. Evicts the oldest
-    job if we exceed _SPOTIFY_MAX_JOBS."""
-    job_id = uuid.uuid4().hex[:12]
-    with _spotify_jobs_lock:
-        _spotify_jobs[job_id] = {
-            "job_id": job_id,
-            "status": "queued",
-            "playlist_id": playlist_id,
-            "dry_run": dry_run,
-            "workers": workers,
-            "progress": {"done": 0, "total": 0},
-            "result": None,
-            "error": None,
-            "started_at": _now_iso(),
-            "finished_at": None,
-        }
-        while len(_spotify_jobs) > _SPOTIFY_MAX_JOBS:
-            _spotify_jobs.popitem(last=False)
-    return job_id
-
-
-def _update_spotify_job(job_id: str, **fields) -> None:
-    with _spotify_jobs_lock:
-        job = _spotify_jobs.get(job_id)
-        if job is None:
-            return
-        job.update(fields)
-
-
-def _spotify_job_snapshot(job_id: str) -> Optional[dict]:
-    """Return a shallow copy of the job record for serialisation."""
-    with _spotify_jobs_lock:
-        job = _spotify_jobs.get(job_id)
-        if job is None:
-            return None
-        # progress is mutated in-place by the background runner; copy it
-        # so the response reflects a consistent snapshot.
-        snap = dict(job)
-        snap["progress"] = dict(job["progress"])
-        return snap
-
-
 @app.post("/import/spotify")
 def start_spotify_import(
     body: SpotifyImportRequest,
@@ -910,48 +860,18 @@ def start_spotify_import(
         raise HTTPException(400, str(exc))
 
     workers = max(1, min(body.workers, 64))
-    job_id = _new_spotify_job(playlist_id, body.dry_run, workers)
-
-    def _run() -> None:
-        def _on_progress(done: int, total: int) -> None:
-            _update_spotify_job(job_id, progress={"done": done, "total": total})
-
-        _update_spotify_job(job_id, status="running")
-        try:
-            result = run_spotify_import(
-                db=db,
-                sources=sources,
-                spotify_client_id=SPOTIFY_CLIENT_ID,
-                spotify_client_secret=SPOTIFY_CLIENT_SECRET,
-                playlist_id=playlist_id,
-                dry_run=body.dry_run,
-                workers=workers,
-                progress=_on_progress,
-            )
-            _update_spotify_job(
-                job_id,
-                status="ok",
-                result=result.to_dict(),
-                finished_at=_now_iso(),
-            )
-        except SpotifyError as exc:
-            log.error("spotify import %s failed: %s", job_id, exc)
-            _update_spotify_job(
-                job_id,
-                status="error",
-                error=str(exc),
-                finished_at=_now_iso(),
-            )
-        except Exception as exc:
-            log.exception("spotify import %s crashed", job_id)
-            _update_spotify_job(
-                job_id,
-                status="error",
-                error=f"internal error: {exc}",
-                finished_at=_now_iso(),
-            )
-
-    background_tasks.add_task(_run)
+    job_id = spotify_jobs.new_job(playlist_id, body.dry_run, workers)
+    background_tasks.add_task(
+        spotify_jobs.run_job,
+        job_id,
+        db=db,
+        sources=sources,
+        client_id=SPOTIFY_CLIENT_ID,
+        client_secret=SPOTIFY_CLIENT_SECRET,
+        playlist_id=playlist_id,
+        dry_run=body.dry_run,
+        workers=workers,
+    )
     return {
         "status": "started",
         "job_id": job_id,
@@ -963,7 +883,7 @@ def start_spotify_import(
 
 @app.get("/import/spotify/{job_id}")
 def get_spotify_import(job_id: str):
-    snap = _spotify_job_snapshot(job_id)
+    snap = spotify_jobs.snapshot(job_id)
     if snap is None:
         raise HTTPException(404, "Unknown job_id (or evicted from history)")
     return snap
@@ -971,16 +891,5 @@ def get_spotify_import(job_id: str):
 
 @app.get("/import/spotify")
 def list_spotify_imports():
-    """Most-recent-first list of known jobs. Capped at _SPOTIFY_MAX_JOBS."""
-    with _spotify_jobs_lock:
-        return list(reversed([
-            {
-                "job_id": j["job_id"],
-                "status": j["status"],
-                "playlist_id": j["playlist_id"],
-                "started_at": j["started_at"],
-                "finished_at": j["finished_at"],
-                "progress": dict(j["progress"]),
-            }
-            for j in _spotify_jobs.values()
-        ]))
+    """Most-recent-first list of known jobs."""
+    return spotify_jobs.list_jobs()

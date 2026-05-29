@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Spotify import — seekr{% endblock %}
+{% block content %}
+<h1>Import a Spotify playlist</h1>
+{% if not configured %}
+  <p class="notice">
+    Spotify import is not configured. Set <code>SPOTIFY_CLIENT_ID</code> and
+    <code>SPOTIFY_CLIENT_SECRET</code> on the server and restart.
+  </p>
+{% else %}
+  <p class="muted">
+    Enumerates the playlist's artists and adds each as a monitored artist,
+    marking its missing albums wanted. Public playlists only.
+  </p>
+  <form hx-post="/ui/import/start" hx-target="#import-progress" hx-swap="outerHTML"
+        class="stack import-form">
+    <label>Playlist URL, URI, or ID
+      <input type="text" name="playlist" required
+             placeholder="https://open.spotify.com/playlist/…">
+    </label>
+    <label class="checkbox">
+      <input type="checkbox" name="dry_run" value="1">
+      Dry run (don't write anything)
+    </label>
+    <button type="submit">Start import</button>
+  </form>
+{% endif %}
+<div id="import-progress"></div>
+{% endblock %}

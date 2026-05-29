@@ -15,6 +15,8 @@
       <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
       <a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add</a>
       <a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>
+      <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
+      <a href="/ui/import" class="{{ 'active' if nav_active == 'import' else '' }}">Spotify</a>
       <form method="post" action="/logout" class="logout">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <button type="submit" class="link">Sign out</button>

@@ -1,0 +1,37 @@
+{% if error %}
+<div id="import-progress">
+  <p class="error">{{ error }}</p>
+</div>
+{% elif job is none %}
+<div id="import-progress">
+  <p class="error">Job not found — it may have been evicted from history.</p>
+</div>
+{% else %}
+<div id="import-progress"{% if job.status in ['queued', 'running'] %} hx-get="/ui/partials/import/{{ job.job_id }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  <div class="import-card">
+    <div class="status">Status: <strong>{{ job.status }}</strong></div>
+    {% if job.status in ['queued', 'running'] %}
+      {% set p = job.progress %}
+      {% if p.total %}
+        <progress max="{{ p.total }}" value="{{ p.done }}"></progress>
+        <span class="muted">{{ p.done }}/{{ p.total }} artists</span>
+      {% else %}
+        <progress></progress>
+        <span class="muted">starting…</span>
+      {% endif %}
+    {% elif job.status == 'ok' %}
+      {% set r = job.result %}
+      <p>Imported <strong>{{ r.playlist_name }}</strong>
+         by {{ r.playlist_owner }} — {{ r.artists_seen }} artist(s) seen.</p>
+      <ul class="stats">
+        {% for k, v in r.stats.items() %}<li>{{ k }}: {{ v }}</li>{% endfor %}
+      </ul>
+      {% if r.unmatched_artists %}
+        <p class="muted">Unmatched: {{ r.unmatched_artists | join(', ') }}</p>
+      {% endif %}
+    {% elif job.status == 'error' %}
+      <p class="error">{{ job.error }}</p>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
