@@ -67,6 +67,8 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, triggering a full sync, and Spotify playlist import — including connecting your own Spotify account so imports run as you (private playlists, no app-owner Premium requirement). Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
 
 ---
@@ -81,7 +83,7 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `MB_TOKEN` | No | MusicBrainz token — unauthenticated requests work but are more aggressively rate-limited |
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
-| `SEEKR_API_KEY` | No | Shared secret — if set, all requests must include `X-API-Key: <value>` |
+| `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
 | `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
 | `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
