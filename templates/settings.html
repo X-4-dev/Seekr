@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Settings — seekr{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% if message %}<p class="notice">{{ message }}</p>{% endif %}
+
+<section class="settings-card">
+  <h2>Spotify account</h2>
+  {% if connected %}
+    <p>
+      <span class="badge owned">Connected</span>
+      Imports run as your Spotify account — private and collaborative
+      playlists are visible and the app-owner Premium requirement no
+      longer applies.
+    </p>
+    <form method="post" action="/ui/settings/spotify/disconnect">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="danger">Disconnect</button>
+    </form>
+  {% elif not spotify_configured %}
+    <p class="notice">
+      Set <code>SPOTIFY_CLIENT_ID</code> and
+      <code>SPOTIFY_CLIENT_SECRET</code> on the server, then restart.
+    </p>
+  {% elif not public_url_set %}
+    <p class="notice">
+      Set <code>SEEKR_PUBLIC_URL</code> (your public <code>https</code> base
+      URL) so the OAuth redirect resolves, then restart.
+    </p>
+  {% else %}
+    <p class="muted">
+      Connect your Spotify account to import private playlists and avoid the
+      app-owner Premium requirement on public ones.
+    </p>
+    <p><a class="button-link" href="/ui/settings/spotify/connect">Connect to Spotify</a></p>
+  {% endif %}
+
+  {% if redirect_uri %}
+  <p class="muted">
+    Redirect URI to register in your
+    <a href="https://developer.spotify.com/dashboard" target="_blank"
+       rel="noopener">Spotify dashboard</a> app:
+  </p>
+  <p><code>{{ redirect_uri }}</code></p>
+  {% endif %}
+</section>
+{% endblock %}
