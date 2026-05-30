@@ -2,7 +2,10 @@
   {% set active = (sort == key) %}
   {% set next_dir = 'desc' if (active and dir == 'asc') else 'asc' %}
   <th class="sortable {{ 'sorted' if active else '' }}">
-    <a hx-get="/ui/artists/{{ artist.id }}/albums"
+    {# Real href so the header is keyboard-focusable and Enter-activatable;
+       htmx intercepts the click when JS is on. #}
+    <a href="/ui/artists/{{ artist.id }}/albums?sort={{ key }}&dir={{ next_dir }}&owned={{ owned }}"
+       hx-get="/ui/artists/{{ artist.id }}/albums"
        hx-target="#albums-wrap" hx-swap="innerHTML"
        hx-vals='{"sort": "{{ key }}", "dir": "{{ next_dir }}"}'
        hx-include="#owned-filter">
@@ -30,6 +33,7 @@
 {% if not albums %}
   <div class="empty">{{ 'No albums match this filter.' if owned != 'all' else 'No albums synced yet.' }}</div>
 {% else %}
+<div class="table-scroll">
 <table class="albums">
   <thead>
     <tr>
@@ -43,4 +47,5 @@
     {% include "_album_row.html" %}
   {% endfor %}
 </table>
+</div>
 {% endif %}

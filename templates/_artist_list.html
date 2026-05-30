@@ -1,5 +1,9 @@
 {% if not artists %}
-  <div class="empty">No artists match. <a href="/ui/add">Add one.</a></div>
+  {% if q or selected_genres %}
+    <div class="empty">No artists match this filter. <a href="/ui">Clear filters</a></div>
+  {% else %}
+    <div class="empty">No artists yet. <a href="/ui/add">Add one.</a></div>
+  {% endif %}
 {% else %}
 <div class="artist-grid">
   {% for a in artists %}

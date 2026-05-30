@@ -13,6 +13,10 @@
     Start full sync
   </button>
 </div>
-<div id="sync-status" hx-get="/ui/partials/sync-status"
-     hx-trigger="load" hx-swap="outerHTML"></div>
+{# Stable live region: the inner #sync-status is swapped on each poll,
+   so the aria-live wrapper must sit outside it to announce changes. #}
+<div aria-live="polite">
+  <div id="sync-status" hx-get="/ui/partials/sync-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
 {% endblock %}

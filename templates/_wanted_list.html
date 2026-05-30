@@ -6,7 +6,8 @@
   across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
 </div>
 <form class="wanted-form"
-      hx-post="/ui/wanted/remove" hx-target="#wanted-wrap" hx-swap="innerHTML">
+      hx-post="/ui/wanted/remove" hx-target="#wanted-wrap" hx-swap="innerHTML"
+      hx-confirm="Remove the selected releases from your wanted list?">
   <div class="wanted-toolbar">
     <label class="inline">
       <input type="checkbox" id="select-all-wanted"> Select all

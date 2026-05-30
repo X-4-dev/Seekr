@@ -28,5 +28,9 @@
     <button type="submit">Start import</button>
   </form>
 {% endif %}
-<div id="import-progress"></div>
+{# Stable live region: the inner #import-progress is replaced on each poll,
+   so the aria-live wrapper must sit outside it to announce progress. #}
+<div aria-live="polite">
+  <div id="import-progress"></div>
+</div>
 {% endblock %}

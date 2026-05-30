@@ -18,7 +18,9 @@
   --fg:        #f4eede;
   --fg-dim:    #c3b8a2;
   --muted:     #8c8069;
-  --faint:     #6b6253;
+  /* Was #6b6253 (~3.3:1 on --bg, below AA). Raised to ~4.7:1 so the
+     dimmest text tier (synced tag, placeholders, separators) is legible. */
+  --faint:     #8a7d68;
 
   /* Accents: VU-meter gold, want-sticker coral, in-collection green */
   --gold:      #e6a93c;
@@ -166,6 +168,37 @@ code {
   0%   { transform: scaleX(0); }
   60%  { transform: scaleX(0.7); }
   100% { transform: scaleX(0.92); }
+}
+
+/* ---------- Error toast (HTMX request failures) ---------- */
+
+#hx-error {
+  position: fixed;
+  top: 0.8rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 200;
+  max-width: min(92vw, 480px);
+  padding: 0.7rem 2.2rem 0.7rem 1rem;
+  font-size: 0.9rem;
+  color: var(--fg);
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--coral);
+  border-left: 3px solid var(--coral);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  animation: rise 0.25s both;
+}
+#hx-error[hidden] { display: none; }
+#hx-error::after {
+  content: "×";
+  position: absolute;
+  top: 0.45rem;
+  right: 0.7rem;
+  color: var(--muted);
+  font-size: 1.1rem;
+  line-height: 1;
 }
 
 /* ---------- Topbar ---------- */
@@ -359,6 +392,25 @@ select { cursor: pointer; }
   font-weight: 500;
 }
 .badge.wanted:hover { filter: brightness(1.1); transform: none; }
+/* In-progress status — gold, not coral, so it doesn't read as "wanted".
+   A pulsing dot pairs the state with motion, not color alone. */
+.badge.running {
+  color: var(--gold-2);
+  border-color: rgba(230, 169, 60, 0.45);
+  background: rgba(230, 169, 60, 0.10);
+}
+.badge.running::before {
+  content: "";
+  width: 0.5rem; height: 0.5rem;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 6px rgba(230, 169, 60, 0.7);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 0.3; }
+  50%      { opacity: 1; }
+}
 
 /* ---------- Genre filter + tags ---------- */
 
@@ -377,6 +429,7 @@ select { cursor: pointer; }
   margin-right: 0.25rem;
 }
 .genre-chip {
+  position: relative;
   display: inline-flex;
   flex-direction: row;
   align-items: center;
@@ -392,7 +445,21 @@ select { cursor: pointer; }
   transition: border-color 0.14s, background 0.14s, color 0.14s, transform 0.1s;
 }
 .genre-chip:hover { border-color: var(--gold); color: var(--fg); transform: translateY(-1px); }
-.genre-chip input { display: none; }
+/* Visually hide the checkbox but keep it in the tab order (was display:none,
+   which dropped it from keyboard reach). */
+.genre-chip input {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0; border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.genre-chip:has(input:focus-visible) {
+  border-color: var(--gold);
+  box-shadow: var(--ring);
+}
 .genre-chip.on,
 .genre-chip:has(input:checked) {
   background: linear-gradient(180deg, var(--gold-2), var(--gold));
@@ -630,8 +697,16 @@ select { cursor: pointer; }
   letter-spacing: 0;
 }
 
+/* Deliberate narrow-screen strategy: scroll the table horizontally rather
+   than letting the actions column crush or overflow the viewport. */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--radius);
+}
 .albums {
   width: 100%;
+  min-width: 460px;
   border-collapse: collapse;
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -898,6 +973,26 @@ select { cursor: pointer; }
   .albums td.actions { justify-content: flex-start; }
   .synced-tag { margin-left: 0; }
   .stats { columns: 1; }
+}
+
+/* ---------- Touch targets (coarse pointers) ---------- */
+
+@media (pointer: coarse) {
+  /* Primary row actions and nav links are tiny text hits on a phone;
+     give them ~44px tappable height. */
+  button.link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 0.35rem;
+  }
+  .albums td.actions { gap: 0.35rem 0.9rem; }
+  .nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .logout { display: inline-flex; align-items: center; }
 }
 
 /* ---------- Reduced motion ---------- */
