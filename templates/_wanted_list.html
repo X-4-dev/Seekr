@@ -1,5 +1,5 @@
 {% if not groups %}
-  <p class="muted">Nothing wanted yet. Open an artist and mark albums wanted.</p>
+  <div class="empty">Nothing wanted yet. Open an artist and mark albums wanted.</div>
 {% else %}
 <div class="wanted-summary">
   <strong>{{ total }}</strong> wanted release{{ '' if total == 1 else 's' }}

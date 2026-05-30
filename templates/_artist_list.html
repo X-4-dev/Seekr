@@ -1,17 +1,29 @@
 {% if not artists %}
-  <p class="muted">No artists. <a href="/ui/add">Add one.</a></p>
+  <div class="empty">No artists match. <a href="/ui/add">Add one.</a></div>
 {% else %}
-<ul class="artist-list">
+<div class="artist-grid">
   {% for a in artists %}
-  <li>
-    <a href="/ui/artists/{{ a.id }}">{{ a.name }}</a>
-    <span class="badge">{{ a.monitor_mode }}</span>
-    {% if a.genres %}
-    <span class="genre-tags">
-      {% for g in a.genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+  <a class="artist-card" href="/ui/artists/{{ a.id }}" style="--i: {{ loop.index0 }}">
+    <span class="artist-card__art">
+      {% if a.thumb %}
+        <img src="{{ a.thumb }}" alt="" loading="lazy">
+      {% else %}
+        <span class="monogram">{{ a.name[0]|upper }}</span>
+      {% endif %}
     </span>
-    {% endif %}
-  </li>
+    <span class="artist-card__body">
+      <span class="artist-card__name">{{ a.name }}</span>
+      <span class="artist-card__meta">
+        <span class="badge">{{ a.monitor_mode }}</span>
+      </span>
+      {% if a.genres %}
+      <span class="genre-tags">
+        {% for g in a.genres[:3] %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+        {% if a.genres|length > 3 %}<span class="genre-tag">+{{ a.genres|length - 3 }}</span>{% endif %}
+      </span>
+      {% endif %}
+    </span>
+  </a>
   {% endfor %}
-</ul>
+</div>
 {% endif %}
