@@ -28,9 +28,12 @@
             <span class="wanted-item__title">{{ al.title }}</span>
             {% if al.releaseDate %}<span class="wanted-item__year">{{ al.releaseDate[:4] }}</span>{% endif %}
             <span class="badge">{{ al.release_type }}</span>
+            {# hx-confirm is inherited from the remove-form; cancel it here so
+               opening the track list doesn't prompt to remove the album. #}
             <button type="button" class="link wanted-item__tracks"
                     hx-get="/ui/albums/{{ al.id }}/tracks"
-                    hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML">tracks</button>
+                    hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML"
+                    hx-confirm="unset">tracks</button>
           </div>
           <div id="wtracks-{{ al.id }}" class="wanted-tracks"></div>
         </div>
