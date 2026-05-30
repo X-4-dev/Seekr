@@ -203,58 +203,67 @@ code {
 
 /* ---------- Topbar ---------- */
 
+/* A receiver-faceplate header: full-bleed brushed-metal bar, its contents
+   held to the same column as the page so the brand and nav line up with the
+   content below rather than hugging the screen edges. */
 .topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  flex-wrap: wrap;
-  padding: 0.85rem clamp(1rem, 4vw, 2rem);
-  background: linear-gradient(180deg, rgba(26, 23, 18, 0.92), rgba(20, 18, 14, 0.78));
+  padding: clamp(0.95rem, 1.5vw, 1.45rem) 0;
+  background: linear-gradient(180deg, rgba(26, 23, 18, 0.94), rgba(20, 18, 14, 0.80));
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(10px);
+  box-shadow: inset 0 -1px 0 rgba(230, 169, 60, 0.07), var(--shadow-sm);
+  backdrop-filter: blur(12px);
   position: sticky;
   top: 0;
   z-index: 50;
+}
+.topbar__inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.2rem 1.6rem;
+  flex-wrap: wrap;
+  max-width: var(--maxw);
+  margin: 0 auto;
+  padding: 0 clamp(1rem, 4vw, 2rem);
 }
 
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.75rem;
   color: var(--fg);
 }
 .brand:hover { color: var(--fg); }
 .brand__word {
   font-family: var(--serif);
   font-weight: 900;
-  font-size: 1.5rem;
+  font-size: clamp(1.6rem, 1.4rem + 1vw, 2.05rem);
   letter-spacing: -0.02em;
 }
 .brand__disc {
-  width: 20px; height: 20px;
+  width: 30px; height: 30px;
   border-radius: 50%;
   background:
     radial-gradient(circle at 50% 50%, var(--bg) 0 14%, var(--gold) 15% 26%, var(--bg) 27% 33%, var(--gold-deep) 34% 100%);
-  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.5), 0 0 10px rgba(230,169,60,0.35);
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,0.5), 0 0 13px rgba(230,169,60,0.4);
   animation: spin 9s linear infinite;
 }
 
 .nav {
   display: flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.35rem;
   flex-wrap: wrap;
 }
 .nav a {
   font-family: var(--mono);
-  font-size: 0.74rem;
-  letter-spacing: 0.08em;
+  font-size: 0.84rem;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--muted);
-  padding: 0.4rem 0.6rem;
+  padding: 0.55rem 0.9rem;
   border-radius: var(--radius-pill);
-  transition: color 0.15s, background 0.15s;
+  transition: color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 .nav a:hover { color: var(--fg); background: rgba(255,255,255,0.04); }
 .nav a.active {
