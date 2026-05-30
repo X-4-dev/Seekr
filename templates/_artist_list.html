@@ -1,33 +1,44 @@
+{# A fresh filter (offset 0) refreshes the header tally out-of-band; appended
+   scroll-in pages carry count=None and leave it untouched. #}
+{% if count is defined and count is not none %}
+<span id="artist-count" class="count" hx-swap-oob="true">{{ "{:,}".format(count) }} artist{{ '' if count == 1 else 's' }}</span>
+{% endif %}
 {% if not artists %}
-  {% if q or selected_genres %}
+  {% if offset == 0 %}
+    {% if filtered %}
     <div class="empty">No artists match this filter. <a href="/ui">Clear filters</a></div>
-  {% else %}
+    {% else %}
     <div class="empty">No artists yet. <a href="/ui/add">Add one.</a></div>
+    {% endif %}
   {% endif %}
 {% else %}
-<div class="artist-grid">
   {% for a in artists %}
-  <a class="artist-card" href="/ui/artists/{{ a.id }}" style="--i: {{ loop.index0 }}">
-    <span class="artist-card__art">
-      {% if a.thumb %}
-        <img src="{{ a.thumb }}" alt="" loading="lazy">
-      {% else %}
-        <span class="monogram">{{ a.name[0]|upper }}</span>
-      {% endif %}
-    </span>
-    <span class="artist-card__body">
-      <span class="artist-card__name">{{ a.name }}</span>
-      <span class="artist-card__meta">
-        <span class="badge">{{ a.monitor_mode }}</span>
-      </span>
+  <a class="artist-row" href="/ui/artists/{{ a.id }}"
+     style="--i: {{ loop.index0 if loop.index0 < 18 else 18 }}">
+    <span class="artist-row__cat">{{ "%05d"|format(offset + loop.index0 + 1) }}</span>
+    <span class="artist-row__mono" aria-hidden="true">{{ (a.name[0]|upper) if a.name else "·" }}</span>
+    <span class="artist-row__main">
+      <span class="artist-row__name">{{ a.name }}</span>
       {% if a.genres %}
       <span class="genre-tags">
-        {% for g in a.genres[:3] %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
-        {% if a.genres|length > 3 %}<span class="genre-tag">+{{ a.genres|length - 3 }}</span>{% endif %}
+        {% for g in a.genres[:2] %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+        {% if a.genres|length > 2 %}<span class="genre-tag more">+{{ a.genres|length - 2 }}</span>{% endif %}
       </span>
       {% endif %}
     </span>
+    <span class="badge mode-{{ a.monitor_mode }}">{{ a.monitor_mode }}</span>
   </a>
   {% endfor %}
-</div>
+  {% if has_more %}
+  <div class="load-sentinel"
+       hx-get="/ui/partials/artists"
+       hx-vals='{"offset": {{ next_offset }}, "letter": "{{ letter }}"}'
+       hx-include="#filters"
+       hx-trigger="revealed"
+       hx-swap="outerHTML"
+       hx-target="this">
+    <span class="load-sentinel__bar" aria-hidden="true"></span>
+    <span class="load-sentinel__text">loading more…</span>
+  </div>
+  {% endif %}
 {% endif %}

@@ -2,16 +2,7 @@
 <tr id="album-{{ album.id }}">
   <td class="year">{{ album.year or '—' }}</td>
   <td class="album-title-cell">
-    <div class="album-title-inner">
-      <span class="album-cover">
-        {% if album.thumb %}
-          <img src="{{ album.thumb }}" alt="" loading="lazy">
-        {% else %}
-          <span class="album-cover__ph">♪</span>
-        {% endif %}
-      </span>
-      <span class="album-name">{{ album.title }}</span>
-    </div>
+    <span class="album-name">{{ album.title }}</span>
   </td>
   <td><span class="badge">{{ album.release_type }}</span></td>
   <td class="actions">

@@ -172,6 +172,41 @@ class UiGetPageTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Findable", r.text)
 
+    def test_library_renders_no_cover_images(self):
+        # The whole point of the redesign: the index never emits <img> tags,
+        # so 15k rows cost zero source-CDN fetches. A stored thumb must be
+        # ignored by the listing.
+        self._artist("Withthumb", thumb="http://cdn.example/cover.jpg")
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("<img", r.text)
+        self.assertNotIn("cover.jpg", r.text)
+
+    def test_partials_artists_letter_filter(self):
+        self._artist("Aardvark", sid="1")
+        self._artist("Zebra", sid="2")
+        r = self.client.get("/ui/partials/artists?letter=A", headers=_HEADERS)
+        self.assertIn("Aardvark", r.text)
+        self.assertNotIn("Zebra", r.text)
+
+    def test_partials_artists_paginates_with_sentinel(self):
+        from web import PAGE_SIZE
+        for i in range(PAGE_SIZE + 5):
+            self._artist(f"Artist {i:04d}", sid=str(i))
+        first = self.client.get("/ui/partials/artists", headers=_HEADERS)
+        self.assertEqual(first.status_code, 200)
+        # First page stops at PAGE_SIZE rows and offers a scroll-in sentinel
+        # for the remainder.
+        self.assertEqual(first.text.count('class="artist-row"'), PAGE_SIZE)
+        self.assertIn("load-sentinel", first.text)
+        self.assertIn(f'"offset": {PAGE_SIZE}', first.text)
+        # The final page carries the rest and no further sentinel.
+        last = self.client.get(
+            f"/ui/partials/artists?offset={PAGE_SIZE}", headers=_HEADERS
+        )
+        self.assertEqual(last.text.count('class="artist-row"'), 5)
+        self.assertNotIn("load-sentinel", last.text)
+
     def test_add_page_and_search_partial(self):
         self.assertEqual(self.client.get("/ui/add", headers=_HEADERS).status_code, 200)
         r = self.client.get("/ui/partials/discogs-search?q=x", headers=_HEADERS)
@@ -179,15 +214,19 @@ class UiGetPageTest(_RouteFixture):
         self.assertIn("Result", r.text)  # from _FakeDiscogs
 
     def test_artist_detail_and_albums_fragment(self):
-        aid = self._artist("Detail")
+        aid = self._artist("Detail", thumb="http://cdn.example/artist.jpg")
         self.db.upsert_albums(aid, [{
-            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "title": "Alb", "year": 2000, "thumb": "http://cdn.example/alb.jpg",
+            "release_type": "Album",
             "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
             "mb_release_group_id": None, "deezer_album_id": None,
         }])
-        self.assertEqual(
-            self.client.get(f"/ui/artists/{aid}", headers=_HEADERS).status_code, 200,
-        )
+        detail = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertEqual(detail.status_code, 200)
+        # Detail page is image-free too: neither the hero nor the album rows
+        # fetch cover art from the sources.
+        self.assertNotIn("<img", detail.text)
+        self.assertNotIn("cdn.example", detail.text)
         r = self.client.get(
             f"/ui/artists/{aid}/albums?sort=title&dir=desc&owned=missing",
             headers=_HEADERS,

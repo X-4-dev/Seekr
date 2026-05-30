@@ -379,6 +379,39 @@ class GetArtistsFilterTest(_DBFixture):
         # A literal '_' in the query must also be inert.
         self.assertEqual(self.db.get_artists(q="_"), [])
 
+    def test_letter_filter_matches_prefix_case_insensitively(self):
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(letter="t")],
+            ["Tricky"],
+        )
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(letter="P")],
+            ["Portishead"],
+        )
+
+    def test_letter_hash_buckets_non_ascii_initial(self):
+        # 'Björk' starts with an ASCII letter; add one that doesn't so '#'
+        # has something to catch.
+        self.db.add_artist(source="discogs", source_artist_id="9", name="13th Floor")
+        names = [a["name"] for a in self.db.get_artists(letter="#")]
+        self.assertEqual(names, ["13th Floor"])
+        # And 'B' still only catches the ASCII-B artist.
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(letter="B")], ["Björk"]
+        )
+
+    def test_limit_offset_pages_in_name_order(self):
+        first = self.db.get_artists(limit=2, offset=0)
+        second = self.db.get_artists(limit=2, offset=2)
+        self.assertEqual([a["name"] for a in first], ["Björk", "Massive Attack"])
+        self.assertEqual([a["name"] for a in second], ["Portishead", "Tricky"])
+
+    def test_count_artists_matches_filters(self):
+        self.assertEqual(self.db.count_artists(), 4)
+        self.assertEqual(self.db.count_artists(q="attack"), 1)
+        self.assertEqual(self.db.count_artists(letter="t"), 1)
+        self.assertEqual(self.db.count_artists(letter="z"), 0)
+
 
 class SaveTracksTest(_DBFixture):
     """save_tracks replaces an album's tracks, stamps tracks_synced_at, and

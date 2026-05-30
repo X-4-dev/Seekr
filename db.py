@@ -197,22 +197,23 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_artists(
-        self,
-        q: Optional[str] = None,
-        genre_ids: Optional[list[int]] = None,
-    ) -> list[dict]:
-        """Return all artists, optionally filtered, each with a ``genres``
-        list attached (distinct genres across the artist's albums; empty for
-        artists with no genre-tagged — in practice, no owned — albums).
+    @staticmethod
+    def _artist_filter(
+        q: Optional[str],
+        genre_ids: Optional[list[int]],
+        letter: Optional[str],
+    ) -> tuple[list[str], list]:
+        """Build the shared WHERE clause + params for the artist list and its
+        COUNT. Filters compose with AND:
 
-        Filters compose with AND:
           - ``q``: case-insensitive substring match on ``name``. Treated as a
             literal substring — '%' and '_' are escaped so they don't act as
             LIKE wildcards.
-          - ``genre_ids``: keep only artists that have at least one album
-            tagged with ANY of these genres (OR within the set). An empty or
-            None list applies no genre filter.
+          - ``letter``: first-letter bucket for the A–Z jump rail. 'A'–'Z'
+            match a case-insensitive name prefix; '#' buckets everything that
+            does *not* start with an ASCII letter (digits, symbols, non-Latin).
+          - ``genre_ids``: keep only artists with at least one album tagged
+            with ANY of these genres (OR within the set). Empty/None: no filter.
         """
         where: list[str] = []
         params: list = []
@@ -221,6 +222,14 @@ class Database:
             needle = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
             params.append(f"%{needle}%")
+
+        if letter:
+            if letter == "#":
+                where.append("name NOT GLOB '[A-Za-z]*'")
+            else:
+                ch = letter[:1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
+                params.append(f"{ch}%")
 
         if genre_ids:
             placeholders = ",".join("?" * len(genre_ids))
@@ -235,10 +244,48 @@ class Database:
             )
             params.extend(genre_ids)
 
+        return where, params
+
+    def count_artists(
+        self,
+        q: Optional[str] = None,
+        genre_ids: Optional[list[int]] = None,
+        letter: Optional[str] = None,
+    ) -> int:
+        """Total artists matching the same filters as :meth:`get_artists` —
+        the page header's running tally, computed without paging the rows."""
+        where, params = self._artist_filter(q, genre_ids, letter)
+        sql = "SELECT COUNT(*) AS n FROM artists"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        with self._ro() as conn:
+            return conn.execute(sql, params).fetchone()["n"]
+
+    def get_artists(
+        self,
+        q: Optional[str] = None,
+        genre_ids: Optional[list[int]] = None,
+        letter: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> list[dict]:
+        """Return artists (filtered, name-sorted) each with a ``genres`` list
+        attached (distinct genres across the artist's albums; empty for artists
+        with no genre-tagged — in practice, no owned — albums).
+
+        See :meth:`_artist_filter` for the filter semantics. ``limit``/``offset``
+        page the result for the library view; ``limit=None`` returns every match
+        (the callers that walk the whole collection rely on this).
+        """
+        where, params = self._artist_filter(q, genre_ids, letter)
+
         sql = "SELECT * FROM artists"
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY name"
+        sql += " ORDER BY name COLLATE NOCASE, name"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
 
         with self._ro() as conn:
             rows = conn.execute(sql, params).fetchall()
@@ -684,6 +731,18 @@ class Database:
     # Album presentation (with nested tracks)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _album_summary(row: sqlite3.Row) -> dict:
+        """The album fields the wanted/missing views share, minus tracks.
+        ``_hydrate_albums_with_tracks`` builds on this to attach ``media``."""
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "releaseDate": f"{row['year']}-01-01" if row["year"] else None,
+            "release_type": row["release_type"],
+            "artistName": row["artist_name"],
+        }
+
     def _hydrate_albums_with_tracks(
         self,
         conn: sqlite3.Connection,
@@ -716,14 +775,8 @@ class Database:
 
         results = []
         for row in rows:
-            album = {
-                "id": row["id"],
-                "title": row["title"],
-                "releaseDate": f"{row['year']}-01-01" if row["year"] else None,
-                "release_type": row["release_type"],
-                "artistName": row["artist_name"],
-                "media": [],
-            }
+            album = self._album_summary(row)
+            album["media"] = []
             media_map = tracks_by_album.get(row["id"], {})
             for mn in sorted(media_map):
                 album["media"].append({
@@ -749,7 +802,15 @@ class Database:
             ).fetchall()
             return self._hydrate_albums_with_tracks(conn, rows)
 
-    def get_all_wanted_missing(self) -> list[dict]:
+    def get_all_wanted_missing(self, with_tracks: bool = True) -> list[dict]:
+        """Wanted-but-missing albums across the whole library, grouped-friendly
+        (ordered by artist, then year, then title).
+
+        ``with_tracks`` hydrates each album's ``media`` track listing — the JSON
+        ``/wanted`` API relies on it. The web Wanted page loads tracks lazily
+        per-album, so it passes ``with_tracks=False`` to skip the extra track
+        query entirely.
+        """
         with self._ro() as conn:
             rows = conn.execute(
                 """
@@ -762,7 +823,9 @@ class Database:
                 ORDER BY ar.name ASC, al.year ASC, al.title ASC
                 """,
             ).fetchall()
-            return self._hydrate_albums_with_tracks(conn, rows)
+            if with_tracks:
+                return self._hydrate_albums_with_tracks(conn, rows)
+            return [self._album_summary(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Genres (album-level, aggregated to artists)

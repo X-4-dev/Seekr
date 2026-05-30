@@ -1,6 +1,8 @@
 <div class="album-tracks-panel">
+  {# Clears whichever container holds the panel — a <td> on the artist page,
+     a <div> on the wanted page — so this fragment is shared by both. #}
   <button class="link album-tracks-hide"
-          hx-on:click="this.closest('td').replaceChildren()">hide ▲</button>
+          hx-on:click="this.closest('.album-tracks-panel').parentElement.replaceChildren()">hide ▲</button>
   {% if media %}
     {% for medium in media %}
       {% if media|length > 1 %}

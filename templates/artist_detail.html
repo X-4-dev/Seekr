@@ -4,11 +4,7 @@
 
 <section class="hero">
   <div class="hero__art">
-    {% if artist.thumb %}
-      <img src="{{ artist.thumb }}" alt="">
-    {% else %}
-      <span class="monogram">{{ artist.name[0]|upper }}</span>
-    {% endif %}
+    <span class="monogram">{{ artist.name[0]|upper if artist.name else '·' }}</span>
   </div>
   <div class="hero__body">
     <div class="hero__top">

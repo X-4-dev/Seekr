@@ -87,6 +87,19 @@ router = APIRouter()
 _SEE_OTHER = status.HTTP_303_SEE_OTHER
 _MONITOR_MODES = ("all", "selected", "none")
 
+# Library is paged so a 15k-artist collection renders a bounded slice up
+# front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
+# of laying out the whole list — and zero cover images, to spare source
+# bandwidth. PAGE_SIZE rows land per request.
+PAGE_SIZE = 120
+_ALPHABET = [*"ABCDEFGHIJKLMNOPQRSTUVWXYZ", "#"]
+
+
+def _norm_letter(value: str) -> str:
+    """Validate the A–Z jump-rail param; anything off the rail means 'all'."""
+    v = (value or "").strip().upper()
+    return v if v in _ALPHABET else ""
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -230,22 +243,47 @@ def logout(request: Request, csrf: str = Form("")):
 # ---------------------------------------------------------------------------
 
 
+def _artist_page(db, q: str, genres: list[int], letter: str, offset: int):
+    """Fetch one library page. Asks for PAGE_SIZE+1 rows so the caller knows
+    whether a 'load more' sentinel is needed without a second COUNT query."""
+    rows = db.get_artists(
+        q.strip() or None,
+        genre_ids=genres or None,
+        letter=letter or None,
+        limit=PAGE_SIZE + 1,
+        offset=offset,
+    )
+    has_more = len(rows) > PAGE_SIZE
+    return rows[:PAGE_SIZE], has_more
+
+
 @router.get("/ui", include_in_schema=False)
 def library(
     request: Request,
     q: str = "",
     genres: list[int] = Query(default=[]),
+    letter: str = "",
 ):
     db = request.app.state.db
-    artists = db.get_artists(q.strip() or None, genre_ids=genres or None)
+    letter = _norm_letter(letter)
+    rows, has_more = _artist_page(db, q, genres, letter, 0)
     return templates.TemplateResponse(
         request,
         "library.html",
         _ctx(
             request,
             nav_active="library",
-            artists=artists,
+            artists=rows,
             q=q,
+            letter=letter,
+            offset=0,
+            has_more=has_more,
+            next_offset=PAGE_SIZE,
+            total=db.count_artists(
+                q.strip() or None, genre_ids=genres or None, letter=letter or None
+            ),
+            filtered=bool(q or genres or letter),
+            alphabet=_ALPHABET,
             all_genres=db.get_all_genres(),
             selected_genres=set(genres),
         ),
@@ -257,12 +295,33 @@ def partial_artists(
     request: Request,
     q: str = "",
     genres: list[int] = Query(default=[]),
+    letter: str = "",
+    offset: int = 0,
 ):
-    artists = request.app.state.db.get_artists(
-        q.strip() or None, genre_ids=genres or None
+    db = request.app.state.db
+    letter = _norm_letter(letter)
+    offset = max(0, offset)
+    rows, has_more = _artist_page(db, q, genres, letter, offset)
+    # Only a fresh filter (offset 0) refreshes the header tally via an
+    # out-of-band swap; scroll-in pages (offset > 0) just append rows.
+    count = (
+        db.count_artists(q.strip() or None, genre_ids=genres or None, letter=letter or None)
+        if offset == 0
+        else None
     )
     return templates.TemplateResponse(
-        request, "_artist_list.html", {"artists": artists}
+        request,
+        "_artist_list.html",
+        {
+            "artists": rows,
+            "q": q,
+            "letter": letter,
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": offset + PAGE_SIZE,
+            "filtered": bool(q or genres or letter),
+            "count": count,
+        },
     )
 
 
@@ -528,7 +587,7 @@ def album_tracks(request: Request, album_id: int):
 def _wanted_context(db) -> dict:
     """Group the wanted-missing albums by artist and tally the totals the
     Wanted view shows (per-artist counts come from each group's length)."""
-    rows = db.get_all_wanted_missing()
+    rows = db.get_all_wanted_missing(with_tracks=False)
     # rows arrive ordered by artistName, so groupby cleanly buckets them.
     groups = [(name, list(items)) for name, items in groupby(
         rows, key=lambda a: a["artistName"]

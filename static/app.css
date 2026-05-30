@@ -503,46 +503,10 @@ select { cursor: pointer; }
   color: var(--muted);
 }
 
-.artist-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  gap: 0.9rem;
-}
-
-.artist-card {
-  display: flex;
-  flex-direction: column;
-  background: linear-gradient(180deg, var(--panel-2), var(--panel));
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  overflow: hidden;
-  color: var(--fg);
-  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
-  animation: rise 0.45s both;
-  animation-delay: calc(var(--i, 0) * 26ms);
-}
-.artist-card:hover {
-  transform: translateY(-3px);
-  border-color: var(--gold);
-  box-shadow: var(--shadow);
-  color: var(--fg);
-}
-.artist-card__art {
-  position: relative;
-  aspect-ratio: 1 / 1;
-  background:
-    radial-gradient(120% 120% at 30% 20%, var(--raise), var(--bg));
-  display: grid;
-  place-items: center;
-  overflow: hidden;
-}
-.artist-card__art img {
-  width: 100%; height: 100%;
-  object-fit: cover;
-  display: block;
-  filter: saturate(0.92) contrast(1.02);
-}
-.artist-card:hover .artist-card__art img { filter: saturate(1.05); }
+/* The library is a typeset card-catalog index, not an image wall: no cover
+   art (those were per-artist source-CDN fetches at 15k scale), just a
+   monogram chip, a catalog number, and the name. Cheap to render, cheap on
+   bandwidth — the whole point of the redesign. */
 .monogram {
   font-family: var(--serif);
   font-weight: 900;
@@ -551,31 +515,167 @@ select { cursor: pointer; }
   opacity: 0.85;
   text-shadow: 0 2px 18px rgba(230, 169, 60, 0.25);
 }
-.artist-card__art::after {
-  /* faint vinyl sheen across the artwork */
+
+/* Filters cluster (search + A–Z rail + genres) */
+.filters { margin: 0.2rem 0 0; }
+.filters .search { margin-bottom: 0.55rem; }
+
+/* A–Z quick-jump rail — a card-catalog drawer's letter tabs */
+.az-rail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.22rem;
+  margin: 0 0 0.85rem;
+}
+.az {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  line-height: 1;
+  min-width: 1.75rem;
+  padding: 0.36rem 0.32rem;
+  text-align: center;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  transition: color 0.12s, border-color 0.12s, background 0.12s, transform 0.1s;
+}
+.az:hover {
+  color: var(--fg);
+  border-color: var(--gold);
+  transform: translateY(-1px);
+  filter: none;
+}
+.az.on {
+  color: #1a1407;
+  background: linear-gradient(180deg, var(--gold-2), var(--gold));
+  border-color: var(--gold);
+  font-weight: 700;
+  transform: none;
+}
+
+/* The index itself: a dense responsive column of rows. */
+.artist-index {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 0.4rem 0.85rem;
+}
+.artist-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.7rem;
+  min-width: 0;
+  /* Skip layout/paint for rows scrolled out of view — keeps a long index
+     cheap even before a page is fully streamed in. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3rem;
+  padding: 0.46rem 0.7rem 0.46rem 0.6rem;
+  color: var(--fg);
+  background: linear-gradient(180deg, rgba(33, 29, 22, 0.45), rgba(26, 23, 18, 0.45));
+  border: 1px solid var(--line-soft);
+  border-left: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+  animation: rise 0.3s both;
+  animation-delay: calc(var(--i, 0) * 11ms);
+}
+.artist-row:hover {
+  border-color: var(--line);
+  border-left-color: var(--gold);
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  transform: translateX(2px);
+  color: var(--fg);
+}
+.artist-row__cat {
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  letter-spacing: 0.04em;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+.artist-row__mono {
+  display: grid;
+  place-items: center;
+  width: 1.95rem;
+  height: 1.95rem;
+  font-family: var(--serif);
+  font-weight: 900;
+  font-size: 1.05rem;
+  line-height: 1;
+  color: var(--gold);
+  background: radial-gradient(120% 120% at 30% 20%, var(--raise), var(--bg));
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  text-shadow: 0 1px 10px rgba(230, 169, 60, 0.22);
+}
+.artist-row:hover .artist-row__mono { border-color: var(--gold-deep); }
+.artist-row__main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+.artist-row__name {
+  font-weight: 600;
+  font-size: 0.95rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.artist-row .genre-tags {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  max-width: 100%;
+}
+.artist-row .genre-tag { white-space: nowrap; }
+
+/* Monitor-mode badge, tinted by state so the index is scannable at a glance */
+.badge.mode-all {
+  color: var(--gold-2);
+  border-color: rgba(230, 169, 60, 0.4);
+  background: rgba(230, 169, 60, 0.08);
+}
+.badge.mode-selected {
+  color: var(--green);
+  border-color: var(--green-deep);
+  background: rgba(158, 196, 111, 0.08);
+}
+.badge.mode-none { color: var(--faint); }
+
+/* Infinite-scroll sentinel — a hairline that sweeps while the next page loads */
+.load-sentinel {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.85rem 0.2rem 0.3rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.load-sentinel__bar {
+  position: relative;
+  flex: 1;
+  height: 1px;
+  overflow: hidden;
+  background: var(--line);
+}
+.load-sentinel__bar::after {
   content: "";
   position: absolute;
   inset: 0;
-  background: linear-gradient(115deg, transparent 40%, rgba(255,255,255,0.05) 50%, transparent 60%);
+  background: linear-gradient(90deg, transparent, var(--gold), transparent);
+  transform: translateX(-100%);
+  animation: sentinel-sweep 1.15s linear infinite;
 }
-.artist-card__body {
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-  padding: 0.65rem 0.7rem 0.75rem;
-}
-.artist-card__name {
-  font-weight: 600;
-  font-size: 0.96rem;
-  line-height: 1.2;
-}
-.artist-card__meta {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  flex-wrap: wrap;
-}
-.artist-card .genre-tags { margin-top: 0.05rem; }
+@keyframes sentinel-sweep { to { transform: translateX(100%); } }
+
+.artist-index .empty { grid-column: 1 / -1; }
 
 .empty {
   border: 1px dashed var(--line);
@@ -610,7 +710,6 @@ select { cursor: pointer; }
   border: 1px solid var(--line);
   flex-shrink: 0;
 }
-.hero__art img { width: 100%; height: 100%; object-fit: cover; }
 .hero__art .monogram { font-size: 3.4rem; }
 .hero__body { min-width: 0; }
 .hero__top {
@@ -750,7 +849,8 @@ select { cursor: pointer; }
 .albums td.year { color: var(--muted); width: 4rem; font-family: var(--mono); font-size: 0.86rem; }
 
 .album-title-cell { min-width: 0; }
-.album-title-inner { display: flex; align-items: center; gap: 0.6rem; }
+/* .album-cover is now only the Discogs search-results placeholder glyph —
+   the album table no longer renders cover art (those were source fetches). */
 .album-cover {
   width: 38px; height: 38px;
   flex-shrink: 0;
@@ -761,7 +861,6 @@ select { cursor: pointer; }
   place-items: center;
   border: 1px solid var(--line);
 }
-.album-cover img { width: 100%; height: 100%; object-fit: cover; }
 .album-cover__ph { color: var(--faint); font-size: 1rem; }
 .album-name { font-weight: 500; }
 
@@ -835,22 +934,43 @@ select { cursor: pointer; }
 }
 .wanted-group h2 .count { font-family: var(--mono); font-size: 0.78rem; font-weight: 400; }
 .wanted-group ul { margin: 0; padding-left: 0; list-style: none; }
-.wanted-group li {
+/* Checkbox in its own column, the album line in the other — the tracks
+   button rides the far right (margin-left:auto) so it's cleanly separated
+   from the checkbox rather than crowding it. */
+.wanted-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.75rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.wanted-item:last-child { border-bottom: 0; }
+.wanted-check {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.7rem;
+}
+.wanted-item__body { min-width: 0; }
+.wanted-item__head {
   display: flex;
-  align-items: baseline;
-  gap: 0.6rem;
-  padding: 0.18rem 0;
+  align-items: center;
+  gap: 0.55rem;
+  min-height: 1.7rem;
 }
-.wanted-check { display: inline-flex; }
-.wanted-group li .album-tracks { flex: 1; }
-
-.album-tracks > summary {
-  cursor: pointer;
-  list-style-position: outside;
-  padding: 0.12rem 0;
+.wanted-item__title {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.album-tracks > summary:hover { color: var(--gold-2); }
-.album-tracks[open] > summary { color: var(--fg); }
+.wanted-item__year {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.wanted-item__tracks { margin-left: auto; flex-shrink: 0; }
+.wanted-tracks:empty { display: none; }
 
 /* ---------- Cards (sync / import / settings / results) ---------- */
 
@@ -969,7 +1089,8 @@ select { cursor: pointer; }
 @media (max-width: 620px) {
   .hero { grid-template-columns: 1fr; text-align: left; }
   .hero__art { width: 92px; height: 92px; }
-  .artist-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 0.7rem; }
+  .artist-index { grid-template-columns: 1fr; }
+  .az { min-width: 1.55rem; padding: 0.34rem 0.26rem; }
   .albums td.actions { justify-content: flex-start; }
   .synced-tag { margin-left: 0; }
   .stats { columns: 1; }
