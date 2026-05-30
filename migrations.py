@@ -236,6 +236,52 @@ def _m003_settings(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 004: album genres
+#
+# Genres are an album-level attribute read from the user's file tags (the
+# beets-written ID3 genre frame) during `seekr scan` / `import-collection`.
+# They are modelled relationally rather than as a CSV column so the library's
+# genre filter is a plain `genre_id IN (...)` and genre names dedup cleanly:
+#
+#   - genres: one row per distinct genre, keyed for dedup on a normalized
+#     form (so "Hip-Hop" / "Hip Hop" / "hip_hop" collapse to one row) while
+#     preserving the first-seen display casing in `name`.
+#   - album_genres: many-to-many between albums and genres. ON DELETE CASCADE
+#     on both sides means removing an album or artist cleans up its links.
+#
+# An artist's genre set is derived by aggregating its albums' genres at query
+# time — there is no artist_genres table. Coverage is therefore owned albums
+# only (the only ones with files to read tags from); artists with no owned
+# music simply have no genres.
+# ---------------------------------------------------------------------------
+
+
+def _m004_genres(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS genres (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            name            TEXT NOT NULL,
+            normalized_name TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS album_genres (
+            album_id INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            genre_id INTEGER NOT NULL
+                REFERENCES genres(id) ON DELETE CASCADE,
+            PRIMARY KEY (album_id, genre_id)
+        );
+
+        -- Reverse lookup (genre -> albums/artists) for the library filter.
+        -- The composite PK already covers album -> genres lookups.
+        CREATE INDEX IF NOT EXISTS idx_album_genres_genre
+            ON album_genres(genre_id);
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -248,6 +294,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
     ("003_settings", _m003_settings, False),
+    ("004_genres", _m004_genres, False),
 ]
 
 

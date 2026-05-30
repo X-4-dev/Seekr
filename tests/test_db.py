@@ -66,6 +66,8 @@ class InitTest(_DBFixture):
         self.assertIn("artists", tables)
         self.assertIn("albums", tables)
         self.assertIn("tracks", tables)
+        self.assertIn("genres", tables)
+        self.assertIn("album_genres", tables)
         self.assertIn("schema_migrations", tables)
 
     def test_init_is_idempotent(self):
@@ -567,6 +569,106 @@ class ReleaseTypeVocabTest(unittest.TestCase):
         for t in ("Album", "EP", "Single", "Compilation", "Live",
                   "Soundtrack", "Remix", "Mixtape", "Demo", "Other"):
             self.assertIn(t, VALID_RELEASE_TYPES)
+
+
+class GenreTest(_DBFixture):
+    """m004 genre model: per-album genres deduped on a normalized key,
+    aggregated up to artists, and used to filter the artist listing (OR)."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Portishead",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Dummy", 1994),
+            _album_record("Portishead", 1997),
+        ])
+        albums = {a["title"]: a for a in self.db.get_albums_for_artist(self.aid)}
+        self.dummy = albums["Dummy"]["id"]
+        self.self_titled = albums["Portishead"]["id"]
+
+    def _genre_ids(self):
+        return {g["name"]: g["id"] for g in self.db.get_all_genres()}
+
+    def test_set_and_get_album_genres_name_sorted(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop", "Electronic"])
+        names = [g["name"] for g in self.db.get_genres_for_album(self.dummy)]
+        self.assertEqual(names, ["Electronic", "Trip-Hop"])
+
+    def test_normalized_variants_collapse_to_one_row(self):
+        # Two albums tagged with separator/casing variants of one genre.
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.db.set_album_genres(self.self_titled, ["trip hop"])
+        rows = [g for g in self.db.get_all_genres()
+                if g["name"].lower().replace("-", " ") == "trip hop"]
+        self.assertEqual(len(rows), 1)
+        # First-seen display casing/spelling is preserved.
+        self.assertEqual(rows[0]["name"], "Trip-Hop")
+        # One artist owns both albums -> artist_count is 1, not 2.
+        self.assertEqual(rows[0]["artist_count"], 1)
+
+    def test_set_replaces_existing(self):
+        self.db.set_album_genres(self.dummy, ["Rock"])
+        self.db.set_album_genres(self.dummy, ["Jazz", "Funk"])
+        names = {g["name"] for g in self.db.get_genres_for_album(self.dummy)}
+        self.assertEqual(names, {"Jazz", "Funk"})
+
+    def test_empty_list_clears(self):
+        self.db.set_album_genres(self.dummy, ["Rock"])
+        self.db.set_album_genres(self.dummy, [])
+        self.assertEqual(self.db.get_genres_for_album(self.dummy), [])
+
+    def test_blank_and_punctuation_only_ignored(self):
+        self.db.set_album_genres(self.dummy, ["  ", "Rock", "!!!"])
+        names = [g["name"] for g in self.db.get_genres_for_album(self.dummy)]
+        self.assertEqual(names, ["Rock"])
+
+    def test_get_artists_attaches_distinct_genres(self):
+        # Same genre on both of the artist's albums shows once.
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.db.set_album_genres(self.self_titled, ["Trip-Hop"])
+        artists = {a["name"]: a for a in self.db.get_artists()}
+        self.assertEqual(
+            [g["name"] for g in artists["Portishead"]["genres"]], ["Trip-Hop"]
+        )
+
+    def test_get_artists_genre_filter_is_or(self):
+        bid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Aphex Twin",
+        )
+        self.db.upsert_albums(bid, [_album_record("SAW", 1992)])
+        b_album = {a["title"]: a
+                   for a in self.db.get_albums_for_artist(bid)}["SAW"]["id"]
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.db.set_album_genres(b_album, ["IDM"])
+
+        gids = self._genre_ids()
+        both = self.db.get_artists(genre_ids=[gids["Trip-Hop"], gids["IDM"]])
+        self.assertEqual({a["name"] for a in both}, {"Portishead", "Aphex Twin"})
+        one = self.db.get_artists(genre_ids=[gids["IDM"]])
+        self.assertEqual([a["name"] for a in one], ["Aphex Twin"])
+
+    def test_genre_filter_composes_with_name_query(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        gid = self._genre_ids()["Trip-Hop"]
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(q="port", genre_ids=[gid])],
+            ["Portishead"],
+        )
+        # Name filter excludes the only genre match -> empty.
+        self.assertEqual(self.db.get_artists(q="zzz", genre_ids=[gid]), [])
+
+    def test_empty_genre_filter_returns_all(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.assertEqual(len(self.db.get_artists(genre_ids=[])), 1)
+        self.assertEqual(len(self.db.get_artists(genre_ids=None)), 1)
+
+    def test_removing_artist_cascades_genre_links(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.db.remove_artist(self.aid)  # albums -> album_genres cascade
+        # The link is gone, so the genre drops out of the in-use listing.
+        self.assertEqual(self.db.get_all_genres(), [])
 
 
 class SettingsTest(_DBFixture):

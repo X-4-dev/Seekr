@@ -9,6 +9,11 @@
     <button type="submit" class="danger">Remove</button>
   </form>
 </div>
+{% if genres %}
+<div class="genre-tags artist-genres">
+  {% for g in genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+</div>
+{% endif %}
 
 <div class="controls">
   <label>Monitor

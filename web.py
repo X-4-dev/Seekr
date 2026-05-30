@@ -231,18 +231,36 @@ def logout(request: Request, csrf: str = Form("")):
 
 
 @router.get("/ui", include_in_schema=False)
-def library(request: Request):
-    artists = request.app.state.db.get_artists()
+def library(
+    request: Request,
+    q: str = "",
+    genres: list[int] = Query(default=[]),
+):
+    db = request.app.state.db
+    artists = db.get_artists(q.strip() or None, genre_ids=genres or None)
     return templates.TemplateResponse(
         request,
         "library.html",
-        _ctx(request, nav_active="library", artists=artists),
+        _ctx(
+            request,
+            nav_active="library",
+            artists=artists,
+            q=q,
+            all_genres=db.get_all_genres(),
+            selected_genres=set(genres),
+        ),
     )
 
 
 @router.get("/ui/partials/artists", include_in_schema=False)
-def partial_artists(request: Request, q: str = ""):
-    artists = request.app.state.db.get_artists(q.strip() or None)
+def partial_artists(
+    request: Request,
+    q: str = "",
+    genres: list[int] = Query(default=[]),
+):
+    artists = request.app.state.db.get_artists(
+        q.strip() or None, genre_ids=genres or None
+    )
     return templates.TemplateResponse(
         request, "_artist_list.html", {"artists": artists}
     )
@@ -364,6 +382,7 @@ def artist_detail(
             nav_active="library",
             artist=artist,
             albums=albums,
+            genres=db.get_genres_for_artist(artist_id),
             sort=sort,
             dir=direction,
             owned=owned,

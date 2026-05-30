@@ -119,6 +119,53 @@ code {
   font-size: 1rem;
 }
 
+/* genre filter (library) */
+.genre-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 0.5rem;
+}
+.genre-filter-label { font-size: 0.8rem; margin-right: 0.2rem; }
+.genre-chip {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.8rem;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+  user-select: none;
+}
+.genre-chip:hover { border-color: var(--accent); }
+.genre-chip input { display: none; }
+.genre-chip.on,
+.genre-chip:has(input:checked) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.genre-chip .genre-count { opacity: 0.65; font-size: 0.72rem; }
+.genre-note { font-size: 0.8rem; margin: 0 0 1rem; }
+
+/* genre tags (read-only, on artist rows + detail) */
+.genre-tags { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; }
+.genre-tag {
+  display: inline-block;
+  font-size: 0.7rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  background: var(--bg);
+}
+.artist-genres { margin: 0.1rem 0 1rem; }
+
 /* artist list */
 .artist-list { list-style: none; margin: 0; padding: 0; }
 .artist-list li {
@@ -128,6 +175,7 @@ code {
   padding: 0.5rem 0.2rem;
   border-bottom: 1px solid var(--border);
 }
+.artist-list .genre-tags { margin-left: auto; }
 .artist-list a { color: var(--fg); text-decoration: none; }
 .artist-list a:hover { color: var(--accent); }
 

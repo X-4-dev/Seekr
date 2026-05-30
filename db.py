@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Optional
 
 import migrations
-from matching import normalize_title
+from matching import normalize_genre, normalize_title
 
 log = logging.getLogger(__name__)
 
@@ -197,29 +197,79 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def get_artists(self, q: Optional[str] = None) -> list[dict]:
-        """Return all artists, optionally filtered by a case-insensitive
-        substring match on ``name``.
+    def get_artists(
+        self,
+        q: Optional[str] = None,
+        genre_ids: Optional[list[int]] = None,
+    ) -> list[dict]:
+        """Return all artists, optionally filtered, each with a ``genres``
+        list attached (distinct genres across the artist's albums; empty for
+        artists with no genre-tagged — in practice, no owned — albums).
 
-        ``q`` is treated as a literal substring — '%' and '_' in user
-        input are escaped so they don't act as LIKE wildcards.
+        Filters compose with AND:
+          - ``q``: case-insensitive substring match on ``name``. Treated as a
+            literal substring — '%' and '_' are escaped so they don't act as
+            LIKE wildcards.
+          - ``genre_ids``: keep only artists that have at least one album
+            tagged with ANY of these genres (OR within the set). An empty or
+            None list applies no genre filter.
         """
+        where: list[str] = []
+        params: list = []
+
+        if q:
+            needle = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
+            params.append(f"%{needle}%")
+
+        if genre_ids:
+            placeholders = ",".join("?" * len(genre_ids))
+            where.append(
+                f"""
+                id IN (
+                    SELECT al.artist_id FROM albums al
+                    JOIN album_genres ag ON ag.album_id = al.id
+                    WHERE ag.genre_id IN ({placeholders})
+                )
+                """
+            )
+            params.extend(genre_ids)
+
+        sql = "SELECT * FROM artists"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY name"
+
         with self._ro() as conn:
-            if q:
-                needle = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                rows = conn.execute(
-                    """
-                    SELECT * FROM artists
-                    WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE
-                    ORDER BY name
-                    """,
-                    (f"%{needle}%",),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM artists ORDER BY name"
-                ).fetchall()
-            return [dict(r) for r in rows]
+            rows = conn.execute(sql, params).fetchall()
+            artists = [dict(r) for r in rows]
+            self._attach_genres(conn, artists)
+            return artists
+
+    @staticmethod
+    def _attach_genres(conn: sqlite3.Connection, artists: list[dict]) -> None:
+        """Populate each artist dict's ``genres`` key with its distinct
+        genres ([{id, name}], name-sorted) in a single grouped query."""
+        for a in artists:
+            a["genres"] = []
+        if not artists:
+            return
+        by_id = {a["id"]: a for a in artists}
+        ids = list(by_id)
+        placeholders = ",".join("?" * len(ids))
+        rows = conn.execute(
+            f"""
+            SELECT DISTINCT al.artist_id AS artist_id, g.id AS id, g.name AS name
+            FROM album_genres ag
+            JOIN albums al ON al.id = ag.album_id
+            JOIN genres g ON g.id = ag.genre_id
+            WHERE al.artist_id IN ({placeholders})
+            ORDER BY g.name COLLATE NOCASE
+            """,
+            ids,
+        ).fetchall()
+        for r in rows:
+            by_id[r["artist_id"]]["genres"].append({"id": r["id"], "name": r["name"]})
 
     def find_artist_by_any_cross_ref(
         self,
@@ -713,6 +763,109 @@ class Database:
                 """,
             ).fetchall()
             return self._hydrate_albums_with_tracks(conn, rows)
+
+    # ------------------------------------------------------------------
+    # Genres (album-level, aggregated to artists)
+    # ------------------------------------------------------------------
+
+    def set_album_genres(self, album_id: int, genres: list[str]) -> None:
+        """Replace an album's genre set with ``genres`` (the genre strings
+        read from the album's file tags).
+
+        Names are deduped by their normalized form (see normalize_genre), so
+        casing/separator variants collapse onto one ``genres`` row; the
+        first-seen display casing is kept as that row's ``name``. Passing an
+        empty list (or one that normalizes to nothing) clears the album's
+        genres. Idempotent: re-running with the same tags is a no-op beyond
+        rewriting the link rows.
+        """
+        # Dedup by normalized key, preserving first-seen display name.
+        seen: dict[str, str] = {}
+        for raw in genres:
+            name = (raw or "").strip()
+            if not name:
+                continue
+            norm = normalize_genre(name)
+            if not norm:
+                continue
+            seen.setdefault(norm, name)
+
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM album_genres WHERE album_id = ?", (album_id,)
+            )
+            for norm, name in seen.items():
+                conn.execute(
+                    """
+                    INSERT INTO genres (name, normalized_name)
+                    VALUES (?, ?)
+                    ON CONFLICT(normalized_name) DO NOTHING
+                    """,
+                    (name, norm),
+                )
+                row = conn.execute(
+                    "SELECT id FROM genres WHERE normalized_name = ?", (norm,)
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO album_genres (album_id, genre_id)
+                    VALUES (?, ?)
+                    """,
+                    (album_id, row["id"]),
+                )
+
+    def get_all_genres(self) -> list[dict]:
+        """Genres that are actually in use, for the library filter.
+
+        Each row is ``{id, name, artist_count}`` — artist_count is how many
+        distinct artists have at least one album tagged with that genre, used
+        to order/size the filter chips. Genres with no album links are
+        excluded (the JOIN drops them)."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.id AS id, g.name AS name,
+                       COUNT(DISTINCT al.artist_id) AS artist_count
+                FROM genres g
+                JOIN album_genres ag ON ag.genre_id = g.id
+                JOIN albums al ON al.id = ag.album_id
+                GROUP BY g.id
+                ORDER BY g.name COLLATE NOCASE
+                """,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_genres_for_artist(self, artist_id: int) -> list[dict]:
+        """Distinct genres ([{id, name}], name-sorted) across one artist's
+        albums."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT g.id AS id, g.name AS name
+                FROM album_genres ag
+                JOIN albums al ON al.id = ag.album_id
+                JOIN genres g ON g.id = ag.genre_id
+                WHERE al.artist_id = ?
+                ORDER BY g.name COLLATE NOCASE
+                """,
+                (artist_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_genres_for_album(self, album_id: int) -> list[dict]:
+        """Genres ([{id, name}], name-sorted) tagged on one album."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT g.id AS id, g.name AS name
+                FROM album_genres ag
+                JOIN genres g ON g.id = ag.genre_id
+                WHERE ag.album_id = ?
+                ORDER BY g.name COLLATE NOCASE
+                """,
+                (album_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Settings (key/value)

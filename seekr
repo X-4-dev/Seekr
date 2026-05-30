@@ -1142,11 +1142,16 @@ def _scan_resolve_and_add(
 def _scan_mark_owned_for_dir(
     ctx: "_CollectionCtx", artist_name: str,
     album_dirs: list[Path], artist_ids: list[int],
+    ID3=None, ID3NoHeaderError=None,
 ) -> None:
     """Match each album directory against the monitored album(s) of any of
     the given artist_ids and mark the match owned. A directory matched
     under the first artist that owns it (collaboration folders resolve to
-    several artist_ids; the album lives under each)."""
+    several artist_ids; the album lives under each).
+
+    Genres from the album folder's files are pushed for every matched row,
+    whether or not it was already owned — so a re-scan after re-tagging
+    refreshes them."""
     c = ctx.client
     albums_by_artist: dict[int, list] = {}
 
@@ -1182,6 +1187,13 @@ def _scan_mark_owned_for_dir(
             log.warning("no match: %s — %s", artist_name, title)
             _bump(ctx, "albums_not_matched")
             continue
+
+        sample = _first_audio_file(album_dir)
+        if sample is not None:
+            _set_album_genres(
+                ctx, matched["id"], matched["title"],
+                _read_genres_from_file(sample, ID3, ID3NoHeaderError),
+            )
 
         if matched.get("owned"):
             _bump(ctx, "albums_already_owned")
@@ -1244,10 +1256,15 @@ def _run_scan(
         unmatched_lock=threading.Lock(),
     )
 
-    ID3, ID3NoHeaderError = _try_import_id3() if add_artists else (None, None)
+    # Import mutagen unconditionally now: even with --no-add-artists (no
+    # tag-based artist resolution) we still read each album's genre frame to
+    # populate genres on owned rows. It stays best-effort — a missing mutagen
+    # yields (None, None) and genre reading silently no-ops.
+    ID3, ID3NoHeaderError = _try_import_id3()
     if add_artists and ID3 is None:
         log.warning("mutagen not installed — new artists will be resolved by "
-                    "name search only (install mutagen for tag-based matching)")
+                    "name search only, and genres won't be read "
+                    "(install mutagen for tag-based matching)")
 
     artist_dirs = sorted(
         d for d in music_root.iterdir()
@@ -1287,7 +1304,9 @@ def _run_scan(
                          artist_name)
                 continue
 
-        _scan_mark_owned_for_dir(ctx, artist_name, album_dirs, artist_ids)
+        _scan_mark_owned_for_dir(
+            ctx, artist_name, album_dirs, artist_ids, ID3, ID3NoHeaderError,
+        )
 
     print("\n" + "=" * 60)
     print("SCAN SUMMARY")
@@ -1494,6 +1513,40 @@ def _read_album_ids_from_file(
     return rg_ids, album_ids
 
 
+def _read_genres_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
+    """Extract album genre(s) from an MP3's ID3v2 genre frame (TCON), which
+    is where beets writes the genre. Only handles MP3; other formats / a
+    missing mutagen / an unreadable file all return [].
+
+    mutagen's TCON exposes a ``.genres`` property that decodes legacy numeric
+    ID3v1 references (e.g. "(17)" -> "Rock"); we prefer it and fall back to
+    the raw text. Multi-value frames (';'- or '/'-joined) are split, and the
+    result is de-duplicated case-insensitively while preserving order — the
+    server normalizes again, but a clean payload keeps logs readable."""
+    if ID3 is None:
+        return []
+    try:
+        tags = ID3(str(path))
+    except (ID3NoHeaderError, Exception):
+        return []
+
+    raw: list[str] = []
+    for frame in tags.getall("TCON"):
+        values = getattr(frame, "genres", None) or [str(t) for t in frame.text]
+        for value in values:
+            raw.extend(_split_multi_value(str(value)))
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for g in raw:
+        g = g.strip()
+        key = g.casefold()
+        if g and key not in seen:
+            seen.add(key)
+            out.append(g)
+    return out
+
+
 def _name_matches(api_name: str, dir_name: str) -> bool:
     if not api_name or not dir_name:
         return False
@@ -1548,6 +1601,9 @@ class AlbumMeta:
     # the importer resolves these via the server.
     mb_release_group_ids: list[str] = field(default_factory=list)
     tag_album_ids: list[str] = field(default_factory=list)
+    # Album genre(s) read from the file's ID3 genre frame (TCON). Sent to
+    # the server's POST /albums/{id}/genres for the matched album row.
+    genres: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -1610,10 +1666,12 @@ def _parse_collection(
                 rg_ids, tag_album_ids = _read_album_ids_from_file(
                     sample, ID3, ID3NoHeaderError,
                 )
+                genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError)
             else:
                 artist_ids = []
                 rg_ids = []
                 tag_album_ids = []
+                genres = []
 
             existing = collection[artist_name].get(title)
             cand = AlbumMeta(
@@ -1621,6 +1679,7 @@ def _parse_collection(
                 artist_ids=artist_ids,
                 mb_release_group_ids=rg_ids,
                 tag_album_ids=tag_album_ids,
+                genres=genres,
             )
             if existing is None or (existing.year is None and year is not None):
                 collection[artist_name][title] = cand
@@ -1647,9 +1706,10 @@ def _parse_collection(
 # ---------------------------------------------------------------------------
 
 # Bumped from 1 -> 2 when AlbumMeta gained the album-level tag-ID fields
-# (mb_release_group_ids, tag_album_ids). A v1 cache is missing those and is
-# silently rejected by _load_scan_cache, forcing a fresh filesystem scan.
-_SCAN_CACHE_VERSION = 2
+# (mb_release_group_ids, tag_album_ids), and 2 -> 3 when it gained `genres`
+# (read from the TCON frame). An older cache is missing the newer fields and
+# is silently rejected by _load_scan_cache, forcing a fresh filesystem scan.
+_SCAN_CACHE_VERSION = 3
 
 
 def _scan_cache_path(music_root: Path) -> Path:
@@ -1784,6 +1844,7 @@ def _load_scan_cache(
                     meta.get("mb_release_group_ids") or []
                 ),
                 tag_album_ids=list(meta.get("tag_album_ids") or []),
+                genres=list(meta.get("genres") or []),
             )
     return collection
 
@@ -1806,6 +1867,7 @@ def _save_scan_cache(
                     "artist_ids": list(meta.artist_ids),
                     "mb_release_group_ids": list(meta.mb_release_group_ids),
                     "tag_album_ids": list(meta.tag_album_ids),
+                    "genres": list(meta.genres),
                 }
                 for title, meta in albums.items()
             }
@@ -2264,6 +2326,29 @@ def _match_album_by_tag_ids(
     return None
 
 
+def _set_album_genres(
+    ctx: _CollectionCtx, album_id: int, album_title: str, genres: list[str],
+) -> None:
+    """Push an album's file-tag genres to the server for the matched row.
+
+    Independent of ownership so re-tagging refreshes genres on already-owned
+    albums too. A no-op when the album had no genre tag. Skipped (logged
+    only) under --dry-run, and never aborts the import on failure."""
+    if not genres:
+        return
+    if ctx.dry_run:
+        log.info("[DRY] would set genres %s: %s", genres, album_title)
+        _bump(ctx, "albums_genres_set")
+        return
+    res = ctx.client.post(f"/albums/{album_id}/genres", {"genres": genres})
+    if request_failed(res):
+        log.warning("failed to set genres for %s (album_id=%d): HTTP %d %s",
+                    album_title, album_id, res.status_code, res.detail)
+        _bump(ctx, "albums_genres_failed")
+        return
+    _bump(ctx, "albums_genres_set")
+
+
 def _process_collection_artist(
     ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
 ) -> None:
@@ -2312,6 +2397,12 @@ def _process_collection_artist(
                 _bump(ctx, "albums_matched_via_tag_id")
             else:
                 _bump(ctx, "albums_matched_via_title")
+
+            # Genres ride on the match, not on ownership — set them whether or
+            # not the album is already owned so a re-tag/re-import refreshes
+            # them. This is the per-artist-row album id (collaborations have a
+            # separate row per contributor), so each gets its own genres.
+            _set_album_genres(ctx, matched["id"], matched["title"], album.genres)
 
             if matched.get("owned"):
                 _bump(ctx, "albums_already_owned")
@@ -2395,6 +2486,8 @@ def _run_import_collection(
                 "albums_failed": 0,
                 "albums_matched_via_tag_id": 0,
                 "albums_matched_via_title": 0,
+                "albums_genres_set": 0,
+                "albums_genres_failed": 0,
                 "tag_resolve_api_failures": 0,
                 "tag_resolve_mb_404": 0,
                 "tag_resolve_name_mismatch": 0,

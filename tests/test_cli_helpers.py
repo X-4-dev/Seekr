@@ -96,6 +96,73 @@ class SplitMultiValueTest(unittest.TestCase):
         )
 
 
+class _FakeTConFrame:
+    """Stand-in for a mutagen TCON frame. `genres` mirrors mutagen's decoded
+    property; set it to None to force the raw-`text` fallback."""
+    def __init__(self, text=None, genres=None):
+        self.text = text or []
+        self.genres = genres
+
+
+class _FakeID3Tags:
+    def __init__(self, frames):
+        self._frames = frames
+
+    def getall(self, key):
+        return self._frames if key == "TCON" else []
+
+
+def _fake_id3(frames):
+    """Return an ID3-like callable that yields a tags object exposing
+    `frames` for getall('TCON')."""
+    return lambda path: _FakeID3Tags(frames)
+
+
+class ReadGenresTest(unittest.TestCase):
+    """`_read_genres_from_file` parses the ID3 genre frame (TCON) into a
+    clean, deduped genre list, without needing mutagen or a real MP3."""
+
+    def test_missing_mutagen_returns_empty(self):
+        self.assertEqual(cli._read_genres_from_file("x.mp3", None, None), [])
+
+    def test_reads_text_frame(self):
+        id3 = _fake_id3([_FakeTConFrame(text=["Trip-Hop"])])
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", id3, Exception), ["Trip-Hop"]
+        )
+
+    def test_prefers_decoded_genres_property(self):
+        # mutagen decodes legacy numeric refs via .genres; prefer it.
+        id3 = _fake_id3([_FakeTConFrame(text=["(17)"], genres=["Rock"])])
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", id3, Exception), ["Rock"]
+        )
+
+    def test_multi_value_split(self):
+        id3 = _fake_id3([_FakeTConFrame(text=["Rock;Pop"])])
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", id3, Exception), ["Rock", "Pop"]
+        )
+
+    def test_dedup_case_insensitive_preserving_order(self):
+        id3 = _fake_id3([_FakeTConFrame(text=["Rock", "rock", "Jazz"])])
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", id3, Exception), ["Rock", "Jazz"]
+        )
+
+    def test_unreadable_file_returns_empty(self):
+        def boom(path):
+            raise ValueError("bad header")
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", boom, Exception), []
+        )
+
+    def test_no_tcon_frame_returns_empty(self):
+        self.assertEqual(
+            cli._read_genres_from_file("x.mp3", _fake_id3([]), Exception), []
+        )
+
+
 class ResolveTrackScopeTest(unittest.TestCase):
     """`seekr sync` maps the three mutually-exclusive track-scope flags
     onto the API's `tracks` value, defaulting to 'missing' (the historic

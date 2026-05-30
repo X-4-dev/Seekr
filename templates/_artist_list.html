@@ -6,6 +6,11 @@
   <li>
     <a href="/ui/artists/{{ a.id }}">{{ a.name }}</a>
     <span class="badge">{{ a.monitor_mode }}</span>
+    {% if a.genres %}
+    <span class="genre-tags">
+      {% for g in a.genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+    </span>
+    {% endif %}
   </li>
   {% endfor %}
 </ul>
