@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Spotify import — seekr{% endblock %}
 {% block content %}
+<p class="eyebrow">Import</p>
 <h1>Import a Spotify playlist</h1>
 {% if not configured %}
   <p class="notice">
@@ -8,7 +9,7 @@
     <code>SPOTIFY_CLIENT_SECRET</code> on the server and restart.
   </p>
 {% else %}
-  <p class="muted">
+  <p class="lead">
     Enumerates the playlist's artists and adds each as a monitored artist,
     marking its missing albums wanted. Connect your account in
     <a href="/ui/settings">Settings</a> to import private playlists and

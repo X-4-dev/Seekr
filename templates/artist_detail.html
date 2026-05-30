@@ -1,22 +1,46 @@
 {% extends "base.html" %}
 {% block title %}{{ artist.name }} — seekr{% endblock %}
 {% block content %}
-<div class="artist-head">
-  <h1>{{ artist.name }}</h1>
-  <form method="post" action="/ui/artists/{{ artist.id }}/delete"
-        onsubmit="return confirm('Remove {{ artist.name }} and all its albums?');">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button type="submit" class="danger">Remove</button>
-  </form>
-</div>
-{% if genres %}
-<div class="genre-tags artist-genres">
-  {% for g in genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
-</div>
-{% endif %}
+
+<section class="hero">
+  <div class="hero__art">
+    {% if artist.thumb %}
+      <img src="{{ artist.thumb }}" alt="">
+    {% else %}
+      <span class="monogram">{{ artist.name[0]|upper }}</span>
+    {% endif %}
+  </div>
+  <div class="hero__body">
+    <div class="hero__top">
+      <div>
+        <p class="eyebrow">Artist</p>
+        <h1>{{ artist.name }}</h1>
+      </div>
+      <form method="post" action="/ui/artists/{{ artist.id }}/delete"
+            onsubmit="return confirm('Remove {{ artist.name }} and all its albums?');">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="danger">Remove</button>
+      </form>
+    </div>
+    <div class="hero__meta">
+      <span>{{ albums|length }} release{{ '' if albums|length == 1 else 's' }}</span>
+      <span class="dot">•</span>
+      <span>{{ albums|selectattr('owned')|list|length }} owned</span>
+      {% if artist.synced_at %}
+        <span class="dot">•</span>
+        <span>synced {{ artist.synced_at[:10] }}</span>
+      {% endif %}
+    </div>
+    {% if genres %}
+    <div class="genre-tags">
+      {% for g in genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</section>
 
 <div class="controls">
-  <label>Monitor
+  <label class="inline-control">Monitor
     <select name="monitor_mode"
             hx-post="/ui/artists/{{ artist.id }}/monitor-mode"
             hx-target="#albums-wrap" hx-swap="innerHTML"
@@ -26,12 +50,10 @@
       {% endfor %}
     </select>
   </label>
-  <button hx-post="/ui/artists/{{ artist.id }}/wanted"
+  <button class="ghost"
+          hx-post="/ui/artists/{{ artist.id }}/wanted"
           hx-target="#albums-wrap" hx-swap="innerHTML"
           hx-include="#owned-filter, #sort-state, #dir-state">Want all missing</button>
-  {% if artist.synced_at %}
-    <span class="muted">synced {{ artist.synced_at[:10] }}</span>
-  {% endif %}
 </div>
 
 <div id="albums-wrap">

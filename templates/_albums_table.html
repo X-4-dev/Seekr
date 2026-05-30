@@ -28,7 +28,7 @@
 <input type="hidden" id="dir-state" name="dir" value="{{ dir }}">
 
 {% if not albums %}
-  <p class="muted">{{ 'No albums match this filter.' if owned != 'all' else 'No albums synced yet.' }}</p>
+  <div class="empty">{{ 'No albums match this filter.' if owned != 'all' else 'No albums synced yet.' }}</div>
 {% else %}
 <table class="albums">
   <thead>

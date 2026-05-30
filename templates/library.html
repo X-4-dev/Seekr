@@ -1,8 +1,15 @@
 {% extends "base.html" %}
 {% block title %}Library — seekr{% endblock %}
 {% block content %}
-<h1>Library</h1>
-<input class="search" type="search" name="q" placeholder="Filter artists…"
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Your collection</p>
+    <h1>Library</h1>
+  </div>
+  <span class="count">{{ artists|length }} artist{{ '' if artists|length == 1 else 's' }}</span>
+</div>
+
+<input class="search" type="search" name="q" placeholder="Filter artists by name…"
        value="{{ q }}"
        autocomplete="off"
        hx-get="/ui/partials/artists"
@@ -12,7 +19,7 @@
 
 {% if all_genres %}
 <div id="genre-filter" class="genre-filter">
-  <span class="genre-filter-label muted">Genres</span>
+  <span class="genre-filter-label">Genres</span>
   {% for g in all_genres %}
   <label class="genre-chip{{ ' on' if g.id in selected_genres else '' }}">
     <input type="checkbox" name="genres" value="{{ g.id }}"
@@ -25,7 +32,7 @@
   </label>
   {% endfor %}
 </div>
-<p class="muted genre-note">Genres come from your owned files; artists with no
+<p class="muted genre-note">Genres come from your owned files — artists with no
   owned music won't appear when a genre is selected.</p>
 {% endif %}
 
