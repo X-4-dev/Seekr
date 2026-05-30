@@ -16,6 +16,7 @@ from typing import Iterable, Optional, TypeVar
 
 _PUNCT_RE = re.compile(r"[^\w\s]")
 _WHITESPACE_RE = re.compile(r"\s+")
+_GENRE_SEP_RE = re.compile(r"[-/_]+")
 YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 
 YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
@@ -61,6 +62,35 @@ def normalize_title(value: str) -> str:
     # leaving a stray space behind. `\w` matches underscore so the
     # punctuation regex below wouldn't catch them.
     value = value.replace("_", "")
+    value = _PUNCT_RE.sub("", value)
+    value = _WHITESPACE_RE.sub(" ", value).strip()
+    return value
+
+
+def normalize_genre(value: str) -> str:
+    """
+    Canonical normalization for genre dedup.
+
+    Lighter than normalize_title: it folds accents/ligatures and case, then
+    unifies the separators genres vary on so spelling variants collapse to a
+    single key. '&' becomes 'and', and '-', '/', '_' become spaces *before*
+    other punctuation is stripped, so:
+
+        "Hip-Hop", "Hip Hop", "hip_hop"        -> "hip hop"
+        "Drum & Bass", "Drum and Bass"         -> "drum and bass"
+        "Rock/Pop"                             -> "rock pop"
+
+    Returns "" for input that normalizes to nothing (empty / punctuation
+    only), which callers treat as "no genre".
+    """
+    value = value.translate(_LIGATURE_MAP)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = value.casefold()
+    value = value.replace("&", " and ")
+    # Unify separator punctuation to spaces before the catch-all strip below,
+    # so "hip-hop" folds to "hip hop" rather than "hiphop".
+    value = _GENRE_SEP_RE.sub(" ", value)
     value = _PUNCT_RE.sub("", value)
     value = _WHITESPACE_RE.sub(" ", value).strip()
     return value

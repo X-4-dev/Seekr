@@ -199,6 +199,13 @@ class MonitorModeRequest(BaseModel):
     monitor_mode: MonitorMode
 
 
+class AlbumGenresRequest(BaseModel):
+    """Replace an album's genre set. `genres` are the raw genre strings read
+    from the album's file tags by the host-side importers (`seekr scan` /
+    `import-collection`); the server normalizes and dedups them."""
+    genres: list[str]
+
+
 # ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
@@ -307,9 +314,44 @@ def health():
 # ---------------------------------------------------------------------------
 
 
+def _parse_genre_ids(genres: Optional[str]) -> Optional[list[int]]:
+    """Parse a comma-separated `genres` query param into a list of genre ids.
+
+    Non-integer tokens are ignored rather than rejected so a stray value
+    can't 422 the whole listing. Returns None when nothing usable is given
+    (so db.get_artists applies no genre filter). The isinstance guard keeps
+    the endpoint directly callable in unit tests, where an un-passed FastAPI
+    `Query(...)` default arrives as a FieldInfo rather than a str."""
+    if not isinstance(genres, str) or not genres:
+        return None
+    ids: list[int] = []
+    for tok in genres.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            ids.append(int(tok))
+        except ValueError:
+            continue
+    return ids or None
+
+
 @app.get("/artists")
-def list_artists(q: Optional[str] = Query(None)):
-    return db.get_artists(q=q)
+def list_artists(
+    q: Optional[str] = Query(None),
+    genres: Optional[str] = Query(
+        None,
+        description="Comma-separated genre ids; returns artists having at "
+        "least one album tagged with ANY of them (OR).",
+    ),
+):
+    return db.get_artists(q=q, genre_ids=_parse_genre_ids(genres))
+
+
+@app.get("/genres")
+def list_genres():
+    """Genres in use (with per-genre artist counts), for building a filter."""
+    return db.get_all_genres()
 
 
 # IMPORTANT: literal-path routes (/artists/search, /artists/search/releases/...)
@@ -349,6 +391,7 @@ def get_artist(artist_id: int):
     artist = db.get_artist(artist_id)
     if not artist:
         raise HTTPException(404, "Artist not found")
+    artist["genres"] = db.get_genres_for_artist(artist_id)
     return artist
 
 
@@ -699,6 +742,20 @@ def mark_owned(album_id: int):
         return {"status": "already_owned"}
     db.set_owned(album_id, True)
     return {"status": "ok"}
+
+
+@app.post("/albums/{album_id}/genres")
+def set_album_genres(album_id: int, body: AlbumGenresRequest):
+    """Replace an album's genres with those read from its file tags.
+
+    Deliberately independent of ownership: the importers call this for
+    matched albums regardless of owned state, so re-tagging and re-importing
+    refreshes genres even on already-owned albums. An empty list clears them.
+    """
+    if not db.get_album(album_id):
+        raise HTTPException(404, "Album not found")
+    db.set_album_genres(album_id, body.genres)
+    return {"status": "ok", "album_id": album_id}
 
 
 @app.post("/albums/{album_id}/wanted")

@@ -367,6 +367,13 @@ curl http://localhost:8000/artists
 # Filter by name
 curl "http://localhost:8000/artists?q=port"
 
+# Filter by genre (comma-separated genre ids; OR semantics — returns artists
+# with at least one album tagged with ANY of them). Composes with q (AND).
+curl "http://localhost:8000/artists?genres=3,7"
+
+# List the genres in use, with a per-genre artist count (for building a filter)
+curl http://localhost:8000/genres
+
 # Get a single artist by local id
 curl http://localhost:8000/artists/42
 
@@ -445,6 +452,13 @@ curl http://localhost:8000/artists/42/missing
 
 # Mark an album as owned
 curl -X POST http://localhost:8000/albums/100/own
+
+# Replace an album's genres (the importers call this with the genres read
+# from the album's file tags; sent independently of ownership so a re-tag
+# refreshes them). An empty list clears the album's genres.
+curl -X POST http://localhost:8000/albums/100/genres \
+  -H "Content-Type: application/json" \
+  -d '{"genres": ["Trip-Hop", "Electronic"]}'
 
 # Mark a specific album as wanted
 curl -X POST http://localhost:8000/albums/100/wanted
@@ -535,6 +549,8 @@ seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|al
 | `--no-add-artists` | off | Skip directories whose artist isn't already monitored (no resolution, no Discogs/MB/Deezer lookups) |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 
+Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
+
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 
 ### Collection importer
@@ -568,6 +584,8 @@ Once the artist is resolved, the importer reads two more tag frames per album to
 - `MusicBrainz Album Id` — beets's unified album-ID field, populated regardless of backend (UUID for MB, numeric for Discogs/Deezer). The importer resolves it via the server: UUIDs map to release-group via MusicBrainz; numeric IDs are probed against both Discogs (release → master) and Deezer (album) in parallel and disambiguated by title, mirroring the artist resolver's pattern.
 
 If no tagged ID resolves, the importer falls back to title/year matching against the artist's full album list — the pre-tag-based behaviour. The summary breaks this down via `albums_matched_via_tag_id` and `albums_matched_via_title` so you can see which path is carrying your library.
+
+**Genres.** For every album it matches, the importer also reads the file's ID3 genre frame (`TCON`, where beets writes the genre) and pushes it to `POST /albums/{id}/genres` for that album row. This populates the per-artist genres shown in the web UI and the library's genre filter. Genres are set whether or not the album was already owned, so re-running the import after re-tagging refreshes them; the summary counts them via `albums_genres_set`. Because genres come from your files, only owned albums get them — artists you only track/want have no genre and won't match a genre filter.
 
 `seekr import-collection` is implemented inline in the `seekr` CLI (no separate `import_collection.py` module). The server URL and API key come from the standard `SEEKR_URL` / `SEEKR_API_KEY` environment variables — the same ones the rest of the CLI reads — not from per-command flags.
 
@@ -781,6 +799,8 @@ Currently shipped migrations:
 |---|---|---|
 | 001 | `initial_schema` | Creates the `artists`, `albums`, and `tracks` tables together with their indexes, in one place. (Earlier per-step migrations were folded into this before the source-agnostic schema was introduced.) |
 | 002 | `unique_cross_refs` | Replaces the non-unique partial indexes on `artists.discogs_id` / `mb_id` / `deezer_id` with **UNIQUE** partial indexes. The non-unique form left it possible for two `artists` rows to point at the same external artist if two `POST /artists` requests raced past the application-level pre-check before either insert landed — common during collection imports, where collaborations cause the same contributing artist to be resolved from multiple albums in parallel. The unique form forces the second insert to fail hard at the DB layer; `db.add_artist` catches the `IntegrityError`, looks up the existing row by any cross-ref, and returns its `id` — so the caller's "ensure this artist is monitored" intent is satisfied either way. |
+| 003 | `settings` | Adds the key/value `settings` table backing runtime state that isn't artist/album data (currently the Spotify OAuth refresh token). |
+| 004 | `genres` | Adds `genres` (one row per distinct genre, deduped on a normalized key) and the `album_genres` junction. Genres are album-level, read from the user's file tags by the importers; an artist's genres are aggregated from its albums at query time. Both junction sides cascade on delete. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 

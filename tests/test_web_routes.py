@@ -366,6 +366,62 @@ class UiPostTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class GenreRouteTest(_RouteFixture):
+    """The genre endpoints (POST /albums/{id}/genres, GET /genres), the
+    /artists genre OR-filter, and that the library page renders genres."""
+
+    def _album(self, artist="Portishead", title="Dummy"):
+        aid = self._artist(artist, sid="9")
+        self.db.upsert_albums(aid, [{
+            "title": title, "year": 1994, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return aid, self.db.get_albums_for_artist(aid)[0]["id"]
+
+    def test_set_genres_then_listed_and_attached(self):
+        aid, album_id = self._album()
+        r = self.client.post(
+            f"/albums/{album_id}/genres",
+            json={"genres": ["Trip-Hop", "Electronic"]}, headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        names = {g["name"] for g in self.client.get("/genres", headers=_HEADERS).json()}
+        self.assertEqual(names, {"Trip-Hop", "Electronic"})
+        detail = self.client.get(f"/artists/{aid}", headers=_HEADERS).json()
+        self.assertIn("Trip-Hop", {g["name"] for g in detail["genres"]})
+
+    def test_set_genres_unknown_album_404(self):
+        r = self.client.post(
+            "/albums/999/genres", json={"genres": ["Rock"]}, headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 404)
+
+    def test_artists_genre_filter_or(self):
+        _, album_id = self._album()
+        self.client.post(
+            f"/albums/{album_id}/genres", json={"genres": ["Trip-Hop"]},
+            headers=_HEADERS,
+        )
+        gid = self.client.get("/genres", headers=_HEADERS).json()[0]["id"]
+        listed = self.client.get(f"/artists?genres={gid}", headers=_HEADERS).json()
+        self.assertEqual([a["name"] for a in listed], ["Portishead"])
+        # A genre id nothing matches -> empty list (no error).
+        miss = self.client.get(f"/artists?genres={gid + 999}", headers=_HEADERS)
+        self.assertEqual(miss.json(), [])
+
+    def test_library_page_renders_genre(self):
+        _, album_id = self._album()
+        self.client.post(
+            f"/albums/{album_id}/genres", json={"genres": ["Trip-Hop"]},
+            headers=_HEADERS,
+        )
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Trip-Hop", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     def _no_csrf(self):
         return patch.multiple(
