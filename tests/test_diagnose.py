@@ -14,7 +14,7 @@ import contextlib
 import io
 import unittest
 
-import diagnose_albums
+from diagnostics import diagnose_albums
 from matching import normalize_title
 
 

@@ -28,6 +28,11 @@ import os
 import sys
 from typing import Optional
 
+# This script lives in diagnostics/ but imports seekr's top-level modules.
+# Put the repo root (this file's parent directory) on sys.path so those
+# imports resolve when the script is launched directly from any directory.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from db import Database
 from matching import normalize_title
 

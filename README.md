@@ -24,6 +24,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [Troubleshooting](#troubleshooting)
 - [Data & backups](#data--backups)
 - [Project structure](#project-structure)
+- [Diagnostics](#diagnostics)
 - [Architecture](#architecture)
 - [Local development](#local-development)
 - [Extending seekr](#extending-seekr)
@@ -152,7 +153,7 @@ A library that would take a week on a single IP shrinks to roughly a day at this
 PROXY_IP_COUNT=3
 ```
 
-Lane count and worker count re-scale automatically. No other changes — but re-run `diagnose_proxy.py concurrent` to confirm the pool still exposes at least that many distinct IPs.
+Lane count and worker count re-scale automatically. No other changes — but re-run `diagnostics/diagnose_proxy.py concurrent` to confirm the pool still exposes at least that many distinct IPs.
 
 **Direct connection (no proxy)**
 
@@ -180,8 +181,8 @@ Two sanity checks before relying on the multiplier:
 1. **Confirm the proxy exposes `PROXY_IP_COUNT` distinct exit IPs at once.** A lane only helps if simultaneous lanes land on *different* IPs. The bundled diagnostic measures exactly this from inside the container:
 
    ```bash
-   python diagnose_proxy.py concurrent       # uses PROXY_URL / PROXY_IP_COUNT
-   python diagnose_proxy.py sticky           # confirms one connection keeps its IP
+   python diagnostics/diagnose_proxy.py concurrent   # uses PROXY_URL / PROXY_IP_COUNT
+   python diagnostics/diagnose_proxy.py sticky       # confirms one connection keeps its IP
    ```
 
    `concurrent` should report as many distinct IPs as lanes. If it reports fewer, lower `PROXY_IP_COUNT` to match (or add upstreams) — otherwise two lanes share an IP and exceed its rate cap. You can also have seekr run this check at startup with `PROXY_VERIFY_LANES=1` (it warns and continues). Re-run after any change to your VPN/HAProxy pool.
@@ -694,6 +695,11 @@ There's no separate config to back up — all settings are environment variables
 │   ├── deezer.py         #   Deezer client
 │   └── spotify.py        #   Spotify Web API client (Client Credentials)
 │
+├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
+│   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)
+│   ├── diagnose_proxy.py #   Raw proxy stickiness / rotation / idle behaviour
+│   └── diagnose_sync.py  #   Reproduce a real sync's HTTP through the proxy
+│
 ├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
 │                         #   Self-contained: includes the HTTP client,
 │                         #   `seekr scan` filesystem importer, and
@@ -711,6 +717,29 @@ There's no separate config to back up — all settings are environment variables
 ```
 
 > **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer`, `sources.spotify` regardless.
+
+---
+
+## Diagnostics
+
+`diagnostics/` holds three standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>`. The two that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
+
+| Script | Purpose | Needs |
+|---|---|---|
+| `diagnose_albums.py` | Why a multi-source album merge failed — `survey` finds artists whose album rows are missing a cross-source ID the artist row has; `artist <id>` re-pulls from MB/Discogs and diffs against the DB; `mb-probe` checks a raw MusicBrainz response. | The seekr DB (`SEEKR_DB_PATH`, else `./seekr.db`); the `artist`/`mb-probe` subcommands also read the same `DISCOGS_TOKEN` / `MB_TOKEN` / `USER_AGENT` env vars sync.py uses. |
+| `diagnose_proxy.py` | Raw proxy behaviour for the per-lane rate-limit model — `sticky`, `rotate`, `concurrent`, `idle`, `all`. Instruments urllib3's connection creation to tell genuine connection *reuse* from a silent *reconnect*. Self-contained (only `requests`/`urllib3`). | `PROXY_URL` / `PROXY_IP_COUNT`. |
+| `diagnose_sync.py` | Reproduce a real sync's HTTP through the proxy — for "a plain GET passes the proxy but an actual sync fails". Drives the **real** source clients against live artists, so request shapes, auth, keep-alive, the rate limiter, the retry budget, and the 429 re-GET match production. Reuses `diagnose_proxy`'s connection counter. No DB needed. | `PROXY_URL` plus the source env vars; subcommands `discogs` / `musicbrainz` / `deezer` / `sync` / `retry` / `all`. |
+
+```bash
+# Examples (run from the repo root)
+python diagnostics/diagnose_albums.py survey
+python diagnostics/diagnose_proxy.py concurrent
+python diagnostics/diagnose_sync.py all
+
+# Inside the container (the scripts aren't baked in — copy them first)
+docker cp diagnostics seekr:/app/diagnostics
+docker exec seekr python /app/diagnostics/diagnose_albums.py survey
+```
 
 ---
 
