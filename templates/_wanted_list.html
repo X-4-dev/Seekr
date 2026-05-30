@@ -30,7 +30,8 @@
             <span class="badge">{{ al.release_type }}</span>
             {# hx-confirm is inherited from the remove-form; cancel it here so
                opening the track list doesn't prompt to remove the album. #}
-            <button type="button" class="link wanted-item__tracks"
+            <button type="button" class="link tracks-toggle wanted-item__tracks"
+                    aria-expanded="false"
                     hx-get="/ui/albums/{{ al.id }}/tracks"
                     hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML"
                     hx-confirm="unset">tracks</button>

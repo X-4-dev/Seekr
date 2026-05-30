@@ -879,12 +879,6 @@ select { cursor: pointer; }
   padding: 0.5rem 0 0.7rem;
   animation: fade 0.25s both;
 }
-.album-tracks-hide {
-  display: inline-block;
-  margin-bottom: 0.3rem;
-  font-family: var(--mono);
-  font-size: 0.72rem;
-}
 
 /* ---------- Tracklists (shared) ---------- */
 .medium-label {

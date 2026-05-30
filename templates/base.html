@@ -60,6 +60,25 @@
       document.body.addEventListener("htmx:timeout", stop);
     })();
 
+    // Tracks toggle: a "tracks" button loads its panel on first click and
+    // hides it on the next. When the panel is already open we clear it and
+    // stop the event in the capture phase so htmx never fires its GET — only
+    // re-opening re-fetches. Shared by the artist + wanted pages.
+    document.addEventListener("click", function (e) {
+      var btn = e.target.closest(".tracks-toggle");
+      if (!btn) return;
+      var sel = btn.getAttribute("hx-target");
+      var panel = sel ? document.querySelector(sel) : null;
+      if (panel && panel.firstElementChild) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        panel.replaceChildren();
+        btn.setAttribute("aria-expanded", "false");
+      } else {
+        btn.setAttribute("aria-expanded", "true");
+      }
+    }, true);
+
     // Surface failed HTMX swaps. htmx ignores 4xx/5xx responses and network
     // errors silently, so without this a failed own/want/sort/search just
     // looks like nothing happened. Show a dismissible banner instead.

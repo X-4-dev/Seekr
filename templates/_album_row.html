@@ -6,7 +6,7 @@
   </td>
   <td><span class="badge">{{ album.release_type }}</span></td>
   <td class="actions">
-    <button class="link"
+    <button class="link tracks-toggle" type="button" aria-expanded="false"
             hx-get="/ui/albums/{{ album.id }}/tracks"
             hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
     {% if album.owned %}
