@@ -936,6 +936,10 @@ select { cursor: pointer; }
   border-bottom: 1px solid var(--line-soft);
 }
 .wanted-group h2 .count { font-family: var(--mono); font-size: 0.78rem; font-weight: 400; }
+/* The artist heading links through to its detail page — reads as a heading,
+   warms to gold on hover to signal it's clickable. */
+.wanted-group__artist { color: var(--fg); transition: color 0.15s; }
+.wanted-group__artist:hover { color: var(--gold-2); }
 .wanted-group ul { margin: 0; padding-left: 0; list-style: none; }
 /* Checkbox in its own column, the album line in the other — the tracks
    button rides the far right (margin-left:auto) so it's cleanly separated

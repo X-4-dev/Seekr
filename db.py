@@ -740,6 +740,7 @@ class Database:
             "title": row["title"],
             "releaseDate": f"{row['year']}-01-01" if row["year"] else None,
             "release_type": row["release_type"],
+            "artistId": row["artist_id"],
             "artistName": row["artist_name"],
         }
 
@@ -791,7 +792,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT al.id, al.title, al.year, al.release_type,
-                       ar.name AS artist_name
+                       ar.id AS artist_id, ar.name AS artist_name
                 FROM albums al
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.artist_id = ?
@@ -815,7 +816,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT al.id, al.title, al.year, al.release_type,
-                       ar.name AS artist_name
+                       ar.id AS artist_id, ar.name AS artist_name
                 FROM albums al
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
