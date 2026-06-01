@@ -317,7 +317,8 @@ seekr wanted artists                   # List artists with wanted releases
 
 seekr own <album_id> [...]             # Mark albums as owned
 seekr scan [path]                      # Scan filesystem, add missing artists,
-                                       #   and mark owned (--no-add-artists to skip)
+                                       #   and mark owned (--no-add-artists to skip,
+                                       #   --incremental to skip unchanged folders)
 
 seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
@@ -541,7 +542,7 @@ Scan a local music folder and mark albums as owned. Expects the standard `Artist
 Artist folders that aren't yet monitored are resolved and added the same way the [collection importer](#collection-importer) does — MusicBrainz/Discogs/Deezer IDs read from the album's tags first, Discogs name search as a fallback — and their albums are marked owned in the same pass. Unlike `import-collection`, `mutagen` is optional here: without it, missing artists are resolved by name search only. Pass `--no-add-artists` for the old behaviour (skip any artist not already in the DB).
 
 ```bash
-seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|all|selected]
+seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|all|selected] [--incremental]
 ```
 
 | Flag | Default | Effect |
@@ -549,8 +550,13 @@ seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|al
 | `--dry-run` | off | Report what would be added/marked owned without changing anything |
 | `--no-add-artists` | off | Skip directories whose artist isn't already monitored (no resolution, no Discogs/MB/Deezer lookups) |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
+| `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan, using a per-music-root signature cache |
 
 Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
+
+**Incremental scans.** `--incremental` skips album folders whose audio hasn't changed since the last successful scan, so re-running over a large mostly-static library avoids the `/artists/{id}/albums` GET and the `own`/`genres` POSTs for unchanged folders. Each folder is keyed by a cheap signature — the audio file count, total size, and newest mtime — so re-tagging (which moves a file's mtime/size) or adding/removing tracks reprocesses just that folder; a folder with no matching album row is never cached, so a later run retries it. A plain `seekr scan` (no flag) also rebuilds the cache, so it doubles as the way to seed or refresh the baseline. The cache lives at `$XDG_CACHE_HOME/seekr/scan-state-<hash>.json` (or `~/.cache/seekr/...`), keyed by the absolute music-root path.
+
+> **Caveat:** `--incremental` only reacts to *filesystem* changes. It will **not** repair DB-side drift — e.g. albums un-marked owned by a database reimport — because the files on disk are untouched. After any DB rebuild, run a full scan (omit `--incremental`) once to reconverge, then resume incremental runs.
 
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 

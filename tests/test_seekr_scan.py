@@ -292,6 +292,115 @@ class ScanResolveAndAddTest(unittest.TestCase):
         self.assertEqual(fake.added_payloads, [])
 
 
+class AlbumSignatureTest(unittest.TestCase):
+    def test_none_without_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "cover.jpg").write_bytes(b"\x00")
+            self.assertIsNone(cli._album_signature(d))
+
+    def test_changes_when_track_retagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            f = d / "01 track.mp3"
+            f.write_bytes(b"\x00")
+            before = cli._album_signature(d)
+            # A re-tag grows the file (and bumps mtime); either moves the sig.
+            f.write_bytes(b"\x00\x01\x02\x03")
+            self.assertIsNotNone(before)
+            self.assertNotEqual(before, cli._album_signature(d))
+
+    def test_changes_when_track_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "01 track.mp3").write_bytes(b"\x00")
+            before = cli._album_signature(d)
+            (d / "02 track.mp3").write_bytes(b"\x00")
+            self.assertNotEqual(before, cli._album_signature(d))
+
+
+class IncrementalScanTest(unittest.TestCase):
+    """The signature-cache fast path: a second --incremental run over an
+    unchanged tree touches no API, a re-tag reprocesses just that album, and
+    a no-match is never cached (retry-on-no-match)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+        self._state_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.state_file = Path(self._state_tmp.name) / "state.json"
+        self._patch = patch.object(
+            cli, "_scan_state_path", lambda music_root: self.state_file,
+        )
+        self._patch.start()
+
+    def tearDown(self):
+        self._patch.stop()
+        self._tmp.cleanup()
+        self._state_tmp.cleanup()
+
+    def _fake(self, owned):
+        return _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": owned}]},
+        )
+
+    def test_second_run_skips_unchanged(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+
+        first = self._fake(owned=0)
+        with patch.object(cli, "client", return_value=first):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
+        self.assertEqual(first.posts, ["/albums/10/own"])
+        self.assertTrue(self.state_file.exists())
+
+        # Nothing changed on disk; the second run must not hit the API at all.
+        second = self._fake(owned=0)
+        with patch.object(cli, "client", return_value=second):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
+        self.assertEqual(second.posts, [])
+
+    def test_retag_reprocesses_only_that_album(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        first = self._fake(owned=0)
+        with patch.object(cli, "client", return_value=first):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
+
+        # Re-tag the track -> signature changes -> the album is reprocessed.
+        (self.root / "Portishead" / "Dummy (1994)" / "01 track.mp3").write_bytes(
+            b"\x00\x01\x02\x03",
+        )
+        second = self._fake(owned=0)
+        with patch.object(cli, "client", return_value=second):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
+        self.assertEqual(second.posts, ["/albums/10/own"])
+
+    def test_no_match_not_cached_and_retried(self):
+        import json
+
+        # Album folder the DB has no matching row for -> no match.
+        _music_tree(self.root, {"Portishead": ["Nonesuch (1999)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
+        # Retry-on-no-match: the unmatched dir is absent from the saved cache.
+        with self.state_file.open() as f:
+            saved = json.load(f)
+        self.assertEqual(saved["albums"], {})
+
+    def test_dry_run_does_not_write_state(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = self._fake(owned=0)
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=True, incremental=True)
+        self.assertFalse(self.state_file.exists())
+
+
 class CmdScanValidationTest(unittest.TestCase):
     def test_no_root_exits(self):
         with patch.object(cli, "MUSIC_ROOT", None), \

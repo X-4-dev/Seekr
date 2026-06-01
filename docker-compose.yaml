@@ -16,8 +16,19 @@ services:
     env_file:
       - .env
 
+    # Routes the host-side importer caches into a subdirectory of the
+    # persisted ./data volume below, so they survive container recreation.
+    # One setting covers both: `seekr scan --incremental` (album-signature
+    # cache) and `seekr import-collection` (filesystem-scan cache) each write
+    # to $XDG_CACHE_HOME/seekr/. Lives here rather than .env because it's tied
+    # to the container's filesystem layout (the /data mount), not user config.
+    environment:
+      - XDG_CACHE_HOME=/data/cache
+
     volumes:
-      # SQLite DB persists here. Back this up if you care about your data.
+      # SQLite DB and the importer caches ($XDG_CACHE_HOME/seekr/, i.e.
+      # ./data/cache/seekr/ on the host) persist here. Back this up if you
+      # care about your data.
       - ./data:/data
 
     healthcheck:
