@@ -373,11 +373,25 @@ class GetArtistsFilterTest(_DBFixture):
     def test_filter_no_match(self):
         self.assertEqual(self.db.get_artists(q="nonexistent"), [])
 
-    def test_filter_escapes_like_wildcards(self):
-        # A literal '%' in the query must NOT act as a wildcard.
-        self.assertEqual(self.db.get_artists(q="%"), [])
-        # A literal '_' in the query must also be inert.
-        self.assertEqual(self.db.get_artists(q="_"), [])
+    def test_filter_neutralizes_like_wildcards(self):
+        # LIKE metacharacters carry no name signal: normalization folds them
+        # away, so a wildcard-only query drops the filter (returns all) rather
+        # than acting as a SQL wildcard. A '%' mixed with text matches the text
+        # literally, not as a wildcard.
+        self.assertEqual(len(self.db.get_artists(q="%")), 4)
+        self.assertEqual(len(self.db.get_artists(q="_")), 4)
+        # As a live wildcard, "Bj%rk" would match "Björk"; folded to the
+        # literal "bjrk" it does not.
+        self.assertEqual(self.db.get_artists(q="Bj%rk"), [])
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(q="Tricky")], ["Tricky"]
+        )
+
+    def test_filter_folds_accents(self):
+        # The whole point: an ASCII query matches an accented stored name.
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(q="bjork")], ["Björk"]
+        )
 
     def test_letter_filter_matches_prefix_case_insensitively(self):
         self.assertEqual(
@@ -398,6 +412,16 @@ class GetArtistsFilterTest(_DBFixture):
         # And 'B' still only catches the ASCII-B artist.
         self.assertEqual(
             [a["name"] for a in self.db.get_artists(letter="B")], ["Björk"]
+        )
+
+    def test_letter_rail_folds_accented_initial(self):
+        # An accented first letter answers its base-letter rail, not '#'.
+        self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Ágætis"
+        )
+        self.assertIn("Ágætis", [a["name"] for a in self.db.get_artists(letter="A")])
+        self.assertNotIn(
+            "Ágætis", [a["name"] for a in self.db.get_artists(letter="#")]
         )
 
     def test_limit_offset_pages_in_name_order(self):

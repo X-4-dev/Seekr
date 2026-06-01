@@ -17,6 +17,10 @@
   {% for artist_name, albums in groups %}
   <section class="wanted-group">
     <h2>
+      <label class="wanted-check wanted-group__check"
+             title="Select all wanted releases for this artist">
+        <input type="checkbox" class="select-all-group">
+      </label>
       <a class="wanted-group__artist" href="/ui/artists/{{ albums[0].artistId }}">{{ artist_name }}</a>
       <span class="muted count">({{ albums|length }})</span>
     </h2>

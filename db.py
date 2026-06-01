@@ -37,6 +37,16 @@ VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
 _write_lock = threading.Lock()
 
 
+def _normalize_search(value: Optional[str]) -> Optional[str]:
+    """SQLite-callable accent/ligature/case folding for name search.
+
+    Delegates to :func:`matching.normalize_title` so the library search folds
+    text the same way album matching does. NULL passes through unchanged."""
+    if value is None:
+        return None
+    return normalize_title(value)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -66,6 +76,14 @@ class Database:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
+        # Expose the canonical accent/ligature/case folding used everywhere
+        # else for matching as a SQL function, so the library name search can
+        # match across accents ("Sinead" -> "Sinéad", "Trentemoller" ->
+        # "Trentemøller"). deterministic=True lets SQLite reuse the result and
+        # use it in indexed/optimised contexts.
+        conn.create_function(
+            "seekr_normalize", 1, _normalize_search, deterministic=True
+        )
         self._tls.conn = conn
         return conn
 
@@ -206,12 +224,17 @@ class Database:
         """Build the shared WHERE clause + params for the artist list and its
         COUNT. Filters compose with AND:
 
-          - ``q``: case-insensitive substring match on ``name``. Treated as a
-            literal substring — '%' and '_' are escaped so they don't act as
-            LIKE wildcards.
-          - ``letter``: first-letter bucket for the A–Z jump rail. 'A'–'Z'
-            match a case-insensitive name prefix; '#' buckets everything that
-            does *not* start with an ASCII letter (digits, symbols, non-Latin).
+          - ``q``: accent-insensitive substring match on ``name``. Both the
+            query and the stored name are folded through
+            :func:`matching.normalize_title` (NFKD accent stripping, ligature
+            folding, case folding) so "Sinead" matches "Sinéad" and
+            "Trentemoller" matches "Trentemøller". A query that folds to
+            nothing (e.g. punctuation only) drops the filter.
+          - ``letter``: first-letter bucket for the A–Z jump rail. The name is
+            accent-folded first (see ``q``), so 'A'–'Z' match the base-letter
+            prefix ("Ágætis"->A, "Björk"->B) and '#' buckets everything whose
+            folded form does *not* start with a Latin letter (digits, symbols,
+            non-Latin scripts).
           - ``genre_ids``: keep only artists with at least one album tagged
             with ANY of these genres (OR within the set). Empty/None: no filter.
         """
@@ -219,17 +242,24 @@ class Database:
         params: list = []
 
         if q:
-            needle = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
-            params.append(f"%{needle}%")
+            # normalize_title strips every LIKE metacharacter ('%', '_', '\')
+            # as punctuation, so the folded needle is already a safe literal
+            # substring — no ESCAPE handling needed.
+            needle = _normalize_search(q)
+            if needle:
+                where.append("seekr_normalize(name) LIKE ?")
+                params.append(f"%{needle}%")
 
         if letter:
+            # Fold the name through the same normalization as ``q`` so the
+            # rail buckets by base letter: "Ágætis" answers 'A', "Björk"
+            # answers 'B'. normalize_title lowercases, so '#' tests against
+            # [a-z] and the letter branch compares the lowercase letter.
             if letter == "#":
-                where.append("name NOT GLOB '[A-Za-z]*'")
+                where.append("seekr_normalize(name) NOT GLOB '[a-z]*'")
             else:
-                ch = letter[:1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                where.append("name LIKE ? ESCAPE '\\' COLLATE NOCASE")
-                params.append(f"{ch}%")
+                where.append("seekr_normalize(name) LIKE ?")
+                params.append(f"{letter[:1].lower()}%")
 
         if genre_ids:
             placeholders = ",".join("?" * len(genre_ids))
