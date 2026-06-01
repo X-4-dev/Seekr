@@ -9,11 +9,18 @@
   <span class="count" id="artist-count">{{ "{:,}".format(total) }} artist{{ '' if total == 1 else 's' }}</span>
 </div>
 
-{# The search box + genre checkboxes live inside #filters so every control
-   can hx-include the form and compose its filters. The A–Z rail carries its
-   own `letter` via hx-vals; changing the text/genre filters drops the letter
-   (and clears its highlight client-side) for a predictable reset. #}
+{# The search box lives inside #filters so every control can hx-include the
+   form and compose its filters. Genres now have their own subpage (reached
+   from the A–Z rail's "Genres" tab); an active genre filter rides along as
+   hidden inputs so search and letter jumps preserve it without showing the
+   chip row. The A–Z rail carries its own `letter` via hx-vals; changing the
+   text filter drops the letter (and clears its highlight client-side) for a
+   predictable reset. #}
 <form id="filters" class="filters" onsubmit="return false">
+  {% for gid in selected_genres %}
+  <input type="hidden" name="genres" value="{{ gid }}">
+  {% endfor %}
+
   <input class="search" type="search" name="q" placeholder="Filter artists by name…"
          value="{{ q }}"
          autocomplete="off"
@@ -31,29 +38,17 @@
             hx-get="/ui/partials/artists" hx-vals='{"letter": "{{ L }}"}'
             hx-include="#filters" hx-target="#artist-list">{{ L }}</button>
     {% endfor %}
+    <a class="az az--genres" href="/ui/genres">Genres</a>
   </nav>
-
-  {% if all_genres %}
-  <div id="genre-filter" class="genre-filter">
-    <span class="genre-filter-label">Genres</span>
-    {% for g in all_genres %}
-    <label class="genre-chip{{ ' on' if g.id in selected_genres else '' }}">
-      <input type="checkbox" name="genres" value="{{ g.id }}"
-             {{ 'checked' if g.id in selected_genres else '' }}
-             hx-get="/ui/partials/artists"
-             hx-trigger="change"
-             hx-target="#artist-list"
-             hx-include="#filters">
-      {{ g.name }} <span class="genre-count">{{ g.artist_count }}</span>
-    </label>
-    {% endfor %}
-  </div>
-  {% endif %}
 </form>
 
-{% if all_genres %}
-<p class="muted genre-note">Genres come from your owned files — artists with no
-  owned music won't appear when a genre is selected.</p>
+{% if selected_genres and all_genres %}
+<div class="active-filters">
+  <span class="active-filters__label">Genre</span>
+  {% for g in all_genres if g.id in selected_genres %}
+  <a class="filter-pill" href="/ui" title="Clear genre filter">{{ g.name }} <span aria-hidden="true">✕</span></a>
+  {% endfor %}
+</div>
 {% endif %}
 
 <div id="artist-list" class="artist-index">
@@ -62,27 +57,27 @@
 
 <script>
   // The A–Z rail is a quick-jump only: clicking a letter lights it; typing in
-  // search or toggling a genre sends a letter-less query, so reset to "All".
+  // search sends a letter-less query, so reset to "All". (The "Genres" tab is
+  // a plain link — a full navigation — so it doesn't take part in the
+  // light/reset dance; data-letter buttons only.)
   (function () {
     var rail = document.querySelector(".az-rail");
     var filters = document.getElementById("filters");
     if (!rail || !filters) return;
     function light(btn) {
-      rail.querySelectorAll(".az").forEach(function (b) {
+      rail.querySelectorAll("button.az").forEach(function (b) {
         b.classList.toggle("on", b === btn);
       });
     }
     rail.addEventListener("click", function (e) {
-      var btn = e.target.closest(".az");
+      var btn = e.target.closest("button.az");
       if (btn) light(btn);
     });
-    // search input + genre checkboxes both bubble input/change to the form.
+    // The search input bubbles input to the form; a fresh search query is
+    // letter-less, so snap the rail highlight back to "All".
     function resetToAll() { light(rail.querySelector('.az[data-letter=""]')); }
     filters.addEventListener("input", function (e) {
       if (e.target.matches('input[name="q"]')) resetToAll();
-    });
-    filters.addEventListener("change", function (e) {
-      if (e.target.matches('input[name="genres"]')) resetToAll();
     });
   })();
 </script>

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Genres — seekr{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Browse by</p>
+    <h1>Genres</h1>
+  </div>
+  <span class="count">{{ all_genres|length }} genre{{ '' if all_genres|length == 1 else 's' }}</span>
+</div>
+
+{# Same A–Z rail as the library, but here every tab is a full-page link: the
+   letters jump straight into a filtered library, and the "Genres" tab is the
+   current page. #}
+<nav class="az-rail" aria-label="Jump to first letter">
+  <a class="az" href="/ui">All</a>
+  {% for L in alphabet %}
+  <a class="az" href="/ui?letter={{ '%23' if L == '#' else L }}">{{ L }}</a>
+  {% endfor %}
+  <a class="az az--genres on" href="/ui/genres" aria-current="page">Genres</a>
+</nav>
+
+{% if all_genres %}
+<div class="genre-grid">
+  {% for g in all_genres %}
+  <a class="genre-chip" href="/ui?genres={{ g.id }}">
+    {{ g.name }} <span class="genre-count">{{ g.artist_count }}</span>
+  </a>
+  {% endfor %}
+</div>
+<p class="muted genre-note">Genres come from your owned files — picking one shows
+  the artists with owned music in that genre.</p>
+{% else %}
+<div class="empty">No genres yet — they appear once you own genre-tagged music.</div>
+{% endif %}
+{% endblock %}

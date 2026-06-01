@@ -29,7 +29,8 @@
     </div>
     {% if genres %}
     <div class="genre-tags">
-      {% for g in genres %}<span class="genre-tag">{{ g.name }}</span>{% endfor %}
+      {% for g in genres %}<a class="genre-tag" href="/ui?genres={{ g.id }}"
+        title="Show {{ g.name }} artists">{{ g.name }}</a>{% endfor %}
     </div>
     {% endif %}
   </div>

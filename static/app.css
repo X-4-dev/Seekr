@@ -495,6 +495,59 @@ select { cursor: pointer; }
   color: var(--muted);
   background: var(--bg);
 }
+/* On the artist detail page the tags are links into a filtered library. */
+a.genre-tag {
+  text-decoration: none;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+a.genre-tag:hover {
+  border-color: var(--gold);
+  color: var(--fg);
+  background: var(--panel);
+}
+
+/* ---------- Genres subpage + active filter pill ---------- */
+
+/* The genres subpage: chips become a free-flowing grid of links. */
+.genre-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin: 0.4rem 0 1.2rem;
+}
+a.genre-chip { text-decoration: none; }
+
+/* The library's reminder that a genre filter is active (the chip row is gone,
+   so this both shows what's applied and offers the one-click clear). */
+.active-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0 0 1rem;
+}
+.active-filters__label {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.24rem 0.6rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+  color: #1a1407;
+  background: linear-gradient(180deg, var(--gold-2), var(--gold));
+  border: 1px solid var(--gold);
+  border-radius: var(--radius-pill);
+  transition: filter 0.14s, transform 0.1s;
+}
+.filter-pill:hover { filter: brightness(1.06); transform: translateY(-1px); }
 
 /* ---------- Library: page head + artist card grid ---------- */
 
@@ -562,6 +615,16 @@ select { cursor: pointer; }
   border-color: var(--gold);
   font-weight: 700;
   transform: none;
+}
+/* The "Genres" tab is a word, not a letter — let it size to its label and set
+   it slightly apart from the A–Z run. */
+.az--genres {
+  min-width: auto;
+  padding-left: 0.62rem;
+  padding-right: 0.62rem;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  margin-left: 0.18rem;
 }
 
 /* The index itself: a dense responsive column of rows. */

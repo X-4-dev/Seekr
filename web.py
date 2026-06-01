@@ -325,6 +325,24 @@ def partial_artists(
     )
 
 
+@router.get("/ui/genres", include_in_schema=False)
+def genres_page(request: Request):
+    """The genre picker, now its own subpage (reached from the library's A–Z
+    rail) instead of a chip row stamped onto the library. Each genre links
+    back to the library with that genre's filter applied."""
+    db = request.app.state.db
+    return templates.TemplateResponse(
+        request,
+        "genres.html",
+        _ctx(
+            request,
+            nav_active="library",
+            all_genres=db.get_all_genres(),
+            alphabet=_ALPHABET,
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Add artist
 # ---------------------------------------------------------------------------

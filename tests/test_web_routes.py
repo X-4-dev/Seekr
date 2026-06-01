@@ -459,6 +459,39 @@ class GenreRouteTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Trip-Hop", r.text)
 
+    def test_library_links_to_genres_subpage(self):
+        # The genre chip row moved off the library; the A–Z rail's "Genres"
+        # tab links to the subpage instead.
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('href="/ui/genres"', r.text)
+
+    def test_genres_subpage_links_each_genre_to_filter(self):
+        _, album_id = self._album()
+        self.client.post(
+            f"/albums/{album_id}/genres", json={"genres": ["Trip-Hop"]},
+            headers=_HEADERS,
+        )
+        gid = self.client.get("/genres", headers=_HEADERS).json()[0]["id"]
+        r = self.client.get("/ui/genres", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Trip-Hop", r.text)
+        self.assertIn(f'href="/ui?genres={gid}"', r.text)
+
+    def test_library_genre_filter_shows_active_pill(self):
+        _, album_id = self._album()
+        self.client.post(
+            f"/albums/{album_id}/genres", json={"genres": ["Trip-Hop"]},
+            headers=_HEADERS,
+        )
+        gid = self.client.get("/genres", headers=_HEADERS).json()[0]["id"]
+        r = self.client.get(f"/ui?genres={gid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # An active genre filter rides along as a hidden input (so search and
+        # letter jumps preserve it) and is surfaced as a removable pill.
+        self.assertIn(f'name="genres" value="{gid}"', r.text)
+        self.assertIn("active-filters", r.text)
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
