@@ -68,7 +68,7 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
-A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, triggering a full sync, and Spotify playlist import — including connecting your own Spotify account so imports run as you (private playlists, no app-owner Premium requirement). Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, triggering a full sync, and Spotify playlist import — including connecting your own Spotify account so imports run as you (private playlists, no app-owner Premium requirement). The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
 
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
 
@@ -84,6 +84,8 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `MB_TOKEN` | No | MusicBrainz token — unauthenticated requests work but are more aggressively rate-limited |
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
+| `SEEKR_GENRE_MIN_SHARE` | No | Minimum fraction (0–1) of an artist's genre-tagged albums a genre must appear on to count as that artist's genre — drives the displayed tags, the genre filter, and the genres-page counts alike. Raise toward `0.5` for core-only genres. Derived at query time, so changes apply on the next page load. Default: `0.30`. |
+| `SEEKR_GENRE_MIN_ALBUMS_FOR_AGG` | No | Small-catalog fallback: artists with this many or fewer genre-tagged albums keep all their genres (too little to aggregate). Default: `2`. |
 | `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
 | `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
@@ -370,10 +372,13 @@ curl http://localhost:8000/artists
 curl "http://localhost:8000/artists?q=port"
 
 # Filter by genre (comma-separated genre ids; OR semantics — returns artists
-# with at least one album tagged with ANY of them). Composes with q (AND).
+# for whom ANY of them is an aggregated genre, i.e. it clears the share rule,
+# the same set shown as that artist's tags). Composes with q (AND).
 curl "http://localhost:8000/artists?genres=3,7"
 
-# List the genres in use, with a per-genre artist count (for building a filter)
+# List the genres in use, each with a count of artists it's an aggregated genre
+# for (powers the web UI's genres page and any custom filter). A genre that is
+# only ever a one-off — never clears the share rule for any artist — is omitted.
 curl http://localhost:8000/genres
 
 # Get a single artist by local id
@@ -835,7 +840,7 @@ Currently shipped migrations:
 | 001 | `initial_schema` | Creates the `artists`, `albums`, and `tracks` tables together with their indexes, in one place. (Earlier per-step migrations were folded into this before the source-agnostic schema was introduced.) |
 | 002 | `unique_cross_refs` | Replaces the non-unique partial indexes on `artists.discogs_id` / `mb_id` / `deezer_id` with **UNIQUE** partial indexes. The non-unique form left it possible for two `artists` rows to point at the same external artist if two `POST /artists` requests raced past the application-level pre-check before either insert landed — common during collection imports, where collaborations cause the same contributing artist to be resolved from multiple albums in parallel. The unique form forces the second insert to fail hard at the DB layer; `db.add_artist` catches the `IntegrityError`, looks up the existing row by any cross-ref, and returns its `id` — so the caller's "ensure this artist is monitored" intent is satisfied either way. |
 | 003 | `settings` | Adds the key/value `settings` table backing runtime state that isn't artist/album data (currently the Spotify OAuth refresh token). |
-| 004 | `genres` | Adds `genres` (one row per distinct genre, deduped on a normalized key) and the `album_genres` junction. Genres are album-level, read from the user's file tags by the importers; an artist's genres are aggregated from its albums at query time. Both junction sides cascade on delete. |
+| 004 | `genres` | Adds `genres` (one row per distinct genre, deduped on a normalized key) and the `album_genres` junction. Genres are album-level, read from the user's file tags by the importers; an artist's genres are aggregated from its albums at query time using a share rule (a genre must appear on a configurable fraction of the artist's tagged albums — see `SEEKR_GENRE_MIN_SHARE`) so a one-off album doesn't pollute the set. There is no stored `artist_genres` table, so tuning the rule needs no re-scan or rebuild. Both junction sides cascade on delete. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 

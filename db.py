@@ -15,6 +15,7 @@ instead of relying on busy_timeout retries.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -35,6 +36,53 @@ VALID_RELEASE_TYPES = {
 VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
 
 _write_lock = threading.Lock()
+
+# --- Artist genre aggregation ------------------------------------------------
+#
+# An artist's genre set is *aggregated* from its albums' file-tag genres rather
+# than taken as the raw union: a genre counts as the artist's only if it shows
+# up on a meaningful share of their tagged albums, so a one-off collaboration or
+# concept album doesn't graft an alien genre onto an artist's profile.
+#
+# Rule ("hybrid share"): a genre qualifies for an artist when it appears on at
+# least GENRE_MIN_SHARE of that artist's genre-tagged albums. Artists with only
+# GENRE_MIN_ALBUMS_FOR_AGG or fewer tagged albums keep every genre — too little
+# data to aggregate, and a small owned catalog shouldn't be blanked out. The
+# same predicate drives the displayed tags, the genre filter, and the per-genre
+# artist counts, so all three stay consistent (click a genre and you get exactly
+# the artists whose shown tags include it).
+GENRE_MIN_SHARE = float(os.environ.get("SEEKR_GENRE_MIN_SHARE", "0.30"))
+GENRE_MIN_ALBUMS_FOR_AGG = int(os.environ.get("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "2"))
+
+# Derived (artist_id, genre_id) relation: the pairs that pass the rule above.
+# `hits` = how many of the artist's albums carry the genre; `total` = how many
+# of the artist's albums carry *any* genre (its tagged-album base). Two bound
+# params, in placeholder order: GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE (see
+# _genre_formula_params). album_genres only has rows for owned/scanned albums,
+# so this aggregates over a small slice of the catalog.
+_ARTIST_GENRE_PAIRS_SQL = """
+    SELECT c.artist_id AS artist_id, c.genre_id AS genre_id
+    FROM (
+        SELECT al.artist_id AS artist_id, ag.genre_id AS genre_id,
+               COUNT(DISTINCT ag.album_id) AS hits
+        FROM album_genres ag
+        JOIN albums al ON al.id = ag.album_id
+        GROUP BY al.artist_id, ag.genre_id
+    ) c
+    JOIN (
+        SELECT al.artist_id AS artist_id,
+               COUNT(DISTINCT ag.album_id) AS total
+        FROM album_genres ag
+        JOIN albums al ON al.id = ag.album_id
+        GROUP BY al.artist_id
+    ) t ON t.artist_id = c.artist_id
+    WHERE t.total <= ? OR c.hits * 1.0 / t.total >= ?
+"""
+
+
+def _genre_formula_params() -> list:
+    """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order."""
+    return [GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE]
 
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
@@ -235,8 +283,10 @@ class Database:
             prefix ("Ágætis"->A, "Björk"->B) and '#' buckets everything whose
             folded form does *not* start with a Latin letter (digits, symbols,
             non-Latin scripts).
-          - ``genre_ids``: keep only artists with at least one album tagged
-            with ANY of these genres (OR within the set). Empty/None: no filter.
+          - ``genre_ids``: keep only artists for whom ANY of these genres is an
+            aggregated genre (OR within the set) — i.e. it clears the share rule
+            in ``_ARTIST_GENRE_PAIRS_SQL``, the same predicate that decides the
+            displayed tags. Empty/None: no filter.
         """
         where: list[str] = []
         params: list = []
@@ -266,12 +316,12 @@ class Database:
             where.append(
                 f"""
                 id IN (
-                    SELECT al.artist_id FROM albums al
-                    JOIN album_genres ag ON ag.album_id = al.id
+                    SELECT artist_id FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
                     WHERE ag.genre_id IN ({placeholders})
                 )
                 """
             )
+            params.extend(_genre_formula_params())
             params.extend(genre_ids)
 
         return where, params
@@ -325,8 +375,9 @@ class Database:
 
     @staticmethod
     def _attach_genres(conn: sqlite3.Connection, artists: list[dict]) -> None:
-        """Populate each artist dict's ``genres`` key with its distinct
-        genres ([{id, name}], name-sorted) in a single grouped query."""
+        """Populate each artist dict's ``genres`` key with its aggregated
+        genres ([{id, name}], name-sorted) in a single grouped query. Uses the
+        share rule in ``_ARTIST_GENRE_PAIRS_SQL``, not the raw album union."""
         for a in artists:
             a["genres"] = []
         if not artists:
@@ -336,14 +387,13 @@ class Database:
         placeholders = ",".join("?" * len(ids))
         rows = conn.execute(
             f"""
-            SELECT DISTINCT al.artist_id AS artist_id, g.id AS id, g.name AS name
-            FROM album_genres ag
-            JOIN albums al ON al.id = ag.album_id
+            SELECT ag.artist_id AS artist_id, g.id AS id, g.name AS name
+            FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
             JOIN genres g ON g.id = ag.genre_id
-            WHERE al.artist_id IN ({placeholders})
+            WHERE ag.artist_id IN ({placeholders})
             ORDER BY g.name COLLATE NOCASE
             """,
-            ids,
+            [*_genre_formula_params(), *ids],
         ).fetchall()
         for r in rows:
             by_id[r["artist_id"]]["genres"].append({"id": r["id"], "name": r["name"]})
@@ -909,40 +959,41 @@ class Database:
                 )
 
     def get_all_genres(self) -> list[dict]:
-        """Genres that are actually in use, for the library filter.
+        """Genres that are actually in use, for the genres subpage / filter.
 
         Each row is ``{id, name, artist_count}`` — artist_count is how many
-        distinct artists have at least one album tagged with that genre, used
-        to order/size the filter chips. Genres with no album links are
-        excluded (the JOIN drops them)."""
+        distinct artists have this as an *aggregated* genre (clears the share
+        rule in ``_ARTIST_GENRE_PAIRS_SQL``), so the count matches the artists
+        the filter actually returns. A genre that is only ever a one-off (never
+        qualifies for any artist) drops off the list entirely."""
         with self._ro() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT g.id AS id, g.name AS name,
-                       COUNT(DISTINCT al.artist_id) AS artist_count
+                       COUNT(DISTINCT ag.artist_id) AS artist_count
                 FROM genres g
-                JOIN album_genres ag ON ag.genre_id = g.id
-                JOIN albums al ON al.id = ag.album_id
+                JOIN ({_ARTIST_GENRE_PAIRS_SQL}) ag ON ag.genre_id = g.id
                 GROUP BY g.id
                 ORDER BY g.name COLLATE NOCASE
                 """,
+                _genre_formula_params(),
             ).fetchall()
             return [dict(r) for r in rows]
 
     def get_genres_for_artist(self, artist_id: int) -> list[dict]:
-        """Distinct genres ([{id, name}], name-sorted) across one artist's
-        albums."""
+        """One artist's aggregated genres ([{id, name}], name-sorted) — the
+        genres that clear the share rule in ``_ARTIST_GENRE_PAIRS_SQL``, the
+        same set shown on the library rows and matched by the genre filter."""
         with self._ro() as conn:
             rows = conn.execute(
-                """
-                SELECT DISTINCT g.id AS id, g.name AS name
-                FROM album_genres ag
-                JOIN albums al ON al.id = ag.album_id
+                f"""
+                SELECT g.id AS id, g.name AS name
+                FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
                 JOIN genres g ON g.id = ag.genre_id
-                WHERE al.artist_id = ?
+                WHERE ag.artist_id = ?
                 ORDER BY g.name COLLATE NOCASE
                 """,
-                (artist_id,),
+                [*_genre_formula_params(), artist_id],
             ).fetchall()
             return [dict(r) for r in rows]
 

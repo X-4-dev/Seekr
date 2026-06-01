@@ -250,9 +250,12 @@ def _m003_settings(conn: sqlite3.Connection) -> None:
 #     on both sides means removing an album or artist cleans up its links.
 #
 # An artist's genre set is derived by aggregating its albums' genres at query
-# time — there is no artist_genres table. Coverage is therefore owned albums
-# only (the only ones with files to read tags from); artists with no owned
-# music simply have no genres.
+# time — there is no artist_genres table. It is not the raw union: a genre
+# counts for an artist only if it appears on a meaningful share of their
+# tagged albums (the "hybrid share" rule in db._ARTIST_GENRE_PAIRS_SQL), so a
+# one-off collaboration doesn't graft an alien genre on. Coverage is owned
+# albums only (the only ones with files to read tags from); artists with no
+# owned music simply have no genres.
 # ---------------------------------------------------------------------------
 
 

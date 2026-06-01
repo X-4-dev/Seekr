@@ -728,6 +728,74 @@ class GenreTest(_DBFixture):
         self.assertEqual(self.db.get_all_genres(), [])
 
 
+class GenreAggregationTest(_DBFixture):
+    """Artist-level genres are aggregated with the 30% share rule, not the raw
+    album union: a genre tagged on only a small fraction of a sizeable catalog
+    (a one-off collab / concept album) is dropped from the artist's tags, the
+    genre filter, and the per-genre counts — consistently across all three."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Massive Attack",
+        )
+        # Five tagged albums: "Trip-Hop" on 4/5 (80% — kept), "Metal" on 1/5
+        # (20% < 30% — a one-off, dropped).
+        titles = ["A", "B", "C", "D", "E"]
+        self.db.upsert_albums(
+            self.aid,
+            [_album_record(t, 1990 + i) for i, t in enumerate(titles)],
+        )
+        self.ids = {a["title"]: a["id"]
+                    for a in self.db.get_albums_for_artist(self.aid)}
+        for t in ["A", "B", "C", "D"]:
+            self.db.set_album_genres(self.ids[t], ["Trip-Hop"])
+        self.db.set_album_genres(self.ids["E"], ["Metal"])
+
+    def test_one_off_dropped_from_artist_detail_tags(self):
+        names = [g["name"] for g in self.db.get_genres_for_artist(self.aid)]
+        self.assertEqual(names, ["Trip-Hop"])
+
+    def test_one_off_dropped_from_library_row_tags(self):
+        a = {x["name"]: x for x in self.db.get_artists()}["Massive Attack"]
+        self.assertEqual([g["name"] for g in a["genres"]], ["Trip-Hop"])
+
+    def test_one_off_drops_out_of_in_use_genre_list(self):
+        rows = {g["name"]: g for g in self.db.get_all_genres()}
+        # Trip-Hop qualifies for the artist; its count reflects that.
+        self.assertEqual(rows["Trip-Hop"]["artist_count"], 1)
+        # Metal qualifies for nobody -> gone from the genres subpage entirely.
+        self.assertNotIn("Metal", rows)
+
+    def test_filter_matches_kept_genre(self):
+        gid = {g["name"]: g["id"] for g in self.db.get_all_genres()}["Trip-Hop"]
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(genre_ids=[gid])],
+            ["Massive Attack"],
+        )
+
+    def test_filter_on_one_off_genre_returns_no_artist(self):
+        # Metal still exists as an album-level genre; filtering the artist list
+        # by it returns nobody, matching the hidden tag / dropped count.
+        metal_id = {g["name"]: g["id"]
+                    for g in self.db.get_genres_for_album(self.ids["E"])}["Metal"]
+        self.assertEqual(self.db.get_artists(genre_ids=[metal_id]), [])
+
+    def test_small_catalog_keeps_all_genres(self):
+        # An artist with a single tagged album: too little to aggregate, so
+        # the fallback keeps every genre rather than blanking them out.
+        bid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Burial",
+        )
+        self.db.upsert_albums(bid, [_album_record("Untrue", 2007)])
+        album = self.db.get_albums_for_artist(bid)[0]["id"]
+        self.db.set_album_genres(album, ["Dubstep", "Ambient"])
+        a = {x["name"]: x for x in self.db.get_artists()}["Burial"]
+        self.assertEqual(
+            [g["name"] for g in a["genres"]], ["Ambient", "Dubstep"]
+        )
+
+
 class SettingsTest(_DBFixture):
     """The m003 key/value settings store backing the Spotify OAuth token."""
 
