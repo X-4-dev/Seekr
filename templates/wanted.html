@@ -8,11 +8,45 @@
 </div>
 {# Delegated so it keeps working after the form is swapped in by HTMX. #}
 <script>
-  document.addEventListener("change", function (e) {
-    if (e.target.id !== "select-all-wanted") return;
-    document
-      .querySelectorAll('#wanted-wrap input[name="album_ids"]')
-      .forEach(function (cb) { cb.checked = e.target.checked; });
-  });
+  (function () {
+    function albumBoxes(scope) {
+      return scope.querySelectorAll('input[name="album_ids"]');
+    }
+    // Reflect a parent checkbox's state from its children: checked when all
+    // are, indeterminate when some are, unchecked when none are.
+    function reflect(parent, boxes) {
+      if (!parent) return;
+      var checked = 0;
+      boxes.forEach(function (cb) { if (cb.checked) checked++; });
+      parent.checked = boxes.length > 0 && checked === boxes.length;
+      parent.indeterminate = checked > 0 && checked < boxes.length;
+    }
+    function syncGroup(section) {
+      if (section) reflect(section.querySelector(".select-all-group"), albumBoxes(section));
+    }
+    function syncGlobal() {
+      var wrap = document.getElementById("wanted-wrap");
+      if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
+    }
+
+    document.addEventListener("change", function (e) {
+      var t = e.target;
+      if (t.id === "select-all-wanted") {
+        var wrap = document.getElementById("wanted-wrap");
+        albumBoxes(wrap).forEach(function (cb) { cb.checked = t.checked; });
+        wrap.querySelectorAll(".select-all-group").forEach(function (cb) {
+          cb.checked = t.checked;
+          cb.indeterminate = false;
+        });
+      } else if (t.classList.contains("select-all-group")) {
+        var section = t.closest(".wanted-group");
+        albumBoxes(section).forEach(function (cb) { cb.checked = t.checked; });
+        syncGlobal();
+      } else if (t.name === "album_ids") {
+        syncGroup(t.closest(".wanted-group"));
+        syncGlobal();
+      }
+    });
+  })();
 </script>
 {% endblock %}

@@ -930,11 +930,17 @@ select { cursor: pointer; }
 }
 .wanted-group { margin-bottom: 1.5rem; }
 .wanted-group h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
   font-size: 1.1rem;
   margin-bottom: 0.4rem;
   padding-bottom: 0.3rem;
   border-bottom: 1px solid var(--line-soft);
 }
+/* The per-artist select-all rides in the heading's checkbox column, lined up
+   with the album checkboxes below it. */
+.wanted-group__check { min-height: auto; }
 .wanted-group h2 .count { font-family: var(--mono); font-size: 0.78rem; font-weight: 400; }
 /* The artist heading links through to its detail page — reads as a heading,
    warms to gold on hover to signal it's clickable. */
