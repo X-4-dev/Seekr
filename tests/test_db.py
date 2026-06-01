@@ -795,6 +795,39 @@ class GenreAggregationTest(_DBFixture):
             [g["name"] for g in a["genres"]], ["Ambient", "Dubstep"]
         )
 
+    def test_caps_to_top_five_by_popularity(self):
+        # Six genres all clear the 30% share rule, but only the five most
+        # popular (by how many albums carry each) survive the default cap; the
+        # least popular is dropped even though it qualifies.
+        cid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="3", name="Prince",
+        )
+        self.db.upsert_albums(
+            cid, [_album_record("T%d" % i, 1980 + i) for i in range(8)],
+        )
+        ids = [a["id"] for a in sorted(
+            self.db.get_albums_for_artist(cid), key=lambda a: a["title"])]
+        # (genre, how many of the 8 albums it appears on) — 3/8 = 0.375 still
+        # clears the share rule, so all six qualify before the cap.
+        plan = [("Pop", 8), ("Rock", 7), ("Jazz", 6),
+                ("Funk", 5), ("Soul", 4), ("Metal", 3)]
+        per_album: dict[int, list[str]] = {i: [] for i in range(8)}
+        for name, count in plan:
+            for i in range(count):
+                per_album[i].append(name)
+        for i, album_id in enumerate(ids):
+            self.db.set_album_genres(album_id, per_album[i])
+
+        got = {g["name"] for g in self.db.get_genres_for_artist(cid)}
+        self.assertEqual(got, {"Pop", "Rock", "Jazz", "Funk", "Soul"})
+        self.assertNotIn("Metal", got)
+        # The cap is consistent: a capped-out genre matches no artist, so it is
+        # absent from the in-use list and its filter returns nobody.
+        self.assertNotIn("Metal", {g["name"] for g in self.db.get_all_genres()})
+        metal_id = {g["name"]: g["id"]
+                    for g in self.db.get_genres_for_album(ids[0])}["Metal"]
+        self.assertEqual(self.db.get_artists(genre_ids=[metal_id]), [])
+
 
 class SettingsTest(_DBFixture):
     """The m003 key/value settings store backing the Spotify OAuth token."""

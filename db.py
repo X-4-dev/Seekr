@@ -47,42 +47,56 @@ _write_lock = threading.Lock()
 # Rule ("hybrid share"): a genre qualifies for an artist when it appears on at
 # least GENRE_MIN_SHARE of that artist's genre-tagged albums. Artists with only
 # GENRE_MIN_ALBUMS_FOR_AGG or fewer tagged albums keep every genre — too little
-# data to aggregate, and a small owned catalog shouldn't be blanked out. The
-# same predicate drives the displayed tags, the genre filter, and the per-genre
-# artist counts, so all three stay consistent (click a genre and you get exactly
-# the artists whose shown tags include it).
+# data to aggregate, and a small owned catalog shouldn't be blanked out. Of the
+# genres that qualify, only the GENRE_MAX_PER_ARTIST most popular (by how many of
+# the artist's albums carry each) are kept, so a sprawling tag set still shows a
+# tidy, representative handful. The same predicate drives the displayed tags, the
+# genre filter, and the per-genre artist counts, so all three stay consistent
+# (click a genre and you get exactly the artists whose shown tags include it).
 GENRE_MIN_SHARE = float(os.environ.get("SEEKR_GENRE_MIN_SHARE", "0.30"))
 GENRE_MIN_ALBUMS_FOR_AGG = int(os.environ.get("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "2"))
+GENRE_MAX_PER_ARTIST = int(os.environ.get("SEEKR_GENRE_MAX_PER_ARTIST", "5"))
 
 # Derived (artist_id, genre_id) relation: the pairs that pass the rule above.
 # `hits` = how many of the artist's albums carry the genre; `total` = how many
-# of the artist's albums carry *any* genre (its tagged-album base). Two bound
-# params, in placeholder order: GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE (see
-# _genre_formula_params). album_genres only has rows for owned/scanned albums,
-# so this aggregates over a small slice of the catalog.
+# of the artist's albums carry *any* genre (its tagged-album base). Genres that
+# clear the share rule are ranked by popularity (`hits` desc, name as a stable
+# tiebreak) and capped to the top GENRE_MAX_PER_ARTIST per artist. Three bound
+# params, in placeholder order: GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE,
+# GENRE_MAX_PER_ARTIST (see _genre_formula_params). album_genres only has rows
+# for owned/scanned albums, so this aggregates over a small slice of the catalog.
 _ARTIST_GENRE_PAIRS_SQL = """
-    SELECT c.artist_id AS artist_id, c.genre_id AS genre_id
+    SELECT artist_id, genre_id
     FROM (
-        SELECT al.artist_id AS artist_id, ag.genre_id AS genre_id,
-               COUNT(DISTINCT ag.album_id) AS hits
-        FROM album_genres ag
-        JOIN albums al ON al.id = ag.album_id
-        GROUP BY al.artist_id, ag.genre_id
-    ) c
-    JOIN (
-        SELECT al.artist_id AS artist_id,
-               COUNT(DISTINCT ag.album_id) AS total
-        FROM album_genres ag
-        JOIN albums al ON al.id = ag.album_id
-        GROUP BY al.artist_id
-    ) t ON t.artist_id = c.artist_id
-    WHERE t.total <= ? OR c.hits * 1.0 / t.total >= ?
+        SELECT c.artist_id AS artist_id, c.genre_id AS genre_id,
+               ROW_NUMBER() OVER (
+                   PARTITION BY c.artist_id
+                   ORDER BY c.hits DESC, g.name COLLATE NOCASE
+               ) AS rank
+        FROM (
+            SELECT al.artist_id AS artist_id, ag.genre_id AS genre_id,
+                   COUNT(DISTINCT ag.album_id) AS hits
+            FROM album_genres ag
+            JOIN albums al ON al.id = ag.album_id
+            GROUP BY al.artist_id, ag.genre_id
+        ) c
+        JOIN (
+            SELECT al.artist_id AS artist_id,
+                   COUNT(DISTINCT ag.album_id) AS total
+            FROM album_genres ag
+            JOIN albums al ON al.id = ag.album_id
+            GROUP BY al.artist_id
+        ) t ON t.artist_id = c.artist_id
+        JOIN genres g ON g.id = c.genre_id
+        WHERE t.total <= ? OR c.hits * 1.0 / t.total >= ?
+    )
+    WHERE rank <= ?
 """
 
 
 def _genre_formula_params() -> list:
     """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order."""
-    return [GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE]
+    return [GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE, GENRE_MAX_PER_ARTIST]
 
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
