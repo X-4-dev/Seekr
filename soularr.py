@@ -59,6 +59,7 @@ config_file_path = None
 failure_file_path = None
 denylist_file_path = None
 search_blacklist = []
+title_blacklist = []
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
@@ -68,6 +69,9 @@ user_rejection_count = {}
 rejected_users_path = None
 folder_cache_path = None
 grab_list_file_path = None
+# Memoized result of the slskd version check. The slskd version cannot change
+# during a single run, so we only query it once instead of on every folder fetch.
+slskd_version_supported = None
 
 
 # ===========================================================================
@@ -192,9 +196,9 @@ def download_filter(allowed_filetype, directory):
 
 
 def is_blacklisted(title: str) -> bool:
-    blacklist = config.get("Search Settings", "title_blacklist", fallback="").lower().split(",")
-    for word in blacklist:
-        if word != "" and word in title.lower():
+    title_lower = title.lower()
+    for word in title_blacklist:
+        if word in title_lower:
             logger.info(f"Skipping {title} due to blacklisted word: {word}")
             return True
     return False
@@ -249,21 +253,21 @@ def verify_filetype(file, allowed_filetype):
             if "/" in selected_attributes:
                 selected_bitdepth = selected_attributes.split("/")[0]
                 try:
-                    selected_samplerate = str(int(float(selected_attributes.split("/")[1]) * 1000))
+                    # round() rather than int() so float values like 88.2 * 1000
+                    # don't truncate a hertz low due to IEEE-754 representation.
+                    selected_samplerate = str(round(float(selected_attributes.split("/")[1]) * 1000))
                 except (ValueError, IndexError):
                     logger.warning("Invalid samplerate in selected_attributes")
                     return False
                 if bitdepth and samplerate:
-                    if str(bitdepth) == str(selected_bitdepth) and str(samplerate) == str(selected_samplerate):
-                        return True
+                    return str(bitdepth) == str(selected_bitdepth) and str(samplerate) == str(selected_samplerate)
                 else:
                     return False
             # If it is a bitrate
             else:
                 selected_bitrate = selected_attributes
                 if bitrate:
-                    if str(bitrate) == str(selected_bitrate):
-                        return True
+                    return str(bitrate) == str(selected_bitrate)
                 else:
                     return False
         # If no bitrate or other info then it is a match so return true
@@ -278,6 +282,7 @@ def verify_filetype(file, allowed_filetype):
 # ===========================================================================
 
 def cancel_and_delete(files):
+    affected_dirs = set()
     for file in files:
         try:
             slskd.transfers.cancel_download(username=file["username"], id=file["id"])
@@ -285,11 +290,25 @@ def cancel_and_delete(files):
             logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
         delete_dir = file["file_dir"].split("\\")[-1]
         delete_path = os.path.join(slskd_download_dir, delete_dir)
-        if os.path.exists(delete_path):
+        affected_dirs.add(delete_path)
+        # Delete only the specific file we downloaded rather than rmtree-ing the
+        # whole directory. Two different albums whose remote folders share the
+        # same basename map to the same local path, so a blind rmtree could wipe
+        # a co-located album's files.
+        local_file = os.path.join(delete_path, file["filename"].split("\\")[-1])
+        if os.path.exists(local_file):
             try:
-                shutil.rmtree(delete_path)
+                os.remove(local_file)
             except Exception:
-                logger.warning(f"Failed to delete directory {delete_path}", exc_info=True)
+                logger.warning(f"Failed to delete file {local_file}", exc_info=True)
+    # Remove source directories that are now empty; leave non-empty ones
+    # (partial downloads or a co-located album still occupying the folder).
+    for delete_path in affected_dirs:
+        if os.path.isdir(delete_path):
+            try:
+                os.rmdir(delete_path)
+            except OSError:
+                pass
 
 
 def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
@@ -305,10 +324,7 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
             folder_cache[username] = {}
         if file_dir not in folder_cache[username]:
             logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
-            version = slskd.application.version()
-            version_check = slskd_version_check(version)
-            if not version_check:
-                logger.info(f"Error checking slskd version number: {version}. Version check > 0.22.2: {version_check}. This would most likely be fixed by updating your slskd.")
+            version_check = is_slskd_version_supported()
             try:
                 if version_check:
                     directory = slskd.users.directory(username=username, directory=file_dir)[0]
@@ -580,7 +596,6 @@ def try_multi_enqueue(album, results, allowed_filetype):
     artist_name = album["artistName"]
     media = album["media"]
     split_release = []
-    tmp_results = copy.deepcopy(results)
     for medium in media:
         disk = {
             "source": None,
@@ -592,11 +607,11 @@ def try_multi_enqueue(album, results, allowed_filetype):
     total = len(split_release)
     for disk in split_release:
         disk_candidates = []
-        for username in tmp_results:
+        for username in results:
             if username in ignored_users:
                 logger.debug(f"Skipping ignored user: {username}")
                 continue
-            if allowed_filetype not in tmp_results[username]:
+            if allowed_filetype not in results[username]:
                 continue
             file_dirs = results[username][allowed_filetype]
             found, directory, file_dir = check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title)
@@ -688,7 +703,9 @@ def find_download(album, grab_list):
                 "filetype": allowed_filetype,
                 "title": album["title"],
                 "artist": album["artistName"],
-                "year": album["releaseDate"][0:4],
+                # releaseDate may be absent or null for some Discogsr records;
+                # fall back to an empty year rather than crashing the whole run.
+                "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
             }
             return True
@@ -798,14 +815,17 @@ def write_audio_tags(album_data):
 
 def process_completed_album(album_data, failed_grab):
     release_type = album_data.get("release_type", "Album")
-    folder_name = album_data["artist"] + " - " + album_data["title"] + " (" + album_data["year"] + ")"
+    folder_name = album_data["artist"] + " - " + album_data["title"]
+    # Year may be blank when the source record had no releaseDate — skip the
+    # empty "()" segment in that case.
+    if album_data["year"]:
+        folder_name += " (" + album_data["year"] + ")"
     if release_type and release_type != "Album":
         folder_name += f" [{release_type}]"
     import_folder_name = sanitize_folder_name(folder_name)
     import_folder_fullpath = os.path.join(slskd_download_dir, import_folder_name)
     album_data["import_folder"] = import_folder_fullpath
-    if not os.path.exists(import_folder_fullpath):
-        os.mkdir(import_folder_fullpath)
+    os.makedirs(import_folder_fullpath, exist_ok=True)
     rm_dirs, move_ok = move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     if not move_ok:
         return
@@ -878,19 +898,16 @@ def monitor_downloads(grab_list, failed_grab):
     save_grab_list(grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
-    # Separate lock for grab list file writes to prevent concurrent corruption
-    # from multiple threaded_import calls finishing simultaneously
-    grab_list_save_lock = threading.Lock()
 
     def threaded_import(album_data):
+        # Only touches album_data (already removed from grab_list) and failed_grab.
+        # It must never read or serialize grab_list — that stays exclusively on the
+        # main thread so its nested dicts are never mutated mid-serialization.
         thread_failed = []
         process_completed_album(album_data, thread_failed)
         if thread_failed:
             with failed_grab_lock:
                 failed_grab.extend(thread_failed)
-        # Update persisted grab list now that this album is fully processed
-        with grab_list_save_lock:
-            save_grab_list(grab_list_file_path, grab_list)
 
     def delete_album(reason):
         cancel_and_delete(grab_list[album_id]["files"])
@@ -900,9 +917,8 @@ def monitor_downloads(grab_list, failed_grab):
             "title": grab_list[album_id]["title"],
             "artistName": grab_list[album_id]["artist"],
         })
-        with grab_list_save_lock:
-            del grab_list[album_id]
-            save_grab_list(grab_list_file_path, grab_list)
+        del grab_list[album_id]
+        save_grab_list(grab_list_file_path, grab_list)
 
     def handle_cancelled_or_aborted(file, problems):
         """
@@ -921,7 +937,11 @@ def monitor_downloads(grab_list, failed_grab):
 
     def handle_timed_out_or_errored(file, problems):
         """
-        Retries the file up to 5 times before giving up.
+        Retries the file up to 5 times before giving up. Uses a non-blocking
+        30s back-off: on first detection the file is given a "retry_after"
+        timestamp and we return immediately so the monitor loop keeps polling
+        every other album. The actual requeue happens on a later poll cycle once
+        the back-off has elapsed.
         Returns True if the album was deleted and the outer loop should break.
         """
         if len(problems) == len(grab_list[album_id]["files"]):
@@ -929,6 +949,18 @@ def monitor_downloads(grab_list, failed_grab):
             return True
         for download_file in grab_list[album_id]["files"]:
             if file["filename"] == download_file["filename"]:
+                now = time.time()
+                # First time we see this error: schedule a delayed requeue
+                # instead of blocking the whole loop with a sleep.
+                if "retry_after" not in download_file:
+                    download_file["retry_after"] = now + 30
+                    logger.info(f"Download error, scheduling requeue in 30s: {file['filename']}")
+                    return False
+                # Back-off not elapsed yet — leave it for a future poll cycle.
+                if now < download_file["retry_after"]:
+                    return False
+                # Back-off elapsed: perform the requeue now.
+                del download_file["retry_after"]
                 if "retry" not in download_file:
                     download_file["retry"] = 0
                 download_file["retry"] += 1
@@ -937,7 +969,6 @@ def monitor_downloads(grab_list, failed_grab):
                     data_dict = [{"filename": file["filename"], "size": size}]
                     logger.info(
                         f"Download error (attempt {download_file['retry']}/5). Requeue file: {file['filename']}")
-                    time.sleep(30)
                     requeue = slskd_do_enqueue(
                         file["username"],
                         data_dict,
@@ -945,7 +976,6 @@ def monitor_downloads(grab_list, failed_grab):
                     )
                     if requeue is not None:
                         download_file["id"] = requeue[0]["id"]
-                        time.sleep(1)
                         _ = slskd_download_status(grab_list[album_id]["files"])
                     else:
                         delete_album("Failed grab of")
@@ -1017,8 +1047,8 @@ def monitor_downloads(grab_list, failed_grab):
                     album_data = grab_list[album_id]
                     album_data["album_id"] = album_id
                     logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
-                    with grab_list_save_lock:
-                        del grab_list[album_id]
+                    del grab_list[album_id]
+                    save_grab_list(grab_list_file_path, grab_list)
                     t = threading.Thread(
                         target=threaded_import,
                         args=(album_data,),
@@ -1039,8 +1069,7 @@ def monitor_downloads(grab_list, failed_grab):
                     f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
                     "persisting for next run."
                 )
-                with grab_list_save_lock:
-                    save_grab_list(grab_list_file_path, grab_list)
+                save_grab_list(grab_list_file_path, grab_list)
             break
         time.sleep(5)
     logger.info(f"All downloads complete. Waiting for {len(import_threads)} import(s) to finish...")
@@ -1375,6 +1404,25 @@ def slskd_version_check(version, target="0.22.2"):
         return False
 
 
+def is_slskd_version_supported():
+    """
+    Returns whether the connected slskd is newer than 0.22.2, memoizing the
+    result so the version endpoint is only queried once per run. The directory
+    API response shape changed after 0.22.2, so callers use this to decide
+    whether to index into the result.
+    """
+    global slskd_version_supported
+    if slskd_version_supported is None:
+        version = slskd.application.version()
+        slskd_version_supported = slskd_version_check(version)
+        if not slskd_version_supported:
+            logger.info(
+                f"Error checking slskd version number: {version}. Version check > 0.22.2: "
+                f"{slskd_version_supported}. This would most likely be fixed by updating your slskd."
+            )
+    return slskd_version_supported
+
+
 def setup_logging(config):
     if "Logging" in config:
         valid_keys = {"level", "format", "datefmt", "filename", "filemode"}
@@ -1466,7 +1514,7 @@ def load_settings(cfg):
     global slskd_host_url, discogsr_host_url
     global stalled_speed_threshold, stalled_speed_polls
     global delete_searches, slskd_url_base, ignored_users, max_user_rejections
-    global search_blacklist, download_filtering
+    global search_blacklist, title_blacklist, download_filtering
     global use_extension_whitelist, extensions_whitelist
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
@@ -1496,6 +1544,7 @@ def load_settings(cfg):
 
     max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
     search_blacklist = [w.strip() for w in cfg.get("Search Settings", "search_blacklist", fallback="").split(",") if w.strip()]
+    title_blacklist = [w.strip().lower() for w in cfg.get("Search Settings", "title_blacklist", fallback="").split(",") if w.strip()]
     download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
     use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
     extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
@@ -1543,6 +1592,18 @@ def resume_in_progress_downloads():
     monitor_downloads(persisted_grab_list, resume_failed)
     if os.path.exists(grab_list_file_path):
         os.remove(grab_list_file_path)
+    # Record failures from the resumed run the same way a normal cycle does, so
+    # they aren't silently dropped (denylist accounting + optional wanted purge).
+    resume_failed = deduplicate_failed_grab(resume_failed)
+    if resume_failed:
+        log_failures([], resume_failed)
+        if enable_search_denylist:
+            denylist = load_search_denylist(denylist_file_path)
+            for album in resume_failed:
+                update_search_denylist(denylist, album["id"], False)
+            save_search_denylist(denylist_file_path, denylist)
+        if remove_wanted_on_failure:
+            purge_failed_from_wanted(resume_failed)
 
 
 def collect_wanted_records():
@@ -1592,27 +1653,24 @@ def main():
                 lock_file.write("locked")
 
         cfg = load_and_validate_config()
-        load_settings(cfg)
         setup_logging(cfg)
+        load_settings(cfg)
         initialize_runtime_state(cfg)
         folder_cache_loaded = True
         initialize_api_clients()
 
-        resume_in_progress_downloads()
-
-        wanted_records = collect_wanted_records()
-
-        if len(wanted_records) > 0:
-            try:
+        try:
+            resume_in_progress_downloads()
+            wanted_records = collect_wanted_records()
+            if len(wanted_records) > 0:
                 failed_count = run_grab_cycle(wanted_records)
-            except Exception:
-                logger.exception("Fatal error! Exiting...")
-                if os.path.exists(lock_file_path) and not is_docker():
-                    os.remove(lock_file_path)
-                sys.exit(0)
-            report_final_results(failed_count)
-        else:
-            logger.info("No releases wanted. Exiting...")
+                report_final_results(failed_count)
+            else:
+                logger.info("No releases wanted. Exiting...")
+        except Exception:
+            # Lock file and folder cache are handled by the outer finally.
+            logger.exception("Fatal error! Exiting...")
+            sys.exit(0)
 
     finally:
         if folder_cache_loaded:
