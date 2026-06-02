@@ -552,6 +552,7 @@ def search_for_album(album):
     if query != original_query:
         logger.info(f"Filtered search query: '{original_query}' -> '{query}'")
     logger.info(f"Searching for album: {query}")
+    search_start = time.time()
     try:
         search = slskd.searches.search_text(
             searchText=query,
@@ -599,7 +600,10 @@ def search_for_album(album):
             return False
         time.sleep(1)
     search_results = slskd.searches.search_responses(search["id"])
-    logger.info(f"Search returned {len(search_results)} results")
+    logger.info(
+        f"Search returned {len(search_results)} results "
+        f"(final state: '{state}', waited {time.time() - search_start:.1f}s): {query}"
+    )
     if delete_searches:
         try:
             slskd.searches.delete(search["id"])
