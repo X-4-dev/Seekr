@@ -15,7 +15,7 @@ import music_tag
 import slskd_api
 import requests
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 
 class _SlskdClientProxy:
@@ -432,36 +432,59 @@ def slskd_do_enqueue(username, files, file_dir):
     except Exception:
         logger.debug("Enqueue failed", exc_info=True)
         return None
-    if enqueue:
-        time.sleep(5)
+    if not enqueue:
+        return None
+    requested_filenames = {f["filename"] for f in files}
+    # Poll for slskd to register the enqueued transfers rather than relying on a
+    # single fixed sleep. Under parallel load slskd is slower to surface newly
+    # enqueued downloads, and a one-shot sleep would frequently find nothing —
+    # making a successful enqueue look like a failure and leaving the album
+    # un-tracked. Poll until our directory shows up with at least one requested
+    # file, or give up after a bounded wait.
+    deadline = time.time() + 30
+    target_dir = None
+    while True:
+        time.sleep(2)
         try:
             download_list = slskd.transfers.get_downloads(username=username)
         except Exception:
             logger.warning(f"Failed to get download status for {username} after enqueue", exc_info=True)
-            return None
-        requested_filenames = {f["filename"] for f in files}
-        for directory in download_list["directories"]:
+            if time.time() > deadline:
+                return None
+            continue
+        target_dir = None
+        for directory in download_list.get("directories", []):
             if directory["directory"] == file_dir:
-                for slskd_file in directory["files"]:
-                    if slskd_file["filename"] in requested_filenames:
-                        # This is a file we wanted — track it
-                        file_details = {}
-                        file_details["filename"] = slskd_file["filename"]
-                        file_details["id"] = slskd_file["id"]
-                        file_details["file_dir"] = file_dir
-                        file_details["username"] = username
-                        file_details["size"] = slskd_file["size"]
-                        downloads.append(file_details)
-                    else:
-                        # SLSKD queued this file but we didn't request it — cancel it
-                        logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
-                        try:
-                            slskd.transfers.cancel_download(username=username, id=slskd_file["id"])
-                        except Exception:
-                            logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
-        return downloads
-    else:
-        return None
+                target_dir = directory
+                break
+        if target_dir is not None and any(
+            f["filename"] in requested_filenames for f in target_dir["files"]
+        ):
+            break
+        if time.time() > deadline:
+            logger.warning(
+                f"Enqueued files for {username} did not appear in slskd downloads "
+                f"within timeout (dir: {file_dir}) — treating as failed enqueue."
+            )
+            return None
+    for slskd_file in target_dir["files"]:
+        if slskd_file["filename"] in requested_filenames:
+            # This is a file we wanted — track it
+            downloads.append({
+                "filename": slskd_file["filename"],
+                "id": slskd_file["id"],
+                "file_dir": file_dir,
+                "username": username,
+                "size": slskd_file["size"],
+            })
+        else:
+            # SLSKD queued this file but we didn't request it — cancel it
+            logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
+            try:
+                slskd.transfers.cancel_download(username=username, id=slskd_file["id"])
+            except Exception:
+                logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
+    return downloads
 
 
 def slskd_download_status(downloads):
@@ -835,50 +858,36 @@ def search_and_queue(albums):
                 failed_search.append(album)
         return grab_list, failed_search, failed_grab
 
-    # Parallel search phase. search_for_album only writes its own per-album_id key
-    # in search_cache, so concurrent searches don't contend on shared state.
-    logger.info(f"Running searches with {search_workers} parallel workers")
-    search_succeeded = {}
-    with ThreadPoolExecutor(max_workers=search_workers) as executor:
-        futures = {executor.submit(search_for_album, album): album for album in albums}
-        for future in as_completed(futures):
-            album = futures[future]
-            try:
-                search_succeeded[album["id"]] = future.result()
-            except Exception:
-                # A crashed search thread must not abort the whole batch; treat it
-                # as a failed search so the album is recorded and the run continues.
-                logger.exception(
-                    f"Search thread crashed for {album['artistName']} - {album['title']}"
-                )
-                search_succeeded[album["id"]] = False
+    # Parallel path: each worker runs the full search -> match -> enqueue pipeline
+    # for a single album, mirroring the sequential per-album flow. This keeps
+    # downloads starting as soon as an album matches instead of deferring all
+    # matching until every search finishes. Shared state is safe: search_for_album
+    # writes only its own search_cache[album_id] key; find_download's folder_cache
+    # /broken_user and user_load access is guarded by folder_cache_lock and
+    # enqueue_lock; grab_list is written per-album_id (distinct keys, GIL-safe).
+    # The failed_* lists are appended here on the main thread as executor.map
+    # yields, so they're never mutated concurrently from workers.
+    logger.info(f"Processing albums with {search_workers} parallel workers")
 
-    # Match + enqueue phase, also run concurrently. find_download performs the
-    # (cached) folder fetches and the enqueue; shared state is guarded by
-    # folder_cache_lock (folder_cache/broken_user) and enqueue_lock (user_load
-    # selection + reservation). grab_list is written per-album_id by the workers
-    # (distinct keys, GIL-safe) and isn't read here until every match finishes.
-    for album in albums:
-        if not search_succeeded.get(album["id"], False):
-            failed_search.append(album)
-    matchable = [album for album in albums if search_succeeded.get(album["id"], False)]
-
-    def match_worker(album):
+    def process_album(album):
         try:
-            return album, find_download(album, grab_list)
+            if not search_for_album(album):
+                return "failed_search", album
+            if find_download(album, grab_list):
+                return "queued", album
+            return "failed_grab", album
         except Exception:
-            # A crashed match/enqueue thread must not abort the batch; record it
-            # as a failed grab and continue.
+            # A crashed worker must not abort the batch; record it and continue.
             logger.exception(
-                f"Match/enqueue thread crashed for {album['artistName']} - {album['title']}"
+                f"Worker crashed processing {album['artistName']} - {album['title']}"
             )
-            return album, False
+            return "failed_grab", album
 
     with ThreadPoolExecutor(max_workers=search_workers) as executor:
-        # executor.map yields in the main thread, so failed_grab is appended here
-        # only — never concurrently from workers.
-        for album, found in executor.map(match_worker, matchable):
-            if not found:
+        for outcome, album in executor.map(process_album, albums):
+            if outcome == "failed_search":
+                failed_search.append(album)
+            elif outcome == "failed_grab":
                 failed_grab.append(album)
     return grab_list, failed_search, failed_grab
 
