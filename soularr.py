@@ -15,6 +15,7 @@ import music_tag
 import slskd_api
 import requests
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 class EnvInterpolation(configparser.ExtendedInterpolation):
     """
     Interpolation which expands environment variables in values.
@@ -52,6 +53,7 @@ max_albums_per_run = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
+search_workers = None
 max_user_rejections = None
 allowed_filetypes = []
 lock_file_path = None
@@ -717,8 +719,40 @@ def search_and_queue(albums):
     grab_list = {}
     failed_grab = []
     failed_search = []
+
+    if search_workers <= 1:
+        # Original sequential behavior: search and enqueue interleaved per album.
+        for album in albums:
+            if search_for_album(album):
+                if not find_download(album, grab_list):
+                    failed_grab.append(album)
+            else:
+                failed_search.append(album)
+        return grab_list, failed_search, failed_grab
+
+    # Parallel search phase. search_for_album only writes its own per-album_id key
+    # in search_cache, so concurrent searches don't contend on shared state. The
+    # match/enqueue phase below stays sequential so user_load balancing and
+    # folder_cache fetches remain correct and race-free.
+    logger.info(f"Running searches with {search_workers} parallel workers")
+    search_succeeded = {}
+    with ThreadPoolExecutor(max_workers=search_workers) as executor:
+        futures = {executor.submit(search_for_album, album): album for album in albums}
+        for future in as_completed(futures):
+            album = futures[future]
+            try:
+                search_succeeded[album["id"]] = future.result()
+            except Exception:
+                # A crashed search thread must not abort the whole batch; treat it
+                # as a failed search so the album is recorded and the run continues.
+                logger.exception(
+                    f"Search thread crashed for {album['artistName']} - {album['title']}"
+                )
+                search_succeeded[album["id"]] = False
+
+    # Sequential match + enqueue phase, in original album order.
     for album in albums:
-        if search_for_album(album):
+        if search_succeeded.get(album["id"], False):
             if not find_download(album, grab_list):
                 failed_grab.append(album)
         else:
@@ -1518,7 +1552,7 @@ def load_settings(cfg):
     global use_extension_whitelist, extensions_whitelist
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
-    global allowed_filetypes, config
+    global allowed_filetypes, config, search_workers
 
     config = cfg
 
@@ -1555,6 +1589,9 @@ def load_settings(cfg):
     remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)
+    # Number of album searches to run concurrently. 1 = original sequential behavior.
+    # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
+    search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
 
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
     allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
