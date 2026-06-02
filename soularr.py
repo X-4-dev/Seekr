@@ -545,13 +545,16 @@ def search_for_album(album):
     time.sleep(2)
     search_timeout_ms = config.getint("Search Settings", "search_timeout", fallback=5000)
     # Wait for slskd to actually finish the search. A search progresses through
-    # "Requested" -> "InProgress" -> "Completed, <reason>". We must poll until the
-    # state contains "Completed" rather than just "not InProgress": when several
-    # searches run in parallel, slskd's bounded search scheduler leaves the extras
-    # queued in "Requested" before they start. Treating "Requested" as finished
-    # would read responses before any were gathered and report 0 results.
-    # The deadline includes slskd's own searchTimeout plus a grace period so time
-    # spent queued in "Requested" doesn't cut the in-progress window short.
+    # "Requested" -> "InProgress" -> a terminal state (normally "Completed,
+    # <reason>"). The original code broke on any state != "InProgress", which also
+    # fired on the initial "Requested" state — fine when searches start within the
+    # settle window, but under parallel load slskd's bounded scheduler leaves the
+    # extras queued in "Requested", so they were read before any results arrived
+    # (0 results). We keep waiting while the search is still queued ("Requested")
+    # or running ("InProgress"), and break on anything else. This deliberately does
+    # NOT key off the literal "Completed" string, so it can't hang if slskd reports
+    # a terminal state without that word. The deadline includes slskd's own
+    # searchTimeout plus a grace period to absorb time spent queued.
     poll_deadline = time.time() + (search_timeout_ms / 1000) + 30
     while True:
         try:
@@ -561,7 +564,7 @@ def search_for_album(album):
             # end the wait — keep polling until the deadline.
             logger.debug(f"Failed to read search state for {query}; retrying", exc_info=True)
             state = "InProgress"
-        if "Completed" in state:
+        if state != "Requested" and "InProgress" not in state:
             break
         if time.time() > poll_deadline:
             logger.error(f"Search did not complete within the timeout window (last state: {state}): {query}")
