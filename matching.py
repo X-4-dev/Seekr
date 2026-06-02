@@ -19,6 +19,13 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _GENRE_SEP_RE = re.compile(r"[-/_]+")
 YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 
+# Discogs disambiguates same-named artists with a trailing numeric suffix in
+# parentheses ("Dubstar (2)"). We keep that suffix in the DB so the library
+# can tell the two artists apart, but strip it when serving the name to API
+# consumers that search external services by it (the bare "(2)" is a Discogs
+# artifact those services don't know about, so it causes search misses).
+_DISAMBIG_SUFFIX_RE = re.compile(r"\s*\(\d+\)\s*$")
+
 YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
 
 # Ligatures and special characters that NFKD doesn't decompose. These need
@@ -65,6 +72,21 @@ def normalize_title(value: str) -> str:
     value = _PUNCT_RE.sub("", value)
     value = _WHITESPACE_RE.sub(" ", value).strip()
     return value
+
+
+def strip_disambiguation(name: str) -> str:
+    """Remove a Discogs-style numeric disambiguation suffix from an artist
+    name, e.g. "Dubstar (2)" -> "Dubstar". Names without such a suffix are
+    returned unchanged.
+
+    Only a trailing parenthesized integer is removed, so real names that
+    happen to contain parentheses (e.g. "Godspeed You! Black Emperor") are
+    left intact. The suffix is retained in the DB for disambiguation; this is
+    applied at the API boundary where the name is consumed for searching.
+    """
+    if not name:
+        return name
+    return _DISAMBIG_SUFFIX_RE.sub("", name)
 
 
 def normalize_genre(value: str) -> str:

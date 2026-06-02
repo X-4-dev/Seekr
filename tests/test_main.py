@@ -136,6 +136,16 @@ class ArtistReadTest(_MainFixture):
         )
         self.assertEqual(main.search_artists("x")[0]["name"], "X")
 
+    def test_disambiguation_suffix_stripped_on_serve(self):
+        # The DB keeps the Discogs disambiguation suffix; the JSON API
+        # strips it so consumers don't search external services for "(2)".
+        aid = self._add_artist("Dubstar (2)", sid="9")
+        self.assertEqual(self.db.get_artist(aid)["name"], "Dubstar (2)")
+        self.assertEqual(main.get_artist(aid)["name"], "Dubstar")
+        self.assertEqual(
+            [a["name"] for a in main.list_artists(q=None)], ["Dubstar"]
+        )
+
 
 class AddArtistTest(_MainFixture):
     def _body(self, **kw):
@@ -171,6 +181,29 @@ class AddArtistTest(_MainFixture):
         self.assertEqual(cm.exception.status_code, 500)
         # The half-added row was rolled back.
         self.assertIsNone(self.db.find_artist_by_any_cross_ref(discogs_id=100))
+
+    def test_resolve_uses_de_disambiguated_name(self):
+        # MB/Deezer don't know the Discogs "(2)" suffix, so resolution must
+        # search the stripped name even though we persist the full one.
+        seen: list[str] = []
+
+        class _RecordingClient(_FakeClient):
+            def resolve_artist(self, name):
+                seen.append(name)
+                return None
+
+        main.sources = _FakeSources(
+            musicbrainz=_RecordingClient(), deezer=_RecordingClient(),
+        )
+        report = SimpleNamespace(albums_synced=0, tracks_fetched=0,
+                                 artist_name="Dubstar (2)", errors=[])
+        with patch.object(main, "sync_artist", return_value=report):
+            res = main.add_artist(self._body(name="Dubstar (2)"))
+        self.assertEqual(seen, ["Dubstar", "Dubstar"])
+        # The stored name keeps the suffix for disambiguation.
+        self.assertEqual(
+            self.db.get_artist(res["artist_id"])["name"], "Dubstar (2)"
+        )
 
 
 class SyncSingleTest(_MainFixture):
@@ -332,6 +365,22 @@ class WantedAggregateTest(_MainFixture):
     def test_empty_aggregates(self):
         self.assertEqual(main.get_wanted(), [])
         self.assertEqual(main.get_wanted_artists(), [])
+
+    def test_artist_name_disambiguation_stripped(self):
+        # /wanted, /wanted/artists and /missing all echo the artist name;
+        # each must strip the Discogs disambiguation suffix.
+        aid = self._add_artist("Dubstar (2)", monitor_mode="all")
+        self.db.upsert_albums(aid, [{
+            "title": "A", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.set_album_wanted(album_id, True)
+
+        self.assertEqual(main.get_wanted()[0]["artistName"], "Dubstar")
+        self.assertEqual(main.get_wanted_artists()[0]["name"], "Dubstar")
+        self.assertEqual(main.missing_albums(aid)[0]["artistName"], "Dubstar")
 
 
 class SpotifyImportTest(_MainFixture):

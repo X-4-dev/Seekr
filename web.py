@@ -37,6 +37,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 import spotify_jobs
+from matching import strip_disambiguation
 from sources.spotify import (
     SpotifyError,
     build_authorize_url,
@@ -394,17 +395,20 @@ def add_artist(
         )
 
     # Resolve cross-refs by name so the initial sync has IDs to work with
-    # (mirrors main.add_artist).
+    # (mirrors main.add_artist). Strip the Discogs "(2)" disambiguation
+    # suffix for the lookup — MB/Deezer don't know about it and would miss —
+    # while the original name is still what we persist below.
+    resolve_name = strip_disambiguation(name)
     mb_id = None
     deezer_id = None
     try:
-        mb_id = sources.musicbrainz.resolve_artist(name)
+        mb_id = sources.musicbrainz.resolve_artist(resolve_name)
     except Exception:
-        log.exception("MB resolve_artist failed for %s", name)
+        log.exception("MB resolve_artist failed for %s", resolve_name)
     try:
-        deezer_id = sources.deezer.resolve_artist(name)
+        deezer_id = sources.deezer.resolve_artist(resolve_name)
     except Exception:
-        log.exception("Deezer resolve_artist failed for %s", name)
+        log.exception("Deezer resolve_artist failed for %s", resolve_name)
 
     artist_id, created = db.add_artist(
         source="discogs",

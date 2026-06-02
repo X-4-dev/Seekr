@@ -30,6 +30,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import spotify_jobs
 from db import Database
+from matching import strip_disambiguation
 from sources.spotify import parse_playlist_arg
 from web import router as web_router
 from webauth import auth_outcome
@@ -314,6 +315,25 @@ def health():
 # ---------------------------------------------------------------------------
 
 
+# The DB stores the disambiguated artist name (e.g. "Dubstar (2)") so the
+# library can tell same-named artists apart, but the JSON API strips the
+# Discogs disambiguation suffix on the way out: consumers search external
+# services by this name, where the bare "(2)" causes misses. The web UI
+# (web.py) intentionally keeps the suffix for human disambiguation.
+def _clean_artist(artist: dict) -> dict:
+    """Strip the disambiguation suffix from an artist row's ``name``."""
+    if artist.get("name"):
+        artist["name"] = strip_disambiguation(artist["name"])
+    return artist
+
+
+def _clean_album(album: dict) -> dict:
+    """Strip the disambiguation suffix from an album row's ``artistName``."""
+    if album.get("artistName"):
+        album["artistName"] = strip_disambiguation(album["artistName"])
+    return album
+
+
 def _parse_genre_ids(genres: Optional[str]) -> Optional[list[int]]:
     """Parse a comma-separated `genres` query param into a list of genre ids.
 
@@ -345,7 +365,7 @@ def list_artists(
         "least one album tagged with ANY of them (OR).",
     ),
 ):
-    return db.get_artists(q=q, genre_ids=_parse_genre_ids(genres))
+    return [_clean_artist(a) for a in db.get_artists(q=q, genre_ids=_parse_genre_ids(genres))]
 
 
 @app.get("/genres")
@@ -392,7 +412,7 @@ def get_artist(artist_id: int):
     if not artist:
         raise HTTPException(404, "Artist not found")
     artist["genres"] = db.get_genres_for_artist(artist_id)
-    return artist
+    return _clean_artist(artist)
 
 
 @app.post("/artists")
@@ -423,16 +443,20 @@ def add_artist(body: ArtistAddRequest):
     mb_id = body.mb_id
     deezer_id = body.deezer_id
 
+    # Resolve by the de-disambiguated name: the stored name keeps the Discogs
+    # "(2)" suffix, but MB/Deezer don't know about it, so searching with it
+    # misses. The original name is still what we persist below.
+    resolve_name = strip_disambiguation(body.name)
     if body.source != "musicbrainz" and mb_id is None:
         try:
-            mb_id = sources.musicbrainz.resolve_artist(body.name)
+            mb_id = sources.musicbrainz.resolve_artist(resolve_name)
         except Exception:
-            log.exception("MB resolve_artist failed for %s", body.name)
+            log.exception("MB resolve_artist failed for %s", resolve_name)
     if body.source != "deezer" and deezer_id is None:
         try:
-            deezer_id = sources.deezer.resolve_artist(body.name)
+            deezer_id = sources.deezer.resolve_artist(resolve_name)
         except Exception:
-            log.exception("Deezer resolve_artist failed for %s", body.name)
+            log.exception("Deezer resolve_artist failed for %s", resolve_name)
     # Discogs resolution by name is the *current* behaviour of the
     # importer; if the caller is anchoring on a non-Discogs source and
     # didn't already cross-resolve, we don't try a name search here.
@@ -723,7 +747,7 @@ def lookup_deezer_album(album_id: int):
 def missing_albums(artist_id: int):
     if not db.get_artist(artist_id):
         raise HTTPException(404, "Artist not found")
-    return db.get_missing_albums(artist_id)
+    return [_clean_album(a) for a in db.get_missing_albums(artist_id)]
 
 
 @app.get("/artists/{artist_id}/albums")
@@ -810,12 +834,12 @@ def fetch_album_tracks(album_id: int):
 
 @app.get("/wanted")
 def get_wanted():
-    return db.get_all_wanted_missing()
+    return [_clean_album(a) for a in db.get_all_wanted_missing()]
 
 
 @app.get("/wanted/artists")
 def get_wanted_artists():
-    return db.get_wanted_artists()
+    return [_clean_artist(a) for a in db.get_wanted_artists()]
 
 
 # ---------------------------------------------------------------------------

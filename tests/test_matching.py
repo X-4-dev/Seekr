@@ -7,7 +7,45 @@ from __future__ import annotations
 
 import unittest
 
-from matching import YEAR_DIR_RE, find_matching_album, normalize_title
+from matching import (
+    YEAR_DIR_RE,
+    find_matching_album,
+    normalize_title,
+    strip_disambiguation,
+)
+
+
+class StripDisambiguationTest(unittest.TestCase):
+    def test_strips_trailing_number(self):
+        self.assertEqual(strip_disambiguation("Dubstar (2)"), "Dubstar")
+        self.assertEqual(strip_disambiguation("Nirvana (3)"), "Nirvana")
+
+    def test_strips_multi_digit(self):
+        self.assertEqual(strip_disambiguation("Genesis (12)"), "Genesis")
+
+    def test_leaves_plain_name_untouched(self):
+        self.assertEqual(strip_disambiguation("Radiohead"), "Radiohead")
+
+    def test_keeps_non_disambiguation_parentheses(self):
+        # Only a trailing parenthesized integer is a Discogs disambiguator;
+        # real names with parentheses (or non-numeric ones) are preserved.
+        self.assertEqual(
+            strip_disambiguation("Godspeed You! Black Emperor"),
+            "Godspeed You! Black Emperor",
+        )
+        self.assertEqual(strip_disambiguation("Sunn O)))"), "Sunn O)))")
+        self.assertEqual(
+            strip_disambiguation("Therapy? (UK)"), "Therapy? (UK)"
+        )
+
+    def test_only_trailing_suffix_removed(self):
+        # A parenthesized number mid-name is part of the title, not a suffix.
+        self.assertEqual(
+            strip_disambiguation("blink (182) live"), "blink (182) live"
+        )
+
+    def test_handles_empty(self):
+        self.assertEqual(strip_disambiguation(""), "")
 
 
 class NormalizeTitleTest(unittest.TestCase):
