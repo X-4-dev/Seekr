@@ -68,6 +68,13 @@ folder_cache = {}
 broken_user = []
 user_load = {}
 user_rejection_count = {}
+# Locks guarding shared mutable state when the search/match phases run in
+# parallel (search_workers > 1). folder_cache_lock guards folder_cache and
+# broken_user; enqueue_lock guards the user_load candidate selection + load
+# reservation so concurrent albums don't all pile onto the same peer. Both are
+# held only around in-memory dict ops, never around slskd network calls.
+folder_cache_lock = threading.Lock()
+enqueue_lock = threading.Lock()
 rejected_users_path = None
 folder_cache_path = None
 grab_list_file_path = None
@@ -318,15 +325,21 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
     Does the actual match checking on a single disk/album.
     """
     logger.debug(f"Current broken users {broken_user}")
-    if username in broken_user:
-        return False, {}, ""
+    with folder_cache_lock:
+        if username in broken_user:
+            return False, {}, ""
     for file_dir in file_dirs:
-        if username not in folder_cache:
-            logger.debug(f"Add user to cache: {username}")
-            folder_cache[username] = {}
-        if file_dir not in folder_cache[username]:
+        with folder_cache_lock:
+            cached = folder_cache.get(username, {}).get(file_dir)
+        if cached is not None:
+            logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
+            directory = copy.deepcopy(cached)
+        else:
             logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
             version_check = is_slskd_version_supported()
+            # Network fetch is intentionally performed without the lock held. Two
+            # threads can race to fetch the same (user, dir) — harmless, the second
+            # write just overwrites with equivalent data.
             try:
                 if version_check:
                     directory = slskd.users.directory(username=username, directory=file_dir)[0]
@@ -344,13 +357,15 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
                 continue
             except Exception:
                 logger.exception(f'Error getting directory from user: "{username}"')
-                broken_user.append(username)
+                with folder_cache_lock:
+                    if username not in broken_user:
+                        broken_user.append(username)
                 logger.debug(f"Updated broken users {broken_user}")
                 return False, {}, ""
-            folder_cache[username][file_dir] = copy.deepcopy(directory)
-        else:
-            logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
-            directory = copy.deepcopy(folder_cache[username][file_dir])
+            with folder_cache_lock:
+                # setdefault avoids a lost-update race where one thread resets
+                # folder_cache[username] to {} after another has stored a dir.
+                folder_cache.setdefault(username, {})[file_dir] = copy.deepcopy(directory)
         track_num = len(tracks)
         tracks_info = album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
@@ -528,6 +543,18 @@ def search_for_album(album):
     return True
 
 
+def _release_reservations(usernames):
+    """
+    Release user_load slots that were reserved during candidate selection but
+    whose enqueue ultimately failed (or whose multi-disk album was rolled back).
+    """
+    if not usernames:
+        return
+    with enqueue_lock:
+        for username in usernames:
+            user_load[username] = max(0, user_load.get(username, 0) - 1)
+
+
 def try_enqueue(album, all_tracks, results, allowed_filetype):
     """
     Single album match and enqueue.
@@ -551,35 +578,45 @@ def try_enqueue(album, all_tracks, results, allowed_filetype):
     if not candidates:
         logger.debug(f"No candidates found for {artist_name} - {album_title}")
         return False, None
-    # Sort candidates by: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
-    candidates.sort(key=lambda c: (
-        user_load.get(c[0], 0),
-        not results[c[0]].get("hasFreeUploadSlot", False),
-        -results[c[0]].get("uploadSpeed", 0),
-        c[0],
-    ))
-    logger.info(
-        f"Found {len(candidates)} candidate(s), selecting least-loaded: "
-        f"{candidates[0][0]} (load {user_load.get(candidates[0][0], 0)}, "
-        f"speed {results[candidates[0][0]].get('uploadSpeed', 0)}, "
-        f"free slot {results[candidates[0][0]].get('hasFreeUploadSlot', False)})"
-    )
-    for username, directory, file_dir in candidates:
+    logger.info(f"Found {len(candidates)} candidate(s) for {artist_name} - {album_title}")
+    # Try candidates least-loaded first. The sort (which reads user_load) and the
+    # load reservation (incrementing user_load) run together under enqueue_lock so
+    # concurrent albums don't all select the same peer. The slow enqueue itself
+    # runs outside the lock; a failed enqueue releases the reservation and the
+    # next-best candidate is tried.
+    # Sort key: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
+    remaining = list(candidates)
+    while remaining:
+        with enqueue_lock:
+            remaining.sort(key=lambda c: (
+                user_load.get(c[0], 0),
+                not results[c[0]].get("hasFreeUploadSlot", False),
+                -results[c[0]].get("uploadSpeed", 0),
+                c[0],
+            ))
+            username, directory, file_dir = remaining.pop(0)
+            user_load[username] = user_load.get(username, 0) + 1
+        logger.info(
+            f"Selecting least-loaded candidate: {username} (load now {user_load[username]}, "
+            f"speed {results[username].get('uploadSpeed', 0)}, "
+            f"free slot {results[username].get('hasFreeUploadSlot', False)})"
+        )
         directory = download_filter(allowed_filetype, directory)
         for i in range(len(directory["files"])):
             directory["files"][i]["filename"] = file_dir + "\\" + directory["files"][i]["filename"]
         try:
             downloads = slskd_do_enqueue(username=username, files=directory["files"], file_dir=file_dir)
             if downloads is not None and len(downloads) > 0:
-                user_load[username] = user_load.get(username, 0) + 1
                 logger.info(f"Assigned to user: {username} (load now {user_load[username]})")
                 return True, downloads
             else:
+                _release_reservations([username])
                 logger.info(
                     f"Failed to enqueue download to slskd for "
                     f"{artist_name} - {album_title} from {username}, trying next candidate..."
                 )
         except Exception as e:
+            _release_reservations([username])
             logger.warning(f"Exception enqueueing tracks: {e}")
             logger.info(
                 f"Exception enqueueing download to slskd for "
@@ -607,6 +644,9 @@ def try_multi_enqueue(album, results, allowed_filetype):
         }
         split_release.append(disk)
     total = len(split_release)
+    # Users reserved (user_load incremented) during assignment. Released if the
+    # album fails to enqueue fully so a rolled-back album doesn't inflate load.
+    reserved_users = []
     for disk in split_release:
         disk_candidates = []
         for username in results:
@@ -620,28 +660,28 @@ def try_multi_enqueue(album, results, allowed_filetype):
             if found:
                 disk_candidates.append((username, directory, file_dir))
         if not disk_candidates:
+            _release_reservations(reserved_users)
             return False, None
-        disk_candidates.sort(key=lambda c: (
-            user_load.get(c[0], 0),
-            not results[c[0]].get("hasFreeUploadSlot", False),
-            -results[c[0]].get("uploadSpeed", 0),
-            c[0],
-        ))
+        # Sort + reserve under the lock so concurrent albums don't all pick the
+        # same least-loaded peer for their disks.
+        with enqueue_lock:
+            disk_candidates.sort(key=lambda c: (
+                user_load.get(c[0], 0),
+                not results[c[0]].get("hasFreeUploadSlot", False),
+                -results[c[0]].get("uploadSpeed", 0),
+                c[0],
+            ))
+            username, directory, file_dir = disk_candidates[0]
+            user_load[username] = user_load.get(username, 0) + 1
+            reserved_users.append(username)
+        directory = download_filter(allowed_filetype, directory)
+        disk["source"] = (username, directory, file_dir)
         logger.info(
             f"Disk {disk['disk_no']}: {len(disk_candidates)} candidate(s), "
-            f"selecting least-loaded: {disk_candidates[0][0]} (load {user_load.get(disk_candidates[0][0], 0)}, "
-            f"speed {results[disk_candidates[0][0]].get('uploadSpeed', 0)}, "
-            f"free slot {results[disk_candidates[0][0]].get('hasFreeUploadSlot', False)})"
+            f"assigned to least-loaded user: {username} (load now {user_load[username]}, "
+            f"speed {results[username].get('uploadSpeed', 0)}, "
+            f"free slot {results[username].get('hasFreeUploadSlot', False)})"
         )
-        assigned = False
-        for username, directory, file_dir in disk_candidates:
-            directory = download_filter(allowed_filetype, directory)
-            disk["source"] = (username, directory, file_dir)
-            assigned = True
-            logger.info(f"Disk {disk['disk_no']} assigned to user: {username} (load {user_load.get(username, 0)})")
-            break
-        if not assigned:
-            return False, None
     # All disks have a source — enqueue them
     all_downloads = []
     enqueued = 0
@@ -656,7 +696,6 @@ def try_multi_enqueue(album, results, allowed_filetype):
                     file["disk_no"] = disk["disk_no"]
                     file["disk_count"] = disk["disk_count"]
                 all_downloads.extend(downloads)
-                user_load[username] = user_load.get(username, 0) + 1
                 enqueued += 1
             else:
                 logger.info(
@@ -665,6 +704,7 @@ def try_multi_enqueue(album, results, allowed_filetype):
                 )
                 if len(all_downloads) > 0:
                     cancel_and_delete(all_downloads)
+                _release_reservations(reserved_users)
                 return False, None
         except Exception:
             logger.exception("Exception enqueueing tracks")
@@ -674,12 +714,14 @@ def try_multi_enqueue(album, results, allowed_filetype):
             )
             if len(all_downloads) > 0:
                 cancel_and_delete(all_downloads)
+            _release_reservations(reserved_users)
             return False, None
     if enqueued == total:
         return True, all_downloads
     else:
         if len(all_downloads) > 0:
             cancel_and_delete(all_downloads)
+        _release_reservations(reserved_users)
         return False, None
 
 
@@ -731,9 +773,7 @@ def search_and_queue(albums):
         return grab_list, failed_search, failed_grab
 
     # Parallel search phase. search_for_album only writes its own per-album_id key
-    # in search_cache, so concurrent searches don't contend on shared state. The
-    # match/enqueue phase below stays sequential so user_load balancing and
-    # folder_cache fetches remain correct and race-free.
+    # in search_cache, so concurrent searches don't contend on shared state.
     logger.info(f"Running searches with {search_workers} parallel workers")
     search_succeeded = {}
     with ThreadPoolExecutor(max_workers=search_workers) as executor:
@@ -750,13 +790,33 @@ def search_and_queue(albums):
                 )
                 search_succeeded[album["id"]] = False
 
-    # Sequential match + enqueue phase, in original album order.
+    # Match + enqueue phase, also run concurrently. find_download performs the
+    # (cached) folder fetches and the enqueue; shared state is guarded by
+    # folder_cache_lock (folder_cache/broken_user) and enqueue_lock (user_load
+    # selection + reservation). grab_list is written per-album_id by the workers
+    # (distinct keys, GIL-safe) and isn't read here until every match finishes.
     for album in albums:
-        if search_succeeded.get(album["id"], False):
-            if not find_download(album, grab_list):
-                failed_grab.append(album)
-        else:
+        if not search_succeeded.get(album["id"], False):
             failed_search.append(album)
+    matchable = [album for album in albums if search_succeeded.get(album["id"], False)]
+
+    def match_worker(album):
+        try:
+            return album, find_download(album, grab_list)
+        except Exception:
+            # A crashed match/enqueue thread must not abort the batch; record it
+            # as a failed grab and continue.
+            logger.exception(
+                f"Match/enqueue thread crashed for {album['artistName']} - {album['title']}"
+            )
+            return album, False
+
+    with ThreadPoolExecutor(max_workers=search_workers) as executor:
+        # executor.map yields in the main thread, so failed_grab is appended here
+        # only — never concurrently from workers.
+        for album, found in executor.map(match_worker, matchable):
+            if not found:
+                failed_grab.append(album)
     return grab_list, failed_search, failed_grab
 
 
