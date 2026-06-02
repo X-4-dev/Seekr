@@ -16,6 +16,47 @@ import slskd_api
 import requests
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+
+class _SlskdClientProxy:
+    """
+    Thread-aware proxy around slskd_api.SlskdClient.
+
+    slskd_api builds one SlskdClient on a single requests.Session and shares it
+    across every sub-API. requests.Session is not thread-safe, so when the search
+    and match phases run in parallel (search_workers > 1) we must not let multiple
+    worker threads hammer one shared Session. This proxy lazily creates a separate
+    SlskdClient — and therefore a separate Session/connection pool — per thread,
+    forwarding all attribute access (slskd.searches, slskd.users, ...) to the
+    calling thread's own client. Construction is cheap (no network call when an
+    API key is used), so the per-thread cost is just an extra Session.
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+        self._kwargs = None
+
+    def configure(self, **kwargs):
+        """Store the connection settings and drop any previously built clients."""
+        self._kwargs = kwargs
+        self._local = threading.local()
+
+    def _client(self):
+        client = getattr(self._local, "client", None)
+        if client is None:
+            if self._kwargs is None:
+                raise RuntimeError("slskd client used before initialize_api_clients()")
+            client = slskd_api.SlskdClient(**self._kwargs)
+            self._local.client = client
+        return client
+
+    def __getattr__(self, name):
+        # Only reached for names not set on the proxy itself (e.g. "searches"),
+        # so this forwards real API access to the per-thread client without
+        # shadowing configure()/_client()/_local/_kwargs.
+        return getattr(self._client(), name)
+
+
 class EnvInterpolation(configparser.ExtendedInterpolation):
     """
     Interpolation which expands environment variables in values.
@@ -32,7 +73,9 @@ DEFAULT_LOGGING_CONF = {
     "datefmt": "%Y-%m-%dT%H:%M:%S%z",
 }
 # === API Clients & Logging ===
-slskd = None
+# Thread-local proxy: each thread gets its own SlskdClient/Session so parallel
+# search and match workers don't share a non-thread-safe requests.Session.
+slskd = _SlskdClientProxy()
 config = None
 logger = logging.getLogger("soularr")
 # === Configuration Constants ===
@@ -497,21 +540,38 @@ def search_for_album(album):
     except Exception:
         logger.exception(f"Failed to perform search via SLSKD: {query}")
         return False
-    # Add timeout here to increase reliability with Slskd. Sometimes it doesn't update search status fast enough.
-    time.sleep(5)
-    start_time = time.time()
+    # Short settle before the first poll — slskd sometimes doesn't register the
+    # search immediately after creation.
+    time.sleep(2)
+    search_timeout_ms = config.getint("Search Settings", "search_timeout", fallback=5000)
+    # Wait for slskd to actually finish the search. A search progresses through
+    # "Requested" -> "InProgress" -> "Completed, <reason>". We must poll until the
+    # state contains "Completed" rather than just "not InProgress": when several
+    # searches run in parallel, slskd's bounded search scheduler leaves the extras
+    # queued in "Requested" before they start. Treating "Requested" as finished
+    # would read responses before any were gathered and report 0 results.
+    # The deadline includes slskd's own searchTimeout plus a grace period so time
+    # spent queued in "Requested" doesn't cut the in-progress window short.
+    poll_deadline = time.time() + (search_timeout_ms / 1000) + 30
     while True:
-        if slskd.searches.state(search["id"], False)["state"] != "InProgress":
+        try:
+            state = slskd.searches.state(search["id"], False)["state"]
+        except Exception:
+            # A transient read failure (e.g. search not registered yet) shouldn't
+            # end the wait — keep polling until the deadline.
+            logger.debug(f"Failed to read search state for {query}; retrying", exc_info=True)
+            state = "InProgress"
+        if "Completed" in state:
             break
-        time.sleep(1)
-        if (time.time() - start_time) > config.getint("Search Settings", "search_timeout", fallback=5000) / 1000:
-            logger.error("Failed to perform search via SLSKD due to timeout on search results.")
+        if time.time() > poll_deadline:
+            logger.error(f"Search did not complete within the timeout window (last state: {state}): {query}")
             if delete_searches:
                 try:
                     slskd.searches.delete(search["id"])
                 except Exception:
                     logger.warning(f"Failed to delete timed-out search {search['id']} from SLSKD", exc_info=True)
             return False
+        time.sleep(1)
     search_results = slskd.searches.search_responses(search["id"])
     logger.info(f"Search returned {len(search_results)} results")
     if delete_searches:
@@ -1671,9 +1731,8 @@ def initialize_runtime_state(cfg):
 
 
 def initialize_api_clients():
-    """Instantiate and assign the global SLSKD API client object."""
-    global slskd
-    slskd = slskd_api.SlskdClient(host=slskd_host_url, api_key=slskd_api_key, url_base=slskd_url_base)
+    """Configure the thread-local SLSKD client proxy with the connection settings."""
+    slskd.configure(host=slskd_host_url, api_key=slskd_api_key, url_base=slskd_url_base)
 
 
 def resume_in_progress_downloads():
