@@ -21,8 +21,15 @@
              title="Select all wanted releases for this artist">
         <input type="checkbox" class="select-all-group">
       </label>
-      <a class="wanted-group__artist" href="/ui/artists/{{ albums[0].artistId }}">{{ artist_name }}</a>
+      {# Clicking the artist name collapses/expands its release list, the same
+         way the per-album "tracks" button toggles its panel. #}
+      <button type="button" class="wanted-group__toggle" aria-expanded="true"
+              title="Show or hide this artist's wanted releases">
+        <span class="wanted-group__caret" aria-hidden="true"></span>
+        <span class="wanted-group__artist">{{ artist_name }}</span>
+      </button>
       <span class="muted count">({{ albums|length }})</span>
+      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
     </h2>
     <ul>
       {% for al in albums %}

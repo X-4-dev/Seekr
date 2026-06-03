@@ -29,6 +29,17 @@
       if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
     }
 
+    // Collapse/expand an artist's release list. Mirrors the per-album
+    // "tracks" toggle: a second click hides what the first revealed.
+    document.addEventListener("click", function (e) {
+      var btn = e.target.closest(".wanted-group__toggle");
+      if (!btn) return;
+      var section = btn.closest(".wanted-group");
+      if (!section) return;
+      var collapsed = section.classList.toggle("collapsed");
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    });
+
     document.addEventListener("change", function (e) {
       var t = e.target;
       if (t.id === "select-all-wanted") {

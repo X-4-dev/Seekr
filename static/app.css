@@ -1005,11 +1005,42 @@ a.genre-chip { text-decoration: none; }
    with the album checkboxes below it. */
 .wanted-group__check { min-height: auto; }
 .wanted-group h2 .count { font-family: var(--mono); font-size: 0.78rem; font-weight: 400; }
-/* The artist heading links through to its detail page — reads as a heading,
-   warms to gold on hover to signal it's clickable. */
-.wanted-group__artist { color: var(--fg); transition: color 0.15s; }
-.wanted-group__artist:hover { color: var(--gold-2); }
+/* The artist heading is a collapse toggle — clicking it shows/hides the
+   release list. Reads as a heading, warms to gold on hover to signal it's
+   clickable, with a caret that rotates to point at the open/closed state. */
+.wanted-group__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  color: var(--fg);
+  transition: color 0.15s;
+}
+.wanted-group__toggle:hover { color: var(--gold-2); }
+.wanted-group__caret {
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  display: inline-block;
+  padding: 2.5px;
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+.wanted-group.collapsed .wanted-group__caret { transform: rotate(-45deg); }
+.wanted-group__artist { color: inherit; }
+/* A separate link through to the artist's detail page, set apart from the
+   toggle so it doesn't get swept up in the collapse click. */
+.wanted-group__link {
+  font-size: 0.78rem;
+  color: var(--muted);
+  transition: color 0.15s;
+}
+.wanted-group__link:hover { color: var(--gold-2); }
 .wanted-group ul { margin: 0; padding-left: 0; list-style: none; }
+.wanted-group.collapsed ul { display: none; }
 /* Checkbox in its own column, the album line in the other — the tracks
    button rides the far right (margin-left:auto) so it's cleanly separated
    from the checkbox rather than crowding it. */
