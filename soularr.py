@@ -118,6 +118,10 @@ user_rejection_count = {}
 # held only around in-memory dict ops, never around slskd network calls.
 folder_cache_lock = threading.Lock()
 enqueue_lock = threading.Lock()
+# Guards the immediate search-failure handling (denylist read/increment/save,
+# failure_list.txt append, and the discogsr wanted DELETE) so concurrent search
+# workers don't corrupt the denylist file or interleave failure-list writes.
+search_failure_lock = threading.Lock()
 rejected_users_path = None
 folder_cache_path = None
 grab_list_file_path = None
@@ -868,6 +872,9 @@ def search_and_queue(albums):
                 if not find_download(album, grab_list):
                     failed_grab.append(album)
             else:
+                # Account for (and possibly remove) the album right away so a
+                # restart mid-cycle won't re-search it.
+                handle_search_failure(album)
                 failed_search.append(album)
         return grab_list, failed_search, failed_grab
 
@@ -885,6 +892,9 @@ def search_and_queue(albums):
     def process_album(album):
         try:
             if not search_for_album(album):
+                # Account for (and possibly remove) the album right away so a
+                # restart mid-cycle won't re-search it. Thread-safe.
+                handle_search_failure(album)
                 return "failed_search", album
             if find_download(album, grab_list):
                 return "queued", album
@@ -1273,8 +1283,10 @@ def grab_most_wanted(albums):
     When all completed, files are staged in slskd_download_dir for an external
     importer (e.g. beets) to pick up.
     Successful albums are deleted from discogsr's wanted list at staging time.
-    Failed albums are deleted from discogsr only when remove_wanted_on_failure
-    is set AND (denylist disabled OR the album has hit max_search_failures).
+    Search failures are accounted for and removed immediately (see
+    handle_search_failure) so a mid-cycle restart won't re-search them. Download
+    failures are deleted from discogsr here only when remove_wanted_on_failure is
+    set AND (denylist disabled OR the album has hit max_search_failures).
     """
     grab_list, failed_search, failed_grab = search_and_queue(albums)
     log_grab_summary(grab_list, failed_grab)
@@ -1282,12 +1294,57 @@ def grab_most_wanted(albums):
     monitor_downloads(grab_list, failed_grab)
     failed_grab = deduplicate_failed_grab(failed_grab)
     log_failures(failed_search, failed_grab)
-    all_failed = failed_search + failed_grab
+    # Search failures were already handled (denylist + wanted removal) the instant
+    # they happened in search_and_queue, so only download failures remain to
+    # process here. grab_list successes are still cleared from the denylist.
     if enable_search_denylist:
-        update_denylist_from_results(all_failed, grab_list)
-    if remove_wanted_on_failure and len(all_failed) > 0:
-        purge_failed_from_wanted(all_failed)
+        update_denylist_from_results(failed_grab, grab_list)
+    if remove_wanted_on_failure and len(failed_grab) > 0:
+        purge_failed_from_wanted(failed_grab)
     return len(failed_search) + len(failed_grab)
+
+
+def reset_failure_list():
+    """
+    Truncates failure_list.txt at the start of a process run so it reflects only
+    the current invocation. Both handle_search_failure (during the search phase)
+    and purge_failed_from_wanted (for download failures) append to it as failures
+    occur, so it must be cleared up front rather than overwritten at the end.
+    """
+    try:
+        open(failure_file_path, "w").close()
+    except IOError as ex:
+        logger.warning(f"Could not reset failure list at {failure_file_path}: {ex}")
+
+
+def handle_search_failure(album):
+    """
+    Accounts for a failed search the instant it happens instead of deferring to
+    the end-of-run purge. This makes a mid-cycle stop/start safe: an album we've
+    already given up on this run won't be fetched and re-searched again.
+
+    Increments the album's denylist failure count immediately and removes it from
+    discogsr's wanted list right away — but only once it has reached
+    max_search_failures (or whenever the denylist is disabled), so a single
+    transient failure still won't permanently drop an album when the denylist is
+    on. Thread-safe; safe to call from parallel search workers.
+    """
+    with search_failure_lock:
+        should_delete = remove_wanted_on_failure
+        if enable_search_denylist:
+            denylist = load_search_denylist(denylist_file_path)
+            update_search_denylist(denylist, album["id"], False)
+            save_search_denylist(denylist_file_path, denylist)
+            if should_delete:
+                should_delete = is_search_denylisted(denylist, album["id"], max_search_failures)
+            else:
+                logger.info(
+                    f"Search failed for album {album['id']}; left in discogsr wanted list "
+                    f"(remove_wanted_on_failure is off)"
+                )
+        if should_delete and delete_from_wanted(album["id"]):
+            with open(failure_file_path, "a") as f:
+                f.write(f"{album['artistName']} - {album['title']}\n")
 
 
 def purge_failed_from_wanted(all_failed):
@@ -1317,7 +1374,9 @@ def purge_failed_from_wanted(all_failed):
         if delete_from_wanted(album["id"]):
             deleted.append(album)
     if deleted:
-        with open(failure_file_path, "w") as f:
+        # Append: the failure list is reset once per run (reset_failure_list) and
+        # search failures may already have written entries earlier in the cycle.
+        with open(failure_file_path, "a") as f:
             for album in deleted:
                 f.write(f"{album['artistName']} - {album['title']}\n")
         logger.info(f"Removed {len(deleted)} failed album(s) from discogsr wanted list; record written to {failure_file_path}")
@@ -1841,6 +1900,10 @@ def main():
         initialize_api_clients()
 
         try:
+            # Clear last run's failure record up front: failures are now appended
+            # as they happen (search failures immediately, download failures at the
+            # end), covering both the resume and the new cycle in one invocation.
+            reset_failure_list()
             resume_in_progress_downloads()
             wanted_records = collect_wanted_records()
             if len(wanted_records) > 0:

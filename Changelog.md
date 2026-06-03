@@ -314,6 +314,50 @@ The following patterns are stripped unconditionally before any other filtering, 
 
 ---
 
+### Performance: Parallel album processing
+
+**Original:** `search_and_queue` processed wanted albums strictly one at a time — for each album it ran the search, waited for SLSKD to finish it, matched results, and enqueued downloads before moving to the next. Each album's search is almost entirely I/O *waiting* (a search round-trip, a settle delay, a poll loop up to `search_timeout`, then an enqueue-verification wait), so large wanted lists spent most of their wall-clock time idle even though the CPU work is trivial.
+
+**Changed:** Album processing can now run across a pool of worker threads, controlled by a new `search_workers` config key (default `1` = original sequential behaviour, byte-for-byte). With `search_workers > 1`, a `ThreadPoolExecutor` runs the full search → match → enqueue pipeline per album concurrently (`process_album`), so downloads start as soon as an album matches rather than after every search finishes. A crashed worker is recorded and the batch continues.
+
+Supporting thread-safety work:
+
+- **Per-thread SLSKD client.** `slskd` is now a `_SlskdClientProxy` backed by `threading.local()`, so each worker thread gets its own `SlskdClient` / `requests.Session` instead of sharing one non-thread-safe session. Clients are constructed lazily per thread and reused within it.
+- **Locks around shared state.** `folder_cache_lock` guards `folder_cache` and `broken_user`; `enqueue_lock` guards the `user_load` candidate-selection and load *reservation* so concurrent albums don't all pile onto the same peer; `search_failure_lock` guards the immediate search-failure handling. Locks are held only around in-memory ops, never around SLSKD network calls.
+- **Load-balancing reservation pattern.** Under concurrency, a candidate user's `user_load` is incremented while still holding `enqueue_lock` (reserved) before the enqueue is attempted, and released on failure, so parallel albums see each other's in-flight choices and spread across peers.
+
+**New config key:** `search_workers`
+
+---
+
+### Bug: Parallel searches not waiting for SLSKD completion
+
+**Original (under the new parallel path):** SLSKD only runs a couple of network searches at once and parks the rest in a `Queued` state until a slot frees up. The completion check treated any state other than `InProgress` (and later, anything that wasn't `Requested`/`InProgress`) as finished, so queued searches were read immediately as "0 results." With `delete_searches` on, the still-queued search was then deleted before it ever ran — cascading into whole batches of albums being skipped.
+
+**Changed:** A search is now considered complete only when its state contains `Completed` (Soulseek.NET always reports terminal states as `Completed, <reason>`). `Queued`, `Requested`, and `InProgress` all mean "keep polling." The per-search timeout (`search_timeout` + grace) is only counted down once the search is actually `InProgress`; while it sits `Queued` behind the concurrency limit the deadline is deferred, with a separate long hard-deadline as a last-resort guard against a permanently stuck search. This lets `search_workers` be raised above SLSKD's concurrent-search limit safely.
+
+---
+
+### Bug: Enqueued downloads not surfacing under concurrency
+
+**Original:** After enqueueing, `slskd_do_enqueue` waited a single fixed `time.sleep(5)` then read `get_downloads`. Under parallel load SLSKD is slower to surface newly enqueued transfers, so the read often happened before the files appeared — matches were found and enqueued but treated as failed, and not tracked for monitoring.
+
+**Changed:** The fixed sleep is replaced with a polling loop that re-checks `get_downloads` every couple of seconds (up to a deadline) until the enqueued files appear in the target directory, tolerating transient read failures. Only then are the files tracked; if they never appear it's treated as a failed enqueue.
+
+---
+
+### Behaviour: Failed searches removed from discogsr immediately
+
+**Original:** Albums that failed to find a search match were collected into `failed_search` and only acted on at the very end of `grab_most_wanted` — after the entire search phase *and* the full download-monitoring phase had finished. If Soularr was stopped or restarted before that point (a long monitoring phase, a crash, a container restart), the unfindable albums were still in discogsr's wanted list and got fetched and re-searched from scratch on the next run.
+
+**Changed:** Search failures are now accounted for the instant they occur, inside `search_and_queue` (both the sequential and parallel paths), via the new `handle_search_failure`. It increments the album's denylist failure count and removes it from discogsr's wanted list right away — but only once it has reached `max_search_failures` (or whenever `enable_search_denylist` is off), so the retry semantics are unchanged; a single transient failure still won't permanently drop an album. With the denylist on but `remove_wanted_on_failure` off, the failure is still counted and the album is left in the wanted list. The work is guarded by a new `search_failure_lock` so concurrent search workers can't corrupt the denylist JSON or interleave failure-list writes.
+
+The end-of-run handling in `grab_most_wanted` now processes only download failures (`failed_grab`) through `update_denylist_from_results` / `purge_failed_from_wanted`, since search failures have already been handled — avoiding a double increment. `grab_list` successes are still cleared from the denylist as before.
+
+**`failure_list.txt`:** writes are now **append** rather than overwrite. The file is reset once per process run by the new `reset_failure_list()` (called in `main()` before the resume step), so it reflects all failures from the whole invocation — resumed downloads plus the new cycle. A run that produces no failures now leaves the file empty rather than retaining the previous run's contents.
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `resume_in_progress_downloads`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results`.
@@ -401,6 +445,11 @@ max_search_failures = 3
 # added to ignored_users and written to rejected_users.txt. Every rejection
 # counts immediately — there is no per-album retry buffer.
 max_user_rejections = 3
+
+# NEW: Number of albums to process in parallel (search + match + enqueue).
+# 1 = original sequential behaviour. Modest values (3-5) speed up large wanted
+# lists; very high values may hurt Soulseek search quality or hit rate limits.
+search_workers = 1
 
 allowed_filetypes = flac,mp3
 # Supports quality attributes: e.g. flac, mp3, mp3 320, flac 24/96
