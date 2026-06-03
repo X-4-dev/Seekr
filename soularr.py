@@ -569,17 +569,21 @@ def search_for_album(album):
     time.sleep(2)
     search_timeout_ms = config.getint("Search Settings", "search_timeout", fallback=5000)
     # Wait for slskd to actually finish the search. A search progresses through
-    # "Requested" -> "InProgress" -> a terminal state (normally "Completed,
-    # <reason>"). The original code broke on any state != "InProgress", which also
-    # fired on the initial "Requested" state — fine when searches start within the
-    # settle window, but under parallel load slskd's bounded scheduler leaves the
-    # extras queued in "Requested", so they were read before any results arrived
-    # (0 results). We keep waiting while the search is still queued ("Requested")
-    # or running ("InProgress"), and break on anything else. This deliberately does
-    # NOT key off the literal "Completed" string, so it can't hang if slskd reports
-    # a terminal state without that word. The deadline includes slskd's own
-    # searchTimeout plus a grace period to absorb time spent queued.
-    poll_deadline = time.time() + (search_timeout_ms / 1000) + 30
+    # "Requested"/"Queued" -> "InProgress" -> a terminal state, which Soulseek.NET
+    # always reports as "Completed, <reason>" (TimedOut, Errored, Cancelled,
+    # ResponseLimitReached, FileLimitReached). slskd only runs a couple of network
+    # searches at once; anything beyond that limit sits in the "Queued" state until
+    # a slot frees up. The only safe terminal signal is "Completed" in the state —
+    # so we keep polling on everything else (Queued/Requested/InProgress).
+    #
+    # Two deadlines: `poll_deadline` enforces slskd's own searchTimeout (plus grace)
+    # but only once the search is actually active — while it's still queued behind
+    # the concurrency limit we keep pushing it forward, since that wait isn't the
+    # search timing out. `hard_deadline` is a last-resort cap so a permanently stuck
+    # search can't pin a worker forever.
+    grace_seconds = (search_timeout_ms / 1000) + 30
+    poll_deadline = time.time() + grace_seconds
+    hard_deadline = time.time() + grace_seconds + 1800
     while True:
         try:
             state = slskd.searches.state(search["id"], False)["state"]
@@ -588,9 +592,14 @@ def search_for_album(album):
             # end the wait — keep polling until the deadline.
             logger.debug(f"Failed to read search state for {query}; retrying", exc_info=True)
             state = "InProgress"
-        if state != "Requested" and "InProgress" not in state:
+        if "Completed" in state:
             break
-        if time.time() > poll_deadline:
+        if "InProgress" not in state:
+            # Still queued/requested behind slskd's search concurrency limit; the
+            # per-search timeout shouldn't run down while we're only waiting for a
+            # slot, so defer it.
+            poll_deadline = time.time() + grace_seconds
+        if time.time() > poll_deadline or time.time() > hard_deadline:
             logger.error(f"Search did not complete within the timeout window (last state: {state}): {query}")
             if delete_searches:
                 try:
