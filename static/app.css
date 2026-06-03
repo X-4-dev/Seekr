@@ -1006,21 +1006,20 @@ a.genre-chip { text-decoration: none; }
 .wanted-group__check { min-height: auto; }
 .wanted-group h2 .count { font-family: var(--mono); font-size: 0.78rem; font-weight: 400; }
 /* The artist heading is a collapse toggle — clicking it shows/hides the
-   release list. Reads as a heading, warms to gold on hover to signal it's
-   clickable, with a caret that rotates to point at the open/closed state. */
-.wanted-group__toggle {
+   release list. Built on the quiet `button.link` style so it sheds the pill
+   gradient/shadow; restyled here to read as a heading (full-strength text,
+   inherited heading font) that warms to gold on hover, with a caret that
+   rotates to point at the open/closed state. The `button.` prefix lifts
+   specificity above `button.link` so the heading colour wins. */
+button.wanted-group__toggle {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  background: none;
-  border: 0;
-  padding: 0;
-  cursor: pointer;
   font: inherit;
   color: var(--fg);
   transition: color 0.15s;
 }
-.wanted-group__toggle:hover { color: var(--gold-2); }
+button.wanted-group__toggle:hover { color: var(--gold-2); }
 .wanted-group__caret {
   border: solid currentColor;
   border-width: 0 2px 2px 0;
