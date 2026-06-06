@@ -1,0 +1,199 @@
+"""Tests for the Last.fm tag importer.
+
+Covers three layers without any network:
+  - LastfmClient.top_artists_for_tag response parsing (mbid handling, null
+    tolerance, limit clamping) with get_json stubbed.
+  - lane_count / per-IP floor selection, matching the other source clients.
+  - import_lastfm_tag orchestration: mbid-only filtering and the
+    added/already_existing/no_mbid/failed tally, with add_and_sync_artist
+    stubbed.
+"""
+
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import sync
+from sources.lastfm import LastfmClient
+
+
+# ---------------------------------------------------------------------------
+# Response parsing
+# ---------------------------------------------------------------------------
+
+
+class TopArtistsParseTest(unittest.TestCase):
+    def _client(self) -> LastfmClient:
+        return LastfmClient("key", "ua")
+
+    def test_parses_name_and_mbid(self):
+        c = self._client()
+        payload = {"topartists": {"artist": [
+            {"name": "Slowdive", "mbid": "abc-123"},
+            {"name": "Ride", "mbid": "def-456"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze", 25)
+        self.assertEqual(out, [
+            {"name": "Slowdive", "mbid": "abc-123"},
+            {"name": "Ride", "mbid": "def-456"},
+        ])
+
+    def test_empty_mbid_becomes_none(self):
+        c = self._client()
+        payload = {"topartists": {"artist": [{"name": "Nobody", "mbid": ""}]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze")
+        self.assertEqual(out, [{"name": "Nobody", "mbid": None}])
+
+    def test_drops_nameless_entries(self):
+        c = self._client()
+        payload = {"topartists": {"artist": [
+            {"name": "", "mbid": "x"},
+            {"mbid": "y"},
+            "garbage",
+            {"name": "Real", "mbid": "z"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze")
+        self.assertEqual(out, [{"name": "Real", "mbid": "z"}])
+
+    def test_missing_or_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, {}, {"topartists": None}, {"topartists": {}},
+                        {"topartists": {"artist": None}},
+                        {"topartists": {"artist": {}}}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.top_artists_for_tag("x"), [], payload)
+
+    def test_blank_tag_short_circuits(self):
+        c = self._client()
+        with patch.object(c, "get_json") as gj:
+            self.assertEqual(c.top_artists_for_tag("   "), [])
+        gj.assert_not_called()
+
+    def test_request_params_and_limit_clamp(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return {"topartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_artists_for_tag("post-rock", 99999)
+        self.assertEqual(seen["params"]["method"], "tag.gettopartists")
+        self.assertEqual(seen["params"]["tag"], "post-rock")
+        self.assertEqual(seen["params"]["api_key"], "key")
+        self.assertEqual(seen["params"]["format"], "json")
+        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+
+    def test_enabled_flag(self):
+        self.assertTrue(LastfmClient("key", "ua").enabled)
+        self.assertFalse(LastfmClient("", "ua").enabled)
+
+
+# ---------------------------------------------------------------------------
+# Lane / rate-floor configuration
+# ---------------------------------------------------------------------------
+
+
+class LaneConfigTest(unittest.TestCase):
+    PROXY = dict(proxy_url="http://p:3128", rate_limit_profile="proxy", proxy_ip_count=6)
+
+    def test_default_mode_single_lane(self):
+        c = LastfmClient("k", "ua")
+        self.assertEqual(len(c._pool._lanes), 1)
+
+    def test_proxy_mode_n_lanes(self):
+        c = LastfmClient("k", "ua", **self.PROXY)
+        self.assertEqual(len(c._pool._lanes), 6)
+
+
+# ---------------------------------------------------------------------------
+# import_lastfm_tag orchestration
+# ---------------------------------------------------------------------------
+
+
+class _FakeLastfm:
+    def __init__(self, artists):
+        self._artists = artists
+
+    def top_artists_for_tag(self, tag, limit):
+        return self._artists
+
+
+class ImportLastfmTagTest(unittest.TestCase):
+    def _sources(self, artists):
+        return SimpleNamespace(lastfm=_FakeLastfm(artists))
+
+    def test_skips_artists_without_mbid(self):
+        artists = [
+            {"name": "Has", "mbid": "uuid-1"},
+            {"name": "Missing", "mbid": None},
+        ]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), object(), "shoegaze", 25,
+            )
+        self.assertEqual(summary["requested"], 2)
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["no_mbid"], 1)
+        # Only the artist with an mbid was added, anchored on MusicBrainz.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["source"], "musicbrainz")
+        self.assertEqual(calls[0]["source_artist_id"], "uuid-1")
+        self.assertEqual(calls[0]["mb_id"], "uuid-1")
+        self.assertEqual(calls[0]["monitor_mode"], "all")  # default
+
+    def test_tallies_existing_and_failed(self):
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+            {"name": "Boom", "mbid": "u3"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            if source_artist_id == "u3":
+                raise RuntimeError("sync blew up")
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), object(), "shoegaze", 25,
+                monitor_mode="all",
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["already_existing"], 1)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(len(summary["errors"]), 1)
+        self.assertIn("Boom", summary["errors"][0])
+
+    def test_no_addable_artists_returns_early(self):
+        artists = [{"name": "A", "mbid": None}, {"name": "B", "mbid": None}]
+        with patch.object(sync, "add_and_sync_artist") as add_mock:
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), object(), "x", 25,
+            )
+        add_mock.assert_not_called()
+        self.assertEqual(summary["no_mbid"], 2)
+        self.assertEqual(summary["added"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

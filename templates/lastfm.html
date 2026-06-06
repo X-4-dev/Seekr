@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}Last.fm tag import — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Last.fm tag</p>
+<h1>Import by tag</h1>
+<p class="lead">Enter a Last.fm tag (e.g. <em>shoegaze</em>, <em>post-rock</em>) and seekr
+  adds the tag's top artists — anchored on their MusicBrainz id and synced across
+  every source. Artists Last.fm has no MusicBrainz id for are skipped.</p>
+
+<form class="lastfm-form" hx-post="/ui/lastfm" hx-target="#lastfm-result"
+      hx-indicator="#lastfm-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="field">
+    <span>Tag</span>
+    <input class="search" type="text" name="tag" placeholder="shoegaze"
+           autocomplete="off" autofocus required>
+  </label>
+  <label class="field">
+    <span>How many</span>
+    <input type="number" name="count" value="25" min="1" max="1000">
+  </label>
+  <label class="field">
+    <span>Monitor mode</span>
+    <select name="monitor_mode">
+      {% for m in monitor_modes %}
+      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit">Import</button>
+</form>
+
+<p id="lastfm-busy" class="htmx-indicator muted">
+  Importing — adding and syncing each artist. This can take a few minutes for
+  larger counts; leave the page open.
+</p>
+
+<div id="lastfm-result"></div>
+{% endblock %}

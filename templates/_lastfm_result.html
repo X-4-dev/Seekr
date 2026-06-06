@@ -1,0 +1,27 @@
+{% if error %}
+  <div class="empty">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="lastfm-summary">
+    <p class="lead">Tag <strong>{{ summary.tag }}</strong> — {{ summary.requested }}
+      artist{{ '' if summary.requested == 1 else 's' }} returned.</p>
+    <ul class="results">
+      <li class="result"><span class="rname">Added</span><strong>{{ summary.added }}</strong></li>
+      <li class="result"><span class="rname">Already present</span><strong>{{ summary.already_existing }}</strong></li>
+      <li class="result"><span class="rname">No MusicBrainz id (skipped)</span><strong>{{ summary.no_mbid }}</strong></li>
+      {% if summary.failed %}
+      <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
+      {% endif %}
+    </ul>
+    {% if summary.added %}
+    <p><a href="/ui">View your library →</a></p>
+    {% endif %}
+    {% if summary.errors %}
+    <details>
+      <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+{% endif %}
