@@ -322,5 +322,40 @@ class MainDispatchTest(unittest.TestCase):
         handler.assert_called_once_with([])
 
 
+class LastfmTagImportTest(unittest.TestCase):
+    def test_registered_in_commands(self):
+        self.assertIs(cli.COMMANDS["lastfm-tag-import"], cli.cmd_lastfm_tag_import)
+
+    def test_posts_expected_body(self):
+        # The command builds its own long-timeout client rather than using the
+        # shared api_post helper, so patch SeekrClient to capture the POST.
+        captured = {}
+
+        def _record(path, payload):
+            captured["path"] = path
+            captured["payload"] = payload
+            return {"tag": "shoegaze", "requested": 5, "added": 5,
+                    "already_existing": 0, "no_mbid": 0, "failed": 0, "errors": []}
+
+        fake = SimpleNamespace(post=_record, close=lambda: None)
+        with patch.object(cli, "SeekrClient", return_value=fake), \
+             patch.object(cli, "request_failed", return_value=False), _silent():
+            cli.cmd_lastfm_tag_import(["shoegaze", "--count", "5",
+                                       "--monitor-mode", "all"])
+        self.assertEqual(captured["path"], "/import/lastfm-tag")
+        self.assertEqual(captured["payload"], {
+            "tag": "shoegaze", "count": 5, "monitor_mode": "all",
+        })
+
+    def test_count_out_of_range_exits(self):
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_lastfm_tag_import(["shoegaze", "--count", "0"])
+
+    def test_invalid_monitor_mode_exits(self):
+        # argparse rejects an out-of-choices value with SystemExit(2).
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_lastfm_tag_import(["shoegaze", "--monitor-mode", "bogus"])
+
+
 if __name__ == "__main__":
     unittest.main()

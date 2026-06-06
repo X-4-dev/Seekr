@@ -319,6 +319,9 @@ seekr scan [path]                      # Scan filesystem, add missing artists,
 
 seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
+
+seekr lastfm-tag-import <tag>          # Add the top artists for a Last.fm tag
+                                       #   (--count N, --monitor-mode MODE)
 ```
 
 **Examples:**
@@ -328,6 +331,7 @@ seekr add "Hybrid" "Logistics" 5129
 seekr want artist "Apollo 440" "Hybrid"
 seekr missing "Apollo 440"
 seekr import-collection /music --workers 4
+seekr lastfm-tag-import shoegaze --count 50
 ```
 
 > **Track scope for sync:** `seekr sync` fetches track listings only for monitored, unowned albums by default. Three mutually-exclusive flags change which albums get tracks: `--missing-tracks` (the default), `--owned-tracks` (albums you own), and `--all-tracks` (both). They work with every sync form (`--all`, a `'B*'` prefix, or named artists). Owned-album tracks are skipped by default because you already have them — `--owned-tracks`/`--all-tracks` on a full sync can trigger a large one-time backfill of track listings across your owned library, bounded by the per-source rate limits.
@@ -597,6 +601,31 @@ The import summary reports per-album resolution outcomes (`albums_resolved_via_t
 
 **Scan cache location.** `$XDG_CACHE_HOME/seekr/scan-<hash>.json` (or `~/.cache/seekr/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither location is writable). The cache key is a hash of the absolute music-root path, so multiple roots cache independently and switching between them doesn't invalidate either. Delete the file or pass `--rebuild-cache` to force a fresh walk.
 
+### Last.fm tag importer
+
+Discover artists by genre/tag instead of by name. Given a [Last.fm](https://www.last.fm/) tag — `shoegaze`, `post-rock`, `trip-hop`, anything in their tag taxonomy — seekr fetches the tag's top artists (Last.fm's `tag.gettopartists`) and adds them. Modelled on Lidarr's Last.fm "Tag" import list, but tag-only (no user-library or recommendation lists).
+
+Each returned artist carries a MusicBrainz id, which seekr anchors on (`source=musicbrainz`) and feeds straight into the normal [`POST /artists`](#data-flow-post-artists) add-and-sync path — dedup, cross-resolve to Deezer, initial discography sync. Last.fm leaves the MusicBrainz id empty for many artists; those are **skipped** and counted in the summary rather than guessed at by name.
+
+Available two ways, both hitting the same `POST /import/lastfm-tag` endpoint:
+
+```bash
+# CLI
+seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
+```
+
+…or the **Last.fm** page in the web UI (a tag box + count + monitor mode).
+
+| Option | Default | Description |
+|---|---|---|
+| `tag` | — | The Last.fm tag to import (required) |
+| `--count` | `25` | How many top artists to import (1–1000) |
+| `--monitor-mode` | `all` | Monitor mode for added artists — `none`, `all`, or `selected`. `all` (the default) monitors every album of each imported artist; a large import will therefore mark many albums monitored at once. Use `selected` or `none` to add and sync the artists without auto-monitoring their albums. |
+
+The work runs synchronously server-side — every matched artist gets a full initial sync — so a large `--count` can take several minutes. The CLI sizes its request timeout to the count automatically; per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
+
+**API key.** The importer needs a Last.fm API key. seekr ships a bundled public key so it works with no setup; set `LASTFM_API_KEY` (free at <https://www.last.fm/api/account/create>) to use your own key's rate budget instead of sharing the bundled one.
+
 ---
 
 ## Troubleshooting
@@ -655,7 +684,8 @@ There's no separate config to back up — all settings are environment variables
 │   ├── __init__.py       #   BaseClient + LanePool + RateLimiter + RemoteAlbum/RemoteTrack
 │   ├── discogs.py        #   Discogs client
 │   ├── musicbrainz.py    #   MusicBrainz client
-│   └── deezer.py         #   Deezer client
+│   ├── deezer.py         #   Deezer client
+│   └── lastfm.py         #   Last.fm client (tag → top artists; discovery only)
 │
 ├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
 │   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)

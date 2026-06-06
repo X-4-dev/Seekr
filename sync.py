@@ -22,15 +22,22 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from db import Database
-from matching import normalize_title
+from matching import normalize_title, strip_disambiguation
 from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
+from sources.lastfm import LastfmClient
 from sources.musicbrainz import MusicBrainzClient
 
 log = logging.getLogger(__name__)
 
 MAX_PARALLEL_ARTISTS = 64
+
+# Bundled Last.fm API key used when LASTFM_API_KEY is unset, so the tag importer
+# works out of the box. This is the same public key Lidarr ships; override it
+# with your own (free at https://www.last.fm/api/account/create) if you'd rather
+# not share a key's rate budget.
+DEFAULT_LASTFM_API_KEY = "YOUR_LASTFM_API_KEY"
 
 
 def _clamp_workers(n: int) -> int:
@@ -123,6 +130,7 @@ class SourceRegistry:
         user_agent: str,
         mb_user_agent: str,
         priority_str: str,
+        lastfm_api_key: str = "",
         proxy_url: Optional[str] = None,
         rate_limit_profile: str = "default",
         proxy_ip_count: int = 1,
@@ -148,6 +156,10 @@ class SourceRegistry:
         self.discogs = DiscogsClient(discogs_token, user_agent, **client_kwargs)
         self.musicbrainz = MusicBrainzClient(mb_token, mb_user_agent, **client_kwargs)
         self.deezer = DeezerClient(deezer_token, user_agent, **client_kwargs)
+        # Discovery-only: Last.fm answers tag -> top artists for the importer.
+        # It never supplies albums/tracks and is intentionally absent from the
+        # priority chain below.
+        self.lastfm = LastfmClient(lastfm_api_key, user_agent, **client_kwargs)
 
         self._priority = {
             name.strip().lower(): idx
@@ -169,6 +181,7 @@ class SourceRegistry:
         self.discogs.close()
         self.musicbrainz.close()
         self.deezer.close()
+        self.lastfm.close()
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +724,199 @@ def fetch_tracks_for_single_album(
 
 
 # ---------------------------------------------------------------------------
+# Add + initial sync (shared by POST /artists and the importers)
+# ---------------------------------------------------------------------------
+
+
+def add_and_sync_artist(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    source: str,
+    source_artist_id: str,
+    name: str,
+    profile: Optional[str] = None,
+    thumb: Optional[str] = None,
+    discogs_id: Optional[int] = None,
+    mb_id: Optional[str] = None,
+    deezer_id: Optional[int] = None,
+    monitor_mode: str = "all",
+    resolve_cross_refs: bool = True,
+) -> dict:
+    """Dedup → resolve missing cross-refs by name → add → initial sync.
+
+    Returns a dict with ``status`` of:
+      - ``"exists"`` if the artist is already known — no sync is run. The
+        ``existed_by`` field is ``"cross_ref"`` when a supplied cross-reference
+        matched an existing row, or ``"exact"`` when only the
+        (source, source_artist_id) pair already existed. Callers that expose an
+        HTTP contract use this to choose 409 vs 200.
+      - ``"ok"`` after a fresh add + successful initial sync (``existed_by`` is
+        ``None``).
+
+    The result also carries ``artist_id`` and (for ``"ok"``) ``albums_synced``
+    / ``tracks_fetched``. On a sync failure the freshly-added artist is rolled
+    back and the exception re-raised, so a partial add never lingers.
+
+    This is the logic POST /artists used to inline; it lives here so the
+    Last.fm tag importer reuses the exact same dedup/resolve/add/sync path.
+    May raise ValueError (via find_artist_by_any_cross_ref) when the supplied
+    cross-refs point at conflicting existing rows — callers decide how to
+    surface that.
+    """
+    existing = db.find_artist_by_any_cross_ref(
+        discogs_id=discogs_id,
+        mb_id=mb_id,
+        deezer_id=deezer_id,
+    )
+    if existing is not None:
+        return {
+            "status": "exists",
+            "existed_by": "cross_ref",
+            "artist_id": existing["id"],
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
+
+    # If the caller didn't supply cross-refs for the other sources, fall back
+    # to name-based resolution so the initial sync has IDs to work with. Resolve
+    # by the de-disambiguated name: the stored name keeps the Discogs "(2)"
+    # suffix, but MB/Deezer don't know about it, so searching with it misses.
+    # Discogs name resolution is intentionally not attempted here for a
+    # non-Discogs anchor (mirrors the original POST /artists behaviour).
+    if resolve_cross_refs:
+        resolve_name = strip_disambiguation(name)
+        if source != "musicbrainz" and mb_id is None:
+            try:
+                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
+            except Exception:
+                log.exception("MB resolve_artist failed for %s", resolve_name)
+        if source != "deezer" and deezer_id is None:
+            try:
+                deezer_id = sources.deezer.resolve_artist(resolve_name)
+            except Exception:
+                log.exception("Deezer resolve_artist failed for %s", resolve_name)
+
+    artist_id, created = db.add_artist(
+        source=source,
+        source_artist_id=source_artist_id,
+        name=name,
+        profile=profile,
+        thumb=thumb,
+        discogs_id=discogs_id,
+        mb_id=mb_id,
+        deezer_id=deezer_id,
+        monitor_mode=monitor_mode,
+    )
+
+    # An artist re-added by its exact (source, source_artist_id) with no
+    # cross-refs supplied slips past the pre-check above; db.add_artist still
+    # recognises the existing row and reports created=False. The discography is
+    # already present, so re-running sync would just burn rate-limited calls.
+    if not created:
+        return {
+            "status": "exists",
+            "existed_by": "exact",
+            "artist_id": artist_id,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
+
+    try:
+        report = sync_artist(sources, db, artist_id)
+    except Exception:
+        db.remove_artist(artist_id)
+        log.exception("initial sync failed for %s, rolled back", name)
+        raise
+
+    return {
+        "status": "ok",
+        "existed_by": None,
+        "artist_id": artist_id,
+        "albums_synced": report.albums_synced,
+        "tracks_fetched": report.tracks_fetched,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Last.fm tag importer
+# ---------------------------------------------------------------------------
+
+
+def import_lastfm_tag(
+    sources: SourceRegistry,
+    db: Database,
+    tag: str,
+    count: int = 25,
+    monitor_mode: str = "all",
+    *,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Import the top `count` artists of a Last.fm tag.
+
+    Fetches the tag's top artists, then adds (and initial-syncs) each one that
+    carries a MusicBrainz id, anchored on MusicBrainz. Artists without an mbid
+    are skipped and tallied — Last.fm leaves the field empty for many of them.
+    Per-artist syncs run on a bounded thread pool (same worker model as
+    sync_all_artists), so a rotating proxy's lanes are exercised.
+
+    Returns a summary dict:
+      ``{tag, requested, added, already_existing, no_mbid, failed, errors}``.
+    """
+    artists = sources.lastfm.top_artists_for_tag(tag, count)
+
+    summary = {
+        "tag": tag,
+        "requested": len(artists),
+        "added": 0,
+        "already_existing": 0,
+        "no_mbid": 0,
+        "failed": 0,
+        "errors": [],
+    }
+
+    addable = [a for a in artists if a.get("mbid")]
+    summary["no_mbid"] = len(artists) - len(addable)
+    if not addable:
+        return summary
+
+    workers = _clamp_workers(
+        max_workers if max_workers is not None
+        else min(len(addable), DEFAULT_PARALLEL_ARTISTS)
+    )
+
+    def _do(artist: dict) -> dict:
+        return add_and_sync_artist(
+            sources, db,
+            source="musicbrainz",
+            source_artist_id=artist["mbid"],
+            name=artist["name"],
+            mb_id=artist["mbid"],
+            monitor_mode=monitor_mode,
+        )
+
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="lastfm",
+    ) as ex:
+        futures = {ex.submit(_do, a): a for a in addable}
+        for fut in as_completed(futures):
+            artist = futures[fut]
+            try:
+                result = fut.result()
+            except Exception as exc:
+                summary["failed"] += 1
+                summary["errors"].append(f"{artist['name']}: {exc}")
+                log.exception("Last.fm import failed for %s", artist["name"])
+                continue
+            if result["status"] == "ok":
+                summary["added"] += 1
+            else:  # "exists"
+                summary["already_existing"] += 1
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # Convenience constructor from env
 # ---------------------------------------------------------------------------
 
@@ -799,6 +1005,11 @@ def build_sources_from_env() -> SourceRegistry:
             "SOURCE_PRIORITY",
             "discogs,musicbrainz,deezer",
         ),
+        # Last.fm tag importer. Falls back to a bundled public key so the
+        # importer works without configuration; set LASTFM_API_KEY to use
+        # your own key's rate budget.
+        lastfm_api_key=os.environ.get("LASTFM_API_KEY", "").strip()
+        or DEFAULT_LASTFM_API_KEY,
         # Optional outbound HTTP proxy. Applied to all three source clients.
         # Single URL — a connection-bound sticky proxy pins each persistent
         # connection to one exit IP for its lifetime.

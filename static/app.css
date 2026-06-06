@@ -335,6 +335,7 @@ label {
 input[type="password"],
 input[type="text"],
 input[type="search"],
+input[type="number"],
 select {
   font-family: var(--sans);
   font-size: 1rem;
@@ -354,6 +355,26 @@ a:focus-visible, button:focus-visible { border-radius: var(--radius-sm); }
 select { cursor: pointer; }
 
 .stack { display: flex; flex-direction: column; gap: 0.9rem; }
+
+/* Last.fm tag importer form: tag grows, count/mode/submit hug their content. */
+.lastfm-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.9rem;
+  margin: 1.2rem 0;
+}
+.lastfm-form .field { flex: 0 0 auto; }
+.lastfm-form .field:first-of-type { flex: 1 1 16rem; }
+.lastfm-form .field span {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.lastfm-form input[type="number"] { width: 7rem; }
+.lastfm-summary { margin-top: 1.4rem; }
+.lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
 
 /* The page search field */
 .search {

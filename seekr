@@ -64,6 +64,15 @@ Identifiers:
     where a numeric arg is a Discogs ID (looked up via Discogs search).
     <album_id> is always the local album ID as printed by `seekr albums`.
 
+    seekr lastfm-tag-import <tag>            Discover and add the top artists for
+                                                a Last.fm tag (e.g. 'shoegaze').
+                                                --count N (1-1000, default 25);
+                                                --monitor-mode none|all|selected
+                                                (default all). Artists are
+                                                anchored on their MusicBrainz id;
+                                                those Last.fm has no mbid for are
+                                                skipped.
+
     seekr import-collection <path>           Import a tagged music collection
                                                 (reads source IDs from MP3 tags
                                                 for accurate cross-source artist
@@ -2775,6 +2784,56 @@ def cmd_import_collection(args: list[str]) -> None:
     ))
 
 
+def cmd_lastfm_tag_import(args: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="seekr lastfm-tag-import")
+    p.add_argument("tag", help="Last.fm tag name, e.g. 'shoegaze'")
+    p.add_argument(
+        "--count", type=int, default=25,
+        help="number of top artists to import (1-1000, default 25)",
+    )
+    p.add_argument(
+        "--monitor-mode", default="all",
+        choices=["none", "all", "selected"],
+        help="monitor mode for imported artists (default: all, which monitors "
+             "every album of each imported artist)",
+    )
+    ns = p.parse_args(args)
+
+    if not (1 <= ns.count <= 1000):
+        error("--count must be between 1 and 1000")
+
+    # The server adds AND initial-syncs every matched artist in this one
+    # request, which can run well past the client's default 5-minute timeout
+    # for larger counts. Use a dedicated client sized to the import so the
+    # request rides out the whole run rather than timing out (and having the
+    # retry logic re-POST the import). Floor 600s; ~30s/artist; cap 1h.
+    timeout = max(600, min(ns.count * 30, 3600))
+    c = SeekrClient(BASE_URL, api_key=API_KEY, timeout=timeout)
+    try:
+        result = c.post("/import/lastfm-tag", {
+            "tag": ns.tag,
+            "count": ns.count,
+            "monitor_mode": ns.monitor_mode,
+        })
+    finally:
+        c.close()
+
+    if request_failed(result):
+        error(f"import failed ({result.status_code}): "
+              f"{result.detail or 'request failed'}")
+
+    print(f"Last.fm tag '{result.get('tag', ns.tag)}': "
+          f"{result.get('requested', 0)} artists returned")
+    print(f"  added:           {result.get('added', 0)}")
+    print(f"  already present: {result.get('already_existing', 0)}")
+    print(f"  no MusicBrainz id (skipped): {result.get('no_mbid', 0)}")
+    failed = result.get("failed", 0)
+    if failed:
+        print(f"  failed:          {failed}")
+        for err in result.get("errors", [])[:10]:
+            print(f"    - {err}")
+
+
 # ===========================================================================
 # § main
 # ===========================================================================
@@ -2795,6 +2854,7 @@ COMMANDS = {
     "own": cmd_own,
     "scan": cmd_scan,
     "import-collection": cmd_import_collection,
+    "lastfm-tag-import": cmd_lastfm_tag_import,
 }
 
 

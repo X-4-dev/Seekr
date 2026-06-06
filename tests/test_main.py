@@ -18,6 +18,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 import main
+import sync
 from db import Database
 from sources import RemoteTrack
 
@@ -166,16 +167,18 @@ class AddArtistTest(_MainFixture):
         self.assertEqual(cm.exception.status_code, 409)
 
     def test_ok_path_triggers_sync(self):
+        # The initial sync now runs inside sync.add_and_sync_artist, so patch
+        # sync_artist where it's looked up (the sync module), not on main.
         report = SimpleNamespace(albums_synced=3, tracks_fetched=2,
                                  artist_name="New", errors=[])
-        with patch.object(main, "sync_artist", return_value=report) as sync_mock:
+        with patch.object(sync, "sync_artist", return_value=report) as sync_mock:
             res = main.add_artist(self._body())
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["albums_synced"], 3)
         sync_mock.assert_called_once()
 
     def test_rollback_on_sync_failure(self):
-        with patch.object(main, "sync_artist", side_effect=RuntimeError("x")):
+        with patch.object(sync, "sync_artist", side_effect=RuntimeError("x")):
             with self.assertRaises(HTTPException) as cm:
                 main.add_artist(self._body())
         self.assertEqual(cm.exception.status_code, 500)
@@ -197,7 +200,7 @@ class AddArtistTest(_MainFixture):
         )
         report = SimpleNamespace(albums_synced=0, tracks_fetched=0,
                                  artist_name="Dubstar (2)", errors=[])
-        with patch.object(main, "sync_artist", return_value=report):
+        with patch.object(sync, "sync_artist", return_value=report):
             res = main.add_artist(self._body(name="Dubstar (2)"))
         self.assertEqual(seen, ["Dubstar", "Dubstar"])
         # The stored name keeps the suffix for disambiguation.

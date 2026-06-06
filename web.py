@@ -39,6 +39,7 @@ from matching import strip_disambiguation
 from sync import (
     DEFAULT_PARALLEL_ARTISTS,
     fetch_tracks_only_for_artist,
+    import_lastfm_tag,
     sync_all_artists,
     sync_artist,
 )
@@ -399,6 +400,63 @@ def add_artist(
             return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
 
     return RedirectResponse(f"/ui/artists/{artist_id}", status_code=_SEE_OTHER)
+
+
+# ---------------------------------------------------------------------------
+# Last.fm tag importer
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/lastfm", include_in_schema=False)
+def lastfm_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "lastfm.html",
+        _ctx(request, nav_active="lastfm", monitor_modes=_MONITOR_MODES),
+    )
+
+
+@router.post("/ui/lastfm", include_in_schema=False)
+def lastfm_import(
+    request: Request,
+    tag: str = Form(...),
+    count: int = Form(25),
+    monitor_mode: str = Form("all"),
+    csrf: str = Form(""),
+):
+    # Posted from a plain form, so the token rides in a hidden field. A bad
+    # token renders the result partial with an error rather than silently
+    # doing nothing (the form target is the result panel, not a redirect).
+    if not _csrf_value_ok(request, csrf):
+        return templates.TemplateResponse(
+            request, "_lastfm_result.html",
+            _ctx(request, summary=None, error="Session expired — reload and try again."),
+        )
+
+    tag = tag.strip()
+    if monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    count = max(1, min(count, 1000))
+    if not tag:
+        return templates.TemplateResponse(
+            request, "_lastfm_result.html",
+            _ctx(request, summary=None, error="Enter a tag to import."),
+        )
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+    try:
+        summary = import_lastfm_tag(sources, db, tag, count, monitor_mode=monitor_mode)
+    except Exception:
+        log.exception("Last.fm tag import failed for %r", tag)
+        return templates.TemplateResponse(
+            request, "_lastfm_result.html",
+            _ctx(request, summary=None, error="Import failed — check the server logs."),
+        )
+
+    return templates.TemplateResponse(
+        request, "_lastfm_result.html", _ctx(request, summary=summary, error=None),
+    )
 
 
 # ---------------------------------------------------------------------------

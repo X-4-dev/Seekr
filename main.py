@@ -35,9 +35,11 @@ from webauth import auth_outcome
 from sync import (
     SourceRegistry,
     DEFAULT_PARALLEL_ARTISTS,
+    add_and_sync_artist,
     build_sources_from_env,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    import_lastfm_tag,
     parse_duration,
     sync_all_artists,
     sync_artist,
@@ -186,6 +188,18 @@ class ArtistAddRequest(BaseModel):
 
 class MonitorModeRequest(BaseModel):
     monitor_mode: MonitorMode
+
+
+class LastfmTagImportRequest(BaseModel):
+    """Import the top artists of a Last.fm tag (e.g. 'shoegaze').
+
+    Each returned artist is added anchored on its MusicBrainz id and given an
+    initial sync. `monitor_mode` defaults to 'all', so every album of every
+    imported artist is monitored.
+    """
+    tag: str
+    count: int = 25
+    monitor_mode: MonitorMode = "all"
 
 
 class AlbumGenresRequest(BaseModel):
@@ -408,86 +422,67 @@ def add_artist(body: ArtistAddRequest):
     if not body.source_artist_id:
         raise HTTPException(400, "source_artist_id is required")
 
-    # Idempotency: if this exact (source, source_artist_id) already
-    # exists, return its id. db.add_artist also handles this internally,
-    # but checking here lets us return a clean 409.
-    existing = db.find_artist_by_any_cross_ref(
-        discogs_id=body.discogs_id,
-        mb_id=body.mb_id,
-        deezer_id=body.deezer_id,
-    )
-    if existing is not None:
-        raise HTTPException(409, {
-            "detail": "Artist already monitored",
-            "artist_id": existing["id"],
-        })
+    # Idempotency: a cross-reference hit returns a clean 409 carrying the
+    # existing id (the collection importer relies on this to reuse the row).
+    # add_and_sync_artist does the dedup/resolve/add/initial-sync; here we
+    # translate its "exists" result into the API's 409 contract. Note it
+    # reports "exists" both for a cross-ref match AND for a re-add by the exact
+    # (source, source_artist_id) with no cross-refs — both mean "already known".
+    try:
+        result = add_and_sync_artist(
+            sources, db,
+            source=body.source,
+            source_artist_id=body.source_artist_id,
+            name=body.name,
+            profile=body.profile,
+            thumb=body.thumb,
+            discogs_id=body.discogs_id,
+            mb_id=body.mb_id,
+            deezer_id=body.deezer_id,
+            monitor_mode=body.monitor_mode,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f"Initial sync failed: {exc}")
 
-    # If the caller didn't supply cross-references for the other two
-    # sources, fall back to name-based resolution so the initial sync
-    # has IDs to work with. The collection importer supplies these
-    # itself and skips this path; add-by-name flows still rely on it.
-    discogs_id = body.discogs_id
-    mb_id = body.mb_id
-    deezer_id = body.deezer_id
-
-    # Resolve by the de-disambiguated name: the stored name keeps the Discogs
-    # "(2)" suffix, but MB/Deezer don't know about it, so searching with it
-    # misses. The original name is still what we persist below.
-    resolve_name = strip_disambiguation(body.name)
-    if body.source != "musicbrainz" and mb_id is None:
-        try:
-            mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-        except Exception:
-            log.exception("MB resolve_artist failed for %s", resolve_name)
-    if body.source != "deezer" and deezer_id is None:
-        try:
-            deezer_id = sources.deezer.resolve_artist(resolve_name)
-        except Exception:
-            log.exception("Deezer resolve_artist failed for %s", resolve_name)
-    # Discogs resolution by name is the *current* behaviour of the
-    # importer; if the caller is anchoring on a non-Discogs source and
-    # didn't already cross-resolve, we don't try a name search here.
-    # (The non-Discogs importers can do it themselves if they want.)
-
-    artist_id, created = db.add_artist(
-        source=body.source,
-        source_artist_id=body.source_artist_id,
-        name=body.name,
-        profile=body.profile,
-        thumb=body.thumb,
-        discogs_id=discogs_id,
-        mb_id=mb_id,
-        deezer_id=deezer_id,
-        monitor_mode=body.monitor_mode,
-    )
-
-    # The pre-check above only catches duplicates by cross-reference.
-    # An artist re-added by its exact (source, source_artist_id) with no
-    # cross-refs supplied slips past it; db.add_artist still recognises
-    # the existing row and reports created=False. In that case the
-    # discography is already present — re-running sync_artist would just
-    # burn rate-limited API calls for no change, so skip it.
-    if not created:
+    if result["status"] == "exists":
+        # A cross-reference hit is a clean 409 (the collection importer reuses
+        # the id from it). A bare re-add by the same (source, source_artist_id)
+        # with no cross-refs is reported as 200 "exists" instead — the
+        # discography is already present and nothing changed.
+        if result["existed_by"] == "cross_ref":
+            raise HTTPException(409, {
+                "detail": "Artist already monitored",
+                "artist_id": result["artist_id"],
+            })
         return {
             "status": "exists",
-            "artist_id": artist_id,
+            "artist_id": result["artist_id"],
             "albums_synced": 0,
             "tracks_fetched": 0,
         }
+    return result
 
-    try:
-        report = sync_artist(sources, db, artist_id)
-    except Exception as exc:
-        db.remove_artist(artist_id)
-        log.exception("initial sync failed for %s, rolled back", body.name)
-        raise HTTPException(500, f"Initial sync failed: {exc}")
 
-    return {
-        "status": "ok",
-        "artist_id": artist_id,
-        "albums_synced": report.albums_synced,
-        "tracks_fetched": report.tracks_fetched,
-    }
+@app.post("/import/lastfm-tag")
+def import_lastfm_tag_endpoint(body: LastfmTagImportRequest):
+    """Add the top `count` artists of a Last.fm tag.
+
+    Returns a summary of how many artists were added, already existed, lacked a
+    MusicBrainz id (skipped), or failed. The work runs synchronously — each
+    added artist gets a full initial sync — so a large `count` can take a
+    while; keep it modest (the default is 25).
+    """
+    tag = body.tag.strip()
+    if not tag:
+        raise HTTPException(400, "tag is required")
+    if not (1 <= body.count <= 1000):
+        raise HTTPException(400, "count must be between 1 and 1000")
+
+    return import_lastfm_tag(
+        sources, db, tag, body.count, monitor_mode=body.monitor_mode,
+    )
 
 
 @app.post("/artists/{artist_id}/sync")
