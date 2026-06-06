@@ -216,10 +216,8 @@ def _m002_unique_cross_refs(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 # Migration 003: key/value settings
 #
-# A small server-side store for runtime state that isn't artist/album data —
-# currently the Spotify OAuth refresh token captured by the web UI's
-# "Connect to Spotify" flow. Kept generic (key/value) so future settings
-# don't each need a column or migration.
+# A small server-side store for runtime state that isn't artist/album data.
+# Kept generic (key/value) so settings don't each need a column or migration.
 # ---------------------------------------------------------------------------
 
 

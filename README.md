@@ -46,10 +46,9 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 
 - **No push notifications** — there's no webhook or notification system. You poll `/wanted` or run the CLI to check for new releases.
 - **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through a multi-IP sticky proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
-- **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`, Spotify importer) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
+- **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
 - **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
-- **Only public Spotify playlists** — the Spotify importer uses Client Credentials auth, which can only read public playlists.
 - **No UI** — seekr is an API + CLI only. There's no built-in web interface.
 - **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock and `BackgroundTasks`-based scheduler assume one process; do not scale this horizontally.
 
@@ -68,7 +67,7 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
-A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, triggering a full sync, and Spotify playlist import — including connecting your own Spotify account so imports run as you (private playlists, no app-owner Premium requirement). The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
 
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
 
@@ -91,7 +90,6 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
 | `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
-| `SEEKR_PUBLIC_URL` | No | Public `https` base URL seekr is reached at (no trailing slash). Required only for the Spotify "Connect" OAuth flow, which builds its redirect URI from it. |
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
 | `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
 | `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
@@ -102,10 +100,6 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 | `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
-| `SPOTIFY_CLIENT_ID` | No¹ | Spotify Client ID — only needed for `import-spotify` |
-| `SPOTIFY_CLIENT_SECRET` | No¹ | Spotify Client Secret — only needed for `import-spotify` |
-
-¹ Both Spotify variables must be set together to use the Spotify importer. They are read by the **server** (the Spotify import runs inside the container behind `POST /import/spotify`), so they belong in `.env` rather than in the CLI host's shell.
 
 Data is persisted to `./data/` via a Docker volume.
 
@@ -325,8 +319,6 @@ seekr scan [path]                      # Scan filesystem, add missing artists,
 
 seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
-seekr import-spotify <url|uri|id>      # Import artists from a Spotify playlist
-seekr import-spotify --status <job_id> # Re-attach to a running/finished import
 ```
 
 **Examples:**
@@ -336,7 +328,6 @@ seekr add "Hybrid" "Logistics" 5129
 seekr want artist "Apollo 440" "Hybrid"
 seekr missing "Apollo 440"
 seekr import-collection /music --workers 4
-seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
 ```
 
 > **Track scope for sync:** `seekr sync` fetches track listings only for monitored, unowned albums by default. Three mutually-exclusive flags change which albums get tracks: `--missing-tracks` (the default), `--owned-tracks` (albums you own), and `--all-tracks` (both). They work with every sync form (`--all`, a `'B*'` prefix, or named artists). Owned-album tracks are skipped by default because you already have them — `--owned-tracks`/`--all-tracks` on a full sync can trigger a large one-time backfill of track listings across your owned library, bounded by the per-source rate limits.
@@ -518,27 +509,6 @@ curl -X POST "http://localhost:8000/artists/42/sync?tracks=all"
 
 Only one full sync runs at a time; subsequent `POST /sync` calls return `{"status": "sync_already_running"}` until the in-flight job finishes.
 
-### Import
-
-```bash
-# Kick off a Spotify playlist import. Returns immediately with a job_id;
-# the actual work runs in a background thread. `playlist` accepts a full
-# open.spotify.com URL, a spotify:playlist:<id> URI, or a bare 22-char ID.
-curl -X POST http://localhost:8000/import/spotify \
-  -H "Content-Type: application/json" \
-  -d '{"playlist": "37i9dQZF1DXcBWIGoYBM5M", "dry_run": false, "workers": 2}'
-# => {"status": "started", "job_id": "a231869e2c22", ...}
-
-# Poll the job — returns {status, progress, result|null, error|null, ...}.
-# `status` is one of: queued, running, ok, error.
-curl http://localhost:8000/import/spotify/a231869e2c22
-
-# List recent import jobs (most-recent first; capped at 50 in memory).
-curl http://localhost:8000/import/spotify
-```
-
-Requires `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` to be set on the server. Without them, `POST /import/spotify` returns 400. Jobs are stored in process memory and do not survive a container restart — a job that was running when the container restarts will appear gone (404 on the GET). Track listing fetches happen during the import for every newly-monitored artist, so a large playlist can take a long time against Discogs's per-IP rate limit.
-
 ---
 
 ## Importers
@@ -627,43 +597,6 @@ The import summary reports per-album resolution outcomes (`albums_resolved_via_t
 
 **Scan cache location.** `$XDG_CACHE_HOME/seekr/scan-<hash>.json` (or `~/.cache/seekr/...` if `XDG_CACHE_HOME` is unset, or the system temp dir if neither location is writable). The cache key is a hash of the absolute music-root path, so multiple roots cache independently and switching between them doesn't invalidate either. Delete the file or pass `--rebuild-cache` to force a fresh walk.
 
-### Spotify playlist importer
-
-Import every artist from a public Spotify playlist. Artists not yet monitored are added and synced; all missing albums are marked as wanted with track listings fetched.
-
-Unlike the collection importer, the Spotify importer has only artist names to work with (Spotify doesn't expose third-party IDs), so it resolves each artist via Discogs name search — see the "Name-based cross-source resolution is approximate" limitation above.
-
-The actual import runs **inside the seekr container**, behind `POST /import/spotify`. The CLI kicks off a job, polls its status, and prints the summary when it finishes. Set the credentials in `.env` (or however else the container picks up env vars) — there's no CLI-host configuration any more.
-
-Requires a Spotify app — create one at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard). Set both `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in `.env` and restart the container so the server picks them up.
-
-By default the importer uses the **Client Credentials flow** (no callback URL or scopes needed), which reaches **public playlists only** and is subject to Spotify's "app owner must have Premium" gate on some playlists. To import **private/collaborative** playlists and bypass that gate, open the web UI's **Settings → Connect to Spotify** and authorize your account (Authorization Code flow). That needs `SEEKR_PUBLIC_URL` set and the redirect URI shown on the Settings page registered in your dashboard app. Once connected, both the UI and the `POST /import/spotify` API run imports as your user.
-
-```bash
-# Via the CLI (server must have the Spotify creds in its env)
-seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
-
-# Detach with Ctrl-C — the import keeps running on the server.
-# Reattach later with --status to keep watching it:
-seekr import-spotify --status a231869e2c22
-
-# Or directly against the API
-curl -X POST http://localhost:8000/import/spotify \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: YOUR_KEY" \
-  -d '{"playlist": "37i9dQZF1DXcBWIGoYBM5M", "workers": 2}'
-```
-
-Accepts a full `open.spotify.com` URL, a `spotify:playlist:<id>` URI, or a bare 22-character playlist ID. The CLI validates the format locally before contacting the server, so typos give an immediate error.
-
-| Flag | Default | Description |
-|---|---|---|
-| `--dry-run` | off | Resolve and report, but don't write to the DB |
-| `--workers` | `2` | Parallel workers on the server. Discogs's 1 req/sec/IP floor caps useful parallelism at ~2 on a single-IP setup; raise it only if you've configured `PROXY_URL`. |
-| `--poll-interval` | `2.0` | Seconds between status polls from the CLI |
-| `--status JOB_ID` | — | Re-attach to a running or finished job instead of kicking off a new one. Mutually exclusive with the playlist argument. |
-| `--verbose` | off | Debug logging on the CLI side. The server's per-artist log lines always go to the container logs (`docker logs -f seekr`). |
-
 ---
 
 ## Troubleshooting
@@ -678,7 +611,7 @@ Each source throttles by source IP — Discogs at 60/min is the tightest. A larg
 `urllib3` sometimes labels connect timeouts as "read timeout=X" in its warnings — the value reported is actually the connect timeout. If you see these frequently under load, raise `HTTP_CONNECT_TIMEOUT` (default 10s) rather than `HTTP_READ_TIMEOUT`.
 
 **Wrong MusicBrainz or Deezer artist resolved**
-This only happens with name-based addition (the CLI `add` command, Spotify importer, or `POST /artists` without cross-references supplied). The collection importer reads source IDs directly from file tags so it isn't subject to name ambiguity. To correct an incorrect cross-reference manually, edit `artists.mb_id` / `artists.deezer_id` directly in the SQLite DB — seekr doesn't currently expose a corrective API.
+This only happens with name-based addition (the CLI `add` command or `POST /artists` without cross-references supplied). The collection importer reads source IDs directly from file tags so it isn't subject to name ambiguity. To correct an incorrect cross-reference manually, edit `artists.mb_id` / `artists.deezer_id` directly in the SQLite DB — seekr doesn't currently expose a corrective API.
 
 **Healthcheck failing / container restarting**
 `/health` checks SQLite is reachable. The most common cause of failures is permissions on the `./data` volume — the container runs as UID 1000 and needs write access. `chown -R 1000:1000 ./data` on the host typically resolves it.
@@ -718,14 +651,11 @@ There's no separate config to back up — all settings are environment variables
 ├── db.py                 # SQLite data access layer (writes serialised via lock)
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
-├── import_spotify.py     # Spotify playlist importer (server-side; called by
-│                         #   POST /import/spotify — NOT a host script)
 ├── sources/              # Source clients
 │   ├── __init__.py       #   BaseClient + LanePool + RateLimiter + RemoteAlbum/RemoteTrack
 │   ├── discogs.py        #   Discogs client
 │   ├── musicbrainz.py    #   MusicBrainz client
-│   ├── deezer.py         #   Deezer client
-│   └── spotify.py        #   Spotify Web API client (Client Credentials)
+│   └── deezer.py         #   Deezer client
 │
 ├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
 │   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)
@@ -748,7 +678,7 @@ There's no separate config to back up — all settings are environment variables
 └── requirements-cli.txt  # Minimal deps for the `seekr` CLI on a host machine
 ```
 
-> **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer`, `sources.spotify` regardless.
+> **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer` regardless.
 
 ---
 
@@ -779,11 +709,10 @@ docker exec seekr python /app/diagnostics/diagnose_albums.py survey
 
 ### Process model
 
-The server is a single uvicorn worker. Background work (full syncs, Spotify imports) runs via FastAPI `BackgroundTasks` in the same process. This is deliberate:
+The server is a single uvicorn worker. Background work (full syncs) runs via FastAPI `BackgroundTasks` in the same process. This is deliberate:
 
-- A module-level `threading.Lock` (`_full_sync_lock`) prevents overlapping full syncs. Spotify imports run with no equivalent lock — multiple concurrent imports are allowed, and the per-job worker pool plus the DB write lock keep them consistent.
+- A module-level `threading.Lock` (`_full_sync_lock`) prevents overlapping full syncs.
 - All writes go through `db._tx()` which acquires a module-level write lock before opening a `BEGIN IMMEDIATE` transaction. Concurrent writers from multiple threads serialise cleanly.
-- Background-job state for Spotify imports (status, progress, summary) lives in a module-level `OrderedDict` capped at 50 entries. It is not persisted — restarting the container clears it.
 - Scaling horizontally would break all of these. Keep `--workers 1`.
 
 ### Data flow: `POST /artists`
@@ -842,20 +771,14 @@ Currently shipped migrations:
 |---|---|---|
 | 001 | `initial_schema` | Creates the `artists`, `albums`, and `tracks` tables together with their indexes, in one place. (Earlier per-step migrations were folded into this before the source-agnostic schema was introduced.) |
 | 002 | `unique_cross_refs` | Replaces the non-unique partial indexes on `artists.discogs_id` / `mb_id` / `deezer_id` with **UNIQUE** partial indexes. The non-unique form left it possible for two `artists` rows to point at the same external artist if two `POST /artists` requests raced past the application-level pre-check before either insert landed — common during collection imports, where collaborations cause the same contributing artist to be resolved from multiple albums in parallel. The unique form forces the second insert to fail hard at the DB layer; `db.add_artist` catches the `IntegrityError`, looks up the existing row by any cross-ref, and returns its `id` — so the caller's "ensure this artist is monitored" intent is satisfied either way. |
-| 003 | `settings` | Adds the key/value `settings` table backing runtime state that isn't artist/album data (currently the Spotify OAuth refresh token). |
+| 003 | `settings` | Adds the generic key/value `settings` table backing runtime state that isn't artist/album data. |
 | 004 | `genres` | Adds `genres` (one row per distinct genre, deduped on a normalized key) and the `album_genres` junction. Genres are album-level, read from the user's file tags by the importers; an artist's genres are aggregated from its albums at query time using a share rule (a genre must appear on a configurable fraction of the artist's tagged albums — see `SEEKR_GENRE_MIN_SHARE`) capped to the top N most popular (`SEEKR_GENRE_MAX_PER_ARTIST`), so a one-off album doesn't pollute the set and a sprawling tag list stays tidy. There is no stored `artist_genres` table, so tuning the rule needs no re-scan or rebuild. Both junction sides cascade on delete. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 
-### Importers vs server
+### Importers
 
-There are two filesystem-walking importers and one playlist importer for Spotify. The split between host-side and server-side reflects a hard constraint: the container doesn't mount the music directory, so anything that walks the filesystem has to run wherever the music lives.
-
-- **`seekr scan` and `seekr import-collection` are host-side**, and both are implemented **inline inside the single-file `seekr` CLI script** — not in separate Python modules. They drive the server purely through its HTTP API (the same `SeekrClient` HTTP wrapper that powers the rest of the CLI), so the container does not need to know they exist. They run on whatever machine can both read the music files and reach the server's HTTP port.
-
-- **`import_spotify.py` runs inside the server.** Spotify is a network source with no filesystem involvement, and the server already has the source clients (Discogs/MusicBrainz/Deezer) wired up — so doing the work in-process against `db` and `sources` directly is far simpler than the HTTP-dance the CLI used to do. The endpoint is `POST /import/spotify`; the CLI's `seekr import-spotify` is a thin wrapper that starts the job and polls its status. Detaching with Ctrl-C leaves the job running on the server; reattach with `seekr import-spotify --status <job_id>`.
-
-Spotify import jobs live in process memory (a capped OrderedDict, last 50) — they don't survive a container restart. A job that was running when the container restarts will appear gone (404 on the status GET) and the partial work it did is whatever made it into the DB before the restart.
+`seekr scan` and `seekr import-collection` are host-side, and both are implemented **inline inside the single-file `seekr` CLI script** — not in separate Python modules. They drive the server purely through its HTTP API (the same `SeekrClient` HTTP wrapper that powers the rest of the CLI), so the container does not need to know they exist. They run on whatever machine can both read the music files and reach the server's HTTP port. This reflects a hard constraint: the container doesn't mount the music directory, so anything that walks the filesystem has to run wherever the music lives.
 
 ---
 
@@ -869,7 +792,7 @@ DISCOGS_TOKEN=your_token uvicorn main:app --reload
 Useful tips:
 
 - The database is created automatically as `seekr.db` on first run. Schema migrations run automatically on startup. Override the location with `SEEKR_DB_PATH`.
-- `uvicorn --reload` is fine for iterating on routes, but be aware that the in-memory `_full_sync_lock` and `_spotify_jobs` registry are reset on every reload — don't trust the "already running" guard or any `--status` reattach across hot reloads.
+- `uvicorn --reload` is fine for iterating on routes, but be aware that the in-memory `_full_sync_lock` is reset on every reload — don't trust the "already running" guard across hot reloads.
 - Logs go to stdout, formatted with timestamps. uvicorn's own loggers are reconfigured at startup to match the rest of the app's format — see the top of `main.py`.
 - The interactive API docs at `/docs` are the fastest way to explore endpoints during development.
 
@@ -883,7 +806,7 @@ pip install -r requirements-cli.txt
 
 ### Running the smoke tests
 
-The project ships a small stdlib `unittest` suite covering the pure helpers (title normalisation, album matching, duration parsing, Spotify URL parsing), the `Database` schema + ownership/monitor-mode interactions, and the CLI's inline helpers (tag-ID classification, summary rendering). It is not a comprehensive functional test suite — it's a safety net against silent regressions in the bits of code that touch user data.
+The project ships a small stdlib `unittest` suite covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, and the CLI's inline helpers (tag-ID classification, summary rendering). It is not a comprehensive functional test suite — it's a safety net against silent regressions in the bits of code that touch user data.
 
 ```bash
 python -m venv .venv

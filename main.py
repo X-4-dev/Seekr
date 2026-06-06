@@ -28,10 +28,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
-import spotify_jobs
 from db import Database
 from matching import strip_disambiguation
-from sources.spotify import parse_playlist_arg
 from web import router as web_router
 from webauth import auth_outcome
 from sync import (
@@ -93,16 +91,6 @@ db = Database(os.environ.get("SEEKR_DB_PATH", "seekr.db"))
 sources: SourceRegistry  # initialized in lifespan
 
 _full_sync_lock = threading.Lock()
-
-
-# ---------------------------------------------------------------------------
-# Spotify import config
-#
-# The job registry itself lives in spotify_jobs (shared with the web UI).
-# ---------------------------------------------------------------------------
-
-SPOTIFY_CLIENT_ID = os.environ.get("SPOTIFY_CLIENT_ID", "")
-SPOTIFY_CLIENT_SECRET = os.environ.get("SPOTIFY_CLIENT_SECRET", "")
 
 
 # ---------------------------------------------------------------------------
@@ -437,8 +425,7 @@ def add_artist(body: ArtistAddRequest):
     # If the caller didn't supply cross-references for the other two
     # sources, fall back to name-based resolution so the initial sync
     # has IDs to work with. The collection importer supplies these
-    # itself and skips this path; the Spotify importer still
-    # relies on it.
+    # itself and skips this path; add-by-name flows still rely on it.
     discogs_id = body.discogs_id
     mb_id = body.mb_id
     deezer_id = body.deezer_id
@@ -940,80 +927,3 @@ def sync_status():
     return {"running": _full_sync_lock.locked()}
 
 
-# ---------------------------------------------------------------------------
-# Spotify playlist import
-#
-# Two endpoints:
-#   POST /import/spotify        kick off a background job, return job_id
-#   GET  /import/spotify/{id}   poll status + (when finished) full summary
-#
-# A third endpoint GET /import/spotify lists recent jobs (cap 50). The
-# CLI uses the POST + GET-by-id pair; the list endpoint is human QoL for
-# /docs and ad-hoc curl.
-# ---------------------------------------------------------------------------
-
-
-class SpotifyImportRequest(BaseModel):
-    """Body for POST /import/spotify.
-
-    `playlist` accepts a Spotify URL, URI (`spotify:playlist:...`), or
-    bare 22-character playlist ID. The server parses it; the CLI does
-    a sanity-check first so users get a fast local error.
-    """
-    playlist: str
-    dry_run: bool = False
-    workers: int = 2
-
-
-@app.post("/import/spotify")
-def start_spotify_import(
-    body: SpotifyImportRequest,
-    background_tasks: BackgroundTasks,
-):
-    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
-        raise HTTPException(
-            400,
-            "Spotify import is not configured on this server. "
-            "Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET and restart.",
-        )
-
-    try:
-        playlist_id = parse_playlist_arg(body.playlist)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-
-    workers = max(1, min(body.workers, 64))
-    job_id = spotify_jobs.new_job(playlist_id, body.dry_run, workers)
-    background_tasks.add_task(
-        spotify_jobs.run_job,
-        job_id,
-        db=db,
-        sources=sources,
-        client_id=SPOTIFY_CLIENT_ID,
-        client_secret=SPOTIFY_CLIENT_SECRET,
-        playlist_id=playlist_id,
-        dry_run=body.dry_run,
-        workers=workers,
-        refresh_token=db.get_setting(spotify_jobs.REFRESH_TOKEN_KEY),
-    )
-    return {
-        "status": "started",
-        "job_id": job_id,
-        "playlist_id": playlist_id,
-        "dry_run": body.dry_run,
-        "workers": workers,
-    }
-
-
-@app.get("/import/spotify/{job_id}")
-def get_spotify_import(job_id: str):
-    snap = spotify_jobs.snapshot(job_id)
-    if snap is None:
-        raise HTTPException(404, "Unknown job_id (or evicted from history)")
-    return snap
-
-
-@app.get("/import/spotify")
-def list_spotify_imports():
-    """Most-recent-first list of known jobs."""
-    return spotify_jobs.list_jobs()

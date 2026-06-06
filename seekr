@@ -78,38 +78,18 @@ Identifiers:
                                                 summaries/ (override with
                                                 --summary-file PATH).
 
-    seekr import-spotify <url|uri|id>        Import artists from a Spotify
-                                                playlist and mark all their
-                                                missing albums as wanted.
-                                                Accepts open.spotify.com URLs,
-                                                spotify:playlist:<id> URIs,
-                                                or bare 22-char playlist IDs.
-                                                Runs server-side; the server
-                                                needs SPOTIFY_CLIENT_ID and
-                                                SPOTIFY_CLIENT_SECRET set.
-
-    seekr import-spotify --status <job_id>   Re-attach to a running or
-                                                completed Spotify-import job
-                                                (e.g. after Ctrl-C detach).
-
 Examples:
     seekr add "Hybrid" "Logistics" 5129
     seekr want artist "Apollo 440" "Hybrid"
     seekr missing "Apollo 440"
     seekr scan /music
     seekr import-collection /music --workers 4
-    seekr import-spotify https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
 
 Configuration:
     SEEKR_URL                base URL of the seekr server
                              (default: http://localhost:8000)
     SEEKR_API_KEY            API key if server authentication is enabled
     SEEKR_MUSIC_ROOT         default path for `seekr scan` with no argument
-
-    `import-spotify` requires SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET
-    to be set on the SERVER (not the CLI host) — the import runs inside
-    the container against /import/spotify. Create an app at
-    https://developer.spotify.com/dashboard
 
 Dependencies:
     Always required:  requests
@@ -134,7 +114,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, TypeVar
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -2796,195 +2776,6 @@ def cmd_import_collection(args: list[str]) -> None:
 
 
 # ===========================================================================
-# § import-spotify — Spotify playlist importer (server-side execution)
-#
-# The CLI used to do all the work itself: auth to Spotify, paginate the
-# playlist, search Discogs for each artist, POST /artists, POST
-# /artists/<id>/wanted. That logic now lives on the server behind
-# `POST /import/spotify`. The CLI's job here is just: parse the playlist
-# arg (locally, for a fast error), kick off the job, poll until done.
-# ===========================================================================
-
-
-_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
-
-
-def parse_playlist_arg(arg: str) -> str:
-    """Extract a Spotify playlist ID from a URL, URI, or bare ID.
-
-    Done client-side so a typo gives an immediate local error instead of
-    a 400 round-trip. The server also validates (the two implementations
-    must stay in sync — keep this trivial).
-    """
-    raw = arg.strip()
-
-    if raw.startswith("spotify:"):
-        parts = raw.split(":")
-        if len(parts) == 3 and parts[1] == "playlist":
-            candidate = parts[2]
-            if _PLAYLIST_ID_RE.match(candidate):
-                return candidate
-        raise SystemExit(f"unrecognised Spotify URI: {arg!r}")
-
-    if raw.startswith(("http://", "https://")):
-        parsed = urlparse(raw)
-        host = (parsed.hostname or "").lower()
-        # Strict host check — keep in sync with sources/spotify.py.
-        if host != "spotify.com" and not host.endswith(".spotify.com"):
-            raise SystemExit(f"not a spotify.com URL: {arg!r}")
-        parts = [p for p in (parsed.path or "").split("/") if p]
-        if "playlist" in parts:
-            idx = parts.index("playlist")
-            if idx + 1 < len(parts):
-                candidate = parts[idx + 1]
-                if _PLAYLIST_ID_RE.match(candidate):
-                    return candidate
-        raise SystemExit(f"could not find a playlist ID in URL: {arg!r}")
-
-    if _PLAYLIST_ID_RE.match(raw):
-        return raw
-
-    raise SystemExit(
-        f"could not parse {arg!r} as a Spotify playlist ID, URI, or URL"
-    )
-
-
-def _print_spotify_summary(result: dict) -> None:
-    """Format the server's import result the same way the old client did."""
-    print("\n" + "=" * 60)
-    name = result.get("playlist_name") or "(unknown)"
-    print(f"SPOTIFY IMPORT SUMMARY — {name!r}")
-    print("=" * 60)
-    stats = result.get("stats") or {}
-    for k, v in stats.items():
-        print(f"{k.replace('_', ' ').title():35} {v}")
-
-    unmatched = result.get("unmatched_artists") or []
-    if unmatched:
-        print("\nUNMATCHED ARTISTS (not added)")
-        print("-" * 60)
-        for name in unmatched:
-            print(f"  {name}")
-
-
-def cmd_import_spotify(args: list[str]) -> None:
-    p = argparse.ArgumentParser(prog="seekr import-spotify")
-    p.add_argument("playlist", nargs="?",
-                   help="Spotify playlist URL, URI, or 22-char ID")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--workers", type=int, default=2)
-    p.add_argument("--verbose", action="store_true")
-    p.add_argument(
-        "--poll-interval", type=float, default=2.0,
-        help="Seconds between status polls (default: 2.0)",
-    )
-    p.add_argument(
-        "--status", metavar="JOB_ID",
-        help="Re-attach to an in-flight or completed job by id and poll "
-             "it until done. Mutually exclusive with PLAYLIST.",
-    )
-    ns = p.parse_args(args)
-
-    _setup_logging(verbose=ns.verbose)
-
-    if ns.status and ns.playlist:
-        error("--status and PLAYLIST are mutually exclusive")
-    if not ns.status and not ns.playlist:
-        error("provide a playlist (URL/URI/ID) or --status JOB_ID")
-
-    if ns.status:
-        job_id = ns.status
-        log.info("re-attaching to job %s", job_id)
-    else:
-        # Local validation so a typo doesn't even hit the network.
-        playlist_id = parse_playlist_arg(ns.playlist)
-
-        # Kick off the job.
-        started = api_post("/import/spotify", {
-            "playlist": playlist_id,
-            "dry_run": ns.dry_run,
-            "workers": max(1, min(ns.workers, 64)),
-        })
-        job_id = started.get("job_id")
-        if not job_id:
-            error(f"server did not return a job_id: {started!r}")
-        log.info("import job %s queued for playlist %s", job_id, playlist_id)
-
-    _poll_spotify_job(job_id, poll_interval=ns.poll_interval)
-
-
-def _poll_spotify_job(job_id: str, *, poll_interval: float) -> None:
-    """Poll a job until terminal, then print its summary. Exits the
-    process — does not return on success."""
-    import time
-
-    # Cap consecutive transient poll failures so a permanently-dead
-    # server doesn't get a CLI that polls forever. SeekrClient already
-    # retries 5xx/429 inside one call; this ceiling counts failures
-    # after those retries have been exhausted.
-    MAX_CONSECUTIVE_FAILURES = 10
-    consecutive_failures = 0
-
-    last_done = -1
-    last_total = -1
-    interval = max(0.25, poll_interval)
-
-    while True:
-        try:
-            time.sleep(interval)
-        except KeyboardInterrupt:
-            print()
-            log.info(
-                "detached from job %s (still running on server). "
-                "Reattach with: seekr import-spotify --status %s",
-                job_id, job_id,
-            )
-            sys.exit(130)
-
-        # Tolerant poll: a single transient failure shouldn't abort a
-        # long-running watch. Hard 4xx (e.g. 404 if the job was evicted)
-        # still exits immediately.
-        result = client().get(f"/import/spotify/{job_id}")
-        if request_failed(result):
-            if result.status_code == 404:
-                error(f"job {job_id} no longer known to the server "
-                      f"(evicted from history?)")
-            consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                error(f"gave up after {MAX_CONSECUTIVE_FAILURES} consecutive "
-                      f"poll failures (last: HTTP {result.status_code} "
-                      f"{result.detail or ''}). Re-attach with: "
-                      f"seekr import-spotify --status {job_id}")
-            log.warning(
-                "poll failed (HTTP %d %s); %d/%d before giving up",
-                result.status_code, result.detail or "",
-                consecutive_failures, MAX_CONSECUTIVE_FAILURES,
-            )
-            continue
-
-        consecutive_failures = 0
-        snap = result
-        status = snap.get("status")
-        prog = snap.get("progress") or {}
-        done = prog.get("done", 0)
-        total = prog.get("total", 0)
-
-        if (done, total) != (last_done, last_total):
-            if total:
-                print(f"  [{done}/{total}] artists processed...",
-                      file=sys.stderr, flush=True)
-            last_done, last_total = done, total
-
-        if status == "ok":
-            _print_spotify_summary(snap.get("result") or {})
-            sys.exit(0)
-        if status == "error":
-            error(f"import failed: {snap.get('error') or 'unknown error'}")
-        # else: status in ("queued", "running") — keep polling
-
-
-
-# ===========================================================================
 # § main
 # ===========================================================================
 
@@ -3004,7 +2795,6 @@ COMMANDS = {
     "own": cmd_own,
     "scan": cmd_scan,
     "import-collection": cmd_import_collection,
-    "import-spotify": cmd_import_spotify,
 }
 
 

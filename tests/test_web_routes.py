@@ -254,9 +254,8 @@ class UiGetPageTest(_RouteFixture):
         r = self.client.get("/ui/albums/999/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
 
-    def test_wanted_sync_import_settings_pages(self):
-        for path in ("/ui/wanted", "/ui/sync", "/ui/partials/sync-status",
-                     "/ui/import", "/ui/settings"):
+    def test_wanted_sync_pages(self):
+        for path in ("/ui/wanted", "/ui/sync", "/ui/partials/sync-status"):
             with self.subTest(path=path):
                 self.assertEqual(
                     self.client.get(path, headers=_HEADERS).status_code, 200,
@@ -491,92 +490,6 @@ class GenreRouteTest(_RouteFixture):
         # letter jumps preserve it) and is surfaced as a removable pill.
         self.assertIn(f'name="genres" value="{gid}"', r.text)
         self.assertIn("active-filters", r.text)
-
-
-@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
-class SpotifyImportRouteTest(_RouteFixture):
-    def _no_csrf(self):
-        return patch.multiple(
-            web,
-            _csrf_header_ok=lambda request: True,
-            _csrf_value_ok=lambda request, token: True,
-        )
-
-    def test_import_start_not_configured(self):
-        with self._no_csrf(), \
-             patch.object(web, "SPOTIFY_CLIENT_ID", ""), \
-             patch.object(web, "SPOTIFY_CLIENT_SECRET", ""):
-            r = self.client.post(
-                "/ui/import/start", headers=_HEADERS,
-                data={"playlist": "37i9dQZF1DXcBWIGoYBM5M"},
-            )
-        self.assertEqual(r.status_code, 200)
-        self.assertIn("not configured", r.text)
-
-    def test_import_start_bad_playlist(self):
-        with self._no_csrf(), \
-             patch.object(web, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(web, "SPOTIFY_CLIENT_SECRET", "secret"):
-            r = self.client.post(
-                "/ui/import/start", headers=_HEADERS,
-                data={"playlist": "not valid!!"},
-            )
-        self.assertEqual(r.status_code, 200)  # error rendered into the fragment
-
-    def test_import_start_kicks_off_job(self):
-        with self._no_csrf(), \
-             patch.object(web, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(web, "SPOTIFY_CLIENT_SECRET", "secret"), \
-             patch.object(web.spotify_jobs, "run_job"):
-            r = self.client.post(
-                "/ui/import/start", headers=_HEADERS,
-                data={"playlist": "37i9dQZF1DXcBWIGoYBM5M"},
-            )
-        self.assertEqual(r.status_code, 200)
-
-    def test_partial_import_unknown_job(self):
-        r = self.client.get("/ui/partials/import/nojob", headers=_HEADERS)
-        self.assertEqual(r.status_code, 200)
-
-    def test_settings_status_message(self):
-        r = self.client.get("/ui/settings?spotify=connected", headers=_HEADERS)
-        self.assertEqual(r.status_code, 200)
-
-    def test_spotify_connect_not_ready(self):
-        with patch.object(web, "SPOTIFY_CLIENT_ID", ""), \
-             patch.object(web, "SEEKR_PUBLIC_URL", ""):
-            r = self.client.get(
-                "/ui/settings/spotify/connect", headers=_HEADERS,
-                follow_redirects=False,
-            )
-        self.assertEqual(r.status_code, 303)
-        self.assertIn("notready", r.headers["location"])
-
-    def test_spotify_callback_badstate(self):
-        # No session state stored -> state mismatch -> badstate redirect.
-        r = self.client.get(
-            "/ui/settings/spotify/callback?code=c&state=s", headers=_HEADERS,
-            follow_redirects=False,
-        )
-        self.assertEqual(r.status_code, 303)
-        self.assertIn("badstate", r.headers["location"])
-
-    def test_spotify_callback_denied(self):
-        r = self.client.get(
-            "/ui/settings/spotify/callback?error=access_denied", headers=_HEADERS,
-            follow_redirects=False,
-        )
-        self.assertIn("denied", r.headers["location"])
-
-    def test_spotify_disconnect(self):
-        self.db.set_setting(web.spotify_jobs.REFRESH_TOKEN_KEY, "rt")
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/settings/spotify/disconnect", headers=_HEADERS,
-                data={"csrf": "x"}, follow_redirects=False,
-            )
-        self.assertEqual(r.status_code, 303)
-        self.assertIsNone(self.db.get_setting(web.spotify_jobs.REFRESH_TOKEN_KEY))
 
 
 if __name__ == "__main__":

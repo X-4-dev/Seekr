@@ -134,7 +134,7 @@ class MusicBrainzClient(BaseClient):
 
         (This mirrors the Deezer resolve_artist fix. For the collection
         importer mb_id comes from tags and bypasses this path; it's still
-        used by the Spotify importer and any add-by-name flow.)
+        used by any add-by-name flow.)
         """
         data = self.get(
             "/artist",

@@ -830,14 +830,14 @@ class GenreAggregationTest(_DBFixture):
 
 
 class SettingsTest(_DBFixture):
-    """The m003 key/value settings store backing the Spotify OAuth token."""
+    """The m003 generic key/value settings store."""
 
     def test_missing_key_returns_none(self):
         self.assertIsNone(self.db.get_setting("nope"))
 
     def test_set_then_get(self):
-        self.db.set_setting("spotify_refresh_token", "abc123")
-        self.assertEqual(self.db.get_setting("spotify_refresh_token"), "abc123")
+        self.db.set_setting("some_key", "abc123")
+        self.assertEqual(self.db.get_setting("some_key"), "abc123")
 
     def test_set_overwrites(self):
         self.db.set_setting("k", "v1")

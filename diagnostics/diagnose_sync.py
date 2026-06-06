@@ -56,9 +56,6 @@ Config is read from the environment EXACTLY like the app (PROXY_URL,
 RATE_LIMIT_PROFILE, PROXY_IP_COUNT, *_TOKEN, *_USER_AGENT, HTTP_*_TIMEOUT,
 MAX_WORKERS). Pass --env-file to load a .env first so you can point this at
 your production config. --proxy overrides PROXY_URL.
-
-NOTE: Spotify import is NOT part of a sync (it's a one-off playlist importer
-hitting Spotify directly), so it is intentionally out of scope here.
 """
 
 from __future__ import annotations

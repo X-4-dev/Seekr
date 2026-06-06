@@ -383,45 +383,6 @@ class WantedAggregateTest(_MainFixture):
         self.assertEqual(main.missing_albums(aid)[0]["artistName"], "Dubstar")
 
 
-class SpotifyImportTest(_MainFixture):
-    class _FakeBG:
-        def add_task(self, fn, *a, **kw):
-            pass  # don't actually run the import
-
-    def test_not_configured_400(self):
-        with patch.object(main, "SPOTIFY_CLIENT_ID", ""), \
-             patch.object(main, "SPOTIFY_CLIENT_SECRET", ""):
-            body = main.SpotifyImportRequest(playlist="37i9dQZF1DXcBWIGoYBM5M")
-            with self.assertRaises(HTTPException) as cm:
-                main.start_spotify_import(body, self._FakeBG())
-        self.assertEqual(cm.exception.status_code, 400)
-
-    def test_bad_playlist_arg_400(self):
-        with patch.object(main, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(main, "SPOTIFY_CLIENT_SECRET", "secret"):
-            body = main.SpotifyImportRequest(playlist="not a playlist!!")
-            with self.assertRaises(HTTPException) as cm:
-                main.start_spotify_import(body, self._FakeBG())
-        self.assertEqual(cm.exception.status_code, 400)
-
-    def test_started_returns_job_id(self):
-        with patch.object(main, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(main, "SPOTIFY_CLIENT_SECRET", "secret"):
-            body = main.SpotifyImportRequest(playlist="37i9dQZF1DXcBWIGoYBM5M")
-            res = main.start_spotify_import(body, self._FakeBG())
-        self.assertEqual(res["status"], "started")
-        self.assertIn("job_id", res)
-        self.assertEqual(res["playlist_id"], "37i9dQZF1DXcBWIGoYBM5M")
-
-    def test_get_unknown_job_404(self):
-        with self.assertRaises(HTTPException) as cm:
-            main.get_spotify_import("nonexistent")
-        self.assertEqual(cm.exception.status_code, 404)
-
-    def test_list_imports_returns_list(self):
-        self.assertIsInstance(main.list_spotify_imports(), list)
-
-
 class FullSyncTest(_MainFixture):
     class _FakeBG:
         """BackgroundTasks stand-in that runs the task synchronously so the

@@ -116,21 +116,6 @@ class ConfigPredicateTest(unittest.TestCase):
         with patch.object(web, "SEEKR_UI_PASSWORD", "secret"):
             self.assertTrue(web._ui_enabled())
 
-    def test_spotify_configured_requires_both(self):
-        with patch.object(web, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(web, "SPOTIFY_CLIENT_SECRET", ""):
-            self.assertFalse(web._spotify_configured())
-        with patch.object(web, "SPOTIFY_CLIENT_ID", "id"), \
-             patch.object(web, "SPOTIFY_CLIENT_SECRET", "secret"):
-            self.assertTrue(web._spotify_configured())
-
-    def test_redirect_uri_built_from_public_url(self):
-        with patch.object(web, "SEEKR_PUBLIC_URL", "https://seekr.example"):
-            self.assertEqual(
-                web._spotify_redirect_uri(),
-                "https://seekr.example/ui/settings/spotify/callback",
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

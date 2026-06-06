@@ -376,24 +376,6 @@ class ResolveFromNameSkipTest(unittest.TestCase):
         self.assertEqual(ctx.stats.get("albums_skipped_compilation_name"), None)
 
 
-class ParsePlaylistArgDuplicationTest(unittest.TestCase):
-    """The CLI ships its own copy of parse_playlist_arg (the comment in
-    the source acknowledges this). Verify the CLI copy stays in sync
-    with sources/spotify.py on a representative input set."""
-
-    def test_parity_with_server_module(self):
-        from sources.spotify import parse_playlist_arg as server_parse
-
-        ok_id = "37i9dQZF1DXcBWIGoYBM5M"
-        for arg in (
-            ok_id,
-            f"spotify:playlist:{ok_id}",
-            f"https://open.spotify.com/playlist/{ok_id}",
-        ):
-            with self.subTest(arg=arg):
-                self.assertEqual(cli.parse_playlist_arg(arg), server_parse(arg))
-
-
 class NameMatchesTest(unittest.TestCase):
     def test_exact_case_insensitive(self):
         self.assertTrue(cli._name_matches("$uicideboy$", "$UICIDEBOY$"))
