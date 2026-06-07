@@ -1,0 +1,96 @@
+"""
+Shared pytest fixtures for the Soularr test suite.
+
+soularr.py is a flat module that keeps most of its configuration in module-level
+globals which its functions read directly. To test those functions in isolation
+we (a) import the module once, (b) reset every mutable global to a known default
+before each test, and (c) patch out the network client and time.sleep so nothing
+ever touches a real slskd/discogsr instance or actually waits.
+"""
+import sys
+import os
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import soularr  # noqa: E402
+
+
+# Sensible default values applied to soularr's config globals before each test.
+# Individual tests override whatever they care about via the `s` fixture object.
+_DEFAULT_GLOBALS = {
+    "slskd_api_key": "test-key",
+    "slskd_download_dir": "/downloads",
+    "slskd_host_url": "http://slskd:5030",
+    "discogsr_host_url": "http://discogsr:8001",
+    "delete_searches": True,
+    "stalled_speed_threshold": 100,
+    "stalled_speed_polls": 12,
+    "slskd_url_base": "/",
+    "ignored_users": [],
+    "download_filtering": False,
+    "use_extension_whitelist": False,
+    "extensions_whitelist": ["txt", "jpg"],
+    "minimum_match_ratio": 0.5,
+    "max_albums_per_run": 0,
+    "remove_wanted_on_failure": True,
+    "enable_search_denylist": False,
+    "max_search_failures": 3,
+    "search_workers": 1,
+    "max_user_rejections": 3,
+    "rejection_decay_hours": 168,
+    "allowed_filetypes": ["flac", "mp3"],
+    "search_blacklist": [],
+    "title_blacklist": [],
+    "slskd_version_supported": True,
+}
+
+
+@pytest.fixture(autouse=True)
+def reset_state(monkeypatch, tmp_path):
+    """
+    Reset all mutable soularr globals before every test and point file-path
+    globals at a per-test temp directory. Also stubs time.sleep to a no-op so
+    polling loops run instantly.
+    """
+    for name, value in _DEFAULT_GLOBALS.items():
+        # Use copies for mutable containers so tests can't leak into each other.
+        monkeypatch.setattr(soularr, name, list(value) if isinstance(value, list) else value)
+
+    # Runtime caches.
+    monkeypatch.setattr(soularr, "search_cache", {})
+    monkeypatch.setattr(soularr, "folder_cache", {})
+    monkeypatch.setattr(soularr, "broken_user", [])
+    monkeypatch.setattr(soularr, "user_load", {})
+    monkeypatch.setattr(soularr, "user_rejections", {})
+
+    # File paths -> temp dir.
+    monkeypatch.setattr(soularr, "lock_file_path", str(tmp_path / ".soularr.lock"))
+    monkeypatch.setattr(soularr, "config_file_path", str(tmp_path / "config.ini"))
+    monkeypatch.setattr(soularr, "failure_file_path", str(tmp_path / "failure_list.txt"))
+    monkeypatch.setattr(soularr, "denylist_file_path", str(tmp_path / "search_denylist.json"))
+    monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
+    monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
+    monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
+    monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
+
+    # Never actually sleep.
+    monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
+
+    yield
+
+
+@pytest.fixture
+def s():
+    """Convenience handle to the soularr module under test."""
+    return soularr
+
+
+@pytest.fixture
+def mock_slskd(monkeypatch):
+    """Replace the global slskd proxy with a MagicMock and return it."""
+    m = MagicMock()
+    monkeypatch.setattr(soularr, "slskd", m)
+    return m

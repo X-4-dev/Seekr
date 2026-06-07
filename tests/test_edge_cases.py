@@ -1,0 +1,194 @@
+"""Targeted tests for error-handling branches and rarely-hit edge cases."""
+import configparser
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+
+# --------------------------------------------------------------------------- #
+# cancel_and_delete: os.remove failure is swallowed
+# --------------------------------------------------------------------------- #
+def test_cancel_and_delete_remove_failure_swallowed(s, mock_slskd, tmp_path, monkeypatch):
+    s.slskd_download_dir = str(tmp_path)
+    album_dir = tmp_path / "AlbumFolder"
+    album_dir.mkdir()
+    (album_dir / "song.flac").write_text("data")
+    monkeypatch.setattr(s.os, "remove", MagicMock(side_effect=OSError("locked")))
+    files = [{
+        "username": "u", "id": "1",
+        "filename": "remote\\AlbumFolder\\song.flac",
+        "file_dir": "remote\\AlbumFolder",
+    }]
+    # Must not raise even though os.remove fails.
+    s.cancel_and_delete(files)
+
+
+# --------------------------------------------------------------------------- #
+# check_for_match: count matches but album_match fails -> continue
+# --------------------------------------------------------------------------- #
+def test_check_for_match_count_ok_but_names_mismatch(s, mock_slskd):
+    s.allowed_filetypes = ["flac"]
+    s.minimum_match_ratio = 0.99
+    # Correct number of flac files, but names don't match the wanted tracks.
+    mock_slskd.users.directory.return_value = [{"files": [{"filename": "zzzzzz.flac"}]}]
+    found, _, _ = s.check_for_match(
+        [{"title": "Totally Different Track"}], "flac", ["d"], "u", "Album"
+    )
+    assert found is False
+
+
+# --------------------------------------------------------------------------- #
+# slskd_do_enqueue: get_downloads transient failure then success
+# --------------------------------------------------------------------------- #
+def test_enqueue_get_downloads_transient_then_success(s, mock_slskd):
+    mock_slskd.transfers.enqueue.return_value = True
+    good = {"directories": [{
+        "directory": "dir",
+        "files": [{"filename": "dir\\song.flac", "id": "id1", "size": 10}],
+    }]}
+    mock_slskd.transfers.get_downloads.side_effect = [Exception("blip"), good]
+    result = s.slskd_do_enqueue("u", [{"filename": "dir\\song.flac", "size": 10}], "dir")
+    assert result is not None and result[0]["id"] == "id1"
+
+
+def test_enqueue_cancel_unrequested_failure_swallowed(s, mock_slskd):
+    mock_slskd.transfers.enqueue.return_value = True
+    mock_slskd.transfers.get_downloads.return_value = {"directories": [{
+        "directory": "dir",
+        "files": [
+            {"filename": "dir\\song.flac", "id": "wanted", "size": 10},
+            {"filename": "dir\\junk.nfo", "id": "junk", "size": 1},
+        ],
+    }]}
+    mock_slskd.transfers.cancel_download.side_effect = Exception("cant cancel")
+    result = s.slskd_do_enqueue("u", [{"filename": "dir\\song.flac", "size": 10}], "dir")
+    # Wanted file still tracked despite cancel failure on the junk file.
+    assert len(result) == 1
+
+
+# --------------------------------------------------------------------------- #
+# try_multi_enqueue: ignored user / missing filetype are skipped
+# --------------------------------------------------------------------------- #
+def test_try_multi_skips_ignored_and_missing_filetype(s, monkeypatch):
+    s.ignored_users = ["ignored"]
+    album = {
+        "id": 1, "title": "Album", "artistName": "Artist",
+        "media": [{"mediumNumber": 1, "tracks": [{"title": "t"}]}],
+    }
+    seen = []
+    monkeypatch.setattr(s, "check_for_match",
+                        lambda tracks, ft, dirs, user, title: seen.append(user) or (False, {}, ""))
+    results = {
+        "ignored": {"flac": ["d"]},   # skipped: ignored user
+        "nomp3": {"mp3": ["d"]},       # skipped: no flac key
+    }
+    ok, _ = s.try_multi_enqueue(album, results, "flac")
+    assert ok is False
+    assert seen == []  # neither user reached check_for_match
+
+
+# --------------------------------------------------------------------------- #
+# is_slskd_version_supported: unsupported version logs and returns False
+# --------------------------------------------------------------------------- #
+def test_version_supported_false_for_old(s, mock_slskd):
+    s.slskd_version_supported = None
+    mock_slskd.application.version.return_value = "0.20.0"
+    assert s.is_slskd_version_supported() is False
+
+
+# --------------------------------------------------------------------------- #
+# grab_most_wanted: denylist + purge branches exercised
+# --------------------------------------------------------------------------- #
+def test_grab_most_wanted_denylist_and_purge(s, monkeypatch):
+    s.enable_search_denylist = True
+    s.remove_wanted_on_failure = True
+    monkeypatch.setattr(s, "search_and_queue",
+                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    updated = []
+    purged = []
+    monkeypatch.setattr(s, "update_denylist_from_results",
+                        lambda failed, grab: updated.append(1))
+    monkeypatch.setattr(s, "purge_failed_from_wanted", lambda f: purged.extend(f))
+    count = s.grab_most_wanted([{"id": 3}])
+    assert count == 1
+    assert updated
+    assert purged
+
+
+# --------------------------------------------------------------------------- #
+# Persistence IOError branches
+# --------------------------------------------------------------------------- #
+def test_save_grab_list_ioerror_swallowed(s, monkeypatch):
+    monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+    # Must not raise.
+    s.save_grab_list("/whatever", {1: {}})
+
+
+def test_save_search_denylist_ioerror_swallowed(s, monkeypatch):
+    monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+    s.save_search_denylist("/whatever", {})
+
+
+def test_save_folder_cache_ioerror_swallowed(s, monkeypatch):
+    monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+    s.save_folder_cache("/whatever", {})
+
+
+def test_save_rejected_users_ioerror_swallowed(s, monkeypatch):
+    monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+    s.save_rejected_users("/whatever", ["u"])
+
+
+def test_load_rejected_users_ioerror_returns_empty(s, monkeypatch, tmp_path):
+    path = tmp_path / "ru.txt"
+    path.write_text("u")
+    monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("locked")))
+    assert s.load_rejected_users(str(path)) == []
+
+
+# --------------------------------------------------------------------------- #
+# monitor_downloads: remove_completed_downloads failure swallowed after import
+# --------------------------------------------------------------------------- #
+def test_monitor_remove_completed_failure_swallowed(s, mock_slskd, monkeypatch):
+    monkeypatch.setattr(s, "process_completed_album", lambda data, failed: None)
+    monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+    mock_slskd.transfers.get_download.return_value = {
+        "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+    mock_slskd.transfers.remove_completed_downloads.side_effect = Exception("api down")
+    grab_list = {1: {
+        "title": "T", "artist": "A",
+        "files": [{"username": "u", "id": "1", "filename": "f",
+                   "status": {"state": "Completed, Succeeded",
+                              "bytesTransferred": 10, "averageSpeed": 0}}],
+    }}
+    # Should complete without raising despite the cleanup API failing.
+    s.monitor_downloads(grab_list, [])
+
+
+# --------------------------------------------------------------------------- #
+# main: fatal error in the inner block exits cleanly
+# --------------------------------------------------------------------------- #
+def test_main_fatal_error_exits_zero(s, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["soularr.py", "--no-lock-file"])
+    monkeypatch.setattr(s, "is_docker", lambda: False)
+
+    def fake_setup_file_paths(args):
+        s.folder_cache_path = str(tmp_path / "fc.json")
+        s.lock_file_path = str(tmp_path / ".lock")
+
+    monkeypatch.setattr(s, "setup_file_paths", fake_setup_file_paths)
+    monkeypatch.setattr(s, "load_and_validate_config", lambda: configparser.ConfigParser())
+    monkeypatch.setattr(s, "setup_logging", lambda cfg: None)
+    monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+    monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
+    monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
+    monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+    monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
+    monkeypatch.setattr(s, "collect_wanted_records",
+                        MagicMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(s, "save_folder_cache", lambda p, c: None)
+    with pytest.raises(SystemExit) as exc:
+        s.main()
+    assert exc.value.code == 0

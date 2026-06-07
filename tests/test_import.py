@@ -1,0 +1,215 @@
+"""Tests for the post-download file move, tagging and staging logic."""
+import os
+from unittest.mock import MagicMock
+
+import pytest
+
+
+def _album_data(files, **extra):
+    return {
+        "album_id": 1,
+        "title": "Album",
+        "artist": "Artist",
+        "year": "2020",
+        "filetype": "flac",
+        "files": files,
+        **extra,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# _failed_entry_from_album_data
+# --------------------------------------------------------------------------- #
+class TestFailedEntry:
+    def test_shape(self, s):
+        entry = s._failed_entry_from_album_data(_album_data([]))
+        assert entry == {"id": 1, "title": "Album", "artistName": "Artist"}
+
+
+# --------------------------------------------------------------------------- #
+# move_files_to_import_folder
+# --------------------------------------------------------------------------- #
+class TestMoveFiles:
+    def test_moves_files(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "remote\\SrcFolder",
+            "filename": "remote\\SrcFolder\\song.flac",
+        }]
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), [])
+        assert ok is True
+        assert (import_folder / "song.flac").exists()
+        assert files[0]["import_path"] == str(import_folder / "song.flac")
+
+    def test_multi_disk_prefixes_filename(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "remote\\SrcFolder",
+            "filename": "remote\\SrcFolder\\song.flac",
+            "disk_no": 2, "disk_count": 2,
+        }]
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), [])
+        assert ok is True
+        assert (import_folder / "Disk 2 - song.flac").exists()
+
+    def test_missing_source_skipped(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "remote\\SrcFolder",
+            "filename": "remote\\SrcFolder\\gone.flac",
+        }]
+        # Source file never created -> FileNotFoundError handled, still ok.
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), [])
+        assert ok is True
+
+    def test_move_failure_rolls_back(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "a.flac").write_text("a")
+        (src_dir / "b.flac").write_text("b")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\a.flac"},
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\b.flac"},
+        ]
+
+        # First move succeeds, second raises a generic error -> rollback.
+        real_move = s.shutil.move
+        calls = {"n": 0}
+
+        def flaky_move(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk full")
+            return real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", flaky_move)
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+        # First file rolled back to source.
+        assert (src_dir / "a.flac").exists()
+
+
+# --------------------------------------------------------------------------- #
+# cleanup_source_dirs
+# --------------------------------------------------------------------------- #
+class TestCleanupSourceDirs:
+    def test_removes_empty_dir(self, s, tmp_path):
+        d = tmp_path / "empty"
+        d.mkdir()
+        s.cleanup_source_dirs([str(d)], str(tmp_path / "import"))
+        assert not d.exists()
+
+    def test_keeps_nonempty_dir(self, s, tmp_path):
+        d = tmp_path / "full"
+        d.mkdir()
+        (d / "leftover.flac").write_text("x")
+        s.cleanup_source_dirs([str(d)], str(tmp_path / "import"))
+        assert d.exists()
+
+    def test_skips_import_folder_itself(self, s, tmp_path):
+        imp = tmp_path / "import"
+        imp.mkdir()
+        s.cleanup_source_dirs([str(imp)], str(imp))
+        assert imp.exists()
+
+
+# --------------------------------------------------------------------------- #
+# write_audio_tags
+# --------------------------------------------------------------------------- #
+class TestWriteAudioTags:
+    def test_tags_audio_files(self, s, monkeypatch, tmp_path):
+        song = MagicMock()
+        song.__setitem__ = MagicMock()
+        load = MagicMock(return_value=song)
+        monkeypatch.setattr(s.music_tag, "load_file", load)
+        files = [{"import_path": str(tmp_path / "x.flac")}]
+        s.write_audio_tags(_album_data(files))
+        load.assert_called_once()
+        song.save.assert_called_once()
+
+    def test_skips_non_audio(self, s, monkeypatch, tmp_path):
+        load = MagicMock()
+        monkeypatch.setattr(s.music_tag, "load_file", load)
+        files = [{"import_path": str(tmp_path / "cover.jpg")}]
+        s.write_audio_tags(_album_data(files))
+        load.assert_not_called()
+
+    def test_disk_tags_written(self, s, monkeypatch, tmp_path):
+        song = MagicMock()
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock(return_value=song))
+        files = [{"import_path": str(tmp_path / "x.flac"), "disk_no": 1, "disk_count": 2}]
+        s.write_audio_tags(_album_data(files))
+        song.__setitem__.assert_any_call("discnumber", 1)
+        song.__setitem__.assert_any_call("totaldiscs", 2)
+
+    def test_tag_error_swallowed(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock(side_effect=Exception("bad")))
+        files = [{"import_path": str(tmp_path / "x.flac")}]
+        # Should not raise.
+        s.write_audio_tags(_album_data(files))
+
+
+# --------------------------------------------------------------------------- #
+# process_completed_album
+# --------------------------------------------------------------------------- #
+class TestProcessCompletedAlbum:
+    def test_full_flow(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+        }]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        s.process_completed_album(_album_data(files), [])
+        expected = tmp_path / "Artist - Album (2020)"
+        assert expected.exists()
+        assert (expected / "song.flac").exists()
+        assert deleted == [1]
+
+    def test_release_type_appended(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        s.process_completed_album(_album_data([], release_type="EP"), [])
+        assert (tmp_path / "Artist - Album (2020) [EP]").exists()
+
+    def test_blank_year_omits_parens(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        data = _album_data([])
+        data["year"] = ""
+        s.process_completed_album(data, [])
+        assert (tmp_path / "Artist - Album").exists()
+
+    def test_move_failure_aborts_before_delete(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid))
+        monkeypatch.setattr(s, "move_files_to_import_folder",
+                            lambda *a, **k: ([], False))
+        s.process_completed_album(_album_data([]), [])
+        # On move failure it returns early and never deletes from wanted.
+        assert deleted == []

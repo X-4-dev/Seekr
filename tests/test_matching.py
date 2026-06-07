@@ -1,0 +1,149 @@
+"""Tests for matching, ratio checking, track counting and filetype verification."""
+import pytest
+
+
+# --------------------------------------------------------------------------- #
+# check_ratio
+# --------------------------------------------------------------------------- #
+class TestCheckRatio:
+    def test_returns_input_when_already_above_threshold(self, s):
+        s.minimum_match_ratio = 0.5
+        # ratio already >= threshold -> returned unchanged without recompute
+        assert s.check_ratio(" ", 0.9, "Song.flac", "garbage Song.flac") == 0.9
+
+    def test_recomputes_with_separator_when_below_threshold(self, s):
+        s.minimum_match_ratio = 0.9
+        # The leading junk drags the raw ratio down; truncating on space recovers it.
+        result = s.check_ratio(" ", 0.1, "Song.flac", "01 - Song.flac")
+        assert result > 0.1
+
+    def test_empty_separator_recomputes_whole_filename(self, s):
+        s.minimum_match_ratio = 0.9
+        result = s.check_ratio("", 0.0, "Song.flac", "Song.flac")
+        assert result == pytest.approx(1.0)
+
+    def test_underscore_separator(self, s):
+        s.minimum_match_ratio = 0.9
+        result = s.check_ratio("_", 0.0, "Song.flac", "01_Song.flac")
+        assert result > 0.0
+
+
+# --------------------------------------------------------------------------- #
+# album_match
+# --------------------------------------------------------------------------- #
+class TestAlbumMatch:
+    def test_full_match_returns_true(self, s):
+        s.minimum_match_ratio = 0.5
+        wanted = [{"title": "Track One"}, {"title": "Track Two"}]
+        slskd = [
+            {"filename": "Track One.flac"},
+            {"filename": "Track Two.flac"},
+        ]
+        assert s.album_match(wanted, slskd, "user", "flac", "Album") is True
+
+    def test_partial_match_returns_false(self, s):
+        s.minimum_match_ratio = 0.5
+        wanted = [{"title": "Track One"}, {"title": "Completely Different Name"}]
+        slskd = [{"filename": "Track One.flac"}]
+        assert s.album_match(wanted, slskd, "user", "flac", "Album") is False
+
+    def test_empty_wanted_returns_false(self, s):
+        # len(counted) == 0 path -> never a successful match
+        assert s.album_match([], [{"filename": "x.flac"}], "u", "flac", "A") is False
+
+    def test_album_title_prepend_helps_match(self, s):
+        s.minimum_match_ratio = 0.6
+        wanted = [{"title": "1"}]
+        # Bare "1.flac" vs a long filename matches poorly; prepending the album
+        # title to the wanted name is one of the strategies album_match tries.
+        slskd = [{"filename": "Greatest Hits 1.flac"}]
+        result = s.album_match(wanted, slskd, "user", "flac", "Greatest Hits")
+        assert result is True
+
+    def test_filetype_with_attributes_uses_first_token(self, s):
+        s.minimum_match_ratio = 0.5
+        wanted = [{"title": "Song"}]
+        slskd = [{"filename": "Song.flac"}]
+        # "flac 24/192" -> extension is "flac"
+        assert s.album_match(wanted, slskd, "user", "flac 24/192", "Album") is True
+
+
+# --------------------------------------------------------------------------- #
+# album_track_num
+# --------------------------------------------------------------------------- #
+class TestAlbumTrackNum:
+    def test_counts_single_filetype(self, s):
+        s.allowed_filetypes = ["flac", "mp3"]
+        directory = {"files": [
+            {"filename": "a.flac"},
+            {"filename": "b.flac"},
+            {"filename": "cover.jpg"},
+        ]}
+        result = s.album_track_num(directory)
+        assert result == {"count": 2, "filetype": "flac"}
+
+    def test_mixed_filetypes_clears_filetype(self, s):
+        s.allowed_filetypes = ["flac", "mp3"]
+        directory = {"files": [
+            {"filename": "a.flac"},
+            {"filename": "b.mp3"},
+        ]}
+        result = s.album_track_num(directory)
+        # Mixed allowed types -> filetype reset to "" and loop breaks
+        assert result["filetype"] == ""
+
+    def test_no_audio_files(self, s):
+        s.allowed_filetypes = ["flac"]
+        directory = {"files": [{"filename": "notes.txt"}]}
+        assert s.album_track_num(directory) == {"count": 0, "filetype": ""}
+
+    def test_strips_attribute_suffix_from_allowed(self, s):
+        s.allowed_filetypes = ["flac 24/192"]
+        directory = {"files": [{"filename": "song.flac"}]}
+        result = s.album_track_num(directory)
+        assert result == {"count": 1, "filetype": "flac"}
+
+
+# --------------------------------------------------------------------------- #
+# verify_filetype
+# --------------------------------------------------------------------------- #
+class TestVerifyFiletype:
+    def test_plain_extension_match(self, s):
+        assert s.verify_filetype({"filename": "x.flac"}, "flac") is True
+
+    def test_extension_mismatch(self, s):
+        assert s.verify_filetype({"filename": "x.mp3"}, "flac") is False
+
+    def test_bitrate_match(self, s):
+        f = {"filename": "x.mp3", "bitRate": 320}
+        assert s.verify_filetype(f, "mp3 320") is True
+
+    def test_bitrate_mismatch(self, s):
+        f = {"filename": "x.mp3", "bitRate": 128}
+        assert s.verify_filetype(f, "mp3 320") is False
+
+    def test_bitrate_required_but_missing(self, s):
+        f = {"filename": "x.mp3"}
+        assert s.verify_filetype(f, "mp3 320") is False
+
+    def test_bitdepth_samplerate_match(self, s):
+        f = {"filename": "x.flac", "bitDepth": 24, "sampleRate": 192000}
+        assert s.verify_filetype(f, "flac 24/192") is True
+
+    def test_bitdepth_samplerate_fractional(self, s):
+        # 44.1 * 1000 == 44100 via round(); guards against float truncation
+        f = {"filename": "x.flac", "bitDepth": 16, "sampleRate": 44100}
+        assert s.verify_filetype(f, "flac 16/44.1") is True
+
+    def test_bitdepth_samplerate_mismatch(self, s):
+        f = {"filename": "x.flac", "bitDepth": 16, "sampleRate": 44100}
+        assert s.verify_filetype(f, "flac 24/192") is False
+
+    def test_bitdepth_samplerate_missing(self, s):
+        f = {"filename": "x.flac"}
+        assert s.verify_filetype(f, "flac 24/192") is False
+
+    def test_invalid_samplerate_returns_false(self, s):
+        f = {"filename": "x.flac", "bitDepth": 24, "sampleRate": 192000}
+        # "abc" can't be parsed as a float samplerate -> False, no crash
+        assert s.verify_filetype(f, "flac 24/abc") is False

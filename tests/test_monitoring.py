@@ -1,0 +1,373 @@
+"""Tests for download-state classification and the monitor loop."""
+import pytest
+
+
+def _file(state=None, speed=0, transferred=0, **extra):
+    status = None
+    if state is not None:
+        status = {"state": state, "averageSpeed": speed, "bytesTransferred": transferred}
+    return {"status": status, "filename": extra.get("filename", "f"), **extra}
+
+
+# --------------------------------------------------------------------------- #
+# classify_album_state
+# --------------------------------------------------------------------------- #
+class TestClassifyAlbumState:
+    def test_not_started(self, s):
+        entry = {"files": [_file("Queued, Remotely")], "title": "T", "artist": "A"}
+        assert s.classify_album_state(entry) == "not_started"
+
+    def test_downloading_when_progress(self, s):
+        s.stalled_speed_threshold = 100
+        entry = {"files": [_file("InProgress", speed=500, transferred=10)],
+                 "title": "T", "artist": "A"}
+        assert s.classify_album_state(entry) == "downloading"
+        assert entry["stall_polls"] == 0
+
+    def test_completed_files_not_stalled(self, s):
+        entry = {"files": [_file("Completed, Succeeded", transferred=10)],
+                 "title": "T", "artist": "A"}
+        # Started (bytes transferred) but no InProgress files -> downloading
+        assert s.classify_album_state(entry) == "downloading"
+
+    @pytest.mark.parametrize("state", [
+        "Completed, Rejected",
+        "Completed, Cancelled",
+        "Completed, Errored",
+        "Completed, TimedOut",
+        "Completed, Aborted",
+    ])
+    def test_terminal_failure_with_zero_bytes_not_deferred(self, s, state):
+        # Regression: a peer rejection (and other terminal failures) transfer 0
+        # bytes and aren't InProgress. They must NOT be classified "not_started",
+        # or the monitor loop defers them forever and never runs the problem
+        # handlers (so a repeatedly-rejecting user is never blocked).
+        entry = {"files": [_file(state, speed=0, transferred=0)],
+                 "title": "T", "artist": "A"}
+        assert s.classify_album_state(entry) != "not_started"
+
+    def test_genuinely_queued_zero_bytes_still_deferred(self, s):
+        # The not_started deferral must still apply to truly-queued downloads.
+        for state in ("Queued, Remotely", "Queued, Locally", "Requested", "Initializing"):
+            entry = {"files": [_file(state, speed=0, transferred=0)],
+                     "title": "T", "artist": "A"}
+            assert s.classify_album_state(entry) == "not_started"
+
+    def test_stall_counter_increments(self, s):
+        s.stalled_speed_threshold = 100
+        s.stalled_speed_polls = 3
+        entry = {"files": [_file("InProgress", speed=0, transferred=5)],
+                 "title": "T", "artist": "A"}
+        assert s.classify_album_state(entry) == "downloading"
+        assert entry["stall_polls"] == 1
+        assert s.classify_album_state(entry) == "downloading"
+        assert entry["stall_polls"] == 2
+
+    def test_stalled_after_threshold(self, s):
+        s.stalled_speed_threshold = 100
+        s.stalled_speed_polls = 2
+        entry = {"files": [_file("InProgress", speed=0, transferred=5)],
+                 "title": "T", "artist": "A", "stall_polls": 1}
+        assert s.classify_album_state(entry) == "stalled"
+
+    def test_progress_resets_stall_counter(self, s):
+        s.stalled_speed_threshold = 100
+        entry = {"files": [_file("InProgress", speed=500, transferred=5)],
+                 "title": "T", "artist": "A", "stall_polls": 5}
+        s.classify_album_state(entry)
+        assert entry["stall_polls"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# monitor_downloads
+# --------------------------------------------------------------------------- #
+class TestMonitorDownloads:
+    def test_completed_album_imported_and_removed(self, s, mock_slskd, monkeypatch):
+        # One album, all files done -> import thread launched, removed from grab_list.
+        imported = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda data, failed: imported.append(data["album_id"]))
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f",
+                       "status": {"state": "Completed, Succeeded",
+                                  "bytesTransferred": 10, "averageSpeed": 0}}],
+        }}
+        # status fetch returns completed
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert imported == [1]
+        assert 1 not in grab_list
+
+    def test_stalled_album_deleted(self, s, mock_slskd, monkeypatch):
+        s.stalled_speed_threshold = 100
+        s.stalled_speed_polls = 1
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        grab_list = {1: {
+            "title": "T", "artist": "A", "stall_polls": 1,
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "InProgress",
+                                  "bytesTransferred": 5, "averageSpeed": 0}}],
+        }}
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "InProgress", "bytesTransferred": 5, "averageSpeed": 0}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert cancelled
+        assert len(failed) == 1
+        assert 1 not in grab_list
+
+    def test_not_started_album_deferred_and_persisted(self, s, mock_slskd, monkeypatch):
+        saved = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: saved.append(dict(g)))
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f",
+                       "status": {"state": "Queued, Remotely",
+                                  "bytesTransferred": 0, "averageSpeed": 0}}],
+        }}
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Queued, Remotely", "bytesTransferred": 0, "averageSpeed": 0}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # Album stays in grab_list (deferred) and is persisted.
+        assert 1 in grab_list
+
+    def test_rejected_download_blocks_user(self, s, mock_slskd, monkeypatch):
+        s.max_user_rejections = 1
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        # Realistic rejection: 0 bytes transferred, not InProgress. This is the
+        # end-to-end regression for the deferral bug — with the old
+        # classify_album_state this album was treated as "not_started" and the
+        # user was never blocked.
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "baduser", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "Completed, Rejected",
+                                  "bytesTransferred": 0, "averageSpeed": 0}}],
+        }}
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert "baduser" in s.ignored_users
+        assert 1 not in grab_list
+
+    def _status_by_id(self, mapping):
+        """Return a get_download side_effect that maps file id -> status dict."""
+        def side_effect(username, file_id):
+            st = mapping[file_id]
+            return {"state": st[0], "bytesTransferred": st[1], "averageSpeed": st[2]}
+        return side_effect
+
+    def test_partial_cancelled_file_removed_then_completes(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        imported = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda data, failed: imported.append(data["album_id"]))
+        # File a succeeded, file b cancelled -> b removed from tracking, then album completes.
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, Cancelled", 5, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Cancelled", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        s.monitor_downloads(grab_list, [])
+        assert imported == [1]
+
+    def test_all_cancelled_deletes_album(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Aborted", 5, 0),
+            "b": ("Completed, Cancelled", 5, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "Completed, Aborted", "bytesTransferred": 5, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Cancelled", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert cancelled
+        assert len(failed) == 1
+        assert 1 not in grab_list
+
+    def test_errored_file_requeued_then_exhausted(self, s, mock_slskd, monkeypatch):
+        # Advancing clock so the 30s retry back-off always elapses between polls.
+        clock = {"t": 1000.0}
+
+        def fake_time():
+            clock["t"] += 100
+            return clock["t"]
+
+        monkeypatch.setattr(s.time, "time", fake_time)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        requeues = []
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir:
+                            requeues.append(1) or [{"id": "newid"}])
+        # Two files: a succeeded, b errored (and stays errored after requeue) ->
+        # b is retried up to the 5-attempt limit, then the album is given up on.
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, Errored", 5, 0),
+            "newid": ("Completed, Errored", 5, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, Errored", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # Retried up to the 5-attempt limit, then given up on.
+        assert len(requeues) >= 1
+        assert 1 not in grab_list
+        assert len(failed) == 1
+
+    def test_errored_requeue_failure_deletes_album(self, s, mock_slskd, monkeypatch):
+        clock = {"t": 1000.0}
+
+        def fake_time():
+            clock["t"] += 100
+            return clock["t"]
+
+        monkeypatch.setattr(s.time, "time", fake_time)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        # Requeue itself fails -> album deleted once the back-off elapses and the
+        # requeue is attempted. Two files so the partial-failure (requeue) branch
+        # is reached rather than the all-files-failed shortcut.
+        monkeypatch.setattr(s, "slskd_do_enqueue", lambda username, files, file_dir: None)
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, TimedOut", 5, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, TimedOut", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert 1 not in grab_list
+        assert len(failed) == 1
+
+    def _reject_grab_list(self):
+        return {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "baduser", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "Completed, Rejected",
+                                  "bytesTransferred": 0, "averageSpeed": 0}}],
+        }}
+
+    def test_rejection_persisted_to_disk(self, s, mock_slskd, monkeypatch):
+        # A single rejection below the threshold must still be written to disk so
+        # the tally survives to the next run.
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        s.user_rejections = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
+        s.monitor_downloads(self._reject_grab_list(), [])
+        # Not blocked yet (1 < 3), but a timestamp is on disk.
+        assert "baduser" not in s.ignored_users
+        persisted = s.load_rejections(s.rejections_path, 168)
+        assert len(persisted["baduser"]) == 1
+
+    def test_rejection_accumulates_across_runs(self, s, mock_slskd, monkeypatch):
+        from tests.test_persistence import _ts
+        # Simulate a previous run having recorded 2 recent rejections for baduser.
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        s.save_rejections(s.rejections_path, {"baduser": [_ts(hours_ago=1), _ts(hours_ago=2)]})
+        # initialize_runtime_state is what loads the persisted tally at startup.
+        cfg = __import__("configparser").ConfigParser()
+        cfg["Slskd"] = {"folder_cache_ttl_hours": "24"}
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {})
+        s.initialize_runtime_state(cfg)
+        assert len(s.user_rejections["baduser"]) == 2
+
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
+        s.monitor_downloads(self._reject_grab_list(), [])
+        # The 3rd rejection (2 carried over + 1 this run) trips the threshold.
+        assert "baduser" in s.ignored_users
+        assert len(s.load_rejections(s.rejections_path, 168)["baduser"]) == 3
+
+    def test_old_rejections_decay_so_user_not_blocked(self, s, mock_slskd, monkeypatch):
+        from tests.test_persistence import _ts
+        # Two rejections, but both are older than the decay window. At startup they
+        # age out, so a single fresh rejection this run must NOT trip the threshold.
+        s.max_user_rejections = 3
+        s.rejection_decay_hours = 168
+        s.ignored_users = []
+        s.save_rejections(s.rejections_path,
+                          {"baduser": [_ts(hours_ago=500), _ts(hours_ago=600)]})
+        cfg = __import__("configparser").ConfigParser()
+        cfg["Slskd"] = {"folder_cache_ttl_hours": "24"}
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {})
+        s.initialize_runtime_state(cfg)
+        # Stale entries pruned on load.
+        assert "baduser" not in s.user_rejections
+
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
+        s.monitor_downloads(self._reject_grab_list(), [])
+        # Only 1 recent rejection -> still under the threshold of 3.
+        assert "baduser" not in s.ignored_users
+        assert len(s.load_rejections(s.rejections_path, 168)["baduser"]) == 1
+
+    def test_status_fetch_failure_skips_album(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        # get_download raises -> slskd_download_status returns False -> album skipped,
+        # and since no album is "downloading" the loop exits.
+        mock_slskd.transfers.get_download.side_effect = Exception("net")
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f"}],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # Album remains (deferred) since it never classified as downloading.
+        assert 1 in grab_list

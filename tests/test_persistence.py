@@ -1,0 +1,249 @@
+"""Tests for the on-disk persistence helpers: denylist, rejected users, folder cache, grab list."""
+import json
+import time
+from datetime import datetime, timedelta
+
+import pytest
+
+
+def _ts(hours_ago=0):
+    """An ISO rejection timestamp `hours_ago` hours in the past."""
+    return (datetime.now() - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+# --------------------------------------------------------------------------- #
+# search denylist (load/save/is/update)
+# --------------------------------------------------------------------------- #
+class TestSearchDenylist:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_search_denylist(str(tmp_path / "nope.json")) == {}
+
+    def test_save_then_load_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        data = {"1": {"failures": 2, "last_attempt": "t", "album_id": 1}}
+        s.save_search_denylist(path, data)
+        assert s.load_search_denylist(path) == data
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "dl.json"
+        path.write_text("{not valid json")
+        assert s.load_search_denylist(str(path)) == {}
+
+    def test_is_denylisted_true_at_threshold(self, s):
+        denylist = {"5": {"failures": 3, "album_id": 5}}
+        assert s.is_search_denylisted(denylist, 5, 3) is True
+
+    def test_is_denylisted_false_below_threshold(self, s):
+        denylist = {"5": {"failures": 2, "album_id": 5}}
+        assert s.is_search_denylisted(denylist, 5, 3) is False
+
+    def test_is_denylisted_absent(self, s):
+        assert s.is_search_denylisted({}, 5, 3) is False
+
+    def test_update_adds_new_failure(self, s):
+        denylist = {}
+        s.update_search_denylist(denylist, 7, success=False)
+        assert denylist["7"]["failures"] == 1
+        assert denylist["7"]["album_id"] == 7
+
+    def test_update_increments_existing(self, s):
+        denylist = {"7": {"failures": 1, "last_attempt": "old", "album_id": 7}}
+        s.update_search_denylist(denylist, 7, success=False)
+        assert denylist["7"]["failures"] == 2
+
+    def test_update_success_removes_entry(self, s):
+        denylist = {"7": {"failures": 2, "last_attempt": "old", "album_id": 7}}
+        s.update_search_denylist(denylist, 7, success=True)
+        assert "7" not in denylist
+
+    def test_update_success_noop_when_absent(self, s):
+        denylist = {}
+        s.update_search_denylist(denylist, 7, success=True)
+        assert denylist == {}
+
+
+# --------------------------------------------------------------------------- #
+# rejected users
+# --------------------------------------------------------------------------- #
+class TestRejectedUsers:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_rejected_users(str(tmp_path / "none.txt")) == []
+
+    def test_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "ru.txt")
+        s.save_rejected_users(path, ["alice", "bob"])
+        assert s.load_rejected_users(path) == ["alice", "bob"]
+
+    def test_load_skips_blank_lines(self, s, tmp_path):
+        path = tmp_path / "ru.txt"
+        path.write_text("alice\n\n  \nbob\n")
+        assert s.load_rejected_users(str(path)) == ["alice", "bob"]
+
+
+# --------------------------------------------------------------------------- #
+# prune_old_rejections (decay window)
+# --------------------------------------------------------------------------- #
+class TestPruneOldRejections:
+    def test_keeps_recent_drops_old(self, s):
+        stamps = [_ts(hours_ago=1), _ts(hours_ago=200)]
+        kept = s.prune_old_rejections(stamps, decay_hours=168)
+        assert len(kept) == 1
+
+    def test_decay_disabled_keeps_all(self, s):
+        stamps = [_ts(hours_ago=1), _ts(hours_ago=10000)]
+        assert len(s.prune_old_rejections(stamps, decay_hours=0)) == 2
+
+    def test_none_decay_keeps_all(self, s):
+        stamps = [_ts(hours_ago=10000)]
+        assert s.prune_old_rejections(stamps, decay_hours=None) == stamps
+
+    def test_malformed_timestamps_dropped(self, s):
+        stamps = [_ts(hours_ago=1), "not-a-timestamp", 12345]
+        kept = s.prune_old_rejections(stamps, decay_hours=168)
+        assert len(kept) == 1
+
+    def test_empty(self, s):
+        assert s.prune_old_rejections([], decay_hours=168) == []
+
+
+# --------------------------------------------------------------------------- #
+# rejections (persisted across runs, with decay)
+# --------------------------------------------------------------------------- #
+class TestRejections:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_rejections(str(tmp_path / "none.json"), 168) == {}
+
+    def test_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "rj.json")
+        data = {"alice": [_ts(1), _ts(2)], "bob": [_ts(1)]}
+        s.save_rejections(path, data)
+        assert s.load_rejections(path, 168) == data
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text("not json")
+        assert s.load_rejections(str(path), 168) == {}
+
+    def test_non_dict_payload_returns_empty(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps([1, 2, 3]))
+        assert s.load_rejections(str(path), 168) == {}
+
+    def test_old_entries_pruned_on_load(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({
+            "fresh": [_ts(hours_ago=1)],
+            "stale": [_ts(hours_ago=500), _ts(hours_ago=600)],
+        }))
+        loaded = s.load_rejections(str(path), 168)
+        assert "fresh" in loaded
+        # All of stale's timestamps aged out -> user dropped entirely.
+        assert "stale" not in loaded
+
+    def test_partial_prune_keeps_recent(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": [_ts(hours_ago=1), _ts(hours_ago=500)]}))
+        loaded = s.load_rejections(str(path), 168)
+        assert len(loaded["u"]) == 1
+
+    def test_decay_disabled_keeps_old(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        stamp = _ts(hours_ago=10000)
+        path.write_text(json.dumps({"u": [stamp]}))
+        loaded = s.load_rejections(str(path), 0)
+        assert loaded == {"u": [stamp]}
+
+    def test_malformed_entry_dropped(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": "notalist", "v": [_ts(1)]}))
+        loaded = s.load_rejections(str(path), 168)
+        assert "u" not in loaded
+        assert "v" in loaded
+
+    def test_backward_compat_int_count(self, s, tmp_path):
+        # Older count-only format: int is treated as that many recent rejections.
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": 2}))
+        loaded = s.load_rejections(str(path), 168)
+        assert len(loaded["u"]) == 2
+
+    def test_save_ioerror_swallowed(self, s, monkeypatch):
+        from unittest.mock import MagicMock
+        monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+        s.save_rejections("/whatever", {"a": [_ts(1)]})
+
+
+# --------------------------------------------------------------------------- #
+# folder cache (TTL aware)
+# --------------------------------------------------------------------------- #
+class TestFolderCache:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_folder_cache(str(tmp_path / "fc.json")) == {}
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        path.write_text("garbage")
+        assert s.load_folder_cache(str(path)) == {}
+
+    def test_save_injects_cached_at(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        cache = {"user": {"dir": {"files": []}}}
+        s.save_folder_cache(str(path), cache)
+        saved = json.loads(path.read_text())
+        assert "cached_at" in saved["user"]["dir"]
+
+    def test_fresh_entries_survive_load(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        cache = {"user": {"dir": {"files": [{"filename": "a.flac"}]}}}
+        s.save_folder_cache(str(path), cache)
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert "user" in loaded
+        assert loaded["user"]["dir"]["files"] == [{"filename": "a.flac"}]
+
+    def test_expired_entries_dropped(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        raw = {"user": {"dir": {"files": [], "cached_at": old}}}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert loaded == {}
+
+    def test_partial_expiry_keeps_fresh_folder(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        fresh = time.time()
+        raw = {"user": {
+            "olddir": {"files": [], "cached_at": old},
+            "newdir": {"files": [], "cached_at": fresh},
+        }}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert "newdir" in loaded["user"]
+        assert "olddir" not in loaded["user"]
+
+
+# --------------------------------------------------------------------------- #
+# grab list
+# --------------------------------------------------------------------------- #
+class TestGrabList:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_grab_list(str(tmp_path / "gl.json")) == {}
+
+    def test_roundtrip_coerces_keys_to_int(self, s, tmp_path):
+        path = str(tmp_path / "gl.json")
+        grab = {123: {"title": "T", "artist": "A", "files": []}}
+        s.save_grab_list(path, grab)
+        loaded = s.load_grab_list(path)
+        assert list(loaded.keys()) == [123]
+        assert isinstance(list(loaded.keys())[0], int)
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text("nope")
+        assert s.load_grab_list(str(path)) == {}
+
+    def test_load_noninteger_keys_returns_empty(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"notanint": {}}))
+        # int() conversion raises ValueError -> caught -> empty
+        assert s.load_grab_list(str(path)) == {}
