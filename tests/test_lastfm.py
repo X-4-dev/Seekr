@@ -126,6 +126,24 @@ class _FakeLastfm:
         return self._artists
 
 
+class _FakeDb:
+    """Minimal db stand-in for the importer's wanted-marking path.
+
+    Records which artist ids the importer flagged wanted so tests can assert
+    a monitor-all import actually lands albums on the Wanted page.
+    """
+
+    def __init__(self, needs_track_sync=False):
+        self._needs_track_sync = needs_track_sync
+        self.wanted_calls = []
+
+    def artist_needs_track_sync(self, artist_id):
+        return self._needs_track_sync
+
+    def set_wanted_for_artist(self, artist_id, wanted):
+        self.wanted_calls.append((artist_id, wanted))
+
+
 class ImportLastfmTagTest(unittest.TestCase):
     def _sources(self, artists):
         return SimpleNamespace(lastfm=_FakeLastfm(artists))
@@ -144,7 +162,7 @@ class ImportLastfmTagTest(unittest.TestCase):
 
         with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
             summary = sync.import_lastfm_tag(
-                self._sources(artists), object(), "shoegaze", 25,
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
             )
         self.assertEqual(summary["requested"], 2)
         self.assertEqual(summary["added"], 1)
@@ -174,7 +192,7 @@ class ImportLastfmTagTest(unittest.TestCase):
 
         with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
             summary = sync.import_lastfm_tag(
-                self._sources(artists), object(), "shoegaze", 25,
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
                 monitor_mode="all",
             )
         self.assertEqual(summary["added"], 1)
@@ -188,11 +206,51 @@ class ImportLastfmTagTest(unittest.TestCase):
         artists = [{"name": "A", "mbid": None}, {"name": "B", "mbid": None}]
         with patch.object(sync, "add_and_sync_artist") as add_mock:
             summary = sync.import_lastfm_tag(
-                self._sources(artists), object(), "x", 25,
+                self._sources(artists), _FakeDb(), "x", 25,
             )
         add_mock.assert_not_called()
         self.assertEqual(summary["no_mbid"], 2)
         self.assertEqual(summary["added"], 0)
+
+    def test_monitor_all_marks_added_artists_wanted(self):
+        # A monitor-all import must land freshly-added artists on the Wanted
+        # page (wanted=1), not merely monitor them. Existing artists are left
+        # untouched so a re-import never clobbers their wanted state.
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25, monitor_mode="all",
+            )
+        # Only the freshly-added artist (id 7) was flagged wanted.
+        self.assertEqual(db.wanted_calls, [(7, True)])
+
+    def test_monitor_selected_does_not_mark_wanted(self):
+        # 'selected'/'none' leave the wanted choice to the user.
+        artists = [{"name": "New", "mbid": "u1"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25,
+                monitor_mode="selected",
+            )
+        self.assertEqual(db.wanted_calls, [])
 
 
 if __name__ == "__main__":
