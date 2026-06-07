@@ -376,6 +376,38 @@ select { cursor: pointer; }
 .lastfm-summary { margin-top: 1.4rem; }
 .lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
 
+/* Result rows that expand to list the artists in each bucket. The <details>
+   fills the row; its <summary> reuses the label/count layout, with a chevron
+   in place of the default disclosure marker. */
+.result-names { width: 100%; }
+.result-names > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  cursor: pointer;
+  list-style: none;
+}
+.result-names > summary::-webkit-details-marker { display: none; }
+.result-names > summary .rname { flex: 1; font-weight: 500; }
+.result-names > summary::after {
+  content: "\25be";
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+.result-names[open] > summary::after { transform: rotate(180deg); }
+.result-artists {
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0.6rem 0 0;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 0.3rem;
+  max-height: 18rem;
+  overflow-y: auto;
+}
+.result-artists li { color: var(--muted); font-size: 0.95rem; }
+
 /* The page search field */
 .search {
   width: 100%;

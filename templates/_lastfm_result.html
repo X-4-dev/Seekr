@@ -1,3 +1,17 @@
+{% macro result_row(label, count, names) %}
+  {% if names %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for n in names %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
 {% if error %}
   <div class="empty">{{ error }}</div>
 {% elif summary is not none %}
@@ -5,9 +19,9 @@
     <p class="lead">Tag <strong>{{ summary.tag }}</strong> — {{ summary.requested }}
       artist{{ '' if summary.requested == 1 else 's' }} returned.</p>
     <ul class="results">
-      <li class="result"><span class="rname">Added</span><strong>{{ summary.added }}</strong></li>
-      <li class="result"><span class="rname">Already present</span><strong>{{ summary.already_existing }}</strong></li>
-      <li class="result"><span class="rname">No MusicBrainz id (skipped)</span><strong>{{ summary.no_mbid }}</strong></li>
+      {{ result_row("Added", summary.added, summary.added_names) }}
+      {{ result_row("Already present", summary.already_existing, summary.already_existing_names) }}
+      {{ result_row("No MusicBrainz id (skipped)", summary.no_mbid, summary.no_mbid_names) }}
       {% if summary.failed %}
       <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
       {% endif %}

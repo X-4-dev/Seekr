@@ -861,7 +861,10 @@ def import_lastfm_tag(
     sync_all_artists), so a rotating proxy's lanes are exercised.
 
     Returns a summary dict:
-      ``{tag, requested, added, already_existing, no_mbid, failed, errors}``.
+      ``{tag, requested, added, already_existing, no_mbid, failed, errors}``
+    plus the matching ``added_names`` / ``already_existing_names`` /
+    ``no_mbid_names`` lists (sorted) so the UI can show who fell into each
+    bucket.
     """
     artists = sources.lastfm.top_artists_for_tag(tag, count)
 
@@ -873,10 +876,19 @@ def import_lastfm_tag(
         "no_mbid": 0,
         "failed": 0,
         "errors": [],
+        # Per-category artist names, so the UI can list who fell into each
+        # bucket behind a show/hide menu. The integer counts above stay the
+        # source of truth for totals (len() of these mirrors them).
+        "added_names": [],
+        "already_existing_names": [],
+        "no_mbid_names": [],
     }
 
     addable = [a for a in artists if a.get("mbid")]
-    summary["no_mbid"] = len(artists) - len(addable)
+    summary["no_mbid_names"] = sorted(
+        a["name"] for a in artists if not a.get("mbid")
+    )
+    summary["no_mbid"] = len(summary["no_mbid_names"])
     if not addable:
         return summary
 
@@ -926,9 +938,14 @@ def import_lastfm_tag(
                 continue
             if result["status"] == "ok":
                 summary["added"] += 1
+                summary["added_names"].append(artist["name"])
             else:  # "exists"
                 summary["already_existing"] += 1
+                summary["already_existing_names"].append(artist["name"])
 
+    # Futures complete out of order; present each bucket alphabetically.
+    summary["added_names"].sort()
+    summary["already_existing_names"].sort()
     return summary
 
 

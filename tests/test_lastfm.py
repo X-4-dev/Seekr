@@ -167,6 +167,9 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(summary["requested"], 2)
         self.assertEqual(summary["added"], 1)
         self.assertEqual(summary["no_mbid"], 1)
+        # Names accompany the counts so the UI can list each bucket.
+        self.assertEqual(summary["added_names"], ["Has"])
+        self.assertEqual(summary["no_mbid_names"], ["Missing"])
         # Only the artist with an mbid was added, anchored on MusicBrainz.
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["source"], "musicbrainz")
@@ -199,6 +202,8 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(summary["already_existing"], 1)
         self.assertEqual(summary["failed"], 1)
         self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(summary["added_names"], ["New"])
+        self.assertEqual(summary["already_existing_names"], ["Old"])
         self.assertEqual(len(summary["errors"]), 1)
         self.assertIn("Boom", summary["errors"][0])
 
