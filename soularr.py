@@ -98,6 +98,7 @@ enable_search_denylist = None
 max_search_failures = None
 search_workers = None
 max_user_rejections = None
+rejection_decay_hours = None
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None
@@ -110,7 +111,10 @@ search_cache = {}
 folder_cache = {}
 broken_user = []
 user_load = {}
-user_rejection_count = {}
+# Maps username -> list of ISO timestamps, one per rejected download. Persisted
+# across runs and pruned to a sliding decay window so old rejections age out and
+# only the recent count is compared against max_user_rejections.
+user_rejections = {}
 # Locks guarding shared mutable state when the search/match phases run in
 # parallel (search_workers > 1). folder_cache_lock guards folder_cache and
 # broken_user; enqueue_lock guards the user_load candidate selection + load
@@ -123,6 +127,7 @@ enqueue_lock = threading.Lock()
 # workers don't corrupt the denylist file or interleave failure-list writes.
 search_failure_lock = threading.Lock()
 rejected_users_path = None
+rejections_path = None
 folder_cache_path = None
 grab_list_file_path = None
 # Memoized result of the slskd version check. The slskd version cannot change
@@ -1047,11 +1052,20 @@ def classify_album_state(album_entry):
     It is reset to zero as soon as any file is making progress.
     """
     files = album_entry["files"]
-    # Determine whether any file has started at all
+    # Determine whether any file has progressed beyond being purely queued.
+    # A file counts as "started" if it has transferred bytes, is InProgress, or
+    # has reached a terminal "Completed, ..." state. The terminal case matters
+    # for failures that never transfer a byte — most importantly "Completed,
+    # Rejected", where a peer denies the queue request before any transfer. Such
+    # files have bytesTransferred == 0 and are not InProgress, so without the
+    # terminal check the album would be misclassified as "not_started" and the
+    # monitor loop would defer it forever, never running the rejection / error
+    # handlers (and never blocking a repeatedly-rejecting user).
     any_started = any(
         f.get("status") and (
             f["status"].get("bytesTransferred", 0) > 0
             or "InProgress" in f["status"].get("state", "")
+            or "Completed" in f["status"].get("state", "")
         )
         for f in files
     )
@@ -1182,12 +1196,20 @@ def monitor_downloads(grab_list, failed_grab):
         Returns True always — a rejection always ends monitoring of this album.
         """
         rejecting_user = file["username"]
-        user_rejection_count[rejecting_user] = user_rejection_count.get(rejecting_user, 0) + 1
+        # Drop rejections that have aged out of the decay window, then record this
+        # one. The effective tally is the number of recent timestamps.
+        recent = prune_old_rejections(user_rejections.get(rejecting_user, []), rejection_decay_hours)
+        recent.append(datetime.now().strftime(REJECTION_TS_FORMAT))
+        user_rejections[rejecting_user] = recent
+        rejection_count = len(recent)
+        # Persist immediately so the tally survives across runs (and a mid-run
+        # crash) rather than only living in memory for this invocation.
+        save_rejections(rejections_path, user_rejections)
         logger.info(
             f"User {rejecting_user} rejected a download "
-            f"({user_rejection_count[rejecting_user]}/{max_user_rejections}): {file['filename']}"
+            f"({rejection_count}/{max_user_rejections}): {file['filename']}"
         )
-        if user_rejection_count[rejecting_user] >= max_user_rejections:
+        if rejection_count >= max_user_rejections:
             if rejecting_user not in ignored_users:
                 ignored_users.append(rejecting_user)
                 save_rejected_users(
@@ -1196,7 +1218,7 @@ def monitor_downloads(grab_list, failed_grab):
                 )
                 logger.warning(
                     f"User {rejecting_user} has been auto-added to ignored_users "
-                    f"after {user_rejection_count[rejecting_user]} rejected download(s)"
+                    f"after {rejection_count} rejected download(s)"
                 )
         delete_album("Rejected download, re-queuing for next search run:")
         return True
@@ -1543,6 +1565,83 @@ def save_rejected_users(file_path, users):
         logger.error(f"Error saving rejected users: {ex}")
 
 
+REJECTION_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_old_rejections(timestamps, decay_hours):
+    """
+    Returns only the rejection timestamps that fall within the decay window
+    (now - decay_hours). decay_hours <= 0 disables decay and keeps everything.
+    Malformed timestamps are dropped.
+    """
+    if not timestamps:
+        return []
+    if decay_hours is None or decay_hours <= 0:
+        # Decay disabled: keep every well-formed timestamp.
+        kept = []
+        for ts in timestamps:
+            if isinstance(ts, str):
+                kept.append(ts)
+        return kept
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = []
+    for ts in timestamps:
+        try:
+            when = datetime.strptime(ts, REJECTION_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            continue
+        if when >= cutoff:
+            kept.append(ts)
+    return kept
+
+
+def load_rejections(file_path, decay_hours):
+    """
+    Loads the persisted per-user rejection timestamps so a user's tally
+    accumulates across runs rather than resetting each invocation, while old
+    rejections outside the decay window age out. Returns {} on a missing/corrupt
+    file. Each value is a list of ISO timestamps; an int value from the older
+    countonly format is accepted and treated as that many rejections "now".
+    """
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("Rejections file had unexpected shape; starting with no rejections.")
+        return {}
+    rejections = {}
+    expired = 0
+    for user, value in data.items():
+        # Backward compatibility with the earlier count-only format.
+        if isinstance(value, int):
+            now = datetime.now().strftime(REJECTION_TS_FORMAT)
+            value = [now] * value
+        if not isinstance(value, list):
+            logger.warning(f"Ignoring malformed rejection entry for user {user!r}: {value!r}")
+            continue
+        kept = prune_old_rejections(value, decay_hours)
+        if kept:
+            rejections[user] = kept
+        elif value:
+            expired += 1
+    if expired:
+        logger.info(f"Rejections: aged out all entries for {expired} user(s) outside the decay window")
+    return rejections
+
+
+def save_rejections(file_path, rejections):
+    try:
+        with open(file_path, "w") as f:
+            json.dump(rejections, f, indent=2)
+    except IOError as ex:
+        logger.error(f"Error saving rejections: {ex}")
+
+
 def load_folder_cache(file_path, ttl_hours=24):
     """
     Loads the persisted folder cache from disk, discarding any entries
@@ -1711,12 +1810,14 @@ def parse_args():
 def setup_file_paths(args):
     """Set all global file path variables derived from the parsed args."""
     global lock_file_path, config_file_path, failure_file_path
-    global denylist_file_path, rejected_users_path, folder_cache_path, grab_list_file_path
+    global denylist_file_path, rejected_users_path, rejections_path
+    global folder_cache_path, grab_list_file_path
     lock_file_path = os.path.join(args.var_dir, ".soularr.lock")
     config_file_path = os.path.join(args.config_dir, "config.ini")
     failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
     denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
     rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
+    rejections_path = os.path.join(args.var_dir, "rejections.json")
     folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
 
@@ -1756,7 +1857,7 @@ def load_settings(cfg):
     global use_extension_whitelist, extensions_whitelist
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
-    global allowed_filetypes, config, search_workers
+    global allowed_filetypes, config, search_workers, rejection_decay_hours
 
     config = cfg
 
@@ -1781,6 +1882,9 @@ def load_settings(cfg):
         logger.info(f"Loaded {len(persisted_rejected)} previously rejected user(s): {persisted_rejected}")
 
     max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
+    # How long (in hours) a rejection counts toward max_user_rejections before it
+    # ages out. 0 disables decay (rejections accumulate forever). Default: 7 days.
+    rejection_decay_hours = cfg.getint("Search Settings", "rejection_decay_hours", fallback=168)
     search_blacklist = [w.strip() for w in cfg.get("Search Settings", "search_blacklist", fallback="").split(",") if w.strip()]
     title_blacklist = [w.strip().lower() for w in cfg.get("Search Settings", "title_blacklist", fallback="").split(",") if w.strip()]
     download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
@@ -1803,11 +1907,14 @@ def load_settings(cfg):
 
 def initialize_runtime_state(cfg):
     """Reset in-memory caches and load the persisted folder cache."""
-    global search_cache, broken_user, user_load, user_rejection_count, folder_cache
+    global search_cache, broken_user, user_load, user_rejections, folder_cache
     search_cache = {}
     broken_user = []
     user_load = {}
-    user_rejection_count = {}
+    # Persisted across runs so a user's rejection tally accumulates over time
+    # rather than resetting every invocation; entries outside the decay window
+    # are pruned on load so old rejections age out.
+    user_rejections = load_rejections(rejections_path, rejection_decay_hours)
     folder_cache = load_folder_cache(
         folder_cache_path,
         ttl_hours=cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24)
