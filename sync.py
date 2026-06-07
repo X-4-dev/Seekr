@@ -897,6 +897,26 @@ def import_lastfm_tag(
         else min(len(addable), DEFAULT_PARALLEL_ARTISTS)
     )
 
+    def _want_all_unowned(artist_id: int, name: str, *, ensure_monitored: bool) -> None:
+        """Land every unowned album of `artist_id` on the Wanted page.
+
+        Mirrors the "Mark all wanted" UI action (web.mark_all_wanted): fetch any
+        missing track listings, then flag the monitored, unowned albums as
+        wanted. For an artist that already existed we first flip it to
+        monitor-all (`ensure_monitored`), so its unowned albums become
+        monitored=1 — set_wanted_for_artist only touches monitored, unowned
+        rows. A freshly-added artist was already added under monitor-all, so it
+        skips that step.
+        """
+        if ensure_monitored:
+            db.set_monitor_mode(artist_id, "all")
+        if db.artist_needs_track_sync(artist_id):
+            try:
+                fetch_tracks_only_for_artist(sources, db, artist_id)
+            except Exception:
+                log.exception("track fetch failed for %s", name)
+        db.set_wanted_for_artist(artist_id, True)
+
     def _do(artist: dict) -> dict:
         result = add_and_sync_artist(
             sources, db,
@@ -906,21 +926,15 @@ def import_lastfm_tag(
             mb_id=artist["mbid"],
             monitor_mode=monitor_mode,
         )
-        # A monitor-all import should land the artist's missing albums on the
-        # Wanted page; add_and_sync_artist only *monitors* them (wanted stays
-        # 0). Mirror the "Mark all wanted" UI action (web.mark_all_wanted):
-        # fetch any missing track listings, then flag the monitored, unowned
-        # albums as wanted. Only for freshly-added artists under monitor-all —
-        # 'selected'/'none' leave the wanted choice to the user, and re-imports
-        # ("exists") must not clobber an existing wanted state.
-        if result["status"] == "ok" and monitor_mode == "all":
-            artist_id = result["artist_id"]
-            if db.artist_needs_track_sync(artist_id):
-                try:
-                    fetch_tracks_only_for_artist(sources, db, artist_id)
-                except Exception:
-                    log.exception("track fetch failed for %s", artist["name"])
-            db.set_wanted_for_artist(artist_id, True)
+        # A monitor-all import lands every artist's unowned albums on the Wanted
+        # page — both freshly-added artists and ones that already existed (the
+        # latter are re-monitored to 'all' so all their unowned albums qualify).
+        # 'selected'/'none' leave the wanted choice to the user.
+        if monitor_mode == "all":
+            _want_all_unowned(
+                result["artist_id"], artist["name"],
+                ensure_monitored=(result["status"] != "ok"),
+            )
         return result
 
     with ThreadPoolExecutor(

@@ -136,9 +136,14 @@ class _FakeDb:
     def __init__(self, needs_track_sync=False):
         self._needs_track_sync = needs_track_sync
         self.wanted_calls = []
+        self.monitor_calls = []
 
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync
+
+    def set_monitor_mode(self, artist_id, monitor_mode):
+        self.monitor_calls.append((artist_id, monitor_mode))
+        return True
 
     def set_wanted_for_artist(self, artist_id, wanted):
         self.wanted_calls.append((artist_id, wanted))
@@ -217,10 +222,11 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(summary["no_mbid"], 2)
         self.assertEqual(summary["added"], 0)
 
-    def test_monitor_all_marks_added_artists_wanted(self):
-        # A monitor-all import must land freshly-added artists on the Wanted
-        # page (wanted=1), not merely monitor them. Existing artists are left
-        # untouched so a re-import never clobbers their wanted state.
+    def test_monitor_all_marks_new_and_existing_artists_wanted(self):
+        # A monitor-all import lands every artist's unowned albums on the
+        # Wanted page — both freshly-added artists and ones that already
+        # existed. Existing artists are first re-monitored to 'all' so all
+        # their unowned albums qualify; new artists were added monitor-all.
         artists = [
             {"name": "New", "mbid": "u1"},
             {"name": "Old", "mbid": "u2"},
@@ -238,8 +244,11 @@ class ImportLastfmTagTest(unittest.TestCase):
             sync.import_lastfm_tag(
                 self._sources(artists), db, "shoegaze", 25, monitor_mode="all",
             )
-        # Only the freshly-added artist (id 7) was flagged wanted.
-        self.assertEqual(db.wanted_calls, [(7, True)])
+        # Both the new (7) and existing (9) artists were flagged wanted.
+        self.assertEqual(sorted(db.wanted_calls), [(7, True), (9, True)])
+        # Only the existing artist is re-monitored; the new one was already
+        # added under monitor-all.
+        self.assertEqual(db.monitor_calls, [(9, "all")])
 
     def test_monitor_selected_does_not_mark_wanted(self):
         # 'selected'/'none' leave the wanted choice to the user.
