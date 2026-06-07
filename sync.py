@@ -850,6 +850,7 @@ def import_lastfm_tag(
     count: int = 25,
     monitor_mode: str = "all",
     *,
+    resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
     """Import the top `count` artists of a Last.fm tag.
@@ -860,11 +861,16 @@ def import_lastfm_tag(
     Per-artist syncs run on a bounded thread pool (same worker model as
     sync_all_artists), so a rotating proxy's lanes are exercised.
 
+    When `resync_existing` is set, artists that already exist are re-synced
+    (their discography refreshed across every source) instead of being left
+    as-is — picking up releases added since they were last synced. Off by
+    default because a re-sync spends rate-limited source calls per artist.
+
     Returns a summary dict:
-      ``{tag, requested, added, already_existing, no_mbid, failed, errors}``
-    plus the matching ``added_names`` / ``already_existing_names`` /
-    ``no_mbid_names`` lists (sorted) so the UI can show who fell into each
-    bucket.
+      ``{tag, requested, added, already_existing, no_mbid, failed, errors,
+      resync_existing}`` plus the matching ``added_names`` /
+      ``already_existing_names`` / ``no_mbid_names`` lists (sorted) so the UI
+      can show who fell into each bucket.
     """
     artists = sources.lastfm.top_artists_for_tag(tag, count)
 
@@ -876,6 +882,7 @@ def import_lastfm_tag(
         "no_mbid": 0,
         "failed": 0,
         "errors": [],
+        "resync_existing": resync_existing,
         # Per-category artist names, so the UI can list who fell into each
         # bucket behind a show/hide menu. The integer counts above stay the
         # source of truth for totals (len() of these mirrors them).
@@ -926,6 +933,17 @@ def import_lastfm_tag(
             mb_id=artist["mbid"],
             monitor_mode=monitor_mode,
         )
+        is_new = result["status"] == "ok"
+        # add_and_sync_artist deliberately skips the sync for an artist that
+        # already exists. When asked to, refresh its discography so releases
+        # added since the last sync are picked up before we mark albums wanted.
+        # A failed re-sync is non-fatal: the artist already exists, so log and
+        # carry on rather than failing the whole entry.
+        if not is_new and resync_existing:
+            try:
+                sync_artist(sources, db, result["artist_id"])
+            except Exception:
+                log.exception("re-sync failed for %s", artist["name"])
         # A monitor-all import lands every artist's unowned albums on the Wanted
         # page — both freshly-added artists and ones that already existed (the
         # latter are re-monitored to 'all' so all their unowned albums qualify).
@@ -933,7 +951,7 @@ def import_lastfm_tag(
         if monitor_mode == "all":
             _want_all_unowned(
                 result["artist_id"], artist["name"],
-                ensure_monitored=(result["status"] != "ok"),
+                ensure_monitored=not is_new,
             )
         return result
 

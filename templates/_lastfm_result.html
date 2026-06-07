@@ -20,7 +20,7 @@
       artist{{ '' if summary.requested == 1 else 's' }} returned.</p>
     <ul class="results">
       {{ result_row("Added", summary.added, summary.added_names) }}
-      {{ result_row("Already present", summary.already_existing, summary.already_existing_names) }}
+      {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
       {{ result_row("No MusicBrainz id (skipped)", summary.no_mbid, summary.no_mbid_names) }}
       {% if summary.failed %}
       <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>

@@ -373,6 +373,23 @@ select { cursor: pointer; }
   color: var(--muted);
 }
 .lastfm-form input[type="number"] { width: 7rem; }
+/* Checkbox option sits on the form's baseline row (align-items: flex-end), so
+   pad it down to line up with the other inputs and lay the box + label out
+   horizontally with a normal-cased, readable label. */
+.lastfm-form .field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  padding-bottom: 0.6rem;
+  cursor: pointer;
+}
+.lastfm-form .field-check input { width: auto; margin: 0; }
+.lastfm-form .field-check span {
+  font-size: 0.95rem;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--fg);
+}
 .lastfm-summary { margin-top: 1.4rem; }
 .lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
 

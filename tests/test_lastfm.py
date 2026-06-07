@@ -266,6 +266,52 @@ class ImportLastfmTagTest(unittest.TestCase):
             )
         self.assertEqual(db.wanted_calls, [])
 
+    def test_resync_existing_refreshes_only_existing_artists(self):
+        # With resync_existing the importer re-syncs artists that already
+        # exist (to pick up new releases) but never re-syncs freshly-added
+        # ones — add_and_sync_artist already synced those.
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        resynced = []
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "sync_artist",
+                          side_effect=lambda s, d, aid, **kw: resynced.append(aid)):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25,
+                monitor_mode="all", resync_existing=True,
+            )
+        self.assertEqual(resynced, [9])
+        self.assertTrue(summary["resync_existing"])
+
+    def test_no_resync_when_flag_off(self):
+        artists = [{"name": "Old", "mbid": "u2"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "exists", "existed_by": "cross_ref",
+                    "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+
+        resynced = []
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "sync_artist",
+                          side_effect=lambda s, d, aid, **kw: resynced.append(aid)):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25, monitor_mode="all",
+            )
+        self.assertEqual(resynced, [])
+        self.assertFalse(summary["resync_existing"])
+
 
 if __name__ == "__main__":
     unittest.main()

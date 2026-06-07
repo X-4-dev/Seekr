@@ -422,6 +422,7 @@ def lastfm_import(
     tag: str = Form(...),
     count: int = Form(25),
     monitor_mode: str = Form("all"),
+    resync_existing: str = Form(""),
     csrf: str = Form(""),
 ):
     # Posted from a plain form, so the token rides in a hidden field. A bad
@@ -437,6 +438,8 @@ def lastfm_import(
     if monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
     count = max(1, min(count, 1000))
+    # Unchecked checkboxes aren't posted at all; a checked one sends "on".
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
         return templates.TemplateResponse(
             request, "_lastfm_result.html",
@@ -446,7 +449,10 @@ def lastfm_import(
     sources = request.app.state.sources
     db = request.app.state.db
     try:
-        summary = import_lastfm_tag(sources, db, tag, count, monitor_mode=monitor_mode)
+        summary = import_lastfm_tag(
+            sources, db, tag, count,
+            monitor_mode=monitor_mode, resync_existing=resync,
+        )
     except Exception:
         log.exception("Last.fm tag import failed for %r", tag)
         return templates.TemplateResponse(
