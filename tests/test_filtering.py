@@ -104,6 +104,17 @@ class TestDownloadFilter:
         result = s.download_filter("flac", directory)
         assert len(result["files"]) == 2
 
+    def test_input_directory_not_mutated(self, s):
+        # The input may be the folder_cache's own directory object; filtering
+        # must return a copy rather than mutate it.
+        s.download_filtering = True
+        s.use_extension_whitelist = False
+        directory = {"files": [{"filename": "song.flac"}, {"filename": "cover.jpg"}]}
+        original_files = list(directory["files"])
+        result = s.download_filter("flac", directory)
+        assert directory["files"] == original_files
+        assert [f["filename"] for f in result["files"]] == ["song.flac"]
+
 
 # --------------------------------------------------------------------------- #
 # is_blacklisted

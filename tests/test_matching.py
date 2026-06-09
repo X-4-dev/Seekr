@@ -1,31 +1,44 @@
 """Tests for matching, ratio checking, track counting and filetype verification."""
+import difflib
+
 import pytest
 
 
+def _matcher(slskd_filename):
+    m = difflib.SequenceMatcher()
+    m.set_seq2(slskd_filename)
+    return m
+
+
 # --------------------------------------------------------------------------- #
-# check_ratio
+# _match_ratio
 # --------------------------------------------------------------------------- #
-class TestCheckRatio:
-    def test_returns_input_when_already_above_threshold(self, s):
-        s.minimum_match_ratio = 0.5
-        # ratio already >= threshold -> returned unchanged without recompute
-        assert s.check_ratio(" ", 0.9, "Song.flac", "garbage Song.flac") == 0.9
-
-    def test_recomputes_with_separator_when_below_threshold(self, s):
+class TestMatchRatio:
+    def test_exact_name_matches(self, s):
         s.minimum_match_ratio = 0.9
-        # The leading junk drags the raw ratio down; truncating on space recovers it.
-        result = s.check_ratio(" ", 0.1, "Song.flac", "01 - Song.flac")
-        assert result > 0.1
+        name = "Song.flac"
+        ratio = s._match_ratio(name, "Album " + name, name, _matcher(name))
+        assert ratio == pytest.approx(1.0)
 
-    def test_empty_separator_recomputes_whole_filename(self, s):
+    def test_junk_prefix_recovered_with_space_separator(self, s):
         s.minimum_match_ratio = 0.9
-        result = s.check_ratio("", 0.0, "Song.flac", "Song.flac")
-        assert result == pytest.approx(1.0)
+        # Leading track-number junk drags the raw ratio down; truncating the
+        # candidate on spaces recovers a perfect match.
+        candidate = "01 - Song.flac"
+        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
+        assert ratio >= 0.9
 
-    def test_underscore_separator(self, s):
+    def test_junk_prefix_recovered_with_underscore_separator(self, s):
         s.minimum_match_ratio = 0.9
-        result = s.check_ratio("_", 0.0, "Song.flac", "01_Song.flac")
-        assert result > 0.0
+        candidate = "01_Song.flac"
+        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
+        assert ratio >= 0.9
+
+    def test_unrelated_name_stays_below_minimum(self, s):
+        s.minimum_match_ratio = 0.8
+        candidate = "Completely Unrelated Recording.mp3"
+        ratio = s._match_ratio("Song.flac", "Album Song.flac", candidate, _matcher(candidate))
+        assert ratio < 0.8
 
 
 # --------------------------------------------------------------------------- #

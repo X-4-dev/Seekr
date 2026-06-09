@@ -10,12 +10,11 @@ import configparser
 import logging
 import json
 from datetime import datetime
-import copy
 import music_tag
 import slskd_api
 import requests
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 class _SlskdClientProxy:
@@ -139,47 +138,80 @@ slskd_version_supported = None
 # Matching & Filtering
 # ===========================================================================
 
+def _match_ratio(wanted_filename, prepended_filename, slskd_filename, full_matcher):
+    """
+    Match ratio for one wanted name against one candidate file, tried as a
+    chain of variants: exact name first, then with the junk prefix split off
+    (" " and "_" separators), then the same three with the album title
+    prepended. The chain stops at the first variant that reaches
+    minimum_match_ratio.
+
+    Cheap quick-ratio upper bounds gate the expensive full ratio computation:
+    if even the upper bound can't reach the minimum, the bound (necessarily
+    below the minimum) stands in for the exact value, which never changes the
+    match outcome since sub-minimum ratios all fail the same way.
+    """
+    variants = (
+        (wanted_filename, None),
+        (wanted_filename, " "),
+        (wanted_filename, "_"),
+        (prepended_filename, None),
+        (prepended_filename, " "),
+        (prepended_filename, "_"),
+    )
+    ratio = 0.0
+    for wanted, separator in variants:
+        if separator is None:
+            matcher = full_matcher
+            matcher.set_seq1(wanted)
+        else:
+            # Split off the junk at the start of the candidate filename: keep
+            # only as many trailing separator-chunks as the wanted name has words.
+            word_count = len(wanted.split())
+            truncated = " ".join(slskd_filename.split(separator)[-word_count:])
+            matcher = difflib.SequenceMatcher(None, wanted, truncated)
+        ratio = matcher.real_quick_ratio()
+        if ratio < minimum_match_ratio:
+            continue
+        ratio = matcher.quick_ratio()
+        if ratio < minimum_match_ratio:
+            continue
+        ratio = matcher.ratio()
+        if ratio >= minimum_match_ratio:
+            return ratio
+    return ratio
+
+
 def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
-    counted = []
+    if not wanted_tracks:
+        return False
     total_match = 0.0
+    extension = filetype.split(" ")[0]
+    # One matcher per candidate file with the filename bound as seq2.
+    # SequenceMatcher caches its seq2 preprocessing, so matching several
+    # wanted names against the same file only pays that cost once.
+    file_matchers = []
+    for slskd_track in slskd_tracks:
+        matcher = difflib.SequenceMatcher()
+        matcher.set_seq2(slskd_track["filename"])
+        file_matchers.append((slskd_track["filename"], matcher))
     for wanted_track in wanted_tracks:
-        wanted_filename = wanted_track["title"] + "." + filetype.split(" ")[0]
+        wanted_filename = wanted_track["title"] + "." + extension
+        prepended_filename = album_title + " " + wanted_filename
         best_match = 0.0
-        for slskd_track in slskd_tracks:
-            slskd_filename = slskd_track["filename"]
-            # Try to match the ratio with the exact filenames
-            ratio = difflib.SequenceMatcher(None, wanted_filename, slskd_filename).ratio()
-            # If ratio is a bad match try and split off (with " " as the separator) the garbage at the start of the slskd_filename and try again
-            ratio = check_ratio(" ", ratio, wanted_filename, slskd_filename)
-            # Same but with "_" as the separator
-            ratio = check_ratio("_", ratio, wanted_filename, slskd_filename)
-            # Same checks but preappend album name.
-            ratio = check_ratio("", ratio, album_title + " " + wanted_filename, slskd_filename)
-            ratio = check_ratio(" ", ratio, album_title + " " + wanted_filename, slskd_filename)
-            ratio = check_ratio("_", ratio, album_title + " " + wanted_filename, slskd_filename)
+        for slskd_filename, matcher in file_matchers:
+            ratio = _match_ratio(wanted_filename, prepended_filename, slskd_filename, matcher)
             if ratio > best_match:
                 best_match = ratio
-        if best_match > minimum_match_ratio:
-            counted.append(wanted_filename)
-            total_match += best_match
-    if len(counted) == len(wanted_tracks) and len(counted) > 0:
-        logger.info(f"Found match from user: {username} for {len(counted)} tracks! Track attributes: {filetype}")
-        logger.info(f"Average sequence match ratio: {total_match / len(counted)}")
-        logger.info("SUCCESSFUL MATCH")
-        return True
-    return False
-
-
-def check_ratio(separator, ratio, wanted_filename, slskd_filename):
-    if ratio < minimum_match_ratio:
-        if separator != "":
-            wanted_filename_word_count = len(wanted_filename.split()) * -1
-            truncated_slskd_filename = " ".join(slskd_filename.split(separator)[wanted_filename_word_count:])
-            ratio = difflib.SequenceMatcher(None, wanted_filename, truncated_slskd_filename).ratio()
-        else:
-            ratio = difflib.SequenceMatcher(None, wanted_filename, slskd_filename).ratio()
-        return ratio
-    return ratio
+        if best_match <= minimum_match_ratio:
+            # Every wanted track must match, so one miss fails the album —
+            # no point scoring the remaining tracks.
+            return False
+        total_match += best_match
+    logger.info(f"Found match from user: {username} for {len(wanted_tracks)} tracks! Track attributes: {filetype}")
+    logger.info(f"Average sequence match ratio: {total_match / len(wanted_tracks)}")
+    logger.info("SUCCESSFUL MATCH")
+    return True
 
 
 def album_track_num(directory):
@@ -221,39 +253,30 @@ def download_filter(allowed_filetype, directory):
     If not using the whitelist it will only return the audio files of the allowed filetype.
     This is to prevent downloading m3u,cue,txt,jpg,etc. files that are sometimes stored in
     the same folders as the music files.
+    Returns a new directory dict; the input is never mutated, so cached
+    listings from folder_cache can be passed in directly.
     """
     logger.debug("download_filtering")
     # Always strip resource fork files regardless of download_filtering setting
-    resource_forks = [f["filename"] for f in directory["files"] if is_resource_fork(f["filename"])]
-    if resource_forks:
-        logger.debug(f"Stripping resource fork files: {resource_forks}")
-        directory["files"] = [f for f in directory["files"] if f["filename"] not in resource_forks]
+    files = []
+    for file in directory["files"]:
+        if is_resource_fork(file["filename"]):
+            logger.debug(f"Stripping resource fork file: {file['filename']}")
+        else:
+            files.append(file)
     if download_filtering:
-        whitelist = []
+        allowed_extensions = {allowed_filetype.split(" ")[0].lower()}
         if use_extension_whitelist:
-            whitelist = copy.deepcopy(extensions_whitelist)
-        whitelist.append(allowed_filetype.split(" ")[0])
-        unwanted = []
-        logger.debug(f"Accepted extensions: {whitelist}")
-        for file in directory["files"]:
-            for extension in whitelist:
-                if file["filename"].split(".")[-1].lower() == extension.lower():
-                    break
+            allowed_extensions.update(e.lower() for e in extensions_whitelist)
+        logger.debug(f"Accepted extensions: {sorted(allowed_extensions)}")
+        kept = []
+        for file in files:
+            if file["filename"].rsplit(".", 1)[-1].lower() in allowed_extensions:
+                kept.append(file)
             else:
-                unwanted.append(file["filename"])
                 logger.debug(f"Unwanted file: {file['filename']}")
-        if len(unwanted) > 0:
-            temp = []
-            logger.debug(f"Unwanted Files: {unwanted}")
-            for file in directory["files"]:
-                if file["filename"] not in unwanted:
-                    logger.debug(f"Added file to queue: {file['filename']}")
-                    temp.append(file)
-            directory["files"] = temp
-            for files in temp:
-                logger.debug(f"File in final list: {files['filename']}")
-            return directory
-    return directory
+        files = kept
+    return {**directory, "files": files}
 
 
 def is_blacklisted(title: str) -> bool:
@@ -266,24 +289,25 @@ def is_blacklisted(title: str) -> bool:
 
 
 def filter_list(albums):
+    # Album records are only ever read downstream, so the filtered list can
+    # share the original dicts — no defensive copies needed.
     if enable_search_denylist:
-        temp_list = []
+        candidates = []
         denylist = load_search_denylist(denylist_file_path)
         for album in albums:
             if not is_search_denylisted(denylist, album["id"], max_search_failures):
-                temp_list.append(copy.deepcopy(album))
+                candidates.append(album)
             else:
                 logger.info(
                     f"Skipping denylisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
     else:
-        temp_list = copy.deepcopy(albums)
+        candidates = albums
     list_to_download = []
-    for album in temp_list:
+    for album in candidates:
         if is_blacklisted(album["title"]):
-            logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']}")
+            logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
             continue
-        else:
-            list_to_download.append(album)
+        list_to_download.append(album)
     if len(list_to_download) > 0:
         return list_to_download
     else:
@@ -385,7 +409,10 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
             cached = folder_cache.get(username, {}).get(file_dir)
         if cached is not None:
             logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
-            directory = copy.deepcopy(cached)
+            # Cached directories are shared read-only: matching only reads them
+            # and download_filter/try_enqueue copy rather than mutate, so no
+            # defensive deepcopy is needed.
+            directory = cached
         else:
             logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
             version_check = is_slskd_version_supported()
@@ -417,7 +444,7 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
             with folder_cache_lock:
                 # setdefault avoids a lost-update race where one thread resets
                 # folder_cache[username] to {} after another has stored a dir.
-                folder_cache.setdefault(username, {})[file_dir] = copy.deepcopy(directory)
+                folder_cache.setdefault(username, {})[file_dir] = directory
         track_num = len(tracks)
         tracks_info = album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
@@ -709,11 +736,12 @@ def try_enqueue(album, all_tracks, results, allowed_filetype):
             f"speed {results[username].get('uploadSpeed', 0)}, "
             f"free slot {results[username].get('hasFreeUploadSlot', False)})"
         )
-        directory = download_filter(allowed_filetype, directory)
-        for i in range(len(directory["files"])):
-            directory["files"][i]["filename"] = file_dir + "\\" + directory["files"][i]["filename"]
+        filtered = download_filter(allowed_filetype, directory)
+        # Build the full remote paths on copies — the file dicts are shared
+        # with folder_cache and must not be mutated.
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
         try:
-            downloads = slskd_do_enqueue(username=username, files=directory["files"], file_dir=file_dir)
+            downloads = slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {user_load[username]})")
                 return True, downloads
@@ -795,10 +823,11 @@ def try_multi_enqueue(album, results, allowed_filetype):
     enqueued = 0
     for disk in split_release:
         username, directory, file_dir = disk["source"]
-        for i in range(len(directory["files"])):
-            directory["files"][i]["filename"] = file_dir + "\\" + directory["files"][i]["filename"]
+        # Build the full remote paths on copies — the file dicts are shared
+        # with folder_cache and must not be mutated.
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
         try:
-            downloads = slskd_do_enqueue(username=username, files=directory["files"], file_dir=file_dir)
+            downloads = slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
             if downloads is not None and len(downloads) > 0:
                 for file in downloads:
                     file["disk_no"] = disk["disk_no"]
@@ -890,8 +919,8 @@ def search_and_queue(albums):
     # writes only its own search_cache[album_id] key; find_download's folder_cache
     # /broken_user and user_load access is guarded by folder_cache_lock and
     # enqueue_lock; grab_list is written per-album_id (distinct keys, GIL-safe).
-    # The failed_* lists are appended here on the main thread as executor.map
-    # yields, so they're never mutated concurrently from workers.
+    # The failed_* lists are appended here on the main thread as futures
+    # complete, so they're never mutated concurrently from workers.
     logger.info(f"Processing albums with {search_workers} parallel workers")
 
     def process_album(album):
@@ -912,7 +941,13 @@ def search_and_queue(albums):
             return "failed_grab", album
 
     with ThreadPoolExecutor(max_workers=search_workers) as executor:
-        for outcome, album in executor.map(process_album, albums):
+        # as_completed rather than executor.map: map yields in submission
+        # order, so one slow album would delay failure accounting for every
+        # album behind it. process_album catches its own exceptions, so
+        # result() never raises here.
+        futures = [executor.submit(process_album, album) for album in albums]
+        for future in as_completed(futures):
+            outcome, album = future.result()
             if outcome == "failed_search":
                 failed_search.append(album)
             elif outcome == "failed_grab":

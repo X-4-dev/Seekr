@@ -225,6 +225,27 @@ class TestTryEnqueue:
         ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
         assert ok is False
 
+    def test_enqueue_does_not_mutate_source_directory(self, s, monkeypatch):
+        # check_for_match may hand back the folder_cache's own directory
+        # object; the remote-path prefixing must happen on copies or repeat
+        # enqueues from the cache would double-prefix filenames.
+        directory = {"files": [{"filename": "song.flac"}]}
+        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
+        sent = {}
+
+        def fake_enqueue(username, files, file_dir):
+            sent["files"] = files
+            return [{"filename": files[0]["filename"], "id": "1"}]
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
+        results = {"u": {"flac": ["dir"]}}
+        ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
+        assert ok is True
+        # Enqueued with the full remote path...
+        assert sent["files"][0]["filename"] == "remote\\dir\\song.flac"
+        # ...while the source directory object is untouched.
+        assert directory["files"][0]["filename"] == "song.flac"
+
 
 # --------------------------------------------------------------------------- #
 # try_multi_enqueue

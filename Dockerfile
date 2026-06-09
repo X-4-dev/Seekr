@@ -1,14 +1,18 @@
-FROM python:3.11
+FROM python:3.11-slim
 
 WORKDIR /app
 
-COPY requirements.txt soularr.py run.sh .
+# Dependencies first so source changes don't invalidate the install layers.
+COPY requirements.txt .
 
 RUN apt-get update \
-    && apt-get install -y tini \
+    && apt-get install -y --no-install-recommends tini \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir -r requirements.txt \
-    && sed -i 's/\r$//' run.sh \
+    && pip install --no-cache-dir -r requirements.txt
+
+COPY soularr.py run.sh ./
+
+RUN sed -i 's/\r$//' run.sh \
     && chmod +x run.sh
 
 ENV PYTHONUNBUFFERED=1
