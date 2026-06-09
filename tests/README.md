@@ -33,7 +33,7 @@ take advantage of that:
 
 | File | Covers |
 |------|--------|
-| `test_matching.py` | `album_match`, `check_ratio`, `album_track_num`, `verify_filetype` |
+| `test_matching.py` | `album_match`, `_match_ratio`, `album_track_num`, `verify_filetype` |
 | `test_filtering.py` | `sanitize_folder_name`, `is_resource_fork`, `download_filter`, blacklist/`filter_list` |
 | `test_persistence.py` | denylist, rejected users, rejection timestamps + decay, folder cache, grab list load/save |
 | `test_slskd_interactions.py` | `cancel_and_delete`, `check_for_match`, enqueue, status, `downloads_all_done` |

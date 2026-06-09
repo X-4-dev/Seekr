@@ -541,12 +541,11 @@ def slskd_download_status(downloads):
 
 def downloads_all_done(downloads):
     """
-    Checks the status of all the files in an album and returns a flag if all done as well
-    as returning a list of files with errors to check and how many files are in "Queued, Remotely".
+    Checks the status of all the files in an album and returns a flag if all
+    done as well as a list of files with errors to check (None if no errors).
     """
     all_done = True
     error_list = []
-    remote_queue = 0
     for file in downloads:
         if file["status"] is not None:
             if not file["status"]["state"] == "Completed, Succeeded":
@@ -559,11 +558,9 @@ def downloads_all_done(downloads):
                 "Completed, Aborted",
             ]:
                 error_list.append(file)
-            if file["status"]["state"] == "Queued, Remotely":
-                remote_queue += 1
     if not len(error_list) > 0:
         error_list = None
-    return all_done, error_list, remote_queue
+    return all_done, error_list
 
 
 # ===========================================================================
@@ -1293,7 +1290,7 @@ def monitor_downloads(grab_list, failed_grab):
         for album_id in list(grab_list.keys()):
             if not slskd_download_status(grab_list[album_id]["files"]):
                 continue
-            album_done, problems, queued = downloads_all_done(grab_list[album_id]["files"])
+            album_done, problems = downloads_all_done(grab_list[album_id]["files"])
             state = classify_album_state(grab_list[album_id])
             if state == "not_started":
                 logger.debug(
@@ -1793,6 +1790,62 @@ def is_docker():
     return os.getenv("IN_DOCKER") is not None
 
 
+def _pid_running(pid):
+    """Best-effort check whether a process with the given PID is alive."""
+    if pid is None or pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) is NOT a liveness probe on Windows — any signal other
+        # than the CTRL_* events unconditionally terminates the target process.
+        import ctypes
+        STILL_ACTIVE = 259
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Process exists but belongs to another user.
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def acquire_lock_file():
+    """
+    Attempts to take the lock by writing this process's PID to the lock file.
+    Returns True on success. A lock file left behind by a crashed or killed
+    process (its PID no longer running) is treated as stale and replaced, so
+    a hard kill doesn't require manually deleting the lock. Unreadable
+    contents (e.g. the pre-PID "locked" format from older versions) are also
+    treated as stale.
+    """
+    if os.path.exists(lock_file_path):
+        try:
+            with open(lock_file_path, "r") as f:
+                pid = int(f.read().strip())
+        except (ValueError, IOError):
+            pid = None
+        if _pid_running(pid):
+            return False
+        logger.info(f"Removing stale lock file (process {pid} is not running).")
+    with open(lock_file_path, "w") as f:
+        f.write(str(os.getpid()))
+    return True
+
+
 def slskd_version_check(version, target="0.22.2"):
     def parse(v):
         parts = []
@@ -2045,7 +2098,7 @@ def report_final_results(failed_count):
     elif remove_wanted_on_failure:
         logger.info(
             f'{failed_count}: releases failed to find a match in the search results. '
-            f'View "failure_list.txt" for list of failed albums.'
+            f'View "{failure_file_path}" for the list of failed albums.'
         )
     else:
         logger.info(f"{failed_count}: releases failed to find a match in the search results and are still wanted.")
@@ -2057,19 +2110,18 @@ def report_final_results(failed_count):
 
 def main():
     folder_cache_loaded = False
+    lock_acquired = False
 
     args = parse_args()
     setup_file_paths(args)
 
-    if not is_docker() and os.path.exists(lock_file_path) and args.lock_file:
-        logger.info("Soularr instance is already running.")
-        sys.exit(1)
+    if not is_docker() and args.lock_file:
+        if not acquire_lock_file():
+            logger.info("Soularr instance is already running.")
+            sys.exit(1)
+        lock_acquired = True
 
     try:
-        if not is_docker() and args.lock_file:
-            with open(lock_file_path, "w") as lock_file:
-                lock_file.write("locked")
-
         cfg = load_and_validate_config()
         setup_logging(cfg)
         load_settings(cfg)
@@ -2098,7 +2150,9 @@ def main():
     finally:
         if folder_cache_loaded:
             save_folder_cache(folder_cache_path, folder_cache)
-        if os.path.exists(lock_file_path) and not is_docker():
+        # Only remove a lock this process actually acquired — a --no-lock-file
+        # run must not delete the lock of a concurrently running instance.
+        if lock_acquired and os.path.exists(lock_file_path):
             os.remove(lock_file_path)
 
 

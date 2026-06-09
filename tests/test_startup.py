@@ -250,12 +250,51 @@ class TestReportFinalResults:
 
 
 # --------------------------------------------------------------------------- #
+# lock file acquisition
+# --------------------------------------------------------------------------- #
+class TestAcquireLockFile:
+    def test_acquires_when_absent(self, s, tmp_path):
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        assert lock.read_text() == str(os.getpid())
+
+    def test_blocked_by_live_pid(self, s, tmp_path):
+        # This test process's own PID is guaranteed alive.
+        lock = tmp_path / ".soularr.lock"
+        lock.write_text(str(os.getpid()))
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is False
+
+    def test_stale_dead_pid_replaced(self, s, tmp_path):
+        import subprocess
+        # Spawn a short-lived process; once it has exited its PID is dead.
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        lock = tmp_path / ".soularr.lock"
+        lock.write_text(str(proc.pid))
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        assert lock.read_text() == str(os.getpid())
+
+    def test_old_format_lock_treated_stale(self, s, tmp_path):
+        # Pre-PID versions wrote the literal string "locked"; a leftover lock
+        # in that format can't be checked for liveness, so it's replaced.
+        lock = tmp_path / ".soularr.lock"
+        lock.write_text("locked")
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        assert lock.read_text() == str(os.getpid())
+
+
+# --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
 class TestMain:
     def test_already_running_exits(self, s, monkeypatch, tmp_path):
+        # Lock held by a live process (this test process) -> refuse to start.
         lock = tmp_path / ".soularr.lock"
-        lock.write_text("locked")
+        lock.write_text(str(os.getpid()))
         monkeypatch.setattr(sys, "argv", ["soularr.py"])
         monkeypatch.setattr(s, "is_docker", lambda: False)
 
@@ -266,6 +305,9 @@ class TestMain:
         with pytest.raises(SystemExit) as exc:
             s.main()
         assert exc.value.code == 1
+        # The other instance's lock must be left in place.
+        assert lock.exists()
+        assert lock.read_text() == str(os.getpid())
 
     def test_happy_path_no_records(self, s, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", ["soularr.py"])

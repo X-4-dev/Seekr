@@ -14,20 +14,19 @@ class TestDownloadsAllDone:
 
     def test_all_completed(self, s):
         downloads = [self._f("Completed, Succeeded"), self._f("Completed, Succeeded")]
-        all_done, errors, queued = s.downloads_all_done(downloads)
+        all_done, errors = s.downloads_all_done(downloads)
         assert all_done is True
         assert errors is None
-        assert queued == 0
 
     def test_one_not_done(self, s):
         downloads = [self._f("Completed, Succeeded"), self._f("InProgress")]
-        all_done, errors, queued = s.downloads_all_done(downloads)
+        all_done, errors = s.downloads_all_done(downloads)
         assert all_done is False
         assert errors is None
 
     def test_errors_collected(self, s):
         downloads = [self._f("Completed, Succeeded"), self._f("Completed, Errored")]
-        all_done, errors, queued = s.downloads_all_done(downloads)
+        all_done, errors = s.downloads_all_done(downloads)
         assert all_done is False
         assert errors is not None and len(errors) == 1
 
@@ -36,17 +35,18 @@ class TestDownloadsAllDone:
         "Completed, Errored", "Completed, Rejected", "Completed, Aborted",
     ])
     def test_each_error_state_flagged(self, s, bad):
-        all_done, errors, queued = s.downloads_all_done([self._f(bad)])
+        all_done, errors = s.downloads_all_done([self._f(bad)])
         assert errors is not None and len(errors) == 1
 
-    def test_remote_queue_counted(self, s):
+    def test_queued_remotely_not_done_not_error(self, s):
         downloads = [self._f("Queued, Remotely"), self._f("Queued, Remotely")]
-        all_done, errors, queued = s.downloads_all_done(downloads)
-        assert queued == 2
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is False
+        assert errors is None
 
     def test_none_status_skipped(self, s):
         downloads = [{"status": None, "filename": "f"}]
-        all_done, errors, queued = s.downloads_all_done(downloads)
+        all_done, errors = s.downloads_all_done(downloads)
         # None status doesn't flip all_done off in the loop body
         assert all_done is True
 
