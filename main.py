@@ -313,8 +313,7 @@ def health():
     poll every few seconds.
     """
     try:
-        with db._ro() as conn:
-            conn.execute("SELECT 1").fetchone()
+        db.ping()
         return {"status": "ok"}
     except Exception as exc:
         log.warning("healthcheck failed: %s", exc)
@@ -882,9 +881,9 @@ def full_sync(
         ),
     ),
 ):
-    if not _full_sync_lock.acquire(blocking=False):
-        return {"status": "sync_already_running"}
-
+    # Validate and normalise inputs BEFORE taking the lock, so a bad
+    # request never has to release it on the error path.
+    #
     # Resolve effective worker count: explicit ?workers= wins, else fall
     # back to the env-driven default. Both inputs are already bounded
     # ([1,64] via the Query validator above, and via _clamp_workers when
@@ -902,8 +901,10 @@ def full_sync(
         try:
             skip_within = parse_duration(skip_synced_within)
         except ValueError as exc:
-            _full_sync_lock.release()
             raise HTTPException(400, f"Invalid skip_synced_within: {exc}")
+
+    if not _full_sync_lock.acquire(blocking=False):
+        return {"status": "sync_already_running"}
 
     def _run():
         try:

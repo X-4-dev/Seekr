@@ -417,7 +417,10 @@ class UiPostTest(_RouteFixture):
         self.assertIsNone(self.db.get_artist(aid))
 
     def test_add_artist_creates_and_redirects(self):
-        with self._no_csrf(), patch.object(web, "sync_artist"):
+        # The handler delegates to sync.add_and_sync_artist; patch the
+        # initial sync it performs internally so no source calls happen,
+        # while the real dedup/add still writes the artist row.
+        with self._no_csrf(), patch("sync.sync_artist"):
             r = self.client.post(
                 "/ui/add", headers=_HEADERS,
                 data={"discogs_id": "5", "name": "New", "csrf": "x"},
@@ -425,6 +428,18 @@ class UiPostTest(_RouteFixture):
             )
         self.assertEqual(r.status_code, 303)
         self.assertIsNotNone(self.db.find_artist_by_any_cross_ref(discogs_id=5))
+
+    def test_add_artist_existing_redirects_to_record(self):
+        aid = self._artist("Existing", discogs_id=5)
+        with self._no_csrf(), patch("sync.sync_artist") as syn:
+            r = self.client.post(
+                "/ui/add", headers=_HEADERS,
+                data={"discogs_id": "5", "name": "Existing", "csrf": "x"},
+                follow_redirects=False,
+            )
+        syn.assert_not_called()  # already known -> no re-sync
+        self.assertEqual(r.status_code, 303)
+        self.assertIn(f"/ui/artists/{aid}", r.headers["location"])
 
     def test_login_submit_wrong_password_401(self):
         r = self.client.post("/login", data={"password": "wrong"})

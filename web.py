@@ -11,8 +11,9 @@ State-changing routes verify a per-session CSRF token: HTMX requests send
 it as the X-CSRF-Token header (set once on <body> via hx-headers), while
 plain form posts carry it in a hidden field.
 
-The add-artist flow mirrors main.add_artist rather than calling it, to
-keep this module free of an inbound dependency on the FastAPI handlers.
+The add-artist flow calls sync.add_and_sync_artist — the same pipeline
+main.add_artist uses — so this module never imports main (which would be
+an import cycle) yet shares one implementation of dedup/resolve/add/sync.
 """
 
 from __future__ import annotations
@@ -36,13 +37,12 @@ from fastapi import (
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from matching import strip_disambiguation
 from sync import (
     DEFAULT_PARALLEL_ARTISTS,
+    add_and_sync_artist,
     fetch_tracks_only_for_artist,
     import_lastfm_tag,
     sync_all_artists,
-    sync_artist,
 )
 
 log = logging.getLogger(__name__)
@@ -346,61 +346,36 @@ def add_artist(
     thumb: str = Form(""),
     csrf: str = Form(""),
 ):
+    """Add a Discogs-anchored artist and navigate to its record.
+
+    add_and_sync_artist owns the whole pipeline — dedup by cross-ref,
+    MB/Deezer name resolution (with the Discogs "(2)" suffix stripped),
+    add, initial sync, and rollback on sync failure. This handler only
+    maps its outcomes onto redirects: an artist that already exists (by
+    cross-ref or exact re-add) just navigates to the existing record; a
+    failed sync bounces back to the add page.
+    """
     if not _csrf_value_ok(request, csrf):
         return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
-    db = request.app.state.db
-    sources = request.app.state.sources
 
-    # Dedup: an artist already monitored under this Discogs ID just
-    # navigates to the existing record.
     try:
-        existing = db.find_artist_by_any_cross_ref(discogs_id=discogs_id)
-    except ValueError:
-        existing = None  # cross-ref conflict — let the add path surface it
-    if existing is not None:
-        return RedirectResponse(
-            f"/ui/artists/{existing['id']}", status_code=_SEE_OTHER
+        result = add_and_sync_artist(
+            request.app.state.sources,
+            request.app.state.db,
+            source="discogs",
+            source_artist_id=str(discogs_id),
+            name=name,
+            thumb=thumb or None,
+            discogs_id=discogs_id,
+            monitor_mode="all",
         )
-
-    # Resolve cross-refs by name so the initial sync has IDs to work with
-    # (mirrors main.add_artist). Strip the Discogs "(2)" disambiguation
-    # suffix for the lookup — MB/Deezer don't know about it and would miss —
-    # while the original name is still what we persist below.
-    resolve_name = strip_disambiguation(name)
-    mb_id = None
-    deezer_id = None
-    try:
-        mb_id = sources.musicbrainz.resolve_artist(resolve_name)
     except Exception:
-        log.exception("MB resolve_artist failed for %s", resolve_name)
-    try:
-        deezer_id = sources.deezer.resolve_artist(resolve_name)
-    except Exception:
-        log.exception("Deezer resolve_artist failed for %s", resolve_name)
+        log.exception("add + initial sync failed for %s", name)
+        return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
 
-    artist_id, created = db.add_artist(
-        source="discogs",
-        source_artist_id=str(discogs_id),
-        name=name,
-        thumb=thumb or None,
-        discogs_id=discogs_id,
-        mb_id=mb_id,
-        deezer_id=deezer_id,
-        monitor_mode="all",
+    return RedirectResponse(
+        f"/ui/artists/{result['artist_id']}", status_code=_SEE_OTHER
     )
-
-    if created:
-        try:
-            sync_artist(sources, db, artist_id)
-        except Exception:
-            log.exception("initial sync failed for %s; rolling back", name)
-            try:
-                db.remove_artist(artist_id)
-            except Exception:
-                log.exception("rollback failed for %s", name)
-            return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
-
-    return RedirectResponse(f"/ui/artists/{artist_id}", status_code=_SEE_OTHER)
 
 
 # ---------------------------------------------------------------------------

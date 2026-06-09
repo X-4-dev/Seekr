@@ -422,7 +422,7 @@ class FullSyncTest(_MainFixture):
         with self.assertRaises(HTTPException) as cm:
             self._call(skip_synced_within="garbage")
         self.assertEqual(cm.exception.status_code, 400)
-        # Lock released on the validation-failure path.
+        # Validation happens before the lock is taken, so it's never held.
         self.assertFalse(main._full_sync_lock.locked())
 
     def test_prefix_wildcard_stripped(self):

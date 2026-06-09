@@ -891,5 +891,60 @@ class SettingsTest(_DBFixture):
         self.db.delete_setting("never-existed")  # must not raise
 
 
+class WithGenresFlagTest(_DBFixture):
+    """get_artists(with_genres=False) skips genre hydration entirely —
+    the bulk-sync path uses it to avoid the aggregation query and its
+    one-placeholder-per-artist IN list."""
+
+    def test_with_genres_false_skips_hydration(self):
+        self.db.add_artist(source="discogs", source_artist_id="1", name="A")
+        rows = self.db.get_artists(with_genres=False)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("genres", rows[0])
+
+    def test_default_attaches_genres_key(self):
+        self.db.add_artist(source="discogs", source_artist_id="1", name="A")
+        self.assertEqual(self.db.get_artists()[0]["genres"], [])
+
+
+class GenreCacheTest(_DBFixture):
+    """get_all_genres is cached; the writers that change its inputs
+    (set_album_genres, remove_artist's cascade) must invalidate it."""
+
+    def _seed(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="A",
+        )
+        self.db.upsert_albums(aid, [_album_record("X")])
+        return aid, self.db.get_albums_for_artist(aid)[0]["id"]
+
+    def test_set_album_genres_invalidates_cache(self):
+        _, album_id = self._seed()
+        self.assertEqual(self.db.get_all_genres(), [])  # primes the cache
+        self.db.set_album_genres(album_id, ["Ambient"])
+        self.assertEqual(
+            [g["name"] for g in self.db.get_all_genres()], ["Ambient"],
+        )
+
+    def test_remove_artist_invalidates_cache(self):
+        aid, album_id = self._seed()
+        self.db.set_album_genres(album_id, ["Ambient"])
+        self.assertEqual(len(self.db.get_all_genres()), 1)  # primes the cache
+        self.db.remove_artist(aid)
+        self.assertEqual(self.db.get_all_genres(), [])
+
+    def test_cached_list_not_aliased_to_caller(self):
+        _, album_id = self._seed()
+        self.db.set_album_genres(album_id, ["Ambient"])
+        first = self.db.get_all_genres()
+        first.append({"id": -1, "name": "junk", "artist_count": 0})
+        self.assertEqual(len(self.db.get_all_genres()), 1)
+
+
+class PingTest(_DBFixture):
+    def test_ping_does_not_raise(self):
+        self.db.ping()
+
+
 if __name__ == "__main__":
     unittest.main()

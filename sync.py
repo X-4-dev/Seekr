@@ -617,7 +617,11 @@ def sync_all_artists(
     PROXY_IP_COUNT (via MAX_WORKERS) when per-request latency exceeds the
     per-IP floor, which is the common case behind a proxy.
     """
-    artists = db.get_artists()
+    # Genre hydration skipped: the sync only needs id/name/synced_at, and
+    # attaching genres runs the aggregation query plus an IN list with one
+    # placeholder per artist — wasted work (and a bound-variable-limit risk
+    # on older SQLite) for a 15k-artist walk.
+    artists = db.get_artists(with_genres=False)
     total = len(artists)
 
     filters_applied: list[str] = []

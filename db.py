@@ -124,6 +124,12 @@ class Database:
         # connections read concurrently; writes are still serialised by
         # the module-level _write_lock.
         self._tls = threading.local()
+        # Cached get_all_genres() result. The genre aggregation only changes
+        # when album_genres does — set_album_genres and remove_artist (whose
+        # cascade deletes link rows) invalidate it; nothing else writes that
+        # table. None = stale/unset. Attribute swaps are atomic under the
+        # GIL, so no lock: a racing reader at worst sees the previous list.
+        self._genre_cache: Optional[list[dict]] = None
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -165,6 +171,11 @@ class Database:
 
     def init(self) -> None:
         migrations.run(self._connect())
+
+    def ping(self) -> None:
+        """Cheap reachability probe for health checks. Raises on failure."""
+        with self._ro() as conn:
+            conn.execute("SELECT 1").fetchone()
 
     def close(self) -> None:
         """Close the calling thread's cached connection if one is open.
@@ -402,6 +413,7 @@ class Database:
         letter: Optional[str] = None,
         limit: Optional[int] = None,
         offset: int = 0,
+        with_genres: bool = True,
     ) -> list[dict]:
         """Return artists (filtered, name-sorted) each with a ``genres`` list
         attached (distinct genres across the artist's albums; empty for artists
@@ -410,6 +422,12 @@ class Database:
         See :meth:`_artist_filter` for the filter semantics. ``limit``/``offset``
         page the result for the library view; ``limit=None`` returns every match
         (the callers that walk the whole collection rely on this).
+
+        ``with_genres=False`` skips the genre hydration entirely — no
+        ``genres`` key on the rows. Callers that only need the artist rows
+        (the bulk sync walks all of them) use this to avoid both the
+        aggregation query and its one-placeholder-per-artist IN list, which
+        can exceed SQLite's bound-variable limit on older builds.
         """
         where, params = self._artist_filter(q, genre_ids, letter)
 
@@ -424,7 +442,8 @@ class Database:
         with self._ro() as conn:
             rows = conn.execute(sql, params).fetchall()
             artists = [dict(r) for r in rows]
-            self._attach_genres(conn, artists)
+            if with_genres:
+                self._attach_genres(conn, artists)
             return artists
 
     @staticmethod
@@ -513,6 +532,8 @@ class Database:
                 "DELETE FROM artists WHERE id = ?",
                 (artist_id,),
             )
+        # The cascade deleted the artist's album_genres links.
+        self._genre_cache = None
 
     def update_artist_synced_at(self, artist_id: int) -> None:
         with self._tx() as conn:
@@ -995,25 +1016,31 @@ class Database:
             conn.execute(
                 "DELETE FROM album_genres WHERE album_id = ?", (album_id,)
             )
-            for norm, name in seen.items():
-                conn.execute(
+            if seen:
+                conn.executemany(
                     """
                     INSERT INTO genres (name, normalized_name)
                     VALUES (?, ?)
                     ON CONFLICT(normalized_name) DO NOTHING
                     """,
-                    (name, norm),
+                    [(name, norm) for norm, name in seen.items()],
                 )
-                row = conn.execute(
-                    "SELECT id FROM genres WHERE normalized_name = ?", (norm,)
-                ).fetchone()
-                conn.execute(
+                placeholders = ",".join("?" * len(seen))
+                rows = conn.execute(
+                    f"""
+                    SELECT id FROM genres
+                    WHERE normalized_name IN ({placeholders})
+                    """,
+                    list(seen),
+                ).fetchall()
+                conn.executemany(
                     """
                     INSERT OR IGNORE INTO album_genres (album_id, genre_id)
                     VALUES (?, ?)
                     """,
-                    (album_id, row["id"]),
+                    [(album_id, r["id"]) for r in rows],
                 )
+        self._genre_cache = None
 
     def get_all_genres(self) -> list[dict]:
         """Genres that are actually in use, for the genres subpage / filter.
@@ -1022,7 +1049,15 @@ class Database:
         distinct artists have this as an *aggregated* genre (clears the share
         rule in ``_ARTIST_GENRE_PAIRS_SQL``), so the count matches the artists
         the filter actually returns. A genre that is only ever a one-off (never
-        qualifies for any artist) drops off the list entirely."""
+        qualifies for any artist) drops off the list entirely.
+
+        Cached: this is rendered on every library page, but its inputs only
+        change on set_album_genres / remove_artist, which invalidate the
+        cache. A shallow copy is returned so a caller can't mutate the
+        cached list itself."""
+        cached = self._genre_cache
+        if cached is not None:
+            return list(cached)
         with self._ro() as conn:
             rows = conn.execute(
                 f"""
@@ -1035,7 +1070,9 @@ class Database:
                 """,
                 _genre_formula_params(),
             ).fetchall()
-            return [dict(r) for r in rows]
+            result = [dict(r) for r in rows]
+        self._genre_cache = result
+        return list(result)
 
     def get_genres_for_artist(self, artist_id: int) -> list[dict]:
         """One artist's aggregated genres ([{id, name}], name-sorted) — the
