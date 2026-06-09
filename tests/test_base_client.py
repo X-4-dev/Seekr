@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import requests
 
-from sources import BaseClient, RateLimiter
+from sources import MAX_RETRY_AFTER, BaseClient, RateLimiter
 
 
 class _FakeResp:
@@ -104,6 +104,26 @@ class GetJsonTest(unittest.TestCase):
         ])
         with patch("sources.time.sleep"):
             self.assertIsNone(c.get_json("http://x"))
+
+    def test_429_oversized_retry_after_is_clamped(self):
+        # An absurd Retry-After must not park the lane for hours.
+        c = _client([
+            _FakeResp(429, headers={"Retry-After": "99999"}),
+            _FakeResp(200, {"ok": 1}),
+        ])
+        with patch("sources.time.sleep") as slept:
+            self.assertEqual(c.get_json("http://x"), {"ok": 1})
+        self.assertEqual(slept.call_args.args[0], MAX_RETRY_AFTER)
+
+    def test_429_negative_retry_after_clamped_to_zero(self):
+        # A negative value would make time.sleep raise ValueError.
+        c = _client([
+            _FakeResp(429, headers={"Retry-After": "-5"}),
+            _FakeResp(200, {"ok": 1}),
+        ])
+        with patch("sources.time.sleep") as slept:
+            self.assertEqual(c.get_json("http://x"), {"ok": 1})
+        self.assertEqual(slept.call_args.args[0], 0)
 
     def test_rate_limit_header_updates_limiter(self):
         c = _client([_FakeResp(200, {"ok": 1}, headers={"X-RL": "5"})])

@@ -197,6 +197,40 @@ def _m001_initial_schema(conn: sqlite3.Connection) -> None:
 
 
 def _m002_unique_cross_refs(conn: sqlite3.Connection) -> None:
+    # A DB that lived through the pre-m002 race can already hold the very
+    # duplicates this migration guards against, and CREATE UNIQUE INDEX
+    # would then fail and brick startup. Clear the cross-ref on all but the
+    # oldest row per duplicated value first — the duplicate artist rows (and
+    # their albums) stay intact, they just lose the redundant pointer — and
+    # log them so the user can merge manually.
+    for col in ("discogs_id", "mb_id", "deezer_id"):
+        dupes = conn.execute(
+            f"""
+            SELECT id, {col} AS val FROM artists
+            WHERE {col} IS NOT NULL
+              AND id NOT IN (
+                  SELECT MIN(id) FROM artists
+                  WHERE {col} IS NOT NULL
+                  GROUP BY {col}
+              )
+            """
+        ).fetchall()
+        if not dupes:
+            continue
+        # Positional access: not every caller's connection has a Row factory.
+        ids = [r[0] for r in dupes]
+        log.warning(
+            "migration 002: %d artist row(s) share a %s with an older row; "
+            "clearing the duplicate cross-ref on artist id(s) %s. The rows "
+            "themselves are kept — review and merge/remove them manually.",
+            len(ids), col, ids,
+        )
+        placeholders = ",".join("?" * len(ids))
+        conn.execute(
+            f"UPDATE artists SET {col} = NULL WHERE id IN ({placeholders})",
+            ids,
+        )
+
     conn.executescript(
         """
         DROP INDEX IF EXISTS idx_artists_discogs_id;
@@ -283,6 +317,26 @@ def _m004_genres(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 005: index on artists(name)
+#
+# The library view (and its COUNT) orders every page by name COLLATE NOCASE,
+# and the bulk-sync path lists all artists the same way. Without an index
+# that's a full-table sort per request; this makes the common unfiltered
+# listing index-ordered. The COLLATE must match the query's for the index
+# to be usable.
+# ---------------------------------------------------------------------------
+
+
+def _m005_artists_name_index(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_artists_name
+            ON artists(name COLLATE NOCASE);
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -296,6 +350,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
     ("003_settings", _m003_settings, False),
     ("004_genres", _m004_genres, False),
+    ("005_artists_name_index", _m005_artists_name_index, False),
 ]
 
 

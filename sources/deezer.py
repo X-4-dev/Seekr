@@ -203,18 +203,28 @@ class DeezerClient(BaseClient):
     # ------------------------------------------------------------------
 
     def fetch_tracks(self, deezer_album_id: int) -> Optional[list[RemoteTrack]]:
-        data = self.get(
-            f"/album/{deezer_album_id}/tracks",
-            params={"limit": 200},
-        )
-        if not data:
-            return None
+        """Fetch an album's full tracklist, following the `next` cursor.
 
+        Deezer pages this endpoint like the album list, so a long album
+        (box set, big compilation) spans multiple pages. A failure on any
+        page returns None rather than a partial list — a truncated result
+        would be saved and stamped tracks_synced_at, never to be retried.
+        """
+        url: Optional[str] = f"/album/{deezer_album_id}/tracks"
+        params: Optional[dict] = {"limit": 200}
         tracks: list[RemoteTrack] = []
-        for item in data.get("data") or []:
-            tracks.append(RemoteTrack(
-                medium_number=int(item.get("disk_number") or 1),
-                position=int(item.get("track_position") or 0),
-                title=item.get("title", "Unknown"),
-            ))
+
+        while url:
+            data = self.get(url, params=params)
+            if not data:
+                return None
+            for item in data.get("data") or []:
+                tracks.append(RemoteTrack(
+                    medium_number=int(item.get("disk_number") or 1),
+                    position=int(item.get("track_position") or 0),
+                    title=item.get("title", "Unknown"),
+                ))
+            url = data.get("next")
+            params = None
+
         return tracks if tracks else None

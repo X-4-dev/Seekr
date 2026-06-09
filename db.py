@@ -246,28 +246,68 @@ class Database:
                 )
                 return cur.lastrowid, True
             except sqlite3.IntegrityError:
-                # A concurrent insert landed first under a different
-                # (source, source_artist_id) but pointing at the same
-                # cross-ref (discogs_id / mb_id / deezer_id). Find that
-                # row and return its id — the caller's intent ("ensure
-                # this artist is monitored") is satisfied either way.
-                row = conn.execute(
-                    """
-                    SELECT id FROM artists
-                    WHERE (? IS NOT NULL AND discogs_id = ?)
-                       OR (? IS NOT NULL AND mb_id = ?)
-                       OR (? IS NOT NULL AND deezer_id = ?)
-                    LIMIT 1
-                    """,
-                    (discogs_id, discogs_id,
-                     mb_id, mb_id,
-                     deezer_id, deezer_id),
-                ).fetchone()
-                if row:
-                    return row["id"], False
-                # No cross-ref match — re-raise; something else
-                # violated a constraint and we shouldn't swallow it.
+                # A concurrent insert (necessarily from another process —
+                # this process's writers serialize on _write_lock) landed
+                # first. Find the row that conflicted and return its id —
+                # the caller's intent ("ensure this artist is monitored")
+                # is satisfied either way.
+                existing_id = self._find_conflicting_artist(
+                    conn,
+                    source=source,
+                    source_artist_id=source_artist_id,
+                    discogs_id=discogs_id,
+                    mb_id=mb_id,
+                    deezer_id=deezer_id,
+                )
+                if existing_id is not None:
+                    return existing_id, False
+                # No matching row — something else violated a constraint
+                # and we shouldn't swallow it.
                 raise
+
+    @staticmethod
+    def _find_conflicting_artist(
+        conn: sqlite3.Connection,
+        *,
+        source: str,
+        source_artist_id: str,
+        discogs_id: Optional[int],
+        mb_id: Optional[str],
+        deezer_id: Optional[int],
+    ) -> Optional[int]:
+        """Locate the row a failed artist INSERT collided with.
+
+        Two constraints can fire: UNIQUE(source, source_artist_id) — the
+        exact re-add race — and the unique partial indexes on the cross-ref
+        columns. The exact pair is checked first because it identifies the
+        conflicting row unambiguously; the cross-ref probe can in principle
+        match several rows when conflicting IDs are supplied, in which case
+        the lowest (oldest) id wins for determinism.
+        """
+        row = conn.execute(
+            """
+            SELECT id FROM artists
+            WHERE source = ? AND source_artist_id = ?
+            """,
+            (source, source_artist_id),
+        ).fetchone()
+        if row:
+            return row["id"]
+
+        row = conn.execute(
+            """
+            SELECT id FROM artists
+            WHERE (? IS NOT NULL AND discogs_id = ?)
+               OR (? IS NOT NULL AND mb_id = ?)
+               OR (? IS NOT NULL AND deezer_id = ?)
+            ORDER BY id
+            LIMIT 1
+            """,
+            (discogs_id, discogs_id,
+             mb_id, mb_id,
+             deezer_id, deezer_id),
+        ).fetchone()
+        return row["id"] if row else None
 
     def get_artist(self, artist_id: int) -> Optional[dict]:
         with self._ro() as conn:
@@ -915,7 +955,10 @@ class Database:
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
-                ORDER BY ar.name ASC, al.year ASC, al.title ASC
+                -- ar.id tiebreak keeps each artist's rows contiguous even
+                -- when two artists share a display name, so the web view's
+                -- per-artist groupby (keyed on artistId) buckets cleanly.
+                ORDER BY ar.name ASC, ar.id ASC, al.year ASC, al.title ASC
                 """,
             ).fetchall()
             if with_tracks:

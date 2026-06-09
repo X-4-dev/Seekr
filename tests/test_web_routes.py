@@ -143,6 +143,24 @@ class JsonRouteTest(_RouteFixture):
         r = self.client.get("/sync/status", headers=_HEADERS)
         self.assertEqual(r.json()["running"], False)
 
+    def test_lastfm_tag_import_passes_resync_existing(self):
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"tag": "x"}) as imp:
+            r = self.client.post(
+                "/import/lastfm-tag", headers=_HEADERS,
+                json={"tag": "x", "resync_existing": True},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(imp.call_args.kwargs["resync_existing"])
+
+    def test_lastfm_tag_import_resync_defaults_off(self):
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"tag": "x"}) as imp:
+            self.client.post(
+                "/import/lastfm-tag", headers=_HEADERS, json={"tag": "x"},
+            )
+        self.assertFalse(imp.call_args.kwargs["resync_existing"])
+
     def test_wanted_empty(self):
         self.assertEqual(self.client.get("/wanted", headers=_HEADERS).json(), [])
 
@@ -367,6 +385,27 @@ class UiPostTest(_RouteFixture):
         self.assertIn("Aphex Twin", r.text)
         self.assertIn("wanted release", r.text)
 
+    def test_wanted_groups_same_named_artists_separately(self):
+        # Two distinct artists sharing a display name must not merge into
+        # one group (the groupby keys on artistId, not artistName).
+        for sid in ("1", "2"):
+            aid = self._artist("Same Name", sid=sid)
+            self.db.upsert_albums(aid, [{
+                "title": f"Alb{sid}", "year": 2000, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": None,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            }])
+            album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+            self.db.set_album_wanted(album_id, True)
+        ctx = web._wanted_context(self.db)
+        self.assertEqual(ctx["total"], 2)
+        self.assertEqual(len(ctx["groups"]), 2)
+        self.assertEqual(
+            [name for name, _ in ctx["groups"]],
+            ["Same Name", "Same Name"],
+        )
+
     def test_delete_artist_redirects(self):
         aid = self._artist("A")
         with self._no_csrf():
@@ -401,6 +440,88 @@ class UiPostTest(_RouteFixture):
         with self._no_csrf(), patch.object(web, "sync_all_artists", return_value=[]):
             r = self.client.post("/ui/sync/start", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class LastfmImportRouteTest(_RouteFixture):
+    """POST /ui/lastfm runs the import as a background task (it can take
+    minutes — far past browser timeouts) and parks the outcome in
+    app.state.lastfm_import for the status partial. TestClient executes
+    background tasks before the call returns, so by the time the POST
+    response is in hand, the task has finished and the status partial
+    already reflects the result."""
+
+    _SUMMARY = {
+        "tag": "shoegaze", "requested": 2, "added": 1, "already_existing": 1,
+        "no_mbid": 0, "failed": 0, "errors": [], "resync_existing": False,
+        "added_names": ["A"], "already_existing_names": ["B"],
+        "no_mbid_names": [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        # Job state is module-global (main.app); reset between tests.
+        main.app.state.lastfm_import = {
+            "tag": None, "summary": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_import_and_status_shows_result(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/lastfm", headers=_HEADERS, data={"tag": "shoegaze"},
+            )
+        self.assertEqual(r.status_code, 200)
+        # Response was rendered before the task ran -> "running" panel.
+        self.assertIn("Importing", r.text)
+        imp.assert_called_once()
+        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+        # The status partial now reports the finished summary.
+        r2 = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
+        self.assertIn("shoegaze", r2.text)
+        self.assertNotIn("Importing", r2.text)
+
+    def test_empty_tag_starts_nothing(self):
+        with self._no_csrf(), patch.object(web, "import_lastfm_tag") as imp:
+            r = self.client.post(
+                "/ui/lastfm", headers=_HEADERS, data={"tag": "   "},
+            )
+        imp.assert_not_called()
+        self.assertIn("Enter a tag", r.text)
+        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+
+    def test_post_while_running_does_not_start_second_import(self):
+        lock = main.app.state.lastfm_import_lock
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), \
+                 patch.object(web, "import_lastfm_tag") as imp:
+                r = self.client.post(
+                    "/ui/lastfm", headers=_HEADERS, data={"tag": "x"},
+                )
+            imp.assert_not_called()
+            self.assertIn("running", r.text)
+        finally:
+            lock.release()
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS, data={"tag": "x"},
+            )
+        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+        r = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
+        self.assertIn("Import failed", r.text)
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

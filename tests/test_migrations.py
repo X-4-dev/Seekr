@@ -69,5 +69,51 @@ class RunTest(unittest.TestCase):
         self.assertIn("m_forgot", self._applied(conn))
 
 
+class SchemaTest(unittest.TestCase):
+    """Spot checks against the real MIGRATIONS list on a fresh DB."""
+
+    def test_artists_name_index_created(self):
+        conn = _conn()
+        migrations.run(conn)
+        names = {
+            r["name"] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        self.assertIn("idx_artists_name", names)
+
+    def test_m002_tolerates_pre_existing_duplicate_cross_refs(self):
+        """A DB that lived through the pre-m002 race holds the very
+        duplicates m002 guards against; the migration must clear the
+        newer rows' cross-refs (keeping the oldest claim) instead of
+        letting CREATE UNIQUE INDEX fail and brick startup."""
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:1]):
+            migrations.run(conn)  # schema only — no unique cross-ref indexes
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "mb_id, added_at) VALUES ('discogs', '1', 'A', 'uuid-1', 't')"
+            )
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "mb_id, added_at) "
+                "VALUES ('musicbrainz', 'uuid-1', 'A', 'uuid-1', 't')"
+            )
+        migrations.run(conn)  # applies 002+ — must not raise
+        rows = conn.execute(
+            "SELECT mb_id FROM artists ORDER BY id"
+        ).fetchall()
+        self.assertEqual(rows[0]["mb_id"], "uuid-1")  # oldest keeps the ref
+        self.assertIsNone(rows[1]["mb_id"])           # duplicate cleared
+        # And the unique index is in place afterwards.
+        names = {
+            r["name"] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        self.assertIn("idx_artists_mb_id", names)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -135,6 +135,44 @@ class AddArtistTest(_DBFixture):
             )
 
 
+class FindConflictingArtistTest(_DBFixture):
+    """_find_conflicting_artist is add_artist's IntegrityError recovery.
+    The exact (source, source_artist_id) pair must be checked before the
+    cross-ref probe — it identifies the conflicting row unambiguously
+    (the cross-process re-add race that previously re-raised)."""
+
+    def _find(self, **kw):
+        defaults = dict(discogs_id=None, mb_id=None, deezer_id=None)
+        defaults.update(kw)
+        with self.db._ro() as conn:
+            return Database._find_conflicting_artist(conn, **defaults)
+
+    def test_exact_pair_found_without_cross_refs(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="7", name="A",
+        )
+        self.assertEqual(
+            self._find(source="discogs", source_artist_id="7"), aid,
+        )
+
+    def test_cross_ref_fallback(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="7", name="A", mb_id="uuid-1",
+        )
+        self.assertEqual(
+            self._find(
+                source="musicbrainz", source_artist_id="uuid-1",
+                mb_id="uuid-1",
+            ),
+            aid,
+        )
+
+    def test_no_match_returns_none(self):
+        self.assertIsNone(
+            self._find(source="discogs", source_artist_id="9", discogs_id=1),
+        )
+
+
 class FindByCrossRefTest(_DBFixture):
     def test_finds_by_each_cross_ref(self):
         aid, _ = self.db.add_artist(

@@ -104,6 +104,33 @@ class AddTest(unittest.TestCase):
         self.assertEqual(post.call_args.args[0], "/artists")
         self.assertEqual(post.call_args.args[1]["discogs_id"], 5)
 
+    def test_numeric_arg_not_in_search_uses_source_lookup(self):
+        """An ID absent from search results is resolved to its real name via
+        the Discogs source-lookup endpoint — never a placeholder name."""
+        with patch.object(cli, "api_get", return_value=[]), \
+             patch.object(cli, "fetch_discogs_artist",
+                          return_value={"id": 5, "name": "Real Name"}), \
+             patch.object(cli, "api_post", return_value={"albums_synced": 0}) as post, \
+             _silent():
+            cli.cmd_add(["5"])
+        self.assertEqual(post.call_args.args[1]["name"], "Real Name")
+        self.assertEqual(post.call_args.args[1]["discogs_id"], 5)
+
+    def test_numeric_arg_lookup_404_skips(self):
+        with patch.object(cli, "api_get", return_value=[]), \
+             patch.object(cli, "fetch_discogs_artist", return_value=None), \
+             patch.object(cli, "api_post") as post, _silent():
+            cli.cmd_add(["5"])
+        post.assert_not_called()
+
+    def test_numeric_arg_lookup_failure_skips(self):
+        with patch.object(cli, "api_get", return_value=[]), \
+             patch.object(cli, "fetch_discogs_artist",
+                          return_value=cli._RequestFailed(status_code=502)), \
+             patch.object(cli, "api_post") as post, _silent():
+            cli.cmd_add(["5"])
+        post.assert_not_called()
+
     def test_name_not_found(self):
         with patch.object(cli, "api_get", return_value=[]), \
              patch.object(cli, "api_post") as post, _silent():
@@ -345,7 +372,23 @@ class LastfmTagImportTest(unittest.TestCase):
         self.assertEqual(captured["path"], "/import/lastfm-tag")
         self.assertEqual(captured["payload"], {
             "tag": "shoegaze", "count": 5, "monitor_mode": "all",
+            "resync_existing": False,
         })
+
+    def test_resync_existing_flag_rides_in_payload(self):
+        captured = {}
+
+        def _record(path, payload):
+            captured["payload"] = payload
+            return {"tag": "x", "requested": 0, "added": 0,
+                    "already_existing": 0, "no_mbid": 0, "failed": 0,
+                    "errors": []}
+
+        fake = SimpleNamespace(post=_record, close=lambda: None)
+        with patch.object(cli, "SeekrClient", return_value=fake), \
+             patch.object(cli, "request_failed", return_value=False), _silent():
+            cli.cmd_lastfm_tag_import(["x", "--resync-existing"])
+        self.assertTrue(captured["payload"]["resync_existing"])
 
     def test_count_out_of_range_exits(self):
         with _silent(), self.assertRaises(SystemExit):

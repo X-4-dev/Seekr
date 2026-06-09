@@ -117,6 +117,18 @@ class FindMatchingAlbumTest(unittest.TestCase):
     def test_empty_candidates(self):
         self.assertIsNone(find_matching_album("Anything", 2000, []))
 
+    def test_empty_normalized_local_title_returns_none(self):
+        # "!!!" normalizes to "" — an empty needle is a substring of every
+        # candidate, so without the guard this would "match" arbitrarily.
+        candidates = [{"title": "OK Computer", "year": 1997}]
+        self.assertIsNone(find_matching_album("!!!", None, candidates))
+
+    def test_empty_normalized_candidate_skipped(self):
+        # A candidate whose title folds to "" must not substring-match
+        # (the empty string is contained in every local title).
+        candidates = [{"title": "!!!", "year": 2000}]
+        self.assertIsNone(find_matching_album("Loud", None, candidates))
+
     def test_accent_insensitive_match(self):
         candidates = [{"title": "Cafe Tacuba", "year": 1992}]
         m = find_matching_album("Café Tacuba", 1992, candidates)

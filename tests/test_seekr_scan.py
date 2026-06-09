@@ -62,6 +62,19 @@ class FindMatchingAlbumTest(unittest.TestCase):
             cli.find_matching_album("Nothing", 2000, [{"title": "X", "year": 1}]),
         )
 
+    def test_empty_normalized_local_title_returns_none(self):
+        # "!!!" folds to "" — an empty needle is a substring of everything,
+        # so without the guard a folder named "!!!" would match (and mark
+        # owned) an arbitrary album. Mirrors the matching.py test.
+        self.assertIsNone(
+            cli.find_matching_album("!!!", None, [{"title": "Dummy", "year": 1994}]),
+        )
+
+    def test_empty_normalized_candidate_skipped(self):
+        self.assertIsNone(
+            cli.find_matching_album("Loud", None, [{"title": "!!!", "year": 2000}]),
+        )
+
 
 class ArtistLookupKeyTest(unittest.TestCase):
     def test_nfc_casefold(self):

@@ -68,9 +68,11 @@ Identifiers:
                                                 a Last.fm tag (e.g. 'shoegaze').
                                                 --count N (1-1000, default 25);
                                                 --monitor-mode none|all|selected
-                                                (default all). Artists are
-                                                anchored on their MusicBrainz id;
-                                                those Last.fm has no mbid for are
+                                                (default all); --resync-existing
+                                                re-syncs artists already in the
+                                                library. Artists are anchored on
+                                                their MusicBrainz id; those
+                                                Last.fm has no mbid for are
                                                 skipped.
 
     seekr import-collection <path>           Import a tagged music collection
@@ -133,7 +135,7 @@ from urllib3.util.retry import Retry
 # Configuration
 # ---------------------------------------------------------------------------
 
-BASE_URL = os.environ.get("SEEKR_URL", "http://100.64.10.10:8001").rstrip("/")
+BASE_URL = os.environ.get("SEEKR_URL", "http://localhost:8000").rstrip("/")
 API_KEY = os.environ.get("SEEKR_API_KEY", "")
 MUSIC_ROOT = os.environ.get("SEEKR_MUSIC_ROOT", "")
 
@@ -223,8 +225,15 @@ def find_matching_album(
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
       3. Substring match (shortest title wins — most specific)
+
+    A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
+    is unmatchable: an empty needle is a substring of everything, so it would
+    "match" an arbitrary candidate. Such local titles return None, and such
+    candidates are skipped.
     """
     local_norm = normalize_title(local_title)
+    if not local_norm:
+        return None
 
     exact_year: list[_T] = []
     exact_title: list[_T] = []
@@ -236,6 +245,8 @@ def find_matching_album(
             continue
 
         remote_norm = normalize_title(title)
+        if not remote_norm:
+            continue
 
         if remote_norm == local_norm:
             exact_title.append(candidate)
@@ -347,7 +358,12 @@ class SeekrClient:
             total=5, connect=5, read=5,
             backoff_factor=0.5,
             status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=frozenset(["GET", "POST", "DELETE"]),
+            # POST is deliberately absent: it isn't idempotent here (a re-sent
+            # POST /artists double-adds; a re-sent POST /import/lastfm-tag runs
+            # a whole second import). urllib3 still retries connect-phase
+            # errors for every method — those are safe because the request was
+            # never transmitted.
+            allowed_methods=frozenset(["GET", "DELETE"]),
             raise_on_status=False,
         )
         adapter = HTTPAdapter(
@@ -727,10 +743,22 @@ def cmd_add(args: list[str]) -> None:
 
     for arg in args:
         if arg.isdigit():
+            discogs_id = int(arg)
             results = api_get("/artists/search", params={"q": arg})
-            match = next((r for r in results if r["discogs_id"] == int(arg)), None)
+            match = next((r for r in results if r["discogs_id"] == discogs_id), None)
             if not match:
-                match = {"discogs_id": int(arg), "name": f"Artist {arg}"}
+                # Searching by the bare ID rarely surfaces the artist; look the
+                # name up directly so we never persist a placeholder name (it
+                # would also poison the server's MB/Deezer name resolution).
+                body = fetch_discogs_artist(client(), discogs_id)
+                if request_failed(body):
+                    print(f"  Discogs lookup failed for {arg} "
+                          f"(HTTP {body.status_code}); skipping")
+                    continue
+                if body is None:
+                    print(f"  Not found on Discogs: {arg}")
+                    continue
+                match = {"discogs_id": discogs_id, "name": body["name"]}
             _add_discogs_artist(match)
         else:
             results = api_get("/artists/search", params={"q": arg})
@@ -1791,10 +1819,16 @@ def _parse_collection(
             log.warning("Cannot inspect %s: %s", artist_dir, exc)
             continue
 
-        audio_in_root = any(
-            f.is_file() and f.suffix.lower() in MUSIC_EXTENSIONS
-            for f in artist_dir.iterdir()
-        )
+        # Guarded like the album_dirs listing above: a permissions hiccup on
+        # the second iterdir must degrade to "no root audio", not abort the
+        # whole import.
+        try:
+            audio_in_root = any(
+                f.is_file() and f.suffix.lower() in MUSIC_EXTENSIONS
+                for f in artist_dir.iterdir()
+            )
+        except (PermissionError, OSError):
+            audio_in_root = False
 
         for album_dir in album_dirs:
             if not _contains_audio_files(album_dir):
@@ -2797,6 +2831,11 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
         help="monitor mode for imported artists (default: all, which monitors "
              "every album of each imported artist)",
     )
+    p.add_argument(
+        "--resync-existing", action="store_true",
+        help="re-sync artists that are already in the library (refreshes "
+             "their discographies; spends extra rate-limited source calls)",
+    )
     ns = p.parse_args(args)
 
     if not (1 <= ns.count <= 1000):
@@ -2814,6 +2853,7 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
             "tag": ns.tag,
             "count": ns.count,
             "monitor_mode": ns.monitor_mode,
+            "resync_existing": ns.resync_existing,
         })
     finally:
         c.close()

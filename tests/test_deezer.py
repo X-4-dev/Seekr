@@ -171,6 +171,27 @@ class FetchTracksTest(unittest.TestCase):
         self.assertEqual(tracks[0].medium_number, 1)
         self.assertEqual(tracks[0].position, 0)
 
+    def test_pagination_follows_next(self):
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        page2 = {"data": [{"title": "Two", "disk_number": 1, "track_position": 2}]}
+        with patch.object(client, "get", side_effect=[page1, page2]) as get:
+            tracks = client.fetch_tracks(1)
+        self.assertEqual([t.title for t in tracks], ["One", "Two"])
+        # Second request follows the absolute `next` URL verbatim.
+        self.assertEqual(get.call_args.args[0], page1["next"])
+
+    def test_partial_page_failure_returns_none(self):
+        """A failed page mid-pagination must yield None, not a truncated
+        list — a partial save would be stamped tracks_synced_at and the
+        missing tracks never retried."""
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        with patch.object(client, "get", side_effect=[page1, None]):
+            self.assertIsNone(client.fetch_tracks(1))
+
     def test_none_when_no_data(self):
         client = _make_client()
         with patch.object(client, "get", return_value=None):

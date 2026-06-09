@@ -137,8 +137,15 @@ def find_matching_album(
       3. Substring match (shortest title wins — most specific)
 
     Ties within each tier are broken by earliest year, then by title length.
+
+    A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
+    is unmatchable: an empty needle is a substring of everything, so it would
+    "match" an arbitrary candidate. Such local titles return None, and such
+    candidates are skipped.
     """
     local_norm = normalize_title(local_title)
+    if not local_norm:
+        return None
 
     exact_year: list[T] = []
     exact_title: list[T] = []
@@ -150,6 +157,8 @@ def find_matching_album(
             continue
 
         remote_norm = normalize_title(title)
+        if not remote_norm:
+            continue
 
         if remote_norm == local_norm:
             exact_title.append(candidate)

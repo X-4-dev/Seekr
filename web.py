@@ -22,6 +22,7 @@ import os
 import secrets
 from itertools import groupby
 from pathlib import Path
+from typing import Optional
 
 from fastapi import (
     APIRouter,
@@ -416,22 +417,46 @@ def lastfm_page(request: Request):
     )
 
 
+def _lastfm_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    tag: Optional[str] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the import-status panel — the swap target shared by the form
+    POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_lastfm_status.html",
+        _ctx(request, running=running, tag=tag, summary=summary, error=error),
+    )
+
+
 @router.post("/ui/lastfm", include_in_schema=False)
 def lastfm_import(
     request: Request,
+    background_tasks: BackgroundTasks,
     tag: str = Form(...),
     count: int = Form(25),
     monitor_mode: str = Form("all"),
     resync_existing: str = Form(""),
     csrf: str = Form(""),
 ):
+    """Start a tag import in the background and return the polling panel.
+
+    The import itself (add + initial sync per artist) runs for minutes on
+    larger counts — far past browser/proxy timeouts — so it runs as a
+    background task guarded by lastfm_import_lock, with the outcome parked
+    in app.state.lastfm_import for the status partial. Mirrors the full-sync
+    start/poll pattern.
+    """
     # Posted from a plain form, so the token rides in a hidden field. A bad
-    # token renders the result partial with an error rather than silently
+    # token renders the status panel with an error rather than silently
     # doing nothing (the form target is the result panel, not a redirect).
     if not _csrf_value_ok(request, csrf):
-        return templates.TemplateResponse(
-            request, "_lastfm_result.html",
-            _ctx(request, summary=None, error="Session expired — reload and try again."),
+        return _lastfm_status_response(
+            request, error="Session expired — reload and try again.",
         )
 
     tag = tag.strip()
@@ -441,27 +466,55 @@ def lastfm_import(
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
-        return templates.TemplateResponse(
-            request, "_lastfm_result.html",
-            _ctx(request, summary=None, error="Enter a tag to import."),
+        return _lastfm_status_response(request, error="Enter a tag to import.")
+
+    app = request.app
+    lock = app.state.lastfm_import_lock
+    if not lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        state = app.state.lastfm_import
+        return _lastfm_status_response(
+            request, running=True, tag=state.get("tag"),
         )
 
-    sources = request.app.state.sources
-    db = request.app.state.db
-    try:
-        summary = import_lastfm_tag(
-            sources, db, tag, count,
-            monitor_mode=monitor_mode, resync_existing=resync,
-        )
-    except Exception:
-        log.exception("Last.fm tag import failed for %r", tag)
-        return templates.TemplateResponse(
-            request, "_lastfm_result.html",
-            _ctx(request, summary=None, error="Import failed — check the server logs."),
-        )
+    app.state.lastfm_import = {"tag": tag, "summary": None, "error": None}
+    sources = app.state.sources
+    db = app.state.db
 
-    return templates.TemplateResponse(
-        request, "_lastfm_result.html", _ctx(request, summary=summary, error=None),
+    def _run() -> None:
+        try:
+            summary = import_lastfm_tag(
+                sources, db, tag, count,
+                monitor_mode=monitor_mode, resync_existing=resync,
+            )
+            app.state.lastfm_import = {
+                "tag": tag, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("Last.fm tag import failed for %r", tag)
+            app.state.lastfm_import = {
+                "tag": tag, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            lock.release()
+
+    background_tasks.add_task(_run)
+    return _lastfm_status_response(request, running=True, tag=tag)
+
+
+@router.get("/ui/partials/lastfm-status", include_in_schema=False)
+def partial_lastfm_status(request: Request):
+    state = getattr(request.app.state, "lastfm_import", None) or {}
+    running = request.app.state.lastfm_import_lock.locked()
+    return _lastfm_status_response(
+        request,
+        running=running,
+        tag=state.get("tag"),
+        # While running, the state holds no outcome yet; gate anyway so a
+        # stale read can't flash the previous run's result mid-import.
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
     )
 
 
@@ -640,10 +693,14 @@ def _wanted_context(db) -> dict:
     """Group the wanted-missing albums by artist and tally the totals the
     Wanted view shows (per-artist counts come from each group's length)."""
     rows = db.get_all_wanted_missing(with_tracks=False)
-    # rows arrive ordered by artistName, so groupby cleanly buckets them.
-    groups = [(name, list(items)) for name, items in groupby(
-        rows, key=lambda a: a["artistName"]
-    )]
+    # rows arrive ordered by artistName, so groupby cleanly buckets them —
+    # but the KEY is artistId, so two distinct artists that share a display
+    # name (possible despite the Discogs "(2)" suffix) stay separate groups.
+    groups = [
+        (items[0]["artistName"], items)
+        for _, grouped in groupby(rows, key=lambda a: a["artistId"])
+        if (items := list(grouped))
+    ]
     return {"groups": groups, "total": len(rows)}
 
 

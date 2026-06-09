@@ -53,6 +53,11 @@ log = logging.getLogger(__name__)
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_READ_TIMEOUT = 30
 
+# Ceiling on how long a 429's Retry-After can make us sleep. The sleep holds
+# the lane (and the borrowing thread) for its whole duration, so an absurd or
+# hostile header value must not be able to park a lane for hours.
+MAX_RETRY_AFTER = 300
+
 
 @dataclass(slots=True)
 class RemoteAlbum:
@@ -341,6 +346,9 @@ class BaseClient:
                     wait = int(retry_after)
                 except ValueError:
                     wait = 60
+                # Clamp: a negative value would make time.sleep raise, and an
+                # oversized one would park this lane for its whole duration.
+                wait = max(0, min(wait, MAX_RETRY_AFTER))
                 log.warning("Rate limited on %s, sleeping %ss", url, wait)
                 time.sleep(wait)
                 try:

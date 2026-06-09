@@ -321,7 +321,8 @@ seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
 
 seekr lastfm-tag-import <tag>          # Add the top artists for a Last.fm tag
-                                       #   (--count N, --monitor-mode MODE)
+                                       #   (--count N, --monitor-mode MODE,
+                                       #   --resync-existing)
 ```
 
 **Examples:**
@@ -621,8 +622,9 @@ seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
 | `tag` | — | The Last.fm tag to import (required) |
 | `--count` | `25` | How many top artists to import (1–1000) |
 | `--monitor-mode` | `all` | Monitor mode for added artists — `none`, `all`, or `selected`. `all` (the default) monitors every album of each imported artist; a large import will therefore mark many albums monitored at once. Use `selected` or `none` to add and sync the artists without auto-monitoring their albums. |
+| `--resync-existing` | off | Re-sync artists that are already in the library (refreshes their discographies to pick up releases added since their last sync). Off by default because each re-sync spends rate-limited source calls. |
 
-The work runs synchronously server-side — every matched artist gets a full initial sync — so a large `--count` can take several minutes. The CLI sizes its request timeout to the count automatically; per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
+Every matched artist gets a full initial sync, so a large `--count` can take several minutes. The JSON endpoint runs the work synchronously in the request (the CLI sizes its request timeout to the count automatically); the web UI instead starts the import in the background and polls a status panel, so the page returns immediately and the result is waiting even if you navigate away. Per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
 
 **API key.** The importer needs a Last.fm API key. seekr ships a bundled public key so it works with no setup; set `LASTFM_API_KEY` (free at <https://www.last.fm/api/account/create>) to use your own key's rate budget instead of sharing the bundled one.
 
