@@ -122,6 +122,38 @@ This document covers every change made to the original Soularr script: bug fixes
 
 ---
 
+### Folder cache TTL never expired
+
+**Problem:** `save_folder_cache` stamped every entry with the current time on every save. Since the cache is saved at the end of each run, a regularly-scheduled instance refreshed every timestamp on every run and the `folder_cache_ttl_hours` expiry never discarded anything. Stale peer directory listings accumulated indefinitely, so matches could be attempted against folders a peer no longer shares.
+
+**Fix:** Entries keep their original `cached_at` timestamp when re-saved; only entries that don't have one yet (fetched this run) are stamped. The TTL now works as documented.
+
+---
+
+### Stall counter counted twice per poll cycle
+
+**Problem:** The monitor loop classified each album once in its body and a second time in the exit check at the bottom of the loop. Classification increments the stall counter as a side effect, so every 5-second cycle counted twice — `stalled_speed_polls = 12` triggered after roughly 30 seconds instead of the documented ~60. Worse, when the threshold was crossed during the exit check the loop simply ended: the album was persisted to `grab_list.json` as "deferred" instead of being cancelled and recorded as failed.
+
+**Fix:** Each album is classified exactly once per cycle and the result is reused for the exit check. Stalls always go through the cancellation path, and the stall window matches the configuration.
+
+---
+
+### Stall detection blind to downloads that start fast then freeze
+
+**Problem:** Stall detection compared SLSKD's `averageSpeed`, which is a lifetime average. A file that transferred quickly and then froze keeps a high average forever and was never flagged as stalled.
+
+**Fix:** Progress is measured as the change in `bytesTransferred` between poll cycles; the previous sample is stored on each tracked file and survives restarts via `grab_list.json`. `stalled_speed_threshold` keeps its meaning of bytes/sec, now applied to the measured delta. The first sighting of an in-progress file only records a baseline — judgement starts from the second sample.
+
+---
+
+### Fatal errors exited with code 0
+
+**Problem:** Both a missing config file and any fatal error during a run called `sys.exit(0)`, so schedulers (cron, systemd, healthchecks) saw every crashed run as a success.
+
+**Fix:** Both paths exit with code 1.
+
+---
+
 ## Behavioural Improvements
 
 ### Deferred downloads: queued albums no longer block importing
@@ -131,8 +163,8 @@ This document covers every change made to the original Soularr script: bug fixes
 **New behaviour:** Albums are classified into three states each poll cycle:
 
 - **`not_started`** — no bytes transferred and no file is `InProgress`. The album is queued locally or remotely. It is skipped for this session, left in `grab_list.json`, and resumed automatically on the next run via `resume_in_progress_downloads`.
-- **`downloading`** — at least one `InProgress` file has `averageSpeed` at or above `stalled_speed_threshold`. Monitoring continues normally.
-- **`stalled`** — all `InProgress` files have `averageSpeed` below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. The album is cancelled and removed.
+- **`downloading`** — at least one `InProgress` file is transferring bytes at or above `stalled_speed_threshold` (measured between poll cycles). Monitoring continues normally.
+- **`stalled`** — all `InProgress` files have transferred bytes below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. The album is cancelled and removed.
 
 The monitoring loop exits as soon as no `downloading` albums remain, immediately returning to the search cycle for new albums.
 
@@ -142,9 +174,9 @@ The monitoring loop exits as soon as no `downloading` albums remain, immediately
 
 **Previous behaviour:** A `stalled_timeout` clock was started when a download began. If the album had not completed within `stalled_timeout` seconds, it was cancelled. This was a blunt instrument: a slow but progressing download would be cancelled just as readily as one that had genuinely stalled.
 
-**New behaviour:** Stall detection uses `averageSpeed` reported by SLSKD per file. An album is only considered stalled when all actively `InProgress` files have reported speed below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. A slow download that is making any measurable progress is left alone.
+**New behaviour:** Stall detection measures per-file transfer speed as the change in `bytesTransferred` between poll cycles. (SLSKD's `averageSpeed` is deliberately not used: it is a lifetime average, so a download that starts fast and then freezes would never be flagged.) An album is only considered stalled when all actively `InProgress` files have measured below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. A slow download that is making any measurable progress is left alone.
 
-The stall poll counter is stored on the album entry in `grab_list.json`, so it persists across restarts — an album that was slow in a previous run does not reset its counter on resume.
+The stall poll counter and the per-file byte baselines are stored on the album entry in `grab_list.json`, so they persist across restarts — an album that was slow in a previous run does not reset its counter on resume.
 
 **Removed config key:** `stalled_timeout`
 
@@ -203,6 +235,40 @@ Both `hasFreeUploadSlot` and `uploadSpeed` are already present in every SLSKD se
 
 ---
 
+### Stale lock files self-heal
+
+**Previous behaviour:** `.soularr.lock` contained no information about its owner. If the process was killed hard (no chance to clean up), the leftover file blocked every subsequent run until it was deleted manually.
+
+**New behaviour:** The lock stores the owning process's PID. On startup, if that process is no longer running — or the file is in the old informationless format — the lock is treated as stale and replaced automatically. Additionally, a run started with `--no-lock-file` no longer deletes a concurrent instance's lock on exit; only the process that acquired the lock removes it.
+
+---
+
+## Performance
+
+### Album matching ~48x faster
+
+`album_match` is the CPU core of a run — every candidate user × quality combination passes through it. Three changes, verified outcome-equivalent against the previous implementation (400 randomized trials across thresholds and filename junk styles, zero mismatches):
+
+- Every fuzzy-ratio variant is gated behind difflib's `real_quick_ratio()`/`quick_ratio()` upper bounds; the expensive exact computation only runs when the bound could actually reach `minimum_filename_match_ratio`.
+- One `SequenceMatcher` is built per candidate file with the filename bound as the cached second sequence, so matching several wanted tracks against the same file pays the preprocessing cost once.
+- An album fails on the first wanted track with no qualifying match instead of scoring every track first (all tracks must match for the album to count, so the outcome is identical).
+
+Benchmark (12-track album against 40 candidate directories of 14 files each): 108.75 ms → 2.25 ms per candidate directory.
+
+### Defensive deepcopies removed
+
+`download_filter` returns a new directory dict instead of mutating its input, and the enqueue paths build full remote paths on copies of the file entries. With no shared-state mutation left, the deep copies taken on every folder-cache hit and store — and of every album record in `filter_list` — were removed. Regression tests pin the no-mutation contracts.
+
+### Parallel results processed as they complete
+
+With `search_workers > 1`, worker results are consumed via `as_completed` rather than in submission order, so one slow album no longer delays failure accounting for the albums queued behind it.
+
+### Smaller, faster Docker builds
+
+The image is now based on `python:3.11-slim` (several hundred MB smaller than full `python:3.11`), and dependencies are installed in their own layer before the source copy — editing `soularr.py` no longer re-runs `apt-get` and `pip` on rebuild. `run.sh` drops its `ps`-based instance check (`ps` is unavailable in slim, and the check was redundant: each cycle runs in the foreground, so runs can never overlap).
+
+---
+
 ## Code Quality
 
 ### `main()` refactored into focused functions
@@ -253,6 +319,27 @@ The file is divided into clearly labelled sections: Matching & Filtering, Releas
 
 ---
 
+## Reloading Configuration
+
+**You do not need to restart the container to apply `config.ini` changes.**
+
+Soularr is not a long-running daemon. In Docker, `run.sh` runs the script on a loop: each `SCRIPT_INTERVAL` tick spawns a fresh `soularr.py` process that reads `config.ini` from disk on startup. Every setting is re-read into memory on every run.
+
+To reload the config:
+
+1. Edit `config.ini` in your mounted data directory and save it.
+2. If a run is currently in progress, it keeps using the values it already loaded — your edit will not interrupt or affect it. `run.sh` runs each cycle in the foreground and only sleeps between cycles, so a new run can never start on top of an in-flight one and operations are never interrupted mid-cycle.
+3. The next run (at the next `SCRIPT_INTERVAL`) automatically picks up the new values.
+
+**Caveat — environment variables are fixed at container start.** Two things are *not* hot-reloaded because they come from the container's environment, which is frozen until the container restarts:
+
+- `SCRIPT_INTERVAL` — read once by `run.sh` before its loop.
+- Any `${VAR}` interpolation inside `config.ini` — the file is re-read each run, but the referenced environment variable is resolved from the container's frozen environment.
+
+If you want a value to be tunable without a restart, set it as a literal in `config.ini` rather than via an environment variable.
+
+---
+
 ## Config Reference
 
 Complete updated `config.ini`. Changes from the original are annotated.
@@ -273,8 +360,9 @@ delete_searches = true
 # CHANGED: stalled_timeout is removed.
 # Stall detection now uses transfer speed rather than a clock.
 
-# NEW: Minimum averageSpeed (bytes/sec) a file must maintain to not be
-# considered stalled. Default is 100 bytes/sec.
+# NEW: Minimum transfer speed (bytes/sec) a file must maintain between poll
+# cycles — measured from bytesTransferred deltas, not SLSKD's lifetime
+# averageSpeed — to not be considered stalled. Default is 100 bytes/sec.
 stalled_speed_threshold = 100
 
 # NEW: Number of consecutive 5-second poll cycles where all InProgress files
@@ -355,7 +443,8 @@ These files are written to the `--var-dir` directory (default: working directory
 | `grab_list.json` | In-progress downloads. Persisted each poll cycle and resumed on restart. |
 | `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
+| `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` and `rejection_decay_hours`. Accumulates across runs; entries age out of the decay window. |
 | `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. |
 | `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
 | `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
-| `.soularr.lock` | Lock file preventing concurrent runs. Not used in Docker. |
+| `.soularr.lock` | Lock file preventing concurrent runs. Stores the owning PID; a lock left behind by a crashed or killed process is detected as stale and replaced automatically. Not used in Docker. |
