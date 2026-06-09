@@ -93,7 +93,6 @@ db = Database(os.environ.get("SEEKR_DB_PATH", "seekr.db"))
 sources: SourceRegistry  # initialized in lifespan
 
 _full_sync_lock = threading.Lock()
-_lastfm_import_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -286,11 +285,6 @@ app.add_middleware(
 # The JSON API paths are untouched; the UI never collides with them.
 app.state.db = db
 app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
-# Last.fm tag-import job state for the web UI: the lock marks "running",
-# the dict holds the latest run's outcome for the status partial to render.
-# Replaced wholesale (never mutated) so readers see a consistent snapshot.
-app.state.lastfm_import_lock = _lastfm_import_lock
-app.state.lastfm_import = {"tag": None, "summary": None, "error": None}
 app.mount(
     "/static",
     StaticFiles(directory=str(Path(__file__).parent / "static")),

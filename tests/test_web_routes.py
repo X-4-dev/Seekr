@@ -475,8 +475,8 @@ class LastfmImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        # Job state is module-global (main.app); reset between tests.
-        main.app.state.lastfm_import = {
+        # Job state is module-global (web.py); reset between tests.
+        web._lastfm_import_state = {
             "tag": None, "summary": None, "error": None,
         }
 
@@ -498,7 +498,7 @@ class LastfmImportRouteTest(_RouteFixture):
         # Response was rendered before the task ran -> "running" panel.
         self.assertIn("Importing", r.text)
         imp.assert_called_once()
-        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+        self.assertFalse(web._lastfm_import_lock.locked())
         # The status partial now reports the finished summary.
         r2 = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
         self.assertIn("shoegaze", r2.text)
@@ -511,10 +511,10 @@ class LastfmImportRouteTest(_RouteFixture):
             )
         imp.assert_not_called()
         self.assertIn("Enter a tag", r.text)
-        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+        self.assertFalse(web._lastfm_import_lock.locked())
 
     def test_post_while_running_does_not_start_second_import(self):
-        lock = main.app.state.lastfm_import_lock
+        lock = web._lastfm_import_lock
         self.assertTrue(lock.acquire(blocking=False))
         try:
             with self._no_csrf(), \
@@ -534,7 +534,7 @@ class LastfmImportRouteTest(_RouteFixture):
             self.client.post(
                 "/ui/lastfm", headers=_HEADERS, data={"tag": "x"},
             )
-        self.assertFalse(main.app.state.lastfm_import_lock.locked())
+        self.assertFalse(web._lastfm_import_lock.locked())
         r = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
         self.assertIn("Import failed", r.text)
 

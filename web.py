@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import threading
 from itertools import groupby
 from pathlib import Path
 from typing import Optional
@@ -55,6 +56,15 @@ router = APIRouter()
 
 _SEE_OTHER = status.HTTP_303_SEE_OTHER
 _MONITOR_MODES = ("all", "selected", "none")
+
+# Last.fm tag-import job state. Module-level (like SEEKR_UI_PASSWORD) rather
+# than app.state: only the routes below touch it, so keeping it here avoids
+# a wiring dependency on main.py — the status route can never 500 because a
+# main.py from a different version didn't populate app.state. The lock marks
+# "running"; the dict holds the latest run's outcome and is replaced
+# wholesale (never mutated) so readers always see a consistent snapshot.
+_lastfm_import_lock = threading.Lock()
+_lastfm_import_state: dict = {"tag": None, "summary": None, "error": None}
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -443,36 +453,35 @@ def lastfm_import(
     if not tag:
         return _lastfm_status_response(request, error="Enter a tag to import.")
 
-    app = request.app
-    lock = app.state.lastfm_import_lock
-    if not lock.acquire(blocking=False):
+    global _lastfm_import_state
+    if not _lastfm_import_lock.acquire(blocking=False):
         # An import is already running; show its status and keep polling.
-        state = app.state.lastfm_import
         return _lastfm_status_response(
-            request, running=True, tag=state.get("tag"),
+            request, running=True, tag=_lastfm_import_state.get("tag"),
         )
 
-    app.state.lastfm_import = {"tag": tag, "summary": None, "error": None}
-    sources = app.state.sources
-    db = app.state.db
+    _lastfm_import_state = {"tag": tag, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
 
     def _run() -> None:
+        global _lastfm_import_state
         try:
             summary = import_lastfm_tag(
                 sources, db, tag, count,
                 monitor_mode=monitor_mode, resync_existing=resync,
             )
-            app.state.lastfm_import = {
+            _lastfm_import_state = {
                 "tag": tag, "summary": summary, "error": None,
             }
         except Exception:
             log.exception("Last.fm tag import failed for %r", tag)
-            app.state.lastfm_import = {
+            _lastfm_import_state = {
                 "tag": tag, "summary": None,
                 "error": "Import failed — check the server logs.",
             }
         finally:
-            lock.release()
+            _lastfm_import_lock.release()
 
     background_tasks.add_task(_run)
     return _lastfm_status_response(request, running=True, tag=tag)
@@ -480,8 +489,8 @@ def lastfm_import(
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
 def partial_lastfm_status(request: Request):
-    state = getattr(request.app.state, "lastfm_import", None) or {}
-    running = request.app.state.lastfm_import_lock.locked()
+    state = _lastfm_import_state
+    running = _lastfm_import_lock.locked()
     return _lastfm_status_response(
         request,
         running=running,
