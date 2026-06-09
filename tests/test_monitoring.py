@@ -1,12 +1,22 @@
 """Tests for download-state classification and the monitor loop."""
+import time
+
 import pytest
 
 
-def _file(state=None, speed=0, transferred=0, **extra):
+def _file(state=None, speed=0, transferred=0, last_bytes=None, **extra):
+    """
+    last_bytes seeds the previous-poll byte baseline (stamped 5s in the past)
+    so delta-based stall detection has something to compare against.
+    """
     status = None
     if state is not None:
         status = {"state": state, "averageSpeed": speed, "bytesTransferred": transferred}
-    return {"status": status, "filename": extra.get("filename", "f"), **extra}
+    f = {"status": status, "filename": extra.get("filename", "f"), **extra}
+    if last_bytes is not None:
+        f["last_bytes"] = last_bytes
+        f["last_bytes_time"] = time.time() - 5
+    return f
 
 
 # --------------------------------------------------------------------------- #
@@ -19,10 +29,34 @@ class TestClassifyAlbumState:
 
     def test_downloading_when_progress(self, s):
         s.stalled_speed_threshold = 100
-        entry = {"files": [_file("InProgress", speed=500, transferred=10)],
+        # 10000 bytes transferred since the 5s-ago baseline -> ~2000 B/s.
+        entry = {"files": [_file("InProgress", transferred=10000, last_bytes=0)],
                  "title": "T", "artist": "A"}
         assert s.classify_album_state(entry) == "downloading"
         assert entry["stall_polls"] == 0
+
+    def test_first_sighting_records_baseline_only(self, s):
+        # No previous byte baseline -> can't judge progress yet. The stall
+        # counter must not move in either direction, and the baseline must be
+        # recorded for the next poll.
+        s.stalled_speed_threshold = 100
+        file = _file("InProgress", transferred=10)
+        entry = {"files": [file], "title": "T", "artist": "A", "stall_polls": 1}
+        assert s.classify_album_state(entry) == "downloading"
+        assert entry["stall_polls"] == 1
+        assert file["last_bytes"] == 10
+        assert "last_bytes_time" in file
+
+    def test_lifetime_average_speed_ignored(self, s):
+        # Regression: a download that started fast and then froze keeps a high
+        # averageSpeed (lifetime average) forever. Stall detection must use the
+        # bytesTransferred delta, not averageSpeed, or such downloads are never
+        # flagged.
+        s.stalled_speed_threshold = 100
+        s.stalled_speed_polls = 2
+        entry = {"files": [_file("InProgress", speed=999999, transferred=5, last_bytes=5)],
+                 "title": "T", "artist": "A", "stall_polls": 1}
+        assert s.classify_album_state(entry) == "stalled"
 
     def test_completed_files_not_stalled(self, s):
         entry = {"files": [_file("Completed, Succeeded", transferred=10)],
@@ -56,7 +90,8 @@ class TestClassifyAlbumState:
     def test_stall_counter_increments(self, s):
         s.stalled_speed_threshold = 100
         s.stalled_speed_polls = 3
-        entry = {"files": [_file("InProgress", speed=0, transferred=5)],
+        # Baseline equals current bytes -> zero delta -> no progress.
+        entry = {"files": [_file("InProgress", transferred=5, last_bytes=5)],
                  "title": "T", "artist": "A"}
         assert s.classify_album_state(entry) == "downloading"
         assert entry["stall_polls"] == 1
@@ -66,13 +101,13 @@ class TestClassifyAlbumState:
     def test_stalled_after_threshold(self, s):
         s.stalled_speed_threshold = 100
         s.stalled_speed_polls = 2
-        entry = {"files": [_file("InProgress", speed=0, transferred=5)],
+        entry = {"files": [_file("InProgress", transferred=5, last_bytes=5)],
                  "title": "T", "artist": "A", "stall_polls": 1}
         assert s.classify_album_state(entry) == "stalled"
 
     def test_progress_resets_stall_counter(self, s):
         s.stalled_speed_threshold = 100
-        entry = {"files": [_file("InProgress", speed=500, transferred=5)],
+        entry = {"files": [_file("InProgress", transferred=10000, last_bytes=0)],
                  "title": "T", "artist": "A", "stall_polls": 5}
         s.classify_album_state(entry)
         assert entry["stall_polls"] == 0
@@ -119,6 +154,33 @@ class TestMonitorDownloads:
             "state": "InProgress", "bytesTransferred": 5, "averageSpeed": 0}
         failed = []
         s.monitor_downloads(grab_list, failed)
+        assert cancelled
+        assert len(failed) == 1
+        assert 1 not in grab_list
+
+    def test_stall_threshold_crossing_cancels_album(self, s, mock_slskd, monkeypatch):
+        # Regression: classify_album_state used to be called a second time in
+        # the loop's exit check, double-incrementing stall_polls (halving the
+        # configured stall window). Worse, when the threshold was crossed in
+        # that exit check the loop just ended — the album was persisted as
+        # "deferred" instead of being cancelled and recorded as failed.
+        s.stalled_speed_threshold = 100
+        s.stalled_speed_polls = 2
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d",
+                       "last_bytes": 5, "last_bytes_time": time.time() - 5,
+                       "status": {"state": "InProgress",
+                                  "bytesTransferred": 5, "averageSpeed": 0}}],
+        }}
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "InProgress", "bytesTransferred": 5, "averageSpeed": 0}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # Needs the full 2 stall polls (2 loop cycles), then cancels + fails.
         assert cancelled
         assert len(failed) == 1
         assert 1 not in grab_list

@@ -65,11 +65,13 @@ class TestLoadAndValidateConfig:
         cfg = s.load_and_validate_config()
         assert cfg["Slskd"]["api_key"] == "abc"
 
-    def test_missing_config_exits(self, s, tmp_path, monkeypatch):
+    def test_missing_config_exits_nonzero(self, s, tmp_path, monkeypatch):
         s.config_file_path = str(tmp_path / "nope.ini")
         monkeypatch.setattr(s, "is_docker", lambda: False)
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc:
             s.load_and_validate_config()
+        # Non-zero so schedulers see the failure.
+        assert exc.value.code == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -287,6 +289,8 @@ class TestMain:
         s.main()
         # Lock file cleaned up on exit.
         assert not lock.exists()
+
+    # (Fatal-error exit code is covered by test_edge_cases.test_main_fatal_error_exits_nonzero.)
 
     def test_runs_cycle_when_records_present(self, s, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", ["soularr.py", "--no-lock-file"])

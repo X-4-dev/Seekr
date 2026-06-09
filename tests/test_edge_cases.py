@@ -168,9 +168,10 @@ def test_monitor_remove_completed_failure_swallowed(s, mock_slskd, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# main: fatal error in the inner block exits cleanly
+# main: fatal error in the inner block exits non-zero so schedulers
+# (cron/systemd/healthchecks) see the failure
 # --------------------------------------------------------------------------- #
-def test_main_fatal_error_exits_zero(s, monkeypatch, tmp_path):
+def test_main_fatal_error_exits_nonzero(s, monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["soularr.py", "--no-lock-file"])
     monkeypatch.setattr(s, "is_docker", lambda: False)
 
@@ -191,4 +192,4 @@ def test_main_fatal_error_exits_zero(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "save_folder_cache", lambda p, c: None)
     with pytest.raises(SystemExit) as exc:
         s.main()
-    assert exc.value.code == 0
+    assert exc.value.code == 1

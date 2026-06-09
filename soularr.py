@@ -1041,15 +1041,22 @@ def classify_album_state(album_entry):
     Classifies the current download state of an album into one of three states:
     - "not_started": no file has any bytes transferred and none is InProgress.
       The album is queued locally or remotely. Defer to the next run.
-    - "downloading": at least one InProgress file has averageSpeed above
-      stalled_speed_threshold, or the stall poll counter hasn't been exceeded yet.
-      Keep monitoring.
-    - "stalled": all InProgress files have reported averageSpeed below
+    - "downloading": at least one InProgress file is transferring bytes faster
+      than stalled_speed_threshold, or the stall poll counter hasn't been
+      exceeded yet. Keep monitoring.
+    - "stalled": all InProgress files have transferred bytes slower than
       stalled_speed_threshold for stalled_speed_polls consecutive poll cycles.
       Cancel and remove the album.
+    Progress is measured as the delta of bytesTransferred between poll cycles
+    (tracked via "last_bytes"/"last_bytes_time" on each file) rather than
+    slskd's averageSpeed, which is a lifetime average: a download that started
+    fast and then froze keeps a high averageSpeed forever and would never be
+    flagged as stalled.
     The stall counter ("stall_polls") is stored directly on album_entry and
     incremented each poll cycle where no file is making sufficient progress.
-    It is reset to zero as soon as any file is making progress.
+    It is reset to zero as soon as any file is making progress. The first
+    sighting of an InProgress file only records a baseline — no judgement is
+    made until a second sample exists.
     """
     files = album_entry["files"]
     # Determine whether any file has progressed beyond being purely queued.
@@ -1080,10 +1087,27 @@ def classify_album_state(album_entry):
         # All files are either done or in a terminal state — not stalled, let
         # the normal completion/error handlers deal with it
         return "downloading"
-    making_progress = any(
-        f["status"].get("averageSpeed", 0) >= stalled_speed_threshold
-        for f in in_progress_files
-    )
+    now = time.time()
+    any_measurable = False
+    making_progress = False
+    for f in in_progress_files:
+        bytes_now = f["status"].get("bytesTransferred", 0)
+        last_bytes = f.get("last_bytes")
+        last_time = f.get("last_bytes_time")
+        f["last_bytes"] = bytes_now
+        f["last_bytes_time"] = now
+        if last_bytes is None or last_time is None:
+            # First sighting of this file in progress — baseline recorded,
+            # nothing to compare against yet.
+            continue
+        any_measurable = True
+        elapsed = max(now - last_time, 1e-9)
+        if (bytes_now - last_bytes) / elapsed >= stalled_speed_threshold:
+            making_progress = True
+    if not any_measurable:
+        # Can't judge progress until a second sample exists; leave the stall
+        # counter untouched either way.
+        return "downloading"
     if making_progress:
         album_entry["stall_polls"] = 0
         return "downloading"
@@ -1224,6 +1248,13 @@ def monitor_downloads(grab_list, failed_grab):
         return True
 
     while True:
+        # Whether any album classified as "downloading" this cycle and is still
+        # being tracked after its handlers ran. classify_album_state mutates the
+        # stall counter as a side effect, so it must be called exactly once per
+        # album per cycle — re-classifying for the exit check would double-count
+        # stall polls (halving the effective stall window) and could detect a
+        # stall without running the cancellation path.
+        any_downloading = False
         for album_id in list(grab_list.keys()):
             if not slskd_download_status(grab_list[album_id]["files"]):
                 continue
@@ -1267,14 +1298,14 @@ def monitor_downloads(grab_list, failed_grab):
                     )
                     t.start()
                     import_threads.append(t)
+            # Deleted/imported albums are gone from grab_list by now; anything
+            # still tracked here was "downloading" and needs another cycle.
+            if album_id in grab_list:
+                any_downloading = True
         # Exit once no album is actively downloading.
-        # not_started and stalled albums that survived are already persisted
-        # to grab_list.json and will be resumed on the next run.
-        active = [
-            aid for aid in grab_list
-            if classify_album_state(grab_list[aid]) == "downloading"
-        ]
-        if not active:
+        # not_started albums that survived are persisted to grab_list.json
+        # below and will be resumed on the next run.
+        if not any_downloading:
             if grab_list:
                 logger.info(
                     f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
@@ -1675,8 +1706,11 @@ def load_folder_cache(file_path, ttl_hours=24):
 
 def save_folder_cache(file_path, cache):
     """
-    Saves the folder cache to disk, injecting a cached_at timestamp
-    into each entry so TTL can be enforced on the next load.
+    Saves the folder cache to disk, injecting a cached_at timestamp into each
+    entry that doesn't have one yet so TTL can be enforced on the next load.
+    Entries loaded from a previous run keep their original timestamp —
+    re-stamping them here would reset the TTL on every save, so entries on a
+    regularly-scheduled instance would never expire.
     """
     try:
         stamped = {}
@@ -1685,7 +1719,7 @@ def save_folder_cache(file_path, cache):
             stamped[username] = {}
             for folder, data in folders.items():
                 entry = dict(data)
-                entry["cached_at"] = now
+                entry.setdefault("cached_at", now)
                 stamped[username][folder] = entry
         with open(file_path, "w") as f:
             json.dump(stamped, f, indent=2)
@@ -1844,7 +1878,8 @@ def load_and_validate_config():
     logger.error("See: https://github.com/mrusse/soularr/blob/main/config.ini for an example config file.")
     if os.path.exists(lock_file_path) and not is_docker():
         os.remove(lock_file_path)
-    sys.exit(0)
+    # Non-zero so schedulers (cron/systemd/healthchecks) see the failure.
+    sys.exit(1)
 
 
 def load_settings(cfg):
@@ -1865,7 +1900,8 @@ def load_settings(cfg):
     slskd_download_dir = cfg["Slskd"]["download_dir"]
     slskd_host_url = cfg["Slskd"]["host_url"]
     discogsr_host_url = cfg["Discogsr"]["host_url"]
-    # Minimum averageSpeed (bytes/sec) a file must maintain to not count as stalled.
+    # Minimum transfer speed (bytes/sec) a file must maintain between poll
+    # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.
     stalled_speed_threshold = cfg.getint("Slskd", "stalled_speed_threshold", fallback=100)
     # Number of consecutive poll cycles all InProgress files must be below
@@ -2020,8 +2056,9 @@ def main():
                 logger.info("No releases wanted. Exiting...")
         except Exception:
             # Lock file and folder cache are handled by the outer finally.
+            # Non-zero so schedulers (cron/systemd/healthchecks) see the failure.
             logger.exception("Fatal error! Exiting...")
-            sys.exit(0)
+            sys.exit(1)
 
     finally:
         if folder_cache_loaded:

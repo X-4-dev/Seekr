@@ -200,6 +200,20 @@ class TestFolderCache:
         assert "user" in loaded
         assert loaded["user"]["dir"]["files"] == [{"filename": "a.flac"}]
 
+    def test_resave_preserves_original_cached_at(self, s, tmp_path):
+        # Regression: save_folder_cache used to re-stamp every entry with the
+        # current time on every save. Since the cache is saved at the end of
+        # each run, a regularly-scheduled instance refreshed all timestamps
+        # each run and the TTL never expired anything.
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        cache = {"user": {"dir": {"files": [], "cached_at": old}}}
+        s.save_folder_cache(str(path), cache)
+        saved = json.loads(path.read_text())
+        assert saved["user"]["dir"]["cached_at"] == old
+        # And the stale entry is dropped on the next load.
+        assert s.load_folder_cache(str(path), ttl_hours=24) == {}
+
     def test_expired_entries_dropped(self, s, tmp_path):
         path = tmp_path / "fc.json"
         old = time.time() - (48 * 3600)
