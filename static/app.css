@@ -912,6 +912,11 @@ a.genre-chip { text-decoration: none; }
   border-radius: 12px;
   overflow: hidden;
   display: grid;
+  /* One cell pinned to the container size. Without this the lone track is
+     auto-sized by the image's intrinsic dimensions (Deezer heroes are
+     1000x1000), the img's 100% resolves against THAT, and overflow:hidden
+     clips a corner of a full-size render instead of scaling it down. */
+  grid-template: 100% / 100%;
   place-items: center;
   background: radial-gradient(120% 120% at 30% 20%, var(--raise), var(--bg));
   border: 1px solid var(--line);
@@ -1118,6 +1123,10 @@ a.genre-chip { text-decoration: none; }
   overflow: hidden;
   background: radial-gradient(120% 120% at 30% 20%, var(--raise), var(--bg));
   display: grid;
+  /* Pin the single cell to the 38px box (see .hero__art): otherwise the
+     track auto-sizes to the source image (Deezer covers are 250px+) and
+     the img clips instead of scaling. */
+  grid-template: 100% / 100%;
   place-items: center;
   border: 1px solid var(--line);
 }
