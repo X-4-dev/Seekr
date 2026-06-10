@@ -1,0 +1,259 @@
+"""
+art_cache.py - persistent disk cache for artwork images.
+
+Images (artist pictures, album covers) live at source-CDN URLs that rot:
+Discogs image links expire or get referer-throttled, Deezer reshuffles its
+CDN, Cover Art Archive entries come and go. This cache downloads each image
+once and serves it from disk forever after, so the UI never depends on a
+third-party URL staying alive — and never leaks page views to source CDNs.
+
+Layout: one directory of flat files keyed by SHA-256 of the source URL.
+  <key>.<ext>   the image bytes; ext records the content type (jpg/png/...)
+  <key>.miss    negative marker: the URL 404'd / errored / wasn't an image.
+                Retried after NEGATIVE_TTL so a cover that later appears on
+                the Cover Art Archive is eventually picked up.
+
+Writes are atomic (tmp file + os.replace), so concurrent fetches of the
+same URL are harmless — both download, one wins the rename, the bytes are
+identical. No per-URL locking needed.
+
+The default cache directory is `art-cache/` next to the SQLite database
+(the same convention as .seekr_session_secret), which in the Docker image
+lands inside the persisted /data volume. SEEKR_ART_CACHE_DIR overrides it.
+
+Fetches happen on two paths with very different tempo — sync warming
+(bulk, parallel workers) and browser-triggered fetch-through (sporadic) —
+so a small global throttle paces actual downloads to stay polite to the
+image CDNs. Cache hits never wait.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Optional
+
+import requests
+
+log = logging.getLogger(__name__)
+
+DEFAULT_DIR_NAME = "art-cache"
+
+# How long a negative marker suppresses re-fetching a failed URL. Long,
+# because the common permanent case (CAA has no art for an obscure release
+# group) shouldn't be re-probed every sync — but finite, so art that gets
+# uploaded later is eventually found.
+NEGATIVE_TTL_SECONDS = 30 * 86400
+
+# Floor between actual downloads, shared across all threads. ~10 images/sec
+# keeps a bulk warming pass polite to the source CDNs without meaningfully
+# slowing it (the sync's API calls are paced far slower than this).
+MIN_FETCH_INTERVAL = 0.1
+
+# Refuse to store absurdly large bodies — covers are tens of KB; anything
+# in the tens of MB is not the image we asked for.
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+_TIMEOUT = (10, 30)
+
+# Only these image types are stored; anything else (HTML error pages served
+# with 200, SVG, octet-stream) becomes a negative marker rather than a file
+# we'd later serve as an image.
+_EXT_BY_TYPE = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/gif": "gif",
+    "image/webp": "webp",
+}
+_TYPE_BY_EXT = {v: k for k, v in _EXT_BY_TYPE.items()}
+KNOWN_EXTS = tuple(_EXT_BY_TYPE.values())
+
+
+def caa_release_group_url(mb_release_group_id: str, size: int = 250) -> str:
+    """The Cover Art Archive's deterministic front-cover URL for a release
+    group. No API call needed — it 404s when CAA has no art. Shared by the
+    album-art route and the sync warmer so both cache under the same key."""
+    return (
+        "https://coverartarchive.org/release-group/"
+        f"{mb_release_group_id}/front-{size}"
+    )
+
+
+@dataclass(slots=True)
+class CachedArt:
+    """A cache hit: the file on disk and the content type to serve it as."""
+
+    path: Path
+    media_type: str
+
+
+class ArtCache:
+    def __init__(self, root: Path | str, *, user_agent: str = "seekr/2.0 art-cache"):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._session = requests.Session()
+        self._session.headers["User-Agent"] = user_agent
+        # Global download pacing (see MIN_FETCH_INTERVAL). Lock guards only
+        # the schedule bookkeeping; the sleep happens outside it.
+        self._pace_lock = threading.Lock()
+        self._next_fetch_at = 0.0
+
+    # ------------------------------------------------------------------
+    # Disk layout
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _key(url: str) -> str:
+        return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+    def lookup(self, url: str) -> Optional[CachedArt]:
+        """Pure disk check — never touches the network."""
+        key = self._key(url)
+        for ext in KNOWN_EXTS:
+            path = self.root / f"{key}.{ext}"
+            if path.exists():
+                return CachedArt(path=path, media_type=_TYPE_BY_EXT[ext])
+        return None
+
+    def _miss_marker(self, url: str) -> Path:
+        return self.root / f"{self._key(url)}.miss"
+
+    def _negative_fresh(self, url: str) -> bool:
+        marker = self._miss_marker(url)
+        try:
+            age = time.time() - marker.stat().st_mtime
+        except OSError:
+            return False
+        return age < NEGATIVE_TTL_SECONDS
+
+    def _record_miss(self, url: str) -> None:
+        try:
+            self._miss_marker(url).touch()
+        except OSError:
+            pass  # a failed marker only costs a retry later
+
+    # ------------------------------------------------------------------
+    # Fetch-through
+    # ------------------------------------------------------------------
+
+    def _pace(self) -> None:
+        with self._pace_lock:
+            now = time.monotonic()
+            wait = self._next_fetch_at - now
+            self._next_fetch_at = max(now, self._next_fetch_at) + MIN_FETCH_INTERVAL
+        if wait > 0:
+            time.sleep(wait)
+
+    def fetch(self, url: str) -> Optional[CachedArt]:
+        """Return the cached image for `url`, downloading it on first use.
+
+        None means "no image": a previous failure within NEGATIVE_TTL, or a
+        download that failed / didn't return a supported image type (which
+        writes the negative marker). Never raises.
+        """
+        hit = self.lookup(url)
+        if hit is not None:
+            return hit
+        if self._negative_fresh(url):
+            return None
+
+        self._pace()
+        try:
+            resp = self._session.get(url, timeout=_TIMEOUT)
+        except requests.RequestException as exc:
+            log.warning("art fetch failed for %s: %s", url, exc)
+            self._record_miss(url)
+            return None
+
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        ext = _EXT_BY_TYPE.get(ctype)
+        body = resp.content
+        if resp.status_code != 200 or ext is None or not body:
+            # 404s (e.g. CAA has no art) are routine — log quietly.
+            log.debug(
+                "art fetch miss for %s (status=%s, type=%r, bytes=%d)",
+                url, resp.status_code, ctype, len(body),
+            )
+            self._record_miss(url)
+            return None
+        if len(body) > MAX_IMAGE_BYTES:
+            log.warning(
+                "art fetch for %s returned %d bytes — over the %d cap; "
+                "treating as a miss", url, len(body), MAX_IMAGE_BYTES,
+            )
+            self._record_miss(url)
+            return None
+
+        key = self._key(url)
+        final = self.root / f"{key}.{ext}"
+        tmp = self.root / f"{key}.tmp-{os.getpid()}-{threading.get_ident()}"
+        try:
+            tmp.write_bytes(body)
+            os.replace(tmp, final)
+        except OSError as exc:
+            log.warning("could not store art for %s at %s: %s", url, final, exc)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        # A stale negative marker from before the art existed is now moot.
+        try:
+            self._miss_marker(url).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return CachedArt(path=final, media_type=ctype)
+
+    def warm(self, urls: Iterable[Optional[str]]) -> int:
+        """Ensure every URL is cached (or negative-marked); returns how many
+        were newly downloaded. Nones and duplicates are tolerated so callers
+        can pass raw column values. Never raises."""
+        fetched = 0
+        for url in {u for u in urls if u}:
+            try:
+                if self.lookup(url) is None and not self._negative_fresh(url):
+                    if self.fetch(url) is not None:
+                        fetched += 1
+            except Exception:
+                log.exception("art warming failed for %s", url)
+        return fetched
+
+    def close(self) -> None:
+        self._session.close()
+
+
+# ---------------------------------------------------------------------------
+# Shared instances
+#
+# Both the web routes and the sync warmer reach the cache through
+# cache_for(db), keyed on the resolved directory, so they share one session
+# and one pacing schedule per cache location. The directory derives from the
+# database path (art-cache/ alongside it — inside the Docker /data volume)
+# unless SEEKR_ART_CACHE_DIR overrides it.
+# ---------------------------------------------------------------------------
+
+_instances: dict[str, ArtCache] = {}
+_instances_lock = threading.Lock()
+
+
+def cache_dir_for(db) -> Path:
+    override = os.environ.get("SEEKR_ART_CACHE_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path(db.path).resolve().parent / DEFAULT_DIR_NAME
+
+
+def cache_for(db) -> ArtCache:
+    root = cache_dir_for(db)
+    key = str(root)
+    with _instances_lock:
+        instance = _instances.get(key)
+        if instance is None:
+            instance = ArtCache(root)
+            _instances[key] = instance
+        return instance
