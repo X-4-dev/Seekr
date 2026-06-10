@@ -436,12 +436,19 @@ def lastfm_import(
     in app.state.lastfm_import for the status partial. Mirrors the full-sync
     start/poll pattern.
     """
+    global _lastfm_import_state
+
     # Posted from a plain form, so the token rides in a hidden field. A bad
     # token renders the status panel with an error rather than silently
     # doing nothing (the form target is the result panel, not a redirect).
     if not _csrf_value_ok(request, csrf):
+        # Report the real lock state so a rejected submit during a running
+        # import shows the error *and* keeps the running panel polling,
+        # instead of silently dropping the run from view.
         return _lastfm_status_response(
-            request, error="Session expired — reload and try again.",
+            request, running=_lastfm_import_lock.locked(),
+            tag=_lastfm_import_state.get("tag"),
+            error="Session expired — reload and try again.",
         )
 
     tag = tag.strip()
@@ -451,9 +458,12 @@ def lastfm_import(
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
-        return _lastfm_status_response(request, error="Enter a tag to import.")
+        return _lastfm_status_response(
+            request, running=_lastfm_import_lock.locked(),
+            tag=_lastfm_import_state.get("tag"),
+            error="Enter a tag to import.",
+        )
 
-    global _lastfm_import_state
     if not _lastfm_import_lock.acquire(blocking=False):
         # An import is already running; show its status and keep polling.
         return _lastfm_status_response(
@@ -488,9 +498,15 @@ def lastfm_import(
 
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
-def partial_lastfm_status(request: Request):
+def partial_lastfm_status(request: Request, poll: int = 0):
     state = _lastfm_import_state
     running = _lastfm_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say. 204 makes htmx skip the
+        # swap, so the aria-live region isn't re-announced (and the pulse
+        # animation isn't restarted) every 2s for the length of the run —
+        # the panel only changes at start and finish.
+        return Response(status_code=204)
     return _lastfm_status_response(
         request,
         running=running,

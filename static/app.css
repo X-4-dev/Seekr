@@ -119,6 +119,17 @@ a:hover { color: var(--gold); }
   padding: 0.7rem 0.9rem;
   border-radius: var(--radius-sm);
 }
+/* Inline error panel — same banner language as #hx-error, but in-flow.
+   Distinct from .empty: an error must not read as a placeholder. */
+.error-box {
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--coral);
+  padding: 0.7rem 0.9rem;
+  border-radius: var(--radius-sm);
+  margin: 0.8rem 0;
+}
 
 code {
   font-family: var(--mono);
@@ -392,6 +403,9 @@ select { cursor: pointer; }
 }
 .lastfm-summary { margin-top: 1.4rem; }
 .lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
+/* The gold hover border on .result signals "clickable" on the Add page;
+   summary rows with no expandable name list aren't, so don't promise it. */
+.lastfm-summary .result:not(:has(.result-names)):hover { border-color: var(--line); }
 
 /* Result rows that expand to list the artists in each bucket. The <details>
    fills the row; its <summary> reuses the label/count layout, with a chevron

@@ -13,7 +13,7 @@
   {% endif %}
 {% endmacro %}
 {% if error %}
-  <div class="empty">{{ error }}</div>
+  <div class="error-box">{{ error }}</div>
 {% elif summary is not none %}
   <div class="lastfm-summary">
     <p class="lead">Tag <strong>{{ summary.tag }}</strong> — {{ summary.requested }}
@@ -34,6 +34,7 @@
       <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
       <ul>
         {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
       </ul>
     </details>
     {% endif %}
