@@ -1194,3 +1194,206 @@ def sync_start(
     return _sync_status_response(request)
 
 
+# ---------------------------------------------------------------------------
+# Settings — read-only view of the environment configuration
+# ---------------------------------------------------------------------------
+
+# Variable kinds drive how a value is rendered. Secrets never leave the
+# server at all — the page shows only that they're set and how long they
+# are; URLs get any embedded password redacted before rendering.
+_KIND_SECRET = "secret"
+_KIND_URL = "url"
+_KIND_PLAIN = "plain"
+
+# Catalog of every variable seekr reads from the environment, mirroring
+# env.example's grouping and prose. Hardcoded here rather than parsed from
+# env.example because the Docker image ships only server-side code — the
+# example file is host-side documentation and isn't in the image.
+_SETTINGS_SECTIONS = (
+    {
+        "title": "Required",
+        "required": True,
+        "vars": (
+            ("DISCOGS_TOKEN", _KIND_SECRET, "",
+             "Discogs personal access token — the primary metadata source. "
+             "Get one at discogs.com/settings/developers."),
+        ),
+    },
+    {
+        "title": "Optional sources",
+        "vars": (
+            ("MB_TOKEN", _KIND_SECRET, "anonymous requests",
+             "MusicBrainz token. Works without one, but authenticated "
+             "requests are less likely to be rate-limited."),
+            ("DEEZER_TOKEN", _KIND_SECRET, "anonymous requests",
+             "Deezer token. Leave blank to use the API anonymously."),
+            ("LASTFM_API_KEY", _KIND_SECRET, "bundled public key",
+             "Last.fm API key for the tag importer. Set your own to use a "
+             "private key's rate budget instead of sharing the bundled one."),
+        ),
+    },
+    {
+        "title": "Source behavior",
+        "vars": (
+            ("SOURCE_PRIORITY", _KIND_PLAIN, "discogs,musicbrainz,deezer",
+             "Comma-separated source priority — lower index wins for both "
+             "album metadata and track lookups."),
+            ("USER_AGENT", _KIND_PLAIN, "seekr/2.0 +https://github.com/seekr",
+             "User-Agent sent on Discogs and Deezer requests."),
+            ("MB_USER_AGENT", _KIND_PLAIN,
+             "placeholder contact — override for production",
+             "User-Agent for MusicBrainz. Their TOS requires real contact "
+             "info (email or URL) so they can reach you if the client "
+             "misbehaves."),
+        ),
+    },
+    {
+        "title": "Security",
+        "vars": (
+            ("SEEKR_API_KEY", _KIND_SECRET, "API-key auth disabled",
+             "Shared-secret API key; requests must send it as X-API-Key. "
+             "A valid web-UI login also authorises API calls for that "
+             "session."),
+            ("SEEKR_UI_PASSWORD", _KIND_SECRET, "web UI disabled",
+             "Web UI login password. Blank disables the browser UI "
+             "entirely (the JSON API is unaffected)."),
+            ("SEEKR_INSECURE_COOKIES", _KIND_PLAIN, "off",
+             "Drop the Secure flag on the session cookie. Only for local "
+             "plain-HTTP testing — leave blank in any real deployment."),
+            ("SEEKR_SESSION_SECRET", _KIND_SECRET,
+             "auto-generated, persisted next to the DB",
+             "Cookie-signing secret for UI sessions. When blank, a random "
+             "secret is generated on first run and reused across restarts."),
+        ),
+    },
+    {
+        "title": "Genre aggregation",
+        "vars": (
+            ("SEEKR_GENRE_MIN_SHARE", _KIND_PLAIN, "0.30",
+             "Minimum fraction of an artist's genre-tagged albums a genre "
+             "must appear on to count as that artist's."),
+            ("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", _KIND_PLAIN, "2",
+             "Artists with this many or fewer genre-tagged albums keep all "
+             "their genres (too little data to aggregate)."),
+            ("SEEKR_GENRE_MAX_PER_ARTIST", _KIND_PLAIN, "5",
+             "Hard cap on genres shown per artist; only the most popular "
+             "qualifying genres are kept."),
+        ),
+    },
+    {
+        "title": "Outbound proxy",
+        "vars": (
+            ("PROXY_URL", _KIND_URL, "direct connection",
+             "Route all outbound source traffic through this proxy. Meant "
+             "for a connection-bound sticky proxy that pins each persistent "
+             "connection to one upstream IP."),
+            ("RATE_LIMIT_PROFILE", _KIND_PLAIN, "default",
+             "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
+             "opens one lane per upstream IP, each throttled at the "
+             "source's per-IP floor."),
+            ("PROXY_IP_COUNT", _KIND_PLAIN, "1",
+             "Number of upstream IPs the proxy exposes. In proxy mode this "
+             "is the lane count — set it equal to the real pool size."),
+            ("PROXY_VERIFY_LANES", _KIND_PLAIN, "off",
+             "Startup self-check that opens PROXY_IP_COUNT connections and "
+             "warns if the proxy exposes fewer distinct exit IPs than "
+             "lanes. Advisory only."),
+            ("PROXY_VERIFY_ECHO_URL", _KIND_PLAIN, "api.ipify.org",
+             "IP-echo endpoint the lane self-check calls; must report the "
+             "caller's IP."),
+            ("MAX_WORKERS", _KIND_PLAIN, "tracks PROXY_IP_COUNT",
+             "Worker count for /sync and the collection importer. Unset, "
+             "it follows PROXY_IP_COUNT so each worker maps to one "
+             "upstream IP on average."),
+        ),
+    },
+    {
+        "title": "HTTP timeouts",
+        "vars": (
+            ("HTTP_CONNECT_TIMEOUT", _KIND_PLAIN, "10",
+             "Seconds to wait for the TCP/TLS handshake. urllib3 sometimes "
+             "mislabels these as read timeouts in its warnings."),
+            ("HTTP_READ_TIMEOUT", _KIND_PLAIN, "30",
+             "Seconds to wait for the response once connected — balances "
+             "slow endpoints against failing fast enough to retry."),
+        ),
+    },
+)
+
+
+def _env_file_values() -> dict:
+    """Best-effort parse of a `.env` next to the app, for runs where it
+    hasn't been loaded into the process environment (local dev without
+    docker compose). Inside the container this file doesn't exist —
+    env_file injects its values into the environment instead."""
+    values: dict = {}
+    try:
+        text = (Path(__file__).parent / ".env").read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, raw = line.partition("=")
+        values[key.strip()] = raw.strip().strip("'\"")
+    return values
+
+
+def _redact_url(value: str) -> str:
+    """Mask the password in scheme://user:pass@host URLs so a proxy
+    credential never reaches the page."""
+    head, at, tail = value.rpartition("@")
+    if not at:
+        return value
+    scheme, sep, userinfo = head.rpartition("//")
+    if ":" in userinfo:
+        userinfo = f"{userinfo.split(':', 1)[0]}:••••"
+    return f"{scheme}{sep}{userinfo}@{tail}"
+
+
+@router.get("/ui/settings", include_in_schema=False)
+def settings_page(request: Request):
+    """Read-only spec sheet of the effective configuration. Values come
+    from the process environment first (where docker compose's env_file
+    lands them), then a local .env file; secrets are masked server-side
+    so the raw value never reaches the browser."""
+    file_vars = _env_file_values()
+    sections = []
+    for spec in _SETTINGS_SECTIONS:
+        rows = []
+        for name, kind, default_label, desc in spec["vars"]:
+            value = os.environ.get(name, "").strip()
+            source = "env" if value else ""
+            if not value:
+                value = file_vars.get(name, "").strip()
+                source = "file" if value else ""
+            row = {
+                "name": name,
+                "desc": desc,
+                "default": default_label,
+                "set": bool(value),
+                "source": source,
+                "display": "",
+                "secret_len": 0,
+            }
+            if value:
+                if kind == _KIND_SECRET:
+                    row["secret_len"] = len(value)
+                elif kind == _KIND_URL:
+                    row["display"] = _redact_url(value)
+                else:
+                    row["display"] = value
+            rows.append(row)
+        sections.append({
+            "title": spec["title"],
+            "required": spec.get("required", False),
+            "rows": rows,
+            "set_count": sum(1 for r in rows if r["set"]),
+        })
+    return templates.TemplateResponse(
+        request, "settings.html",
+        _ctx(request, nav_active="settings", sections=sections),
+    )
+
+

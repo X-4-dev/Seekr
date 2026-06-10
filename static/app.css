@@ -1376,3 +1376,104 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   }
   .brand__disc { animation: none; }
 }
+
+/* ---------- Settings (environment spec sheet) ----------
+   Rendered like a back-of-sleeve technical rundown: each variable is a
+   tracklist line — mono name, dotted leader, value at the right edge —
+   with the env.example prose condensed underneath. */
+
+.env-section {
+  margin-top: 1.3rem;
+  padding: 1.1rem 1.25rem 1.15rem;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  animation: rise 0.45s both;
+  animation-delay: calc(var(--i, 0) * 55ms);
+}
+.env-section__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.35rem;
+}
+.env-section__head h2 { margin: 0; }
+.env-count {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.env-list { list-style: none; margin: 0; padding: 0; }
+.env-row { padding: 0.6rem 0 0.55rem; border-top: 1px solid var(--line-soft); }
+.env-list .env-row:first-child { border-top: 0; padding-top: 0.25rem; }
+
+.env-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+.env-name {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  letter-spacing: 0.02em;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+.env-row.is-set .env-name { color: var(--gold-2); }
+
+/* Tracklist dotted leader between name and value */
+.env-leader {
+  flex: 1 1 auto;
+  min-width: 1.25rem;
+  border-bottom: 1px dotted var(--line);
+  transform: translateY(-0.3em);
+}
+
+.env-value {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--fg);
+  text-align: right;
+  max-width: 60%;
+  overflow-wrap: anywhere;
+}
+.env-unset { color: var(--faint); }
+.env-default { color: var(--faint); font-style: italic; }
+.env-missing {
+  color: var(--coral-2);
+  text-transform: uppercase;
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+}
+.env-secret .env-dots { color: var(--gold-deep); letter-spacing: 0.14em; }
+.env-meta { color: var(--muted); font-size: 0.72rem; }
+.env-source {
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 0.05rem 0.45rem;
+  white-space: nowrap;
+  cursor: help;
+}
+.env-desc {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.83rem;
+  line-height: 1.5;
+  max-width: 64ch;
+}
+
+@media (max-width: 560px) {
+  .env-head { flex-wrap: wrap; gap: 0.2rem 0.6rem; }
+  .env-leader { display: none; }
+  .env-value { max-width: 100%; text-align: left; }
+}

@@ -17,6 +17,7 @@ runtime-only environment still passes the suite.
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -1015,6 +1016,61 @@ class GenreRouteTest(_RouteFixture):
         # letter jumps preserve it) and is surfaced as a removable pill.
         self.assertIn(f'name="genres" value="{gid}"', r.text)
         self.assertIn("active-filters", r.text)
+
+
+class SettingsPageTest(_RouteFixture):
+    def test_settings_page_lists_catalog_variables(self):
+        r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        for name in ("DISCOGS_TOKEN", "PROXY_URL", "HTTP_READ_TIMEOUT"):
+            self.assertIn(name, r.text)
+
+    def test_secret_value_is_never_rendered(self):
+        token = "supersecrettoken-abc123"
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": token}):
+            r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(token, r.text)
+        # The page still acknowledges the secret exists, via its length.
+        self.assertIn(f"set · {len(token)} chars", r.text)
+
+    def test_plain_value_is_rendered(self):
+        with patch.dict(os.environ, {"SOURCE_PRIORITY": "deezer,discogs"}):
+            r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertIn("deezer,discogs", r.text)
+
+    def test_proxy_url_password_is_redacted(self):
+        url = "http://lane:hunter2@10.0.0.1:3128"
+        with patch.dict(os.environ, {"PROXY_URL": url}):
+            r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertNotIn("hunter2", r.text)
+        self.assertIn("10.0.0.1:3128", r.text)
+
+    def test_unset_required_var_flagged_missing(self):
+        # Neutralise any real .env beside web.py so the fallback can't
+        # supply the token this test needs absent.
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": ""}), \
+                patch.object(web, "_env_file_values", return_value={}):
+            r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertIn("env-missing", r.text)
+
+
+class RedactUrlTest(unittest.TestCase):
+    def test_password_masked_user_kept(self):
+        self.assertEqual(
+            web._redact_url("http://user:pw@host:3128"),
+            "http://user:••••@host:3128",
+        )
+
+    def test_no_credentials_untouched(self):
+        self.assertEqual(
+            web._redact_url("http://host:3128"), "http://host:3128",
+        )
+
+    def test_user_only_untouched(self):
+        self.assertEqual(
+            web._redact_url("socks5://user@host"), "socks5://user@host",
+        )
 
 
 if __name__ == "__main__":
