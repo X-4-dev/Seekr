@@ -1,0 +1,14 @@
+{# One row per source probe — status is badge text, not color alone. #}
+<ul class="results">
+  {% for c in checks %}
+  <li class="result">
+    <span class="rname">{{ c.name }}</span>
+    {% if not c.ok and c.note %}<span class="muted probe-note">{{ c.note }}</span>{% endif %}
+    {% if c.ok %}
+    <span class="badge owned">ok &middot; {{ c.ms }}ms</span>
+    {% else %}
+    <span class="badge err">failed</span>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>

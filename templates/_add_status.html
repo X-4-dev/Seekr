@@ -1,0 +1,21 @@
+{# Add-artist status panel — rendered inline by the add page and the swap
+   target for each search result's Add button; polls itself while an add is
+   active (the poll returns 204 mid-run, so the page's aria-live wrapper
+   only announces transitions). #}
+<div id="add-status"{% if running %} hx-get="/ui/partials/add-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+  {% if running %}
+    <span class="badge running">Adding {{ add_name or 'artist' }}…</span>
+    <p class="muted">Cross-resolving sources and pulling the discography.
+      Safe to navigate away — the result will be waiting here.</p>
+  {% elif result %}
+    {% if result.status == 'exists' %}
+    <p class="add-result">{{ add_name }} is already in your library.
+      <a href="/ui/artists/{{ result.artist_id }}">View artist →</a></p>
+    {% else %}
+    <p class="add-result"><span class="badge owned">Added</span>
+      {{ add_name }} — {{ result.albums_synced }} release{{ '' if result.albums_synced == 1 else 's' }} synced.
+      <a href="/ui/artists/{{ result.artist_id }}">View artist →</a></p>
+    {% endif %}
+  {% endif %}
+</div>

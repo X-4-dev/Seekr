@@ -1,0 +1,35 @@
+{# Per-artist sync status — rendered inline by the artist page and the swap
+   target for the hero "Sync now" button; polls itself while a run is active
+   (the poll returns 204 mid-run, so the page's aria-live wrapper only
+   announces transitions). The poll carries the table's current sort/filter
+   state via hx-include so the completion response can refresh the albums
+   table out-of-band with the synced discography. #}
+<div id="artist-sync-status"{% if sync_running %} hx-get="/ui/artists/{{ artist.id }}/sync-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML" hx-include="#owned-filter, #sort-state, #dir-state"{% endif %}>
+  {% if sync_running %}
+    <span class="badge running">Syncing {{ sync_name or 'artist' }}…</span>
+    {% if not sync_is_mine %}
+    <p class="muted">One artist sync runs at a time — retry when it finishes.</p>
+    {% else %}
+    <p class="muted">Safe to navigate away — the albums table refreshes here
+      when the sync finishes.</p>
+    {% endif %}
+  {% elif sync_error %}
+    <div class="error-box">{{ sync_error }}</div>
+  {% elif sync_report %}
+    <p class="muted artist-sync-report">Synced {{ sync_report.albums_synced }} release{{ '' if sync_report.albums_synced == 1 else 's' }}{% if sync_report.tracks_fetched %}, {{ sync_report.tracks_fetched }} track listing{{ '' if sync_report.tracks_fetched == 1 else 's' }}{% endif %}.</p>
+    {% if sync_report.errors %}
+    <details class="artist-sync-errors">
+      <summary>{{ sync_report.errors|length }} error{{ '' if sync_report.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in sync_report.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if sync_report.errors|length > 10 %}<li class="muted">…and {{ sync_report.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+      </ul>
+    </details>
+    {% endif %}
+  {% endif %}
+</div>
+{% if refresh_albums %}
+<div id="albums-wrap" hx-swap-oob="innerHTML">
+  {% include "_albums_table.html" %}
+</div>
+{% endif %}
