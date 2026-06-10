@@ -918,6 +918,14 @@ a.genre-chip { text-decoration: none; }
   flex-shrink: 0;
 }
 .hero__art .monogram { font-size: 3.4rem; }
+/* Artist image and monogram share the single grid cell; the image sits on
+   top and removes itself on load failure, revealing the monogram. */
+.hero__art .monogram,
+.hero__art img { grid-area: 1 / 1; }
+.hero__art img {
+  width: 100%; height: 100%;
+  object-fit: cover;
+}
 .hero__body { min-width: 0; }
 .hero__top {
   display: flex;
@@ -942,6 +950,36 @@ a.genre-chip { text-decoration: none; }
   gap: 0.9rem;
   margin-top: 0.45rem;
   font-size: 0.82rem;
+}
+
+/* Artist biography — a native <details> disclosure under the hero. */
+.bio {
+  margin: 0 0 1.3rem;
+  padding: 0.7rem 1.1rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.bio summary {
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.bio summary:hover { color: var(--fg); }
+.bio__text {
+  margin-top: 0.7rem;
+  white-space: pre-line; /* the stored bio is plain text with \n paragraphs */
+  line-height: 1.55;
+  font-size: 0.92rem;
+  max-width: 70ch;
+}
+.bio__attribution {
+  margin: 0.7rem 0 0.2rem;
+  font-size: 0.78rem;
+  color: var(--muted);
 }
 
 .controls {
@@ -1063,8 +1101,16 @@ a.genre-chip { text-decoration: none; }
 .albums td.year { color: var(--muted); width: 4rem; font-family: var(--mono); font-size: 0.86rem; }
 
 .album-title-cell { min-width: 0; }
-/* .album-cover is now only the Discogs search-results placeholder glyph —
-   the album table no longer renders cover art (those were source fetches). */
+.album-title-flex {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+}
+/* Shared cover chip: the album table rows and the Discogs search results.
+   Image and placeholder glyph share the single grid cell; the image sits on
+   top and removes itself on load failure (404 from a dead source URL or a
+   Cover Art Archive miss), revealing the glyph. */
 .album-cover {
   width: 38px; height: 38px;
   flex-shrink: 0;
@@ -1074,6 +1120,12 @@ a.genre-chip { text-decoration: none; }
   display: grid;
   place-items: center;
   border: 1px solid var(--line);
+}
+.album-cover__ph,
+.album-cover img { grid-area: 1 / 1; }
+.album-cover img {
+  width: 100%; height: 100%;
+  object-fit: cover;
 }
 .album-cover__ph { color: var(--faint); font-size: 1rem; }
 .album-name { font-weight: 500; }

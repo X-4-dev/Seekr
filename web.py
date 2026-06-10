@@ -39,9 +39,10 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+import art_cache
 import settings as settings_catalog
 from matching import strip_disambiguation
 
@@ -623,6 +624,66 @@ def partial_lastfm_status(request: Request, poll: int = 0):
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Artwork
+#
+# Every <img> in the UI points here rather than at a source CDN. The routes
+# resolve the image URL from the DB row (so no caller-supplied URL is ever
+# fetched — no SSRF surface) and serve it through the persistent disk cache:
+# first request downloads and stores, every later request is a local file
+# read, in perpetuity. With SEEKR_ART_CACHE off they fall back to a redirect
+# to the source URL, so the templates never need to know the difference.
+# ---------------------------------------------------------------------------
+
+# Cacheable for a week client-side. The endpoint URL is stable per row, so
+# this must stay finite: after a meta refresh swaps an artist's image, the
+# browser picks the new one up on the next expiry.
+_ART_HEADERS = {"Cache-Control": "public, max-age=604800"}
+
+
+def _serve_art(request: Request, url: Optional[str]) -> Response:
+    if not url:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    db = request.app.state.db
+    if not settings_catalog.resolve_typed(db, "SEEKR_ART_CACHE"):
+        return RedirectResponse(url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    art = art_cache.cache_for(db).fetch(url)
+    if art is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return FileResponse(art.path, media_type=art.media_type, headers=_ART_HEADERS)
+
+
+@router.get("/ui/art/artist/{artist_id}/{kind}", include_in_schema=False)
+def artist_art(request: Request, artist_id: int, kind: str):
+    """An artist's image. `kind` picks the preferred size ('image' = the
+    full-size hero, 'thumb' = the small one); either falls back to the
+    other so a half-populated row still shows something."""
+    if kind not in ("thumb", "image"):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    artist = request.app.state.db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if kind == "image":
+        url = artist.get("image") or artist.get("thumb")
+    else:
+        url = artist.get("thumb") or artist.get("image")
+    return _serve_art(request, url)
+
+
+@router.get("/ui/art/album/{album_id}", include_in_schema=False)
+def album_art(request: Request, album_id: int):
+    """An album's cover: the merged source thumb, else the Cover Art
+    Archive's deterministic URL for MB-only albums (404 when CAA has no
+    art — the template's onerror reveals the placeholder)."""
+    album = request.app.state.db.get_album(album_id)
+    if album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    url = album.get("thumb")
+    if not url and album.get("mb_release_group_id"):
+        url = art_cache.caa_release_group_url(album["mb_release_group_id"])
+    return _serve_art(request, url)
 
 
 # ---------------------------------------------------------------------------

@@ -82,6 +82,29 @@ class SchemaTest(unittest.TestCase):
         }
         self.assertIn("idx_artists_name", names)
 
+    def test_m006_adds_artist_meta_columns(self):
+        conn = _conn()
+        migrations.run(conn)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(artists)")}
+        self.assertLessEqual({"image", "bio_source", "meta_synced_at"}, cols)
+
+    def test_m006_applies_to_pre_existing_db(self):
+        # A DB created before m006 (migrations 001-005 applied) must gain
+        # the new columns on the next run without disturbing data.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:5]):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('discogs', '1', 'A', 't')"
+            )
+        migrations.run(conn)
+        row = conn.execute("SELECT * FROM artists").fetchone()
+        self.assertEqual(row["name"], "A")
+        self.assertIsNone(row["image"])
+        self.assertIsNone(row["meta_synced_at"])
+
     def test_m002_tolerates_pre_existing_duplicate_cross_refs(self):
         """A DB that lived through the pre-m002 race holds the very
         duplicates m002 guards against; the migration must clear the

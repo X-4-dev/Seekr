@@ -964,6 +964,39 @@ class GenreCacheTest(_DBFixture):
         self.assertEqual(len(self.db.get_all_genres()), 1)
 
 
+class UpdateArtistMetaTest(_DBFixture):
+    def _seed(self) -> int:
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Meta",
+            thumb="old-thumb",
+        )
+        return aid
+
+    def test_stores_fields_and_stamps(self):
+        aid = self._seed()
+        self.db.update_artist_meta(
+            aid, thumb="t", image="i", profile="bio text", bio_source="discogs",
+        )
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["thumb"], "t")
+        self.assertEqual(a["image"], "i")
+        self.assertEqual(a["profile"], "bio text")
+        self.assertEqual(a["bio_source"], "discogs")
+        self.assertIsNotNone(a["meta_synced_at"])
+
+    def test_none_fields_keep_stored_values(self):
+        aid = self._seed()
+        self.db.update_artist_meta(aid, image="i", profile="bio")
+        # A later fetch that came back empty-handed must not blank out
+        # what an earlier one stored — only the stamp moves.
+        self.db.update_artist_meta(aid)
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["thumb"], "old-thumb")  # from add_artist
+        self.assertEqual(a["image"], "i")
+        self.assertEqual(a["profile"], "bio")
+        self.assertIsNotNone(a["meta_synced_at"])
+
+
 class PingTest(_DBFixture):
     def test_ping_does_not_raise(self):
         self.db.ping()

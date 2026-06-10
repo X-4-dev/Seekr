@@ -85,15 +85,19 @@ def _album_record(title: str, year: int = 2000) -> dict:
 # Fake source clients + registry for orchestration tests
 # ---------------------------------------------------------------------------
 
-from sources import RemoteAlbum, RemoteTrack  # noqa: E402
+from sources import RemoteAlbum, RemoteArtistMeta, RemoteTrack  # noqa: E402
 
 
 class _FakeDiscogs:
-    def __init__(self, albums=None, tracks=None, raises=False):
+    def __init__(self, albums=None, tracks=None, raises=False, meta=None):
         # albums: list of (RemoteAlbum, master_id); tracks: {master_id: [RemoteTrack]}
         self._albums = albums or []
         self._tracks = tracks or {}
         self._raises = raises
+        self._meta = meta if meta is not None else RemoteArtistMeta()
+
+    def get_artist_meta(self, artist_id):
+        return self._meta
 
     def list_albums(self, discogs_id):
         if self._raises:
@@ -117,10 +121,14 @@ class _FakeMB:
 
 
 class _FakeDeezer:
-    def __init__(self, albums=None, tracks=None):
+    def __init__(self, albums=None, tracks=None, meta=None):
         # albums: list of (RemoteAlbum, deezer_album_id)
         self._albums = albums or []
         self._tracks = tracks or {}
+        self._meta = meta if meta is not None else RemoteArtistMeta()
+
+    def get_artist_meta(self, deezer_artist_id):
+        return self._meta
 
     def list_albums_with_catalog(self, deezer_id):
         return iter(self._albums)
@@ -136,15 +144,24 @@ class _FakeDeezer:
         return self._tracks.get(int(album_id))
 
 
+class _FakeLastfm:
+    def __init__(self, bio=None):
+        self._bio = bio
+
+    def artist_bio(self, *, mbid=None, name=None):
+        return self._bio
+
+
 class _FakeRegistry:
-    """Stand-in for sync.SourceRegistry: holds the three fake clients and
-    the same priority/ordered_sources surface sync.py consults."""
+    """Stand-in for sync.SourceRegistry: holds the source fakes and the
+    same priority/ordered_sources surface sync.py consults."""
 
     def __init__(self, *, discogs=None, musicbrainz=None, deezer=None,
-                 order=("discogs", "musicbrainz", "deezer")):
+                 lastfm=None, order=("discogs", "musicbrainz", "deezer")):
         self.discogs = discogs or _FakeDiscogs()
         self.musicbrainz = musicbrainz or _FakeMB()
         self.deezer = deezer or _FakeDeezer()
+        self.lastfm = lastfm or _FakeLastfm()
         self._order = list(order)
 
     def priority(self, source):
@@ -668,6 +685,215 @@ class FetchTracksScopeTest(unittest.TestCase):
         with patch.object(sync, "_fetch_tracks_for_artist", side_effect=fake_fetch):
             sync.fetch_tracks_only_for_artist(None, self.db, self.aid)
         self.assertEqual(captured.get("titles"), {"Missing"})
+
+
+class FetchArtistMetaTest(_SyncDBFixture):
+    """_fetch_artist_meta: source merge precedence, the staleness gate, the
+    bio-source setting, and the no-answer retry path."""
+
+    def _add(self, **cols):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Meta",
+            discogs_id=10, **cols,
+        )
+        return aid
+
+    def test_deezer_images_win_discogs_fills_bio(self):
+        aid = self._add(deezer_id=20)
+        reg = _FakeRegistry(
+            deezer=_FakeDeezer(meta=RemoteArtistMeta(thumb="dz-t", image="dz-xl")),
+            discogs=_FakeDiscogs(meta=RemoteArtistMeta(
+                thumb="dc-t", image="dc-i", bio="A band.",
+            )),
+        )
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["thumb"], "dz-t")
+        self.assertEqual(a["image"], "dz-xl")
+        self.assertEqual(a["profile"], "A band.")
+        self.assertEqual(a["bio_source"], "discogs")
+        self.assertIsNotNone(a["meta_synced_at"])
+
+    def test_discogs_fills_image_gaps(self):
+        aid = self._add(deezer_id=20)
+        reg = _FakeRegistry(
+            deezer=_FakeDeezer(meta=RemoteArtistMeta(thumb="dz-t")),  # no xl
+            discogs=_FakeDiscogs(meta=RemoteArtistMeta(thumb="dc-t", image="dc-i")),
+        )
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["thumb"], "dz-t")   # deezer kept
+        self.assertEqual(a["image"], "dc-i")   # discogs filled the gap
+
+    def test_fresh_meta_skips_fetch_entirely(self):
+        aid = self._add()
+        self.db.update_artist_meta(aid, profile="existing")  # stamps now
+
+        class _Boom:
+            def get_artist_meta(self, _):
+                raise AssertionError("must not be called while fresh")
+
+        reg = _FakeRegistry(discogs=_Boom())
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        self.assertEqual(self.db.get_artist(aid)["profile"], "existing")
+
+    def test_all_sources_failing_leaves_unstamped(self):
+        aid = self._add()
+
+        class _Down:
+            def get_artist_meta(self, _):
+                return None  # transport failure
+
+        reg = _FakeRegistry(discogs=_Down())
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        self.assertIsNone(self.db.get_artist(aid)["meta_synced_at"])
+
+    def test_lastfm_bio_source_setting(self):
+        aid = self._add(mb_id="mb-uuid")
+        self.db.set_setting("config.SEEKR_BIO_SOURCE", "lastfm")
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(meta=RemoteArtistMeta(bio="discogs bio")),
+            lastfm=_FakeLastfm(bio="lastfm bio"),
+        )
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["profile"], "lastfm bio")
+        self.assertEqual(a["bio_source"], "lastfm")
+
+    def test_bio_off_fetches_no_bio(self):
+        aid = self._add()
+        self.db.set_setting("config.SEEKR_BIO_SOURCE", "off")
+        reg = _FakeRegistry(
+            discogs=_FakeDiscogs(meta=RemoteArtistMeta(
+                thumb="t", image="i", bio="should be ignored",
+            )),
+        )
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        a = self.db.get_artist(aid)
+        self.assertIsNone(a["profile"])
+        self.assertEqual(a["image"], "i")  # images still fetched
+
+    def test_sync_artist_populates_meta(self):
+        # End to end through sync_artist: the meta step runs as part of a
+        # normal discography sync.
+        aid = self._add()
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                albums=[(RemoteAlbum("Alpha", 2000, "Album",
+                                     source_album_id="100"), 100)],
+                tracks={100: [RemoteTrack(1, 1, "Song A")]},
+                meta=RemoteArtistMeta(thumb="t", image="i", bio="A band."),
+            ),
+        )
+        report = sync.sync_artist(reg, self.db, aid)
+        self.assertEqual(report.errors, [])
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["image"], "i")
+        self.assertEqual(a["profile"], "A band.")
+        self.assertIsNotNone(a["synced_at"])
+
+
+class _RecordingArtCache:
+    def __init__(self):
+        self.warmed: list = []
+
+    def warm(self, urls):
+        self.warmed.append({u for u in urls if u})
+        return 0
+
+
+class WarmArtForArtistTest(_SyncDBFixture):
+    """_warm_art_for_artist: URL collection (artist images + album thumbs +
+    CAA fallback for thumbless MB albums), the SEEKR_ART_CACHE gate, and
+    the sync_artist integration."""
+
+    def _seed(self) -> int:
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Warm",
+            discogs_id=10, thumb="http://cdn/artist-t.jpg",
+        )
+        self.db.update_artist_meta(aid, image="http://cdn/artist-xl.jpg")
+        self.db.upsert_albums(aid, [
+            {
+                "title": "Thumbed", "year": 2000,
+                "thumb": "http://cdn/alb.jpg", "release_type": "Album",
+                "source": "discogs", "source_priority": 0,
+                "discogs_master_id": 1, "mb_release_group_id": None,
+                "deezer_album_id": None,
+            },
+            {
+                "title": "MB Only", "year": 2001, "thumb": None,
+                "release_type": "Album", "source": "musicbrainz",
+                "source_priority": 1, "discogs_master_id": None,
+                "mb_release_group_id": "rg-uuid", "deezer_album_id": None,
+            },
+            {
+                "title": "Bare", "year": 2002, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": 2,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            },
+        ])
+        return aid
+
+    def test_collects_artist_album_and_caa_urls(self):
+        aid = self._seed()
+        cache = _RecordingArtCache()
+        with patch("art_cache.cache_for", return_value=cache):
+            sync._warm_art_for_artist(self.db, aid)
+        self.assertEqual(cache.warmed, [{
+            "http://cdn/artist-t.jpg",
+            "http://cdn/artist-xl.jpg",
+            "http://cdn/alb.jpg",
+            "https://coverartarchive.org/release-group/rg-uuid/front-250",
+        }])  # the bare album contributes nothing
+
+    def test_disabled_setting_skips_warming_entirely(self):
+        aid = self._seed()
+        self.db.set_setting("config.SEEKR_ART_CACHE", "0")
+        with patch("art_cache.cache_for") as cache_for:
+            sync._warm_art_for_artist(self.db, aid)
+        cache_for.assert_not_called()
+
+    def test_sync_artist_warms_after_album_upserts(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Warm",
+            discogs_id=10,
+        )
+        cache = _RecordingArtCache()
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                albums=[(RemoteAlbum("Alpha", 2000, "Album", thumb="http://cdn/a.jpg",
+                                     source_album_id="100"), 100)],
+                tracks={100: [RemoteTrack(1, 1, "Song A")]},
+            ),
+        )
+        with patch("art_cache.cache_for", return_value=cache):
+            report = sync.sync_artist(reg, self.db, aid)
+        self.assertEqual(report.errors, [])
+        # The freshly-upserted album's cover was part of the warming pass.
+        self.assertEqual(len(cache.warmed), 1)
+        self.assertIn("http://cdn/a.jpg", cache.warmed[0])
+
+    def test_warming_failure_does_not_block_synced_at(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Warm",
+            discogs_id=10,
+        )
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                albums=[(RemoteAlbum("Alpha", 2000, "Album",
+                                     source_album_id="100"), 100)],
+                tracks={100: [RemoteTrack(1, 1, "Song A")]},
+            ),
+        )
+        with patch("art_cache.cache_for", side_effect=RuntimeError("disk full")):
+            report = sync.sync_artist(reg, self.db, aid)
+        self.assertEqual(report.errors, [])
+        self.assertIsNotNone(self.db.get_artist(aid)["synced_at"])
 
 
 if __name__ == "__main__":

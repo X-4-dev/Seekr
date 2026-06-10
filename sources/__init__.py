@@ -80,6 +80,17 @@ class RemoteTrack:
     title: str
 
 
+@dataclass(slots=True)
+class RemoteArtistMeta:
+    """Normalized artist presentation metadata (images, bio) returned by a
+    source's get_artist_meta(). Every field is optional — a source supplies
+    what it has and the sync-side merge fills gaps from the next source."""
+
+    thumb: Optional[str] = None   # small image URL (list-scale)
+    image: Optional[str] = None   # full-size image URL (detail hero)
+    bio: Optional[str] = None     # plain-text biography
+
+
 class RateLimiter:
     """
     Adaptive rate limiter that respects server-provided remaining-call hints.

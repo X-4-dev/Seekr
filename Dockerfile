@@ -46,7 +46,7 @@ COPY --from=builder /opt/venv /opt/venv
 # Application code. Only server-side files — the `seekr` CLI is shipped
 # separately and runs on the user's host, not inside the container.
 WORKDIR /app
-COPY --chown=seekr:seekr matching.py migrations.py settings.py db.py sync.py webauth.py web.py main.py ./
+COPY --chown=seekr:seekr matching.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py ./
 COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/

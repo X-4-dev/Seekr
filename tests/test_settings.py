@@ -40,6 +40,8 @@ class CatalogTest(unittest.TestCase):
                 "PROXY_IP_COUNT", "PROXY_VERIFY_LANES",
                 "PROXY_VERIFY_ECHO_URL", "MAX_WORKERS",
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
+                "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
+                "SEEKR_ART_CACHE",
             ]),
         )
 
@@ -55,8 +57,25 @@ class CatalogTest(unittest.TestCase):
         for name in (
             "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",
             "SEEKR_GENRE_MAX_PER_ARTIST", "MAX_WORKERS",
+            "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
+            "SEEKR_ART_CACHE",
         ):
             self.assertFalse(settings.get(name).restart_required, name)
+
+    def test_art_cache_dir_is_display_only(self):
+        # The cache directory is structural (read at first use, ties to the
+        # /data mount) — listed for visibility, never editable from the UI.
+        self.assertFalse(settings.get("SEEKR_ART_CACHE_DIR").editable)
+
+    def test_bio_source_validation(self):
+        self.assertEqual(settings.validate("SEEKR_BIO_SOURCE", "Lastfm"), "lastfm")
+        with self.assertRaises(ValueError):
+            settings.validate("SEEKR_BIO_SOURCE", "wikipedia")
+
+    def test_meta_refresh_days_validation(self):
+        self.assertEqual(settings.validate("SEEKR_META_REFRESH_DAYS", "14"), "14")
+        with self.assertRaises(ValueError):
+            settings.validate("SEEKR_META_REFRESH_DAYS", "0")  # min 1
 
 
 class PrecedenceTest(_SettingsFixture):

@@ -4,7 +4,15 @@
 
 <section class="hero">
   <div class="hero__art">
-    <span class="monogram">{{ artist.name[0]|upper if artist.name else '·' }}</span>
+    {# Image stacks over the monogram (both in grid cell 1/1); a failed
+       load removes itself and the monogram shows through. Served through
+       the local art cache — the 'image' kind prefers the full-size hero
+       picture over the small thumb. #}
+    {% if artist.image or artist.thumb %}
+    <img src="/ui/art/artist/{{ artist.id }}/image" alt=""
+         onerror="this.remove()">
+    {% endif %}
+    <span class="monogram" aria-hidden="true">{{ artist.name[0]|upper if artist.name else '·' }}</span>
   </div>
   <div class="hero__body">
     <div class="hero__top">
@@ -44,6 +52,27 @@
     {% endif %}
   </div>
 </section>
+
+{% if artist.profile %}
+{# Native disclosure — no JS. The bio is plain text (markup stripped at the
+   source boundary); pre-line keeps its paragraph breaks. Attribution links
+   to the page the text came from (required by Last.fm's CC-BY-SA terms). #}
+<details class="bio">
+  <summary>Biography</summary>
+  <div class="bio__text">{{ artist.profile }}</div>
+  <p class="bio__attribution">
+    {% if artist.bio_source == 'lastfm' %}
+    From <a href="https://www.last.fm/music/{{ artist.name|urlencode }}"
+            target="_blank" rel="noopener">Last.fm</a> (CC-BY-SA)
+    {% elif artist.bio_source == 'discogs' and artist.discogs_id %}
+    From <a href="https://www.discogs.com/artist/{{ artist.discogs_id }}"
+            target="_blank" rel="noopener">Discogs</a>
+    {% elif artist.bio_source %}
+    From {{ artist.bio_source }}
+    {% endif %}
+  </p>
+</details>
+{% endif %}
 
 <div class="controls">
   <label class="inline-control">Monitor

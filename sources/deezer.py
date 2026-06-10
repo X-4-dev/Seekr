@@ -13,7 +13,7 @@ from typing import Iterator, Optional
 
 from matching import normalize_title
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
+from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
 
 log = logging.getLogger(__name__)
 
@@ -132,6 +132,19 @@ class DeezerClient(BaseClient):
             name, best.get("name"), best.get("id"), best.get("nb_album"),
         )
         return best.get("id")
+
+    def get_artist_meta(self, deezer_artist_id: int) -> Optional[RemoteArtistMeta]:
+        """Fetch an artist's picture URLs. Deezer is the best free artist-
+        image source (Last.fm dropped real images from its API), but carries
+        no biography — `bio` is always None here. Returns None on transport
+        failure so callers can tell 'no data' from 'request failed'."""
+        data = self.get(f"/artist/{deezer_artist_id}")
+        if not data:
+            return None
+        return RemoteArtistMeta(
+            thumb=data.get("picture_medium") or data.get("picture"),
+            image=data.get("picture_xl") or data.get("picture_big"),
+        )
 
     # ------------------------------------------------------------------
     # Album listing (with catalog capture)

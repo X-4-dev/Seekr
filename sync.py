@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import art_cache
 import settings
 from db import Database
 from matching import normalize_title, strip_disambiguation
@@ -485,6 +486,136 @@ def fetch_tracks_only_for_artist(
 # ---------------------------------------------------------------------------
 
 
+def _meta_is_fresh(artist: Mapping, refresh_days: int) -> bool:
+    """Whether the artist's images/bio were refreshed within the window.
+    Unparseable or missing stamps count as stale."""
+    raw = artist.get("meta_synced_at")
+    if not raw:
+        return False
+    try:
+        stamp = datetime.fromisoformat(raw)
+    except (TypeError, ValueError):
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - stamp < timedelta(days=refresh_days)
+
+
+def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -> None:
+    """Refresh an artist's presentation metadata (images, bio) if stale.
+
+    Deezer supplies the images (the best free artist-image source);
+    Discogs fills image gaps and provides the bio when SEEKR_BIO_SOURCE is
+    'discogs' (the default — the profile rides along free with the image
+    call); 'lastfm' swaps in the wiki bio at one extra call. Refresh is
+    gated on meta_synced_at being older than SEEKR_META_REFRESH_DAYS.
+
+    Failures only log — metadata is presentation-only and must never block
+    or fail a discography sync. If every consulted source failed at the
+    transport level, nothing is written (no stamp), so the next sync
+    retries; otherwise results are stored and stamped even when a source
+    legitimately had nothing, so empty-handed artists aren't re-probed on
+    every sync.
+    """
+    refresh_days = settings.resolve_typed(db, "SEEKR_META_REFRESH_DAYS") or 30
+    if _meta_is_fresh(artist, refresh_days):
+        return
+    bio_source = settings.resolve_typed(db, "SEEKR_BIO_SOURCE") or "discogs"
+
+    thumb = image = bio = bio_from = None
+    answered = 0  # sources that responded (even with nothing)
+    consulted = 0
+
+    if artist.get("deezer_id"):
+        consulted += 1
+        try:
+            meta = sources.deezer.get_artist_meta(artist["deezer_id"])
+        except Exception:
+            log.exception("deezer meta fetch failed for %s", artist["name"])
+            meta = None
+        if meta is not None:
+            answered += 1
+            thumb, image = meta.thumb, meta.image
+
+    # Discogs is worth a call when it's the bio source, or when Deezer left
+    # image gaps to fill.
+    if artist.get("discogs_id") and (
+        bio_source == "discogs" or not (thumb and image)
+    ):
+        consulted += 1
+        try:
+            meta = sources.discogs.get_artist_meta(artist["discogs_id"])
+        except Exception:
+            log.exception("discogs meta fetch failed for %s", artist["name"])
+            meta = None
+        if meta is not None:
+            answered += 1
+            thumb = thumb or meta.thumb
+            image = image or meta.image
+            if bio_source == "discogs" and meta.bio:
+                bio, bio_from = meta.bio, "discogs"
+
+    if bio_source == "lastfm":
+        consulted += 1
+        try:
+            text = sources.lastfm.artist_bio(
+                mbid=artist.get("mb_id"), name=artist["name"],
+            )
+        except Exception:
+            log.exception("lastfm bio fetch failed for %s", artist["name"])
+            text = None
+        # None can mean transport failure OR no bio; Last.fm pages without
+        # wiki text are common, so count it as answered either way — the
+        # next refresh window retries.
+        answered += 1
+        if text:
+            bio, bio_from = text, "lastfm"
+
+    if consulted and not answered:
+        log.warning(
+            "artist meta fetch got no answer from any source for %s; "
+            "leaving meta_synced_at unstamped for retry", artist["name"],
+        )
+        return
+
+    db.update_artist_meta(
+        artist["id"],
+        thumb=thumb,
+        image=image,
+        profile=bio,
+        bio_source=bio_from,
+    )
+
+
+def _warm_art_for_artist(db: Database, artist_id: int) -> None:
+    """Download the artist's images and every album cover into the
+    persistent art cache, so one sync leaves the whole library's artwork
+    stored locally — the UI never depends on a source URL staying alive.
+
+    Idempotent and incremental: already-cached images and fresh negative
+    markers are skipped on disk, so after the first pass only new albums
+    cost a download. MB-only albums without a source thumb are tried
+    against the Cover Art Archive (the same URL the album-art route
+    serves); its misses are negative-cached so they aren't re-probed every
+    sync. Gated by SEEKR_ART_CACHE; never raises past the caller's guard.
+    """
+    if not settings.resolve_typed(db, "SEEKR_ART_CACHE"):
+        return
+    artist = db.get_artist(artist_id)
+    if not artist:
+        return
+    urls: list[Optional[str]] = [artist.get("thumb"), artist.get("image")]
+    for album in db.get_albums_for_artist(artist_id):
+        url = album.get("thumb")
+        if not url and album.get("mb_release_group_id"):
+            url = art_cache.caa_release_group_url(album["mb_release_group_id"])
+        urls.append(url)
+    fetched = art_cache.cache_for(db).warm(urls)
+    if fetched:
+        log.info("art cache: stored %d new image(s) for %s",
+                 fetched, artist["name"])
+
+
 def sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -515,6 +646,12 @@ def sync_artist(
         raise ValueError(f"artist {artist_id} not found")
 
     report = SyncReport(artist_name=artist["name"])
+
+    # ----- Presentation metadata (images, bio) -----
+    # Staleness-gated and best-effort: its failures log inside and never
+    # reach report.errors, so metadata trouble can't block the synced_at
+    # stamp or fail an add's initial sync.
+    _fetch_artist_meta(sources, db, artist)
 
     # ----- Discogs -----
     # Guard: artists anchored on MB or Deezer may not have a Discogs
@@ -581,6 +718,15 @@ def sync_artist(
         # of --skip-synced-within will pick this artist up.
         if db.artist_needs_track_sync(artist_id):
             fully_complete = False
+
+    # ----- Artwork cache warming -----
+    # After the album upserts so new covers are included. Best-effort like
+    # the meta fetch: a warming failure must never block the synced_at
+    # stamp (the cache retries organically on the next sync / page view).
+    try:
+        _warm_art_for_artist(db, artist_id)
+    except Exception:
+        log.exception("art cache warming failed for %s", artist["name"])
 
     if fully_complete and not report.errors:
         db.update_artist_synced_at(artist_id)

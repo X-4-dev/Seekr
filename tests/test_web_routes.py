@@ -243,15 +243,183 @@ class UiGetPageTest(_RouteFixture):
         }])
         detail = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
         self.assertEqual(detail.status_code, 200)
-        # Detail page is image-free too: neither the hero nor the album rows
-        # fetch cover art from the sources.
-        self.assertNotIn("<img", detail.text)
+        # Unlike the library index, the detail page renders artwork — via
+        # the local art-cache endpoints, never a direct source-CDN link.
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.assertIn(f"/ui/art/artist/{aid}/image", detail.text)
+        self.assertIn(f"/ui/art/album/{album_id}", detail.text)
         self.assertNotIn("cdn.example", detail.text)
         r = self.client.get(
             f"/ui/artists/{aid}/albums?sort=title&dir=desc&owned=missing",
             headers=_HEADERS,
         )
         self.assertEqual(r.status_code, 200)
+
+    def test_album_cover_falls_back_to_cover_art_archive(self):
+        # An MB-only album has no source thumb; its row links the Cover Art
+        # Archive's deterministic front-cover URL instead. An album with
+        # neither renders the placeholder glyph and no <img> at all.
+        aid = self._artist("Coverless")
+        self.db.upsert_albums(aid, [
+            {
+                "title": "MB Only", "year": 2001, "thumb": None,
+                "release_type": "Album",
+                "source": "musicbrainz", "source_priority": 1,
+                "discogs_master_id": None,
+                "mb_release_group_id": "11111111-2222-3333-4444-555555555555",
+                "deezer_album_id": None,
+            },
+            {
+                "title": "Bare", "year": 2002, "thumb": None,
+                "release_type": "Album",
+                "source": "discogs", "source_priority": 0,
+                "discogs_master_id": 9,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            },
+        ])
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        mb_only_id = next(
+            a["id"] for a in self.db.get_albums_for_artist(aid)
+            if a["title"] == "MB Only"
+        )
+        self.assertIn(f"/ui/art/album/{mb_only_id}", r.text)
+        # Exactly one cover <img> — the bare album contributes none.
+        self.assertEqual(r.text.count('loading="lazy"'), 1)
+
+    def test_artist_detail_renders_bio_with_attribution(self):
+        aid = self._artist("Biographed", discogs_id=77)
+        self.db.update_artist_meta(
+            aid, profile="Formed in 1989.", bio_source="discogs",
+        )
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertIn("Formed in 1989.", r.text)
+        self.assertIn("https://www.discogs.com/artist/77", r.text)
+
+    def test_lastfm_bio_links_lastfm_page(self):
+        aid = self._artist("Wiki Artist", sid="2")
+        self.db.update_artist_meta(
+            aid, profile="From the wiki.", bio_source="lastfm",
+        )
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertIn("From the wiki.", r.text)
+        self.assertIn("https://www.last.fm/music/Wiki%20Artist", r.text)
+
+    def test_no_bio_no_disclosure(self):
+        aid = self._artist("Quiet", sid="3")
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertNotIn('class="bio"', r.text)
+
+
+class _StubArtCache:
+    """Stands in for art_cache.cache_for(db): records requested URLs and
+    serves a real on-disk JPEG so FileResponse has something to send."""
+
+    def __init__(self, root: Path):
+        self._root = root
+        self.fetched: list[str] = []
+
+    def fetch(self, url):
+        import art_cache as _ac
+        self.fetched.append(url)
+        if "missing" in url:
+            return None
+        path = self._root / "stub.jpg"
+        if not path.exists():
+            path.write_bytes(b"\xff\xd8stub")
+        return _ac.CachedArt(path=path, media_type="image/jpeg")
+
+
+class ArtRouteTest(_RouteFixture):
+    """The /ui/art endpoints: cache-backed serving, URL resolution from DB
+    rows only (artist image preference, album CAA fallback), the disabled-
+    cache redirect, and the 404 cases."""
+
+    def setUp(self):
+        super().setUp()
+        self.art = _StubArtCache(Path(self._tmp.name))
+        self._art_patch = patch("art_cache.cache_for", return_value=self.art)
+        self._art_patch.start()
+
+    def tearDown(self):
+        self._art_patch.stop()
+        super().tearDown()
+
+    def test_serves_cached_album_art(self):
+        aid = self._artist("A")
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": "http://cdn.example/alb.jpg",
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        r = self.client.get(f"/ui/art/album/{album_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["content-type"], "image/jpeg")
+        self.assertEqual(r.content, b"\xff\xd8stub")
+        self.assertIn("max-age=604800", r.headers.get("cache-control", ""))
+        self.assertEqual(self.art.fetched, ["http://cdn.example/alb.jpg"])
+
+    def test_album_art_resolves_caa_for_mb_only(self):
+        aid = self._artist("A")
+        self.db.upsert_albums(aid, [{
+            "title": "MB Only", "year": 2001, "thumb": None,
+            "release_type": "Album", "source": "musicbrainz",
+            "source_priority": 1, "discogs_master_id": None,
+            "mb_release_group_id": "rg-uuid", "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        r = self.client.get(f"/ui/art/album/{album_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.art.fetched, [
+            "https://coverartarchive.org/release-group/rg-uuid/front-250",
+        ])
+
+    def test_artist_art_kind_preference_and_fallback(self):
+        aid = self._artist(
+            "Pictured", thumb="http://cdn.example/small.jpg",
+        )
+        self.db.update_artist_meta(aid, image="http://cdn.example/big.jpg")
+        self.client.get(f"/ui/art/artist/{aid}/image", headers=_HEADERS)
+        self.client.get(f"/ui/art/artist/{aid}/thumb", headers=_HEADERS)
+        self.assertEqual(self.art.fetched, [
+            "http://cdn.example/big.jpg",   # image prefers the full size
+            "http://cdn.example/small.jpg",  # thumb prefers the small one
+        ])
+        # An artist with only a thumb still answers the image kind.
+        aid2 = self._artist("ThumbOnly", sid="2", thumb="http://cdn.example/t.jpg")
+        self.client.get(f"/ui/art/artist/{aid2}/image", headers=_HEADERS)
+        self.assertEqual(self.art.fetched[-1], "http://cdn.example/t.jpg")
+
+    def test_404s(self):
+        aid = self._artist("NoArt")  # no thumb, no image
+        cases = (
+            f"/ui/art/artist/{aid}/image",   # artist without any art
+            f"/ui/art/artist/{aid}/poster",  # bad kind
+            "/ui/art/artist/999/image",      # unknown artist
+            "/ui/art/album/999",             # unknown album
+        )
+        for path in cases:
+            with self.subTest(path=path):
+                r = self.client.get(path, headers=_HEADERS)
+                self.assertEqual(r.status_code, 404)
+
+    def test_fetch_failure_is_404(self):
+        aid = self._artist("Dead", thumb="http://cdn.example/missing.jpg")
+        r = self.client.get(f"/ui/art/artist/{aid}/thumb", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+    def test_disabled_cache_redirects_to_source(self):
+        aid = self._artist("Hotlink", thumb="http://cdn.example/t.jpg")
+        self.db.set_setting("config.SEEKR_ART_CACHE", "0")
+        r = self.client.get(
+            f"/ui/art/artist/{aid}/thumb", headers=_HEADERS,
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 307)
+        self.assertEqual(r.headers["location"], "http://cdn.example/t.jpg")
+        self.assertEqual(self.art.fetched, [])  # cache never consulted
 
     def test_artist_detail_unknown_redirects(self):
         r = self.client.get("/ui/artists/999", headers=_HEADERS, follow_redirects=False)

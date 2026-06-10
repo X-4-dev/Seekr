@@ -559,6 +559,38 @@ class Database:
                 (_now(), artist_id),
             )
 
+    def update_artist_meta(
+        self,
+        artist_id: int,
+        *,
+        thumb: Optional[str] = None,
+        image: Optional[str] = None,
+        profile: Optional[str] = None,
+        bio_source: Optional[str] = None,
+    ) -> None:
+        """Store fetched presentation metadata and stamp meta_synced_at.
+
+        None fields keep their stored value (a source that supplied nothing
+        must not blank out what another source filled earlier), so callers
+        pass only what they actually fetched. meta_synced_at is stamped
+        unconditionally — the staleness gate keys on "we looked", not "we
+        found something", so artists with no metadata anywhere aren't
+        re-probed on every sync.
+        """
+        with self._tx() as conn:
+            conn.execute(
+                """
+                UPDATE artists SET
+                    thumb       = COALESCE(?, thumb),
+                    image       = COALESCE(?, image),
+                    profile     = COALESCE(?, profile),
+                    bio_source  = COALESCE(?, bio_source),
+                    meta_synced_at = ?
+                WHERE id = ?
+                """,
+                (thumb, image, profile, bio_source, _now(), artist_id),
+            )
+
     def set_monitor_mode(self, artist_id: int, monitor_mode: str) -> bool:
         """Set an artist's monitor_mode and backfill albums.monitored.
 

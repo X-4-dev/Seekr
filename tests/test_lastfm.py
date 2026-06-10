@@ -318,5 +318,58 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertFalse(summary["resync_existing"])
 
 
+class ArtistBioTest(unittest.TestCase):
+    _CONTENT = (
+        "Slowdive are an English rock band.\n\nFormed in 1989. "
+        '<a href="https://www.last.fm/music/Slowdive">Read more on Last.fm</a>. '
+        "User-contributed text is available under the Creative Commons "
+        "By-SA License; additional terms may apply."
+    )
+
+    def _client(self) -> LastfmClient:
+        return LastfmClient("key", "ua")
+
+    def _bio(self, payload, **kw):
+        c = self._client()
+        with patch.object(c, "get_json", return_value=payload) as get:
+            out = c.artist_bio(**kw)
+        self.params = get.call_args.kwargs.get("params") or get.call_args.args[1]
+        return out
+
+    def test_strips_read_more_and_license_boilerplate(self):
+        out = self._bio(
+            {"artist": {"bio": {"content": self._CONTENT}}},
+            name="Slowdive",
+        )
+        self.assertEqual(
+            out, "Slowdive are an English rock band.\n\nFormed in 1989.",
+        )
+
+    def test_html_tags_stripped_and_entities_unescaped(self):
+        out = self._bio(
+            {"artist": {"bio": {"content": "<strong>Loud &amp; quiet</strong>"}}},
+            name="X",
+        )
+        self.assertEqual(out, "Loud & quiet")
+
+    def test_mbid_preferred_over_name(self):
+        self._bio({"artist": {"bio": {"content": "x"}}},
+                  mbid="abc-123", name="Slowdive")
+        self.assertEqual(self.params.get("mbid"), "abc-123")
+        self.assertNotIn("artist", self.params)
+
+    def test_name_used_without_mbid(self):
+        self._bio({"artist": {"bio": {"content": "x"}}}, name="Slowdive")
+        self.assertEqual(self.params.get("artist"), "Slowdive")
+
+    def test_none_without_identifiers(self):
+        c = self._client()
+        self.assertIsNone(c.artist_bio())
+
+    def test_none_on_empty_bio_or_failure(self):
+        self.assertIsNone(self._bio({"artist": {"bio": {"content": ""}}}, name="X"))
+        self.assertIsNone(self._bio(None, name="X"))
+
+
 if __name__ == "__main__":
     unittest.main()

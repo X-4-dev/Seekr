@@ -12,14 +12,38 @@ override in db.upsert_albums.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Iterator, Optional
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
+from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
 
 log = logging.getLogger(__name__)
 
 API_BASE = "https://api.discogs.com"
 SOURCE_NAME = "discogs"
+
+# --- Discogs profile markup ------------------------------------------------
+#
+# Artist profiles come back in Discogs's own bracket markup. We store plain
+# text, so the cleaner unwraps what has a readable form and drops the rest:
+#   [a=Name] / [l=Label] / [m=...] / [r=...]  -> Name (the = value)
+#   [a123] / [l123] / [m123] / [r123]         -> dropped (opaque numeric ref)
+#   [url=https://x]text[/url] / [url]x[/url]  -> text / x
+#   [b]..[/b], [i]..[/i], [u]..[/u]           -> inner text
+_URL_TAG = re.compile(r"\[url(?:=[^\]]*)?\](.*?)\[/url\]", re.I | re.S)
+_NAME_REF = re.compile(r"\[[alrm]=([^\]]+)\]", re.I)
+_ID_REF = re.compile(r"\[[alrm]\d+\]", re.I)
+_FMT_TAG = re.compile(r"\[/?[biu]\]", re.I)
+_EXCESS_BLANK = re.compile(r"\n{3,}")
+
+
+def clean_profile_markup(text: str) -> str:
+    """Discogs bracket markup -> plain text (see pattern table above)."""
+    text = _URL_TAG.sub(r"\1", text)
+    text = _NAME_REF.sub(r"\1", text)
+    text = _ID_REF.sub("", text)
+    text = _FMT_TAG.sub("", text)
+    return _EXCESS_BLANK.sub("\n\n", text).strip()
 
 
 class DiscogsError(RuntimeError):
@@ -110,6 +134,29 @@ class DiscogsClient(BaseClient):
                 "thumb": r.get("thumb"),
             })
         return results
+
+    def get_artist_meta(self, artist_id: int) -> Optional[RemoteArtistMeta]:
+        """Fetch an artist's images and profile text from /artists/{id}.
+
+        The primary image is preferred (`uri` full-size, `uri150` thumb);
+        profiles are cleaned of Discogs bracket markup so the DB stores
+        plain text. Returns None on transport failure so callers can tell
+        'no data' from 'request failed'."""
+        data = self.get(f"/artists/{artist_id}")
+        if not data:
+            return None
+
+        images = data.get("images") or []
+        primary = next(
+            (i for i in images if i.get("type") == "primary"), None,
+        ) or (images[0] if images else None)
+
+        profile = (data.get("profile") or "").strip()
+        return RemoteArtistMeta(
+            thumb=(primary or {}).get("uri150"),
+            image=(primary or {}).get("uri"),
+            bio=clean_profile_markup(profile) or None,
+        )
 
     # ------------------------------------------------------------------
     # Release listing

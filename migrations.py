@@ -337,6 +337,32 @@ def _m005_artists_name_index(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 006: artist presentation metadata
+#
+# Columns backing the artwork/bio display work. `thumb` and `profile` have
+# existed since m001 (thumb = small image URL, profile = bio text — long
+# unpopulated, now written by the sync meta fetch). New here:
+#   - image: full-size artist image URL for the detail-page hero; `thumb`
+#     keeps the small one for list-scale rendering.
+#   - bio_source: which source `profile` came from ('discogs'/'lastfm'),
+#     for the attribution link the bio renders with.
+#   - meta_synced_at: when images/bio were last refreshed. Sync re-fetches
+#     metadata only when this is older than SEEKR_META_REFRESH_DAYS, so the
+#     per-artist meta calls don't tax every discography sync.
+# ---------------------------------------------------------------------------
+
+
+def _m006_artist_meta(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        ALTER TABLE artists ADD COLUMN image TEXT;
+        ALTER TABLE artists ADD COLUMN bio_source TEXT;
+        ALTER TABLE artists ADD COLUMN meta_synced_at TEXT;
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -351,6 +377,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("003_settings", _m003_settings, False),
     ("004_genres", _m004_genres, False),
     ("005_artists_name_index", _m005_artists_name_index, False),
+    ("006_artist_meta", _m006_artist_meta, False),
 ]
 
 

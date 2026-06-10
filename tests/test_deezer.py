@@ -203,5 +203,29 @@ class FetchTracksTest(unittest.TestCase):
             self.assertIsNone(client.fetch_tracks(1))
 
 
+class GetArtistMetaTest(unittest.TestCase):
+    def _meta(self, payload):
+        client = _make_client()
+        with patch.object(client, "get", return_value=payload):
+            return client.get_artist_meta(27)
+
+    def test_picks_medium_and_xl(self):
+        meta = self._meta({
+            "picture": "p.jpg", "picture_medium": "m.jpg",
+            "picture_big": "b.jpg", "picture_xl": "xl.jpg",
+        })
+        self.assertEqual(meta.thumb, "m.jpg")
+        self.assertEqual(meta.image, "xl.jpg")
+        self.assertIsNone(meta.bio)  # Deezer never carries a bio
+
+    def test_falls_back_to_smaller_sizes(self):
+        meta = self._meta({"picture": "p.jpg", "picture_big": "b.jpg"})
+        self.assertEqual(meta.thumb, "p.jpg")
+        self.assertEqual(meta.image, "b.jpg")
+
+    def test_none_on_transport_failure(self):
+        self.assertIsNone(self._meta(None))
+
+
 if __name__ == "__main__":
     unittest.main()

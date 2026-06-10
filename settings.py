@@ -197,6 +197,45 @@ SECTIONS = (
         ),
     },
     {
+        "title": "Artist metadata",
+        "vars": (
+            Setting(
+                "SEEKR_BIO_SOURCE", KIND_PLAIN, "discogs",
+                "Where artist biographies come from: Discogs profiles ride "
+                "along free with the image fetch; Last.fm wiki text reads "
+                "better but adds one call per artist. 'off' disables bios.",
+                editable=True,
+                value_type="enum", choices=("discogs", "lastfm", "off"),
+                default="discogs",
+            ),
+            Setting(
+                "SEEKR_META_REFRESH_DAYS", KIND_PLAIN, "30",
+                "How often sync refreshes artist images and bios. Higher "
+                "values spare the rate budget; metadata this static rarely "
+                "needs more.",
+                editable=True,
+                value_type="int", min_value=1,
+                default="30",
+            ),
+            Setting(
+                "SEEKR_ART_CACHE", KIND_PLAIN, "on",
+                "Store every image in a persistent local cache (sync "
+                "downloads them; the UI serves from disk), so artwork "
+                "survives dead source URLs. Off serves redirects to the "
+                "source CDNs instead.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
+                "SEEKR_ART_CACHE_DIR", KIND_PLAIN,
+                "art-cache/ next to the database",
+                "Directory the image cache lives in. The default sits "
+                "beside the SQLite DB, inside the Docker /data volume.",
+            ),
+        ),
+    },
+    {
         "title": "Outbound proxy",
         "vars": (
             Setting(

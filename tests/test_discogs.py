@@ -28,6 +28,7 @@ from sources.discogs import (
     _parse_position,
     _parse_tracklist,
     _vinyl_side_to_medium,
+    clean_profile_markup,
 )
 
 
@@ -282,6 +283,78 @@ class SearchArtistsTest(unittest.TestCase):
 
     def test_empty_on_none(self):
         self.assertEqual(self._search(None), [])
+
+
+class CleanProfileMarkupTest(unittest.TestCase):
+    def test_name_refs_unwrap(self):
+        self.assertEqual(
+            clean_profile_markup("Founded by [a=Jane Doe] on [l=Warp]."),
+            "Founded by Jane Doe on Warp.",
+        )
+
+    def test_numeric_refs_dropped(self):
+        self.assertEqual(
+            clean_profile_markup("See [a123456] and [l98765]."),
+            "See  and .",
+        )
+
+    def test_url_tags_keep_display_text(self):
+        self.assertEqual(
+            clean_profile_markup("[url=https://example.com]their site[/url]"),
+            "their site",
+        )
+        self.assertEqual(
+            clean_profile_markup("[url]https://example.com[/url]"),
+            "https://example.com",
+        )
+
+    def test_format_tags_stripped(self):
+        self.assertEqual(
+            clean_profile_markup("[b]Bold[/b] and [i]italic[/i]"),
+            "Bold and italic",
+        )
+
+    def test_excess_blank_lines_collapsed(self):
+        self.assertEqual(
+            clean_profile_markup("para one\n\n\n\npara two"),
+            "para one\n\npara two",
+        )
+
+
+class GetArtistMetaTest(unittest.TestCase):
+    def _meta(self, payload):
+        client = _make_client()
+        with patch.object(client, "get", return_value=payload):
+            return client.get_artist_meta(1)
+
+    def test_prefers_primary_image(self):
+        meta = self._meta({
+            "profile": "Bio of [a=Someone].",
+            "images": [
+                {"type": "secondary", "uri": "s.jpg", "uri150": "s150.jpg"},
+                {"type": "primary", "uri": "p.jpg", "uri150": "p150.jpg"},
+            ],
+        })
+        self.assertEqual(meta.image, "p.jpg")
+        self.assertEqual(meta.thumb, "p150.jpg")
+        self.assertEqual(meta.bio, "Bio of Someone.")
+
+    def test_falls_back_to_first_image(self):
+        meta = self._meta({
+            "profile": "",
+            "images": [{"type": "secondary", "uri": "s.jpg", "uri150": "s150.jpg"}],
+        })
+        self.assertEqual(meta.image, "s.jpg")
+        self.assertIsNone(meta.bio)  # empty profile -> None, not ""
+
+    def test_no_images_no_profile(self):
+        meta = self._meta({"profile": "", "images": []})
+        self.assertIsNone(meta.thumb)
+        self.assertIsNone(meta.image)
+        self.assertIsNone(meta.bio)
+
+    def test_none_on_transport_failure(self):
+        self.assertIsNone(self._meta(None))
 
 
 if __name__ == "__main__":

@@ -14,12 +14,26 @@ Mirrors Lidarr's Last.fm "Tag" import list: a single call to
 
 from __future__ import annotations
 
+import html
 import logging
+import re
 from typing import Optional
 
 from . import BaseClient, RateLimiter
 
 log = logging.getLogger(__name__)
+
+# artist.getInfo bios arrive as HTML fragments that end with a "Read more on
+# Last.fm" anchor followed by CC-BY-SA license boilerplate. Cut at the
+# anchor, then strip the remaining tags — what's left is the prose.
+_READ_MORE_RE = re.compile(r'<a href="https://www\.last\.fm/music/.*$', re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _bio_to_text(raw: str) -> str:
+    text = _READ_MORE_RE.sub("", raw)
+    text = _HTML_TAG_RE.sub("", text)
+    return html.unescape(text).strip()
 
 API_BASE = "https://ws.audioscrobbler.com/2.0/"
 SOURCE_NAME = "lastfm"
@@ -70,6 +84,37 @@ class LastfmClient(BaseClient):
         """The importer needs an API key. With the bundled fallback this is
         always true, but callers can still gate on it defensively."""
         return bool(self._api_key)
+
+    def artist_bio(
+        self, *, mbid: Optional[str] = None, name: Optional[str] = None,
+    ) -> Optional[str]:
+        """Fetch an artist's biography via artist.getInfo, as plain text.
+
+        Looks up by MusicBrainz id when available (unambiguous), else by
+        name. Returns None on transport failure, unknown artist, or an
+        empty bio — Last.fm autogenerates pages for anything ever
+        scrobbled, so empty bios are common. Attribution: the wiki text is
+        CC-BY-SA; the caller's rendering links back to the artist's
+        Last.fm page (built from the artist name) per the API terms.
+        """
+        params = {
+            "method": "artist.getinfo",
+            "api_key": self._api_key,
+            "format": "json",
+        }
+        if mbid:
+            params["mbid"] = mbid
+        elif name and name.strip():
+            params["artist"] = name.strip()
+        else:
+            return None
+
+        data = self.get_json(API_BASE, params=params)
+        if not data:
+            return None
+        bio = ((data.get("artist") or {}).get("bio") or {})
+        raw = bio.get("content") or bio.get("summary") or ""
+        return _bio_to_text(raw) or None
 
     def top_artists_for_tag(self, tag: str, limit: int = 25) -> list[dict]:
         """Return the top artists for a Last.fm tag.
