@@ -996,6 +996,20 @@ class UpdateArtistMetaTest(_DBFixture):
         self.assertEqual(a["profile"], "bio")
         self.assertIsNotNone(a["meta_synced_at"])
 
+    def test_touch_synced_false_keeps_stamp(self):
+        aid = self._seed()
+        self.db.update_artist_meta(aid, profile="first")
+        stamp = self.db.get_artist(aid)["meta_synced_at"]
+        # A bio-only update (SEEKR_BIO_SOURCE switch) replaces the text but
+        # must not move the refresh window.
+        self.db.update_artist_meta(
+            aid, profile="second", bio_source="lastfm", touch_synced=False,
+        )
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["profile"], "second")
+        self.assertEqual(a["bio_source"], "lastfm")
+        self.assertEqual(a["meta_synced_at"], stamp)
+
 
 class PingTest(_DBFixture):
     def test_ping_does_not_raise(self):

@@ -147,8 +147,10 @@ class _FakeDeezer:
 class _FakeLastfm:
     def __init__(self, bio=None):
         self._bio = bio
+        self.calls: list[dict] = []
 
     def artist_bio(self, *, mbid=None, name=None):
+        self.calls.append({"mbid": mbid, "name": name})
         return self._bio
 
 
@@ -727,7 +729,9 @@ class FetchArtistMetaTest(_SyncDBFixture):
 
     def test_fresh_meta_skips_fetch_entirely(self):
         aid = self._add()
-        self.db.update_artist_meta(aid, profile="existing")  # stamps now
+        # Stamps now, with the bio attributed to the configured (default)
+        # source so no bio-source switch is pending.
+        self.db.update_artist_meta(aid, profile="existing", bio_source="discogs")
 
         class _Boom:
             def get_artist_meta(self, _):
@@ -736,6 +740,59 @@ class FetchArtistMetaTest(_SyncDBFixture):
         reg = _FakeRegistry(discogs=_Boom())
         sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
         self.assertEqual(self.db.get_artist(aid)["profile"], "existing")
+
+    def test_bio_source_switch_bypasses_freshness(self):
+        # The user flips SEEKR_BIO_SOURCE after a full sync: the bio must
+        # re-fetch on the next sync — images stay gated, and the stamp must
+        # not move (a bio-only pass re-stamping would push the image
+        # refresh out forever for artists the new source has no bio for).
+        aid = self._add(deezer_id=20)
+        self.db.update_artist_meta(
+            aid, profile="discogs bio", bio_source="discogs",
+        )
+        stamp = self.db.get_artist(aid)["meta_synced_at"]
+        self.db.set_setting("config.SEEKR_BIO_SOURCE", "lastfm")
+
+        class _Boom:
+            def get_artist_meta(self, _):
+                raise AssertionError("images must stay gated on a bio-only pass")
+
+        lastfm = _FakeLastfm(bio="lastfm bio")
+        reg = _FakeRegistry(discogs=_Boom(), deezer=_Boom(), lastfm=lastfm)
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        a = self.db.get_artist(aid)
+        self.assertEqual(a["profile"], "lastfm bio")
+        self.assertEqual(a["bio_source"], "lastfm")
+        self.assertEqual(a["meta_synced_at"], stamp)  # unchanged
+        self.assertEqual(len(lastfm.calls), 1)
+
+    def test_bio_off_does_not_trigger_pending_refetch(self):
+        # 'off' never counts as a pending switch — fresh artists with a
+        # stored bio are left entirely alone.
+        aid = self._add()
+        self.db.update_artist_meta(
+            aid, profile="discogs bio", bio_source="discogs",
+        )
+        self.db.set_setting("config.SEEKR_BIO_SOURCE", "off")
+
+        class _Boom:
+            def get_artist_meta(self, _):
+                raise AssertionError("must not be called while fresh")
+
+        reg = _FakeRegistry(discogs=_Boom())
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        self.assertEqual(self.db.get_artist(aid)["profile"], "discogs bio")
+
+    def test_lastfm_name_lookup_strips_disambiguation(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="11", name="Dubstar (2)",
+            discogs_id=11,
+        )
+        self.db.set_setting("config.SEEKR_BIO_SOURCE", "lastfm")
+        lastfm = _FakeLastfm(bio="a bio")
+        reg = _FakeRegistry(lastfm=lastfm)
+        sync._fetch_artist_meta(reg, self.db, self.db.get_artist(aid))
+        self.assertEqual(lastfm.calls, [{"mbid": None, "name": "Dubstar"}])
 
     def test_all_sources_failing_leaves_unstamped(self):
         aid = self._add()

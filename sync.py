@@ -508,7 +508,13 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
     Discogs fills image gaps and provides the bio when SEEKR_BIO_SOURCE is
     'discogs' (the default — the profile rides along free with the image
     call); 'lastfm' swaps in the wiki bio at one extra call. Refresh is
-    gated on meta_synced_at being older than SEEKR_META_REFRESH_DAYS.
+    gated on meta_synced_at being older than SEEKR_META_REFRESH_DAYS —
+    except for a bio-source switch: when the stored bio didn't come from
+    the configured source, the bio alone is re-fetched immediately (images
+    stay gated), so flipping SEEKR_BIO_SOURCE takes effect on the next
+    sync instead of waiting out the window. A bio-only pass deliberately
+    does NOT move meta_synced_at: re-stamping would keep pushing the image
+    refresh out forever for artists the configured source has no bio for.
 
     Failures only log — metadata is presentation-only and must never block
     or fail a discography sync. If every consulted source failed at the
@@ -518,15 +524,20 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
     every sync.
     """
     refresh_days = settings.resolve_typed(db, "SEEKR_META_REFRESH_DAYS") or 30
-    if _meta_is_fresh(artist, refresh_days):
-        return
     bio_source = settings.resolve_typed(db, "SEEKR_BIO_SOURCE") or "discogs"
+
+    fresh = _meta_is_fresh(artist, refresh_days)
+    bio_pending = bio_source != "off" and artist.get("bio_source") != bio_source
+    if fresh and not bio_pending:
+        return
+    need_images = not fresh
+    need_bio = bio_source != "off"
 
     thumb = image = bio = bio_from = None
     answered = 0  # sources that responded (even with nothing)
     consulted = 0
 
-    if artist.get("deezer_id"):
+    if need_images and artist.get("deezer_id"):
         consulted += 1
         try:
             meta = sources.deezer.get_artist_meta(artist["deezer_id"])
@@ -540,7 +551,8 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
     # Discogs is worth a call when it's the bio source, or when Deezer left
     # image gaps to fill.
     if artist.get("discogs_id") and (
-        bio_source == "discogs" or not (thumb and image)
+        (need_bio and bio_source == "discogs")
+        or (need_images and not (thumb and image))
     ):
         consulted += 1
         try:
@@ -550,16 +562,23 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
             meta = None
         if meta is not None:
             answered += 1
-            thumb = thumb or meta.thumb
-            image = image or meta.image
-            if bio_source == "discogs" and meta.bio:
+            if need_images:
+                # Bio-only passes leave images alone — a Discogs picture
+                # must not displace a fresher Deezer one out of turn.
+                thumb = thumb or meta.thumb
+                image = image or meta.image
+            if need_bio and bio_source == "discogs" and meta.bio:
                 bio, bio_from = meta.bio, "discogs"
 
-    if bio_source == "lastfm":
+    if need_bio and bio_source == "lastfm":
         consulted += 1
         try:
             text = sources.lastfm.artist_bio(
-                mbid=artist.get("mb_id"), name=artist["name"],
+                mbid=artist.get("mb_id"),
+                # The stored name keeps the Discogs "(2)" disambiguation
+                # suffix, which Last.fm doesn't know — strip it for the
+                # name-based lookup (mirrors the cross-ref resolution).
+                name=strip_disambiguation(artist["name"]),
             )
         except Exception:
             log.exception("lastfm bio fetch failed for %s", artist["name"])
@@ -584,6 +603,7 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
         image=image,
         profile=bio,
         bio_source=bio_from,
+        touch_synced=need_images,
     )
 
 

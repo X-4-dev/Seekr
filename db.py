@@ -567,15 +567,18 @@ class Database:
         image: Optional[str] = None,
         profile: Optional[str] = None,
         bio_source: Optional[str] = None,
+        touch_synced: bool = True,
     ) -> None:
         """Store fetched presentation metadata and stamp meta_synced_at.
 
         None fields keep their stored value (a source that supplied nothing
         must not blank out what another source filled earlier), so callers
-        pass only what they actually fetched. meta_synced_at is stamped
-        unconditionally — the staleness gate keys on "we looked", not "we
+        pass only what they actually fetched. meta_synced_at is stamped on
+        a full refresh — the staleness gate keys on "we looked", not "we
         found something", so artists with no metadata anywhere aren't
-        re-probed on every sync.
+        re-probed on every sync. ``touch_synced=False`` keeps the existing
+        stamp: bio-only updates (a SEEKR_BIO_SOURCE switch) must not push
+        the image-refresh window out.
         """
         with self._tx() as conn:
             conn.execute(
@@ -585,10 +588,11 @@ class Database:
                     image       = COALESCE(?, image),
                     profile     = COALESCE(?, profile),
                     bio_source  = COALESCE(?, bio_source),
-                    meta_synced_at = ?
+                    meta_synced_at = COALESCE(?, meta_synced_at)
                 WHERE id = ?
                 """,
-                (thumb, image, profile, bio_source, _now(), artist_id),
+                (thumb, image, profile, bio_source,
+                 _now() if touch_synced else None, artist_id),
             )
 
     def set_monitor_mode(self, artist_id: int, monitor_mode: str) -> bool:
