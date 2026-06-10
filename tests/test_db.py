@@ -866,6 +866,29 @@ class GenreAggregationTest(_DBFixture):
                     for g in self.db.get_genres_for_album(ids[0])}["Metal"]
         self.assertEqual(self.db.get_artists(genre_ids=[metal_id]), [])
 
+    def test_genre_params_react_to_set_setting_without_restart(self):
+        # The formula knobs are resolved at query time from the settings
+        # table; a UI edit (set_setting) must change the aggregation on the
+        # very next query — no restart, no fresh Database instance. Raising
+        # the share floor above Trip-Hop's 80% drops it from the tags.
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_artist(self.aid)],
+            ["Trip-Hop"],
+        )
+        self.db.get_all_genres()  # prime both caches
+        self.db.set_setting("config.SEEKR_GENRE_MIN_SHARE", "0.9")
+        self.assertEqual(self.db.get_genres_for_artist(self.aid), [])
+        self.assertEqual(self.db.get_all_genres(), [])
+        # And delete_setting reverts it, again live.
+        self.db.delete_setting("config.SEEKR_GENRE_MIN_SHARE")
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_artist(self.aid)],
+            ["Trip-Hop"],
+        )
+        self.assertEqual(
+            [g["name"] for g in self.db.get_all_genres()], ["Trip-Hop"],
+        )
+
 
 class SettingsTest(_DBFixture):
     """The m003 generic key/value settings store."""

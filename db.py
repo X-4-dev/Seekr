@@ -15,7 +15,6 @@ instead of relying on busy_timeout retries.
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -23,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Iterator, Optional
 
 import migrations
+import settings as settings_catalog
 from matching import normalize_genre, normalize_title
 
 log = logging.getLogger(__name__)
@@ -45,26 +45,28 @@ _write_lock = threading.Lock()
 # concept album doesn't graft an alien genre onto an artist's profile.
 #
 # Rule ("hybrid share"): a genre qualifies for an artist when it appears on at
-# least GENRE_MIN_SHARE of that artist's genre-tagged albums. Artists with only
-# GENRE_MIN_ALBUMS_FOR_AGG or fewer tagged albums keep every genre — too little
-# data to aggregate, and a small owned catalog shouldn't be blanked out. Of the
-# genres that qualify, only the GENRE_MAX_PER_ARTIST most popular (by how many of
-# the artist's albums carry each) are kept, so a sprawling tag set still shows a
-# tidy, representative handful. The same predicate drives the displayed tags, the
-# genre filter, and the per-genre artist counts, so all three stay consistent
-# (click a genre and you get exactly the artists whose shown tags include it).
-GENRE_MIN_SHARE = float(os.environ.get("SEEKR_GENRE_MIN_SHARE", "0.30"))
-GENRE_MIN_ALBUMS_FOR_AGG = int(os.environ.get("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "2"))
-GENRE_MAX_PER_ARTIST = int(os.environ.get("SEEKR_GENRE_MAX_PER_ARTIST", "5"))
+# least SEEKR_GENRE_MIN_SHARE of that artist's genre-tagged albums. Artists with
+# only SEEKR_GENRE_MIN_ALBUMS_FOR_AGG or fewer tagged albums keep every genre —
+# too little data to aggregate, and a small owned catalog shouldn't be blanked
+# out. Of the genres that qualify, only the SEEKR_GENRE_MAX_PER_ARTIST most
+# popular (by how many of the artist's albums carry each) are kept, so a
+# sprawling tag set still shows a tidy, representative handful. The same
+# predicate drives the displayed tags, the genre filter, and the per-genre
+# artist counts, so all three stay consistent (click a genre and you get exactly
+# the artists whose shown tags include it).
+#
+# The three knobs are resolved at query time (DB override from the settings
+# page -> environment -> default) by Database._genre_formula_params, so a UI
+# edit takes effect on the next page load with no restart.
 
 # Derived (artist_id, genre_id) relation: the pairs that pass the rule above.
 # `hits` = how many of the artist's albums carry the genre; `total` = how many
 # of the artist's albums carry *any* genre (its tagged-album base). Genres that
 # clear the share rule are ranked by popularity (`hits` desc, name as a stable
-# tiebreak) and capped to the top GENRE_MAX_PER_ARTIST per artist. Three bound
-# params, in placeholder order: GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE,
-# GENRE_MAX_PER_ARTIST (see _genre_formula_params). album_genres only has rows
-# for owned/scanned albums, so this aggregates over a small slice of the catalog.
+# tiebreak) and capped to the top SEEKR_GENRE_MAX_PER_ARTIST per artist. Three
+# bound params, in placeholder order: min-albums-for-agg, min-share,
+# max-per-artist (see _genre_formula_params). album_genres only has rows for
+# owned/scanned albums, so this aggregates over a small slice of the catalog.
 _ARTIST_GENRE_PAIRS_SQL = """
     SELECT artist_id, genre_id
     FROM (
@@ -92,11 +94,6 @@ _ARTIST_GENRE_PAIRS_SQL = """
     )
     WHERE rank <= ?
 """
-
-
-def _genre_formula_params() -> list:
-    """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order."""
-    return [GENRE_MIN_ALBUMS_FOR_AGG, GENRE_MIN_SHARE, GENRE_MAX_PER_ARTIST]
 
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
@@ -130,6 +127,11 @@ class Database:
         # table. None = stale/unset. Attribute swaps are atomic under the
         # GIL, so no lock: a racing reader at worst sees the previous list.
         self._genre_cache: Optional[list[dict]] = None
+        # Cached genre-formula params (same pattern). Resolved from the
+        # settings table / environment on first use; set_setting and
+        # delete_setting invalidate it (and _genre_cache, whose contents
+        # depend on these params) so a UI edit applies on the next query.
+        self._genre_params_cache: Optional[list] = None
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -171,6 +173,22 @@ class Database:
 
     def init(self) -> None:
         migrations.run(self._connect())
+
+    def _genre_formula_params(self) -> list:
+        """Bound params for ``_ARTIST_GENRE_PAIRS_SQL``, in placeholder order:
+        min-albums-for-agg, min-share, max-per-artist. Each knob resolves as
+        DB override -> environment -> default at query time (cached until a
+        settings write), so edits from the UI apply live."""
+        cached = self._genre_params_cache
+        if cached is not None:
+            return list(cached)
+        params = [
+            settings_catalog.resolve_typed(self, "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG"),
+            settings_catalog.resolve_typed(self, "SEEKR_GENRE_MIN_SHARE"),
+            settings_catalog.resolve_typed(self, "SEEKR_GENRE_MAX_PER_ARTIST"),
+        ]
+        self._genre_params_cache = params
+        return list(params)
 
     def ping(self) -> None:
         """Cheap reachability probe for health checks. Raises on failure."""
@@ -328,8 +346,8 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    @staticmethod
     def _artist_filter(
+        self,
         q: Optional[str],
         genre_ids: Optional[list[int]],
         letter: Optional[str],
@@ -386,7 +404,7 @@ class Database:
                 )
                 """
             )
-            params.extend(_genre_formula_params())
+            params.extend(self._genre_formula_params())
             params.extend(genre_ids)
 
         return where, params
@@ -446,8 +464,7 @@ class Database:
                 self._attach_genres(conn, artists)
             return artists
 
-    @staticmethod
-    def _attach_genres(conn: sqlite3.Connection, artists: list[dict]) -> None:
+    def _attach_genres(self, conn: sqlite3.Connection, artists: list[dict]) -> None:
         """Populate each artist dict's ``genres`` key with its aggregated
         genres ([{id, name}], name-sorted) in a single grouped query. Uses the
         share rule in ``_ARTIST_GENRE_PAIRS_SQL``, not the raw album union."""
@@ -466,7 +483,7 @@ class Database:
             WHERE ag.artist_id IN ({placeholders})
             ORDER BY g.name COLLATE NOCASE
             """,
-            [*_genre_formula_params(), *ids],
+            [*self._genre_formula_params(), *ids],
         ).fetchall()
         for r in rows:
             by_id[r["artist_id"]]["genres"].append({"id": r["id"], "name": r["name"]})
@@ -1068,7 +1085,7 @@ class Database:
                 GROUP BY g.id
                 ORDER BY g.name COLLATE NOCASE
                 """,
-                _genre_formula_params(),
+                self._genre_formula_params(),
             ).fetchall()
             result = [dict(r) for r in rows]
         self._genre_cache = result
@@ -1087,7 +1104,7 @@ class Database:
                 WHERE ag.artist_id = ?
                 ORDER BY g.name COLLATE NOCASE
                 """,
-                [*_genre_formula_params(), artist_id],
+                [*self._genre_formula_params(), artist_id],
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1129,10 +1146,20 @@ class Database:
                 """,
                 (key, value, _now()),
             )
+        self._invalidate_settings_caches()
 
     def delete_setting(self, key: str) -> None:
         with self._tx() as conn:
             conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+        self._invalidate_settings_caches()
+
+    def _invalidate_settings_caches(self) -> None:
+        """A settings write may have changed the genre-formula knobs, which
+        feed both the cached params and every cached aggregation built from
+        them — drop both unconditionally (writes are rare, recompute is
+        cheap) rather than pattern-matching on the key."""
+        self._genre_params_cache = None
+        self._genre_cache = None
 
     # ------------------------------------------------------------------
     # Tracks

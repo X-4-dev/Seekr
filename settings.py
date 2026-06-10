@@ -1,0 +1,505 @@
+"""settings.py - configuration catalog, resolution, and validation.
+
+Single source of truth for every variable seekr reads from the
+environment, plus the machinery that lets the non-sensitive ones be
+edited from the web UI and persisted in SQLite (the generic key/value
+`settings` table, namespaced as ``config.<ENV_NAME>``).
+
+Precedence for an editable key: DB override -> environment -> built-in
+default. A UI edit therefore always wins over `.env` — the page would
+lie otherwise — and deleting the DB row ("reset") reverts to env/default.
+
+Sensitive values (tokens, passwords, secrets, the proxy URL with embedded
+credentials) are never DB-backed and never editable: they stay exclusively
+in the environment and render masked, exactly as the read-only page did.
+
+Registry-bound settings (proxy lanes, rate-limit profile, source priority,
+user agents, HTTP timeouts) are structurally baked into the SourceRegistry
+at lifespan startup, so their edits apply on the next restart — the UI
+flags them by comparing current resolved values against a boot snapshot.
+The genre knobs and MAX_WORKERS are resolved at call time and apply live.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+from typing import Optional
+from urllib.parse import urlsplit
+
+# Variable kinds drive how a value is rendered. Secrets never leave the
+# server at all — the page shows only that they're set and how long they
+# are; URLs get any embedded password redacted before rendering.
+KIND_SECRET = "secret"
+KIND_URL = "url"
+KIND_PLAIN = "plain"
+
+# Hard ceiling on sync concurrency. sync.py re-exports this as
+# MAX_PARALLEL_ARTISTS; it lives here so the MAX_WORKERS validator and the
+# worker clamp share one bound without an import cycle.
+MAX_PARALLEL_ARTISTS = 64
+
+_DB_PREFIX = "config."
+
+_TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
+
+_SOURCES = ("discogs", "musicbrainz", "deezer")
+
+
+@dataclasses.dataclass(frozen=True)
+class Setting:
+    """One catalog entry. ``default`` is the concrete value resolution
+    falls back to (None = no fixed default, e.g. MAX_WORKERS tracks
+    PROXY_IP_COUNT at call time); ``default_label`` is the human label the
+    page shows for an unset value and may describe rather than equal it."""
+
+    name: str
+    kind: str
+    default_label: str
+    desc: str
+    editable: bool = False
+    sensitive: bool = False
+    restart_required: bool = False
+    value_type: str = "str"  # str | int | float | bool | enum | csv | url
+    choices: tuple[str, ...] = ()
+    min_value: Optional[float] = None
+    max_value: Optional[float] = None
+    exclusive_min: bool = False
+    default: Optional[str] = None
+
+
+# Catalog of every variable seekr reads from the environment, mirroring
+# env.example's grouping and prose. Hardcoded here rather than parsed from
+# env.example because the Docker image ships only server-side code — the
+# example file is host-side documentation and isn't in the image.
+SECTIONS = (
+    {
+        "title": "Required",
+        "required": True,
+        "vars": (
+            Setting(
+                "DISCOGS_TOKEN", KIND_SECRET, "",
+                "Discogs personal access token — the primary metadata source. "
+                "Get one at discogs.com/settings/developers.",
+                sensitive=True,
+            ),
+        ),
+    },
+    {
+        "title": "Optional sources",
+        "vars": (
+            Setting(
+                "MB_TOKEN", KIND_SECRET, "anonymous requests",
+                "MusicBrainz token. Works without one, but authenticated "
+                "requests are less likely to be rate-limited.",
+                sensitive=True,
+            ),
+            Setting(
+                "DEEZER_TOKEN", KIND_SECRET, "anonymous requests",
+                "Deezer token. Leave blank to use the API anonymously.",
+                sensitive=True,
+            ),
+            Setting(
+                "LASTFM_API_KEY", KIND_SECRET, "bundled public key",
+                "Last.fm API key for the tag importer. Set your own to use a "
+                "private key's rate budget instead of sharing the bundled one.",
+                sensitive=True,
+            ),
+        ),
+    },
+    {
+        "title": "Source behavior",
+        "vars": (
+            Setting(
+                "SOURCE_PRIORITY", KIND_PLAIN, "discogs,musicbrainz,deezer",
+                "Comma-separated source priority — lower index wins for both "
+                "album metadata and track lookups.",
+                editable=True, restart_required=True,
+                value_type="csv", choices=_SOURCES,
+                default="discogs,musicbrainz,deezer",
+            ),
+            Setting(
+                "USER_AGENT", KIND_PLAIN, "seekr/2.0 +https://github.com/seekr",
+                "User-Agent sent on Discogs and Deezer requests.",
+                editable=True, restart_required=True,
+                default="seekr/2.0 +https://github.com/seekr",
+            ),
+            Setting(
+                "MB_USER_AGENT", KIND_PLAIN,
+                "placeholder contact — override for production",
+                "User-Agent for MusicBrainz. Their TOS requires real contact "
+                "info (email or URL) so they can reach you if the client "
+                "misbehaves.",
+                editable=True, restart_required=True,
+                default="seekr/2.0 ( seekr@example.com )",
+            ),
+        ),
+    },
+    {
+        "title": "Security",
+        "vars": (
+            Setting(
+                "SEEKR_API_KEY", KIND_SECRET, "API-key auth disabled",
+                "Shared-secret API key; requests must send it as X-API-Key. "
+                "A valid web-UI login also authorises API calls for that "
+                "session.",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_UI_PASSWORD", KIND_SECRET, "web UI disabled",
+                "Web UI login password. Blank disables the browser UI "
+                "entirely (the JSON API is unaffected).",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_INSECURE_COOKIES", KIND_PLAIN, "off",
+                "Drop the Secure flag on the session cookie. Only for local "
+                "plain-HTTP testing — leave blank in any real deployment.",
+                sensitive=True,
+            ),
+            Setting(
+                "SEEKR_SESSION_SECRET", KIND_SECRET,
+                "auto-generated, persisted next to the DB",
+                "Cookie-signing secret for UI sessions. When blank, a random "
+                "secret is generated on first run and reused across restarts.",
+                sensitive=True,
+            ),
+        ),
+    },
+    {
+        "title": "Genre aggregation",
+        "vars": (
+            Setting(
+                "SEEKR_GENRE_MIN_SHARE", KIND_PLAIN, "0.30",
+                "Minimum fraction of an artist's genre-tagged albums a genre "
+                "must appear on to count as that artist's.",
+                editable=True,
+                value_type="float", min_value=0.0, max_value=1.0,
+                default="0.30",
+            ),
+            Setting(
+                "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", KIND_PLAIN, "2",
+                "Artists with this many or fewer genre-tagged albums keep all "
+                "their genres (too little data to aggregate).",
+                editable=True,
+                value_type="int", min_value=0,
+                default="2",
+            ),
+            Setting(
+                "SEEKR_GENRE_MAX_PER_ARTIST", KIND_PLAIN, "5",
+                "Hard cap on genres shown per artist; only the most popular "
+                "qualifying genres are kept.",
+                editable=True,
+                value_type="int", min_value=1,
+                default="5",
+            ),
+        ),
+    },
+    {
+        "title": "Outbound proxy",
+        "vars": (
+            Setting(
+                "PROXY_URL", KIND_URL, "direct connection",
+                "Route all outbound source traffic through this proxy. Meant "
+                "for a connection-bound sticky proxy that pins each persistent "
+                "connection to one upstream IP.",
+                sensitive=True,  # the URL embeds the proxy credentials
+            ),
+            Setting(
+                "RATE_LIMIT_PROFILE", KIND_PLAIN, "default",
+                "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
+                "opens one lane per upstream IP, each throttled at the "
+                "source's per-IP floor.",
+                editable=True, restart_required=True,
+                value_type="enum", choices=("default", "proxy"),
+                default="default",
+            ),
+            Setting(
+                "PROXY_IP_COUNT", KIND_PLAIN, "1",
+                "Number of upstream IPs the proxy exposes. In proxy mode this "
+                "is the lane count — set it equal to the real pool size.",
+                editable=True, restart_required=True,
+                value_type="int", min_value=1,
+                default="1",
+            ),
+            Setting(
+                "PROXY_VERIFY_LANES", KIND_PLAIN, "off",
+                "Startup self-check that opens PROXY_IP_COUNT connections and "
+                "warns if the proxy exposes fewer distinct exit IPs than "
+                "lanes. Advisory only.",
+                editable=True, restart_required=True,
+                value_type="bool",
+                default="0",
+            ),
+            Setting(
+                "PROXY_VERIFY_ECHO_URL", KIND_PLAIN, "api.ipify.org",
+                "IP-echo endpoint the lane self-check calls; must report the "
+                "caller's IP.",
+                editable=True, restart_required=True,
+                value_type="url",
+                default="https://api.ipify.org?format=json",
+            ),
+            Setting(
+                "MAX_WORKERS", KIND_PLAIN, "tracks PROXY_IP_COUNT",
+                "Worker count for /sync and the collection importer. Unset, "
+                "it follows PROXY_IP_COUNT so each worker maps to one "
+                "upstream IP on average.",
+                editable=True,
+                value_type="int", min_value=1, max_value=MAX_PARALLEL_ARTISTS,
+            ),
+        ),
+    },
+    {
+        "title": "HTTP timeouts",
+        "vars": (
+            Setting(
+                "HTTP_CONNECT_TIMEOUT", KIND_PLAIN, "10",
+                "Seconds to wait for the TCP/TLS handshake. urllib3 sometimes "
+                "mislabels these as read timeouts in its warnings.",
+                editable=True, restart_required=True,
+                value_type="float", min_value=0.0, exclusive_min=True,
+                default="10",
+            ),
+            Setting(
+                "HTTP_READ_TIMEOUT", KIND_PLAIN, "30",
+                "Seconds to wait for the response once connected — balances "
+                "slow endpoints against failing fast enough to retry.",
+                editable=True, restart_required=True,
+                value_type="float", min_value=0.0, exclusive_min=True,
+                default="30",
+            ),
+        ),
+    },
+)
+
+_BY_NAME: dict[str, Setting] = {
+    s.name: s for section in SECTIONS for s in section["vars"]
+}
+
+EDITABLE_NAMES = tuple(s.name for s in _BY_NAME.values() if s.editable)
+RESTART_NAMES = tuple(
+    s.name for s in _BY_NAME.values() if s.editable and s.restart_required
+)
+
+
+def get(name: str) -> Setting:
+    return _BY_NAME[name]
+
+
+def db_key(name: str) -> str:
+    return _DB_PREFIX + name
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+def _db_value(db, name: str) -> Optional[str]:
+    """The stored DB override for an editable key, or None. Non-editable
+    (sensitive) keys never consult the DB, so a smuggled row can't take
+    effect."""
+    if db is None or not _BY_NAME[name].editable:
+        return None
+    value = db.get_setting(db_key(name))
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def resolve(db, name: str, file_values: Optional[dict] = None) -> tuple[Optional[str], str]:
+    """Explicitly configured value of `name` and where it came from:
+    ``("...", "custom")`` for a DB override, ``"env"`` for the process
+    environment, ``"file"`` for a local .env file (display-only, supplied
+    by the caller), or ``(None, "")`` when nowhere set. Built-in defaults
+    are deliberately absent — callers that need the effective value use
+    :func:`resolve_effective`."""
+    value = _db_value(db, name)
+    if value is not None:
+        return value, "custom"
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value, "env"
+    if file_values:
+        value = (file_values.get(name) or "").strip()
+        if value:
+            return value, "file"
+    return None, ""
+
+
+def resolve_effective(db, name: str) -> Optional[str]:
+    """What the running process actually uses: DB override -> environment ->
+    built-in default. No .env-file fallback — a file the process never
+    loaded doesn't configure it. None when the key has no fixed default
+    (MAX_WORKERS) and is unset."""
+    value = _db_value(db, name)
+    if value is not None:
+        return value
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    return _BY_NAME[name].default
+
+
+def resolve_typed(db, name: str):
+    """`resolve_effective` coerced to the key's declared type. An invalid
+    explicit value (junk in the env — DB rows are validated at write time)
+    falls back to the built-in default rather than raising, so a bad .env
+    line can't take down query paths that read settings live."""
+    setting = _BY_NAME[name]
+    raw = resolve_effective(db, name)
+    if raw is None:
+        return None
+    try:
+        return _coerce(setting, raw)
+    except ValueError:
+        if setting.default is None:
+            return None
+        return _coerce(setting, setting.default)
+
+
+def resolve_overrides(db) -> dict[str, str]:
+    """All stored DB overrides, keyed by ENV_NAME — what the lifespan hands
+    build_sources_from_env so the registry build consults UI edits first."""
+    overrides: dict[str, str] = {}
+    for name in EDITABLE_NAMES:
+        value = _db_value(db, name)
+        if value is not None:
+            overrides[name] = value
+    return overrides
+
+
+def boot_snapshot(db) -> dict[str, Optional[str]]:
+    """Resolved values of every restart-required key, captured at lifespan
+    startup. The settings page compares current resolutions against this to
+    flag edits that are waiting for a restart."""
+    return {name: resolve_effective(db, name) for name in RESTART_NAMES}
+
+
+def values_differ(name: str, a: Optional[str], b: Optional[str]) -> bool:
+    """Whether two raw values of `name` differ *semantically* — coerced to
+    the declared type first, so '10' vs '10.0' or 'on' vs '1' don't flag a
+    phantom pending restart. Uncoercible values compare as raw strings."""
+    def _typed(raw: Optional[str]):
+        if raw is None:
+            return None
+        try:
+            return _coerce(_BY_NAME[name], raw)
+        except ValueError:
+            return raw
+    return _typed(a) != _typed(b)
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def _coerce(setting: Setting, raw: str):
+    """Convert a raw string to the setting's python type, raising ValueError
+    (with a user-facing message) when it doesn't parse or is out of bounds."""
+    vt = setting.value_type
+    if vt == "int":
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError("must be a whole number")
+        _check_bounds(setting, value)
+        return value
+    if vt == "float":
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError("must be a number")
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("must be a finite number")
+        _check_bounds(setting, value)
+        return value
+    if vt == "bool":
+        low = raw.strip().lower()
+        if low in _TRUTHY:
+            return True
+        if low in _FALSY:
+            return False
+        raise ValueError("must be on/off (1/0, true/false, yes/no)")
+    if vt == "enum":
+        low = raw.strip().lower()
+        if low not in setting.choices:
+            raise ValueError(
+                "must be one of: " + ", ".join(setting.choices)
+            )
+        return low
+    if vt == "csv":
+        tokens = [t.strip().lower() for t in raw.split(",")]
+        tokens = [t for t in tokens if t]
+        if not tokens:
+            raise ValueError("must list at least one source")
+        unknown = [t for t in tokens if t not in setting.choices]
+        if unknown:
+            raise ValueError(
+                f"unknown source(s): {', '.join(unknown)} — "
+                "valid: " + ", ".join(setting.choices)
+            )
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("duplicate sources are not allowed")
+        return tokens
+    if vt == "url":
+        parts = urlsplit(raw)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("must be an http(s) URL")
+        return raw
+    # plain string
+    if not raw.strip():
+        raise ValueError("must not be empty")
+    return raw.strip()
+
+
+def _check_bounds(setting: Setting, value) -> None:
+    lo, hi = setting.min_value, setting.max_value
+    if lo is not None:
+        if setting.exclusive_min:
+            if value <= lo:
+                raise ValueError(f"must be greater than {lo:g}")
+        elif value < lo:
+            raise ValueError(f"must be at least {lo:g}")
+    if hi is not None and value > hi:
+        raise ValueError(f"must be at most {hi:g}")
+
+
+def validate(name: str, raw: str) -> str:
+    """Validate one editable key's submitted value and return the normalized
+    string to store in the DB. Raises ValueError with a message suitable for
+    inline display; KeyError/ValueError for unknown or non-editable keys."""
+    setting = _BY_NAME.get(name)
+    if setting is None or not setting.editable:
+        raise ValueError("not an editable setting")
+    raw = (raw or "").strip()
+    if not raw:
+        raise ValueError("must not be empty")
+    value = _coerce(setting, raw)
+    if setting.value_type == "bool":
+        return "1" if value else "0"
+    if setting.value_type == "csv":
+        return ",".join(value)
+    if setting.value_type in ("int", "float", "enum"):
+        return str(value)
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Display helpers
+# ---------------------------------------------------------------------------
+
+
+def redact_url(value: str) -> str:
+    """Mask the password in scheme://user:pass@host URLs so a proxy
+    credential never reaches the page."""
+    head, at, tail = value.rpartition("@")
+    if not at:
+        return value
+    scheme, sep, userinfo = head.rpartition("//")
+    if ":" in userinfo:
+        userinfo = f"{userinfo.split(':', 1)[0]}:••••"
+    return f"{scheme}{sep}{userinfo}@{tail}"

@@ -141,6 +141,11 @@ class _FakeDb:
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync
 
+    def get_setting(self, key):
+        # The importer resolves its worker default through settings.resolve,
+        # which consults the settings table; the fake has no overrides.
+        return None
+
     def set_monitor_mode(self, artist_id, monitor_mode):
         self.monitor_calls.append((artist_id, monitor_mode))
         return True

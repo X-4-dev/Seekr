@@ -1,0 +1,108 @@
+{# One settings section — the swappable unit shared by the initial page
+   render and the save/reset responses. Editable sections wrap their rows
+   in a form posting to /ui/settings/save; an input always represents the
+   DB override only (blank = inherit env/default). Reset buttons sit
+   inside the form but post independently via hx-post, so no nested forms. #}
+<section class="env-section" id="settings-{{ section.slug }}"
+         {% if not section.saved and section_error is not defined %}style="--i: {{ loop.index0 if loop is defined else 0 }}"{% endif %}>
+  <header class="env-section__head">
+    <h2>{{ section.title }}</h2>
+    <span class="env-count">{{ section.set_count }}/{{ section.rows|length }} set</span>
+  </header>
+  {% if section_error %}
+  <p class="error-box">{{ section_error }}</p>
+  {% endif %}
+  {% if section.editable %}
+  <form hx-post="/ui/settings/save"
+        hx-target="#settings-{{ section.slug }}" hx-swap="outerHTML">
+    <input type="hidden" name="section" value="{{ section.title }}">
+  {% endif %}
+    <ul class="env-list">
+      {% for r in section.rows %}
+      <li class="env-row {{ 'is-set' if r.set else 'is-unset' }}{% if r.error %} has-error{% endif %}">
+        <div class="env-head">
+          <span class="env-name">{{ r.name }}</span>
+          <span class="env-leader" aria-hidden="true"></span>
+          {% if r.set %}
+            {% if r.secret_len %}
+            <span class="env-value env-secret">
+              <span class="env-dots" aria-hidden="true">••••••••</span>
+              <span class="env-meta">set · {{ r.secret_len }} chars</span>
+            </span>
+            {% else %}
+            <span class="env-value">{{ r.display }}</span>
+            {% endif %}
+            {% if r.source == 'custom' %}
+            <span class="env-source env-source--custom"
+                  title="Saved from this page — overrides the environment. Reset to fall back.">custom</span>
+            {% elif r.source == 'env' %}
+            <span class="env-source"
+                  title="Read from the process environment (docker compose env_file).">env</span>
+            {% elif r.source == 'file' %}
+            <span class="env-source"
+                  title="Read from the local .env file — no matching environment variable was set.">.env</span>
+            {% endif %}
+          {% elif section.required %}
+            <span class="env-value env-missing">missing</span>
+          {% else %}
+            <span class="env-value env-unset">not set{% if r.default %}
+              <span class="env-default">· {{ r.default }}</span>{% endif %}</span>
+          {% endif %}
+          {% if r.pending_restart %}
+          <span class="badge restart-pending"
+                title="The saved value differs from the one the server started with — restart to apply.">applies after restart</span>
+          {% elif r.editable and r.restart_required %}
+          <span class="env-source env-restart"
+                title="Baked into the source clients at startup — edits apply after the next restart.">restart</span>
+          {% endif %}
+        </div>
+        {% if r.editable %}
+        <div class="env-edit">
+          {% if r.value_type == 'enum' %}
+          <select name="{{ r.name }}">
+            <option value="">inherit ({{ r.default }})</option>
+            {% for c in r.choices %}
+            <option value="{{ c }}"{% if r.input_value == c %} selected{% endif %}>{{ c }}</option>
+            {% endfor %}
+          </select>
+          {% elif r.value_type == 'bool' %}
+          <select name="{{ r.name }}">
+            <option value="">inherit ({{ r.default }})</option>
+            <option value="1"{% if r.input_value == '1' %} selected{% endif %}>on</option>
+            <option value="0"{% if r.input_value == '0' %} selected{% endif %}>off</option>
+          </select>
+          {% elif r.value_type in ('int', 'float') %}
+          <input type="number" name="{{ r.name }}" value="{{ r.input_value }}"
+                 step="{{ '1' if r.value_type == 'int' else 'any' }}"
+                 {% if r.min is not none %}min="{{ r.min }}"{% endif %}
+                 {% if r.max is not none %}max="{{ r.max }}"{% endif %}
+                 placeholder="{{ r.default }}">
+          {% else %}
+          <input type="text" name="{{ r.name }}" value="{{ r.input_value }}"
+                 placeholder="{{ r.default }}" spellcheck="false">
+          {% endif %}
+          {% if r.source == 'custom' %}
+          <button type="button" class="link reset-link"
+                  hx-post="/ui/settings/reset" hx-vals='{"name": "{{ r.name }}"}'
+                  hx-target="#settings-{{ section.slug }}" hx-swap="outerHTML"
+                  title="Delete the saved override and fall back to env/default.">reset</button>
+          {% endif %}
+          {% if r.error %}
+          <span class="field-error" role="alert">{{ r.error }}</span>
+          {% endif %}
+        </div>
+        {% endif %}
+        <p class="env-desc">{{ r.desc }}</p>
+      </li>
+      {% endfor %}
+    </ul>
+  {% if section.editable %}
+    <div class="settings-actions">
+      <button type="submit">Save</button>
+      {% if section.saved %}
+      <span class="settings-saved" role="status">Saved.</span>
+      {% endif %}
+    </div>
+  </form>
+  {% endif %}
+</section>

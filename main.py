@@ -29,15 +29,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
+import settings as settings_catalog
 from db import Database
 from matching import strip_disambiguation
 from web import router as web_router
 from webauth import auth_outcome
 from sync import (
     SourceRegistry,
-    DEFAULT_PARALLEL_ARTISTS,
     add_and_sync_artist,
     build_sources_from_env,
+    default_parallel_artists,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
     import_lastfm_tag,
@@ -229,8 +230,14 @@ async def lifespan(app: FastAPI):
 
     global sources
     db.init()
-    sources = build_sources_from_env()
+    # UI-edited settings (stored in the DB) override the environment for
+    # every non-sensitive key when the registry is built. The boot snapshot
+    # records what the restart-required keys resolved to at THIS startup, so
+    # the settings page can flag edits that are waiting for a restart.
+    overrides = settings_catalog.resolve_overrides(db)
+    sources = build_sources_from_env(overrides)
     app.state.sources = sources  # read by the web UI routes (web.py)
+    app.state.boot_config = settings_catalog.boot_snapshot(db)
     try:
         yield
     finally:
@@ -885,11 +892,14 @@ def full_sync(
     # request never has to release it on the error path.
     #
     # Resolve effective worker count: explicit ?workers= wins, else fall
-    # back to the env-driven default. Both inputs are already bounded
-    # ([1,64] via the Query validator above, and via _clamp_workers when
-    # DEFAULT_PARALLEL_ARTISTS is computed at import time), so no
-    # additional clamp is needed here.
-    effective_workers = workers if workers is not None else DEFAULT_PARALLEL_ARTISTS
+    # back to the settings/env-driven default (resolved at call time so a
+    # UI edit of MAX_WORKERS applies without a restart). Both inputs are
+    # already bounded ([1,64] via the Query validator above, and via
+    # _clamp_workers inside default_parallel_artists), so no additional
+    # clamp is needed here.
+    effective_workers = (
+        workers if workers is not None else default_parallel_artists(db)
+    )
 
     # Tolerate the obvious wildcard syntaxes the user might type.
     clean_prefix: Optional[str] = None

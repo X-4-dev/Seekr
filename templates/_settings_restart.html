@@ -1,0 +1,25 @@
+{# Returned by POST /ui/settings/restart just before the server stops.
+   The script waits for /health to go down and come back, then reloads the
+   page so the fresh boot snapshot clears the pending-restart chips. #}
+<p class="notice restart-wait">
+  <span class="badge running">restarting</span>
+  Server is restarting — this page reloads automatically when it's back.
+  If it doesn't come back, the process wasn't running under a restart
+  policy; start it again by hand.
+</p>
+<script>
+  (function () {
+    var down = false;
+    function tick() {
+      fetch("/health", { cache: "no-store" }).then(function (r) {
+        if (r.ok && down) { location.reload(); return; }
+        if (!r.ok) down = true;
+        setTimeout(tick, 1000);
+      }).catch(function () {
+        down = true;
+        setTimeout(tick, 1000);
+      });
+    }
+    setTimeout(tick, 1000);
+  })();
+</script>

@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,11 +42,12 @@ from fastapi import (
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+import settings as settings_catalog
 from matching import strip_disambiguation
 
 from sync import (
-    DEFAULT_PARALLEL_ARTISTS,
     add_and_sync_artist,
+    default_parallel_artists,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
     import_lastfm_tag,
@@ -1169,7 +1171,7 @@ def sync_start(
             try:
                 reports = sync_all_artists(
                     sources, db,
-                    max_workers=DEFAULT_PARALLEL_ARTISTS,
+                    max_workers=default_parallel_artists(db),
                     name_prefix=clean_prefix,
                     skip_synced_within=skip_within,
                     track_scope=tracks,
@@ -1195,137 +1197,27 @@ def sync_start(
 
 
 # ---------------------------------------------------------------------------
-# Settings — read-only view of the environment configuration
+# Settings — DB-backed editable configuration (secrets stay env-only)
+#
+# The catalog, precedence (DB override -> env -> default) and validation
+# live in settings.py; this section renders it and handles the save/reset/
+# restart actions. Editable values are stored as `config.<ENV_NAME>` rows
+# in the settings table — an input on the page represents exactly the DB
+# override: blank means "inherit env/default", and saving a blank deletes
+# the row. Sensitive keys render masked and have no input at all.
 # ---------------------------------------------------------------------------
 
-# Variable kinds drive how a value is rendered. Secrets never leave the
-# server at all — the page shows only that they're set and how long they
-# are; URLs get any embedded password redacted before rendering.
-_KIND_SECRET = "secret"
-_KIND_URL = "url"
-_KIND_PLAIN = "plain"
-
-# Catalog of every variable seekr reads from the environment, mirroring
-# env.example's grouping and prose. Hardcoded here rather than parsed from
-# env.example because the Docker image ships only server-side code — the
-# example file is host-side documentation and isn't in the image.
-_SETTINGS_SECTIONS = (
-    {
-        "title": "Required",
-        "required": True,
-        "vars": (
-            ("DISCOGS_TOKEN", _KIND_SECRET, "",
-             "Discogs personal access token — the primary metadata source. "
-             "Get one at discogs.com/settings/developers."),
-        ),
-    },
-    {
-        "title": "Optional sources",
-        "vars": (
-            ("MB_TOKEN", _KIND_SECRET, "anonymous requests",
-             "MusicBrainz token. Works without one, but authenticated "
-             "requests are less likely to be rate-limited."),
-            ("DEEZER_TOKEN", _KIND_SECRET, "anonymous requests",
-             "Deezer token. Leave blank to use the API anonymously."),
-            ("LASTFM_API_KEY", _KIND_SECRET, "bundled public key",
-             "Last.fm API key for the tag importer. Set your own to use a "
-             "private key's rate budget instead of sharing the bundled one."),
-        ),
-    },
-    {
-        "title": "Source behavior",
-        "vars": (
-            ("SOURCE_PRIORITY", _KIND_PLAIN, "discogs,musicbrainz,deezer",
-             "Comma-separated source priority — lower index wins for both "
-             "album metadata and track lookups."),
-            ("USER_AGENT", _KIND_PLAIN, "seekr/2.0 +https://github.com/seekr",
-             "User-Agent sent on Discogs and Deezer requests."),
-            ("MB_USER_AGENT", _KIND_PLAIN,
-             "placeholder contact — override for production",
-             "User-Agent for MusicBrainz. Their TOS requires real contact "
-             "info (email or URL) so they can reach you if the client "
-             "misbehaves."),
-        ),
-    },
-    {
-        "title": "Security",
-        "vars": (
-            ("SEEKR_API_KEY", _KIND_SECRET, "API-key auth disabled",
-             "Shared-secret API key; requests must send it as X-API-Key. "
-             "A valid web-UI login also authorises API calls for that "
-             "session."),
-            ("SEEKR_UI_PASSWORD", _KIND_SECRET, "web UI disabled",
-             "Web UI login password. Blank disables the browser UI "
-             "entirely (the JSON API is unaffected)."),
-            ("SEEKR_INSECURE_COOKIES", _KIND_PLAIN, "off",
-             "Drop the Secure flag on the session cookie. Only for local "
-             "plain-HTTP testing — leave blank in any real deployment."),
-            ("SEEKR_SESSION_SECRET", _KIND_SECRET,
-             "auto-generated, persisted next to the DB",
-             "Cookie-signing secret for UI sessions. When blank, a random "
-             "secret is generated on first run and reused across restarts."),
-        ),
-    },
-    {
-        "title": "Genre aggregation",
-        "vars": (
-            ("SEEKR_GENRE_MIN_SHARE", _KIND_PLAIN, "0.30",
-             "Minimum fraction of an artist's genre-tagged albums a genre "
-             "must appear on to count as that artist's."),
-            ("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", _KIND_PLAIN, "2",
-             "Artists with this many or fewer genre-tagged albums keep all "
-             "their genres (too little data to aggregate)."),
-            ("SEEKR_GENRE_MAX_PER_ARTIST", _KIND_PLAIN, "5",
-             "Hard cap on genres shown per artist; only the most popular "
-             "qualifying genres are kept."),
-        ),
-    },
-    {
-        "title": "Outbound proxy",
-        "vars": (
-            ("PROXY_URL", _KIND_URL, "direct connection",
-             "Route all outbound source traffic through this proxy. Meant "
-             "for a connection-bound sticky proxy that pins each persistent "
-             "connection to one upstream IP."),
-            ("RATE_LIMIT_PROFILE", _KIND_PLAIN, "default",
-             "'default' uses single-IP citizen sleeps (one lane); 'proxy' "
-             "opens one lane per upstream IP, each throttled at the "
-             "source's per-IP floor."),
-            ("PROXY_IP_COUNT", _KIND_PLAIN, "1",
-             "Number of upstream IPs the proxy exposes. In proxy mode this "
-             "is the lane count — set it equal to the real pool size."),
-            ("PROXY_VERIFY_LANES", _KIND_PLAIN, "off",
-             "Startup self-check that opens PROXY_IP_COUNT connections and "
-             "warns if the proxy exposes fewer distinct exit IPs than "
-             "lanes. Advisory only."),
-            ("PROXY_VERIFY_ECHO_URL", _KIND_PLAIN, "api.ipify.org",
-             "IP-echo endpoint the lane self-check calls; must report the "
-             "caller's IP."),
-            ("MAX_WORKERS", _KIND_PLAIN, "tracks PROXY_IP_COUNT",
-             "Worker count for /sync and the collection importer. Unset, "
-             "it follows PROXY_IP_COUNT so each worker maps to one "
-             "upstream IP on average."),
-        ),
-    },
-    {
-        "title": "HTTP timeouts",
-        "vars": (
-            ("HTTP_CONNECT_TIMEOUT", _KIND_PLAIN, "10",
-             "Seconds to wait for the TCP/TLS handshake. urllib3 sometimes "
-             "mislabels these as read timeouts in its warnings."),
-            ("HTTP_READ_TIMEOUT", _KIND_PLAIN, "30",
-             "Seconds to wait for the response once connected — balances "
-             "slow endpoints against failing fast enough to retry."),
-        ),
-    },
-)
+# Kept as a module alias: the redaction itself moved to settings.py.
+_redact_url = settings_catalog.redact_url
 
 
 def _env_file_values() -> dict:
     """Best-effort parse of a `.env` next to the app, for runs where it
     hasn't been loaded into the process environment (local dev without
     docker compose). Inside the container this file doesn't exist —
-    env_file injects its values into the environment instead."""
+    env_file injects its values into the environment instead. Display-only:
+    a file the process never loaded doesn't configure it, so these values
+    never feed the registry build or the pending-restart comparison."""
     values: dict = {}
     try:
         text = (Path(__file__).parent / ".env").read_text(encoding="utf-8")
@@ -1340,60 +1232,219 @@ def _env_file_values() -> dict:
     return values
 
 
-def _redact_url(value: str) -> str:
-    """Mask the password in scheme://user:pass@host URLs so a proxy
-    credential never reaches the page."""
-    head, at, tail = value.rpartition("@")
-    if not at:
-        return value
-    scheme, sep, userinfo = head.rpartition("//")
-    if ":" in userinfo:
-        userinfo = f"{userinfo.split(':', 1)[0]}:••••"
-    return f"{scheme}{sep}{userinfo}@{tail}"
+def _slugify(title: str) -> str:
+    return "".join(c if c.isalnum() else "-" for c in title.lower())
+
+
+def _build_sections(
+    request: Request,
+    *,
+    errors: Optional[dict] = None,
+    raw_values: Optional[dict] = None,
+    saved_title: Optional[str] = None,
+) -> list[dict]:
+    """Resolve the whole catalog into the row dicts the settings templates
+    render. `errors`/`raw_values` re-render a failed save with inline
+    messages and the user's input preserved; `saved_title` flags one
+    section as just-saved."""
+    db = request.app.state.db
+    boot_config = getattr(request.app.state, "boot_config", None) or {}
+    file_vars = _env_file_values()
+    errors = errors or {}
+    raw_values = raw_values or {}
+
+    sections = []
+    for spec in settings_catalog.SECTIONS:
+        rows = []
+        for s in spec["vars"]:
+            value, source = settings_catalog.resolve(db, s.name, file_vars)
+            row = {
+                "name": s.name,
+                "desc": s.desc,
+                "default": s.default_label,
+                "set": value is not None,
+                "source": source,
+                "display": "",
+                "secret_len": 0,
+                "editable": s.editable,
+                "restart_required": s.restart_required,
+                "pending_restart": False,
+                "value_type": s.value_type,
+                "choices": s.choices,
+                "min": s.min_value,
+                "max": s.max_value,
+                "error": errors.get(s.name),
+                "input_value": "",
+            }
+            if value is not None:
+                if s.kind == settings_catalog.KIND_SECRET:
+                    row["secret_len"] = len(value)
+                elif s.kind == settings_catalog.KIND_URL:
+                    row["display"] = _redact_url(value)
+                else:
+                    row["display"] = value
+            if s.editable:
+                # The input mirrors the DB override only: prefill it with
+                # the override (or the rejected submission), leave it blank
+                # when the value comes from env/default — blank = inherit.
+                if s.name in raw_values:
+                    row["input_value"] = raw_values[s.name]
+                elif source == "custom":
+                    row["input_value"] = value
+                if s.restart_required and s.name in boot_config:
+                    row["pending_restart"] = settings_catalog.values_differ(
+                        s.name,
+                        settings_catalog.resolve_effective(db, s.name),
+                        boot_config[s.name],
+                    )
+            rows.append(row)
+        sections.append({
+            "title": spec["title"],
+            "slug": _slugify(spec["title"]),
+            "required": spec.get("required", False),
+            "rows": rows,
+            "set_count": sum(1 for r in rows if r["set"]),
+            "editable": any(r["editable"] for r in rows),
+            "saved": spec["title"] == saved_title,
+        })
+    return sections
+
+
+def _find_section(title: str) -> Optional[dict]:
+    for spec in settings_catalog.SECTIONS:
+        if spec["title"] == title:
+            return spec
+    return None
+
+
+def _section_response(
+    request: Request,
+    title: str,
+    *,
+    errors: Optional[dict] = None,
+    raw_values: Optional[dict] = None,
+    saved: bool = False,
+    section_error: Optional[str] = None,
+) -> Response:
+    """Render one section's swappable partial — the response of both the
+    save and reset actions."""
+    sections = _build_sections(
+        request, errors=errors, raw_values=raw_values,
+        saved_title=title if saved else None,
+    )
+    section = next(s for s in sections if s["title"] == title)
+    return templates.TemplateResponse(
+        request, "_settings_section.html",
+        {"section": section, "section_error": section_error},
+    )
 
 
 @router.get("/ui/settings", include_in_schema=False)
 def settings_page(request: Request):
-    """Read-only spec sheet of the effective configuration. Values come
-    from the process environment first (where docker compose's env_file
-    lands them), then a local .env file; secrets are masked server-side
-    so the raw value never reaches the browser."""
-    file_vars = _env_file_values()
-    sections = []
-    for spec in _SETTINGS_SECTIONS:
-        rows = []
-        for name, kind, default_label, desc in spec["vars"]:
-            value = os.environ.get(name, "").strip()
-            source = "env" if value else ""
-            if not value:
-                value = file_vars.get(name, "").strip()
-                source = "file" if value else ""
-            row = {
-                "name": name,
-                "desc": desc,
-                "default": default_label,
-                "set": bool(value),
-                "source": source,
-                "display": "",
-                "secret_len": 0,
-            }
-            if value:
-                if kind == _KIND_SECRET:
-                    row["secret_len"] = len(value)
-                elif kind == _KIND_URL:
-                    row["display"] = _redact_url(value)
-                else:
-                    row["display"] = value
-            rows.append(row)
-        sections.append({
-            "title": spec["title"],
-            "required": spec.get("required", False),
-            "rows": rows,
-            "set_count": sum(1 for r in rows if r["set"]),
-        })
+    """The configuration, editable where safe. Non-sensitive values can be
+    overridden here (stored in the DB, winning over the environment);
+    secrets are masked server-side and stay env-only, so a raw secret
+    never reaches the browser."""
     return templates.TemplateResponse(
         request, "settings.html",
-        _ctx(request, nav_active="settings", sections=sections),
+        _ctx(
+            request,
+            nav_active="settings",
+            sections=_build_sections(request),
+        ),
     )
+
+
+@router.post("/ui/settings/save", include_in_schema=False)
+async def settings_save(request: Request):
+    """Save one section's editable fields. Every field is validated before
+    anything is written, so a failed save writes nothing; a blank field
+    deletes the override (revert to env/default). Returns the re-rendered
+    section partial, with inline per-field errors on failure."""
+    form = await request.form()
+    title = form.get("section", "")
+    spec = _find_section(title)
+    if spec is None:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    if not _csrf_header_ok(request):
+        return _section_response(
+            request, title,
+            section_error="Session expired — reload and try again.",
+        )
+
+    db = request.app.state.db
+    editable = [s for s in spec["vars"] if s.editable]
+
+    errors: dict[str, str] = {}
+    normalized: dict[str, Optional[str]] = {}
+    raw_values: dict[str, str] = {}
+    for s in editable:
+        raw = str(form.get(s.name, "") or "").strip()
+        raw_values[s.name] = raw
+        if not raw:
+            normalized[s.name] = None  # blank = drop the override
+            continue
+        try:
+            normalized[s.name] = settings_catalog.validate(s.name, raw)
+        except ValueError as exc:
+            errors[s.name] = str(exc)
+
+    if errors:
+        return _section_response(
+            request, title, errors=errors, raw_values=raw_values,
+        )
+
+    for s in editable:
+        key = settings_catalog.db_key(s.name)
+        value = normalized[s.name]
+        stored = db.get_setting(key)
+        if value is None:
+            if stored is not None:
+                db.delete_setting(key)
+        elif value != stored:
+            db.set_setting(key, value)
+    return _section_response(request, title, saved=True)
+
+
+@router.post("/ui/settings/reset", include_in_schema=False)
+def settings_reset(request: Request, name: str = Form(...)):
+    """Drop one key's DB override, reverting it to env/default, and
+    re-render the section it lives in."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    try:
+        setting = settings_catalog.get(name)
+    except KeyError:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    if not setting.editable:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    request.app.state.db.delete_setting(settings_catalog.db_key(name))
+    title = next(
+        spec["title"] for spec in settings_catalog.SECTIONS
+        if any(s.name == name for s in spec["vars"])
+    )
+    return _section_response(request, title)
+
+
+@router.post("/ui/settings/restart", include_in_schema=False)
+def settings_restart(request: Request, background_tasks: BackgroundTasks):
+    """Gracefully stop the server so restart-required edits take effect.
+    SIGTERM to our own pid: uvicorn shuts down cleanly, tini forwards the
+    signal in the container, and Docker's `restart: unless-stopped` policy
+    brings it back with the new config. Outside Docker this just stops the
+    process — the button's hx-confirm says so. The returned panel polls
+    /health and reloads once the server is back."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+
+    def _terminate() -> None:
+        # Brief grace so the response (and the restarting panel) lands
+        # before the listener goes away.
+        time.sleep(0.5)
+        log.info("restart requested from the settings page; sending SIGTERM")
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    background_tasks.add_task(_terminate)
+    return templates.TemplateResponse(request, "_settings_restart.html", {})
 
 

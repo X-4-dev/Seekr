@@ -17,12 +17,15 @@ import dataclasses
 import logging
 import os
 import re
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import settings
 from db import Database
 from matching import normalize_title, strip_disambiguation
+from settings import MAX_PARALLEL_ARTISTS
 from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
@@ -30,8 +33,6 @@ from sources.lastfm import LastfmClient
 from sources.musicbrainz import MusicBrainzClient
 
 log = logging.getLogger(__name__)
-
-MAX_PARALLEL_ARTISTS = 64
 
 # Bundled Last.fm API key used when LASTFM_API_KEY is unset, so the tag importer
 # works out of the box. This is the same public key Lidarr ships; override it
@@ -44,34 +45,30 @@ def _clamp_workers(n: int) -> int:
     return max(1, min(n, MAX_PARALLEL_ARTISTS))
 
 
-def _default_parallel_artists() -> int:
+def default_parallel_artists(db: Optional[Database] = None) -> int:
     """
-    Default worker count tracks PROXY_IP_COUNT when set, otherwise 4.
+    Default worker count: MAX_WORKERS, else PROXY_IP_COUNT, else 4 — each
+    resolved as DB override first, then environment (settings.resolve), so
+    a UI edit of MAX_WORKERS applies on the next sync without a restart.
+    Pass ``db=None`` on paths with no database (CLI/diagnostics); those
+    resolve from the environment alone, as before.
 
     The rate-limit floors in 'proxy' mode are scaled per-IP, so matching
     workers to IPs gives each worker one IP's worth of throughput on average
     without contending excessively on the shared rate-limiter sleep.
 
-    Result is clamped to [1, MAX_PARALLEL_ARTISTS] so an oversized env
-    value can't smuggle in a worker count past the same bound the
-    /sync endpoint enforces on explicit input.
+    Result is clamped to [1, MAX_PARALLEL_ARTISTS] so an oversized value
+    can't smuggle in a worker count past the same bound the /sync endpoint
+    enforces on explicit input.
     """
-    raw = os.environ.get("MAX_WORKERS", "").strip()
-    if raw:
-        try:
-            return _clamp_workers(int(raw))
-        except ValueError:
-            log.warning("ignoring invalid MAX_WORKERS=%r", raw)
-    ip_raw = os.environ.get("PROXY_IP_COUNT", "").strip()
-    if ip_raw:
-        try:
-            return _clamp_workers(int(ip_raw))
-        except ValueError:
-            pass
+    for name in ("MAX_WORKERS", "PROXY_IP_COUNT"):
+        raw, _ = settings.resolve(db, name)
+        if raw:
+            try:
+                return _clamp_workers(int(raw))
+            except ValueError:
+                log.warning("ignoring invalid %s=%r", name, raw)
     return 4
-
-
-DEFAULT_PARALLEL_ARTISTS = _default_parallel_artists()
 
 # Duration format: integer followed by a unit. Supported units:
 #   s = seconds, m = minutes, h = hours, d = days, w = weeks
@@ -395,7 +392,7 @@ def _fetch_tracks_for_artist(
     bounded globally across all artists — a single prolific artist saturates
     the proxy instead of trickling its albums out one per rate-limit tick.
     When it is None (the single-artist API paths), a short-lived local pool
-    bounded by DEFAULT_PARALLEL_ARTISTS is used.
+    bounded by default_parallel_artists() is used.
 
     Concurrent album fetches are safe: each pool thread gets its own SQLite
     connection, and the DB write paths (save_tracks, update_album_source_id)
@@ -427,7 +424,7 @@ def _fetch_tracks_for_artist(
     if executor is not None:
         return _submit(executor)
 
-    workers = _clamp_workers(min(len(todo), DEFAULT_PARALLEL_ARTISTS))
+    workers = _clamp_workers(min(len(todo), default_parallel_artists(db)))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="trk") as ex:
         return _submit(ex)
 
@@ -606,13 +603,15 @@ def sync_all_artists(
     sources: SourceRegistry,
     db: Database,
     *,
-    max_workers: int = DEFAULT_PARALLEL_ARTISTS,
+    max_workers: Optional[int] = None,
     name_prefix: Optional[str] = None,
     skip_synced_within: Optional[timedelta] = None,
     track_scope: str = "missing",
 ) -> list[SyncReport]:
     """
-    Sync every artist in parallel, bounded by `max_workers`.
+    Sync every artist in parallel, bounded by `max_workers` (None resolves
+    via default_parallel_artists(db) at call time, so a UI-edited
+    MAX_WORKERS applies to the next run without a restart).
 
     Filters (all applied with AND semantics — an artist must pass every
     configured filter to be synced):
@@ -639,6 +638,9 @@ def sync_all_artists(
     PROXY_IP_COUNT (via MAX_WORKERS) when per-request latency exceeds the
     per-IP floor, which is the common case behind a proxy.
     """
+    if max_workers is None:
+        max_workers = default_parallel_artists(db)
+
     # Genre hydration skipped: the sync only needs id/name/synced_at, and
     # attaching genres runs the aggregation query plus an IN list with one
     # placeholder per artist — wasted work (and a bound-variable-limit risk
@@ -927,7 +929,7 @@ def import_lastfm_tag(
 
     workers = _clamp_workers(
         max_workers if max_workers is not None
-        else min(len(addable), DEFAULT_PARALLEL_ARTISTS)
+        else min(len(addable), default_parallel_artists(db))
     )
 
     def _want_all_unowned(artist_id: int, name: str, *, ensure_monitored: bool) -> None:
@@ -1012,7 +1014,9 @@ def import_lastfm_tag(
 # ---------------------------------------------------------------------------
 
 
-def _verify_proxy_lanes(proxy_url: str, lane_count: int) -> None:
+def _verify_proxy_lanes(
+    proxy_url: str, lane_count: int, echo_url: Optional[str] = None,
+) -> None:
     """Probe the proxy for simultaneous distinct exit IPs and warn if it
     exposes fewer than `lane_count`.
 
@@ -1021,9 +1025,10 @@ def _verify_proxy_lanes(proxy_url: str, lane_count: int) -> None:
     cap (the over-subscription ban vector). Advisory only: it logs and returns,
     never blocks startup. Gated by PROXY_VERIFY_LANES at the call site.
     """
-    echo_url = os.environ.get(
-        "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json"
-    )
+    if not echo_url:
+        echo_url = os.environ.get(
+            "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json"
+        )
     try:
         results = probe_exit_ips(proxy_url, lane_count, echo_url=echo_url)
     except Exception:
@@ -1052,9 +1057,24 @@ def _verify_proxy_lanes(proxy_url: str, lane_count: int) -> None:
         )
 
 
-def build_sources_from_env() -> SourceRegistry:
+def build_sources_from_env(
+    overrides: Optional[Mapping[str, str]] = None,
+) -> SourceRegistry:
+    """Build the SourceRegistry from the environment, with optional
+    `overrides` (the UI's DB-stored settings, keyed by ENV_NAME) consulted
+    before the environment for every non-sensitive key. Secrets and
+    PROXY_URL are deliberately env-only — they are never DB-backed, so an
+    override for them is ignored by construction."""
+    ov = overrides or {}
+
+    def _cfg(name: str, default: str = "") -> str:
+        value = ov.get(name)
+        if value is not None:
+            return value
+        return os.environ.get(name, default)
+
     def _optional_float(name: str) -> Optional[float]:
-        raw = os.environ.get(name, "").strip()
+        raw = _cfg(name).strip()
         if not raw:
             return None
         try:
@@ -1064,7 +1084,7 @@ def build_sources_from_env() -> SourceRegistry:
             return None
 
     def _optional_int(name: str, default: int) -> int:
-        raw = os.environ.get(name, "").strip()
+        raw = _cfg(name).strip()
         if not raw:
             return default
         try:
@@ -1073,26 +1093,26 @@ def build_sources_from_env() -> SourceRegistry:
             log.warning("ignoring invalid %s=%r, using %d", name, raw, default)
             return default
 
-    def _env_flag(name: str) -> bool:
-        return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+    def _flag(name: str) -> bool:
+        return _cfg(name).strip().lower() in ("1", "true", "yes", "on")
 
     proxy_url = os.environ.get("PROXY_URL") or None
-    rate_limit_profile = os.environ.get("RATE_LIMIT_PROFILE", "default")
+    rate_limit_profile = _cfg("RATE_LIMIT_PROFILE", "default")
     proxy_ip_count = _optional_int("PROXY_IP_COUNT", 1)
 
     registry = SourceRegistry(
         discogs_token=os.environ.get("DISCOGS_TOKEN", ""),
         mb_token=os.environ.get("MB_TOKEN", ""),
         deezer_token=os.environ.get("DEEZER_TOKEN", ""),
-        user_agent=os.environ.get(
+        user_agent=_cfg(
             "USER_AGENT",
             "seekr/2.0 +https://github.com/seekr",
         ),
-        mb_user_agent=os.environ.get(
+        mb_user_agent=_cfg(
             "MB_USER_AGENT",
             "seekr/2.0 ( seekr@example.com )",
         ),
-        priority_str=os.environ.get(
+        priority_str=_cfg(
             "SOURCE_PRIORITY",
             "discogs,musicbrainz,deezer",
         ),
@@ -1129,7 +1149,10 @@ def build_sources_from_env() -> SourceRegistry:
         proxy_url
         and rate_limit_profile == "proxy"
         and proxy_ip_count > 1
-        and _env_flag("PROXY_VERIFY_LANES")
+        and _flag("PROXY_VERIFY_LANES")
     ):
-        _verify_proxy_lanes(proxy_url, proxy_ip_count)
+        _verify_proxy_lanes(
+            proxy_url, proxy_ip_count,
+            echo_url=_cfg("PROXY_VERIFY_ECHO_URL").strip() or None,
+        )
     return registry

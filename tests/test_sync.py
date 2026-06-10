@@ -20,8 +20,8 @@ from sync import (
     MAX_PARALLEL_ARTISTS,
     SourceRegistry,
     _clamp_workers,
-    _default_parallel_artists,
     build_sources_from_env,
+    default_parallel_artists,
     parse_duration,
 )
 
@@ -400,11 +400,11 @@ class SourceRegistryTest(unittest.TestCase):
 
 
 class DefaultParallelArtistsTest(unittest.TestCase):
-    def _resolve(self, **env):
+    def _resolve(self, db=None, **env):
         full = {"MAX_WORKERS": "", "PROXY_IP_COUNT": ""}
         full.update(env)
         with patch.dict(os.environ, full, clear=False):
-            return _default_parallel_artists()
+            return default_parallel_artists(db)
 
     def test_falls_back_to_four(self):
         self.assertEqual(self._resolve(), 4)
@@ -420,6 +420,38 @@ class DefaultParallelArtistsTest(unittest.TestCase):
 
     def test_invalid_max_workers_falls_through(self):
         self.assertEqual(self._resolve(MAX_WORKERS="abc", PROXY_IP_COUNT="6"), 6)
+
+
+class DefaultParallelArtistsDbOverrideTest(unittest.TestCase):
+    """The worker default resolves DB overrides (UI edits) before the env,
+    at call time — the live-apply half of the editable-settings work."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+    def _resolve(self, **env):
+        full = {"MAX_WORKERS": "", "PROXY_IP_COUNT": ""}
+        full.update(env)
+        with patch.dict(os.environ, full, clear=False):
+            return default_parallel_artists(self.db)
+
+    def test_db_max_workers_beats_env(self):
+        self.db.set_setting("config.MAX_WORKERS", "12")
+        self.assertEqual(self._resolve(MAX_WORKERS="3"), 12)
+
+    def test_db_proxy_ip_count_beats_env(self):
+        self.db.set_setting("config.PROXY_IP_COUNT", "8")
+        self.assertEqual(self._resolve(PROXY_IP_COUNT="2"), 8)
+
+    def test_no_override_falls_back_to_env_chain(self):
+        self.assertEqual(self._resolve(PROXY_IP_COUNT="6"), 6)
+        self.assertEqual(self._resolve(), 4)
 
 
 class BuildSourcesFromEnvTest(unittest.TestCase):
@@ -440,10 +472,51 @@ class BuildSourcesFromEnvTest(unittest.TestCase):
             "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
             "PROXY_URL": "http://proxy:8080", "RATE_LIMIT_PROFILE": "proxy",
             "PROXY_IP_COUNT": "3", "PROXY_VERIFY_LANES": "1",
+            "PROXY_VERIFY_ECHO_URL": "",
         }, clear=False), patch.object(sync, "_verify_proxy_lanes") as verify:
             reg = build_sources_from_env()
         try:
-            verify.assert_called_once_with("http://proxy:8080", 3)
+            verify.assert_called_once_with("http://proxy:8080", 3, echo_url=None)
+        finally:
+            reg.close()
+
+    def test_overrides_beat_environment(self):
+        """DB-stored UI edits, handed in as `overrides`, win over env values
+        for non-sensitive keys when the registry is built."""
+        with patch.dict(os.environ, {
+            "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
+            "PROXY_URL": "", "RATE_LIMIT_PROFILE": "default",
+            "SOURCE_PRIORITY": "discogs,musicbrainz,deezer",
+        }, clear=False):
+            reg = build_sources_from_env(
+                {"SOURCE_PRIORITY": "deezer,discogs,musicbrainz"}
+            )
+        try:
+            self.assertEqual(
+                reg.ordered_sources(), ["deezer", "discogs", "musicbrainz"],
+            )
+        finally:
+            reg.close()
+
+    def test_proxy_lane_overrides_apply(self):
+        """RATE_LIMIT_PROFILE / PROXY_IP_COUNT / PROXY_VERIFY_LANES overrides
+        feed the lane self-check gating exactly like env values."""
+        with patch.dict(os.environ, {
+            "DISCOGS_TOKEN": "", "MB_TOKEN": "", "DEEZER_TOKEN": "",
+            "PROXY_URL": "http://proxy:8080", "RATE_LIMIT_PROFILE": "default",
+            "PROXY_IP_COUNT": "1", "PROXY_VERIFY_LANES": "",
+            "PROXY_VERIFY_ECHO_URL": "",
+        }, clear=False), patch.object(sync, "_verify_proxy_lanes") as verify:
+            reg = build_sources_from_env({
+                "RATE_LIMIT_PROFILE": "proxy",
+                "PROXY_IP_COUNT": "5",
+                "PROXY_VERIFY_LANES": "1",
+                "PROXY_VERIFY_ECHO_URL": "https://echo.example/ip",
+            })
+        try:
+            verify.assert_called_once_with(
+                "http://proxy:8080", 5, echo_url="https://echo.example/ip",
+            )
         finally:
             reg.close()
 

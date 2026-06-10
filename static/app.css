@@ -1472,8 +1472,59 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   max-width: 64ch;
 }
 
+/* Editable settings: the input under a row holds the DB override only —
+   blank inherits env/default (the placeholder shows what that is). */
+.env-edit {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.45rem;
+}
+.env-edit input[type="text"],
+.env-edit input[type="number"],
+.env-edit select {
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  padding: 0.4rem 0.55rem;
+  max-width: 28rem;
+  flex: 1 1 auto;
+}
+.env-edit input[type="number"] { flex: 0 0 auto; width: 8.5rem; }
+.env-edit select { flex: 0 0 auto; }
+.env-edit input::placeholder { color: var(--faint); font-style: italic; }
+.env-edit .reset-link { font-size: 0.78rem; white-space: nowrap; }
+
+/* Inline validation error — .error-box language, scaled to a field note. */
+.field-error {
+  color: var(--coral-2);
+  font-size: 0.8rem;
+}
+.env-row.has-error .env-edit input,
+.env-row.has-error .env-edit select { border-color: var(--coral); }
+
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  margin-top: 0.9rem;
+}
+.settings-saved { color: var(--gold-2); font-size: 0.85rem; }
+
+/* Provenance + restart chips extend the .env-source pill language. */
+.env-source--custom { color: var(--gold-2); border-color: var(--gold-deep); }
+.env-restart { cursor: help; }
+.badge.restart-pending {
+  color: var(--gold-2);
+  border-color: var(--gold-deep);
+  white-space: nowrap;
+}
+
+.restart-panel .env-desc { max-width: none; margin-bottom: 0.8rem; }
+.restart-wait { display: flex; align-items: center; gap: 0.6rem; margin-top: 0.9rem; }
+
 @media (max-width: 560px) {
   .env-head { flex-wrap: wrap; gap: 0.2rem 0.6rem; }
   .env-leader { display: none; }
   .env-value { max-width: 100%; text-align: left; }
+  .env-edit { flex-wrap: wrap; }
 }

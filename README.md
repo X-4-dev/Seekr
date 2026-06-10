@@ -77,6 +77,8 @@ A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it b
 
 All configuration is via environment variables. Copy `env.example` to `.env` to get started.
 
+Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Genre knobs and `MAX_WORKERS` apply immediately; settings baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts) are flagged "applies after restart", and the page offers a restart button. Sensitive values — tokens, keys, passwords, secrets, and `PROXY_URL` — remain env-only and are never editable from the browser.
+
 | Variable | Required | Description |
 |---|---|---|
 | `DISCOGS_TOKEN` | Yes | [Discogs personal access token](https://www.discogs.com/settings/developers) |
@@ -669,7 +671,7 @@ SQLite runs in WAL mode, so the live directory may also contain `seekr.db-wal` a
 
 To restore: stop the container, replace the file, restart. The schema migration runner will run any new migrations idempotently on startup; downgrading to an older codebase against a newer DB is not supported.
 
-There's no separate config to back up — all settings are environment variables.
+There's no separate config to back up — settings live in environment variables (your `.env`) plus any overrides saved from the web UI's Settings page, which are stored in the same SQLite file and ride along with the DB backup. Sensitive values (tokens, passwords, secrets, `PROXY_URL`) stay env-only and are never written to the DB.
 
 ---
 

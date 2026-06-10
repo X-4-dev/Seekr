@@ -1,0 +1,242 @@
+"""Unit tests for settings.py — the editable-configuration catalog.
+
+Covers the precedence chain (DB override > environment > built-in
+default), reset semantics (deleting the row reverts), every validator's
+accept/reject cases, and URL redaction. These are the guarantees the
+settings page sells: a UI edit must actually win, and an invalid value
+must never be written."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import settings
+from db import Database
+
+
+class _SettingsFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db = Database(str(Path(self._tmp.name) / "test.db"))
+        self.db.init()
+
+    def tearDown(self):
+        self.db.close()
+        self._tmp.cleanup()
+
+
+class CatalogTest(unittest.TestCase):
+    def test_editable_keys_match_the_plan(self):
+        self.assertEqual(
+            sorted(settings.EDITABLE_NAMES),
+            sorted([
+                "SOURCE_PRIORITY", "USER_AGENT", "MB_USER_AGENT",
+                "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",
+                "SEEKR_GENRE_MAX_PER_ARTIST", "RATE_LIMIT_PROFILE",
+                "PROXY_IP_COUNT", "PROXY_VERIFY_LANES",
+                "PROXY_VERIFY_ECHO_URL", "MAX_WORKERS",
+                "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
+            ]),
+        )
+
+    def test_sensitive_keys_are_never_editable(self):
+        for section in settings.SECTIONS:
+            for s in section["vars"]:
+                if s.sensitive:
+                    self.assertFalse(
+                        s.editable, f"{s.name} is sensitive yet editable",
+                    )
+
+    def test_live_keys_are_not_restart_flagged(self):
+        for name in (
+            "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",
+            "SEEKR_GENRE_MAX_PER_ARTIST", "MAX_WORKERS",
+        ):
+            self.assertFalse(settings.get(name).restart_required, name)
+
+
+class PrecedenceTest(_SettingsFixture):
+    def test_db_override_beats_env(self):
+        self.db.set_setting("config.PROXY_IP_COUNT", "7")
+        with patch.dict(os.environ, {"PROXY_IP_COUNT": "2"}):
+            value, source = settings.resolve(self.db, "PROXY_IP_COUNT")
+        self.assertEqual((value, source), ("7", "custom"))
+
+    def test_env_beats_default(self):
+        with patch.dict(os.environ, {"PROXY_IP_COUNT": "2"}):
+            value, source = settings.resolve(self.db, "PROXY_IP_COUNT")
+            effective = settings.resolve_effective(self.db, "PROXY_IP_COUNT")
+        self.assertEqual((value, source), ("2", "env"))
+        self.assertEqual(effective, "2")
+
+    def test_default_when_nothing_set(self):
+        with patch.dict(os.environ, {"PROXY_IP_COUNT": ""}):
+            value, source = settings.resolve(self.db, "PROXY_IP_COUNT")
+            effective = settings.resolve_effective(self.db, "PROXY_IP_COUNT")
+        self.assertEqual((value, source), (None, ""))
+        self.assertEqual(effective, "1")
+
+    def test_file_value_is_display_only(self):
+        with patch.dict(os.environ, {"USER_AGENT": ""}):
+            value, source = settings.resolve(
+                self.db, "USER_AGENT", {"USER_AGENT": "from-file/1.0"},
+            )
+            effective = settings.resolve_effective(self.db, "USER_AGENT")
+        self.assertEqual((value, source), ("from-file/1.0", "file"))
+        # The effective chain never reads the file.
+        self.assertEqual(effective, settings.get("USER_AGENT").default)
+
+    def test_reset_reverts_to_env(self):
+        self.db.set_setting("config.PROXY_IP_COUNT", "7")
+        self.db.delete_setting("config.PROXY_IP_COUNT")
+        with patch.dict(os.environ, {"PROXY_IP_COUNT": "2"}):
+            value, source = settings.resolve(self.db, "PROXY_IP_COUNT")
+        self.assertEqual((value, source), ("2", "env"))
+
+    def test_sensitive_key_ignores_smuggled_db_row(self):
+        # A row written behind the API's back must not take effect: secrets
+        # are env-only by construction.
+        self.db.set_setting("config.DISCOGS_TOKEN", "evil")
+        with patch.dict(os.environ, {"DISCOGS_TOKEN": "real"}):
+            value, source = settings.resolve(self.db, "DISCOGS_TOKEN")
+        self.assertEqual((value, source), ("real", "env"))
+
+    def test_resolve_overrides_returns_only_stored_keys(self):
+        self.db.set_setting("config.PROXY_IP_COUNT", "7")
+        self.db.set_setting("config.DISCOGS_TOKEN", "evil")  # non-editable
+        self.assertEqual(
+            settings.resolve_overrides(self.db), {"PROXY_IP_COUNT": "7"},
+        )
+
+    def test_resolve_typed_falls_back_on_junk_env(self):
+        with patch.dict(os.environ, {"SEEKR_GENRE_MAX_PER_ARTIST": "lots"}):
+            self.assertEqual(
+                settings.resolve_typed(self.db, "SEEKR_GENRE_MAX_PER_ARTIST"),
+                5,
+            )
+
+    def test_boot_snapshot_covers_restart_keys_only(self):
+        snap = settings.boot_snapshot(self.db)
+        self.assertEqual(sorted(snap), sorted(settings.RESTART_NAMES))
+        self.assertNotIn("MAX_WORKERS", snap)  # live key
+
+    def test_values_differ_compares_typed(self):
+        self.assertFalse(settings.values_differ("HTTP_READ_TIMEOUT", "30", "30.0"))
+        self.assertTrue(settings.values_differ("HTTP_READ_TIMEOUT", "30", "31"))
+        self.assertFalse(settings.values_differ("PROXY_VERIFY_LANES", "on", "1"))
+
+
+class ValidateTest(unittest.TestCase):
+    def _ok(self, name, raw, expected):
+        self.assertEqual(settings.validate(name, raw), expected)
+
+    def _bad(self, name, raw):
+        with self.assertRaises(ValueError, msg=f"{name}={raw!r}"):
+            settings.validate(name, raw)
+
+    def test_source_priority(self):
+        self._ok("SOURCE_PRIORITY", "deezer, Discogs", "deezer,discogs")
+        self._ok(
+            "SOURCE_PRIORITY", "musicbrainz,deezer,discogs",
+            "musicbrainz,deezer,discogs",
+        )
+        self._bad("SOURCE_PRIORITY", "deezer,deezer")        # dup
+        self._bad("SOURCE_PRIORITY", "spotify")              # unknown
+        self._bad("SOURCE_PRIORITY", ",,")                   # empty tokens
+
+    def test_user_agents_must_be_non_empty(self):
+        self._ok("USER_AGENT", " my-agent/1.0 ", "my-agent/1.0")
+        self._bad("USER_AGENT", "   ")
+        self._ok("MB_USER_AGENT", "app/1 ( a@b.c )", "app/1 ( a@b.c )")
+
+    def test_genre_min_share(self):
+        self._ok("SEEKR_GENRE_MIN_SHARE", "0.45", "0.45")
+        self._ok("SEEKR_GENRE_MIN_SHARE", "0", "0.0")
+        self._ok("SEEKR_GENRE_MIN_SHARE", "1", "1.0")
+        self._bad("SEEKR_GENRE_MIN_SHARE", "1.1")
+        self._bad("SEEKR_GENRE_MIN_SHARE", "-0.1")
+        self._bad("SEEKR_GENRE_MIN_SHARE", "third")
+        self._bad("SEEKR_GENRE_MIN_SHARE", "nan")
+
+    def test_genre_min_albums(self):
+        self._ok("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "0", "0")
+        self._ok("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "3", "3")
+        self._bad("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "-1")
+        self._bad("SEEKR_GENRE_MIN_ALBUMS_FOR_AGG", "2.5")
+
+    def test_genre_max_per_artist(self):
+        self._ok("SEEKR_GENRE_MAX_PER_ARTIST", "1", "1")
+        self._bad("SEEKR_GENRE_MAX_PER_ARTIST", "0")
+
+    def test_rate_limit_profile(self):
+        self._ok("RATE_LIMIT_PROFILE", "Proxy", "proxy")
+        self._ok("RATE_LIMIT_PROFILE", "default", "default")
+        self._bad("RATE_LIMIT_PROFILE", "turbo")
+
+    def test_proxy_ip_count(self):
+        self._ok("PROXY_IP_COUNT", "6", "6")
+        self._bad("PROXY_IP_COUNT", "0")
+        self._bad("PROXY_IP_COUNT", "six")
+
+    def test_proxy_verify_lanes_bool(self):
+        for raw in ("1", "true", "YES", "on"):
+            self._ok("PROXY_VERIFY_LANES", raw, "1")
+        for raw in ("0", "false", "No", "off"):
+            self._ok("PROXY_VERIFY_LANES", raw, "0")
+        self._bad("PROXY_VERIFY_LANES", "maybe")
+
+    def test_echo_url(self):
+        self._ok(
+            "PROXY_VERIFY_ECHO_URL", "https://api.ipify.org?format=json",
+            "https://api.ipify.org?format=json",
+        )
+        self._bad("PROXY_VERIFY_ECHO_URL", "ftp://host")
+        self._bad("PROXY_VERIFY_ECHO_URL", "not a url")
+
+    def test_max_workers(self):
+        self._ok("MAX_WORKERS", "1", "1")
+        self._ok("MAX_WORKERS", str(settings.MAX_PARALLEL_ARTISTS),
+                 str(settings.MAX_PARALLEL_ARTISTS))
+        self._bad("MAX_WORKERS", "0")
+        self._bad("MAX_WORKERS", str(settings.MAX_PARALLEL_ARTISTS + 1))
+
+    def test_http_timeouts_strictly_positive(self):
+        self._ok("HTTP_CONNECT_TIMEOUT", "2.5", "2.5")
+        self._bad("HTTP_CONNECT_TIMEOUT", "0")
+        self._bad("HTTP_READ_TIMEOUT", "-1")
+        self._bad("HTTP_READ_TIMEOUT", "inf")
+
+    def test_blank_is_rejected(self):
+        # Blank means "reset" and is handled by the caller, never stored.
+        self._bad("USER_AGENT", "")
+        self._bad("PROXY_IP_COUNT", None)
+
+    def test_non_editable_key_is_rejected(self):
+        self._bad("DISCOGS_TOKEN", "tok")
+        self._bad("NO_SUCH_KEY", "x")
+
+
+class RedactUrlTest(unittest.TestCase):
+    def test_password_masked_user_kept(self):
+        self.assertEqual(
+            settings.redact_url("http://user:pw@host:3128"),
+            "http://user:••••@host:3128",
+        )
+
+    def test_no_credentials_untouched(self):
+        self.assertEqual(
+            settings.redact_url("http://host:3128"), "http://host:3128",
+        )
+
+    def test_user_only_untouched(self):
+        self.assertEqual(
+            settings.redact_url("socks5://user@host"), "socks5://user@host",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

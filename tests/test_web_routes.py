@@ -1054,6 +1054,125 @@ class SettingsPageTest(_RouteFixture):
             r = self.client.get("/ui/settings", headers=_HEADERS)
         self.assertIn("env-missing", r.text)
 
+    # ---- editable settings -------------------------------------------
+
+    def _no_csrf(self):
+        return patch.object(web, "_csrf_header_ok", lambda request: True)
+
+    def test_save_round_trip_stores_override(self):
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Genre aggregation",
+                "SEEKR_GENRE_MAX_PER_ARTIST": "3",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(
+            self.db.get_setting("config.SEEKR_GENRE_MAX_PER_ARTIST"), "3",
+        )
+        # The re-rendered section shows the value with custom provenance.
+        self.assertIn("custom", r.text)
+        self.assertIn("Saved.", r.text)
+
+    def test_save_validation_error_writes_nothing(self):
+        # validate-all-before-write: the invalid share value must also keep
+        # the valid sibling field from being stored.
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Genre aggregation",
+                "SEEKR_GENRE_MIN_SHARE": "1.5",
+                "SEEKR_GENRE_MAX_PER_ARTIST": "3",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("must be at most 1", r.text)
+        self.assertIsNone(self.db.get_setting("config.SEEKR_GENRE_MIN_SHARE"))
+        self.assertIsNone(
+            self.db.get_setting("config.SEEKR_GENRE_MAX_PER_ARTIST"),
+        )
+
+    def test_save_blank_deletes_override(self):
+        self.db.set_setting("config.SEEKR_GENRE_MAX_PER_ARTIST", "3")
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "Genre aggregation",
+                "SEEKR_GENRE_MAX_PER_ARTIST": "",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(
+            self.db.get_setting("config.SEEKR_GENRE_MAX_PER_ARTIST"),
+        )
+
+    def test_save_requires_csrf(self):
+        r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+            "section": "Genre aggregation",
+            "SEEKR_GENRE_MAX_PER_ARTIST": "3",
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Session expired", r.text)
+        self.assertIsNone(
+            self.db.get_setting("config.SEEKR_GENRE_MAX_PER_ARTIST"),
+        )
+
+    def test_save_unknown_section_400(self):
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/save", headers=_HEADERS, data={
+                "section": "No such section",
+            })
+        self.assertEqual(r.status_code, 400)
+
+    def test_reset_deletes_override(self):
+        self.db.set_setting("config.PROXY_IP_COUNT", "9")
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/reset", headers=_HEADERS, data={
+                "name": "PROXY_IP_COUNT",
+            })
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(self.db.get_setting("config.PROXY_IP_COUNT"))
+
+    def test_reset_rejects_sensitive_key(self):
+        with self._no_csrf():
+            r = self.client.post("/ui/settings/reset", headers=_HEADERS, data={
+                "name": "DISCOGS_TOKEN",
+            })
+        self.assertEqual(r.status_code, 400)
+
+    def test_restart_key_override_shows_pending_chip(self):
+        # The boot snapshot was taken at lifespan startup; an override that
+        # changes a restart-required key's resolution flags the row.
+        self.db.set_setting("config.PROXY_IP_COUNT", "9")
+        r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertIn("restart-pending", r.text)
+
+    def test_live_key_override_shows_no_pending_chip(self):
+        self.db.set_setting("config.MAX_WORKERS", "9")
+        r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertNotIn("restart-pending", r.text)
+
+    def test_db_override_wins_over_env_in_display(self):
+        self.db.set_setting(
+            "config.SOURCE_PRIORITY", "deezer,discogs,musicbrainz",
+        )
+        with patch.dict(
+            os.environ, {"SOURCE_PRIORITY": "discogs,musicbrainz,deezer"},
+        ):
+            r = self.client.get("/ui/settings", headers=_HEADERS)
+        self.assertIn("deezer,discogs,musicbrainz", r.text)
+
+    def test_restart_returns_panel_and_signals_self(self):
+        # TestClient runs background tasks inline, so the SIGTERM (and its
+        # grace sleep) must be stubbed or it would stop the test process.
+        with self._no_csrf(), patch.object(web.os, "kill") as kill, \
+                patch.object(web.time, "sleep"):
+            r = self.client.post("/ui/settings/restart", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("restarting", r.text)
+        kill.assert_called_once()
+
+    def test_restart_requires_csrf(self):
+        with patch.object(web.os, "kill") as kill:
+            r = self.client.post("/ui/settings/restart", headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+        kill.assert_not_called()
+
 
 class RedactUrlTest(unittest.TestCase):
     def test_password_masked_user_kept(self):
