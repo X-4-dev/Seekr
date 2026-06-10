@@ -20,6 +20,16 @@ class TestIsDocker:
 
 
 # --------------------------------------------------------------------------- #
+# trim_memory
+# --------------------------------------------------------------------------- #
+class TestTrimMemory:
+    def test_never_raises(self, s):
+        # glibc-only call; must be a silent no-op everywhere else (e.g. Windows
+        # dev machines, musl images).
+        s.trim_memory()
+
+
+# --------------------------------------------------------------------------- #
 # slskd_version_check
 # --------------------------------------------------------------------------- #
 class TestSlskdVersionCheck:

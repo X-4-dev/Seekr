@@ -96,6 +96,7 @@ remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
 search_workers = None
+folder_cache_max_folders = 5000
 max_user_rejections = None
 rejection_decay_hours = None
 allowed_filetypes = []
@@ -132,6 +133,21 @@ grab_list_file_path = None
 # Memoized result of the slskd version check. The slskd version cannot change
 # during a single run, so we only query it once instead of on every folder fetch.
 slskd_version_supported = None
+
+
+def trim_memory():
+    """
+    Asks glibc to return freed heap pages to the OS (malloc_trim). CPython's
+    allocator + glibc otherwise keep the process RSS parked at its high-water
+    mark, which matters here because the search phase churns through large
+    search-response/directory payloads and the process then sits in the
+    download-monitoring loop for hours. No-op on non-glibc platforms.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 # ===========================================================================
@@ -245,6 +261,28 @@ def is_resource_fork(filename):
     """Returns True for Synology and macOS resource fork files that should never be downloaded."""
     bare = filename.split("\\")[-1]
     return any(bare.startswith(p) or bare.endswith(p) for p in RESOURCE_FORK_PATTERNS)
+
+
+# File fields the matching/enqueue pipeline actually reads from cached peer
+# directory listings: filename (matching, enqueue paths), size (enqueue), and
+# the audio attributes consulted by filetype checks. Everything else slskd
+# returns is dropped before caching to keep folder_cache small.
+CACHED_FILE_FIELDS = ("filename", "size", "bitRate", "sampleRate", "bitDepth")
+
+def slim_directory(directory):
+    """
+    Returns a slimmed copy of a slskd directory listing containing only the
+    fields the rest of the pipeline reads. Peer libraries are large and
+    folder_cache is held in memory for the whole run and persisted to disk,
+    so unused fields are pure overhead.
+    """
+    return {
+        "name": directory.get("name", ""),
+        "files": [
+            {k: f[k] for k in CACHED_FILE_FIELDS if k in f}
+            for f in directory.get("files", [])
+        ],
+    }
 
 
 def download_filter(allowed_filetype, directory):
@@ -441,6 +479,9 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
                         broken_user.append(username)
                 logger.debug(f"Updated broken users {broken_user}")
                 return False, {}, ""
+            # Slim before caching/matching: only the fields the pipeline reads
+            # are kept, so the cache stays small in memory and on disk.
+            directory = slim_directory(directory)
             with folder_cache_lock:
                 # setdefault avoids a lost-update race where one thread resets
                 # folder_cache[username] to {} after another has stored a dir.
@@ -1279,7 +1320,14 @@ def monitor_downloads(grab_list, failed_grab):
         delete_album("Rejected download, re-queuing for next search run:")
         return True
 
+    poll_count = 0
     while True:
+        # Heap freed by completed imports and status polling otherwise stays
+        # resident for the rest of this (potentially hours-long) loop; trim it
+        # back to the OS every ~5 minutes of polling.
+        poll_count += 1
+        if poll_count % 60 == 0:
+            trim_memory()
         # Whether any album classified as "downloading" this cycle and is still
         # being tracked after its handlers ran. classify_album_state mutates the
         # stall counter as a side effect, so it must be called exactly once per
@@ -1374,6 +1422,10 @@ def grab_most_wanted(albums):
     set AND (denylist disabled OR the album has hit max_search_failures).
     """
     grab_list, failed_search, failed_grab = search_and_queue(albums)
+    # The search phase churns through large search-response payloads that are
+    # garbage by now; release them before the (potentially hours-long)
+    # monitoring phase pins the high-water mark as resident memory.
+    trim_memory()
     log_grab_summary(grab_list, failed_grab)
     logger.info(f"Waiting for downloads... monitor at: {''.join([slskd_host_url, slskd_url_base, 'downloads'])}")
     monitor_downloads(grab_list, failed_grab)
@@ -1705,7 +1757,36 @@ def save_rejections(file_path, rejections):
         logger.error(f"Error saving rejections: {ex}")
 
 
-def load_folder_cache(file_path, ttl_hours=24):
+def cap_folder_cache(cache, max_folders):
+    """
+    Evicts the oldest folder entries (by cached_at) until the cache holds at
+    most max_folders entries across all users. Bounds the cache's memory and
+    on-disk size regardless of TTL or how many albums are processed per run.
+    0 (or less) = unlimited. Mutates and returns the cache.
+    """
+    if max_folders <= 0:
+        return cache
+    total = sum(len(folders) for folders in cache.values())
+    if total <= max_folders:
+        return cache
+    all_entries = [
+        (data.get("cached_at", 0), username, folder)
+        for username, folders in cache.items()
+        for folder, data in folders.items()
+    ]
+    all_entries.sort()
+    for _, username, folder in all_entries[: total - max_folders]:
+        del cache[username][folder]
+        if not cache[username]:
+            del cache[username]
+    logger.info(
+        f"Folder cache: evicted {total - max_folders} oldest folder entr(ies) "
+        f"to stay under the {max_folders} entry cap"
+    )
+    return cache
+
+
+def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
     """
     Loads the persisted folder cache from disk, discarding any entries
     older than ttl_hours to prevent stale peer directory data building up.
@@ -1732,11 +1813,12 @@ def load_folder_cache(file_path, ttl_hours=24):
             expired += 1
     if expired:
         logger.info(f"Folder cache: expired {expired} user entr(ies) older than {ttl_hours}h")
+    cleaned = cap_folder_cache(cleaned, max_folders)
     logger.info(f"Loaded folder cache with {len(cleaned)} user entr(ies)")
     return cleaned
 
 
-def save_folder_cache(file_path, cache):
+def save_folder_cache(file_path, cache, max_folders=5000):
     """
     Saves the folder cache to disk, injecting a cached_at timestamp into each
     entry that doesn't have one yet so TTL can be enforced on the next load.
@@ -1753,6 +1835,7 @@ def save_folder_cache(file_path, cache):
                 entry = dict(data)
                 entry.setdefault("cached_at", now)
                 stamped[username][folder] = entry
+        stamped = cap_folder_cache(stamped, max_folders)
         with open(file_path, "w") as f:
             json.dump(stamped, f, indent=2)
         logger.info(f"Saved folder cache with {len(stamped)} user entr(ies)")
@@ -2032,6 +2115,7 @@ def load_settings(cfg):
 def initialize_runtime_state(cfg):
     """Reset in-memory caches and load the persisted folder cache."""
     global search_cache, broken_user, user_load, user_rejections, folder_cache
+    global folder_cache_max_folders
     search_cache = {}
     broken_user = []
     user_load = {}
@@ -2039,10 +2123,17 @@ def initialize_runtime_state(cfg):
     # rather than resetting every invocation; entries outside the decay window
     # are pruned on load so old rejections age out.
     user_rejections = load_rejections(rejections_path, rejection_decay_hours)
+    # Total folder entries kept across all users (0 = unlimited). Full peer
+    # directory listings are heavy, so this bounds memory regardless of TTL.
+    folder_cache_max_folders = cfg.getint("Slskd", "folder_cache_max_folders", fallback=5000)
     folder_cache = load_folder_cache(
         folder_cache_path,
-        ttl_hours=cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24)
+        ttl_hours=cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24),
+        max_folders=folder_cache_max_folders,
     )
+    # Parsing a large cache spikes the heap well past its steady-state size;
+    # hand the freed pages back so RSS reflects what's actually live.
+    trim_memory()
 
 
 def initialize_api_clients():
@@ -2149,7 +2240,7 @@ def main():
 
     finally:
         if folder_cache_loaded:
-            save_folder_cache(folder_cache_path, folder_cache)
+            save_folder_cache(folder_cache_path, folder_cache, max_folders=folder_cache_max_folders)
         # Only remove a lock this process actually acquired — a --no-lock-file
         # run must not delete the lock of a concurrently running instance.
         if lock_acquired and os.path.exists(lock_file_path):

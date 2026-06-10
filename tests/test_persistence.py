@@ -235,6 +235,73 @@ class TestFolderCache:
         assert "newdir" in loaded["user"]
         assert "olddir" not in loaded["user"]
 
+    def test_cap_evicts_oldest_first(self, s):
+        now = time.time()
+        cache = {
+            "u1": {
+                "oldest": {"files": [], "cached_at": now - 300},
+                "newest": {"files": [], "cached_at": now},
+            },
+            "u2": {"middle": {"files": [], "cached_at": now - 100}},
+        }
+        s.cap_folder_cache(cache, 2)
+        assert "oldest" not in cache.get("u1", {})
+        assert "newest" in cache["u1"]
+        assert "middle" in cache["u2"]
+
+    def test_cap_removes_emptied_user(self, s):
+        now = time.time()
+        cache = {
+            "u1": {"old": {"files": [], "cached_at": now - 300}},
+            "u2": {"new": {"files": [], "cached_at": now}},
+        }
+        s.cap_folder_cache(cache, 1)
+        assert "u1" not in cache
+        assert "new" in cache["u2"]
+
+    def test_cap_zero_is_unlimited(self, s):
+        now = time.time()
+        cache = {"u": {f"d{i}": {"files": [], "cached_at": now} for i in range(10)}}
+        s.cap_folder_cache(cache, 0)
+        assert len(cache["u"]) == 10
+
+    def test_save_applies_cap(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        now = time.time()
+        cache = {"u": {
+            "old": {"files": [], "cached_at": now - 300},
+            "new": {"files": [], "cached_at": now},
+        }}
+        s.save_folder_cache(str(path), cache, max_folders=1)
+        saved = json.loads(path.read_text())
+        assert "old" not in saved.get("u", {})
+        assert "new" in saved["u"]
+
+    def test_load_applies_cap(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        now = time.time()
+        raw = {"u": {
+            "old": {"files": [], "cached_at": now - 300},
+            "new": {"files": [], "cached_at": now},
+        }}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24, max_folders=1)
+        assert "old" not in loaded.get("u", {})
+        assert "new" in loaded["u"]
+
+    def test_save_cap_keeps_unstamped_entries_as_newest(self, s, tmp_path):
+        # Entries added this run have no cached_at until save stamps them with
+        # "now" — capping must evict previously-persisted older entries first.
+        path = tmp_path / "fc.json"
+        cache = {"u": {
+            "persisted": {"files": [], "cached_at": time.time() - 300},
+            "fresh": {"files": []},
+        }}
+        s.save_folder_cache(str(path), cache, max_folders=1)
+        saved = json.loads(path.read_text())
+        assert "fresh" in saved["u"]
+        assert "persisted" not in saved.get("u", {})
+
 
 # --------------------------------------------------------------------------- #
 # grab list

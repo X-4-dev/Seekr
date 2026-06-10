@@ -380,7 +380,7 @@ class TestMonitorDownloads:
         # initialize_runtime_state is what loads the persisted tally at startup.
         cfg = __import__("configparser").ConfigParser()
         cfg["Slskd"] = {"folder_cache_ttl_hours": "24"}
-        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {})
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {})
         s.initialize_runtime_state(cfg)
         assert len(s.user_rejections["baduser"]) == 2
 
@@ -406,7 +406,7 @@ class TestMonitorDownloads:
                           {"baduser": [_ts(hours_ago=500), _ts(hours_ago=600)]})
         cfg = __import__("configparser").ConfigParser()
         cfg["Slskd"] = {"folder_cache_ttl_hours": "24"}
-        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {})
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {})
         s.initialize_runtime_state(cfg)
         # Stale entries pruned on load.
         assert "baduser" not in s.user_rejections

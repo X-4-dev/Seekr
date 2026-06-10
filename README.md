@@ -374,6 +374,13 @@ stalled_speed_polls = 12
 # are discarded on startup.
 folder_cache_ttl_hours = 24
 
+# NEW: Total folder entries kept in the folder cache across all users; the
+# oldest entries are evicted first when the cap is exceeded. The cache is held
+# in memory for the whole run and persisted to folder_cache.json, so an
+# unbounded cache directly inflates the container's memory footprint.
+# 0 = unlimited. Default 5000.
+folder_cache_max_folders = 5000
+
 [Search Settings]
 search_type = first_page
 # Options: first_page | incrementing_page | all
@@ -441,7 +448,7 @@ These files are written to the `--var-dir` directory (default: working directory
 | File | Purpose |
 |---|---|
 | `grab_list.json` | In-progress downloads. Persisted each poll cycle and resumed on restart. |
-| `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. |
+| `folder_cache.json` | Cached peer directory listings, slimmed to the fields the matcher uses. Entries expire after `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` and `rejection_decay_hours`. Accumulates across runs; entries age out of the decay window. |
 | `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. |

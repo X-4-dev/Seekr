@@ -189,7 +189,7 @@ def test_main_fatal_error_exits_nonzero(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
     monkeypatch.setattr(s, "collect_wanted_records",
                         MagicMock(side_effect=RuntimeError("boom")))
-    monkeypatch.setattr(s, "save_folder_cache", lambda p, c: None)
+    monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
     with pytest.raises(SystemExit) as exc:
         s.main()
     assert exc.value.code == 1

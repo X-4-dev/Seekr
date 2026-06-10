@@ -17,6 +17,9 @@ RUN sed -i 's/\r$//' run.sh \
 
 ENV PYTHONUNBUFFERED=1
 ENV IN_DOCKER=Yes
+# Cap glibc per-thread malloc arenas: the import/search threads otherwise
+# multiply arenas and the freed-but-retained heap inflates container RSS.
+ENV MALLOC_ARENA_MAX=2
 
 ENTRYPOINT ["tini", "-g", "--"]
 CMD ["/app/run.sh"]

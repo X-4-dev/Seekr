@@ -388,6 +388,18 @@ The file is divided into labelled sections: Matching & Filtering, Release Select
 
 ---
 
+### Performance: Folder cache memory footprint bounded
+
+**Problem:** `folder_cache` stored complete SLSKD directory listings — every field of every file a peer shares — held in memory for the whole run and persisted to `folder_cache.json`. On instances processing many albums per run the file grew to hundreds of MB, which expanded to well over 1 GB of resident memory when loaded, and `json.load`/`json.dump` of the whole structure spiked the peak even higher.
+
+**Changed:**
+- Directory listings are slimmed before caching (`slim_directory`): only the fields the matching/enqueue pipeline reads are kept (`filename`, `size`, `bitRate`, `sampleRate`, `bitDepth`).
+- The cache is capped at `folder_cache_max_folders` total folder entries (default 5000, 0 = unlimited), evicting oldest-first by `cached_at`, enforced on both load and save.
+- `trim_memory()` (glibc `malloc_trim`, no-op elsewhere) returns freed heap to the OS after the cache load, after the search phase, and periodically during the download-monitoring loop, so RSS no longer sits at the search-phase high-water mark for hours.
+- The Docker image sets `MALLOC_ARENA_MAX=2` to limit per-thread glibc arena growth.
+
+---
+
 ## Config Reference
 
 Complete `config.ini` with all changes annotated.
@@ -422,6 +434,11 @@ stalled_speed_polls = 12
 # NEW: How long (hours) to keep peer directory listings in the folder cache
 # before expiring them on the next startup. Default is 24 hours.
 folder_cache_ttl_hours = 24
+
+# NEW: Total folder entries kept in the folder cache across all users,
+# evicting oldest first. Bounds the cache's memory and on-disk size.
+# 0 = unlimited. Default 5000.
+folder_cache_max_folders = 5000
 
 [Search Settings]
 search_type = first_page

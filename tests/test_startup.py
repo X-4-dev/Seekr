@@ -146,7 +146,7 @@ class TestInitialize:
     def test_runtime_state_reset(self, s, monkeypatch):
         s.search_cache = {"stale": 1}
         s.broken_user = ["x"]
-        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {"u": {}})
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {"u": {}})
         cfg = configparser.ConfigParser()
         cfg["Slskd"] = {"folder_cache_ttl_hours": "12"}
         s.initialize_runtime_state(cfg)
@@ -158,7 +158,7 @@ class TestInitialize:
         from tests.test_persistence import _ts
         s.rejection_decay_hours = 168
         s.save_rejections(s.rejections_path, {"baduser": [_ts(hours_ago=1), _ts(hours_ago=2)]})
-        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours: {})
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {})
         cfg = configparser.ConfigParser()
         cfg["Slskd"] = {"folder_cache_ttl_hours": "12"}
         s.initialize_runtime_state(cfg)
@@ -327,7 +327,7 @@ class TestMain:
         monkeypatch.setattr(s, "reset_failure_list", lambda: None)
         monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
         monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
-        monkeypatch.setattr(s, "save_folder_cache", lambda p, c: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
         s.main()
         # Lock file cleaned up on exit.
         assert not lock.exists()
@@ -354,6 +354,6 @@ class TestMain:
         ran = []
         monkeypatch.setattr(s, "run_grab_cycle", lambda recs: ran.append(recs) or 0)
         monkeypatch.setattr(s, "report_final_results", lambda c: None)
-        monkeypatch.setattr(s, "save_folder_cache", lambda p, c: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
         s.main()
         assert ran == [[{"id": 1}]]

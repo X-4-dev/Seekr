@@ -148,6 +148,32 @@ class TestCheckForMatch:
         # Cached for the user/dir.
         assert "gooduser" in s.folder_cache
 
+    def test_fetched_directory_is_slimmed_before_caching(self, s, mock_slskd):
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        s.slskd_version_supported = True
+        directory_payload = {
+            "name": "remote\\dir",
+            "fileCount": 1,
+            "files": [{
+                "filename": "Track One.flac",
+                "size": 999,
+                "code": 1,
+                "extension": ".flac",
+                "isLocked": False,
+            }],
+        }
+        mock_slskd.users.directory.return_value = [directory_payload]
+        found, directory, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["remote\\dir"], "gooduser", "Album"
+        )
+        assert found is True
+        cached = s.folder_cache["gooduser"]["remote\\dir"]
+        assert set(cached.keys()) == {"name", "files"}
+        assert cached["files"] == [{"filename": "Track One.flac", "size": 999}]
+        # The directory handed back for matching/enqueue is the slimmed one.
+        assert directory is cached
+
     def test_uses_cache_when_present(self, s, mock_slskd):
         s.minimum_match_ratio = 0.5
         s.allowed_filetypes = ["flac"]

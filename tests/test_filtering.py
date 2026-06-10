@@ -117,6 +117,49 @@ class TestDownloadFilter:
 
 
 # --------------------------------------------------------------------------- #
+# slim_directory
+# --------------------------------------------------------------------------- #
+class TestSlimDirectory:
+    def test_drops_unused_fields(self, s):
+        directory = {
+            "name": "remote\\dir",
+            "fileCount": 2,
+            "locked": False,
+            "files": [{
+                "filename": "song.flac",
+                "size": 1234,
+                "bitRate": 1411,
+                "sampleRate": 44100,
+                "bitDepth": 16,
+                "code": 1,
+                "extension": ".flac",
+                "isLocked": False,
+                "length": 240,
+            }],
+        }
+        slimmed = s.slim_directory(directory)
+        assert set(slimmed.keys()) == {"name", "files"}
+        assert slimmed["files"] == [{
+            "filename": "song.flac",
+            "size": 1234,
+            "bitRate": 1411,
+            "sampleRate": 44100,
+            "bitDepth": 16,
+        }]
+
+    def test_missing_optional_fields_skipped(self, s):
+        directory = {"files": [{"filename": "a.flac", "size": 1}]}
+        slimmed = s.slim_directory(directory)
+        assert slimmed["name"] == ""
+        assert slimmed["files"] == [{"filename": "a.flac", "size": 1}]
+
+    def test_input_not_mutated(self, s):
+        directory = {"name": "d", "files": [{"filename": "a.flac", "junk": 1}]}
+        s.slim_directory(directory)
+        assert directory["files"][0]["junk"] == 1
+
+
+# --------------------------------------------------------------------------- #
 # is_blacklisted
 # --------------------------------------------------------------------------- #
 class TestIsBlacklisted:
