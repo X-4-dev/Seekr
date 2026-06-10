@@ -29,15 +29,41 @@
       if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
     }
 
+    // Keep the global hide/show button honest: it reads "Show all" only once
+    // every artist is collapsed, "Hide all" otherwise.
+    function syncToggleAll() {
+      var btn = document.getElementById("toggle-all-wanted");
+      if (!btn) return;
+      var groups = document.querySelectorAll("#wanted-wrap .wanted-group");
+      var allCollapsed = groups.length > 0;
+      groups.forEach(function (g) {
+        if (!g.classList.contains("collapsed")) allCollapsed = false;
+      });
+      btn.setAttribute("aria-expanded", allCollapsed ? "false" : "true");
+      btn.textContent = allCollapsed ? "Show all" : "Hide all";
+    }
+
     // Collapse/expand an artist's release list. Mirrors the per-album
     // "tracks" toggle: a second click hides what the first revealed.
     document.addEventListener("click", function (e) {
+      var all = e.target.closest("#toggle-all-wanted");
+      if (all) {
+        var collapse = all.getAttribute("aria-expanded") !== "false";
+        document.querySelectorAll("#wanted-wrap .wanted-group").forEach(function (section) {
+          section.classList.toggle("collapsed", collapse);
+          var t = section.querySelector(".wanted-group__toggle");
+          if (t) t.setAttribute("aria-expanded", collapse ? "false" : "true");
+        });
+        syncToggleAll();
+        return;
+      }
       var btn = e.target.closest(".wanted-group__toggle");
       if (!btn) return;
       var section = btn.closest(".wanted-group");
       if (!section) return;
       var collapsed = section.classList.toggle("collapsed");
       btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      syncToggleAll();
     });
 
     document.addEventListener("change", function (e) {
