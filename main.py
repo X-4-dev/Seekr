@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal, Optional
@@ -41,6 +42,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_tag,
     parse_duration,
+    summarize_sync_reports,
     sync_all_artists,
     sync_artist,
 )
@@ -285,6 +287,10 @@ app.add_middleware(
 # The JSON API paths are untouched; the UI never collides with them.
 app.state.db = db
 app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
+# Outcome of the most recent full sync, regardless of which entry point
+# (POST /sync or the web UI) started it. Replaced wholesale (never mutated)
+# so readers always see a consistent snapshot; rendered by the UI sync page.
+app.state.full_sync_state = {"summary": None, "error": None, "params": None}
 app.mount(
     "/static",
     StaticFiles(directory=str(Path(__file__).parent / "static")),
@@ -900,15 +906,38 @@ def full_sync(
     if not _full_sync_lock.acquire(blocking=False):
         return {"status": "sync_already_running"}
 
+    # Echoed back by the UI's sync panel alongside the outcome, so a result
+    # of "3 artists" is explainable ("oh — prefix B, skip 7d").
+    run_params = {
+        "skip": skip_synced_within if skip_within else None,
+        "prefix": clean_prefix,
+        "tracks": tracks,
+    }
+
     def _run():
+        t0 = time.monotonic()
         try:
-            sync_all_artists(
+            reports = sync_all_artists(
                 sources, db,
                 max_workers=effective_workers,
                 name_prefix=clean_prefix,
                 skip_synced_within=skip_within,
                 track_scope=tracks,
             )
+            app.state.full_sync_state = {
+                "summary": summarize_sync_reports(
+                    reports, time.monotonic() - t0,
+                ),
+                "error": None,
+                "params": run_params,
+            }
+        except Exception:
+            log.exception("full sync failed")
+            app.state.full_sync_state = {
+                "summary": None,
+                "error": "Full sync failed — check the server logs.",
+                "params": run_params,
+            }
         finally:
             _full_sync_lock.release()
 

@@ -27,6 +27,15 @@
         <span>synced {{ artist.synced_at[:10] }}</span>
       {% endif %}
     </div>
+    {% if artist.discogs_id or artist.mb_id or artist.deezer_id %}
+    {# Outbound links to the matched source records — the quickest way to
+       spot a wrong match after an import. #}
+    <div class="hero__links">
+      {% if artist.discogs_id %}<a href="https://www.discogs.com/artist/{{ artist.discogs_id }}" target="_blank" rel="noopener">Discogs ↗</a>{% endif %}
+      {% if artist.mb_id %}<a href="https://musicbrainz.org/artist/{{ artist.mb_id }}" target="_blank" rel="noopener">MusicBrainz ↗</a>{% endif %}
+      {% if artist.deezer_id %}<a href="https://www.deezer.com/artist/{{ artist.deezer_id }}" target="_blank" rel="noopener">Deezer ↗</a>{% endif %}
+    </div>
+    {% endif %}
     {% if genres %}
     <div class="genre-tags">
       {% for g in genres %}<a class="genre-tag" href="/ui?genres={{ g.id }}"
@@ -51,6 +60,21 @@
           hx-post="/ui/artists/{{ artist.id }}/wanted"
           hx-target="#albums-wrap" hx-swap="innerHTML"
           hx-include="#owned-filter, #sort-state, #dir-state">Want all missing</button>
+  <button class="ghost"
+          hx-post="/ui/artists/{{ artist.id }}/unwanted"
+          hx-confirm="Clear every wanted mark for {{ artist.name }}?"
+          hx-target="#albums-wrap" hx-swap="innerHTML"
+          hx-include="#owned-filter, #sort-state, #dir-state">Un-want all</button>
+  <button class="ghost"
+          title="Re-fetch this artist's discography from the sources"
+          hx-post="/ui/artists/{{ artist.id }}/sync"
+          hx-target="#artist-sync-status" hx-swap="outerHTML">Sync now</button>
+</div>
+
+{# Stable live region: the inner #artist-sync-status is swapped by the
+   button and its own poll, so the aria-live wrapper sits outside it. #}
+<div aria-live="polite">
+  {% include "_artist_sync_status.html" %}
 </div>
 
 <div id="albums-wrap">

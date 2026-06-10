@@ -26,6 +26,8 @@
       </span>
       {% endif %}
     </span>
+    <span class="artist-row__sync"
+          title="Last synced: {{ a.synced_at[:16].replace('T', ' ') if a.synced_at else 'never' }}">{{ a.synced_at|rel_age }}</span>
     <span class="badge mode-{{ a.monitor_mode }}">{{ a.monitor_mode }}</span>
   </a>
   {% endfor %}

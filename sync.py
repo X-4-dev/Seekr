@@ -197,6 +197,28 @@ class SyncReport:
     errors: list[str] = dataclasses.field(default_factory=list)
 
 
+def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict:
+    """Aggregate the per-artist reports of a full sync into the flat dict
+    the UI's sync-status panel renders: overall tallies, error lines
+    prefixed with the artist they came from, and a human-readable duration."""
+    mins, secs = divmod(int(duration_s), 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        duration_text = f"{hours}h {mins}m"
+    elif mins:
+        duration_text = f"{mins}m {secs}s"
+    else:
+        duration_text = f"{secs}s"
+    return {
+        "artists": len(reports),
+        "albums": sum(r.albums_synced for r in reports),
+        "tracks": sum(r.tracks_fetched for r in reports),
+        "errors": [f"{r.artist_name}: {e}" for r in reports for e in r.errors],
+        "duration_text": duration_text,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+    }
+
+
 def _collect_discogs(
     sources: SourceRegistry,
     discogs_id: int,

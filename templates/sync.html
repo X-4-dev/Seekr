@@ -5,18 +5,55 @@
 <h1>Full sync</h1>
 <p class="lead">
   Re-fetches every monitored artist's discography from the configured
-  sources. Long-running and rate-limited; progress shows in the container
-  logs.
+  sources. Long-running and rate-limited; the skip window keeps repeat runs
+  cheap by leaving recently synced artists alone.
 </p>
-<div class="controls">
-  <button hx-post="/ui/sync/start" hx-target="#sync-status" hx-swap="outerHTML">
-    Start full sync
-  </button>
-</div>
+<form class="lastfm-form sync-form" hx-post="/ui/sync/start" hx-target="#sync-status"
+      hx-swap="outerHTML">
+  <label class="field">
+    <span>Skip if synced within</span>
+    <select name="skip">
+      <option value="">Don't skip — sync everyone</option>
+      <option value="24h">24 hours</option>
+      <option value="7d" selected>7 days</option>
+      <option value="30d">30 days</option>
+    </select>
+  </label>
+  <label class="field">
+    <span>Name prefix</span>
+    <input type="text" name="prefix" placeholder="all artists"
+           autocomplete="off"
+           title="Only sync artists whose names start with this (e.g. B)">
+  </label>
+  <label class="field">
+    <span>Fetch tracks for</span>
+    <select name="tracks">
+      <option value="missing" selected>missing albums</option>
+      <option value="owned">owned albums</option>
+      <option value="all">all albums</option>
+    </select>
+  </label>
+  <button type="submit">Start full sync</button>
+</form>
 {# Stable live region: the inner #sync-status is swapped on each poll,
    so the aria-live wrapper must sit outside it to announce changes. #}
 <div aria-live="polite">
   <div id="sync-status" hx-get="/ui/partials/sync-status"
        hx-trigger="load" hx-swap="outerHTML"></div>
 </div>
+
+<section class="source-health">
+  <h2>Sources</h2>
+  <p class="muted">One live lookup per source — catches an expired token or
+    proxy trouble before a sync quietly comes back thin. Spends a few
+    rate-limited calls.</p>
+  <div class="controls">
+    <button class="ghost"
+            hx-get="/ui/partials/source-health"
+            hx-target="#source-health-results" hx-swap="innerHTML"
+            hx-indicator="#source-health-busy">Check sources</button>
+    <span id="source-health-busy" class="htmx-indicator muted">checking…</span>
+  </div>
+  <div id="source-health-results" aria-live="polite"></div>
+</section>
 {% endblock %}

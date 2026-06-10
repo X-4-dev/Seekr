@@ -5,10 +5,26 @@
 <h1>Add artist</h1>
 <p class="lead">Search Discogs by name, then add the match — seekr cross-resolves
   MusicBrainz and Deezer and pulls the full discography.</p>
-<input class="search" type="search" name="q" placeholder="Search Discogs…"
-       autocomplete="off" autofocus
-       hx-get="/ui/partials/discogs-search"
-       hx-trigger="input changed delay:300ms, search"
-       hx-target="#search-results">
+<div class="add-controls">
+  <input class="search" type="search" name="q" placeholder="Search Discogs…"
+         autocomplete="off" autofocus
+         hx-get="/ui/partials/discogs-search"
+         hx-trigger="input changed delay:300ms, search"
+         hx-target="#search-results">
+  <label class="field add-monitor">
+    <span>Monitor</span>
+    <select id="add-monitor-mode" name="monitor_mode"
+            title="Monitor mode for the artist you add: 'all' wants every album">
+      {% for m in monitor_modes %}
+      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+      {% endfor %}
+    </select>
+  </label>
+</div>
+{# Stable live region: the inner #add-status is swapped by the result rows'
+   Add buttons and its own poll, so the aria-live wrapper sits outside it. #}
+<div aria-live="polite">
+  {% include "_add_status.html" %}
+</div>
 <div id="search-results"></div>
 {% endblock %}

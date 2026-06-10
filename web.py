@@ -22,6 +22,9 @@ import logging
 import os
 import secrets
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
 from typing import Optional
@@ -38,12 +41,18 @@ from fastapi import (
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from matching import strip_disambiguation
+
 from sync import (
     DEFAULT_PARALLEL_ARTISTS,
     add_and_sync_artist,
+    fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
     import_lastfm_tag,
+    parse_duration,
+    summarize_sync_reports,
     sync_all_artists,
+    sync_artist,
 )
 
 log = logging.getLogger(__name__)
@@ -51,6 +60,33 @@ log = logging.getLogger(__name__)
 SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+
+def _rel_age(iso: Optional[str]) -> str:
+    """Compact age of a stored ISO timestamp for list scanning: 'today',
+    '3d', '2w', '8mo', '1y' — or 'never' for a missing value. Timestamps
+    are stored naive-UTC; treat them as such."""
+    if not iso:
+        return "never"
+    try:
+        dt = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    days = (datetime.now(timezone.utc) - dt).days
+    if days < 1:
+        return "today"
+    if days < 14:
+        return f"{days}d"
+    if days < 70:
+        return f"{days // 7}w"
+    if days < 730:
+        return f"{days // 30}mo"
+    return f"{days // 365}y"
+
+
+templates.env.filters["rel_age"] = _rel_age
 
 router = APIRouter()
 
@@ -330,7 +366,15 @@ def genres_page(request: Request):
 @router.get("/ui/add", include_in_schema=False)
 def add_page(request: Request):
     return templates.TemplateResponse(
-        request, "add.html", _ctx(request, nav_active="add")
+        request, "add.html",
+        _ctx(
+            request,
+            nav_active="add",
+            monitor_modes=_MONITOR_MODES,
+            # Status-panel state rendered inline (no page-load probe), so a
+            # revisit mid-add immediately shows the running import.
+            **_add_status_ctx(),
+        ),
     )
 
 
@@ -348,44 +392,105 @@ def partial_discogs_search(request: Request, q: str = ""):
     )
 
 
+# Add-artist job state, same shape and rationale as the Last.fm import
+# state: the lock marks "running", the dict holds the latest outcome and is
+# replaced wholesale so readers always see a consistent snapshot. The add's
+# initial sync can run for minutes on a prolific artist — far past browser
+# timeouts — which is why it's a background task and not an inline call.
+_add_lock = threading.Lock()
+_add_state: dict = {"name": None, "result": None, "error": None}
+
+
+def _add_status_ctx(*, error: Optional[str] = None) -> dict:
+    """Template context for the add-status panel. A passed `error` is a
+    transient validation problem (bad CSRF) and overrides the stored one."""
+    running = _add_lock.locked()
+    state = _add_state
+    return {
+        "running": running,
+        "add_name": state.get("name"),
+        # While running, the state still holds the previous add; gate it so
+        # a stale read can't flash the last result mid-run.
+        "result": None if running else state.get("result"),
+        "error": error if error else (None if running else state.get("error")),
+    }
+
+
+def _add_status_response(request: Request, *, error: Optional[str] = None) -> Response:
+    return templates.TemplateResponse(
+        request, "_add_status.html", _add_status_ctx(error=error),
+    )
+
+
 @router.post("/ui/add", include_in_schema=False)
 def add_artist(
     request: Request,
+    background_tasks: BackgroundTasks,
     discogs_id: int = Form(...),
     name: str = Form(...),
     thumb: str = Form(""),
+    monitor_mode: str = Form("all"),
     csrf: str = Form(""),
 ):
-    """Add a Discogs-anchored artist and navigate to its record.
+    """Start adding a Discogs-anchored artist in the background and return
+    the polling status panel.
 
     add_and_sync_artist owns the whole pipeline — dedup by cross-ref,
     MB/Deezer name resolution (with the Discogs "(2)" suffix stripped),
-    add, initial sync, and rollback on sync failure. This handler only
-    maps its outcomes onto redirects: an artist that already exists (by
-    cross-ref or exact re-add) just navigates to the existing record; a
-    failed sync bounces back to the add page.
+    add, initial sync, and rollback on sync failure. This handler parks
+    its outcome in _add_state for the status partial: "exists" renders as
+    a link to the known record, "ok" as the added artist's summary.
     """
+    global _add_state
     if not _csrf_value_ok(request, csrf):
-        return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
-
-    try:
-        result = add_and_sync_artist(
-            request.app.state.sources,
-            request.app.state.db,
-            source="discogs",
-            source_artist_id=str(discogs_id),
-            name=name,
-            thumb=thumb or None,
-            discogs_id=discogs_id,
-            monitor_mode="all",
+        return _add_status_response(
+            request, error="Session expired — reload and try again.",
         )
-    except Exception:
-        log.exception("add + initial sync failed for %s", name)
-        return RedirectResponse("/ui/add", status_code=_SEE_OTHER)
+    if monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
 
-    return RedirectResponse(
-        f"/ui/artists/{result['artist_id']}", status_code=_SEE_OTHER
-    )
+    if not _add_lock.acquire(blocking=False):
+        # An add is already running; show its status and keep polling.
+        return _add_status_response(request)
+
+    _add_state = {"name": name, "result": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _add_state
+        try:
+            result = add_and_sync_artist(
+                sources, db,
+                source="discogs",
+                source_artist_id=str(discogs_id),
+                name=name,
+                thumb=thumb or None,
+                discogs_id=discogs_id,
+                monitor_mode=monitor_mode,
+            )
+            _add_state = {"name": name, "result": result, "error": None}
+        except Exception:
+            log.exception("add + initial sync failed for %s", name)
+            _add_state = {
+                "name": name, "result": None,
+                "error": f"Adding {name} failed — check the server logs. "
+                         "Nothing was kept.",
+            }
+        finally:
+            _add_lock.release()
+
+    background_tasks.add_task(_run)
+    return _add_status_response(request)
+
+
+@router.get("/ui/partials/add-status", include_in_schema=False)
+def partial_add_status(request: Request, poll: int = 0):
+    if poll and _add_lock.locked():
+        # Mid-run 2s poll — 204 makes htmx skip the swap so the aria-live
+        # wrapper only announces the start and the finish.
+        return Response(status_code=204)
+    return _add_status_response(request)
 
 
 # ---------------------------------------------------------------------------
@@ -544,12 +649,14 @@ def artist_detail(
         _ctx(
             request,
             nav_active="library",
-            artist=artist,
             albums=albums,
             genres=db.get_genres_for_artist(artist_id),
             sort=sort,
             dir=direction,
             owned=owned,
+            # Includes `artist`, plus the sync-panel state so the page can
+            # render the panel inline instead of probing on every visit.
+            **_artist_sync_ctx(artist),
         ),
     )
 
@@ -616,6 +723,26 @@ def mark_all_wanted(
     return _albums_fragment(request, db, artist, sort, direction, owned)
 
 
+@router.post("/ui/artists/{artist_id}/unwanted", include_in_schema=False)
+def unmark_all_wanted(
+    request: Request,
+    artist_id: int,
+    sort: str = Form("year"),
+    direction: str = Form("asc", alias="dir"),
+    owned: str = Form("all"),
+):
+    """Clear every wanted mark for the artist — the inverse of
+    mark_all_wanted (and the UI face of DELETE /artists/{id}/wanted)."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    db.set_wanted_for_artist(artist_id, False)
+    return _albums_fragment(request, db, artist, sort, direction, owned)
+
+
 @router.post("/ui/artists/{artist_id}/delete", include_in_schema=False)
 def delete_artist(request: Request, artist_id: int, csrf: str = Form("")):
     if not _csrf_value_ok(request, csrf):
@@ -624,6 +751,116 @@ def delete_artist(request: Request, artist_id: int, csrf: str = Form("")):
         )
     request.app.state.db.remove_artist(artist_id)
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
+
+
+# Single-artist sync job state, same shape and rationale as the Last.fm
+# import state above: the lock marks "running", the dict holds the latest
+# run and is replaced wholesale so readers see a consistent snapshot. One
+# artist sync at a time — concurrent syncs would just contend for the same
+# per-source rate budget.
+_artist_sync_lock = threading.Lock()
+_artist_sync_state: dict = {
+    "artist_id": None, "name": None, "report": None, "error": None,
+}
+
+
+def _artist_sync_ctx(artist: dict) -> dict:
+    """Template context for the per-artist sync panel. The last run's
+    outcome is only surfaced on the page of the artist it belongs to."""
+    state = _artist_sync_state
+    running = _artist_sync_lock.locked()
+    mine = state.get("artist_id") == artist["id"]
+    return {
+        "artist": artist,
+        "sync_running": running,
+        "sync_name": state.get("name"),
+        "sync_is_mine": mine,
+        "sync_report": state.get("report") if mine and not running else None,
+        "sync_error": state.get("error") if mine and not running else None,
+    }
+
+
+@router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
+def artist_sync_start(
+    request: Request, artist_id: int, background_tasks: BackgroundTasks,
+):
+    """Start a background discography sync for one artist and return the
+    polling status panel. A single artist can still take minutes through
+    the rate-limited proxy, so it runs as a background task like the
+    Last.fm import; if a sync is already running the panel just reports it."""
+    global _artist_sync_state
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    sources = request.app.state.sources
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+
+    if _artist_sync_lock.acquire(blocking=False):
+        _artist_sync_state = {
+            "artist_id": artist_id, "name": artist["name"],
+            "report": None, "error": None,
+        }
+
+        def _run() -> None:
+            global _artist_sync_state
+            try:
+                report = sync_artist(sources, db, artist_id)
+                _artist_sync_state = {
+                    "artist_id": artist_id, "name": artist["name"],
+                    "report": report, "error": None,
+                }
+            except Exception:
+                log.exception("artist sync failed for %s", artist_id)
+                _artist_sync_state = {
+                    "artist_id": artist_id, "name": artist["name"],
+                    "report": None,
+                    "error": "Sync failed — check the server logs.",
+                }
+            finally:
+                _artist_sync_lock.release()
+
+        background_tasks.add_task(_run)
+    return templates.TemplateResponse(
+        request, "_artist_sync_status.html", _artist_sync_ctx(artist),
+    )
+
+
+@router.get("/ui/artists/{artist_id}/sync-status", include_in_schema=False)
+def artist_sync_status(
+    request: Request,
+    artist_id: int,
+    poll: int = 0,
+    sort: str = "year",
+    direction: str = Query("asc", alias="dir"),
+    owned: str = "all",
+):
+    running = _artist_sync_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll — 204 makes htmx skip the swap so the aria-live
+        # wrapper only announces the start and the finish.
+        return Response(status_code=204)
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    ctx = _artist_sync_ctx(artist)
+    # A poll that got this far just watched this artist's run finish:
+    # refresh the albums table out-of-band (with the page's current
+    # sort/filter, carried by hx-include) so the new discography shows up
+    # without a manual reload.
+    if poll and _artist_sync_state.get("artist_id") == artist_id:
+        albums, sort, direction, owned = _prepare_albums(
+            db, artist_id, sort, direction, owned
+        )
+        ctx.update(
+            refresh_albums=True, albums=albums,
+            sort=sort, dir=direction, owned=owned,
+        )
+    return templates.TemplateResponse(
+        request, "_artist_sync_status.html", ctx,
+    )
 
 
 def _matches_owned_filter(album: dict, owned: str) -> bool:
@@ -675,12 +912,64 @@ def toggle_album_wanted(request: Request, album_id: int, owned: str = Form("all"
 @router.get("/ui/albums/{album_id}/tracks", include_in_schema=False)
 def album_tracks(request: Request, album_id: int):
     db = request.app.state.db
-    if db.get_album(album_id) is None:
+    album = db.get_album(album_id)
+    if album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return templates.TemplateResponse(
         request,
         "_album_tracks.html",
-        {"album_id": album_id, "media": db.get_album_tracks(album_id)},
+        {
+            "album_id": album_id,
+            "media": db.get_album_tracks(album_id),
+            # Offer an on-demand fetch only when no listing was ever pulled;
+            # a synced-but-empty album means the sources had nothing.
+            "can_fetch": not album.get("tracks_synced_at"),
+        },
+    )
+
+
+@router.post("/ui/albums/{album_id}/tracks/fetch", include_in_schema=False)
+def fetch_album_tracks_ui(request: Request, album_id: int):
+    """Pull a missing track listing from the sources on demand — the UI
+    counterpart of POST /albums/{id}/tracks. Synchronous: it's a couple of
+    source calls for one album, well within an HTMX request's tolerance."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    sources = request.app.state.sources
+    album = db.get_album(album_id)
+    if album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+
+    fetch_failed = False
+    if not album.get("tracks_synced_at"):
+        try:
+            tracks = fetch_tracks_for_single_album(sources, db, album_id)
+        except Exception:
+            log.exception("track fetch failed for album %s", album_id)
+            tracks = None
+            fetch_failed = True
+        if tracks:
+            db.save_tracks(
+                album_id,
+                [{
+                    "medium_number": t.medium_number,
+                    "position": t.position,
+                    "title": t.title,
+                } for t in tracks],
+            )
+    return templates.TemplateResponse(
+        request,
+        "_album_tracks.html",
+        {
+            "album_id": album_id,
+            "media": db.get_album_tracks(album_id),
+            "fetch_attempted": True,
+            "fetch_failed": fetch_failed,
+            # Leave the button available after a failure so it can be
+            # retried; an attempt that found nothing hides it.
+            "can_fetch": fetch_failed,
+        },
     )
 
 
@@ -712,6 +1001,26 @@ def _wanted_fragment(request: Request, db) -> Response:
     )
 
 
+@router.get("/ui/wanted.txt", include_in_schema=False)
+def wanted_export(request: Request):
+    """The wanted list as plain text — one "Artist — Title (Year)" line per
+    release, for handing to whatever does the actual shopping. Strips the
+    Discogs "(2)" disambiguation suffix the way the JSON API does, since
+    these names are searched on external services."""
+    rows = request.app.state.db.get_all_wanted_missing(with_tracks=False)
+    lines = []
+    for a in rows:
+        year = f" ({a['releaseDate'][:4]})" if a.get("releaseDate") else ""
+        lines.append(
+            f"{strip_disambiguation(a['artistName'])} — {a['title']}{year}"
+        )
+    return Response(
+        "\n".join(lines) + ("\n" if lines else ""),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="wanted.txt"'},
+    )
+
+
 @router.get("/ui/wanted", include_in_schema=False)
 def wanted(request: Request):
     return templates.TemplateResponse(
@@ -738,40 +1047,150 @@ def remove_wanted(request: Request, album_ids: list[int] = Form(default=[])):
 # ---------------------------------------------------------------------------
 
 
+def _sync_status_response(request: Request) -> Response:
+    """Render the full-sync status panel: the running badge while a sync is
+    active, the last run's summary/error (parked in app.state.full_sync_state
+    by whichever entry point ran it — this UI or POST /sync) once idle."""
+    running = request.app.state.full_sync_lock.locked()
+    # getattr-with-default so a main.py from before full_sync_state existed
+    # can't 500 this route (same defensive stance as the lastfm state).
+    state = getattr(request.app.state, "full_sync_state", None) or {}
+    return templates.TemplateResponse(
+        request, "_sync_status.html",
+        {
+            "running": running,
+            # While running, the state still holds the *previous* run; gate
+            # it so the panel never shows a stale outcome mid-sync.
+            "summary": None if running else state.get("summary"),
+            "error": None if running else state.get("error"),
+            "params": None if running else state.get("params"),
+        },
+    )
+
+
 @router.get("/ui/sync", include_in_schema=False)
 def sync_page(request: Request):
-    running = request.app.state.full_sync_lock.locked()
     return templates.TemplateResponse(
-        request, "sync.html", _ctx(request, nav_active="sync", running=running)
+        request, "sync.html", _ctx(request, nav_active="sync")
     )
 
 
 @router.get("/ui/partials/sync-status", include_in_schema=False)
-def partial_sync_status(request: Request):
-    running = request.app.state.full_sync_lock.locked()
+def partial_sync_status(request: Request, poll: int = 0):
+    if poll and request.app.state.full_sync_lock.locked():
+        # Mid-run 2s poll with nothing new to say — 204 makes htmx skip the
+        # swap (no aria-live re-announcement); the panel changes at the end.
+        return Response(status_code=204)
+    return _sync_status_response(request)
+
+
+# Stable, public records used as connectivity canaries — one cheap lookup
+# per source. Their content doesn't matter, only that the source answers.
+_HEALTH_PROBES = (
+    ("Discogs", lambda s: s.discogs.get("/artists/1")),
+    ("MusicBrainz",
+     lambda s: s.musicbrainz.get("/artist/b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d")),
+    ("Deezer", lambda s: s.deezer.get("/artist/27")),
+    # top_artists_for_tag returns [] on transport failure or a bad key, so
+    # an empty list for a tag this popular is itself the failure signal.
+    ("Last.fm", lambda s: s.lastfm.top_artists_for_tag("rock", limit=1)),
+)
+
+
+@router.get("/ui/partials/source-health", include_in_schema=False)
+def partial_source_health(request: Request):
+    """Live connectivity check, one call per source, behind the Sync page's
+    "Check sources" button. Deliberately button-triggered rather than run on
+    page load: every probe spends a rate-limited call. Probes run in
+    parallel so the panel answers in one round-trip's worth of latency."""
+    sources = request.app.state.sources
+
+    def _probe(check) -> dict:
+        name, fn = check
+        t0 = time.monotonic()
+        ok, note = False, ""
+        try:
+            ok = bool(fn(sources))
+            if not ok:
+                note = "empty response — bad token/key or upstream trouble"
+        except Exception as exc:
+            note = f"{type(exc).__name__}: {exc}"[:160]
+            log.warning("source health probe failed for %s: %s", name, note)
+        return {
+            "name": name, "ok": ok, "note": note,
+            "ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    with ThreadPoolExecutor(max_workers=len(_HEALTH_PROBES)) as pool:
+        checks = list(pool.map(_probe, _HEALTH_PROBES))
     return templates.TemplateResponse(
-        request, "_sync_status.html", {"running": running}
+        request, "_source_health.html", {"checks": checks},
     )
 
 
 @router.post("/ui/sync/start", include_in_schema=False)
-def sync_start(request: Request, background_tasks: BackgroundTasks):
+def sync_start(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    skip: str = Form("7d"),
+    prefix: str = Form(""),
+    tracks: str = Form("missing"),
+):
+    """Start a full sync with the form's options. Mirrors main.full_sync's
+    normalization: bad values fall back to the safe defaults rather than
+    erroring, since they can only arrive via a hand-crafted request."""
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     lock = request.app.state.full_sync_lock
+    app_state = request.app.state
     db = request.app.state.db
     sources = request.app.state.sources
+
+    if tracks not in ("missing", "owned", "all"):
+        tracks = "missing"
+    clean_prefix = prefix.rstrip("*%").strip() or None
+    skip_within = None
+    if skip:
+        try:
+            skip_within = parse_duration(skip)
+        except ValueError:
+            pass  # unknown select value -> no skip window
+    run_params = {
+        "skip": skip if skip_within else None,
+        "prefix": clean_prefix,
+        "tracks": tracks,
+    }
+
     # Mirror main.full_sync: acquire non-blocking; if a sync is already
     # running, fall through and just report the running state.
     if lock.acquire(blocking=False):
         def _run() -> None:
+            t0 = time.monotonic()
             try:
-                sync_all_artists(sources, db, max_workers=DEFAULT_PARALLEL_ARTISTS)
+                reports = sync_all_artists(
+                    sources, db,
+                    max_workers=DEFAULT_PARALLEL_ARTISTS,
+                    name_prefix=clean_prefix,
+                    skip_synced_within=skip_within,
+                    track_scope=tracks,
+                )
+                app_state.full_sync_state = {
+                    "summary": summarize_sync_reports(
+                        reports, time.monotonic() - t0,
+                    ),
+                    "error": None,
+                    "params": run_params,
+                }
+            except Exception:
+                log.exception("full sync failed")
+                app_state.full_sync_state = {
+                    "summary": None,
+                    "error": "Full sync failed — check the server logs.",
+                    "params": run_params,
+                }
             finally:
                 lock.release()
         background_tasks.add_task(_run)
-    return templates.TemplateResponse(
-        request, "_sync_status.html", {"running": lock.locked()}
-    )
+    return _sync_status_response(request)
 
 

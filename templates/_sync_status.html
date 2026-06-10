@@ -1,7 +1,46 @@
-<div id="sync-status"{% if running %} hx-get="/ui/partials/sync-status" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+{# Full-sync status panel — swap target for the start form, the page-load
+   probe, and its own 2s poll while a run is active (the poll returns 204
+   mid-run, so the aria-live wrapper only announces transitions). Once idle
+   it shows the last run's outcome from app.state.full_sync_state, whichever
+   entry point (UI or POST /sync) produced it. #}
+<div id="sync-status"{% if running %} hx-get="/ui/partials/sync-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if running %}
     <span class="badge running">Full sync running…</span>
+    <p class="muted">Safe to navigate away — the result will be waiting here
+      when you come back. Per-artist progress shows in the container logs.</p>
   {% else %}
+    {% if error %}
+      <div class="error-box">{{ error }}</div>
+    {% elif summary %}
+    <div class="sync-summary">
+      <p class="lead">Last sync — <strong>{{ summary.artists }}</strong>
+        artist{{ '' if summary.artists == 1 else 's' }} in {{ summary.duration_text }}
+        <span class="muted">(finished {{ summary.finished_at }})</span>.</p>
+      <ul class="results">
+        <li class="result"><span class="rname">Albums synced</span><strong>{{ summary.albums }}</strong></li>
+        <li class="result"><span class="rname">Track listings fetched</span><strong>{{ summary.tracks }}</strong></li>
+        {% if summary.errors %}
+        <li class="result"><span class="rname">Errors</span><strong>{{ summary.errors|length }}</strong></li>
+        {% endif %}
+      </ul>
+      {% if params %}
+      <p class="muted sync-params">
+        {%- if params.skip %}Skipped artists synced within {{ params.skip }}{% else %}No skip window{% endif %}
+        {%- if params.prefix %} &middot; prefix &ldquo;{{ params.prefix }}&rdquo;{% endif %}
+        &middot; tracks: {{ params.tracks }}</p>
+      {% endif %}
+      {% if summary.errors %}
+      <details>
+        <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+        <ul>
+          {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+          {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+        </ul>
+      </details>
+      {% endif %}
+    </div>
+    {% else %}
     <span class="badge">Idle</span>
+    {% endif %}
   {% endif %}
 </div>

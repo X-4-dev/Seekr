@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -416,30 +417,58 @@ class UiPostTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIsNone(self.db.get_artist(aid))
 
-    def test_add_artist_creates_and_redirects(self):
-        # The handler delegates to sync.add_and_sync_artist; patch the
-        # initial sync it performs internally so no source calls happen,
-        # while the real dedup/add still writes the artist row.
-        with self._no_csrf(), patch("sync.sync_artist"):
-            r = self.client.post(
-                "/ui/add", headers=_HEADERS,
-                data={"discogs_id": "5", "name": "New", "csrf": "x"},
-                follow_redirects=False,
-            )
-        self.assertEqual(r.status_code, 303)
-        self.assertIsNotNone(self.db.find_artist_by_any_cross_ref(discogs_id=5))
+    def _bare_album(self):
+        """An album with no stored tracks (tracks_synced_at unset)."""
+        aid = self._artist("Tracky")
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return self.db.get_albums_for_artist(aid)[0]["id"]
 
-    def test_add_artist_existing_redirects_to_record(self):
-        aid = self._artist("Existing", discogs_id=5)
-        with self._no_csrf(), patch("sync.sync_artist") as syn:
+    def test_album_tracks_empty_offers_fetch(self):
+        album_id = self._bare_album()
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn("Fetch from sources", r.text)
+
+    def test_album_tracks_fetch_saves_and_renders(self):
+        album_id = self._bare_album()
+        remote = [SimpleNamespace(medium_number=1, position=1, title="T1")]
+        with self._no_csrf(), \
+             patch.object(web, "fetch_tracks_for_single_album",
+                          return_value=remote):
             r = self.client.post(
-                "/ui/add", headers=_HEADERS,
-                data={"discogs_id": "5", "name": "Existing", "csrf": "x"},
-                follow_redirects=False,
+                f"/ui/albums/{album_id}/tracks/fetch", headers=_HEADERS,
             )
-        syn.assert_not_called()  # already known -> no re-sync
-        self.assertEqual(r.status_code, 303)
-        self.assertIn(f"/ui/artists/{aid}", r.headers["location"])
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("T1", r.text)
+        # Saved: a fresh GET shows the listing, no fetch button.
+        r2 = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn("T1", r2.text)
+        self.assertNotIn("Fetch from sources", r2.text)
+
+    def test_album_tracks_fetch_none_found(self):
+        album_id = self._bare_album()
+        with self._no_csrf(), \
+             patch.object(web, "fetch_tracks_for_single_album",
+                          return_value=[]):
+            r = self.client.post(
+                f"/ui/albums/{album_id}/tracks/fetch", headers=_HEADERS,
+            )
+        self.assertIn("sources have no track listing", r.text)
+        self.assertNotIn("Fetch from sources", r.text)
+
+    def test_album_tracks_fetch_failure_keeps_button(self):
+        album_id = self._bare_album()
+        with self._no_csrf(), \
+             patch.object(web, "fetch_tracks_for_single_album",
+                          side_effect=RuntimeError("boom")):
+            r = self.client.post(
+                f"/ui/albums/{album_id}/tracks/fetch", headers=_HEADERS,
+            )
+        self.assertIn("Track fetch failed", r.text)
+        self.assertIn("Fetch from sources", r.text)  # retry stays available
 
     def test_login_submit_wrong_password_401(self):
         r = self.client.post("/login", data={"password": "wrong"})
@@ -537,6 +566,366 @@ class LastfmImportRouteTest(_RouteFixture):
         self.assertFalse(web._lastfm_import_lock.locked())
         r = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
         self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class AddArtistRouteTest(_RouteFixture):
+    """POST /ui/add runs add_and_sync_artist as a background task (the
+    initial sync can take minutes on a prolific artist) and parks the
+    outcome in web._add_state for the status partial. sync.sync_artist is
+    patched so the real dedup/add/rollback runs without source calls."""
+
+    def setUp(self):
+        super().setUp()
+        web._add_state = {"name": None, "result": None, "error": None}
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _post(self, **data):
+        base = {"discogs_id": "5", "name": "New", "csrf": "x"}
+        base.update(data)
+        return self.client.post("/ui/add", headers=_HEADERS, data=base)
+
+    def test_add_creates_and_reports(self):
+        with self._no_csrf(), patch("sync.sync_artist"):
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        # Response was rendered before the task ran -> "running" panel.
+        self.assertIn("Adding New", r.text)
+        self.assertIsNotNone(self.db.find_artist_by_any_cross_ref(discogs_id=5))
+        self.assertFalse(web._add_lock.locked())
+        r2 = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("Added", r2.text)
+        self.assertIn("View artist", r2.text)
+
+    def test_add_passes_monitor_mode(self):
+        with self._no_csrf(), patch("sync.sync_artist"):
+            self._post(monitor_mode="none")
+        artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        self.assertEqual(artist["monitor_mode"], "none")
+
+    def test_add_existing_links_to_record(self):
+        aid = self._artist("Existing", discogs_id=5)
+        with self._no_csrf(), patch("sync.sync_artist") as syn:
+            self._post(name="Existing")
+        syn.assert_not_called()  # already known -> no re-sync
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("already in your library", r.text)
+        self.assertIn(f"/ui/artists/{aid}", r.text)
+
+    def test_poll_mid_run_returns_204(self):
+        self.assertTrue(web._add_lock.acquire(blocking=False))
+        try:
+            r = self.client.get(
+                "/ui/partials/add-status?poll=1", headers=_HEADERS,
+            )
+            self.assertEqual(r.status_code, 204)
+        finally:
+            web._add_lock.release()
+
+    def test_post_while_running_does_not_start_second_add(self):
+        self.assertTrue(web._add_lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), \
+                 patch.object(web, "add_and_sync_artist") as add:
+                r = self._post()
+            add.assert_not_called()
+            self.assertIn("Adding", r.text)
+        finally:
+            web._add_lock.release()
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch("sync.sync_artist", side_effect=RuntimeError("boom")):
+            self._post()
+        self.assertFalse(web._add_lock.locked())
+        # The failed initial sync rolled the artist back.
+        self.assertIsNone(self.db.find_artist_by_any_cross_ref(discogs_id=5))
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ArtistSyncRouteTest(_RouteFixture):
+    """POST /ui/artists/{id}/sync runs sync_artist as a background task
+    (lastfm pattern: lock marks running, module-global state holds the
+    outcome) and the status partial reports it; mid-run polls get 204."""
+
+    def setUp(self):
+        super().setUp()
+        web._artist_sync_state = {
+            "artist_id": None, "name": None, "report": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    @staticmethod
+    def _report(albums=3, tracks=2, errors=()):
+        return SimpleNamespace(
+            artist_name="Portishead", albums_synced=albums,
+            tracks_fetched=tracks, errors=list(errors),
+        )
+
+    def test_start_runs_sync_and_status_shows_report(self):
+        aid = self._artist("Portishead")
+        with self._no_csrf(), \
+             patch.object(web, "sync_artist",
+                          return_value=self._report()) as syn:
+            r = self.client.post(f"/ui/artists/{aid}/sync", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # Response was rendered before the task ran -> "running" panel.
+        self.assertIn("Syncing Portishead", r.text)
+        syn.assert_called_once()
+        self.assertFalse(web._artist_sync_lock.locked())
+        r2 = self.client.get(
+            f"/ui/artists/{aid}/sync-status", headers=_HEADERS,
+        )
+        self.assertIn("Synced 3 releases, 2 track listings", r2.text)
+
+    def test_poll_mid_run_returns_204(self):
+        aid = self._artist("A")
+        self.assertTrue(web._artist_sync_lock.acquire(blocking=False))
+        try:
+            r = self.client.get(
+                f"/ui/artists/{aid}/sync-status?poll=1", headers=_HEADERS,
+            )
+            self.assertEqual(r.status_code, 204)
+        finally:
+            web._artist_sync_lock.release()
+
+    def test_post_while_running_does_not_start_second_sync(self):
+        aid = self._artist("A")
+        self.assertTrue(web._artist_sync_lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), patch.object(web, "sync_artist") as syn:
+                r = self.client.post(
+                    f"/ui/artists/{aid}/sync", headers=_HEADERS,
+                )
+            syn.assert_not_called()
+            self.assertIn("Syncing", r.text)
+        finally:
+            web._artist_sync_lock.release()
+
+    def test_completion_poll_refreshes_albums_oob(self):
+        aid = self._artist("A")
+        web._artist_sync_state = {
+            "artist_id": aid, "name": "A",
+            "report": self._report(albums=1, tracks=0), "error": None,
+        }
+        r = self.client.get(
+            f"/ui/artists/{aid}/sync-status?poll=1", headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Synced 1 release", r.text)
+        self.assertIn('hx-swap-oob', r.text)  # albums table refresh rides along
+
+    def test_result_only_shown_on_its_own_artist_page(self):
+        aid = self._artist("A", sid="1")
+        other = self._artist("B", sid="2")
+        web._artist_sync_state = {
+            "artist_id": aid, "name": "A",
+            "report": self._report(), "error": None,
+        }
+        r = self.client.get(
+            f"/ui/artists/{other}/sync-status", headers=_HEADERS,
+        )
+        self.assertNotIn("Synced 3", r.text)
+
+    def test_failure_reports_error_and_releases_lock(self):
+        aid = self._artist("A")
+        with self._no_csrf(), \
+             patch.object(web, "sync_artist",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(f"/ui/artists/{aid}/sync", headers=_HEADERS)
+        self.assertFalse(web._artist_sync_lock.locked())
+        r = self.client.get(
+            f"/ui/artists/{aid}/sync-status", headers=_HEADERS,
+        )
+        self.assertIn("Sync failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class FullSyncRouteTest(_RouteFixture):
+    """The /ui/sync/start options form and the last-run summary parked in
+    app.state.full_sync_state (shared with POST /sync)."""
+
+    def setUp(self):
+        super().setUp()
+        main.app.state.full_sync_state = {
+            "summary": None, "error": None, "params": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_passes_options_and_records_summary(self):
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            r = self.client.post(
+                "/ui/sync/start", headers=_HEADERS,
+                data={"skip": "24h", "prefix": "B*", "tracks": "all"},
+            )
+        self.assertEqual(r.status_code, 200)
+        kw = syn.call_args.kwargs
+        self.assertEqual(kw["name_prefix"], "B")
+        self.assertEqual(kw["track_scope"], "all")
+        self.assertEqual(kw["skip_synced_within"], timedelta(hours=24))
+        # Outcome parked for the status partial: summary + echoed params.
+        r2 = self.client.get("/ui/partials/sync-status", headers=_HEADERS)
+        self.assertIn("Last sync", r2.text)
+        self.assertIn("24h", r2.text)
+
+    def test_start_defaults(self):
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists", return_value=[]) as syn:
+            self.client.post("/ui/sync/start", headers=_HEADERS)
+        kw = syn.call_args.kwargs
+        self.assertIsNone(kw["name_prefix"])
+        self.assertEqual(kw["track_scope"], "missing")
+        self.assertEqual(kw["skip_synced_within"], timedelta(days=7))
+
+    def test_status_poll_mid_run_returns_204(self):
+        lock = main.app.state.full_sync_lock
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            r = self.client.get(
+                "/ui/partials/sync-status?poll=1", headers=_HEADERS,
+            )
+            self.assertEqual(r.status_code, 204)
+        finally:
+            lock.release()
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "sync_all_artists",
+                          side_effect=RuntimeError("boom")):
+            self.client.post("/ui/sync/start", headers=_HEADERS)
+        self.assertFalse(main.app.state.full_sync_lock.locked())
+        r = self.client.get("/ui/partials/sync-status", headers=_HEADERS)
+        self.assertIn("Full sync failed", r.text)
+
+    def test_api_sync_records_summary_too(self):
+        with patch.object(main, "sync_all_artists", return_value=[]):
+            r = self.client.post("/sync", headers=_HEADERS)
+        self.assertEqual(r.json()["status"], "sync_started")
+        r2 = self.client.get("/ui/partials/sync-status", headers=_HEADERS)
+        self.assertIn("Last sync", r2.text)
+
+
+class RelAgeFilterTest(unittest.TestCase):
+    """The rel_age template filter behind the library's sync-age column."""
+
+    def test_buckets(self):
+        now = datetime.now(timezone.utc)
+        def age(**kw):
+            return web._rel_age((now - timedelta(**kw)).isoformat())
+        self.assertEqual(web._rel_age(None), "never")
+        self.assertEqual(age(hours=2), "today")
+        self.assertEqual(age(days=3), "3d")
+        self.assertEqual(age(days=21), "3w")
+        self.assertEqual(age(days=400), "13mo")
+        self.assertEqual(age(days=800), "2y")
+        self.assertEqual(web._rel_age("garbage"), "")
+
+    def test_naive_timestamps_treated_as_utc(self):
+        naive = (datetime.now(timezone.utc) - timedelta(days=3)) \
+            .replace(tzinfo=None).isoformat()
+        self.assertEqual(web._rel_age(naive), "3d")
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class UiFeatureTest(_RouteFixture):
+    """Un-want all, the wanted.txt export, hero source links, and the
+    source-health probe panel."""
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _wanted_album(self, artist="Apollo 440", title="Electro Glide"):
+        aid = self._artist(artist)
+        self.db.upsert_albums(aid, [{
+            "title": title, "year": 1997, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.set_album_wanted(album_id, True)
+        return aid, album_id
+
+    def test_unwant_all_clears_marks(self):
+        aid, album_id = self._wanted_album()
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/artists/{aid}/unwanted", headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_album(album_id)["wanted"], 0)
+
+    def test_unwant_all_unknown_artist_404(self):
+        with self._no_csrf():
+            r = self.client.post("/ui/artists/999/unwanted", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+    def test_wanted_export_txt(self):
+        self._wanted_album()
+        r = self.client.get("/ui/wanted.txt", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/plain", r.headers["content-type"])
+        self.assertIn("attachment", r.headers["content-disposition"])
+        self.assertIn("Apollo 440 — Electro Glide", r.text)
+
+    def test_wanted_export_strips_disambiguation(self):
+        self._wanted_album(artist="Dubstar (2)", title="Disgraceful")
+        r = self.client.get("/ui/wanted.txt", headers=_HEADERS)
+        self.assertIn("Dubstar — Disgraceful", r.text)
+
+    def test_artist_page_links_matched_sources_only(self):
+        aid = self._artist(
+            "Linked", discogs_id=123,
+            mb_id="b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d",
+        )
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertIn("discogs.com/artist/123", r.text)
+        self.assertIn("musicbrainz.org/artist/b10bbbfc", r.text)
+        self.assertNotIn("deezer.com/artist", r.text)  # no deezer match
+
+    def test_source_health_renders_failures(self):
+        # The fixture's fake sources lack .get entirely, so every probe
+        # raises and the panel must say so rather than 500.
+        r = self.client.get("/ui/partials/source-health", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        for name in ("Discogs", "MusicBrainz", "Deezer", "Last.fm"):
+            self.assertIn(name, r.text)
+        self.assertIn("failed", r.text)
+
+    def test_source_health_renders_ok_with_latency(self):
+        probes = (("Discogs", lambda s: {"id": 1}),)
+        with patch.object(web, "_HEALTH_PROBES", probes):
+            r = self.client.get(
+                "/ui/partials/source-health", headers=_HEADERS,
+            )
+        self.assertIn("ok", r.text)
+        self.assertIn("ms", r.text)
+        self.assertNotIn("failed", r.text)
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

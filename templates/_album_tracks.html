@@ -13,6 +13,20 @@
       </ol>
     {% endfor %}
   {% else %}
-    <p class="muted tracklist-empty">No track listing available.</p>
+    <p class="muted tracklist-empty">
+      {% if fetch_failed %}Track fetch failed — check the server logs.
+      {% elif fetch_attempted %}The sources have no track listing for this release.
+      {% else %}No track listing stored yet.{% endif %}
+      {% if can_fetch %}
+      {# hx-confirm unset: on the Wanted page this panel sits inside the
+         remove-form, whose hx-confirm would otherwise be inherited. #}
+      <button type="button" class="link"
+              hx-post="/ui/albums/{{ album_id }}/tracks/fetch"
+              hx-target="closest .album-tracks-panel" hx-swap="outerHTML"
+              hx-confirm="unset"
+              hx-indicator="#tfetch-{{ album_id }}">Fetch from sources</button>
+      <span id="tfetch-{{ album_id }}" class="htmx-indicator">fetching…</span>
+      {% endif %}
+    </p>
   {% endif %}
 </div>

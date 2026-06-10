@@ -403,6 +403,23 @@ select { cursor: pointer; }
 }
 .lastfm-summary { margin-top: 1.4rem; }
 .lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
+/* The full-sync page reuses the importer form/summary layout, but its first
+   field is a select, not a grow-to-fill text input. */
+.sync-form .field:first-of-type { flex: 0 0 auto; }
+.sync-form input[type="text"] { width: 11rem; }
+.sync-summary { margin-top: 1.4rem; }
+.sync-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
+.sync-summary .result:hover { border-color: var(--line); } /* rows are inert */
+/* Source connectivity panel on the sync page. */
+.source-health { margin-top: 2.2rem; }
+.source-health h2 { margin-bottom: 0.2rem; }
+.source-health .result { padding: 0.5rem 0.7rem; }
+.source-health .result:hover { border-color: var(--line); } /* rows are inert */
+.source-health .probe-note { font-size: 0.82rem; }
+#source-health-results { margin-top: 0.9rem; }
+/* Per-artist sync panel sits between the controls row and the albums table;
+   space its transient contents without reserving height while it's empty. */
+#artist-sync-status > * { margin: 0.4rem 0 0.9rem; }
 /* The gold hover border on .result signals "clickable" on the Add page;
    summary rows with no expandable name list aren't, so don't promise it. */
 .lastfm-summary .result:not(:has(.result-names)):hover { border-color: var(--line); }
@@ -452,6 +469,26 @@ select { cursor: pointer; }
 }
 .search::placeholder { color: var(--faint); }
 
+/* Add page: the Discogs search grows; the monitor-mode picker for new adds
+   sits on the same row and hugs its content. */
+.add-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.9rem;
+}
+.add-controls .search { flex: 1 1 16rem; width: auto; }
+.add-controls .add-monitor { margin: 0.4rem 0 1rem; }
+.add-controls .add-monitor span {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+/* Transient add-status contents get breathing room without reserving
+   height while the panel is empty (same approach as #artist-sync-status). */
+#add-status > * { margin: 0.2rem 0 1rem; }
+
 /* ---------- Badges / pills ---------- */
 
 .badge {
@@ -491,6 +528,11 @@ select { cursor: pointer; }
   color: var(--gold-2);
   border-color: rgba(230, 169, 60, 0.45);
   background: rgba(230, 169, 60, 0.10);
+}
+.badge.err {
+  color: var(--coral-2);
+  border-color: rgba(226, 103, 74, 0.45);
+  background: rgba(226, 103, 74, 0.10);
 }
 .badge.running::before {
   content: "";
@@ -719,7 +761,7 @@ a.genre-chip { text-decoration: none; }
 }
 .artist-row {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 0.7rem;
   min-width: 0;
@@ -749,6 +791,15 @@ a.genre-chip { text-decoration: none; }
   font-size: 0.6rem;
   letter-spacing: 0.04em;
   color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+/* Last-synced age — the staleness cue for "what would a 7d-skip sync pick
+   up". Compact ('3d', '2w', 'never'); the full date rides in the title. */
+.artist-row__sync {
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  color: var(--faint);
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 .artist-row__mono {
@@ -885,6 +936,13 @@ a.genre-chip { text-decoration: none; }
 }
 .hero__meta .dot { color: var(--faint); }
 .hero .genre-tags { margin-top: 0.6rem; }
+.hero__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.9rem;
+  margin-top: 0.45rem;
+  font-size: 0.82rem;
+}
 
 .controls {
   display: flex;
@@ -1067,6 +1125,7 @@ a.genre-chip { text-decoration: none; }
   padding-bottom: 0.7rem;
   border-bottom: 1px solid var(--line);
 }
+.wanted-toolbar .wanted-export { margin-left: auto; font-size: 0.88rem; }
 .wanted-toolbar label.inline {
   flex-direction: row;
   align-items: center;
@@ -1278,6 +1337,7 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 
 @media (max-width: 620px) {
   .hero { grid-template-columns: 1fr; text-align: left; }
+  .artist-row__sync { display: none; } /* density gives on phones */
   .hero__art { width: 92px; height: 92px; }
   .artist-index { grid-template-columns: 1fr; }
   .az { min-width: 1.55rem; padding: 0.34rem 0.26rem; }
