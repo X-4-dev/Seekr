@@ -30,6 +30,11 @@ services:
       # ./data/cache/seekr/ on the host) persist here. Back this up if you
       # care about your data.
       - ./data:/data
+      # Optional, read-only: enables ZIP downloads of owned albums from the
+      # web UI. Point at the same library `seekr scan` walks, and set
+      # SEEKR_MUSIC_ROOT=/music in .env (or on the Settings page). Albums
+      # become downloadable once a full scan has reported their locations.
+      # - /path/to/your/music:/music:ro
 
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8000/health"]

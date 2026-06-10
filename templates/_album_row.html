@@ -28,6 +28,9 @@
               hx-post="/ui/albums/{{ album.id }}/own"
               hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
               hx-include="#owned-filter">un-own</button>
+      {% if downloads_enabled and album.path %}
+      <a class="link" href="/ui/albums/{{ album.id }}/download">download</a>
+      {% endif %}
     {% else %}
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"

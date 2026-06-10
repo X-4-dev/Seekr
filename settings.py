@@ -236,6 +236,19 @@ SECTIONS = (
         ),
     },
     {
+        "title": "Music library",
+        "vars": (
+            Setting(
+                "SEEKR_MUSIC_ROOT", KIND_PLAIN, "downloads disabled",
+                "Path to the music library as this server sees it (the "
+                "read-only mount inside the container, e.g. /music). Enables "
+                "ZIP downloads of owned albums at the locations reported by "
+                "`seekr scan`. Blank disables and hides the download links.",
+                editable=True,
+            ),
+        ),
+    },
+    {
         "title": "Outbound proxy",
         "vars": (
             Setting(

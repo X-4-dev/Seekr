@@ -21,6 +21,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [CLI reference](#cli-reference)
 - [API reference](#api-reference)
 - [Importers](#importers)
+- [Downloading your albums](#downloading-your-albums)
 - [Troubleshooting](#troubleshooting)
 - [Data & backups](#data--backups)
 - [Project structure](#project-structure)
@@ -67,7 +68,7 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
-A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. With the music library mounted into the container and `SEEKR_MUSIC_ROOT` set (see [Downloads](#downloading-your-albums)), owned albums — and whole discographies — can be downloaded as ZIPs straight from the artist pages. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
 
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
 
@@ -102,6 +103,7 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
+| `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
 
 Data is persisted to `./data/` via a Docker volume.
 
@@ -458,8 +460,14 @@ curl http://localhost:8000/artists/42/albums
 # List monitored albums not yet owned (with track listings)
 curl http://localhost:8000/artists/42/missing
 
-# Mark an album as owned
+# Mark an album as owned. The optional JSON body records the album's
+# directory relative to the music root (the scan sends this; it powers the
+# web UI's ZIP downloads). On an already-owned album the call just updates
+# the stored path.
 curl -X POST http://localhost:8000/albums/100/own
+curl -X POST http://localhost:8000/albums/100/own \
+  -H "Content-Type: application/json" \
+  -d '{"path": "Portishead/Dummy (1994)"}'
 
 # Replace an album's genres (the importers call this with the genres read
 # from the album's file tags; sent independently of ownership so a re-tag
@@ -537,11 +545,11 @@ seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|al
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan, using a per-music-root signature cache |
 
-Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
+Both importers also report each matched album's directory (relative to the scan root) to the server, which powers the web UI's [ZIP downloads](#downloading-your-albums); a full scan over an already-owned library backfills these locations. Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
 
 **Incremental scans.** `--incremental` skips album folders whose audio hasn't changed since the last successful scan, so re-running over a large mostly-static library avoids the `/artists/{id}/albums` GET and the `own`/`genres` POSTs for unchanged folders. Each folder is keyed by a cheap signature — the audio file count, total size, and newest mtime — so re-tagging (which moves a file's mtime/size) or adding/removing tracks reprocesses just that folder; a folder with no matching album row is never cached, so a later run retries it. A plain `seekr scan` (no flag) also rebuilds the cache, so it doubles as the way to seed or refresh the baseline. The cache lives at `$XDG_CACHE_HOME/seekr/scan-state-<hash>.json` (or `~/.cache/seekr/...`), keyed by the absolute music-root path.
 
-> **Caveat:** `--incremental` only reacts to *filesystem* changes. It will **not** repair DB-side drift — e.g. albums un-marked owned by a database reimport — because the files on disk are untouched. After any DB rebuild, run a full scan (omit `--incremental`) once to reconverge, then resume incremental runs.
+> **Caveat:** `--incremental` only reacts to *filesystem* changes. It will **not** repair DB-side drift — e.g. albums un-marked owned by a database reimport — because the files on disk are untouched. For the same reason it won't backfill [download locations](#downloading-your-albums) for albums owned before the server learned paths: unchanged folders are skipped before that check runs. After any DB rebuild, or after enabling ZIP downloads on an existing library, run a full scan (omit `--incremental`) once to reconverge, then resume incremental runs.
 
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 
@@ -632,6 +640,19 @@ Every matched artist gets a full initial sync, so a large `--count` can take sev
 
 ---
 
+## Downloading your albums
+
+Owned albums can be downloaded from the web UI as ZIP archives — a single album from its row (`download`), or every owned album of an artist from the **Download ZIP** button on the artist page. Archives are built on the fly and stream immediately: entries are stored uncompressed (audio is already compressed), nothing is staged on disk, and a discography ZIP is laid out as `Artist/Album (Year)/track…`. Because the size isn't known up front, browsers show indeterminate progress and interrupted downloads can't resume.
+
+Two pieces of setup, both optional until you want the feature:
+
+1. **Mount the library into the container** (read-only) and point `SEEKR_MUSIC_ROOT` at the mount — uncomment the `/music` volume in `docker-compose.yaml` and set `SEEKR_MUSIC_ROOT=/music` in `.env` (or on the Settings page; it applies live). The download links stay hidden until this is set.
+2. **Run `seekr scan`** — the scan now reports each matched album's directory (relative to the scan root) along with marking it owned, and the server stores it. Albums owned by **earlier** scans need one full (non-`--incremental`) re-scan to backfill their locations: the incremental signature cache skips unchanged folders before the backfill check runs.
+
+Only albums that are both owned and located show a download link. An album whose folder has since moved or vanished returns 404 (re-scan to fix); a discography ZIP silently skips vanished folders and includes the rest. Manual owns (`seekr own`, the web UI's *own* button) carry no location — they become downloadable after the next scan finds them on disk.
+
+---
+
 ## Troubleshooting
 
 **`docker compose up` fails with "env file not found"**
@@ -684,6 +705,7 @@ There's no separate config to back up — settings live in environment variables
 ├── db.py                 # SQLite data access layer (writes serialised via lock)
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
+├── zipstream.py          # Streaming ZIP builder for the album downloads
 ├── sources/              # Source clients
 │   ├── __init__.py       #   BaseClient + LanePool + RateLimiter + RemoteAlbum/RemoteTrack
 │   ├── discogs.py        #   Discogs client

@@ -1156,6 +1156,19 @@ def _scan_resolve_and_add(
     return artist_ids
 
 
+def _album_relpath(music_root: Optional[Path], album_dir: Path) -> Optional[str]:
+    """Album dir relative to the scan root, POSIX separators — the form the
+    server stores and joins against its own SEEKR_MUSIC_ROOT mount. None
+    when reporting is off or the dir isn't under the root (symlinked trees),
+    in which case the own POST simply carries no path."""
+    if music_root is None:
+        return None
+    try:
+        return album_dir.relative_to(music_root).as_posix()
+    except ValueError:
+        return None
+
+
 def _scan_mark_owned_for_dir(
     ctx: "_CollectionCtx", artist_name: str,
     album_dirs: list[Path], artist_ids: list[int],
@@ -1215,8 +1228,32 @@ def _scan_mark_owned_for_dir(
                 _read_genres_from_file(sample, ID3, ID3NoHeaderError),
             )
 
+        relpath = _album_relpath(ctx.music_root, album_dir)
+
         if matched.get("owned"):
             _bump(ctx, "albums_already_owned")
+            # Backfill/refresh the stored location for albums owned before
+            # path reporting existed (or that moved since). Only fires on a
+            # full scan: --incremental skips unchanged dirs entirely.
+            if relpath and matched.get("path") != relpath:
+                if ctx.dry_run:
+                    log.info("[DRY] would update path: %s — %s -> %s",
+                             artist_name, matched["title"], relpath)
+                    _bump(ctx, "albums_path_updated")
+                else:
+                    res = c.post(f"/albums/{matched['id']}/own",
+                                 {"path": relpath})
+                    if request_failed(res):
+                        log.error("path update failed: %s — %s (HTTP %d)",
+                                  artist_name, matched["title"],
+                                  res.status_code)
+                        _bump(ctx, "albums_failed")
+                        # Stay out of matched_dirs so an incremental re-scan
+                        # retries the update (retry-on-no-match semantics).
+                        continue
+                    log.info("updated path: %s — %s", artist_name,
+                             matched["title"])
+                    _bump(ctx, "albums_path_updated")
             matched_dirs.add(album_dir)
             continue
 
@@ -1226,7 +1263,8 @@ def _scan_mark_owned_for_dir(
             matched_dirs.add(album_dir)
             continue
 
-        res = c.post(f"/albums/{matched['id']}/own")
+        res = c.post(f"/albums/{matched['id']}/own",
+                     {"path": relpath} if relpath else None)
         if request_failed(res):
             log.error("failed: %s — %s (HTTP %d)",
                       artist_name, matched["title"], res.status_code)
@@ -1384,6 +1422,7 @@ def _run_scan(
         monitored_lock=threading.Lock(), stats=stats,
         stats_lock=threading.Lock(), unmatched=[],
         unmatched_lock=threading.Lock(),
+        music_root=music_root,
     )
 
     # Import mutagen unconditionally now: even with --no-add-artists (no
@@ -1506,8 +1545,11 @@ def cmd_scan(args: list[str]) -> None:
         help="skip album directories whose audio is unchanged since the last "
              "successful scan, using a per-music-root signature cache. Note: "
              "this only reacts to filesystem changes — it won't repair "
-             "DB-side drift such as albums un-marked owned by a reimport, so "
-             "run a full scan (omit this flag) after any DB rebuild.",
+             "DB-side drift such as albums un-marked owned by a reimport, "
+             "and it won't backfill download locations for albums owned "
+             "before the server learned paths (unchanged dirs are skipped "
+             "before that check runs) — so run a full scan (omit this flag) "
+             "after any DB rebuild or after enabling ZIP downloads.",
     )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
@@ -2083,6 +2125,10 @@ class _CollectionCtx:
     stats_lock: threading.Lock
     unmatched: list[tuple[str, str, Optional[int]]]
     unmatched_lock: threading.Lock
+    # Root the scan walks; album-dir paths are reported to the server
+    # relative to this so the container-side SEEKR_MUSIC_ROOT can resolve
+    # them. None disables path reporting.
+    music_root: Optional[Path] = None
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:
@@ -2589,11 +2635,26 @@ def _process_collection_artist(
             # separate row per contributor), so each gets its own genres.
             _set_album_genres(ctx, matched["id"], matched["title"], album.genres)
 
+            relpath = _album_relpath(ctx.music_root, Path(album.path))
+
             if matched.get("owned"):
                 _bump(ctx, "albums_already_owned")
+                # Backfill/refresh the stored location, mirroring the scan's
+                # already-owned branch (see _scan_mark_owned_for_dir).
+                if relpath and matched.get("path") != relpath:
+                    result = ctx.client.post(f"/albums/{matched['id']}/own",
+                                             {"path": relpath})
+                    if request_failed(result):
+                        log.error("path update failed: %s — %s (HTTP %d %s)",
+                                  artist_name, matched["title"],
+                                  result.status_code, result.detail)
+                        _bump(ctx, "albums_failed")
+                        continue
+                    _bump(ctx, "albums_path_updated")
                 continue
 
-            result = ctx.client.post(f"/albums/{matched['id']}/own")
+            result = ctx.client.post(f"/albums/{matched['id']}/own",
+                                     {"path": relpath} if relpath else None)
             if request_failed(result):
                 log.error("failed to mark owned: %s — %s (HTTP %d %s)",
                           artist_name, matched["title"],
@@ -2667,6 +2728,7 @@ def _run_import_collection(
                 "albums_skipped_compilation_name": 0,
                 "albums_marked_owned": 0,
                 "albums_already_owned": 0,
+                "albums_path_updated": 0,
                 "albums_not_matched": 0,
                 "albums_failed": 0,
                 "albums_matched_via_tag_id": 0,
@@ -2688,6 +2750,7 @@ def _run_import_collection(
             stats_lock=threading.Lock(),
             unmatched=[],
             unmatched_lock=threading.Lock(),
+            music_root=music_root,
         )
 
         progress = tqdm(total=total_artists, desc="Artists", unit="artist",

@@ -854,7 +854,10 @@ class Database:
     # Ownership / wanted
     # ------------------------------------------------------------------
 
-    def set_owned(self, album_id: int, owned: bool, *, force_monitor: bool = False) -> None:
+    def set_owned(
+        self, album_id: int, owned: bool, *,
+        force_monitor: bool = False, path: Optional[str] = None,
+    ) -> None:
         """Toggle an album's owned state.
 
         On owning, monitored is cleared (the album drops off /missing and
@@ -868,19 +871,36 @@ class Database:
         album with wanted=1 is invisible, but if the user un-owns it the
         wanted intent comes back. Mirrors the same preservation done by
         set_monitor_mode.
+
+        `path` (the album dir relative to the music root, scan-reported) is
+        only written when owning and a value is given; path=None leaves the
+        column untouched so a web-UI own — which has no filesystem context —
+        doesn't erase a scan-reported location. Un-own preserves it for the
+        same reason `wanted` is preserved.
         """
         with self._tx() as conn:
             if owned:
                 monitored = 1 if force_monitor else 0
-                conn.execute(
-                    """
-                    UPDATE albums SET
-                        owned = 1, monitored = ?, monitor_override = 1,
-                        updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (monitored, _now(), album_id),
-                )
+                if path is not None:
+                    conn.execute(
+                        """
+                        UPDATE albums SET
+                            owned = 1, monitored = ?, monitor_override = 1,
+                            path = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (monitored, path, _now(), album_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE albums SET
+                            owned = 1, monitored = ?, monitor_override = 1,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (monitored, _now(), album_id),
+                    )
             else:
                 row = conn.execute(
                     """
@@ -900,6 +920,15 @@ class Database:
                     """,
                     (monitored, _now(), album_id),
                 )
+
+    def set_album_path(self, album_id: int, path: str) -> None:
+        """Update the scan-reported album directory path. Used when a scan
+        finds an already-owned album at a new (or first-known) location."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET path = ?, updated_at = ? WHERE id = ?",
+                (path, _now(), album_id),
+            )
 
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         with self._tx() as conn:

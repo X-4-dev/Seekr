@@ -17,9 +17,11 @@ runtime-only environment still passes the suite.
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1340,6 +1342,147 @@ class SettingsPageTest(_RouteFixture):
             r = self.client.post("/ui/settings/restart", headers=_HEADERS)
         self.assertEqual(r.status_code, 403)
         kill.assert_not_called()
+
+
+class DownloadTest(_RouteFixture):
+    """ZIP downloads of owned albums served from the SEEKR_MUSIC_ROOT mount
+    at the scan-reported albums.path locations."""
+
+    def setUp(self):
+        super().setUp()
+        self.music = Path(self._tmp.name) / "music"
+        self.aid = self._artist("Portishead")
+
+    def _enable(self):
+        self.music.mkdir(exist_ok=True)
+        self.db.set_setting("config.SEEKR_MUSIC_ROOT", str(self.music))
+
+    def _album(self, title, year, master_id, *, files=("01 track.mp3",),
+               own=True, path="auto"):
+        """Create an album row (+ its on-disk dir unless files=None) and
+        return its id. path='auto' stores the conventional relative path."""
+        self.db.upsert_albums(self.aid, [{
+            "title": title, "year": year, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": master_id,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        album_id = next(a["id"] for a in self.db.get_albums_for_artist(self.aid)
+                        if a["title"] == title)
+        rel = f"Portishead/{title} ({year})" if path == "auto" else path
+        if files is not None:
+            d = self.music / "Portishead" / f"{title} ({year})"
+            d.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                (d / name).write_bytes(b"\x00\x01")
+        if own:
+            self.db.set_owned(album_id, True, path=rel)
+        return album_id
+
+    def _zip(self, resp):
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["content-type"], "application/zip")
+        return zipfile.ZipFile(io.BytesIO(resp.content))
+
+    def test_album_download_round_trips(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        r = self.client.get(f"/ui/albums/{album_id}/download",
+                            headers=_HEADERS)
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), [
+                "Dummy (1994)/01 track.mp3", "Dummy (1994)/cover.jpg",
+            ])
+            for info in zf.infolist():
+                self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+        self.assertIn("Portishead - Dummy.zip",
+                      r.headers["content-disposition"])
+
+    def test_artist_download_aggregates_and_skips_vanished(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        self._album("Third", 2008, 2)
+        gone = self._album("Gone", 1997, 3, files=None)  # dir never created
+        self.assertIsNotNone(gone)
+        r = self.client.get(f"/ui/artists/{self.aid}/download",
+                            headers=_HEADERS)
+        with self._zip(r) as zf:
+            self.assertEqual(sorted(zf.namelist()), [
+                "Portishead/Dummy (1994)/01 track.mp3",
+                "Portishead/Third (2008)/01 track.mp3",
+            ])
+        self.assertIn("Portishead.zip", r.headers["content-disposition"])
+
+    def test_404_when_music_root_unset(self):
+        # Library tree exists but the setting was never configured.
+        self.music.mkdir(exist_ok=True)
+        album_id = self._album("Dummy", 1994, 1)
+        for url in (f"/ui/albums/{album_id}/download",
+                    f"/ui/artists/{self.aid}/download"):
+            self.assertEqual(
+                self.client.get(url, headers=_HEADERS).status_code, 404)
+
+    def test_404_when_not_owned_or_no_path(self):
+        self._enable()
+        unowned = self._album("Dummy", 1994, 1, own=False)
+        no_path = self._album("Third", 2008, 2, path=None)
+        self.db.set_owned(no_path, True)  # owned, but location unknown
+        for album_id in (unowned, no_path):
+            self.assertEqual(
+                self.client.get(f"/ui/albums/{album_id}/download",
+                                headers=_HEADERS).status_code, 404)
+
+    def test_404_on_traversal_path(self):
+        self._enable()
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "secret.mp3").write_bytes(b"\x00")
+        album_id = self._album("Dummy", 1994, 1, files=None)
+        # Plant a hostile value directly (the API validates writes, so this
+        # models a tampered DB row); the endpoint must refuse it.
+        self.db.set_album_path(album_id, "../outside")
+        self.assertEqual(
+            self.client.get(f"/ui/albums/{album_id}/download",
+                            headers=_HEADERS).status_code, 404)
+
+    def test_symlinked_files_excluded(self):
+        self._enable()
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "secret.bin").write_bytes(b"\x00")
+        album_id = self._album("Dummy", 1994, 1)
+        link = self.music / "Portishead" / "Dummy (1994)" / "link.bin"
+        try:
+            link.symlink_to(outside / "secret.bin")
+        except OSError:  # pragma: no cover - unprivileged Windows
+            self.skipTest("symlinks unavailable")
+        r = self.client.get(f"/ui/albums/{album_id}/download",
+                            headers=_HEADERS)
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+
+    def test_artist_page_shows_download_button_when_available(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn("Download ZIP", r.text)
+        self.assertIn(f"/ui/albums/", r.text)
+        self.assertIn("download", r.text)
+
+    def test_artist_page_hides_download_button_when_disabled(self):
+        # No SEEKR_MUSIC_ROOT: owned album with a path, but downloads off.
+        self.music.mkdir(exist_ok=True)
+        self._album("Dummy", 1994, 1)
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertNotIn("Download ZIP", r.text)
+        self.assertNotIn("/download", r.text)
+
+    def test_artist_page_hides_button_without_downloadable_albums(self):
+        self._enable()
+        self._album("Dummy", 1994, 1, own=False)
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertNotIn("Download ZIP", r.text)
 
 
 class RedactUrlTest(unittest.TestCase):

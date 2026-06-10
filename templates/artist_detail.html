@@ -98,6 +98,14 @@
           title="Re-fetch this artist's discography from the sources"
           hx-post="/ui/artists/{{ artist.id }}/sync"
           hx-target="#artist-sync-status" hx-swap="outerHTML">Sync now</button>
+  {# Plain anchor, no hx- attributes: the browser handles the streamed ZIP
+     as a file download. Hidden entirely until SEEKR_MUSIC_ROOT is set and
+     a scan has reported at least one owned album's location. #}
+  {% if has_downloadable %}
+  <a class="button-link ghost"
+     title="Download every owned album with a known location as one ZIP"
+     href="/ui/artists/{{ artist.id }}/download">Download ZIP</a>
+  {% endif %}
 </div>
 
 {# Stable live region: the inner #artist-sync-status is swapped by the

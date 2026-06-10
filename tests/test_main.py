@@ -341,6 +341,35 @@ class AlbumEndpointsTest(_MainFixture):
         with self.assertRaises(HTTPException):
             main.mark_owned(999)
 
+    def test_mark_owned_with_path_stores_it(self):
+        res = main.mark_owned(
+            self.album_id, main.AlbumOwnRequest(path="Test/A (2000)"))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(self.db.get_album(self.album_id)["path"],
+                         "Test/A (2000)")
+
+    def test_mark_owned_already_owned_updates_path(self):
+        main.mark_owned(self.album_id)
+        res = main.mark_owned(
+            self.album_id, main.AlbumOwnRequest(path="Test/A (2000)"))
+        self.assertEqual(res["status"], "already_owned")
+        self.assertEqual(self.db.get_album(self.album_id)["path"],
+                         "Test/A (2000)")
+
+    def test_mark_owned_rejects_bad_paths(self):
+        for bad in ("../escape", "/abs/path", "a\\b", "x/../y", "C:evil", ""):
+            with self.assertRaises(HTTPException) as cm:
+                main.mark_owned(
+                    self.album_id, main.AlbumOwnRequest(path=bad or " "))
+            self.assertEqual(cm.exception.status_code, 422, msg=repr(bad))
+        self.assertIsNone(self.db.get_album(self.album_id)["path"])
+
+    def test_artist_albums_include_path(self):
+        main.mark_owned(
+            self.album_id, main.AlbumOwnRequest(path="Test/A (2000)"))
+        rows = main.artist_albums(self.aid)
+        self.assertEqual(rows[0]["path"], "Test/A (2000)")
+
     def test_album_wanted_toggle(self):
         self.assertEqual(main.mark_album_wanted(self.album_id)["status"], "ok")
         self.assertEqual(main.unmark_album_wanted(self.album_id)["status"], "ok")
