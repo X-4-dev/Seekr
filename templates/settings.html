@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Settings — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Configuration</p>
+<h1>Settings</h1>
+<p class="lead">
+  The configuration as seekr currently sees it — environment first, then a
+  local <code>.env</code> file. Read-only by design: edit <code>.env</code>
+  and run <code>docker compose up -d</code> (or restart the server) to
+  change anything. Secret values never leave the server; only their
+  presence and length are shown.
+</p>
+
+{% for s in sections %}
+<section class="env-section" style="--i: {{ loop.index0 }}">
+  <header class="env-section__head">
+    <h2>{{ s.title }}</h2>
+    <span class="env-count">{{ s.set_count }}/{{ s.rows|length }} set</span>
+  </header>
+  <ul class="env-list">
+    {% for r in s.rows %}
+    <li class="env-row {{ 'is-set' if r.set else 'is-unset' }}">
+      <div class="env-head">
+        <span class="env-name">{{ r.name }}</span>
+        <span class="env-leader" aria-hidden="true"></span>
+        {% if r.set %}
+          {% if r.secret_len %}
+          <span class="env-value env-secret">
+            <span class="env-dots" aria-hidden="true">••••••••</span>
+            <span class="env-meta">set · {{ r.secret_len }} chars</span>
+          </span>
+          {% else %}
+          <span class="env-value">{{ r.display }}</span>
+          {% endif %}
+          {% if r.source == 'file' %}
+          <span class="env-source"
+                title="Read from the local .env file — no matching environment variable was set.">.env</span>
+          {% endif %}
+        {% elif s.required %}
+          <span class="env-value env-missing">missing</span>
+        {% else %}
+          <span class="env-value env-unset">not set{% if r.default %}
+            <span class="env-default">· {{ r.default }}</span>{% endif %}</span>
+        {% endif %}
+      </div>
+      <p class="env-desc">{{ r.desc }}</p>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endfor %}
+{% endblock %}
