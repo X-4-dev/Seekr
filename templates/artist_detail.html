@@ -4,16 +4,17 @@
 
 <section class="hero">
   <div class="hero__art">
-    {# Monogram first, image last: both share grid cell 1/1 and the later
-       DOM node paints on top, so the image must come after the monogram to
-       cover it. A failed load removes itself and the monogram shows through.
-       Served through the local art cache — the 'image' kind prefers the
-       full-size hero picture over the small thumb. #}
-    <span class="monogram" aria-hidden="true">{{ artist.name[0]|upper if artist.name else '·' }}</span>
+    {# Image stacks over the monogram (both in grid cell 1/1); a failed
+       load removes itself and the monogram shows through. The image carries
+       an explicit z-index in CSS so it paints above the monogram's stacking
+       context (the monogram's opacity forms one). Served through the local
+       art cache — the 'image' kind prefers the full-size hero picture over
+       the small thumb. #}
     {% if artist.image or artist.thumb %}
     <img src="/ui/art/artist/{{ artist.id }}/image" alt=""
          onerror="this.remove()">
     {% endif %}
+    <span class="monogram" aria-hidden="true">{{ artist.name[0]|upper if artist.name else '·' }}</span>
   </div>
   <div class="hero__body">
     <div class="hero__top">

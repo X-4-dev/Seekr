@@ -924,12 +924,16 @@ a.genre-chip { text-decoration: none; }
 }
 .hero__art .monogram { font-size: 3.4rem; }
 /* Artist image and monogram share the single grid cell; the image sits on
-   top and removes itself on load failure, revealing the monogram. */
+   top and removes itself on load failure, revealing the monogram. The
+   monogram's opacity forms a stacking context that would otherwise paint
+   above in-flow content, so the image needs an explicit z-index to win. */
 .hero__art .monogram,
 .hero__art img { grid-area: 1 / 1; }
 .hero__art img {
   width: 100%; height: 100%;
   object-fit: cover;
+  position: relative;
+  z-index: 1;
 }
 .hero__body { min-width: 0; }
 .hero__top {
@@ -1135,6 +1139,8 @@ a.genre-chip { text-decoration: none; }
 .album-cover img {
   width: 100%; height: 100%;
   object-fit: cover;
+  position: relative;
+  z-index: 1;
 }
 .album-cover__ph { color: var(--faint); font-size: 1rem; }
 .album-name { font-weight: 500; }
