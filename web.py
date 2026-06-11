@@ -102,6 +102,20 @@ def _rel_age(iso: Optional[str]) -> str:
 
 templates.env.filters["rel_age"] = _rel_age
 
+
+def _initial(name: Optional[str]) -> str:
+    """First-letter bucket for the library's drawer dividers: an uppercase
+    A–Z, or '#' for names starting with anything else (digits, symbols,
+    non-latin). Kept in lock-step with the name-sorted page order."""
+    if name:
+        ch = name[0].upper()
+        if "A" <= ch <= "Z":
+            return ch
+    return "#"
+
+
+templates.env.filters["initial"] = _initial
+
 _STATIC_DIR = Path(__file__).parent / "static"
 _static_ver_cache: dict[str, tuple[float, str]] = {}
 
@@ -381,7 +395,11 @@ def _artist_page(db, q: str, genres: list[int], letter: str, offset: int):
         offset=offset,
     )
     has_more = len(rows) > PAGE_SIZE
-    return rows[:PAGE_SIZE], has_more
+    page = rows[:PAGE_SIZE]
+    # Per-artist release/owned tallies for the index, attached here so both
+    # the full page and every infinite-scroll partial carry them.
+    db.attach_release_counts(page)
+    return page, has_more
 
 
 @router.get("/ui", include_in_schema=False)
@@ -412,6 +430,7 @@ def library(
             filtered=bool(q or genres or letter),
             alphabet=_ALPHABET,
             all_genres=db.get_all_genres(),
+            stats=db.collection_stats(),
             selected_genres=set(genres),
         ),
     )
@@ -424,6 +443,7 @@ def partial_artists(
     genres: list[int] = Query(default=[]),
     letter: str = "",
     offset: int = 0,
+    prev_initial: str = "",
 ):
     db = request.app.state.db
     letter = _norm_letter(letter)
@@ -448,6 +468,7 @@ def partial_artists(
             "next_offset": offset + PAGE_SIZE,
             "filtered": bool(q or genres or letter),
             "count": count,
+            "prev_initial": prev_initial,
         },
     )
 

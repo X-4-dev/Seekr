@@ -228,6 +228,52 @@ class UiGetPageTest(_RouteFixture):
         self.assertEqual(last.text.count('class="artist-row"'), 5)
         self.assertNotIn("load-sentinel", last.text)
 
+    def _album(self, title, **kw):
+        return {
+            "title": title, "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None, **kw,
+        }
+
+    def test_library_shows_release_and_owned_counts(self):
+        # The index carries a compact per-artist tally: total releases and how
+        # many are owned. Two albums, one owned -> "2 ... 1".
+        aid = self._artist("Counted")
+        self.db.upsert_albums(aid, [
+            self._album("One", discogs_master_id=1),
+            self._album("Two", discogs_master_id=2),
+        ])
+        owned_id = self.db.get_albums_for_artist(aid)[0]["id"]
+        self.db.set_owned(owned_id, True)
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertIn('class="artist-row__count"', r.text)
+        self.assertIn("2 release", r.text)  # title attribute spells it out
+        self.assertIn("1 owned", r.text)
+
+    def test_library_drawer_dividers_per_initial(self):
+        # A full-width letter band opens each run of a new initial.
+        self._artist("Aardvark", sid="1")
+        self._artist("Apple", sid="2")
+        self._artist("Banana", sid="3")
+        r = self.client.get("/ui", headers=_HEADERS)
+        self.assertEqual(r.text.count('class="drawer-divider"'), 2)  # A, B
+        self.assertIn(">A</span>", r.text)
+        self.assertIn(">B</span>", r.text)
+
+    def test_partial_prev_initial_suppresses_repeat_divider(self):
+        # An appended scroll-in page only opens a new band when its first row's
+        # initial differs from the previous page's last initial (prev_initial).
+        self._artist("Apricot", sid="1")
+        same = self.client.get(
+            "/ui/partials/artists?prev_initial=A", headers=_HEADERS
+        )
+        self.assertNotIn("drawer-divider", same.text)
+        fresh = self.client.get(
+            "/ui/partials/artists?prev_initial=Z", headers=_HEADERS
+        )
+        self.assertIn("drawer-divider", fresh.text)
+
     def test_add_page_and_search_partial(self):
         self.assertEqual(self.client.get("/ui/add", headers=_HEADERS).status_code, 200)
         r = self.client.get("/ui/partials/discogs-search?q=x", headers=_HEADERS)

@@ -6,7 +6,13 @@
     <p class="eyebrow">Your collection</p>
     <h1>Library</h1>
   </div>
-  <span class="count" id="artist-count">{{ "{:,}".format(total) }} artist{{ '' if total == 1 else 's' }}</span>
+  <div class="collection-stats">
+    <span class="count" id="artist-count">{{ "{:,}".format(total) }} artist{{ '' if total == 1 else 's' }}</span>
+    <span class="collection-stats__sep" aria-hidden="true">·</span>
+    <span>{{ "{:,}".format(all_genres|length) }} genre{{ '' if all_genres|length == 1 else 's' }}</span>
+    <span class="collection-stats__sep" aria-hidden="true">·</span>
+    <span>{{ "{:,}".format(stats.owned) }} owned of {{ "{:,}".format(stats.albums) }} releases</span>
+  </div>
 </div>
 
 {# The search box lives inside #filters so every control can hx-include the

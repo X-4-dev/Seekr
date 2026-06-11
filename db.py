@@ -488,6 +488,50 @@ class Database:
         for r in rows:
             by_id[r["artist_id"]]["genres"].append({"id": r["id"], "name": r["name"]})
 
+    def attach_release_counts(self, artists: list[dict]) -> None:
+        """Populate each artist dict's ``release_count`` / ``owned_count`` in a
+        single grouped query (mirrors :meth:`_attach_genres`). Backs the
+        library index's compact per-artist tally; hits
+        ``idx_albums_artist_owned_monitored``. Bounded to one page of artists,
+        so the IN list stays well under SQLite's bound-variable limit."""
+        for a in artists:
+            a["release_count"] = 0
+            a["owned_count"] = 0
+        if not artists:
+            return
+        by_id = {a["id"]: a for a in artists}
+        ids = list(by_id)
+        placeholders = ",".join("?" * len(ids))
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT artist_id AS artist_id,
+                       COUNT(*)  AS releases,
+                       SUM(owned) AS owned
+                FROM albums
+                WHERE artist_id IN ({placeholders})
+                GROUP BY artist_id
+                """,
+                ids,
+            ).fetchall()
+        for r in rows:
+            a = by_id[r["artist_id"]]
+            a["release_count"] = r["releases"]
+            a["owned_count"] = r["owned"] or 0
+
+    def collection_stats(self) -> dict:
+        """Headline tallies for the library masthead: total albums and owned
+        albums (artist + genre counts are already to hand in the view). One
+        round-trip of cheap COUNT/SUM scans."""
+        with self._ro() as conn:
+            row = conn.execute(
+                """
+                SELECT (SELECT COUNT(*) FROM albums) AS albums,
+                       (SELECT COALESCE(SUM(owned), 0) FROM albums) AS owned
+                """
+            ).fetchone()
+        return {"albums": row["albums"], "owned": row["owned"]}
+
     def find_artist_by_any_cross_ref(
         self,
         *,

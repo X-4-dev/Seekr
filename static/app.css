@@ -694,11 +694,25 @@ a.genre-chip { text-decoration: none; }
   font-size: 0.78rem;
   color: var(--muted);
 }
+/* Spec-sheet tally beside the masthead: artists (filtered, oob-swapped) ·
+   genres · owned/releases. Reads like a back-of-sleeve rundown. */
+.collection-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.collection-stats .count { color: var(--fg-dim); }
+.collection-stats__sep { color: var(--faint); }
 
 /* The library is a typeset card-catalog index, not an image wall: no cover
-   art (those were per-artist source-CDN fetches at 15k scale), just a
-   monogram chip, a catalog number, and the name. Cheap to render, cheap on
-   bandwidth — the whole point of the redesign. */
+   art (those were per-artist source-CDN fetches at 15k scale). Each drawer is
+   a full-width letter divider; rows beneath it are just the name, up to two
+   genres, and a tiny release/owned tally. Cheap to render, cheap on bandwidth
+   — the whole point of the redesign. (.monogram lives on for the detail hero.) */
 .monogram {
   font-family: var(--serif);
   font-weight: 900;
@@ -757,23 +771,25 @@ a.genre-chip { text-decoration: none; }
   margin-left: 0.18rem;
 }
 
-/* The index itself: a dense responsive column of rows. */
+/* The index itself: a dense responsive grid of rows. Stripped to name +
+   genres + tally, the cards pack tighter than the old 5-column row, so the
+   min column width drops and more artists land above the fold. */
 .artist-index {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 0.4rem 0.85rem;
+  grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+  gap: 0.3rem 0.6rem;
 }
 .artist-row {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0.7rem;
+  gap: 0.5rem;
   min-width: 0;
   /* Skip layout/paint for rows scrolled out of view — keeps a long index
      cheap even before a page is fully streamed in. */
   content-visibility: auto;
-  contain-intrinsic-size: auto 3rem;
-  padding: 0.46rem 0.7rem 0.46rem 0.6rem;
+  contain-intrinsic-size: auto 2.5rem;
+  padding: 0.4rem 0.6rem;
   color: var(--fg);
   background: linear-gradient(180deg, rgba(33, 29, 22, 0.45), rgba(26, 23, 18, 0.45));
   border: 1px solid var(--line-soft);
@@ -790,38 +806,17 @@ a.genre-chip { text-decoration: none; }
   transform: translateX(2px);
   color: var(--fg);
 }
-.artist-row__cat {
-  font-family: var(--mono);
-  font-size: 0.6rem;
-  letter-spacing: 0.04em;
-  color: var(--faint);
-  font-variant-numeric: tabular-nums;
-}
-/* Last-synced age — the staleness cue for "what would a 7d-skip sync pick
-   up". Compact ('3d', '2w', 'never'); the full date rides in the title. */
-.artist-row__sync {
+/* Tiny release/owned tally — deliberately quiet so the name leads: faint
+   mono digits, the owned half tinted green. Full wording rides in the title. */
+.artist-row__count {
   font-family: var(--mono);
   font-size: 0.62rem;
+  letter-spacing: 0.02em;
   color: var(--faint);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.artist-row__mono {
-  display: grid;
-  place-items: center;
-  width: 1.95rem;
-  height: 1.95rem;
-  font-family: var(--serif);
-  font-weight: 900;
-  font-size: 1.05rem;
-  line-height: 1;
-  color: var(--gold);
-  background: radial-gradient(120% 120% at 30% 20%, var(--raise), var(--bg));
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  text-shadow: 0 1px 10px rgba(230, 169, 60, 0.22);
-}
-.artist-row:hover .artist-row__mono { border-color: var(--gold-deep); }
+.artist-row__count-own { color: var(--green); opacity: 0.8; }
 .artist-row__main {
   min-width: 0;
   display: flex;
@@ -843,18 +838,33 @@ a.genre-chip { text-decoration: none; }
 }
 .artist-row .genre-tag { white-space: nowrap; }
 
-/* Monitor-mode badge, tinted by state so the index is scannable at a glance */
-.badge.mode-all {
-  color: var(--gold-2);
-  border-color: rgba(230, 169, 60, 0.4);
-  background: rgba(230, 169, 60, 0.08);
+/* Card-catalog drawer divider: a full-width letter band that opens each run
+   of a new initial as the index streams in. The big Fraunces letter is the
+   index's only ornament now that per-row monograms are gone — it carries the
+   A–Z orientation for the whole drawer beneath it. */
+.drawer-divider {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  margin: 0.85rem 0 0.15rem;
 }
-.badge.mode-selected {
-  color: var(--green);
-  border-color: var(--green-deep);
-  background: rgba(158, 196, 111, 0.08);
+.drawer-divider:first-child { margin-top: 0.1rem; }
+.drawer-divider__letter {
+  font-family: var(--serif);
+  font-weight: 900;
+  font-size: 1.45rem;
+  line-height: 1;
+  color: var(--gold);
+  letter-spacing: -0.01em;
+  text-shadow: 0 2px 16px rgba(230, 169, 60, 0.22);
 }
-.badge.mode-none { color: var(--faint); }
+.drawer-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line), transparent);
+}
 
 /* Infinite-scroll sentinel — a hairline that sweeps while the next page loads */
 .load-sentinel {
@@ -1411,7 +1421,6 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 
 @media (max-width: 620px) {
   .hero { grid-template-columns: 1fr; text-align: left; }
-  .artist-row__sync { display: none; } /* density gives on phones */
   .hero__art { width: 92px; height: 92px; }
   .artist-index { grid-template-columns: 1fr; }
   .az { min-width: 1.55rem; padding: 0.34rem 0.26rem; }
