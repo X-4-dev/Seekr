@@ -1017,6 +1017,12 @@ a.genre-chip { text-decoration: none; }
   flex-wrap: wrap;
   margin: 0 0 1.1rem;
 }
+/* When the row carries a stacked-label control (the artist page's "Monitor"
+   select, whose label sits above it), centering pulls the shorter action
+   buttons up to the two-line control's middle. Bottom-align instead so the
+   buttons share the select's baseline. (The Sources row on the sync page has
+   no .inline-control, so it keeps centre alignment for its button + status.) */
+.controls:has(.inline-control) { align-items: flex-end; }
 .controls .inline-control {
   display: inline-flex;
   align-items: center;
