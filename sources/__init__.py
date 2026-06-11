@@ -204,7 +204,21 @@ class BaseClient:
         proxy_url: Optional[str] = None,
         disable_keepalive: bool = False,
         default_headers: Optional[dict] = None,
+        source_name: Optional[str] = None,
     ):
+        # Short tag prefixed to every log line so a 429/timeout/HTTP error in
+        # the shared container logs names its source instead of leaving the
+        # reader to infer it from the URL host. Defaults to the subclass name
+        # with the "Client" suffix stripped (MusicBrainzClient -> "musicbrainz").
+        self.source_name = source_name or type(self).__name__.removesuffix("Client").lower()
+
+        # Running count of 429s this client has seen since construction. Lanes
+        # call get_json concurrently, so the increment is guarded by a lock;
+        # the count is surfaced both in the "rate limited" log line and as a
+        # readable attribute for callers that want an end-of-sync summary.
+        self._rate_limit_lock = threading.Lock()
+        self.rate_limit_hits = 0
+
         # requests accepts a (connect, read) tuple directly.
         self.timeout = (connect_timeout, read_timeout)
 
@@ -291,6 +305,12 @@ class BaseClient:
     def close(self) -> None:
         self._pool.close()
 
+    def _record_rate_limit(self) -> int:
+        """Bump the 429 counter under the lock and return the new total."""
+        with self._rate_limit_lock:
+            self.rate_limit_hits += 1
+            return self.rate_limit_hits
+
     def get_json(
         self,
         url: str,
@@ -319,14 +339,14 @@ class BaseClient:
                 )
             except requests.exceptions.ConnectTimeout as exc:
                 log.error(
-                    "GET %s connect timeout (limit=%ss): %s",
-                    url, self.timeout[0], exc,
+                    "[%s] GET %s connect timeout (limit=%ss): %s",
+                    self.source_name, url, self.timeout[0], exc,
                 )
                 return None
             except requests.exceptions.ReadTimeout as exc:
                 log.error(
-                    "GET %s read timeout (limit=%ss): %s",
-                    url, self.timeout[1], exc,
+                    "[%s] GET %s read timeout (limit=%ss): %s",
+                    self.source_name, url, self.timeout[1], exc,
                 )
                 return None
             except requests.RequestException as exc:
@@ -348,10 +368,11 @@ class BaseClient:
                 elif isinstance(cause, _Urllib3ReadTimeoutError):
                     kind = "read timeout (all retries exhausted)"
                     limit_str = f" (per-attempt limit={self.timeout[1]}s)"
-                log.error("GET %s %s%s: %s", url, kind, limit_str, exc)
+                log.error("[%s] GET %s %s%s: %s", self.source_name, url, kind, limit_str, exc)
                 return None
 
             if resp.status_code == 429:
+                hits = self._record_rate_limit()
                 retry_after = resp.headers.get("Retry-After", "60")
                 try:
                     wait = int(retry_after)
@@ -360,7 +381,10 @@ class BaseClient:
                 # Clamp: a negative value would make time.sleep raise, and an
                 # oversized one would park this lane for its whole duration.
                 wait = max(0, min(wait, MAX_RETRY_AFTER))
-                log.warning("Rate limited on %s, sleeping %ss", url, wait)
+                log.warning(
+                    "[%s] rate limited on %s, sleeping %ss (429 #%d this run)",
+                    self.source_name, url, wait, hits,
+                )
                 time.sleep(wait)
                 try:
                     resp = lane.session.get(
@@ -370,20 +394,23 @@ class BaseClient:
                         timeout=self.timeout,
                     )
                 except requests.RequestException as exc:
-                    log.error("GET %s retry failed: %s", url, exc)
+                    log.error("[%s] GET %s retry failed: %s", self.source_name, url, exc)
                     return None
 
             if rate_limit_header:
                 lane.limiter.update_from_headers(resp.headers.get(rate_limit_header))
 
             if resp.status_code >= 400:
-                log.warning("GET %s -> %s: %s", url, resp.status_code, resp.text[:200])
+                log.warning(
+                    "[%s] GET %s -> %s: %s",
+                    self.source_name, url, resp.status_code, resp.text[:200],
+                )
                 return None
 
             try:
                 return resp.json()
             except ValueError:
-                log.warning("GET %s returned non-JSON body", url)
+                log.warning("[%s] GET %s returned non-JSON body", self.source_name, url)
                 return None
 
 

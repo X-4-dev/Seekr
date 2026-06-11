@@ -176,7 +176,25 @@ class SourceRegistry:
         items.sort(key=lambda kv: kv[1])
         return [name for name, _ in items]
 
+    def rate_limit_hits(self) -> dict[str, int]:
+        """Per-source running 429 count across every client in the registry."""
+        return {
+            c.source_name: c.rate_limit_hits
+            for c in (self.discogs, self.musicbrainz, self.deezer, self.lastfm)
+        }
+
     def close(self) -> None:
+        # Surface an aggregate of how many 429s each source absorbed this run.
+        # Per-call lines are already logged in BaseClient; this one line gives
+        # the run-level total without grepping. Only logged when something was
+        # actually throttled, so a clean run stays quiet.
+        hits = {name: n for name, n in self.rate_limit_hits().items() if n}
+        if hits:
+            log.warning(
+                "rate-limit summary (429s this run): %s",
+                ", ".join(f"{name}={n}" for name, n in hits.items()),
+            )
+
         self.discogs.close()
         self.musicbrainz.close()
         self.deezer.close()
@@ -765,6 +783,11 @@ def sync_artist(
 # Bulk sync
 # ---------------------------------------------------------------------------
 
+# Heartbeat cadence for the bulk sync walk: log a running per-source 429 tally
+# every this many completed artists, so a long run shows throttling as it
+# happens rather than only in the close() summary.
+_SYNC_RATE_LIMIT_PROGRESS_EVERY = 200
+
 
 def sync_all_artists(
     sources: SourceRegistry,
@@ -877,6 +900,19 @@ def sync_all_artists(
             }
             for i, fut in enumerate(as_completed(futures), 1):
                 artist = futures[fut]
+                # Heartbeat: a running 429 tally every N artists, mirroring the
+                # discogs back-fill progress line. Lets a long multi-thousand
+                # artist sync show whether a source is getting throttled mid-run
+                # rather than only revealing it in the close() summary at the end.
+                if i % _SYNC_RATE_LIMIT_PROGRESS_EVERY == 0:
+                    log.info(
+                        "sync progress: %d/%d — 429s so far: %s",
+                        i, len(artists),
+                        ", ".join(
+                            f"{name}={n}"
+                            for name, n in sources.rate_limit_hits().items()
+                        ),
+                    )
                 try:
                     rep = fut.result()
                     reports.append(rep)

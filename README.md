@@ -52,7 +52,7 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 - **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
 - **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
-- **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock, the module-level job locks (full sync, per-artist sync, add, Last.fm import), and the `BackgroundTasks`-based scheduler all assume one process; do not scale this horizontally.
+- **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock, the module-level job locks (full sync, per-artist sync, add, Last.fm import, Discogs back-fill), and the `BackgroundTasks`-based scheduler all assume one process; do not scale this horizontally.
 
 ---
 
@@ -319,6 +319,8 @@ export SEEKR_MUSIC_ROOT=/music  # default path for `seekr scan`
 seekr search <query>                   # Search Discogs for artists (already-monitored hits are flagged "[monitored]")
 seekr add <name_or_id> [...]           # Add artists to monitor
 seekr remove <name_or_id> [...]        # Stop monitoring artists (deletes albums + tracks)
+seekr monitor-mode <name_or_id> [...] <mode>  # Set monitor mode (all|selected|none);
+                                       #   backfills albums.monitored (owned excepted)
 
 seekr artists                          # List monitored artists
 seekr artists <query>                  # Filter by name
@@ -331,6 +333,10 @@ seekr sync 'B*'                        # Sync all artists starting with B
 seekr sync --all --skip-synced-within 7d  # Skip recently synced artists
 seekr sync --all --owned-tracks        # Also fetch tracks for owned albums
 seekr sync --all --all-tracks          # Fetch tracks for owned + missing albums
+
+seekr backfill-discogs                 # Resolve a Discogs id for every artist
+seekr backfill-discogs 'B*'            #   that lacks one (background, rate-limited,
+                                       #   safe to re-run; optional name prefix)
 
 seekr want artist <name_or_id> [...]   # Mark all missing albums as wanted
 seekr want album <album_id> [...]      # Mark specific albums as wanted
@@ -367,7 +373,7 @@ seekr lastfm-tag-import shoegaze --count 50
 
 > **Shell globbing for sync prefixes:** wrap prefixes in quotes — `'B*'` or `"B*"` — to prevent your shell from expanding the `*` into local filenames before it reaches seekr.
 
-> **Identifiers:** numeric `<id>` arguments to `remove`/`sync`/`albums`/`missing`/`want`/`unwant` are the **local artist ID** as printed in the `ID` column of `seekr artists` — *not* a Discogs/MusicBrainz/Deezer ID. The one exception is `seekr add`, where a numeric arg is a Discogs ID (looked up via Discogs search, since the artist isn't in your library yet). `<album_id>` is always the local album ID as printed by `seekr albums`.
+> **Identifiers:** numeric `<id>` arguments to `remove`/`sync`/`monitor-mode`/`albums`/`missing`/`want`/`unwant` are the **local artist ID** as printed in the `ID` column of `seekr artists` — *not* a Discogs/MusicBrainz/Deezer ID. The one exception is `seekr add`, where a numeric arg is a Discogs ID (looked up via Discogs search, since the artist isn't in your library yet). `<album_id>` is always the local album ID as printed by `seekr albums`.
 
 ---
 
@@ -568,6 +574,19 @@ Only one full sync runs at a time; subsequent `POST /sync` calls return `{"statu
 curl http://localhost:8000/sync/status
 # => {"running": true|false}
 ```
+
+### Discogs back-fill
+
+```bash
+# Resolve a Discogs id for every artist that lacks one (background job).
+curl -X POST http://localhost:8000/artists/backfill-discogs
+# => {"status": "backfill_started", "prefix": null}
+
+# Limit to artists whose name starts with a prefix (trailing '*'/'%' tolerated)
+curl -X POST "http://localhost:8000/artists/backfill-discogs?prefix=B"
+```
+
+Artists anchored on MusicBrainz or Deezer before add-time Discogs resolution existed carry `discogs_id = NULL`, so their pages show no Discogs link. This walks them once, resolving each by name search; it's rate-limited Discogs work, so it runs in the background and logs progress. Re-running is safe — already-filled rows are skipped. Like the full sync, only one back-fill runs at a time; an overlapping call returns `{"status": "backfill_already_running"}`. Also available as `seekr backfill-discogs [prefix]`.
 
 ### Last.fm tag import
 

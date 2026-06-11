@@ -131,6 +131,47 @@ class GetJsonTest(unittest.TestCase):
         # The limiter recorded the remaining count from the header.
         self.assertEqual(c._pool._lanes[0].limiter._remaining, 5)
 
+    def test_429_increments_rate_limit_counter(self):
+        c = _client([
+            _FakeResp(429, headers={"Retry-After": "0"}),
+            _FakeResp(200, {"ok": 1}),
+        ])
+        self.assertEqual(c.rate_limit_hits, 0)
+        with patch("sources.time.sleep"):
+            c.get_json("http://x")
+        self.assertEqual(c.rate_limit_hits, 1)
+
+    def test_rate_limit_counter_accumulates_across_calls(self):
+        c = _client([
+            _FakeResp(429, headers={"Retry-After": "0"}),
+            _FakeResp(200, {"ok": 1}),
+            _FakeResp(429, headers={"Retry-After": "0"}),
+            _FakeResp(200, {"ok": 2}),
+        ])
+        with patch("sources.time.sleep"):
+            c.get_json("http://x")
+            c.get_json("http://x")
+        self.assertEqual(c.rate_limit_hits, 2)
+
+    def test_success_does_not_increment_counter(self):
+        c = _client([_FakeResp(200, {"ok": 1})])
+        c.get_json("http://x")
+        self.assertEqual(c.rate_limit_hits, 0)
+
+    def test_source_name_defaults_from_class(self):
+        # BaseClient -> "base"; subclasses like DiscogsClient -> "discogs".
+        c = _client([_FakeResp(200, {"ok": 1})])
+        self.assertEqual(c.source_name, "base")
+
+    def test_source_name_explicit_override(self):
+        c = BaseClient(
+            user_agent="ua",
+            rate_limiter_factory=lambda: RateLimiter(min_sleep=0, max_sleep=0),
+            lane_count=1,
+            source_name="discogs",
+        )
+        self.assertEqual(c.source_name, "discogs")
+
 
 class RateLimiterTest(unittest.TestCase):
     def test_update_from_headers_parses_int(self):
