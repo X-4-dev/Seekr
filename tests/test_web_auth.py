@@ -208,6 +208,7 @@ class DownloaderAccessTest(unittest.TestCase):
         allowed = [
             ("GET", "/ui"),
             ("GET", "/ui/partials/artists"),
+            ("GET", "/ui/genres"),
             ("GET", "/ui/artists/42"),
             ("GET", "/ui/artists/42/albums"),
             ("GET", "/ui/albums/7/tracks"),

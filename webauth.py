@@ -124,6 +124,7 @@ def _compile(method: str, pattern: str) -> tuple[str, re.Pattern[str]]:
 _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui"),                          # Library
     _compile("GET", r"/ui/partials/artists"),         # Library pagination/search
+    _compile("GET", r"/ui/genres"),                   # Browse-by-genre subpage
     _compile("GET", r"/ui/artists/{id}"),             # Artist page
     _compile("GET", r"/ui/artists/{id}/albums"),      # Album table fragment
     _compile("GET", r"/ui/albums/{id}/tracks"),       # Track listing
