@@ -85,6 +85,10 @@ class _RouteFixture(unittest.TestCase):
         )
         self._patcher.start()
 
+        # The failed-login throttle is module-global in web.py; give every
+        # test a fresh one so failures don't bleed between cases.
+        web._login_throttle = webauth.LoginThrottle()
+
         self.client = TestClient(main.app)
         self.client.__enter__()  # runs lifespan -> app.state.sources set
 
@@ -709,6 +713,32 @@ class UiPostTest(_RouteFixture):
             follow_redirects=False,
         )
         self.assertEqual(r.status_code, 303)
+
+    def test_login_throttled_after_repeated_failures(self):
+        # A tight throttle keeps the test fast; the production default is
+        # constructed the same way in web.py.
+        web._login_throttle = webauth.LoginThrottle(per_user=2)
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
+        for _ in range(2):
+            r = self.client.post(
+                "/login", data={"username": "admin", "password": "wrong"},
+            )
+            self.assertEqual(r.status_code, 401)
+        r = self.client.post(
+            "/login", data={"username": "admin", "password": "wrong"},
+        )
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("Retry-After", r.headers)
+        # The correct password is also rejected while the window is hot.
+        r = self.client.post(
+            "/login", data={"username": "admin", "password": "pw"},
+        )
+        self.assertEqual(r.status_code, 429)
+        # Other usernames are not collaterally blocked (global cap not hit).
+        r = self.client.post(
+            "/login", data={"username": "other", "password": "wrong"},
+        )
+        self.assertEqual(r.status_code, 401)
 
     def test_sync_start(self):
         with self._no_csrf(), patch.object(web, "sync_all_artists", return_value=[]):

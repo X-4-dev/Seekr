@@ -73,6 +73,11 @@ log = logging.getLogger(__name__)
 # timing side channel). Computed once at import.
 _DUMMY_HASH = webauth.hash_password(secrets.token_urlsafe(16))
 
+# Failed-login throttle (per-username + global sliding windows; see
+# webauth.LoginThrottle). Module-level like _DUMMY_HASH; the route tests
+# replace it per test so failures don't bleed between cases.
+_login_throttle = webauth.LoginThrottle()
+
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 
@@ -349,17 +354,33 @@ def login_submit(
             {"ui_enabled": False, "error": None},
             status_code=status.HTTP_403_FORBIDDEN,
         )
-    user = db.get_user_by_username(username.strip())
+    username = username.strip()
+    retry = _login_throttle.retry_after(username)
+    if retry:
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {
+                "ui_enabled": True,
+                "error": "Too many failed attempts — try again in "
+                         f"{retry} seconds.",
+            },
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry)},
+        )
+    user = db.get_user_by_username(username)
     # Verify even when the user is missing, against a throwaway hash, so the
     # response time doesn't reveal whether a username exists.
     stored = user["password_hash"] if user else _DUMMY_HASH
     if not webauth.verify_password(password, stored) or user is None:
+        _login_throttle.record_failure(username)
         return templates.TemplateResponse(
             request,
             "login.html",
             {"ui_enabled": True, "error": "Incorrect username or password."},
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+    _login_throttle.record_success(username)
     request.session.clear()
     request.session["authed"] = True
     request.session["user_id"] = user["id"]

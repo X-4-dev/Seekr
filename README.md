@@ -77,7 +77,7 @@ A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it b
 
 ## Web UI
 
-seekr ships a server-rendered browser UI (HTMX + Jinja2, no build step) served by the same uvicorn process at `/ui`. It's **opt-in**: set `SEEKR_UI_PASSWORD` to enable it (leave it blank and only the JSON API is exposed). On first run that password seeds an **admin** account; after that you manage accounts and their **permission group** from the Users page. Login establishes a signed-cookie session; that session also authorises JSON API calls, so the UI works whether or not `SEEKR_API_KEY` is set. State-changing actions carry a per-session CSRF token. Cookies are `Secure` by default — for local plain-HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+seekr ships a server-rendered browser UI (HTMX + Jinja2, no build step) served by the same uvicorn process at `/ui`. It's **opt-in**: set `SEEKR_UI_PASSWORD` to enable it (leave it blank and only the JSON API is exposed). On first run that password seeds an **admin** account; after that you manage accounts and their **permission group** from the Users page. Login establishes a signed-cookie session; that session also authorises JSON API calls, so the UI works whether or not `SEEKR_API_KEY` is set. State-changing actions carry a per-session CSRF token. Cookies are `Secure` by default — for local plain-HTTP testing set `SEEKR_INSECURE_COOKIES=1`. Failed logins are throttled in-app (5 per username and 50 across all usernames per 5-minute window — further attempts get a 429 until the window drains); for IP-level banning on top of that, see the CrowdSec notes in the bundled `Caddyfile`.
 
 Three permission groups exist:
 

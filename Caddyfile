@@ -76,7 +76,9 @@ seekr.example.com {
 	# bans apply to the real attacker, NOT to Caddy's address as would happen
 	# if CrowdSec parsed seekr/uvicorn's logs (every request there shows the
 	# proxy's IP). A scenario on repeated 401s to POST /login backs the
-	# login-bruteforce protection.
+	# login-bruteforce protection. (seekr also throttles failed logins
+	# in-app — 5/username and 50 global per 5 minutes — but only an edge ban
+	# can cut off the offending IP itself.)
 	log {
 		output file /var/log/caddy/seekr-access.log {
 			roll_size 10MiB

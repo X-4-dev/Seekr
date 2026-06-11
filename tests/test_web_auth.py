@@ -15,6 +15,7 @@ from webauth import (
     ROLE_ADMIN,
     ROLE_DOWNLOADER,
     ROLE_USER,
+    LoginThrottle,
     auth_outcome,
     can_access,
     hash_fingerprint,
@@ -313,6 +314,67 @@ class CanAccessRoleTest(unittest.TestCase):
     def test_unknown_role_only_public(self):
         self.assertTrue(can_access("wheel", "GET", "/login"))
         self.assertFalse(can_access("wheel", "GET", "/ui"))
+
+
+class LoginThrottleTest(unittest.TestCase):
+    """LoginThrottle: per-username and global sliding windows over failed
+    logins, driven here by a fake clock."""
+
+    def setUp(self):
+        self.now = 1000.0
+        self.throttle = LoginThrottle(
+            per_user=3, global_max=5, window=60.0, clock=lambda: self.now
+        )
+
+    def _fail(self, username, times=1):
+        for _ in range(times):
+            self.throttle.record_failure(username)
+
+    def test_allowed_with_no_history(self):
+        self.assertEqual(self.throttle.retry_after("alice"), 0)
+
+    def test_blocked_after_per_user_failures(self):
+        self._fail("alice", 2)
+        self.assertEqual(self.throttle.retry_after("alice"), 0)
+        self._fail("alice")
+        self.assertGreater(self.throttle.retry_after("alice"), 0)
+
+    def test_other_usernames_unaffected_below_global_cap(self):
+        self._fail("alice", 3)
+        self.assertEqual(self.throttle.retry_after("bob"), 0)
+
+    def test_unblocks_when_window_drains(self):
+        self._fail("alice", 3)
+        retry = self.throttle.retry_after("alice")
+        self.assertGreater(retry, 0)
+        self.assertLessEqual(retry, 61)
+        self.now += retry
+        self.assertEqual(self.throttle.retry_after("alice"), 0)
+
+    def test_success_clears_username_history(self):
+        self._fail("alice", 2)
+        self.throttle.record_success("alice")
+        self._fail("alice", 2)  # would block if the first two still counted
+        self.assertEqual(self.throttle.retry_after("alice"), 0)
+
+    def test_global_cap_blocks_every_username(self):
+        # Five failures spread across distinct usernames (none hits the
+        # per-user limit) trip the global window for everyone.
+        for i in range(5):
+            self._fail(f"user{i}")
+        self.assertGreater(self.throttle.retry_after("someone-new"), 0)
+
+    def test_success_does_not_clear_global_window(self):
+        for i in range(5):
+            self._fail(f"user{i}")
+        self.throttle.record_success("user0")
+        self.assertGreater(self.throttle.retry_after("someone-new"), 0)
+
+    def test_old_failures_age_out_of_global_window(self):
+        for i in range(5):
+            self._fail(f"user{i}")
+        self.now += 61.0
+        self.assertEqual(self.throttle.retry_after("someone-new"), 0)
 
 
 if __name__ == "__main__":

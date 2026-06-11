@@ -12,6 +12,9 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
+import time
+from collections import deque
 from typing import Literal
 
 # Paths reachable without any authentication. /health stays open for
@@ -88,6 +91,90 @@ def verify_password(password: str, stored: str) -> bool:
         "sha256", password.encode("utf-8"), salt, iterations
     )
     return hmac.compare_digest(digest, expected)
+
+
+class LoginThrottle:
+    """Sliding-window throttle for failed logins. In-memory and per-process,
+    matching the single-worker deployment model.
+
+    Two windows, both over the last `window` seconds:
+
+      - per username: after `per_user` failures, that username can't be
+        tried again until its oldest failure ages out — bounds online
+        guessing of any one account.
+      - global: after `global_max` failures across ALL usernames, every
+        login is rejected until the window drains. This bounds the CPU an
+        anonymous attacker can burn by spraying random usernames — each
+        unthrottled failure costs a full PBKDF2 verification. The flip
+        side (a sustained spray locks the login form for everyone) is
+        accepted: existing sessions keep working, and IP-level banning
+        belongs to the edge proxy (see the Caddyfile's CrowdSec notes) —
+        the app can't trust client IPs behind a reverse proxy.
+
+    Failures are recorded only for attempts that were allowed through, so
+    the structures hold at most their thresholds' worth of timestamps per
+    window — memory stays bounded however hard /login is hammered.
+    """
+
+    def __init__(
+        self,
+        *,
+        per_user: int = 5,
+        global_max: int = 50,
+        window: float = 300.0,
+        clock=time.monotonic,
+    ) -> None:
+        self._per_user = per_user
+        self._global_max = global_max
+        self._window = window
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._user_failures: dict[str, deque[float]] = {}
+        self._global_failures: deque[float] = deque()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._window
+        while self._global_failures and self._global_failures[0] <= cutoff:
+            self._global_failures.popleft()
+        stale = []
+        for name, times in self._user_failures.items():
+            while times and times[0] <= cutoff:
+                times.popleft()
+            if not times:
+                stale.append(name)
+        for name in stale:
+            del self._user_failures[name]
+
+    def retry_after(self, username: str) -> int:
+        """Whole seconds until `username` may attempt a login; 0 = allowed
+        now. Call this before any password verification so throttled
+        attempts cost nothing."""
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            unblock = 0.0
+            times = self._user_failures.get(username)
+            if times is not None and len(times) >= self._per_user:
+                unblock = times[0] + self._window
+            if len(self._global_failures) >= self._global_max:
+                unblock = max(unblock, self._global_failures[0] + self._window)
+            if unblock <= now:
+                return 0
+            return int(unblock - now) + 1
+
+    def record_failure(self, username: str) -> None:
+        now = self._clock()
+        with self._lock:
+            self._prune(now)
+            self._user_failures.setdefault(username, deque()).append(now)
+            self._global_failures.append(now)
+
+    def record_success(self, username: str) -> None:
+        """A correct password clears that username's failure history. The
+        global window is left alone — one success doesn't unwind evidence
+        of a spray in progress."""
+        with self._lock:
+            self._user_failures.pop(username, None)
 
 
 def hash_fingerprint(stored: str) -> str:
