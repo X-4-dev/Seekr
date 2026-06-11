@@ -899,6 +899,12 @@ def sync_all_artists(
     return reports
 
 
+# Heartbeat cadence for the back-fill walk: log a running progress line every
+# this many artists processed, so a multi-thousand-artist run is visibly alive
+# even through long stretches of (silent) no-match artists.
+_BACKFILL_PROGRESS_EVERY = 200
+
+
 def backfill_discogs_ids(
     sources: SourceRegistry,
     db: Database,
@@ -935,7 +941,18 @@ def backfill_discogs_ids(
     )
 
     resolved = filled = skipped_collision = unresolved = 0
-    for a in pending:
+    total = len(pending)
+    for i, a in enumerate(pending, 1):
+        # Heartbeat: most artists resolve to nothing under the strict matcher
+        # and so log nothing on their own, leaving long silent gaps between the
+        # per-fill lines. A running tally every N keeps the walk observably
+        # alive and shows how the resolve/skip rates are trending.
+        if i % _BACKFILL_PROGRESS_EVERY == 0:
+            log.info(
+                "discogs back-fill progress: %d/%d — filled %d, "
+                "collisions %d, unresolved %d",
+                i, total, filled, skipped_collision, unresolved,
+            )
         try:
             discogs_id = sources.discogs.resolve_artist(
                 strip_disambiguation(a["name"])
@@ -946,6 +963,9 @@ def backfill_discogs_ids(
             continue
 
         if discogs_id is None:
+            # Kept at DEBUG: the no-match list is auditable on demand without
+            # flooding the default INFO log over thousands of artists.
+            log.debug("discogs back-fill: no Discogs match for %r", a["name"])
             unresolved += 1
             continue
         resolved += 1
