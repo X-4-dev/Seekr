@@ -1247,6 +1247,73 @@ class Database:
         self._genre_cache = None
 
     # ------------------------------------------------------------------
+    # Users (accounts + permission roles)
+    # ------------------------------------------------------------------
+
+    def get_user(self, user_id: int) -> Optional[dict]:
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_username(self, username: str) -> Optional[dict]:
+        """Look up by username, case-insensitively (the column is NOCASE)."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_users(self) -> list[dict]:
+        with self._ro() as conn:
+            rows = conn.execute(
+                "SELECT * FROM users ORDER BY username COLLATE NOCASE"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_users(self) -> int:
+        with self._ro() as conn:
+            return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+    def count_admins(self) -> int:
+        """Admin headcount — callers use it to refuse removing the last one."""
+        with self._ro() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role = ?", ("admin",)
+            ).fetchone()[0]
+
+    def create_user(self, username: str, password_hash: str, role: str) -> int:
+        """Insert a user and return its id. Raises sqlite3.IntegrityError if
+        the username already exists (UNIQUE COLLATE NOCASE)."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO users (username, password_hash, role, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (username, password_hash, role, _now()),
+            )
+            return int(cur.lastrowid)
+
+    def update_user_password(self, user_id: int, password_hash: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (password_hash, user_id),
+            )
+
+    def update_user_role(self, user_id: int, role: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET role = ? WHERE id = ?", (role, user_id)
+            )
+
+    def delete_user(self, user_id: int) -> None:
+        with self._tx() as conn:
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+    # ------------------------------------------------------------------
     # Tracks
     # ------------------------------------------------------------------
 

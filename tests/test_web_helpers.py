@@ -110,11 +110,16 @@ class CsrfHelperTest(unittest.TestCase):
 
 
 class ConfigPredicateTest(unittest.TestCase):
-    def test_ui_enabled_tracks_password(self):
-        with patch.object(web, "SEEKR_UI_PASSWORD", ""):
-            self.assertFalse(web._ui_enabled())
-        with patch.object(web, "SEEKR_UI_PASSWORD", "secret"):
-            self.assertTrue(web._ui_enabled())
+    def test_ui_enabled_tracks_user_count(self):
+        class _Db:
+            def __init__(self, n):
+                self._n = n
+
+            def count_users(self):
+                return self._n
+
+        self.assertFalse(web._ui_enabled(_Db(0)))
+        self.assertTrue(web._ui_enabled(_Db(1)))
 
 
 if __name__ == "__main__":

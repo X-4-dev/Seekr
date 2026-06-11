@@ -381,6 +381,39 @@ def _m007_album_path(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 008: user accounts + permission roles
+#
+# Replaces the single shared SEEKR_UI_PASSWORD with named accounts, each
+# carrying a role that decides what the web UI exposes:
+#
+#   - admin      — full access (everything the UI did before).
+#   - downloader — Library + artist pages, owned albums and downloads only.
+#
+# `username` is unique case-insensitively (COLLATE NOCASE) so "Admin" and
+# "admin" can't both exist. `password_hash` is a self-describing string of
+# the form "pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>" (see
+# webauth.hash_password) so the work factor travels with each hash and can be
+# raised later without a schema change. No rows are seeded here — main.py
+# bootstraps an `admin` from SEEKR_UI_PASSWORD on startup when the table is
+# empty, which keeps existing single-password deployments working.
+# ---------------------------------------------------------------------------
+
+
+def _m008_users(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            role          TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -397,6 +430,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("005_artists_name_index", _m005_artists_name_index, False),
     ("006_artist_meta", _m006_artist_meta, False),
     ("007_album_path", _m007_album_path, False),
+    ("008_users", _m008_users, False),
 ]
 
 

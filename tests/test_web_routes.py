@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import unittest
 import zipfile
@@ -35,6 +36,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
 
 import main
 import web
+import webauth
 from db import Database
 
 _KEY = "testkey"
@@ -642,12 +644,18 @@ class UiPostTest(_RouteFixture):
         self.assertIn("Fetch from sources", r.text)  # retry stays available
 
     def test_login_submit_wrong_password_401(self):
-        r = self.client.post("/login", data={"password": "wrong"})
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
+        r = self.client.post(
+            "/login", data={"username": "admin", "password": "wrong"},
+        )
         self.assertEqual(r.status_code, 401)
 
     def test_login_submit_correct_password_redirects(self):
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
         r = self.client.post(
-            "/login", data={"password": "pw"}, follow_redirects=False,
+            "/login",
+            data={"username": "admin", "password": "pw"},
+            follow_redirects=False,
         )
         self.assertEqual(r.status_code, 303)
 
@@ -1483,6 +1491,291 @@ class DownloadTest(_RouteFixture):
         self._album("Dummy", 1994, 1, own=False)
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
         self.assertNotIn("Download ZIP", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RoleAccessTest(_RouteFixture):
+    """End-to-end role gating: a downloader session reaches only the Library
+    and artist/download surface; admin pages bounce and mutations 403. Uses a
+    real session login (no API key) so request.session.role drives the gate."""
+
+    def setUp(self):
+        super().setUp()
+        # Session cookies are Secure (https-only); serve over https so the
+        # TestClient stores and replays them. API-key tests don't need this.
+        self.client.base_url = "https://testserver"
+        self.db.create_user("admin", webauth.hash_password("adminpass1"), "admin")
+        self.db.create_user("dl", webauth.hash_password("dlpass1234"), "downloader")
+
+    def _login(self, username, password):
+        r = self.client.post(
+            "/login",
+            data={"username": username, "password": password},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+
+    def _owned_and_missing_artist(self):
+        aid = self._artist("Pink Floyd")
+        self.db.upsert_albums(aid, [
+            {"title": "Animals", "year": 1977, "thumb": None,
+             "release_type": "Album", "source": "discogs", "source_priority": 0,
+             "discogs_master_id": 1, "mb_release_group_id": None,
+             "deezer_album_id": None},
+            {"title": "The Wall", "year": 1979, "thumb": None,
+             "release_type": "Album", "source": "discogs", "source_priority": 0,
+             "discogs_master_id": 2, "mb_release_group_id": None,
+             "deezer_album_id": None},
+        ])
+        albums = self.db.get_albums_for_artist(aid)
+        self.db.set_owned(albums[0]["id"], True)  # own exactly one
+        return aid, albums
+
+    def test_downloader_can_view_library(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui")  # no API key — session is the auth
+        self.assertEqual(r.status_code, 200)
+
+    def test_downloader_blocked_from_admin_page_redirects(self):
+        self._login("dl", "dlpass1234")
+        for path in ("/ui/settings", "/ui/add", "/ui/sync", "/ui/users"):
+            with self.subTest(path=path):
+                r = self.client.get(path, follow_redirects=False)
+                self.assertEqual(r.status_code, 303)
+                self.assertIn("/ui", r.headers["location"])
+
+    def test_downloader_mutation_forbidden(self):
+        aid, albums = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        r = self.client.post(
+            f"/ui/albums/{albums[0]['id']}/own", data={"owned": "all"},
+        )
+        self.assertEqual(r.status_code, 403)
+        # The mutation did not take effect.
+        self.assertEqual(self.db.get_album(albums[0]["id"])["owned"], 1)
+
+    def test_downloader_artist_page_owned_only_no_controls(self):
+        aid, _ = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        r = self.client.get(f"/ui/artists/{aid}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Animals", r.text)          # owned -> shown
+        self.assertNotIn("The Wall", r.text)       # missing -> hidden
+        self.assertNotIn("Want all missing", r.text)  # admin control hidden
+        self.assertNotIn(">own<", r.text)             # own button hidden
+
+    def test_downloader_albums_fragment_forces_owned(self):
+        aid, _ = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        # Even explicitly asking for missing albums returns only owned ones.
+        r = self.client.get(f"/ui/artists/{aid}/albums?owned=missing")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Animals", r.text)
+        self.assertNotIn("The Wall", r.text)
+
+    def test_downloader_download_route_not_role_blocked(self):
+        aid, albums = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        # No music root configured -> 404, but crucially not a 403 role block.
+        r = self.client.get(f"/ui/albums/{albums[0]['id']}/download")
+        self.assertNotEqual(r.status_code, 403)
+
+    def test_admin_can_reach_users_page(self):
+        self._login("admin", "adminpass1")
+        r = self.client.get("/ui/users")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Users", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class UsersGroupAccessTest(_RouteFixture):
+    """The 'users' permission group: sees the whole discography and may mark
+    things wanted + use Add/Last.fm/Wanted, but can't own/un-want/monitor/
+    sync or reach Settings/Users."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"  # Secure session cookie
+        self.db.create_user("usr", webauth.hash_password("usrpass1234"), "users")
+        self.aid = self._artist("Pink Floyd")
+        self.db.upsert_albums(self.aid, [
+            {"title": "Animals", "year": 1977, "thumb": None,
+             "release_type": "Album", "source": "discogs", "source_priority": 0,
+             "discogs_master_id": 1, "mb_release_group_id": None,
+             "deezer_album_id": None},
+            {"title": "The Wall", "year": 1979, "thumb": None,
+             "release_type": "Album", "source": "discogs", "source_priority": 0,
+             "discogs_master_id": 2, "mb_release_group_id": None,
+             "deezer_album_id": None},
+        ])
+        self.albums = self.db.get_albums_for_artist(self.aid)
+        self.db.set_owned(self.albums[0]["id"], True)  # own one, leave one missing
+        r = self.client.post(
+            "/login", data={"username": "usr", "password": "usrpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+
+    def _csrf(self):
+        m = re.search(r'X-CSRF-Token": "([^"]+)"', self.client.get("/ui").text)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_sees_all_albums_but_no_admin_controls(self):
+        r = self.client.get(f"/ui/artists/{self.aid}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Animals", r.text)          # owned
+        self.assertIn("The Wall", r.text)          # missing -> visible to users
+        self.assertIn("Want all missing", r.text)  # marking wanted is allowed
+        self.assertNotIn("Un-want all", r.text)    # un-want is admin only
+        self.assertNotIn("Sync now", r.text)
+        self.assertNotIn('name="monitor_mode"', r.text)
+        self.assertNotIn(">own<", r.text)
+        self.assertNotIn(">un-own<", r.text)
+
+    def test_can_reach_member_pages(self):
+        for path in ("/ui/add", "/ui/lastfm", "/ui/wanted"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 200)
+
+    def test_add_page_hides_monitor_control(self):
+        self.assertNotIn('name="monitor_mode"', self.client.get("/ui/add").text)
+        self.assertNotIn('name="monitor_mode"', self.client.get("/ui/lastfm").text)
+
+    def test_admin_pages_redirect(self):
+        for path in ("/ui/sync", "/ui/settings", "/ui/users"):
+            with self.subTest(path=path):
+                r = self.client.get(path, follow_redirects=False)
+                self.assertEqual(r.status_code, 303)
+                self.assertIn("/ui", r.headers["location"])
+
+    def test_can_mark_album_wanted(self):
+        missing = self.albums[1]["id"]
+        r = self.client.post(
+            f"/ui/albums/{missing}/wanted",
+            headers={"X-CSRF-Token": self._csrf()}, data={"owned": "all"},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_album(missing)["wanted"], 1)
+
+    def test_can_want_all_missing(self):
+        r = self.client.post(
+            f"/ui/artists/{self.aid}/wanted",
+            headers={"X-CSRF-Token": self._csrf()}, data={"owned": "all"},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.db.get_album(self.albums[1]["id"])["wanted"], 1)
+
+    def test_cannot_unwant_all(self):
+        r = self.client.post(
+            f"/ui/artists/{self.aid}/unwanted",
+            headers={"X-CSRF-Token": self._csrf()}, data={"owned": "all"},
+        )
+        self.assertEqual(r.status_code, 403)
+
+    def test_cannot_change_monitoring(self):
+        r = self.client.post(
+            f"/ui/artists/{self.aid}/monitor-mode",
+            headers={"X-CSRF-Token": self._csrf()},
+            data={"monitor_mode": "none"},
+        )
+        self.assertEqual(r.status_code, 403)
+
+    def test_cannot_own(self):
+        r = self.client.post(
+            f"/ui/albums/{self.albums[1]['id']}/own",
+            headers={"X-CSRF-Token": self._csrf()}, data={"owned": "all"},
+        )
+        self.assertEqual(r.status_code, 403)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class UserManagementTest(_RouteFixture):
+    """The admin-only /ui/users CRUD and its guard rails."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"  # see RoleAccessTest
+        self.admin_id = self.db.create_user(
+            "admin", webauth.hash_password("adminpass1"), "admin"
+        )
+
+    def _login_admin(self):
+        r = self.client.post(
+            "/login",
+            data={"username": "admin", "password": "adminpass1"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        # Pull the CSRF token the session now carries for form posts.
+        page = self.client.get("/ui/users")
+        m = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def test_create_user(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            "/ui/users/create",
+            data={"csrf": csrf, "username": "bob",
+                  "password": "bobpass1234", "role": "downloader"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        u = self.db.get_user_by_username("bob")
+        self.assertIsNotNone(u)
+        self.assertEqual(u["role"], "downloader")
+        self.assertTrue(webauth.verify_password("bobpass1234", u["password_hash"]))
+
+    def test_create_rejects_short_password(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            "/ui/users/create",
+            data={"csrf": csrf, "username": "bob",
+                  "password": "short", "role": "downloader"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.db.get_user_by_username("bob"))
+
+    def test_create_rejects_duplicate_username(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            "/ui/users/create",
+            data={"csrf": csrf, "username": "Admin",  # case-insensitive clash
+                  "password": "whateverlong", "role": "admin"},
+        )
+        self.assertEqual(r.status_code, 400)
+
+    def test_cannot_delete_last_admin(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            f"/ui/users/{self.admin_id}/delete",
+            data={"csrf": csrf}, follow_redirects=False,
+        )
+        # Refused as self-delete (and it's also the only admin).
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNotNone(self.db.get_user(self.admin_id))
+
+    def test_cannot_demote_only_admin(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            f"/ui/users/{self.admin_id}/role",
+            data={"csrf": csrf, "role": "downloader"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.get_user(self.admin_id)["role"], "admin")
+
+    def test_reset_password(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user("bob", webauth.hash_password("oldpass1234"), "downloader")
+        r = self.client.post(
+            f"/ui/users/{uid}/password",
+            data={"csrf": csrf, "password": "newpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        u = self.db.get_user(uid)
+        self.assertTrue(webauth.verify_password("newpass1234", u["password_hash"]))
 
 
 class RedactUrlTest(unittest.TestCase):

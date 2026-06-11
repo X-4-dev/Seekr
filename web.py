@@ -47,8 +47,10 @@ from fastapi.templating import Jinja2Templates
 
 import art_cache
 import settings as settings_catalog
+import webauth
 import zipstream
 from matching import strip_disambiguation
+from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sync import (
     add_and_sync_artist,
@@ -65,6 +67,11 @@ from sync import (
 log = logging.getLogger(__name__)
 
 SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
+
+# A throwaway hash verified against unknown usernames so a failed login costs
+# the same PBKDF2 work whether or not the account exists (no user-enumeration
+# timing side channel). Computed once at import.
+_DUMMY_HASH = webauth.hash_password(secrets.token_urlsafe(16))
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
@@ -156,9 +163,12 @@ def _norm_letter(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _ui_enabled() -> bool:
-    """The UI is usable only once a login password is configured."""
-    return bool(SEEKR_UI_PASSWORD)
+def _ui_enabled(db) -> bool:
+    """The UI is usable once at least one account exists. main bootstraps an
+    `admin` from SEEKR_UI_PASSWORD on startup, so a configured password yields
+    a usable UI; accounts created via the Users page keep it usable even if
+    the env password is later cleared."""
+    return db.count_users() > 0
 
 
 def _csrf_value_ok(request: Request, token: str) -> bool:
@@ -171,10 +181,59 @@ def _csrf_header_ok(request: Request) -> bool:
     return _csrf_value_ok(request, request.headers.get("X-CSRF-Token", ""))
 
 
+def _role(request: Request) -> str:
+    """Current session role, defaulting to admin for backward compatibility
+    with sessions established before roles existed (a logged-in user with no
+    stored role is treated as a full-access admin)."""
+    return request.session.get("role") or ROLE_ADMIN
+
+
+def _is_admin(request: Request) -> bool:
+    return _role(request) == ROLE_ADMIN
+
+
+def _is_member(request: Request) -> bool:
+    """True for the full-feature groups (admin + users) — i.e. everyone who
+    sees the whole discography and may mark things wanted, as opposed to a
+    downloader who is pinned to owned albums."""
+    return _role(request) in (ROLE_ADMIN, ROLE_USER)
+
+
+def _caps(request: Request) -> dict:
+    """Permission flags for the templates, derived from the session role.
+
+    Three groups:
+      - admin       — everything (is_admin).
+      - users       — see all albums, mark wanted, use Add/Last.fm/Wanted;
+                      but no own/un-want/monitor/sync/delete/settings.
+      - downloader  — owned albums + downloads only.
+    Admin-only controls just test `is_admin`; the rest use the named flags."""
+    admin = _is_admin(request)
+    member = _is_member(request)
+    return {
+        "role": _role(request),
+        "is_admin": admin,
+        # admin + users
+        "can_want": member,
+        "can_add": member,
+        "can_lastfm": member,
+        "can_wanted": member,
+        "show_all_albums": member,
+        # admin only
+        "can_own": admin,
+        "can_unwant": admin,
+        "can_monitor": admin,
+        "can_sync": admin,
+        "can_delete_artist": admin,
+    }
+
+
 def _ctx(request: Request, **extra) -> dict:
-    """Template context with the session CSRF token always available (for
-    the <body> hx-headers and hidden form fields in base.html)."""
+    """Template context with the session CSRF token and role/permission flags
+    always available (for the <body> hx-headers, hidden form fields, and the
+    permission gating in base.html and the artist templates)."""
     ctx = {"csrf": request.session.get("csrf", "")}
+    ctx.update(_caps(request))
     ctx.update(extra)
     return ctx
 
@@ -235,6 +294,7 @@ def _albums_fragment(
             "dir": direction,
             "owned": owned,
             "downloads_enabled": _downloads_enabled(request),
+            **_caps(request),
         },
     )
 
@@ -256,27 +316,39 @@ def login_form(request: Request):
     return templates.TemplateResponse(
         request,
         "login.html",
-        {"ui_enabled": _ui_enabled(), "error": None},
+        {"ui_enabled": _ui_enabled(request.app.state.db), "error": None},
     )
 
 
 @router.post("/login", include_in_schema=False)
-def login_submit(request: Request, password: str = Form("")):
-    if not _ui_enabled():
+def login_submit(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+):
+    db = request.app.state.db
+    if not _ui_enabled(db):
         return templates.TemplateResponse(
             request,
             "login.html",
             {"ui_enabled": False, "error": None},
             status_code=status.HTTP_403_FORBIDDEN,
         )
-    if not secrets.compare_digest(password, SEEKR_UI_PASSWORD):
+    user = db.get_user_by_username(username.strip())
+    # Verify even when the user is missing, against a throwaway hash, so the
+    # response time doesn't reveal whether a username exists.
+    stored = user["password_hash"] if user else _DUMMY_HASH
+    if not webauth.verify_password(password, stored) or user is None:
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"ui_enabled": True, "error": "Incorrect password."},
+            {"ui_enabled": True, "error": "Incorrect username or password."},
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
+    request.session.clear()
     request.session["authed"] = True
+    request.session["user_id"] = user["id"]
+    request.session["role"] = user["role"]
     request.session["csrf"] = secrets.token_urlsafe(32)
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
 
@@ -482,7 +554,9 @@ def add_artist(
         return _add_status_response(
             request, error="Session expired — reload and try again.",
         )
-    if monitor_mode not in _MONITOR_MODES:
+    # Only admins choose the monitor mode; the "users" group's form hides the
+    # control, so pin it to the default rather than trust a posted value.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
 
     if not _add_lock.acquire(blocking=False):
@@ -593,7 +667,8 @@ def lastfm_import(
         )
 
     tag = tag.strip()
-    if monitor_mode not in _MONITOR_MODES:
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
     count = max(1, min(count, 1000))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
@@ -875,6 +950,11 @@ def artist_detail(
     artist = db.get_artist(artist_id)
     if artist is None:
         return RedirectResponse("/ui", status_code=_SEE_OTHER)
+    # Downloaders only ever see owned albums — force it regardless of any
+    # ?owned= the URL carries, so missing releases never reach them. The
+    # "users" group and admins see the whole discography.
+    if not _is_member(request):
+        owned = "owned"
     albums, sort, direction, owned = _prepare_albums(
         db, artist_id, sort, direction, owned
     )
@@ -917,6 +997,9 @@ def artist_albums(
     artist = db.get_artist(artist_id)
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    # Downloaders are pinned to owned albums (see artist_detail).
+    if not _is_member(request):
+        owned = "owned"
     return _albums_fragment(request, db, artist, sort, direction, owned)
 
 
@@ -1166,8 +1249,9 @@ def album_tracks(request: Request, album_id: int):
             "album_id": album_id,
             "media": db.get_album_tracks(album_id),
             # Offer an on-demand fetch only when no listing was ever pulled;
-            # a synced-but-empty album means the sources had nothing.
-            "can_fetch": not album.get("tracks_synced_at"),
+            # a synced-but-empty album means the sources had nothing. Hidden
+            # from downloaders — the fetch route is admin-only.
+            "can_fetch": not album.get("tracks_synced_at") and _is_admin(request),
         },
     )
 
@@ -1688,5 +1772,173 @@ def settings_restart(request: Request, background_tasks: BackgroundTasks):
 
     background_tasks.add_task(_terminate)
     return templates.TemplateResponse(request, "_settings_restart.html", {})
+
+
+# ---------------------------------------------------------------------------
+# Users (admin-only account management)
+#
+# The middleware already bars downloaders from every /ui/users* path; each
+# handler re-checks _is_admin as defense in depth. Plain form posts with a
+# hidden CSRF field (Post/Redirect/Get) keep this page JS-light and robust;
+# validation failures re-render the page with an inline message instead of
+# redirecting.
+# ---------------------------------------------------------------------------
+
+_MIN_PASSWORD_LEN = webauth.MIN_PASSWORD_LEN
+
+
+def _users_page(
+    request: Request,
+    *,
+    error: Optional[str] = None,
+    ok: Optional[str] = None,
+    status_code: int = status.HTTP_200_OK,
+) -> Response:
+    db = request.app.state.db
+    return templates.TemplateResponse(
+        request,
+        "users.html",
+        _ctx(
+            request,
+            nav_active="users",
+            users=db.list_users(),
+            roles=sorted(ROLES),
+            current_user_id=request.session.get("user_id"),
+            error=error,
+            ok=ok,
+        ),
+        status_code=status_code,
+    )
+
+
+def _require_admin(request: Request) -> bool:
+    """Defense in depth — the middleware should already have blocked a
+    non-admin, but re-check before any user-table mutation."""
+    return _is_admin(request)
+
+
+@router.get("/ui/users", include_in_schema=False)
+def users_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _users_page(request)
+
+
+@router.post("/ui/users/create", include_in_schema=False)
+def users_create(
+    request: Request,
+    csrf: str = Form(""),
+    username: str = Form(""),
+    password: str = Form(""),
+    role: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    username = username.strip()
+    _BAD = status.HTTP_400_BAD_REQUEST
+    if not username:
+        return _users_page(request, error="Username is required.", status_code=_BAD)
+    if role not in ROLES:
+        return _users_page(request, error="Pick a valid role.", status_code=_BAD)
+    if len(password) < _MIN_PASSWORD_LEN:
+        return _users_page(
+            request,
+            error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
+            status_code=_BAD,
+        )
+    if db.get_user_by_username(username) is not None:
+        return _users_page(
+            request, error=f"User “{username}” already exists.", status_code=_BAD
+        )
+    db.create_user(username, webauth.hash_password(password), role)
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/password", include_in_schema=False)
+def users_set_password(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    password: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    if db.get_user(user_id) is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    if len(password) < _MIN_PASSWORD_LEN:
+        return _users_page(
+            request,
+            error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    db.update_user_password(user_id, webauth.hash_password(password))
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/role", include_in_schema=False)
+def users_set_role(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    role: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    user = db.get_user(user_id)
+    if user is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    if role not in ROLES:
+        return _users_page(
+            request, error="Pick a valid role.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    # Never demote the last admin — it would lock everyone out of admin.
+    if user["role"] == ROLE_ADMIN and role != ROLE_ADMIN and db.count_admins() <= 1:
+        return _users_page(
+            request,
+            error="Can't change the role of the only admin.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    db.update_user_role(user_id, role)
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/delete", include_in_schema=False)
+def users_delete(request: Request, user_id: int, csrf: str = Form("")):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    user = db.get_user(user_id)
+    if user is None:
+        return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+    if user_id == request.session.get("user_id"):
+        return _users_page(
+            request,
+            error="You can't delete the account you're signed in as.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    if user["role"] == ROLE_ADMIN and db.count_admins() <= 1:
+        return _users_page(
+            request,
+            error="Can't delete the only admin.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    db.delete_user(user_id)
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

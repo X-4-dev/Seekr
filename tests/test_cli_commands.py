@@ -400,5 +400,79 @@ class LastfmTagImportTest(unittest.TestCase):
             cli.cmd_lastfm_tag_import(["shoegaze", "--monitor-mode", "bogus"])
 
 
+class UserCommandTest(unittest.TestCase):
+    _USERS = [
+        {"id": 1, "username": "admin", "role": "admin", "created_at": "2026-06-11T00:00:00"},
+        {"id": 2, "username": "bob", "role": "downloader", "created_at": "2026-06-11T00:00:00"},
+    ]
+
+    def test_no_args_exits_with_usage(self):
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_user([])
+
+    def test_list(self):
+        with patch.object(cli, "api_get", return_value=self._USERS), _silent():
+            cli.cmd_user(["list"])  # must not raise
+
+    def test_add_default_role_downloader(self):
+        with patch.object(cli, "api_post") as post, _silent():
+            cli.cmd_user(["add", "carol", "--password", "carolpass1"])
+        post.assert_called_once_with(
+            "/users",
+            {"username": "carol", "password": "carolpass1", "role": "downloader"},
+        )
+
+    def test_add_explicit_role(self):
+        with patch.object(cli, "api_post") as post, _silent():
+            cli.cmd_user(["add", "dave", "--role", "admin", "--password", "davepass12"])
+        self.assertEqual(post.call_args[0][1]["role"], "admin")
+
+    def test_add_users_role(self):
+        with patch.object(cli, "api_post") as post, _silent():
+            cli.cmd_user(["add", "fran", "--role", "users", "--password", "franpass12"])
+        self.assertEqual(post.call_args[0][1]["role"], "users")
+
+    def test_add_bad_role_exits(self):
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_user(["add", "x", "--role", "wheel", "--password", "longenough1"])
+
+    def test_add_prompts_when_password_missing(self):
+        with patch.object(cli, "api_post") as post, \
+             patch.object(cli, "_prompt_password", return_value="prompted12"), _silent():
+            cli.cmd_user(["add", "erin"])
+        self.assertEqual(post.call_args[0][1]["password"], "prompted12")
+
+    def test_role_resolves_and_puts(self):
+        with patch.object(cli, "api_get", return_value=self._USERS), \
+             patch.object(cli, "api_put") as put, _silent():
+            cli.cmd_user(["role", "bob", "admin"])
+        put.assert_called_once_with("/users/2/role", {"role": "admin"})
+
+    def test_role_bad_value_exits(self):
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_user(["role", "bob", "wheel"])
+
+    def test_passwd_resolves_and_puts(self):
+        with patch.object(cli, "api_get", return_value=self._USERS), \
+             patch.object(cli, "api_put") as put, _silent():
+            cli.cmd_user(["passwd", "bob", "--password", "newpass1234"])
+        put.assert_called_once_with("/users/2/password", {"password": "newpass1234"})
+
+    def test_remove_resolves_and_deletes(self):
+        with patch.object(cli, "api_get", return_value=self._USERS), \
+             patch.object(cli, "api_delete") as dele, _silent():
+            cli.cmd_user(["remove", "bob"])
+        dele.assert_called_once_with("/users/2")
+
+    def test_unknown_user_exits(self):
+        with patch.object(cli, "api_get", return_value=self._USERS), _silent():
+            with self.assertRaises(SystemExit):
+                cli.cmd_user(["remove", "ghost"])
+
+    def test_unknown_action_exits(self):
+        with _silent(), self.assertRaises(SystemExit):
+            cli.cmd_user(["frobnicate"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,19 @@ Usage:
     seekr wanted artists                     List artists with wanted releases
 
     seekr own <album_id> [...]               Mark albums as owned
+
+    seekr user list                          List accounts and their roles
+    seekr user add <username> [--role admin|users|downloader] [--password PW]
+                                             Create an account (role defaults
+                                                to downloader; prompts for the
+                                                password if --password omitted).
+    seekr user passwd <username> [--password PW]
+                                             Reset a user's password
+    seekr user role <username> <admin|users|downloader>
+                                             Change a user's permission group
+    seekr user remove <username> [...]       Delete accounts (the last admin
+                                                is protected)
+
     seekr scan [path]                        Scan filesystem and mark owned.
                                                 Artist folders not yet in the DB
                                                 are resolved and added the same
@@ -1097,6 +1110,110 @@ def cmd_own(args: list[str]) -> None:
             continue
         result = api_post(f"/albums/{album_id}/own")
         print(f"Album {album_id}: {result.get('status', 'unknown')}")
+
+
+# ---------------------------------------------------------------------------
+# § user — account + permission-group management (admin)
+# ---------------------------------------------------------------------------
+
+_USER_ROLES = ("admin", "users", "downloader")
+
+_USER_USAGE = (
+    "Usage: seekr user list\n"
+    "       seekr user add <username> [--role admin|users|downloader] [--password PW]\n"
+    "       seekr user passwd <username> [--password PW]\n"
+    "       seekr user role <username> <admin|users|downloader>\n"
+    "       seekr user remove <username> [...]"
+)
+
+
+def _resolve_user(username: str) -> dict:
+    """Find a user row by username (case-insensitive) via GET /users, or exit
+    with a clear message. The API has no by-name lookup, so we filter the
+    list — fine for the handful of accounts this manages."""
+    for u in api_get("/users"):
+        if u["username"].lower() == username.lower():
+            return u
+    error(f"No such user: {username!r}")
+
+
+def _prompt_password() -> str:
+    """Ask for a password twice (not echoed) and confirm they match. Used
+    when --password wasn't supplied on the command line."""
+    import getpass
+
+    pw = getpass.getpass("Password: ")
+    if pw != getpass.getpass("Confirm password: "):
+        error("Passwords did not match.")
+    return pw
+
+
+def cmd_user(args: list[str]) -> None:
+    if not args:
+        error(_USER_USAGE)
+
+    action, rest = args[0], args[1:]
+
+    if action == "list":
+        users = api_get("/users")
+        if not users:
+            print("No users.")
+            return
+        print(f"{'ID':>5}  {'Role':<11}  {'Created':<10}  Username")
+        print(f"{'':->5}  {'':-<11}  {'':-<10}  {'':-<20}")
+        for u in users:
+            created = (u.get("created_at") or "")[:10]
+            print(f"{u['id']:>5}  {u['role']:<11}  {created:<10}  {u['username']}")
+        print(f"\n{len(users)} user(s)")
+
+    elif action == "add":
+        rest, role = _extract_flag(rest, "--role")
+        rest, password = _extract_flag(rest, "--password")
+        if len(rest) != 1:
+            error(_USER_USAGE)
+        username = rest[0]
+        role = role or "downloader"
+        if role not in _USER_ROLES:
+            error(f"Invalid role {role!r}. Must be one of: "
+                  f"{', '.join(_USER_ROLES)}")
+        if password is None:
+            password = _prompt_password()
+        api_post("/users", {
+            "username": username, "password": password, "role": role,
+        })
+        print(f"Created user {username!r} ({role}).")
+
+    elif action == "passwd":
+        rest, password = _extract_flag(rest, "--password")
+        if len(rest) != 1:
+            error(_USER_USAGE)
+        user = _resolve_user(rest[0])
+        if password is None:
+            password = _prompt_password()
+        api_put(f"/users/{user['id']}/password", {"password": password})
+        print(f"Password updated for {user['username']!r}.")
+
+    elif action == "role":
+        if len(rest) != 2:
+            error(_USER_USAGE)
+        username, role = rest
+        if role not in _USER_ROLES:
+            error(f"Invalid role {role!r}. Must be one of: "
+                  f"{', '.join(_USER_ROLES)}")
+        user = _resolve_user(username)
+        api_put(f"/users/{user['id']}/role", {"role": role})
+        print(f"{user['username']!r}: role set to {role}.")
+
+    elif action == "remove":
+        if not rest:
+            error(_USER_USAGE)
+        for username in rest:
+            user = _resolve_user(username)
+            api_delete(f"/users/{user['id']}")
+            print(f"Removed user {user['username']!r}.")
+
+    else:
+        error(f"Unknown user action {action!r}.\n{_USER_USAGE}")
 
 
 # ===========================================================================
@@ -2987,6 +3104,7 @@ COMMANDS = {
     "unwant": cmd_unwant,
     "wanted": cmd_wanted,
     "own": cmd_own,
+    "user": cmd_user,
     "scan": cmd_scan,
     "import-collection": cmd_import_collection,
     "lastfm-tag-import": cmd_lastfm_tag_import,

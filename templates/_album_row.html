@@ -25,31 +25,43 @@
             hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
     {% if album.owned %}
       <span class="badge owned">Owned</span>
+      {% if can_own %}
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"
               hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
               hx-include="#owned-filter">un-own</button>
+      {% endif %}
       {% if downloads_enabled and album.path %}
       <a class="link" href="/ui/albums/{{ album.id }}/download">download</a>
       {% endif %}
     {% else %}
+      {# Non-owned albums are never shown to downloaders (the route forces the
+         owned filter); the users group sees them and may mark them wanted. #}
+      {% if can_own %}
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"
               hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
               hx-include="#owned-filter">own</button>
+      {% endif %}
       {% if album.monitored %}
         {% if album.wanted %}
+          {% if can_unwant %}
+          {# Toggling the wanted mark off is an admin action; the users group
+             clears wanted items from the Wanted page instead. #}
           <button class="badge wanted"
                   hx-post="/ui/albums/{{ album.id }}/wanted"
                   hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
                   hx-include="#owned-filter">Wanted ✓</button>
-        {% else %}
+          {% else %}
+          <span class="badge wanted">Wanted ✓</span>
+          {% endif %}
+        {% elif can_want %}
           <button class="link"
                   hx-post="/ui/albums/{{ album.id }}/wanted"
                   hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
                   hx-include="#owned-filter">want</button>
         {% endif %}
-      {% else %}
+      {% elif is_admin %}
         <span class="muted">unmonitored</span>
       {% endif %}
     {% endif %}

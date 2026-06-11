@@ -19,6 +19,7 @@
     <span>How many</span>
     <input type="number" name="count" value="25" min="1" max="1000">
   </label>
+  {% if can_monitor %}
   <label class="field">
     <span>Monitor mode</span>
     <select name="monitor_mode">
@@ -27,6 +28,7 @@
       {% endfor %}
     </select>
   </label>
+  {% endif %}
   <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
     <input type="checkbox" name="resync_existing" value="on">
     <span>Resync existing artists</span>

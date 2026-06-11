@@ -11,8 +11,12 @@
   {% else %}
     {% if error %}<p class="error">{{ error }}</p>{% endif %}
     <form method="post" action="/login" class="stack">
+      <label>Username
+        <input type="text" name="username" autofocus
+               autocomplete="username" required>
+      </label>
       <label>Password
-        <input type="password" name="password" autofocus
+        <input type="password" name="password"
                autocomplete="current-password" required>
       </label>
       <button type="submit">Sign in</button>

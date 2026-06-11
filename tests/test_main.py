@@ -469,5 +469,82 @@ class FullSyncTest(_MainFixture):
         self.assertFalse(main.sync_status()["running"])
 
 
+class UsersApiTest(_MainFixture):
+    """The JSON /users endpoints the CLI drives. Handlers are called
+    directly (like the rest of this module) and assert on the HTTPException
+    codes for the guard rails."""
+
+    def _create(self, username="bob", password="bobpass1234", role="downloader"):
+        return main.create_user(main.UserCreateRequest(
+            username=username, password=password, role=role,
+        ))
+
+    def test_create_lists_and_hides_hash(self):
+        created = self._create()
+        self.assertEqual(created["username"], "bob")
+        self.assertEqual(created["role"], "downloader")
+        self.assertNotIn("password_hash", created)
+        listed = main.list_users()
+        self.assertEqual([u["username"] for u in listed], ["bob"])
+        self.assertNotIn("password_hash", listed[0])
+
+    def test_create_short_password_400(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._create(password="short")
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_create_bad_role_400(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._create(role="superuser")
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_create_duplicate_409(self):
+        self._create(username="Bob")
+        with self.assertRaises(HTTPException) as cm:
+            self._create(username="bob")  # case-insensitive clash
+        self.assertEqual(cm.exception.status_code, 409)
+
+    def test_set_password_hashes(self):
+        uid = self._create()["id"]
+        main.set_user_password(uid, main.UserPasswordRequest(password="newpass1234"))
+        import webauth
+        stored = self.db.get_user(uid)["password_hash"]
+        self.assertTrue(webauth.verify_password("newpass1234", stored))
+
+    def test_set_password_404(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_password(999, main.UserPasswordRequest(password="newpass1234"))
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_set_role_ok(self):
+        # Need a second admin so the target isn't the only one.
+        self._create(username="admin", password="adminpass1", role="admin")
+        uid = self._create(username="bob")["id"]
+        res = main.set_user_role(uid, main.UserRoleRequest(role="admin"))
+        self.assertEqual(res["role"], "admin")
+        self.assertEqual(self.db.get_user(uid)["role"], "admin")
+
+    def test_cannot_demote_only_admin_409(self):
+        uid = self._create(username="admin", password="adminpass1", role="admin")["id"]
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_role(uid, main.UserRoleRequest(role="downloader"))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(self.db.get_user(uid)["role"], "admin")
+
+    def test_cannot_delete_only_admin_409(self):
+        uid = self._create(username="admin", password="adminpass1", role="admin")["id"]
+        with self.assertRaises(HTTPException) as cm:
+            main.delete_user(uid)
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertIsNotNone(self.db.get_user(uid))
+
+    def test_delete_ok(self):
+        # An admin remains, so deleting the downloader is allowed.
+        self._create(username="admin", password="adminpass1", role="admin")
+        uid = self._create(username="bob")["id"]
+        self.assertEqual(main.delete_user(uid)["status"], "ok")
+        self.assertIsNone(self.db.get_user(uid))
+
+
 if __name__ == "__main__":
     unittest.main()

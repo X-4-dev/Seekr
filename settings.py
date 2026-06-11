@@ -148,8 +148,9 @@ SECTIONS = (
             ),
             Setting(
                 "SEEKR_UI_PASSWORD", KIND_SECRET, "web UI disabled",
-                "Web UI login password. Blank disables the browser UI "
-                "entirely (the JSON API is unaffected).",
+                "Bootstrap admin password: seeds an 'admin' account on first "
+                "run, then manage users from the Users page. Blank disables "
+                "the browser UI until an account exists (JSON API unaffected).",
                 sensitive=True,
             ),
             Setting(

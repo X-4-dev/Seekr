@@ -33,7 +33,15 @@ import settings as settings_catalog
 from db import Database
 from matching import strip_disambiguation
 from web import router as web_router
-from webauth import auth_outcome
+from webauth import (
+    MIN_PASSWORD_LEN,
+    ROLE_ADMIN,
+    ROLES,
+    auth_outcome,
+    can_access,
+    hash_password,
+    is_ui_path,
+)
 from sync import (
     SourceRegistry,
     add_and_sync_artist,
@@ -112,6 +120,22 @@ _discogs_backfill_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 
 SEEKR_API_KEY = os.environ.get("SEEKR_API_KEY", "")
+SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
+
+
+def _seed_admin_from_env(db: Database) -> None:
+    """First-run bootstrap: if no users exist yet and SEEKR_UI_PASSWORD is
+    set, create an `admin` account from it. This keeps existing single-
+    password deployments working — the env var becomes the bootstrap admin
+    credential rather than a global shared key. Once any user exists (e.g.
+    one created via the Users page) this is a no-op, so rotating the admin's
+    password in the UI is not undone on the next restart."""
+    if not SEEKR_UI_PASSWORD or db.count_users() > 0:
+        return
+    db.create_user("admin", hash_password(SEEKR_UI_PASSWORD), ROLE_ADMIN)
+    logging.getLogger("seekr").info(
+        "seeded initial 'admin' user from SEEKR_UI_PASSWORD"
+    )
 
 
 def _env_flag(name: str) -> bool:
@@ -225,6 +249,22 @@ class AlbumOwnRequest(BaseModel):
     path: Optional[str] = None
 
 
+class UserCreateRequest(BaseModel):
+    """Create an account. `role` is one of webauth.ROLES (admin/downloader);
+    `password` must be at least MIN_PASSWORD_LEN characters."""
+    username: str
+    password: str
+    role: str
+
+
+class UserPasswordRequest(BaseModel):
+    password: str
+
+
+class UserRoleRequest(BaseModel):
+    role: str
+
+
 _PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")
 
 
@@ -259,6 +299,7 @@ async def lifespan(app: FastAPI):
 
     global sources
     db.init()
+    _seed_admin_from_env(db)
     # UI-edited settings (stored in the DB) override the environment for
     # every non-sensitive key when the registry is built. The boot snapshot
     # records what the restart-required keys resolved to at THIS startup, so
@@ -290,8 +331,9 @@ async def _auth_middleware(request, call_next):
     callers without a valid key get a 403; everything authorised, public,
     or open (no key configured) passes through.
     """
+    path = request.url.path
     outcome = auth_outcome(
-        request.url.path,
+        path,
         authed=bool(request.session.get("authed")),
         api_key=SEEKR_API_KEY,
         provided_key=request.headers.get("X-API-Key", ""),
@@ -302,6 +344,20 @@ async def _auth_middleware(request, call_next):
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
             content={"detail": "Invalid or missing API key"},
+        )
+    # Role gate: a restricted session (downloader/users) may reach only its
+    # allowlisted surface (webauth.can_access). This is the real security
+    # boundary — templates merely hide what's denied here. Admins and key-only
+    # API callers (no session role) are unrestricted. Browser navigations to a
+    # forbidden page bounce back to the Library; HTMX/POST and everything else
+    # get a hard 403.
+    role = request.session.get("role")
+    if role and role != ROLE_ADMIN and not can_access(role, request.method, path):
+        if request.method == "GET" and is_ui_path(path):
+            return RedirectResponse("/ui", status_code=status.HTTP_303_SEE_OTHER)
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": "Forbidden"},
         )
     return await call_next(request)
 
@@ -1039,5 +1095,89 @@ def backfill_discogs(
 
     background_tasks.add_task(_run)
     return {"status": "backfill_started", "prefix": clean_prefix}
+
+
+# ---------------------------------------------------------------------------
+# Users (account + permission-group management)
+#
+# The JSON counterpart of the admin-only /ui/users page, so the CLI can
+# manage accounts over the API. These are gated by SEEKR_API_KEY like the
+# rest of the JSON API; there's no per-request "current user" here (the key
+# is the identity), so the only lockout guard that applies is "can't remove
+# the last admin" — that's enough to keep an admin account in existence.
+# ---------------------------------------------------------------------------
+
+
+def _clean_user(u: dict) -> dict:
+    """A user row safe to return over the API — never expose the hash."""
+    return {
+        "id": u["id"],
+        "username": u["username"],
+        "role": u["role"],
+        "created_at": u["created_at"],
+    }
+
+
+@app.get("/users")
+def list_users():
+    return [_clean_user(u) for u in db.list_users()]
+
+
+@app.post("/users", status_code=status.HTTP_201_CREATED)
+def create_user(body: UserCreateRequest):
+    username = body.username.strip()
+    if not username:
+        raise HTTPException(400, "username is required")
+    if body.role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    if len(body.password) < MIN_PASSWORD_LEN:
+        raise HTTPException(
+            400, f"password must be at least {MIN_PASSWORD_LEN} characters"
+        )
+    if db.get_user_by_username(username) is not None:
+        raise HTTPException(409, f"user '{username}' already exists")
+    user_id = db.create_user(username, hash_password(body.password), body.role)
+    return _clean_user(db.get_user(user_id))
+
+
+@app.put("/users/{user_id}/password")
+def set_user_password(user_id: int, body: UserPasswordRequest):
+    if db.get_user(user_id) is None:
+        raise HTTPException(404, "User not found")
+    if len(body.password) < MIN_PASSWORD_LEN:
+        raise HTTPException(
+            400, f"password must be at least {MIN_PASSWORD_LEN} characters"
+        )
+    db.update_user_password(user_id, hash_password(body.password))
+    return {"status": "ok", "id": user_id}
+
+
+@app.put("/users/{user_id}/role")
+def set_user_role(user_id: int, body: UserRoleRequest):
+    user = db.get_user(user_id)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    if body.role not in ROLES:
+        raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
+    # Never demote the only admin — it would leave no one able to administer.
+    if (
+        user["role"] == ROLE_ADMIN
+        and body.role != ROLE_ADMIN
+        and db.count_admins() <= 1
+    ):
+        raise HTTPException(409, "cannot change the role of the only admin")
+    db.update_user_role(user_id, body.role)
+    return {"status": "ok", "id": user_id, "role": body.role}
+
+
+@app.delete("/users/{user_id}")
+def delete_user(user_id: int):
+    user = db.get_user(user_id)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    if user["role"] == ROLE_ADMIN and db.count_admins() <= 1:
+        raise HTTPException(409, "cannot delete the only admin")
+    db.delete_user(user_id)
+    return {"status": "ok", "username": user["username"]}
 
 

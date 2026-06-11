@@ -11,6 +11,7 @@
          hx-get="/ui/partials/discogs-search"
          hx-trigger="input changed delay:300ms, search"
          hx-target="#search-results">
+  {% if can_monitor %}
   <label class="field add-monitor">
     <span>Monitor</span>
     <select id="add-monitor-mode" name="monitor_mode"
@@ -20,6 +21,7 @@
       {% endfor %}
     </select>
   </label>
+  {% endif %}
 </div>
 {# Stable live region: the inner #add-status is swapped by the result rows'
    Add buttons and its own poll, so the aria-live wrapper sits outside it. #}
