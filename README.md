@@ -24,6 +24,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [Importers](#importers)
 - [Artwork & biographies](#artwork--biographies)
 - [Downloading your albums](#downloading-your-albums)
+- [Deployment & security](#deployment--security)
 - [Troubleshooting](#troubleshooting)
 - [Data & backups](#data--backups)
 - [Project structure](#project-structure)
@@ -59,15 +60,21 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 ## Quick start
 
 ```bash
-# 1. Copy the example env file and add your Discogs token
+# 1. Copy the example env file and configure it
 cp env.example .env
-# (edit .env and set DISCOGS_TOKEN at minimum)
+#    Edit .env and set, at minimum:
+#      DISCOGS_TOKEN  — your Discogs personal access token
+#      SEEKR_API_KEY  — a long random secret (e.g. `openssl rand -base64 36`).
+#                       On a trusted LAN you may instead set
+#                       SEEKR_ALLOW_OPEN_API=1 to run the API unauthenticated.
 
 # 2. Start the server
 docker compose up -d
 ```
 
-The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
+The API is available at `http://localhost:8000`; the unauthenticated health probe is at `/health`. The interactive API docs (`/docs`, ReDoc at `/redoc`, schema at `/openapi.json`) are **off by default** — set `SEEKR_ENABLE_DOCS=1` to expose them.
+
+> **seekr refuses to start with an unauthenticated API.** If `SEEKR_API_KEY` is unset, every JSON endpoint (add/delete artists, trigger syncs, the rate-limited source proxies) is reachable by anyone — unsafe on the open internet — so the server fails closed at boot, logging exactly how to fix it. Set `SEEKR_API_KEY`, or, only on a trusted/local network, set `SEEKR_ALLOW_OPEN_API=1` to opt into an open API deliberately. See [Deployment & security](#deployment--security).
 
 A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. With the music library mounted into the container and `SEEKR_MUSIC_ROOT` set (see [Downloads](#downloading-your-albums)), owned albums — and whole discographies — can be downloaded as ZIPs straight from the artist pages. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
 
@@ -122,10 +129,13 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_META_REFRESH_DAYS` | No | How often (days) sync re-fetches an artist's images and bio. Higher values spare the rate budget. Default: `30`. Applies live. |
 | `SEEKR_ART_CACHE` | No | When on (default), sync downloads every artist image and album cover into a persistent local cache and the UI serves them from disk forever after, so artwork survives dead source URLs. Set to `0` to serve redirects to source CDNs instead. Applies live. |
 | `SEEKR_ART_CACHE_DIR` | No | Directory the image cache lives in. Default: `art-cache/` next to the SQLite DB (inside the Docker `/data` volume). Budget very roughly ~30 KB per image. |
-| `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
+| `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. **When unset, seekr refuses to start** (the API would be open) unless `SEEKR_ALLOW_OPEN_API=1`. |
+| `SEEKR_ALLOW_OPEN_API` | No | Opt-in escape hatch for the unauthenticated-API startup guard. With `SEEKR_API_KEY` unset, set this to `1` to let seekr boot with an open JSON API — **only** on a trusted/local network. Leave blank on anything internet-exposed. |
+| `SEEKR_ENABLE_DOCS` | No | Set to `1` to serve the interactive API docs (`/docs`), ReDoc (`/redoc`), and the OpenAPI schema (`/openapi.json`). Off by default — they enumerate the whole API surface, which a public deploy needn't advertise. |
 | `SEEKR_UI_PASSWORD` | No | Bootstrap admin password for the browser UI at `/ui`. On first run it seeds an `admin` account; thereafter manage accounts and permission groups (admin / user / downloader) from the Users page. Leave blank to keep the UI disabled until an account exists. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
 | `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
+| `SEEKR_SESSION_MAX_AGE` | No | UI session lifetime in seconds (signed-cookie max-age). Default: `604800` (7 days). A non-positive or non-numeric value is ignored and falls back to the default. Lower it for a shorter re-login window on shared or higher-risk deployments. |
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
 | `USER_AGENT` | No | User-Agent for Discogs and Deezer requests |
 | `MB_USER_AGENT` | No | User-Agent for MusicBrainz (must include real contact per [MusicBrainz TOS](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting)) |
@@ -400,7 +410,7 @@ seekr lastfm-tag-import shoegaze --count 50
 
 If API key auth is enabled, add `-H "X-API-Key: YOUR_KEY"` to every request below.
 
-Interactive Swagger docs: `http://localhost:8000/docs`. OpenAPI schema: `/openapi.json`.
+Interactive Swagger docs: `http://localhost:8000/docs`. OpenAPI schema: `/openapi.json`. Both are **disabled by default** — set `SEEKR_ENABLE_DOCS=1` to expose them (and `/redoc`).
 
 ### Health
 
@@ -410,7 +420,7 @@ curl http://localhost:8000/health
 # => {"status": "ok"}  (200) or 503 if the DB is unreachable
 ```
 
-The `/health`, `/docs`, `/openapi.json`, and `/redoc` paths bypass API key auth so orchestrator probes and humans can hit them.
+The `/health`, `/docs`, `/openapi.json`, and `/redoc` paths bypass API key auth so orchestrator probes and humans can hit them. (The docs paths exist only when `SEEKR_ENABLE_DOCS=1`; `/health` is always served.)
 
 ### Artists
 
@@ -806,6 +816,48 @@ An album whose folder has since moved or vanished returns 404 — re-scan to fix
 
 ---
 
+## Deployment & security
+
+seekr holds no copyrighted media (only metadata, unless you opt into [ZIP downloads](#downloading-your-albums)), but it does expose a control surface — adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
+
+### 1. Terminate TLS in front of seekr
+
+seekr speaks plain HTTP and expects a reverse proxy to handle HTTPS — its session cookies are marked `Secure` (TLS-only) by default. The bundled **`Caddyfile`** is a ready-to-edit example that does this and more:
+
+- Automatic Let's Encrypt certificates and HTTP→HTTPS redirect.
+- A hardened response-header set: HSTS, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, a tuned `Referrer-Policy` / `Permissions-Policy`, and a **Content-Security-Policy** matched to the current templates (the CSP comments explain each relaxation and how to tighten it).
+- A JSON access log carrying the real client IP, ready for a log-watching CrowdSec setup.
+
+Before use, edit the two placeholders — the domain (`seekr.example.com`) and the ACME `email`. Point `reverse_proxy` at the seekr container (`seekr:8000` on a shared Docker network, or `127.0.0.1:8000` if you publish seekr on the host loopback). **Do not also publish seekr's `8000` on a public interface** — only the proxy should be reachable from the internet. Caddy is one option; any TLS-terminating proxy (nginx, Traefik, HAProxy) works as long as it forwards to seekr's HTTP port.
+
+### 2. Authenticate the JSON API
+
+Set **`SEEKR_API_KEY`** to a long random secret (`openssl rand -base64 36`); every request then needs `X-API-Key: <value>` (only `/health` and the web UI's own login/static assets are exempt, and a valid UI session also authorises API calls). With it unset, the JSON API is open to anyone who can reach the server — so **seekr refuses to boot in that state**, logging the fix, unless you set **`SEEKR_ALLOW_OPEN_API=1`** to opt in deliberately (trusted/local network only). The account-management endpoints (`/users`) are *never* open to anonymous callers even in open-API mode, because they can mint UI admin accounts.
+
+### 3. Keep the API docs off
+
+The interactive docs (`/docs`, `/redoc`, `/openapi.json`) enumerate the entire API surface and are **off by default**. Leave them off on a public deploy; set **`SEEKR_ENABLE_DOCS=1`** only when you want to explore the API locally.
+
+### 4. Accounts, sessions, and login throttling
+
+The browser UI is opt-in via **`SEEKR_UI_PASSWORD`**, which seeds the bootstrap `admin` on first run; thereafter manage accounts and their [permission group](#web-ui) (admin / user / downloader) from the Users page. Notes for hardening:
+
+- **Cookies are `Secure` by default.** Only set `SEEKR_INSECURE_COOKIES=1` for local plain-HTTP testing — never on a network-exposed instance.
+- **Session lifetime** is 7 days; shorten it with `SEEKR_SESSION_MAX_AGE` (seconds) on shared or higher-risk deployments. The signing secret is auto-generated and persisted next to the DB (`.seekr_session_secret`); set `SEEKR_SESSION_SECRET` only to control it.
+- **Live revocation.** Sessions are revalidated against the user table on every request, so deleting a user, changing a role, or resetting a password takes effect on that user's next request — not at cookie expiry.
+- **Failed logins are throttled in-app**: 5 attempts per username and 50 across all usernames per 5-minute sliding window, after which `/login` returns `429` until the window drains. This bounds online password guessing and the CPU an attacker can burn (each unthrottled failure costs a full PBKDF2 verification). It can't ban the offending IP — the app can't trust client IPs behind a proxy — so pair it with an **edge ban**: the `Caddyfile`'s access log is set up for a CrowdSec scenario on repeated `401`s to `POST /login`.
+
+### Pre-exposure checklist
+
+- [ ] TLS terminating proxy in front (e.g. the `Caddyfile`); seekr's `8000` not published publicly.
+- [ ] `SEEKR_API_KEY` set (or `SEEKR_ALLOW_OPEN_API=1` consciously chosen for a trusted LAN).
+- [ ] `SEEKR_ENABLE_DOCS` unset (docs hidden).
+- [ ] `SEEKR_INSECURE_COOKIES` unset (cookies stay `Secure`).
+- [ ] A strong `SEEKR_UI_PASSWORD`, and the `admin` password rotated if it was ever set to something weak.
+- [ ] `./data` writable by UID 1000 (the container's user) so the DB and art cache persist.
+
+---
+
 ## Troubleshooting
 
 **`docker compose up` fails with "env file not found"**
@@ -893,6 +945,9 @@ There's no separate config to back up — settings live in environment variables
 │
 ├── Dockerfile            # Multi-stage Alpine build, non-root user, tini PID 1
 ├── docker-compose.yaml   # Single-service compose with /data volume + healthcheck
+├── Caddyfile             # Example TLS-terminating reverse proxy (HTTPS, security
+│                         #   headers/CSP, JSON access log for CrowdSec). Edit the
+│                         #   domain + ACME email before use. See Deployment & security.
 ├── build_seekr.sh        # Build & push to a private registry
 ├── env.example           # Annotated env-var template
 ├── requirements.txt      # Server runtime dependencies
@@ -1002,6 +1057,8 @@ Currently shipped migrations:
 | 005 | `artists_name_index` | Adds an index on `artists(name COLLATE NOCASE)`. The library view, its COUNT, and the bulk-sync path all order by name; this makes the common unfiltered listing index-ordered instead of a full-table sort per request. |
 | 006 | `artist_meta` | Adds the artwork/bio columns: `image` (full-size hero image URL; `thumb` keeps the small one), `bio_source` (which source `profile` came from), and `meta_synced_at` (when images/bio were last refreshed — gates re-fetching against `SEEKR_META_REFRESH_DAYS`). `profile`/`thumb` have existed since m001 and are now populated by the sync meta fetch. See [Artwork & biographies](#artwork--biographies). |
 | 007 | `album_path` | Adds `albums.path` — the album's directory relative to the music root (POSIX form), written by `seekr scan` / `import-collection` and read by the web UI's ZIP download routes. NULL = location unknown. Preserved across un-own (like `wanted`). See [Downloading your albums](#downloading-your-albums). |
+| 008 | `users` | Adds the `users` table (id, `username` UNIQUE COLLATE NOCASE, `password_hash`, `role`, `created_at`) backing named accounts and permission groups. `password_hash` is the self-describing `pbkdf2_sha256$<iterations>$<salt>$<hash>` string from `webauth.hash_password`, so the work factor travels with each hash. No rows are seeded by the migration — `main.py` bootstraps an `admin` from `SEEKR_UI_PASSWORD` on startup when the table is empty, so existing single-password deployments keep working. See [User accounts & roles](#web-ui). |
+| 009 | `user_role_rename` | One-line data fix: renames any `users.role = 'users'` to `'user'`. The middle permission group briefly shipped under the plural literal; the auth middleware logs out sessions whose role it doesn't recognise, so rows carrying the old value are renamed in place rather than left unusable. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 
@@ -1023,7 +1080,7 @@ Useful tips:
 - The database is created automatically as `seekr.db` on first run. Schema migrations run automatically on startup. Override the location with `SEEKR_DB_PATH`.
 - `uvicorn --reload` is fine for iterating on routes, but be aware that the in-memory `_full_sync_lock` is reset on every reload — don't trust the "already running" guard across hot reloads.
 - Logs go to stdout, formatted with timestamps. uvicorn's own loggers are reconfigured at startup to match the rest of the app's format — see the top of `main.py`.
-- The interactive API docs at `/docs` are the fastest way to explore endpoints during development.
+- The interactive API docs at `/docs` are the fastest way to explore endpoints during development — set `SEEKR_ENABLE_DOCS=1` to turn them on (they're off by default). Running `uvicorn` locally with no `SEEKR_API_KEY` also trips the unauthenticated-API startup guard, so set a key or `SEEKR_ALLOW_OPEN_API=1` for local work.
 
 To run the `seekr` CLI (and its inline `scan` / `import-collection` importers) on a different machine from the server, install just `requirements-cli.txt`:
 
@@ -1035,7 +1092,7 @@ pip install -r requirements-cli.txt
 
 ### Running the tests
 
-The project ships a `unittest` suite (under `tests/`) covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, the settings catalog and migrations, each source client, the art cache and ZIP streamer, the CLI's inline helpers (tag-ID classification, summary rendering), and the JSON API + web UI routes (exercised through the real ASGI stack with Starlette's `TestClient`). It's a regression safety net, not exhaustive end-to-end coverage.
+The project ships a `unittest` suite (under `tests/`) covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, the settings catalog and migrations, each source client, the art cache and ZIP streamer, the CLI's inline helpers (tag-ID classification, summary rendering), the auth layer (`webauth`: the per-role request-gating matrix, password hashing/verification, and the login throttle — `test_web_auth.py`), and the JSON API + web UI routes (exercised through the real ASGI stack with Starlette's `TestClient`). It's a regression safety net, not exhaustive end-to-end coverage.
 
 The route tests need `httpx` (which backs `TestClient`), so install the dev requirements rather than just the runtime ones:
 
