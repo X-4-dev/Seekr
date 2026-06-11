@@ -847,9 +847,9 @@ a.genre-chip { text-decoration: none; }
   display: flex;
   align-items: center;
   gap: 0.7rem;
-  margin: 0.85rem 0 0.15rem;
+  margin: 0.45rem 0 0.1rem;
 }
-.drawer-divider:first-child { margin-top: 0.1rem; }
+.drawer-divider:first-child { margin-top: 0.05rem; }
 .drawer-divider__letter {
   font-family: var(--serif);
   font-weight: 900;
