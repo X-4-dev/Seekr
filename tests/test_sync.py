@@ -89,15 +89,21 @@ from sources import RemoteAlbum, RemoteArtistMeta, RemoteTrack  # noqa: E402
 
 
 class _FakeDiscogs:
-    def __init__(self, albums=None, tracks=None, raises=False, meta=None):
+    def __init__(self, albums=None, tracks=None, raises=False, meta=None,
+                 resolve_map=None):
         # albums: list of (RemoteAlbum, master_id); tracks: {master_id: [RemoteTrack]}
         self._albums = albums or []
         self._tracks = tracks or {}
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
+        # resolve_map: {name -> discogs_id} for resolve_artist; unknown -> None.
+        self._resolve_map = resolve_map or {}
 
     def get_artist_meta(self, artist_id):
         return self._meta
+
+    def resolve_artist(self, name):
+        return self._resolve_map.get(name)
 
     def list_albums(self, discogs_id):
         if self._raises:
@@ -337,6 +343,87 @@ class SyncAllArtistsTest(_SyncDBFixture):
             reg, self.db, max_workers=2, name_prefix="zzz",
         )
         self.assertEqual(reports, [])
+
+
+class BackfillDiscogsIdsTest(_SyncDBFixture):
+    def _add_mb_artist(self, name, mb_id):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=mb_id, name=name,
+            mb_id=mb_id, monitor_mode="none",
+        )
+        return aid
+
+    def test_fills_missing_discogs_id(self):
+        aid = self._add_mb_artist("Radiohead", "mb-1")
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            discogs=_FakeDiscogs(resolve_map={"Radiohead": 45}),
+        )
+        summary = sync.backfill_discogs_ids(reg, self.db)
+        self.assertEqual(self.db.get_artist(aid)["discogs_id"], 45)
+        self.assertEqual(summary["filled"], 1)
+        self.assertEqual(summary["unresolved"], 0)
+
+    def test_strips_disambiguation_before_resolving(self):
+        # Stored name keeps the Discogs "(2)" suffix; resolution uses the
+        # stripped name, so the map keys on the bare name.
+        aid = self._add_mb_artist("Nirvana (2)", "mb-2")
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            discogs=_FakeDiscogs(resolve_map={"Nirvana": 7}),
+        )
+        sync.backfill_discogs_ids(reg, self.db)
+        self.assertEqual(self.db.get_artist(aid)["discogs_id"], 7)
+
+    def test_unresolved_left_null(self):
+        aid = self._add_mb_artist("Obscure", "mb-3")
+        reg = _FakeRegistry(order=("musicbrainz",), discogs=_FakeDiscogs())
+        summary = sync.backfill_discogs_ids(reg, self.db)
+        self.assertIsNone(self.db.get_artist(aid)["discogs_id"])
+        self.assertEqual(summary["unresolved"], 1)
+        self.assertEqual(summary["filled"], 0)
+
+    def test_existing_id_not_clobbered_and_skipped(self):
+        # An artist that already has a discogs_id isn't re-resolved.
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="99", name="Anchored",
+            discogs_id=99, monitor_mode="none",
+        )
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(resolve_map={"Anchored": 1234}),
+        )
+        summary = sync.backfill_discogs_ids(reg, self.db)
+        self.assertEqual(self.db.get_artist(aid)["discogs_id"], 99)
+        self.assertEqual(summary["without_discogs_id"], 0)
+
+    def test_collision_with_existing_owner_skipped(self):
+        # Resolved id already belongs to another artist -> skip, don't fight
+        # the UNIQUE index.
+        self.db.add_artist(
+            source="discogs", source_artist_id="500", name="Owner",
+            discogs_id=500, monitor_mode="none",
+        )
+        aid = self._add_mb_artist("Duplicate", "mb-4")
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            discogs=_FakeDiscogs(resolve_map={"Duplicate": 500}),
+        )
+        summary = sync.backfill_discogs_ids(reg, self.db)
+        self.assertIsNone(self.db.get_artist(aid)["discogs_id"])
+        self.assertEqual(summary["skipped_collision"], 1)
+        self.assertEqual(summary["filled"], 0)
+
+    def test_name_prefix_narrows_scope(self):
+        a = self._add_mb_artist("Apple", "mb-a")
+        b = self._add_mb_artist("Banana", "mb-b")
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            discogs=_FakeDiscogs(resolve_map={"Apple": 1, "Banana": 2}),
+        )
+        sync.backfill_discogs_ids(reg, self.db, name_prefix="App")
+        self.assertEqual(self.db.get_artist(a)["discogs_id"], 1)
+        self.assertIsNone(self.db.get_artist(b)["discogs_id"])
 
 
 class FetchSingleAlbumTest(_SyncDBFixture):

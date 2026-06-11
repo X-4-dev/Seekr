@@ -1,8 +1,10 @@
 """Tests for sources/discogs.py.
 
-Discogs has no resolve_artist (it's historically the anchor source, found
-via search_artists), so unlike test_deezer/test_musicbrainz there's no
-name-matching to guard. The bug-prone surface here is instead:
+Discogs was historically the anchor source (found via search_artists), but
+now also exposes a conservative resolve_artist used to back-fill a Discogs
+cross-reference for artists anchored elsewhere — see ResolveArtistTest for
+the exact-name-only matching that guards against wrong outbound links. The
+other bug-prone surface here is:
 
   - list_albums filtering (role=Main, type=master) and pagination
   - _classify_release format/description sniffing
@@ -355,6 +357,49 @@ class GetArtistMetaTest(unittest.TestCase):
 
     def test_none_on_transport_failure(self):
         self.assertIsNone(self._meta(None))
+
+
+# ---------------------------------------------------------------------------
+# resolve_artist
+# ---------------------------------------------------------------------------
+
+
+class ResolveArtistTest(unittest.TestCase):
+    def _resolve(self, name, results):
+        """results: list of /database/search 'results' entries get() returns."""
+        client = _make_client()
+        with patch.object(client, "get", return_value={"results": results}):
+            return client.resolve_artist(name)
+
+    def _hit(self, id_, title):
+        return {"id": id_, "title": title, "thumb": ""}
+
+    def test_exact_name_match(self):
+        self.assertEqual(self._resolve("Radiohead", [self._hit(45, "Radiohead")]), 45)
+
+    def test_folds_accents_and_punctuation(self):
+        # normalize_title folding: accents/quotes differ but still match.
+        self.assertEqual(
+            self._resolve("Sigur Ros", [self._hit(7, "Sigur Rós")]), 7,
+        )
+
+    def test_first_exact_match_wins_over_later(self):
+        results = [self._hit(1, "Nirvana"), self._hit(2, "Nirvana")]
+        self.assertEqual(self._resolve("Nirvana", results), 1)
+
+    def test_no_exact_match_returns_none(self):
+        # Conservative: a near-but-not-equal name must not produce a link.
+        self.assertIsNone(
+            self._resolve("Beatles", [self._hit(9, "The Beatles Tribute")]),
+        )
+
+    def test_empty_results_returns_none(self):
+        self.assertIsNone(self._resolve("Nobody", []))
+
+    def test_transport_failure_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertIsNone(client.resolve_artist("Anyone"))
 
 
 if __name__ == "__main__":
