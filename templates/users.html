@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}Users — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Access control</p>
+<h1>Users</h1>
+<p class="lead">
+  Accounts and their permission group. <strong>admin</strong> has full access;
+  <strong>users</strong> can browse the whole library, mark albums wanted, and
+  use Add / Last.fm / Wanted, but can't own, sync, or change monitoring;
+  <strong>downloaders</strong> see only owned albums on the artist pages, with
+  their tracks and downloads.
+</p>
+
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if ok %}<p class="notice">{{ ok }}</p>{% endif %}
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Add a user</h2>
+  </header>
+  <form method="post" action="/ui/users/create" class="user-add">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Username
+      <input type="text" name="username" autocomplete="off" required>
+    </label>
+    <label>Password
+      <input type="password" name="password" autocomplete="new-password"
+             minlength="8" required>
+    </label>
+    <label>Role
+      <select name="role">
+        {% for r in roles %}
+        <option value="{{ r }}">{{ r }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit" class="ghost">Create user</button>
+  </form>
+</section>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Existing users</h2>
+  </header>
+  <div class="table-scroll">
+  <table class="albums">
+    <thead>
+      <tr>
+        <th>Username</th>
+        <th>Role</th>
+        <th>Created</th>
+        <th>Reset password</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in users %}
+      <tr>
+        <td>
+          {{ u.username }}
+          {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
+        </td>
+        <td>
+          <form method="post" action="/ui/users/{{ u.id }}/role" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <select name="role" onchange="this.form.submit()">
+              {% for r in roles %}
+              <option value="{{ r }}" {{ 'selected' if u.role == r else '' }}>{{ r }}</option>
+              {% endfor %}
+            </select>
+            <noscript><button type="submit" class="link">set</button></noscript>
+          </form>
+        </td>
+        <td class="muted">{{ u.created_at[:10] if u.created_at else '—' }}</td>
+        <td>
+          <form method="post" action="/ui/users/{{ u.id }}/password" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="password" name="password" placeholder="new password"
+                   autocomplete="new-password" minlength="8" required>
+            <button type="submit" class="link">set</button>
+          </form>
+        </td>
+        <td class="actions">
+          {% if u.id != current_user_id %}
+          <form method="post" action="/ui/users/{{ u.id }}/delete"
+                onsubmit="return confirm('Delete user {{ u.username }}?');">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <button type="submit" class="danger">Delete</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endblock %}
