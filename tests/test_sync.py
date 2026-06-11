@@ -414,6 +414,29 @@ class BackfillDiscogsIdsTest(_SyncDBFixture):
         self.assertEqual(summary["skipped_collision"], 1)
         self.assertEqual(summary["filled"], 0)
 
+    def test_concurrent_claim_counted_as_collision_and_walk_continues(self):
+        # The owner pre-check isn't atomic with the UPDATE: simulate a row
+        # claiming the id in that window by blinding the pre-check while the
+        # UNIQUE index still sees the owner. The IntegrityError must be
+        # absorbed as a collision, not abort the walk.
+        self.db.add_artist(
+            source="discogs", source_artist_id="500", name="Owner",
+            discogs_id=500, monitor_mode="none",
+        )
+        racer = self._add_mb_artist("Racer", "mb-r")
+        survivor = self._add_mb_artist("Survivor", "mb-s")
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            discogs=_FakeDiscogs(resolve_map={"Racer": 500, "Survivor": 7}),
+        )
+        with patch.object(self.db, "find_artist_by_any_cross_ref",
+                          return_value=None):
+            summary = sync.backfill_discogs_ids(reg, self.db)
+        self.assertIsNone(self.db.get_artist(racer)["discogs_id"])
+        self.assertEqual(self.db.get_artist(survivor)["discogs_id"], 7)
+        self.assertEqual(summary["skipped_collision"], 1)
+        self.assertEqual(summary["filled"], 1)
+
     def test_name_prefix_narrows_scope(self):
         a = self._add_mb_artist("Apple", "mb-a")
         b = self._add_mb_artist("Banana", "mb-b")

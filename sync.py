@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import os
 import re
+import sqlite3
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -962,7 +963,21 @@ def backfill_discogs_ids(
             skipped_collision += 1
             continue
 
-        if db.set_artist_discogs_id(a["id"], discogs_id):
+        # The pre-check above isn't atomic with the UPDATE: a concurrent
+        # artist add can claim the id in between, tripping the UNIQUE index.
+        # Treat that exactly like a pre-checked collision instead of letting
+        # one race abort a walk that may be hours in.
+        try:
+            updated = db.set_artist_discogs_id(a["id"], discogs_id)
+        except sqlite3.IntegrityError:
+            log.warning(
+                "discogs back-fill: id %s for %r was claimed concurrently"
+                " — skipping",
+                discogs_id, a["name"],
+            )
+            skipped_collision += 1
+            continue
+        if updated:
             filled += 1
             log.info("discogs back-fill: %s -> %s", a["name"], discogs_id)
 
