@@ -926,6 +926,10 @@ a.genre-chip { text-decoration: none; }
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
+/* With a bio in the body the column is much taller than the 116px artwork;
+   top-align so the art sits beside the name rather than floating mid-height.
+   Bio-less heroes keep the centred balance. */
+.hero:has(.hero__bio) { align-items: start; }
 .hero__art {
   width: 116px; height: 116px;
   border-radius: 12px;
@@ -980,34 +984,44 @@ a.genre-chip { text-decoration: none; }
   font-size: 0.82rem;
 }
 
-/* Artist biography — a native <details> disclosure under the hero. */
-.bio {
-  margin: 0 0 1.3rem;
-  padding: 0.7rem 1.1rem;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+/* Artist biography — sits inside the hero body, clamped to a few lines with a
+   no-JS click-to-expand toggle (Navidrome-style). A visually-hidden checkbox
+   holds the open state; the bio text is its <label>, so clicking the text (or
+   focusing the box and pressing space) expands/collapses it. */
+.hero__bio { margin-top: 0.75rem; max-width: 72ch; }
+/* Hidden from view but kept focusable so the toggle is keyboard-reachable. */
+.hero__bio .bio-toggle {
+  position: absolute;
+  width: 1px; height: 1px;
+  margin: -1px; padding: 0; border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
-.bio summary {
-  cursor: pointer;
-  font-family: var(--mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.bio summary:hover { color: var(--fg); }
-.bio__text {
-  margin-top: 0.7rem;
-  white-space: pre-line; /* the stored bio is plain text with \n paragraphs */
+.bio-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;          /* the collapsed teaser; ellipsis cues "more" */
+  overflow: hidden;
+  white-space: pre-line;          /* stored bio is plain text with \n paragraphs */
   line-height: 1.55;
-  font-size: 0.92rem;
-  max-width: 70ch;
+  font-size: 0.9rem;
+  color: var(--fg-dim);
+  cursor: pointer;
+  transition: color 0.15s;
 }
-.bio__attribution {
-  margin: 0.7rem 0 0.2rem;
-  font-size: 0.78rem;
-  color: var(--muted);
+.bio-text:hover { color: var(--fg); }
+.bio-toggle:checked + .bio-text {
+  -webkit-line-clamp: unset;
+  display: block;
+  overflow: visible;
+}
+.bio-toggle:focus-visible + .bio-text {
+  outline: none;
+  color: var(--fg);
+  box-shadow: var(--ring);
+  border-radius: var(--radius-sm);
 }
 
 .controls {

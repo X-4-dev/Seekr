@@ -334,28 +334,36 @@ class UiGetPageTest(_RouteFixture):
         # Exactly one cover <img> — the bare album contributes none.
         self.assertEqual(r.text.count('loading="lazy"'), 1)
 
-    def test_artist_detail_renders_bio_with_attribution(self):
+    def test_artist_detail_renders_bio_in_hero(self):
+        # The bio now sits in the hero as a click-to-expand teaser, with no
+        # source-attribution/licence line (that's surfaced separately).
         aid = self._artist("Biographed", discogs_id=77)
         self.db.update_artist_meta(
             aid, profile="Formed in 1989.", bio_source="discogs",
         )
         r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
         self.assertIn("Formed in 1989.", r.text)
-        self.assertIn("https://www.discogs.com/artist/77", r.text)
+        self.assertIn('class="bio-text"', r.text)
+        self.assertNotIn("bio__attribution", r.text)
 
-    def test_lastfm_bio_links_lastfm_page(self):
+    def test_bio_omits_source_attribution(self):
+        # The Last.fm attribution link used to ride under the bio; it's gone
+        # now. This artist has no cross-refs, so the Last.fm URL (and the
+        # CC-BY-SA notice) have no other source on the page.
         aid = self._artist("Wiki Artist", sid="2")
         self.db.update_artist_meta(
             aid, profile="From the wiki.", bio_source="lastfm",
         )
         r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
         self.assertIn("From the wiki.", r.text)
-        self.assertIn("https://www.last.fm/music/Wiki%20Artist", r.text)
+        self.assertNotIn("last.fm/music", r.text)
+        self.assertNotIn("CC-BY-SA", r.text)
 
     def test_no_bio_no_disclosure(self):
         aid = self._artist("Quiet", sid="3")
         r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
-        self.assertNotIn('class="bio"', r.text)
+        self.assertNotIn('class="bio-text"', r.text)
+        self.assertNotIn("hero__bio", r.text)
 
 
 class _StubArtCache:

@@ -56,29 +56,19 @@
         title="Show {{ g.name }} artists">{{ g.name }}</a>{% endfor %}
     </div>
     {% endif %}
+    {% if artist.profile %}
+    {# Bio now lives in the hero, clamped to a few lines and click-to-expand
+       (Navidrome-style). No JS: a visually-hidden checkbox holds the open
+       state and the bio text is its <label>, so clicking the text toggles it.
+       The source attribution/licence is intentionally omitted here — it'll be
+       surfaced separately as a distinct licence element. #}
+    <div class="hero__bio">
+      <input type="checkbox" id="bio-toggle" class="bio-toggle">
+      <label for="bio-toggle" class="bio-text">{{ artist.profile }}</label>
+    </div>
+    {% endif %}
   </div>
 </section>
-
-{% if artist.profile %}
-{# Native disclosure — no JS. The bio is plain text (markup stripped at the
-   source boundary); pre-line keeps its paragraph breaks. Attribution links
-   to the page the text came from (required by Last.fm's CC-BY-SA terms). #}
-<details class="bio">
-  <summary>Biography</summary>
-  <div class="bio__text">{{ artist.profile }}</div>
-  <p class="bio__attribution">
-    {% if artist.bio_source == 'lastfm' %}
-    From <a href="https://www.last.fm/music/{{ artist.name|urlencode }}"
-            target="_blank" rel="noopener">Last.fm</a> (CC-BY-SA)
-    {% elif artist.bio_source == 'discogs' and artist.discogs_id %}
-    From <a href="https://www.discogs.com/artist/{{ artist.discogs_id }}"
-            target="_blank" rel="noopener">Discogs</a>
-    {% elif artist.bio_source %}
-    From {{ artist.bio_source }}
-    {% endif %}
-  </p>
-</details>
-{% endif %}
 
 <div class="controls">
   {% if is_admin %}
