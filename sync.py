@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import os
 import re
+import sqlite3
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -898,6 +899,120 @@ def sync_all_artists(
     return reports
 
 
+# Heartbeat cadence for the back-fill walk: log a running progress line every
+# this many artists processed, so a multi-thousand-artist run is visibly alive
+# even through long stretches of (silent) no-match artists.
+_BACKFILL_PROGRESS_EVERY = 200
+
+
+def backfill_discogs_ids(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    name_prefix: Optional[str] = None,
+) -> dict:
+    """Resolve a Discogs id by name for every artist that lacks one.
+
+    The add-time cross-ref resolution (add_and_sync_artist) only fills in the
+    Discogs id for artists added after that logic existed; artists imported
+    earlier — anchored on MusicBrainz or Deezer — carry discogs_id=NULL and so
+    show no Discogs link on their detail page. This walks those rows once,
+    resolving each by its de-disambiguated name via the same conservative
+    Discogs matcher the add path uses (exact normalized-name only — no
+    best-effort guess, so a back-fill never plants a wrong outbound link).
+
+    A resolved id already claimed by another artist (the discogs_id UNIQUE
+    index) is skipped rather than forced — that's a name collision between two
+    distinct artists, not a fill. Discogs calls are rate-limited per the source
+    client, so this is slow over a large library; it's meant to be run once and
+    is safe to re-run (already-filled rows are skipped up front).
+
+    Returns a summary dict: scanned/resolved/filled/skipped_collision/unresolved.
+    """
+    artists = db.get_artists(with_genres=False)
+    if name_prefix:
+        needle = name_prefix.strip().casefold()
+        artists = [a for a in artists if a["name"].casefold().startswith(needle)]
+
+    pending = [a for a in artists if a.get("discogs_id") is None]
+    log.info(
+        "discogs back-fill: %d artist(s) without a discogs_id (of %d scanned)",
+        len(pending), len(artists),
+    )
+
+    resolved = filled = skipped_collision = unresolved = 0
+    total = len(pending)
+    for i, a in enumerate(pending, 1):
+        # Heartbeat: most artists resolve to nothing under the strict matcher
+        # and so log nothing on their own, leaving long silent gaps between the
+        # per-fill lines. A running tally every N keeps the walk observably
+        # alive and shows how the resolve/skip rates are trending.
+        if i % _BACKFILL_PROGRESS_EVERY == 0:
+            log.info(
+                "discogs back-fill progress: %d/%d — filled %d, "
+                "collisions %d, unresolved %d",
+                i, total, filled, skipped_collision, unresolved,
+            )
+        try:
+            discogs_id = sources.discogs.resolve_artist(
+                strip_disambiguation(a["name"])
+            )
+        except Exception:
+            log.exception("discogs resolve failed for %s", a["name"])
+            unresolved += 1
+            continue
+
+        if discogs_id is None:
+            # Kept at DEBUG: the no-match list is auditable on demand without
+            # flooding the default INFO log over thousands of artists.
+            log.debug("discogs back-fill: no Discogs match for %r", a["name"])
+            unresolved += 1
+            continue
+        resolved += 1
+
+        # The id may already belong to another row (two distinct artists that
+        # fold to the same name, or a row added since this walk began). Don't
+        # fight the UNIQUE index — skip and log so it can be reconciled by hand.
+        owner = db.find_artist_by_any_cross_ref(discogs_id=discogs_id)
+        if owner is not None and owner["id"] != a["id"]:
+            log.warning(
+                "discogs back-fill: id %s for %r already belongs to %r (id=%s)"
+                " — skipping",
+                discogs_id, a["name"], owner["name"], owner["id"],
+            )
+            skipped_collision += 1
+            continue
+
+        # The pre-check above isn't atomic with the UPDATE: a concurrent
+        # artist add can claim the id in between, tripping the UNIQUE index.
+        # Treat that exactly like a pre-checked collision instead of letting
+        # one race abort a walk that may be hours in.
+        try:
+            updated = db.set_artist_discogs_id(a["id"], discogs_id)
+        except sqlite3.IntegrityError:
+            log.warning(
+                "discogs back-fill: id %s for %r was claimed concurrently"
+                " — skipping",
+                discogs_id, a["name"],
+            )
+            skipped_collision += 1
+            continue
+        if updated:
+            filled += 1
+            log.info("discogs back-fill: %s -> %s", a["name"], discogs_id)
+
+    summary = {
+        "scanned": len(artists),
+        "without_discogs_id": len(pending),
+        "resolved": resolved,
+        "filled": filled,
+        "skipped_collision": skipped_collision,
+        "unresolved": unresolved,
+    }
+    log.info("discogs back-fill complete: %s", summary)
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Single-album track fetch (for the API endpoint)
 # ---------------------------------------------------------------------------
@@ -973,11 +1088,10 @@ def add_and_sync_artist(
         }
 
     # If the caller didn't supply cross-refs for the other sources, fall back
-    # to name-based resolution so the initial sync has IDs to work with. Resolve
-    # by the de-disambiguated name: the stored name keeps the Discogs "(2)"
-    # suffix, but MB/Deezer don't know about it, so searching with it misses.
-    # Discogs name resolution is intentionally not attempted here for a
-    # non-Discogs anchor (mirrors the original POST /artists behaviour).
+    # to name-based resolution so the initial sync has IDs to work with — and
+    # so the artist's detail page can link out to every source. Resolve by the
+    # de-disambiguated name: the stored name keeps the Discogs "(2)" suffix,
+    # but the source catalogs don't know about it, so searching with it misses.
     if resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         if source != "musicbrainz" and mb_id is None:
@@ -990,6 +1104,11 @@ def add_and_sync_artist(
                 deezer_id = sources.deezer.resolve_artist(resolve_name)
             except Exception:
                 log.exception("Deezer resolve_artist failed for %s", resolve_name)
+        if source != "discogs" and discogs_id is None:
+            try:
+                discogs_id = sources.discogs.resolve_artist(resolve_name)
+            except Exception:
+                log.exception("Discogs resolve_artist failed for %s", resolve_name)
 
     artist_id, created = db.add_artist(
         source=source,

@@ -37,6 +37,7 @@ from webauth import auth_outcome
 from sync import (
     SourceRegistry,
     add_and_sync_artist,
+    backfill_discogs_ids,
     build_sources_from_env,
     default_parallel_artists,
     fetch_tracks_for_single_album,
@@ -96,6 +97,7 @@ db = Database(os.environ.get("SEEKR_DB_PATH", "seekr.db"))
 sources: SourceRegistry  # initialized in lifespan
 
 _full_sync_lock = threading.Lock()
+_discogs_backfill_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -997,5 +999,45 @@ def full_sync(
 def sync_status():
     """Whether a full sync is currently running. Cheap; the UI polls it."""
     return {"running": _full_sync_lock.locked()}
+
+
+@app.post("/artists/backfill-discogs")
+def backfill_discogs(
+    background_tasks: BackgroundTasks,
+    prefix: Optional[str] = Query(
+        None,
+        description=(
+            "Optional case-insensitive name prefix. Back-fill only artists "
+            "whose names start with this string. Trailing wildcards (e.g. "
+            "'B*') are tolerated and stripped."
+        ),
+        examples=["B", "The "],
+    ),
+):
+    """Resolve a Discogs id for every artist that lacks one (background).
+
+    Artists anchored on MusicBrainz/Deezer before add-time Discogs resolution
+    existed carry discogs_id=NULL and so show no Discogs link. This walks them
+    once, resolving each by name. It's rate-limited Discogs work, so it runs in
+    the background and reports progress to the server log; re-running is safe
+    (already-filled rows are skipped)."""
+    clean_prefix: Optional[str] = None
+    if prefix:
+        clean_prefix = prefix.rstrip("*%").strip() or None
+
+    if not _discogs_backfill_lock.acquire(blocking=False):
+        return {"status": "backfill_already_running"}
+
+    def _run():
+        try:
+            summary = backfill_discogs_ids(sources, db, name_prefix=clean_prefix)
+            log.info("discogs back-fill finished: %s", summary)
+        except Exception:
+            log.exception("discogs back-fill failed")
+        finally:
+            _discogs_backfill_lock.release()
+
+    background_tasks.add_task(_run)
+    return {"status": "backfill_started", "prefix": clean_prefix}
 
 

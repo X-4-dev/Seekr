@@ -6,7 +6,8 @@
       {# Served through the local art cache; the endpoint resolves the
          merged source thumb or, for MB-only albums, the Cover Art Archive
          URL — and 404s when there's no art, so onerror reveals the
-         placeholder glyph underneath. #}
+         placeholder glyph underneath. The image carries an explicit z-index
+         in CSS so it paints above the glyph regardless of DOM order. #}
       <span class="album-cover">
         {% if album.thumb or album.mb_release_group_id %}
         <img src="/ui/art/album/{{ album.id }}" alt="" loading="lazy"

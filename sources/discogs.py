@@ -15,6 +15,8 @@ import logging
 import re
 from typing import Iterator, Optional
 
+from matching import normalize_title
+
 from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
 
 log = logging.getLogger(__name__)
@@ -134,6 +136,37 @@ class DiscogsClient(BaseClient):
                 "thumb": r.get("thumb"),
             })
         return results
+
+    def resolve_artist(self, name: str) -> Optional[int]:
+        """Resolve an artist name to a Discogs artist id, or None.
+
+        Used to back-fill a Discogs cross-reference for an artist anchored on
+        another source (MusicBrainz/Deezer), so its detail page can link out to
+        Discogs and the discography sync can also consult Discogs.
+
+        Matching is deliberately conservative: only a normalize_title-equal hit
+        (the same accent/ligature/punctuation folding the rest of the codebase
+        uses) is accepted. Unlike Deezer resolution — which anchors the whole
+        sync and so falls back to a best-effort top hit — a wrong id here would
+        produce a wrong *outbound link*, which is worse than no link, and
+        Discogs search is noisy with tribute/various-artist entries. When no
+        candidate folds to the same name we return None rather than guess.
+
+        Among same-name candidates the first is taken: the search API returns
+        results in relevance order and Discogs carries no catalog-size metric
+        (like Deezer's nb_album) to break the tie on.
+        """
+        try:
+            candidates = self.search_artists(name)
+        except Exception:
+            log.exception("Discogs search_artists failed for %r", name)
+            return None
+
+        target = normalize_title(name)
+        for c in candidates:
+            if normalize_title(c.get("name") or "") == target:
+                return c.get("discogs_id")
+        return None
 
     def get_artist_meta(self, artist_id: int) -> Optional[RemoteArtistMeta]:
         """Fetch an artist's images and profile text from /artists/{id}.

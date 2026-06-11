@@ -18,6 +18,7 @@ an import cycle) yet shares one implementation of dedup/resolve/add/sync.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -93,6 +94,34 @@ def _rel_age(iso: Optional[str]) -> str:
 
 
 templates.env.filters["rel_age"] = _rel_age
+
+_STATIC_DIR = Path(__file__).parent / "static"
+_static_ver_cache: dict[str, tuple[float, str]] = {}
+
+
+def static_url(name: str) -> str:
+    """Cache-busting URL for a static asset: '/static/app.css?v=<hash>'.
+
+    The version is a short hash of the file's contents, so the URL changes
+    only when the file does — a no-op rebuild keeps the browser cache warm,
+    but an edited stylesheet is fetched fresh without a manual hard refresh.
+    Hashing is memoised on (path, mtime) so renders don't re-read the file.
+    On any error (missing file, etc.) fall back to the bare URL."""
+    url = f"/static/{name}"
+    try:
+        path = _STATIC_DIR / name
+        mtime = path.stat().st_mtime
+        cached = _static_ver_cache.get(name)
+        if cached is None or cached[0] != mtime:
+            digest = hashlib.md5(path.read_bytes()).hexdigest()[:8]
+            cached = (mtime, digest)
+            _static_ver_cache[name] = cached
+        return f"{url}?v={cached[1]}"
+    except OSError:
+        return url
+
+
+templates.env.globals["static_url"] = static_url
 
 router = APIRouter()
 

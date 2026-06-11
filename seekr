@@ -32,6 +32,11 @@ Usage:
                                                 full sync can backfill a lot.
                                                 The three flags are mutually
                                                 exclusive.
+    seekr backfill-discogs ['B*']            Resolve a Discogs id for artists
+                                                that lack one (so their pages
+                                                link to Discogs). Background,
+                                                rate-limited; safe to re-run.
+                                                Optional name prefix narrows it.
 
     seekr artists                            List all monitored artists
     seekr artists <query>                    Filter monitored artists by name
@@ -912,6 +917,32 @@ def cmd_sync(args: list[str]) -> None:
         )
         print(f"  Albums: {result.get('albums_synced', 0)}, "
               f"Tracks fetched: {result.get('tracks_fetched', 0)}")
+
+
+def cmd_backfill_discogs(args: list[str]) -> None:
+    """Resolve a Discogs id for artists that lack one, so their pages link to
+    Discogs. Runs in the background on the server (rate-limited Discogs work);
+    safe to re-run. Optional trailing-wildcard prefix narrows the scope."""
+    params: dict[str, str] = {}
+    if args:
+        if len(args) > 1 or args[0].startswith("-"):
+            error("Usage: seekr backfill-discogs [prefix]\n"
+                  "       seekr backfill-discogs 'B*'  (quote the wildcard)")
+        prefix = args[0].rstrip("*%").strip()
+        if prefix:
+            params["prefix"] = prefix
+
+    query = ("?" + urlencode(params)) if params else ""
+    result = api_post(f"/artists/backfill-discogs{query}")
+    status = result.get("status", "unknown")
+    if status == "backfill_already_running":
+        print("A Discogs back-fill is already running.")
+        return
+    msg = f"Discogs back-fill: {status}"
+    if result.get("prefix"):
+        msg += f" (prefix {result['prefix']!r})"
+    print(msg)
+    print("Monitor progress with: docker logs -f seekr")
 
 
 def cmd_artists(args: list[str]) -> None:
@@ -2948,6 +2979,7 @@ COMMANDS = {
     "remove": cmd_remove,
     "monitor-mode": cmd_monitor_mode,
     "sync": cmd_sync,
+    "backfill-discogs": cmd_backfill_discogs,
     "artists": cmd_artists,
     "albums": cmd_albums,
     "missing": cmd_missing,

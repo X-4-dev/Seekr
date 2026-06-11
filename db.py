@@ -559,6 +559,26 @@ class Database:
                 (_now(), artist_id),
             )
 
+    def set_artist_discogs_id(self, artist_id: int, discogs_id: int) -> bool:
+        """Attach a Discogs id to an artist that doesn't have one yet.
+
+        Used by the Discogs back-fill (see sync.backfill_discogs_ids) to give
+        existing MB/Deezer-anchored artists an outbound Discogs link. Only
+        writes when discogs_id IS NULL, so it never clobbers an anchor or an
+        already-resolved id, and returns whether a row was actually updated.
+
+        discogs_id carries a UNIQUE constraint, so a value already claimed by
+        another artist would raise IntegrityError — callers pre-check via
+        find_artist_by_any_cross_ref and skip such collisions.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE artists SET discogs_id = ? "
+                "WHERE id = ? AND discogs_id IS NULL",
+                (discogs_id, artist_id),
+            )
+            return cur.rowcount > 0
+
     def update_artist_meta(
         self,
         artist_id: int,

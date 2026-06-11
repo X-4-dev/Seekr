@@ -5,9 +5,11 @@
 <section class="hero">
   <div class="hero__art">
     {# Image stacks over the monogram (both in grid cell 1/1); a failed
-       load removes itself and the monogram shows through. Served through
-       the local art cache — the 'image' kind prefers the full-size hero
-       picture over the small thumb. #}
+       load removes itself and the monogram shows through. The image carries
+       an explicit z-index in CSS so it paints above the monogram's stacking
+       context (the monogram's opacity forms one). Served through the local
+       art cache — the 'image' kind prefers the full-size hero picture over
+       the small thumb. #}
     {% if artist.image or artist.thumb %}
     <img src="/ui/art/artist/{{ artist.id }}/image" alt=""
          onerror="this.remove()">
