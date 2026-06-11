@@ -147,11 +147,86 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _assert_api_protected() -> None:
+    """Fail closed at boot when the JSON API would be wide open.
+
+    With no SEEKR_API_KEY configured, webauth.auth_outcome falls through to
+    "allow" for every non-account API path, so an anonymous internet caller
+    could add/delete artists, trigger syncs, and drive the rate-limited
+    source proxies. That's only acceptable on a trusted network. Require
+    either a configured key or an explicit SEEKR_ALLOW_OPEN_API opt-in;
+    otherwise refuse to start, logging exactly what's wrong and how to fix
+    it so the failure is self-explanatory in the container logs."""
+    if SEEKR_API_KEY or SEEKR_ALLOW_OPEN_API:
+        return
+    log.error(
+        "REFUSING TO START: the JSON API is unauthenticated. SEEKR_API_KEY "
+        "is not set, so every API endpoint (add/delete artists, trigger "
+        "syncs, the Discogs/MusicBrainz/Deezer proxies) is reachable by "
+        "anyone who can reach this server — unsafe on the open internet."
+    )
+    log.error(
+        "To fix: set SEEKR_API_KEY to a long random secret (recommended for "
+        "any internet-exposed deployment). The web UI keeps working without "
+        "the key — a logged-in session still authorises API calls."
+    )
+    log.error(
+        "Or, only if this server is on a trusted/local network and you "
+        "intend the API to be open, set SEEKR_ALLOW_OPEN_API=1 to bypass "
+        "this check deliberately."
+    )
+    raise RuntimeError(
+        "JSON API is unauthenticated: set SEEKR_API_KEY, or "
+        "SEEKR_ALLOW_OPEN_API=1 to allow it intentionally"
+    )
+
+
 # Session cookies are marked Secure (TLS-only) by default. For local HTTP
 # testing — where a browser won't send a Secure cookie back over
 # http://localhost — set SEEKR_INSECURE_COOKIES=1 to drop the Secure flag.
 # Never enable this on a network-exposed deployment.
 _COOKIE_SECURE = not _env_flag("SEEKR_INSECURE_COOKIES")
+
+# When SEEKR_API_KEY is unset the JSON API is reachable by any anonymous
+# caller (see webauth.auth_outcome's open-API fallback) — fine on a trusted
+# LAN, dangerous on the open internet. The startup guard below refuses to
+# boot in that state unless this opt-in is set, so a public deploy can't
+# silently expose add/delete/sync and the source proxies.
+SEEKR_ALLOW_OPEN_API = _env_flag("SEEKR_ALLOW_OPEN_API")
+
+# The interactive API docs (/docs, /redoc, /openapi.json) enumerate the whole
+# API surface. Off by default — an unnecessary disclosure on a public deploy —
+# and re-enabled with SEEKR_ENABLE_DOCS=1 for local exploration.
+_DOCS_ENABLED = _env_flag("SEEKR_ENABLE_DOCS")
+
+# UI session lifetime (signed cookie max-age), in seconds. Default 7 days;
+# override with SEEKR_SESSION_MAX_AGE. A non-positive/unparseable value falls
+# back to the default rather than minting a session-less or never-expiring
+# cookie.
+_DEFAULT_SESSION_MAX_AGE = 7 * 24 * 3600
+
+
+def _session_max_age() -> int:
+    raw = os.environ.get("SEEKR_SESSION_MAX_AGE", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            log.warning(
+                "ignoring non-integer SEEKR_SESSION_MAX_AGE=%r; using %ds",
+                raw, _DEFAULT_SESSION_MAX_AGE,
+            )
+        else:
+            if value > 0:
+                return value
+            log.warning(
+                "ignoring non-positive SEEKR_SESSION_MAX_AGE=%r; using %ds",
+                raw, _DEFAULT_SESSION_MAX_AGE,
+            )
+    return _DEFAULT_SESSION_MAX_AGE
+
+
+_SESSION_MAX_AGE = _session_max_age()
 
 
 def _load_or_create_session_secret() -> str:
@@ -302,6 +377,10 @@ async def lifespan(app: FastAPI):
     for _name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         _propagate_to_root(_name)
 
+    # Fail closed before doing any work if the API would be left open on what
+    # might be a public deployment (see _assert_api_protected for the fix).
+    _assert_api_protected()
+
     global sources
     db.init()
     _seed_admin_from_env(db)
@@ -323,6 +402,11 @@ app = FastAPI(
     title="seekr",
     version="2.0.0",
     lifespan=lifespan,
+    # Interactive docs/schema enumerate the whole API; off unless explicitly
+    # enabled (SEEKR_ENABLE_DOCS=1) so a public deploy doesn't advertise it.
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url="/redoc" if _DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
 )
 
 
@@ -417,6 +501,7 @@ app.add_middleware(
     secret_key=_SESSION_SECRET,
     https_only=_COOKIE_SECURE,
     same_site="lax",
+    max_age=_SESSION_MAX_AGE,
 )
 
 # Server-rendered UI (HTMX + Jinja2): /ui, /login, /logout + /static.
@@ -587,8 +672,11 @@ def add_artist(body: ArtistAddRequest):
         )
     except HTTPException:
         raise
-    except Exception as exc:
-        raise HTTPException(500, f"Initial sync failed: {exc}")
+    except Exception:
+        # Keep the detail in the server log; don't echo the raw exception
+        # (it can carry proxy URLs / paths / upstream internals) to clients.
+        log.exception("add + initial sync failed for %s", body.name)
+        raise HTTPException(500, "Initial sync failed — check the server logs.")
 
     if result["status"] == "exists":
         # A cross-reference hit is a clean 409 (the collection importer reuses
@@ -648,9 +736,11 @@ def sync_single(
 
     try:
         report = sync_artist(sources, db, artist_id, track_scope=tracks)
-    except Exception as exc:
+    except Exception:
+        # Detail stays in the log; the client gets a generic message so the
+        # raw exception (proxy URLs, paths, upstream internals) isn't leaked.
         log.exception("sync failed for %s", artist_id)
-        raise HTTPException(500, f"Sync failed: {exc}")
+        raise HTTPException(500, "Sync failed — check the server logs.")
 
     return {
         "status": "ok",

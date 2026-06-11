@@ -1,0 +1,112 @@
+# Caddyfile for seekr — TLS termination, security headers, and access logging
+# in front of the seekr container.
+#
+# BEFORE USE, edit the two placeholders:
+#   1. `seekr.example.com`  -> your real domain (Caddy gets a TLS cert for it).
+#   2. the `email` below    -> your address (Let's Encrypt expiry notices).
+#
+# Upstream: `seekr:8000` assumes Caddy and seekr share a Docker network and
+# seekr's compose service is named `seekr` (the default in this repo). If you
+# instead publish seekr on the host loopback (127.0.0.1:8000) and run Caddy on
+# the host, change the reverse_proxy target to `127.0.0.1:8000`. Either way,
+# do NOT also publish seekr's port on a public interface — only Caddy should be
+# reachable from the internet.
+
+{
+	# ACME account email for Let's Encrypt. Required for automatic HTTPS.
+	email you@example.com
+
+	# If another proxy/load balancer (e.g. Cloudflare) sits IN FRONT of Caddy,
+	# uncomment and set its ranges so Caddy reads the real client IP from
+	# X-Forwarded-For. With Caddy directly internet-facing (the assumption
+	# here), leave this off — the connection's remote IP is already the client.
+	# servers {
+	# 	trusted_proxies static 173.245.48.0/20
+	# }
+}
+
+seekr.example.com {
+	# --- Transport ---------------------------------------------------------
+	# Automatic HTTPS is on by default for a real domain; Caddy provisions and
+	# renews the certificate. Compress responses (HTMX fragments, JSON, text).
+	encode zstd gzip
+
+	# --- Security response headers ----------------------------------------
+	header {
+		# Force HTTPS for a year, including subdomains. `preload` opts into
+		# the browser preload list — only keep it if you're prepared to
+		# commit (removal is slow). Drop `preload` and/or `includeSubDomains`
+		# if this domain shares a parent with non-HTTPS subdomains.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+
+		# Clickjacking: seekr is never meant to be framed.
+		X-Frame-Options "DENY"
+
+		# Don't let browsers MIME-sniff responses into a different type.
+		X-Content-Type-Options "nosniff"
+
+		# Trim the Referer sent to the external source links (Discogs/MB/Deezer).
+		Referrer-Policy "strict-origin-when-cross-origin"
+
+		# Lock down powerful browser features the app doesn't use.
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+
+		# Content Security Policy. Notes on the relaxations, all forced by the
+		# current templates — tighten them only if you refactor the markup:
+		#   script-src 'unsafe-inline'  — base.html/library.html/wanted.html and
+		#       the restart panel use inline <script> blocks, plus inline
+		#       onerror/onsubmit/onchange handlers. htmx itself is same-origin
+		#       (/static/htmx.min.js), so 'self' covers it; the inline bits need
+		#       'unsafe-inline'. Moving those to /static files + CSP nonces lets
+		#       you drop 'unsafe-inline' here.
+		#   style-src 'unsafe-inline'   — several templates use inline style="".
+		#   style-src/font-src fonts.*  — base.html loads Google Fonts.
+		#   img-src https:              — artwork routes 307-redirect to source
+		#       CDNs when SEEKR_ART_CACHE is off; with the cache on (default)
+		#       images are same-origin and you can narrow this to 'self' data:.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+
+		# Remove Caddy's own Server header from proxied responses.
+		-Server
+	}
+
+	# --- Access log (the IP source for CrowdSec) ---------------------------
+	# JSON access log including the true client IP (request>remote_ip). Point
+	# your CrowdSec acquisition at this file and use the Caddy collection so
+	# bans apply to the real attacker, NOT to Caddy's address as would happen
+	# if CrowdSec parsed seekr/uvicorn's logs (every request there shows the
+	# proxy's IP). A scenario on repeated 401s to POST /login backs the
+	# login-bruteforce protection.
+	log {
+		output file /var/log/caddy/seekr-access.log {
+			roll_size 10MiB
+			roll_keep 5
+			roll_keep_for 336h
+		}
+		format json
+	}
+
+	# --- Reverse proxy -----------------------------------------------------
+	# Caddy adds X-Forwarded-For / X-Forwarded-Proto automatically. seekr trusts
+	# the session cookie + API key for auth, so no extra headers are needed.
+	reverse_proxy seekr:8000 {
+		# Surface upstream-down as a clean 502 rather than hanging.
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+	}
+
+	# --- Optional: CrowdSec bouncer at the edge ----------------------------
+	# Enforcing CrowdSec decisions inside Caddy (not just logging for it)
+	# requires a Caddy build with the crowdsec-bouncer plugin
+	# (github.com/hslatman/caddy-crowdsec-bouncer). With that build, add the
+	# bouncer to the global block and a `crowdsec` handler here, e.g.:
+	#
+	#   route {
+	#       crowdsec
+	#       reverse_proxy 127.0.0.1:8001
+	#   }
+	#
+	# Stock Caddy doesn't ship it, so it's left commented; the JSON access log
+	# above is enough for a log-watching CrowdSec setup with an IPS bouncer.
+}
