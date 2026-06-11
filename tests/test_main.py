@@ -498,6 +498,13 @@ class UsersApiTest(_MainFixture):
             self._create(role="superuser")
         self.assertEqual(cm.exception.status_code, 400)
 
+    def test_create_bad_username_400(self):
+        for bad in ("o'brien", "bob smith", "<script>", "A" * 33):
+            with self.subTest(username=bad):
+                with self.assertRaises(HTTPException) as cm:
+                    self._create(username=bad)
+                self.assertEqual(cm.exception.status_code, 400)
+
     def test_create_duplicate_409(self):
         self._create(username="Bob")
         with self.assertRaises(HTTPException) as cm:

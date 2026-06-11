@@ -5,14 +5,13 @@
 <h1>Users</h1>
 <p class="lead">
   Accounts and their permission group. <strong>admin</strong> has full access;
-  <strong>users</strong> can browse the whole library, mark albums wanted, and
+  <strong>user</strong> can browse the whole library, mark albums wanted, and
   use Add / Last.fm / Wanted, but can't own, sync, or change monitoring;
-  <strong>downloaders</strong> see only owned albums on the artist pages, with
+  <strong>downloader</strong> sees only owned albums on the artist pages, with
   their tracks and downloads.
 </p>
 
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-{% if ok %}<p class="notice">{{ ok }}</p>{% endif %}
 
 <section class="env-section">
   <header class="env-section__head">
@@ -21,7 +20,9 @@
   <form method="post" action="/ui/users/create" class="user-add">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Username
-      <input type="text" name="username" autocomplete="off" required>
+      <input type="text" name="username" autocomplete="off" required
+             maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,31}"
+             title="Letters, digits, dots, dashes or underscores (max 32)">
     </label>
     <label>Password
       <input type="password" name="password" autocomplete="new-password"
@@ -82,8 +83,10 @@
         </td>
         <td class="actions">
           {% if u.id != current_user_id %}
+          {# Single-quoted attribute + |tojson: the username lands in the JS
+             string fully escaped, so quotes in it can't break the handler. #}
           <form method="post" action="/ui/users/{{ u.id }}/delete"
-                onsubmit="return confirm('Delete user {{ u.username }}?');">
+                onsubmit='return confirm("Delete user " + {{ u.username|tojson }} + "?");'>
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <button type="submit" class="danger">Delete</button>
           </form>

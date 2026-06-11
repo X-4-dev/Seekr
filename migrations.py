@@ -414,6 +414,20 @@ def _m008_users(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 009: rename the "users" permission group to "user"
+#
+# The middle role briefly shipped as the awkwardly plural "users" (webauth
+# ROLE_USER). Sessions whose role the build doesn't recognise are logged out
+# by the auth middleware, so any row still carrying the old literal must be
+# renamed or its account becomes unusable.
+# ---------------------------------------------------------------------------
+
+
+def _m009_user_role_rename(conn: sqlite3.Connection) -> None:
+    conn.execute("UPDATE users SET role = 'user' WHERE role = 'users'")
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -431,6 +445,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("006_artist_meta", _m006_artist_meta, False),
     ("007_album_path", _m007_album_path, False),
     ("008_users", _m008_users, False),
+    ("009_user_role_rename", _m009_user_role_rename, False),
 ]
 
 

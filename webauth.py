@@ -22,17 +22,32 @@ PUBLIC_PREFIXES = ("/static/",)
 
 Outcome = Literal["allow", "login", "deny"]
 
-# Permission groups. ADMIN keeps the pre-roles full access; DOWNLOADER is the
-# restricted Library + downloads view. Stored verbatim in users.role.
+# Permission groups, stored verbatim in users.role. ADMIN keeps the pre-roles
+# full access; USER browses everything and marks things wanted; DOWNLOADER is
+# the restricted owned-albums + downloads view.
 ROLE_ADMIN = "admin"
 ROLE_DOWNLOADER = "downloader"
-ROLE_USER = "users"
+ROLE_USER = "user"
 ROLES = frozenset({ROLE_ADMIN, ROLE_DOWNLOADER, ROLE_USER})
 
 # Minimum length enforced when an account password is set, in both the web UI
 # (web.py) and the JSON API / CLI (main.py). Kept here so the two layers can't
 # drift apart.
 MIN_PASSWORD_LEN = 8
+
+# Account names end up rendered into admin-facing markup and JS confirm()
+# strings, so keep the alphabet boring: 1-32 characters, starting with a
+# letter or digit, then letters/digits/dot/dash/underscore. Enforced by both
+# the web UI (web.py) and the JSON API (main.py).
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+USERNAME_RULE = (
+    "Usernames are 1-32 characters: letters, digits, dots, dashes or "
+    "underscores, starting with a letter or digit."
+)
+
+
+def valid_username(username: str) -> bool:
+    return USERNAME_RE.fullmatch(username) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +90,16 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(digest, expected)
 
 
+def hash_fingerprint(stored: str) -> str:
+    """Short fingerprint of a stored password hash. Saved into the session at
+    login and re-checked by the middleware on every request, so resetting a
+    password revokes that user's existing sessions on their next request.
+    The session cookie is signed but client-readable, so this exposes only a
+    truncated SHA-256 of the (already salted and stretched) hash string —
+    useless for recovering the password."""
+    return hashlib.sha256(stored.encode("utf-8")).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------------------
 # Downloader authorization
 #
@@ -109,7 +134,7 @@ _DOWNLOADER_ALLOW = [
     _compile("POST", r"/logout"),                     # Sign out
 ]
 
-# The "users" group is a superset of the downloader: it additionally sees all
+# The "user" group is a superset of the downloader: it additionally sees all
 # albums (owned + missing), can mark albums/artists wanted, and may use the
 # Add, Last.fm, and Wanted pages. It still can NOT own, un-want from the artist
 # page, change monitoring, sync, or reach Settings/Users — those paths are
@@ -157,14 +182,24 @@ def can_access(role: str, method: str, path: str) -> bool:
     return any(m == method and rx.match(path) for m, rx in allow)
 
 
-def downloader_can_access(method: str, path: str) -> bool:
-    """Back-compat shim for the downloader allowlist; prefer can_access."""
-    return can_access(ROLE_DOWNLOADER, method, path)
-
-
 def is_public(path: str) -> bool:
     return path in PUBLIC_PATHS or any(
         path.startswith(p) for p in PUBLIC_PREFIXES
+    )
+
+
+# API prefixes that are never served on the open (keyless) JSON API. Account
+# management can mint UI-admin credentials, so an anonymous caller must not
+# reach it merely because SEEKR_API_KEY is unset; the rest of the API keeps
+# its historical stay-open-without-a-key behaviour. A logged-in admin session
+# still reaches these (the cookie authorises API calls) — only the anonymous
+# open-API fallback is excluded.
+_PROTECTED_API_PREFIXES = ("/users",)
+
+
+def is_protected_api(path: str) -> bool:
+    return any(
+        path == p or path.startswith(p + "/") for p in _PROTECTED_API_PREFIXES
     )
 
 
@@ -207,7 +242,9 @@ def auth_outcome(
       3. A valid X-API-Key allows anything.
       4. Otherwise UI paths -> "login"; API paths -> "deny" when a key is
          configured, else "allow" (preserves the pre-UI behaviour of an
-         open JSON API when SEEKR_API_KEY is unset).
+         open JSON API when SEEKR_API_KEY is unset) — except the protected
+         account-management paths (is_protected_api), which are never open
+         to anonymous callers.
     """
     if is_public(path):
         return "allow"
@@ -217,4 +254,6 @@ def auth_outcome(
         return "allow"
     if is_ui_path(path):
         return "login"
-    return "deny" if api_key else "allow"
+    if api_key:
+        return "deny"
+    return "deny" if is_protected_api(path) else "allow"

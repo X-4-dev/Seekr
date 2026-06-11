@@ -74,13 +74,11 @@ class _RouteFixture(unittest.TestCase):
             "db": main.db,
             "state_db": getattr(main.app.state, "db", None),
             "api_key": main.SEEKR_API_KEY,
-            "ui_pw": web.SEEKR_UI_PASSWORD,
             "sources": getattr(main, "sources", None),
         }
         main.db = self.db
         main.app.state.db = self.db
         main.SEEKR_API_KEY = _KEY
-        web.SEEKR_UI_PASSWORD = "pw"
 
         self._patcher = patch.object(
             main, "build_sources_from_env", return_value=_FakeSources(),
@@ -96,7 +94,6 @@ class _RouteFixture(unittest.TestCase):
         main.db = self._saved["db"]
         main.app.state.db = self._saved["state_db"]
         main.SEEKR_API_KEY = self._saved["api_key"]
-        web.SEEKR_UI_PASSWORD = self._saved["ui_pw"]
         if self._saved["sources"] is not None:
             main.sources = self._saved["sources"]
         self.db.close()
@@ -1573,6 +1570,22 @@ class RoleAccessTest(_RouteFixture):
         self.assertIn("Animals", r.text)
         self.assertNotIn("The Wall", r.text)
 
+    def test_downloader_non_owned_tracks_and_art_404(self):
+        # ID enumeration must not reveal listings or covers of albums the
+        # downloader can't see (the artist page forces the owned filter).
+        aid, albums = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        owned_id, missing_id = albums[0]["id"], albums[1]["id"]
+        self.assertEqual(
+            self.client.get(f"/ui/albums/{owned_id}/tracks").status_code, 200
+        )
+        self.assertEqual(
+            self.client.get(f"/ui/albums/{missing_id}/tracks").status_code, 404
+        )
+        self.assertEqual(
+            self.client.get(f"/ui/art/album/{missing_id}").status_code, 404
+        )
+
     def test_downloader_download_route_not_role_blocked(self):
         aid, albums = self._owned_and_missing_artist()
         self._login("dl", "dlpass1234")
@@ -1589,14 +1602,14 @@ class RoleAccessTest(_RouteFixture):
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class UsersGroupAccessTest(_RouteFixture):
-    """The 'users' permission group: sees the whole discography and may mark
+    """The 'user' permission group: sees the whole discography and may mark
     things wanted + use Add/Last.fm/Wanted, but can't own/un-want/monitor/
     sync or reach Settings/Users."""
 
     def setUp(self):
         super().setUp()
         self.client.base_url = "https://testserver"  # Secure session cookie
-        self.db.create_user("usr", webauth.hash_password("usrpass1234"), "users")
+        self.db.create_user("usr", webauth.hash_password("usrpass1234"), "user")
         self.aid = self._artist("Pink Floyd")
         self.db.upsert_albums(self.aid, [
             {"title": "Animals", "year": 1977, "thumb": None,
@@ -1776,6 +1789,134 @@ class UserManagementTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         u = self.db.get_user(uid)
         self.assertTrue(webauth.verify_password("newpass1234", u["password_hash"]))
+
+    def test_create_rejects_invalid_username(self):
+        csrf = self._login_admin()
+        for bad in ("o'brien", "bob smith", "<script>"):
+            with self.subTest(username=bad):
+                r = self.client.post(
+                    "/ui/users/create",
+                    data={"csrf": csrf, "username": bad,
+                          "password": "longenough1", "role": "downloader"},
+                )
+                self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.count_users(), 1)  # only the admin
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class SessionRevalidationTest(_RouteFixture):
+    """Sessions are revalidated against the users table on every request:
+    deleting a user, changing their role, or resetting their password takes
+    effect on their next request, not when the cookie expires."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.base_url = "https://testserver"  # Secure session cookie
+        self.uid = self.db.create_user(
+            "boss", webauth.hash_password("bosspass1234"), "admin"
+        )
+        r = self.client.post(
+            "/login",
+            data={"username": "boss", "password": "bosspass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+
+    def test_deleted_user_is_logged_out(self):
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+        self.db.delete_user(self.uid)
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_deleted_user_api_request_gets_401(self):
+        self.db.delete_user(self.uid)
+        r = self.client.get("/artists")  # session was the auth -> revoked
+        self.assertEqual(r.status_code, 401)
+
+    def test_demotion_takes_effect_on_next_request(self):
+        self.assertEqual(self.client.get("/ui/settings").status_code, 200)
+        self.db.update_user_role(self.uid, "downloader")
+        r = self.client.get("/ui/settings", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)  # bounced to the Library
+        self.assertIn("/ui", r.headers["location"])
+        # ...while the downloader surface keeps working with the same cookie.
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+
+    def test_password_reset_revokes_other_sessions(self):
+        self.db.update_user_password(
+            self.uid, webauth.hash_password("rotated-pass99")
+        )
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_changing_own_password_keeps_this_session(self):
+        page = self.client.get("/ui/users")
+        m = re.search(r'name="csrf" value="([^"]+)"', page.text)
+        self.assertIsNotNone(m)
+        r = self.client.post(
+            f"/ui/users/{self.uid}/password",
+            data={"csrf": m.group(1), "password": "renewedpass99"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        # The acting session got its fingerprint refreshed, so it lives on.
+        self.assertEqual(self.client.get("/ui/users").status_code, 200)
+
+    def test_legacy_session_without_user_id_is_revoked(self):
+        # Mint a cookie exactly like SessionMiddleware would, shaped like a
+        # session from before accounts existed: authed, but no user_id/pwfp
+        # to validate against. It must be revoked, not granted full access.
+        import json
+        from base64 import b64encode
+        from itsdangerous import TimestampSigner
+        payload = b64encode(json.dumps({"authed": True, "csrf": "x"}).encode())
+        cookie = TimestampSigner(str(main._SESSION_SECRET)).sign(payload).decode()
+        self.client.cookies.set("session", cookie)
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    def test_unknown_db_role_is_logged_out_not_redirect_looped(self):
+        # A role this build doesn't recognise (e.g. renamed by a later
+        # migration) maps to no surface; the session must be logged out
+        # rather than bounced to /ui (which would be denied again, forever).
+        self.db.create_user("odd", webauth.hash_password("oddpass1234"), "wheel")
+        r = self.client.post(
+            "/login",
+            data={"username": "odd", "password": "oddpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+        # The session was cleared, so following the redirect settles on the
+        # login page instead of looping.
+        self.assertEqual(self.client.get("/login").status_code, 200)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ProtectedUsersApiTest(_RouteFixture):
+    """With no SEEKR_API_KEY configured the JSON API is open — but /users is
+    not, so the open API can't be used to mint UI accounts."""
+
+    def setUp(self):
+        super().setUp()
+        main.SEEKR_API_KEY = ""  # fixture tearDown restores it
+
+    def test_open_api_still_serves_data(self):
+        self.assertEqual(self.client.get("/artists").status_code, 200)
+
+    def test_users_endpoints_refused_anonymously(self):
+        self.assertEqual(self.client.get("/users").status_code, 403)
+        r = self.client.post(
+            "/users",
+            json={"username": "evil", "password": "longenough1", "role": "admin"},
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertIsNone(self.db.get_user_by_username("evil"))
 
 
 class RedactUrlTest(unittest.TestCase):

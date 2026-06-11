@@ -427,10 +427,10 @@ class UserCommandTest(unittest.TestCase):
             cli.cmd_user(["add", "dave", "--role", "admin", "--password", "davepass12"])
         self.assertEqual(post.call_args[0][1]["role"], "admin")
 
-    def test_add_users_role(self):
+    def test_add_user_role(self):
         with patch.object(cli, "api_post") as post, _silent():
-            cli.cmd_user(["add", "fran", "--role", "users", "--password", "franpass12"])
-        self.assertEqual(post.call_args[0][1]["role"], "users")
+            cli.cmd_user(["add", "fran", "--role", "user", "--password", "franpass12"])
+        self.assertEqual(post.call_args[0][1]["role"], "user")
 
     def test_add_bad_role_exits(self):
         with _silent(), self.assertRaises(SystemExit):

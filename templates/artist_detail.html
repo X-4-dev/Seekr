@@ -23,8 +23,10 @@
         <h1>{{ artist.name }}</h1>
       </div>
       {% if is_admin %}
+      {# Single-quoted attribute + |tojson: artist names contain quotes
+         (e.g. Guns N' Roses) which would otherwise break the handler. #}
       <form method="post" action="/ui/artists/{{ artist.id }}/delete"
-            onsubmit="return confirm('Remove {{ artist.name }} and all its albums?');">
+            onsubmit='return confirm("Remove " + {{ artist.name|tojson }} + " and all its albums?");'>
         <input type="hidden" name="csrf" value="{{ csrf }}">
         <button type="submit" class="danger">Remove</button>
       </form>

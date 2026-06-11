@@ -82,7 +82,7 @@ seekr ships a server-rendered browser UI (HTMX + Jinja2, no build step) served b
 Three permission groups exist:
 
 - **admin** — full access (everything below).
-- **users** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm**, and **Wanted** pages (including removing wanted releases). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
+- **user** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm**, and **Wanted** pages (including removing wanted releases). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
 - **downloader** — restricted to the Library and artist pages, sees only *owned* albums there, and can view their tracks and use the per-album and full-discography ZIP downloads.
 
 Every page, control, and mutation outside a group's remit is hidden in the UI **and** refused by the server (`webauth.can_access` is the allowlist the middleware enforces).
@@ -96,7 +96,7 @@ Every page, control, and mutation outside a group's remit is hidden in the UI **
 | **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
 | **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
-| **Users** | `/ui/users` | *(admin only)* Manage accounts: create users, reset passwords, set the permission group (admin / users / downloader), and delete users. Guard rails prevent removing or demoting the last admin. |
+| **Users** | `/ui/users` | *(admin only)* Manage accounts: create users, reset passwords, set the permission group (admin / user / downloader), and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
 
 Long-running actions (add, per-artist sync, full sync, Last.fm import) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
 
@@ -123,7 +123,7 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_ART_CACHE` | No | When on (default), sync downloads every artist image and album cover into a persistent local cache and the UI serves them from disk forever after, so artwork survives dead source URLs. Set to `0` to serve redirects to source CDNs instead. Applies live. |
 | `SEEKR_ART_CACHE_DIR` | No | Directory the image cache lives in. Default: `art-cache/` next to the SQLite DB (inside the Docker `/data` volume). Budget very roughly ~30 KB per image. |
 | `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
-| `SEEKR_UI_PASSWORD` | No | Bootstrap admin password for the browser UI at `/ui`. On first run it seeds an `admin` account; thereafter manage accounts and permission groups (admin / users / downloader) from the Users page. Leave blank to keep the UI disabled until an account exists. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
+| `SEEKR_UI_PASSWORD` | No | Bootstrap admin password for the browser UI at `/ui`. On first run it seeds an `admin` account; thereafter manage accounts and permission groups (admin / user / downloader) from the Users page. Leave blank to keep the UI disabled until an account exists. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
 | `SEEKR_SESSION_SECRET` | No | Cookie-signing secret for UI sessions. Auto-generated and persisted next to the DB on first run if unset; set explicitly only to control the value. |
 | `SEEKR_DB_PATH` | No | SQLite database path (default: `seekr.db` locally, `/data/seekr.db` in the container) |
@@ -358,12 +358,12 @@ seekr wanted artists                   # List artists with wanted releases
 seekr own <album_id> [...]             # Mark albums as owned
 
 seekr user list                        # List accounts and their roles
-seekr user add <username> [--role admin|users|downloader] [--password PW]
+seekr user add <username> [--role admin|user|downloader] [--password PW]
                                        #   Create an account (role defaults to
                                        #   downloader; prompts for the password
                                        #   if --password is omitted)
 seekr user passwd <username> [--password PW]        # Reset a user's password
-seekr user role <username> <admin|users|downloader> # Change a user's permission group
+seekr user role <username> <admin|user|downloader>  # Change a user's permission group
 seekr user remove <username> [...]     # Delete accounts (the last admin is protected)
 
 seekr scan [path]                      # Scan filesystem, add missing artists,
@@ -620,7 +620,7 @@ curl -X POST http://localhost:8000/import/lastfm-tag \
 
 ### Users
 
-Account and permission-group management — the JSON counterpart of the admin-only Users page, used by the `seekr user` CLI. Roles are `admin` (full access), `users` (browse + mark wanted + Add/Last.fm/Wanted), and `downloader` (Library + owned-album downloads only); see [Web UI](#web-ui) for the full breakdown. Passwords must be at least 8 characters and are never returned (responses omit the hash).
+Account and permission-group management — the JSON counterpart of the admin-only Users page, used by the `seekr user` CLI. Roles are `admin` (full access), `user` (browse + mark wanted + Add/Last.fm/Wanted), and `downloader` (Library + owned-album downloads only); see [Web UI](#web-ui) for the full breakdown. Passwords must be at least 8 characters and are never returned (responses omit the hash).
 
 ```bash
 # List accounts
@@ -640,7 +640,7 @@ curl -X PUT http://localhost:8000/users/2/role     -H "Content-Type: application
 curl -X DELETE http://localhost:8000/users/2
 ```
 
-The last remaining admin is protected: demoting (`PUT …/role`) or deleting (`DELETE …`) it returns **409 Conflict**, so the instance can never be left without an administrator. These endpoints are gated by `SEEKR_API_KEY` like the rest of the JSON API. Also available as `seekr user list|add|passwd|role|remove`.
+The last remaining admin is protected: demoting (`PUT …/role`) or deleting (`DELETE …`) it returns **409 Conflict**, so the instance can never be left without an administrator. These endpoints are gated by `SEEKR_API_KEY` — and unlike the rest of the JSON API they are **never open**: when no key is configured (where other endpoints fall back to an open API), anonymous calls to `/users` are refused, so an open data API can't be used to mint UI accounts. A logged-in admin session still reaches them. Also available as `seekr user list|add|passwd|role|remove`.
 
 ---
 

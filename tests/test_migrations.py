@@ -105,6 +105,22 @@ class SchemaTest(unittest.TestCase):
         self.assertIsNone(row["image"])
         self.assertIsNone(row["meta_synced_at"])
 
+    def test_m009_renames_users_role_to_user(self):
+        # A DB from the build that shipped the middle role as "users" must
+        # have those rows renamed, or the auth middleware (which logs out
+        # unknown roles) would lock the accounts out.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:8]):
+            migrations.run(conn)  # through 008_users, before the rename
+        with conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) "
+                "VALUES ('m', 'h', 'users', 't'), ('d', 'h', 'downloader', 't')"
+            )
+        migrations.run(conn)
+        roles = dict(conn.execute("SELECT username, role FROM users"))
+        self.assertEqual(roles, {"m": "user", "d": "downloader"})
+
     def test_m002_tolerates_pre_existing_duplicate_cross_refs(self):
         """A DB that lived through the pre-m002 race holds the very
         duplicates m002 guards against; the migration must clear the

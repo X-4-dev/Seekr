@@ -36,7 +36,7 @@
       {% endif %}
     {% else %}
       {# Non-owned albums are never shown to downloaders (the route forces the
-         owned filter); the users group sees them and may mark them wanted. #}
+         owned filter); the user group sees them and may mark them wanted. #}
       {% if can_own %}
       <button class="link"
               hx-post="/ui/albums/{{ album.id }}/own"
@@ -46,7 +46,7 @@
       {% if album.monitored %}
         {% if album.wanted %}
           {% if can_unwant %}
-          {# Toggling the wanted mark off is an admin action; the users group
+          {# Toggling the wanted mark off is an admin action; the user group
              clears wanted items from the Wanted page instead. #}
           <button class="badge wanted"
                   hx-post="/ui/albums/{{ album.id }}/wanted"

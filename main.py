@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -37,10 +38,14 @@ from webauth import (
     MIN_PASSWORD_LEN,
     ROLE_ADMIN,
     ROLES,
+    USERNAME_RULE,
     auth_outcome,
     can_access,
+    hash_fingerprint,
     hash_password,
+    is_public,
     is_ui_path,
+    valid_username,
 )
 from sync import (
     SourceRegistry,
@@ -250,7 +255,7 @@ class AlbumOwnRequest(BaseModel):
 
 
 class UserCreateRequest(BaseModel):
-    """Create an account. `role` is one of webauth.ROLES (admin/downloader);
+    """Create an account. `role` is one of webauth.ROLES (admin/user/downloader);
     `password` must be at least MIN_PASSWORD_LEN characters."""
     username: str
     password: str
@@ -345,7 +350,33 @@ async def _auth_middleware(request, call_next):
             status_code=status.HTTP_403_FORBIDDEN,
             content={"detail": "Invalid or missing API key"},
         )
-    # Role gate: a restricted session (downloader/users) may reach only its
+    # Live-session revalidation: the cookie names the account, but the DB
+    # decides what it may still do. Re-reading the row on every request (a
+    # SQLite point lookup) makes deleting a user, changing their role, or
+    # resetting their password take effect on their next request instead of
+    # at cookie expiry (~14 days). Revoked outright: a missing row, a stale
+    # password fingerprint (webauth.hash_fingerprint, written at login), and
+    # legacy sessions from before accounts existed (authed but no user_id) —
+    # there is no row to validate those against, so they must not keep their
+    # old full access. Public paths skip the lookup; they need no auth anyway.
+    if request.session.get("authed") and not is_public(path):
+        user_id = request.session.get("user_id")
+        user = db.get_user(user_id) if user_id is not None else None
+        if user is None or request.session.get("pwfp") != hash_fingerprint(
+            user["password_hash"]
+        ):
+            request.session.clear()
+            if request.method == "GET" and is_ui_path(path):
+                return RedirectResponse(
+                    "/login", status_code=status.HTTP_303_SEE_OTHER
+                )
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Session revoked"},
+            )
+        if request.session.get("role") != user["role"]:
+            request.session["role"] = user["role"]
+    # Role gate: a restricted session (downloader/user) may reach only its
     # allowlisted surface (webauth.can_access). This is the real security
     # boundary — templates merely hide what's denied here. Admins and key-only
     # API callers (no session role) are unrestricted. Browser navigations to a
@@ -353,7 +384,20 @@ async def _auth_middleware(request, call_next):
     # get a hard 403.
     role = request.session.get("role")
     if role and role != ROLE_ADMIN and not can_access(role, request.method, path):
-        if request.method == "GET" and is_ui_path(path):
+        if role not in ROLES:
+            # A role this build doesn't recognise (renamed or removed by a
+            # later migration) maps to no surface at all; bouncing it to /ui
+            # would just be denied again. Log the session out instead.
+            request.session.clear()
+            if request.method == "GET" and is_ui_path(path):
+                return RedirectResponse(
+                    "/login", status_code=status.HTTP_303_SEE_OTHER
+                )
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Session revoked"},
+            )
+        if request.method == "GET" and is_ui_path(path) and path != "/ui":
             return RedirectResponse("/ui", status_code=status.HTTP_303_SEE_OTHER)
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1128,15 +1172,20 @@ def create_user(body: UserCreateRequest):
     username = body.username.strip()
     if not username:
         raise HTTPException(400, "username is required")
+    if not valid_username(username):
+        raise HTTPException(400, USERNAME_RULE)
     if body.role not in ROLES:
         raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
     if len(body.password) < MIN_PASSWORD_LEN:
         raise HTTPException(
             400, f"password must be at least {MIN_PASSWORD_LEN} characters"
         )
-    if db.get_user_by_username(username) is not None:
+    # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
+    # arbiter, so two concurrent creates can't slip past a pre-check.
+    try:
+        user_id = db.create_user(username, hash_password(body.password), body.role)
+    except sqlite3.IntegrityError:
         raise HTTPException(409, f"user '{username}' already exists")
-    user_id = db.create_user(username, hash_password(body.password), body.role)
     return _clean_user(db.get_user(user_id))
 
 

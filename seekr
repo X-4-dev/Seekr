@@ -54,13 +54,13 @@ Usage:
     seekr own <album_id> [...]               Mark albums as owned
 
     seekr user list                          List accounts and their roles
-    seekr user add <username> [--role admin|users|downloader] [--password PW]
+    seekr user add <username> [--role admin|user|downloader] [--password PW]
                                              Create an account (role defaults
                                                 to downloader; prompts for the
                                                 password if --password omitted).
     seekr user passwd <username> [--password PW]
                                              Reset a user's password
-    seekr user role <username> <admin|users|downloader>
+    seekr user role <username> <admin|user|downloader>
                                              Change a user's permission group
     seekr user remove <username> [...]       Delete accounts (the last admin
                                                 is protected)
@@ -1116,13 +1116,13 @@ def cmd_own(args: list[str]) -> None:
 # § user — account + permission-group management (admin)
 # ---------------------------------------------------------------------------
 
-_USER_ROLES = ("admin", "users", "downloader")
+_USER_ROLES = ("admin", "user", "downloader")
 
 _USER_USAGE = (
     "Usage: seekr user list\n"
-    "       seekr user add <username> [--role admin|users|downloader] [--password PW]\n"
+    "       seekr user add <username> [--role admin|user|downloader] [--password PW]\n"
     "       seekr user passwd <username> [--password PW]\n"
-    "       seekr user role <username> <admin|users|downloader>\n"
+    "       seekr user role <username> <admin|user|downloader>\n"
     "       seekr user remove <username> [...]"
 )
 

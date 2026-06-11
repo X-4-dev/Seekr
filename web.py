@@ -1,11 +1,12 @@
 """web.py - server-rendered web UI (HTMX + Jinja2).
 
 Mounted by main.py under /ui (+ /login, /logout, /static) alongside the
-JSON API and served by the same uvicorn process. Auth is a single shared
-password (SEEKR_UI_PASSWORD) that establishes a signed-cookie session;
-request gating lives in webauth.auth_outcome and the SessionMiddleware in
-main.py. The DB and SourceRegistry are read from app.state so this module
-never imports main (which would be an import cycle).
+JSON API and served by the same uvicorn process. Auth is a username/password
+login against the users table (see webauth for hashing and the per-role
+allowlists) that establishes a signed-cookie session; request gating lives
+in webauth.auth_outcome and the SessionMiddleware in main.py. The DB and
+SourceRegistry are read from app.state so this module never imports main
+(which would be an import cycle).
 
 State-changing routes verify a per-session CSRF token: HTMX requests send
 it as the X-CSRF-Token header (set once on <body> via hx-headers), while
@@ -24,6 +25,7 @@ import os
 import re
 import secrets
 import signal
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -65,8 +67,6 @@ from sync import (
 )
 
 log = logging.getLogger(__name__)
-
-SEEKR_UI_PASSWORD = os.environ.get("SEEKR_UI_PASSWORD", "")
 
 # A throwaway hash verified against unknown usernames so a failed login costs
 # the same PBKDF2 work whether or not the account exists (no user-enumeration
@@ -135,7 +135,7 @@ router = APIRouter()
 _SEE_OTHER = status.HTTP_303_SEE_OTHER
 _MONITOR_MODES = ("all", "selected", "none")
 
-# Last.fm tag-import job state. Module-level (like SEEKR_UI_PASSWORD) rather
+# Last.fm tag-import job state. Module-level (like _DUMMY_HASH) rather
 # than app.state: only the routes below touch it, so keeping it here avoids
 # a wiring dependency on main.py — the status route can never 500 because a
 # main.py from a different version didn't populate app.state. The lock marks
@@ -182,9 +182,10 @@ def _csrf_header_ok(request: Request) -> bool:
 
 
 def _role(request: Request) -> str:
-    """Current session role, defaulting to admin for backward compatibility
-    with sessions established before roles existed (a logged-in user with no
-    stored role is treated as a full-access admin)."""
+    """Current session role. Login always stores one and the middleware
+    revokes sessions it can't validate, so the admin default applies only to
+    requests authorised without a session at all — i.e. X-API-Key callers
+    hitting UI paths, who are full-trust like the rest of the keyed API."""
     return request.session.get("role") or ROLE_ADMIN
 
 
@@ -193,7 +194,7 @@ def _is_admin(request: Request) -> bool:
 
 
 def _is_member(request: Request) -> bool:
-    """True for the full-feature groups (admin + users) — i.e. everyone who
+    """True for the full-feature groups (admin + user) — i.e. everyone who
     sees the whole discography and may mark things wanted, as opposed to a
     downloader who is pinned to owned albums."""
     return _role(request) in (ROLE_ADMIN, ROLE_USER)
@@ -204,7 +205,7 @@ def _caps(request: Request) -> dict:
 
     Three groups:
       - admin       — everything (is_admin).
-      - users       — see all albums, mark wanted, use Add/Last.fm/Wanted;
+      - user        — see all albums, mark wanted, use Add/Last.fm/Wanted;
                       but no own/un-want/monitor/sync/delete/settings.
       - downloader  — owned albums + downloads only.
     Admin-only controls just test `is_admin`; the rest use the named flags."""
@@ -213,7 +214,7 @@ def _caps(request: Request) -> dict:
     return {
         "role": _role(request),
         "is_admin": admin,
-        # admin + users
+        # admin + user
         "can_want": member,
         "can_add": member,
         "can_lastfm": member,
@@ -349,6 +350,9 @@ def login_submit(
     request.session["authed"] = True
     request.session["user_id"] = user["id"]
     request.session["role"] = user["role"]
+    # Password-hash fingerprint: the auth middleware re-checks it on every
+    # request, so a password reset revokes this session immediately.
+    request.session["pwfp"] = webauth.hash_fingerprint(user["password_hash"])
     request.session["csrf"] = secrets.token_urlsafe(32)
     return RedirectResponse("/ui", status_code=_SEE_OTHER)
 
@@ -554,7 +558,7 @@ def add_artist(
         return _add_status_response(
             request, error="Session expired — reload and try again.",
         )
-    # Only admins choose the monitor mode; the "users" group's form hides the
+    # Only admins choose the monitor mode; the "user" group's form hides the
     # control, so pin it to the default rather than trust a posted value.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
@@ -786,7 +790,9 @@ def album_art(request: Request, album_id: int):
     Archive's deterministic URL for MB-only albums (404 when CAA has no
     art — the template's onerror reveals the placeholder)."""
     album = request.app.state.db.get_album(album_id)
-    if album is None:
+    # Downloaders only ever see owned albums (see album_tracks) — keep their
+    # reachable artwork consistent with that.
+    if album is None or (not _is_member(request) and not album["owned"]):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     url = album.get("thumb")
     if not url and album.get("mb_release_group_id"):
@@ -952,7 +958,7 @@ def artist_detail(
         return RedirectResponse("/ui", status_code=_SEE_OTHER)
     # Downloaders only ever see owned albums — force it regardless of any
     # ?owned= the URL carries, so missing releases never reach them. The
-    # "users" group and admins see the whole discography.
+    # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
     albums, sort, direction, owned = _prepare_albums(
@@ -1240,7 +1246,9 @@ def toggle_album_wanted(request: Request, album_id: int, owned: str = Form("all"
 def album_tracks(request: Request, album_id: int):
     db = request.app.state.db
     album = db.get_album(album_id)
-    if album is None:
+    # To a downloader, non-owned albums don't exist (the artist page forces
+    # the owned filter) — don't let ID enumeration reveal their listings.
+    if album is None or (not _is_member(request) and not album["owned"]):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return templates.TemplateResponse(
         request,
@@ -1791,7 +1799,6 @@ def _users_page(
     request: Request,
     *,
     error: Optional[str] = None,
-    ok: Optional[str] = None,
     status_code: int = status.HTTP_200_OK,
 ) -> Response:
     db = request.app.state.db
@@ -1805,7 +1812,6 @@ def _users_page(
             roles=sorted(ROLES),
             current_user_id=request.session.get("user_id"),
             error=error,
-            ok=ok,
         ),
         status_code=status_code,
     )
@@ -1841,6 +1847,8 @@ def users_create(
     _BAD = status.HTTP_400_BAD_REQUEST
     if not username:
         return _users_page(request, error="Username is required.", status_code=_BAD)
+    if not webauth.valid_username(username):
+        return _users_page(request, error=webauth.USERNAME_RULE, status_code=_BAD)
     if role not in ROLES:
         return _users_page(request, error="Pick a valid role.", status_code=_BAD)
     if len(password) < _MIN_PASSWORD_LEN:
@@ -1849,11 +1857,14 @@ def users_create(
             error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
             status_code=_BAD,
         )
-    if db.get_user_by_username(username) is not None:
+    # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
+    # arbiter, so two concurrent creates can't slip past a pre-check.
+    try:
+        db.create_user(username, webauth.hash_password(password), role)
+    except sqlite3.IntegrityError:
         return _users_page(
             request, error=f"User “{username}” already exists.", status_code=_BAD
         )
-    db.create_user(username, webauth.hash_password(password), role)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 
@@ -1879,7 +1890,13 @@ def users_set_password(
             error=f"Password must be at least {_MIN_PASSWORD_LEN} characters.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    db.update_user_password(user_id, webauth.hash_password(password))
+    new_hash = webauth.hash_password(password)
+    db.update_user_password(user_id, new_hash)
+    if user_id == request.session.get("user_id"):
+        # Changing your own password shouldn't log you out mid-page; refresh
+        # this session's fingerprint. Every OTHER session of the target user
+        # is revoked on its next request by the middleware's check.
+        request.session["pwfp"] = webauth.hash_fingerprint(new_hash)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

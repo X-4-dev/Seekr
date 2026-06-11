@@ -17,11 +17,13 @@ from webauth import (
     ROLE_USER,
     auth_outcome,
     can_access,
-    downloader_can_access,
+    hash_fingerprint,
     hash_password,
+    is_protected_api,
     is_public,
     is_ui_path,
     key_ok,
+    valid_username,
     verify_password,
 )
 
@@ -104,13 +106,39 @@ class UiRedirectTest(unittest.TestCase):
 
 class OpenApiFallbackTest(unittest.TestCase):
     """When no SEEKR_API_KEY is configured the JSON API stays open — the
-    pre-UI behaviour we must preserve for the CLI and curl users."""
+    pre-UI behaviour we must preserve for the CLI and curl users. The /users
+    account-management surface is the exception: it can mint UI-admin
+    credentials, so it is never served to anonymous callers."""
 
     def test_api_open_when_no_key(self):
         self.assertEqual(
             auth_outcome("/artists", authed=False, api_key="", provided_key=""),
             "allow",
         )
+
+    def test_users_api_never_open(self):
+        for path in ("/users", "/users/2/role", "/users/2/password", "/users/2"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    auth_outcome(path, authed=False, api_key="", provided_key=""),
+                    "deny",
+                )
+
+    def test_users_api_reachable_with_key_or_session(self):
+        self.assertEqual(
+            auth_outcome("/users", authed=False, api_key=_KEY, provided_key=_KEY),
+            "allow",
+        )
+        self.assertEqual(
+            auth_outcome("/users", authed=True, api_key="", provided_key=""),
+            "allow",
+        )
+
+    def test_is_protected_api_matches_prefix_not_lookalikes(self):
+        self.assertTrue(is_protected_api("/users"))
+        self.assertTrue(is_protected_api("/users/2"))
+        self.assertFalse(is_protected_api("/usersearch"))
+        self.assertFalse(is_protected_api("/artists"))
 
 
 class HelperTest(unittest.TestCase):
@@ -154,6 +182,26 @@ class PasswordHashTest(unittest.TestCase):
             with self.subTest(stored=bad):
                 self.assertFalse(verify_password("whatever", bad))
 
+    def test_fingerprint_is_stable_and_tracks_the_hash(self):
+        a = hash_password("samepassword123")
+        b = hash_password("samepassword123")  # different salt -> different hash
+        self.assertEqual(hash_fingerprint(a), hash_fingerprint(a))
+        self.assertNotEqual(hash_fingerprint(a), hash_fingerprint(b))
+        self.assertEqual(len(hash_fingerprint(a)), 16)
+
+
+class UsernameValidationTest(unittest.TestCase):
+    def test_accepts_ordinary_names(self):
+        for name in ("admin", "bob", "Bob.Smith", "a", "user-2", "x_y", "A" * 32):
+            with self.subTest(name=name):
+                self.assertTrue(valid_username(name))
+
+    def test_rejects_quotes_spaces_and_extremes(self):
+        for name in ("", "o'brien", 'a"b', "bob smith", ".dot", "-lead",
+                     "A" * 33, "<script>", "a\nb"):
+            with self.subTest(name=name):
+                self.assertFalse(valid_username(name))
+
 
 class DownloaderAccessTest(unittest.TestCase):
     def test_allows_library_and_artist_surface(self):
@@ -171,11 +219,11 @@ class DownloaderAccessTest(unittest.TestCase):
         ]
         for method, path in allowed:
             with self.subTest(method=method, path=path):
-                self.assertTrue(downloader_can_access(method, path))
+                self.assertTrue(can_access(ROLE_DOWNLOADER, method, path))
 
     def test_public_paths_always_allowed(self):
-        self.assertTrue(downloader_can_access("GET", "/login"))
-        self.assertTrue(downloader_can_access("GET", "/static/app.css"))
+        self.assertTrue(can_access(ROLE_DOWNLOADER, "GET", "/login"))
+        self.assertTrue(can_access(ROLE_DOWNLOADER, "GET", "/static/app.css"))
 
     def test_denies_admin_and_mutating_routes(self):
         denied = [
@@ -195,12 +243,12 @@ class DownloaderAccessTest(unittest.TestCase):
         ]
         for method, path in denied:
             with self.subTest(method=method, path=path):
-                self.assertFalse(downloader_can_access(method, path))
+                self.assertFalse(can_access(ROLE_DOWNLOADER, method, path))
 
     def test_method_matters(self):
         # The album-table fragment is a GET; a POST to the same path is denied.
-        self.assertTrue(downloader_can_access("GET", "/ui/artists/42/albums"))
-        self.assertFalse(downloader_can_access("POST", "/ui/artists/42/albums"))
+        self.assertTrue(can_access(ROLE_DOWNLOADER, "GET", "/ui/artists/42/albums"))
+        self.assertFalse(can_access(ROLE_DOWNLOADER, "POST", "/ui/artists/42/albums"))
 
 
 class CanAccessRoleTest(unittest.TestCase):
