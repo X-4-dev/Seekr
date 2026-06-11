@@ -853,7 +853,7 @@ a.genre-chip { text-decoration: none; }
 .drawer-divider__letter {
   font-family: var(--serif);
   font-weight: 900;
-  font-size: 1.45rem;
+  font-size: 1.2rem;
   line-height: 1;
   color: var(--gold);
   letter-spacing: -0.01em;
