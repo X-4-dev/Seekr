@@ -21,10 +21,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import secrets
 import signal
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from itertools import groupby
@@ -40,11 +42,12 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 import art_cache
 import settings as settings_catalog
+import zipstream
 from matching import strip_disambiguation
 
 from sync import (
@@ -231,6 +234,7 @@ def _albums_fragment(
             "sort": sort,
             "dir": direction,
             "owned": owned,
+            "downloads_enabled": _downloads_enabled(request),
         },
     )
 
@@ -716,6 +720,145 @@ def album_art(request: Request, album_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Downloads
+#
+# ZIP exports of owned albums, served straight from the music library mount
+# (SEEKR_MUSIC_ROOT) at the per-album directories `seekr scan` reported into
+# albums.path. Archives are streamed as they're built (zipstream.zip_stream:
+# STORED entries, ~one chunk in memory, no temp files), so even a
+# multi-gigabyte discography starts downloading immediately. The trade-off
+# is no Content-Length — browsers show indeterminate progress and can't
+# resume. Each active download occupies one thread of Starlette's sync
+# threadpool for its duration; fine for the single-user deployment model.
+# ---------------------------------------------------------------------------
+
+_FILENAME_BAD_RE = re.compile(r'[\x00-\x1f"\\/:*?<>|]')
+
+
+def _music_root(db) -> Optional[Path]:
+    """The library mount downloads serve from, or None when unset/invalid
+    (downloads disabled). Resolved per request like SEEKR_ART_CACHE so a
+    settings-page edit applies live."""
+    raw = settings_catalog.resolve_typed(db, "SEEKR_MUSIC_ROOT")
+    if not raw:
+        return None
+    root = Path(raw)
+    if not (root.is_absolute() and root.is_dir()):
+        return None
+    return root
+
+
+def _downloads_enabled(request: Request) -> bool:
+    return _music_root(request.app.state.db) is not None
+
+
+def _album_dir(root: Path, album: dict) -> Optional[Path]:
+    """Resolve an album row to its directory under the music root, or None
+    when it isn't downloadable (not owned, no scan-reported path, or the
+    dir vanished). The traversal checks repeat the API's write-time
+    validation as defense in depth — a hostile value here means a tampered
+    DB row, hence the warning."""
+    rel = album.get("path")
+    if not (album.get("owned") and rel):
+        return None
+    if rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
+        log.warning("refusing suspicious album path: %r", rel)
+        return None
+    try:
+        resolved = (root / rel).resolve()
+        if not resolved.is_relative_to(root.resolve()):
+            log.warning("album path escapes music root: %r", rel)
+            return None
+        if not resolved.is_dir():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _zip_members(prefix: str, album_dir: Path) -> list[tuple[str, Path]]:
+    """All regular files under the album dir as (arcname, path) pairs,
+    sorted for a deterministic archive. Everything in the folder rides
+    along (cover art, cues, logs) — it's the user's own album dir.
+    Symlinks are skipped so a planted link can't pull in files from
+    outside the music root."""
+    members: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.is_symlink() or not p.is_file():
+                continue
+            arcname = f"{prefix}/{p.relative_to(album_dir).as_posix()}"
+            members.append((arcname, p))
+    return members
+
+
+def _zip_response(stem: str, members: list[tuple[str, Path]]) -> StreamingResponse:
+    """Stream `members` as a ZIP named after `stem` (sanitized; ASCII
+    fallback plus RFC 5987 filename* so non-ASCII artist names survive)."""
+    stem = _FILENAME_BAD_RE.sub("", stem).strip().strip(".") or "download"
+    ascii_stem = stem.encode("ascii", "ignore").decode().strip() or "download"
+    utf8_stem = urllib.parse.quote(stem, safe="")
+    return StreamingResponse(
+        zipstream.zip_stream(members),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{ascii_stem}.zip"; '
+                f"filename*=UTF-8''{utf8_stem}.zip"
+            ),
+        },
+    )
+
+
+@router.get("/ui/albums/{album_id}/download", include_in_schema=False)
+def album_download(request: Request, album_id: int):
+    """One owned album as a ZIP. Member names sit under the album's own
+    directory name (year intact), e.g. 'Animals (1977)/01 Pigs.flac'."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    album_dir = _album_dir(root, album)
+    if album_dir is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+    if not members:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    return _zip_response(f"{artist_name} - {album['title']}", members)
+
+
+@router.get("/ui/artists/{artist_id}/download", include_in_schema=False)
+def artist_download(request: Request, artist_id: int):
+    """Every downloadable (owned, located) album of the artist in one ZIP,
+    laid out as the stored paths, e.g. 'Pink Floyd/Animals (1977)/01.flac'.
+    Albums whose directory vanished are skipped rather than failing the
+    whole archive; 404 only when nothing at all is downloadable."""
+    db = request.app.state.db
+    root = _music_root(db)
+    artist = db.get_artist(artist_id)
+    if root is None or artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for album in db.get_albums_for_artist(artist_id):
+        album_dir = _album_dir(root, album)
+        # Collaboration rows can share one directory; dedup on the resolved
+        # dir so the archive doesn't carry the same files twice.
+        if album_dir is None or album_dir in seen:
+            continue
+        seen.add(album_dir)
+        members.extend(_zip_members(album["path"], album_dir))
+    if not members:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    return _zip_response(strip_disambiguation(artist["name"]), members)
+
+
+# ---------------------------------------------------------------------------
 # Artist detail + album actions
 # ---------------------------------------------------------------------------
 
@@ -735,6 +878,7 @@ def artist_detail(
     albums, sort, direction, owned = _prepare_albums(
         db, artist_id, sort, direction, owned
     )
+    downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
         request,
         "artist_detail.html",
@@ -746,6 +890,13 @@ def artist_detail(
             sort=sort,
             dir=direction,
             owned=owned,
+            downloads_enabled=downloads_enabled,
+            # Computed over the unfiltered list so ?owned=missing doesn't
+            # hide the discography download button.
+            has_downloadable=downloads_enabled and any(
+                a["owned"] and a.get("path")
+                for a in db.get_albums_for_artist(artist_id)
+            ),
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
             **_artist_sync_ctx(artist),
@@ -973,7 +1124,8 @@ def _album_row_or_remove(request: Request, album: dict, owned: str) -> Response:
     if not _matches_owned_filter(album, owned):
         return Response(content=b"", media_type="text/html")
     return templates.TemplateResponse(
-        request, "_album_row.html", {"album": album}
+        request, "_album_row.html",
+        {"album": album, "downloads_enabled": _downloads_enabled(request)},
     )
 
 

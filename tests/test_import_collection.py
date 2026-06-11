@@ -259,5 +259,52 @@ class ResolveFromNameTest(unittest.TestCase):
         self.assertEqual(ctx.stats.get("name_search_no_results"), 1)
 
 
+class ProcessCollectionArtistPathTest(unittest.TestCase):
+    """The own POST from import-collection carries the album dir relative
+    to the music root, and already-owned rows get their path backfilled."""
+
+    def _setup(self, *, owned, db_path=None):
+        rec = cli.ArtistRecord(artist_id=1, name="Portishead", discogs_id=5)
+        row = {"id": 10, "title": "Dummy", "year": 1994, "owned": owned}
+        if db_path is not None:
+            row["path"] = db_path
+        client = _FakeClient(get_map={
+            "/artists/search": [
+                {"name": "Portishead", "discogs_id": 5, "thumb": None}],
+            "/artists/1/albums": [row],
+        })
+        ctx = _ctx(client, by_discogs={5: rec})
+        ctx.music_root = Path("/music")
+        album = cli.AlbumMeta(
+            title="Dummy", year=1994,
+            path=str(Path("/music/Portishead/Dummy (1994)")),
+        )
+        return client, ctx, album
+
+    def test_own_post_carries_relpath(self):
+        client, ctx, album = self._setup(owned=0)
+        cli._process_collection_artist(ctx, "Portishead", {"Dummy": album})
+        self.assertIn(
+            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+            client.posts,
+        )
+
+    def test_already_owned_without_path_backfills(self):
+        client, ctx, album = self._setup(owned=1)
+        cli._process_collection_artist(ctx, "Portishead", {"Dummy": album})
+        self.assertIn(
+            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+            client.posts,
+        )
+        self.assertEqual(ctx.stats.get("albums_path_updated"), 1)
+
+    def test_already_owned_with_matching_path_no_post(self):
+        client, ctx, album = self._setup(
+            owned=1, db_path="Portishead/Dummy (1994)")
+        cli._process_collection_artist(ctx, "Portishead", {"Dummy": album})
+        self.assertEqual(
+            [p for p in client.posts if p[0].endswith("/own")], [])
+
+
 if __name__ == "__main__":
     unittest.main()

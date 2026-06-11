@@ -41,7 +41,7 @@ class CatalogTest(unittest.TestCase):
                 "PROXY_VERIFY_ECHO_URL", "MAX_WORKERS",
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
-                "SEEKR_ART_CACHE",
+                "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
             ]),
         )
 
@@ -58,7 +58,7 @@ class CatalogTest(unittest.TestCase):
             "SEEKR_GENRE_MIN_SHARE", "SEEKR_GENRE_MIN_ALBUMS_FOR_AGG",
             "SEEKR_GENRE_MAX_PER_ARTIST", "MAX_WORKERS",
             "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
-            "SEEKR_ART_CACHE",
+            "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
         ):
             self.assertFalse(settings.get(name).restart_required, name)
 

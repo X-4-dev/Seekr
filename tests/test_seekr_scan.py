@@ -89,6 +89,7 @@ class _FakeClient:
         self._artists = artists
         self._albums = albums_by_id
         self.posts: list[str] = []
+        self.post_payloads: list[tuple[str, dict | None]] = []
         self._post_ok = post_ok
         # Discogs name-search results + the POST /artists response, used by
         # the add-missing-artist path. Default to "no search hits" so tests
@@ -108,6 +109,7 @@ class _FakeClient:
 
     def post(self, path, payload=None):
         self.posts.append(path)
+        self.post_payloads.append((path, payload))
         if path == "/artists":
             self.added_payloads.append(payload)
             if not self._post_ok:
@@ -145,7 +147,11 @@ class RunScanTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
-        self.assertEqual(fake.posts, ["/albums/10/own"])
+        # The own POST carries the album dir relative to the scan root, in
+        # POSIX form regardless of host OS.
+        self.assertEqual(fake.post_payloads, [
+            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+        ])
 
     def test_dry_run_does_not_post(self):
         _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
@@ -157,7 +163,20 @@ class RunScanTest(unittest.TestCase):
             cli._run_scan(self.root, dry_run=True)
         self.assertEqual(fake.posts, [])
 
-    def test_already_owned_skipped(self):
+    def test_already_owned_with_matching_path_skipped(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 1, "path": "Portishead/Dummy (1994)"}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(fake.posts, [])
+
+    def test_already_owned_without_path_backfills(self):
+        # Albums owned before path reporting existed get their location
+        # backfilled by a full re-scan via the same own POST.
         _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
         fake = _FakeClient(
             artists=[{"id": 1, "name": "Portishead"}],
@@ -165,6 +184,18 @@ class RunScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake):
             cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(fake.post_payloads, [
+            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+        ])
+
+    def test_already_owned_backfill_dry_run_does_not_post(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994, "owned": 1}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=True)
         self.assertEqual(fake.posts, [])
 
     def test_artist_not_in_db_skipped_with_no_add(self):
@@ -402,6 +433,24 @@ class IncrementalScanTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             cli._run_scan(self.root, dry_run=False, incremental=True)
         # Retry-on-no-match: the unmatched dir is absent from the saved cache.
+        with self.state_file.open() as f:
+            saved = json.load(f)
+        self.assertEqual(saved["albums"], {})
+
+    def test_failed_path_backfill_retried_next_run(self):
+        import json
+
+        # An already-owned album whose path-update POST fails must stay out
+        # of the signature cache so the next incremental run retries it.
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 1}]},
+            post_ok=False,
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False, incremental=True)
         with self.state_file.open() as f:
             saved = json.load(f)
         self.assertEqual(saved["albums"], {})

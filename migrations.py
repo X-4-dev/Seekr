@@ -363,6 +363,24 @@ def _m006_artist_meta(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 007: album directory path
+#
+# `path` is the album's directory relative to the music root, in POSIX form
+# (e.g. 'Pink Floyd/Animals (1977)'). Written by `seekr scan` and
+# `seekr import-collection` when they match a directory to an album row;
+# read by the web UI's ZIP download endpoints, which join it against the
+# server-side SEEKR_MUSIC_ROOT mount. NULL = location unknown (downloads
+# unavailable for that album). Deliberately preserved across un-own (like
+# `wanted`): a web-UI un-own/re-own can't re-learn the path, and a stale
+# path only ever costs a 404 at download time.
+# ---------------------------------------------------------------------------
+
+
+def _m007_album_path(conn: sqlite3.Connection) -> None:
+    conn.executescript("ALTER TABLE albums ADD COLUMN path TEXT;")
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -378,6 +396,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("004_genres", _m004_genres, False),
     ("005_artists_name_index", _m005_artists_name_index, False),
     ("006_artist_meta", _m006_artist_meta, False),
+    ("007_album_path", _m007_album_path, False),
 ]
 
 

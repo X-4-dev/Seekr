@@ -15,12 +15,15 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [How it works](#how-it-works)
 - [Limitations](#limitations)
 - [Quick start](#quick-start)
+- [Web UI](#web-ui)
 - [Configuration](#configuration)
 - [Tuning workers and rate limits](#tuning-workers-and-rate-limits)
 - [Walkthrough: from artist to wanted list](#walkthrough-from-artist-to-wanted-list)
 - [CLI reference](#cli-reference)
 - [API reference](#api-reference)
 - [Importers](#importers)
+- [Artwork & biographies](#artwork--biographies)
+- [Downloading your albums](#downloading-your-albums)
 - [Troubleshooting](#troubleshooting)
 - [Data & backups](#data--backups)
 - [Project structure](#project-structure)
@@ -49,8 +52,7 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 - **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
 - **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
-- **No UI** — seekr is an API + CLI only. There's no built-in web interface.
-- **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock and `BackgroundTasks`-based scheduler assume one process; do not scale this horizontally.
+- **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock, the module-level job locks (full sync, per-artist sync, add, Last.fm import), and the `BackgroundTasks`-based scheduler all assume one process; do not scale this horizontally.
 
 ---
 
@@ -67,9 +69,27 @@ docker compose up -d
 
 The API is available at `http://localhost:8000`. Interactive docs at `/docs`, ReDoc at `/redoc`, unauthenticated health probe at `/health`.
 
-A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it blank to keep the UI disabled). It covers the library, adding artists, the wanted list, and triggering a full sync. With the music library mounted into the container and `SEEKR_MUSIC_ROOT` set (see [Downloads](#downloading-your-albums)), owned albums — and whole discographies — can be downloaded as ZIPs straight from the artist pages. The library's A–Z rail has a **Genres** tab opening a genre picker subpage; choosing a genre filters the library to it, and the genre tags shown on an artist page link into that same filtered view. (Genres are aggregated per artist with a share rule — see `SEEKR_GENRE_MIN_SHARE` — so a one-off album doesn't add a stray genre, and each artist shows at most `SEEKR_GENRE_MAX_PER_ARTIST` of its most popular genres.) Login is a cookie session; seekr expects to run behind TLS, so for local HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
 
 > **Note:** `docker-compose.yaml` references `.env` via `env_file`. The compose stack will not start without it — even if every variable inside has its default. Create at minimum an empty `.env` (but ideally one with a real `DISCOGS_TOKEN`).
+
+---
+
+## Web UI
+
+seekr ships a server-rendered browser UI (HTMX + Jinja2, no build step) served by the same uvicorn process at `/ui`. It's **opt-in**: set `SEEKR_UI_PASSWORD` to enable it (leave it blank and only the JSON API is exposed). Login establishes a signed-cookie session; that session also authorises JSON API calls, so the UI works whether or not `SEEKR_API_KEY` is set. State-changing actions carry a per-session CSRF token. Cookies are `Secure` by default — for local plain-HTTP testing set `SEEKR_INSECURE_COOKIES=1`.
+
+| Page | Path | What it does |
+|---|---|---|
+| **Library** | `/ui` | Paged, A–Z jump-rail listing of monitored artists with images. Infinite-scroll (HTMX), search box, and a **Genres** tab that opens a genre picker; picking a genre filters the library to it. |
+| **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort/owned-filter controls. Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. |
+| **Add** | `/ui/add` | Discogs artist search → add + initial sync (runs in the background with a live status panel). |
+| **Last.fm** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). |
+| **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. |
+| **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
+| **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
+
+Long-running actions (add, per-artist sync, full sync, Last.fm import) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
 
 ---
 
@@ -77,17 +97,22 @@ A browser **web UI** lives at `/ui` once you set `SEEKR_UI_PASSWORD` (leave it b
 
 All configuration is via environment variables. Copy `env.example` to `.env` to get started.
 
-Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Genre knobs and `MAX_WORKERS` apply immediately; settings baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts) are flagged "applies after restart", and the page offers a restart button. Sensitive values — tokens, keys, passwords, secrets, and `PROXY_URL` — remain env-only and are never editable from the browser.
+Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Keys resolved at query time apply immediately — the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), and `SEEKR_MUSIC_ROOT`. Settings baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts) are flagged "applies after restart", and the page offers a restart button. Sensitive values — tokens, keys, passwords, secrets, and `PROXY_URL` — remain env-only and are never editable from the browser.
 
 | Variable | Required | Description |
 |---|---|---|
 | `DISCOGS_TOKEN` | Yes | [Discogs personal access token](https://www.discogs.com/settings/developers) |
 | `MB_TOKEN` | No | MusicBrainz token — unauthenticated requests work but are more aggressively rate-limited |
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
+| `LASTFM_API_KEY` | No | Last.fm API key for the tag importer. seekr ships a bundled public key, so the importer works with no setup; set your own to use a private key's rate budget. |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
 | `SEEKR_GENRE_MIN_SHARE` | No | Minimum fraction (0–1) of an artist's genre-tagged albums a genre must appear on to count as that artist's genre — drives the displayed tags, the genre filter, and the genres-page counts alike. Raise toward `0.5` for core-only genres. Derived at query time, so changes apply on the next page load. Default: `0.30`. |
 | `SEEKR_GENRE_MIN_ALBUMS_FOR_AGG` | No | Small-catalog fallback: artists with this many or fewer genre-tagged albums keep all their genres (too little to aggregate). Default: `2`. |
 | `SEEKR_GENRE_MAX_PER_ARTIST` | No | Hard cap on genres shown per artist — of those clearing the share rule, only the top N by popularity (album count) are kept. Default: `5`. |
+| `SEEKR_BIO_SOURCE` | No | Where artist biographies come from: `discogs` (default — the profile rides along free with the image fetch), `lastfm` (wiki text, reads better, one extra call per artist, CC-BY-SA with attribution), or `off`. Applies live. |
+| `SEEKR_META_REFRESH_DAYS` | No | How often (days) sync re-fetches an artist's images and bio. Higher values spare the rate budget. Default: `30`. Applies live. |
+| `SEEKR_ART_CACHE` | No | When on (default), sync downloads every artist image and album cover into a persistent local cache and the UI serves them from disk forever after, so artwork survives dead source URLs. Set to `0` to serve redirects to source CDNs instead. Applies live. |
+| `SEEKR_ART_CACHE_DIR` | No | Directory the image cache lives in. Default: `art-cache/` next to the SQLite DB (inside the Docker `/data` volume). Budget very roughly ~30 KB per image. |
 | `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. |
 | `SEEKR_UI_PASSWORD` | No | Login password for the browser UI at `/ui`. If set, enables the web UI (cookie-session login); leave blank to keep it disabled. The JSON API is unaffected. seekr is meant to run behind TLS — session cookies are `Secure` by default. |
 | `SEEKR_INSECURE_COOKIES` | No | Set to `1` to drop the `Secure` flag on the UI session cookie, so logins work over plain `http://localhost`. **Local testing only** — never set this on a network-exposed deployment. |
@@ -102,6 +127,7 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
+| `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
 
 Data is persisted to `./data/` via a Docker volume.
 
@@ -449,6 +475,21 @@ curl http://localhost:8000/sources/deezer/artists/123456
 # All three return: {"id": ..., "name": ...} on hit, 404 on miss, 502 on transient error.
 ```
 
+### Source-direct release/album lookup
+
+These proxy a source's "get release/album by ID" call so the collection importer can translate album-level IDs read from file tags into the canonical IDs seekr stores. 404 means "no such release/album on this source"; transient failures surface as 502 so the importer retries rather than misclassifying.
+
+```bash
+# MB release UUID -> {id, title, release_group_id}
+curl http://localhost:8000/sources/musicbrainz/releases/<uuid>
+
+# Discogs release id -> {id, title, master_id}  (master_id null for standalone releases)
+curl http://localhost:8000/sources/discogs/releases/123456
+
+# Deezer album id -> {id, title}
+curl http://localhost:8000/sources/deezer/albums/123456
+```
+
 ### Albums
 
 ```bash
@@ -458,8 +499,14 @@ curl http://localhost:8000/artists/42/albums
 # List monitored albums not yet owned (with track listings)
 curl http://localhost:8000/artists/42/missing
 
-# Mark an album as owned
+# Mark an album as owned. The optional JSON body records the album's
+# directory relative to the music root (the scan sends this; it powers the
+# web UI's ZIP downloads). On an already-owned album the call just updates
+# the stored path.
 curl -X POST http://localhost:8000/albums/100/own
+curl -X POST http://localhost:8000/albums/100/own \
+  -H "Content-Type: application/json" \
+  -d '{"path": "Portishead/Dummy (1994)"}'
 
 # Replace an album's genres (the importers call this with the genres read
 # from the album's file tags; sent independently of ownership so a re-tag
@@ -516,6 +563,23 @@ curl -X POST "http://localhost:8000/artists/42/sync?tracks=all"
 
 Only one full sync runs at a time; subsequent `POST /sync` calls return `{"status": "sync_already_running"}` until the in-flight job finishes.
 
+```bash
+# Whether a full sync is currently running (the web UI's sync panel polls this)
+curl http://localhost:8000/sync/status
+# => {"running": true|false}
+```
+
+### Last.fm tag import
+
+```bash
+# Add the top `count` artists of a Last.fm tag (synchronous; each added artist
+# gets a full initial sync, so a large count can take minutes). See the
+# Importers section for the full behaviour and the CLI equivalent.
+curl -X POST http://localhost:8000/import/lastfm-tag \
+  -H "Content-Type: application/json" \
+  -d '{"tag": "shoegaze", "count": 50, "monitor_mode": "all", "resync_existing": false}'
+```
+
 ---
 
 ## Importers
@@ -537,11 +601,11 @@ seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|al
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan, using a per-music-root signature cache |
 
-Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
+Both importers also report each matched album's directory (relative to the scan root) to the server, which powers the web UI's [ZIP downloads](#downloading-your-albums); a full scan over an already-owned library backfills these locations. Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server, so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
 
 **Incremental scans.** `--incremental` skips album folders whose audio hasn't changed since the last successful scan, so re-running over a large mostly-static library avoids the `/artists/{id}/albums` GET and the `own`/`genres` POSTs for unchanged folders. Each folder is keyed by a cheap signature — the audio file count, total size, and newest mtime — so re-tagging (which moves a file's mtime/size) or adding/removing tracks reprocesses just that folder; a folder with no matching album row is never cached, so a later run retries it. A plain `seekr scan` (no flag) also rebuilds the cache, so it doubles as the way to seed or refresh the baseline. The cache lives at `$XDG_CACHE_HOME/seekr/scan-state-<hash>.json` (or `~/.cache/seekr/...`), keyed by the absolute music-root path.
 
-> **Caveat:** `--incremental` only reacts to *filesystem* changes. It will **not** repair DB-side drift — e.g. albums un-marked owned by a database reimport — because the files on disk are untouched. After any DB rebuild, run a full scan (omit `--incremental`) once to reconverge, then resume incremental runs.
+> **Caveat:** `--incremental` only reacts to *filesystem* changes. It will **not** repair DB-side drift — e.g. albums un-marked owned by a database reimport — because the files on disk are untouched. For the same reason it won't backfill [download locations](#downloading-your-albums) for albums owned before the server learned paths: unchanged folders are skipped before that check runs. After any DB rebuild, or after enabling ZIP downloads on an existing library, run a full scan (omit `--incremental`) once to reconverge, then resume incremental runs.
 
 `seekr scan` is implemented inline in the `seekr` CLI itself; it has no separate Python module.
 
@@ -632,6 +696,54 @@ Every matched artist gets a full initial sync, so a large `--count` can take sev
 
 ---
 
+## Artwork & biographies
+
+The web UI shows an image for each artist (a hero shot on the detail page, a small thumb in the library) and a cover for each album, plus a biography on the artist page. This metadata is gathered during sync and is entirely presentation-only — a failure here never blocks or fails a discography sync.
+
+**Where it comes from.** Sync fetches each artist's images from Deezer first (the best free artist-image source), falling back to Discogs to fill gaps. Biographies come from whichever source `SEEKR_BIO_SOURCE` selects: `discogs` (default — the profile text rides along free with the image call), `lastfm` (wiki text, one extra call per artist, CC-BY-SA), or `off`. Album covers use the merged source thumb, falling back to the [Cover Art Archive](https://coverartarchive.org/)'s deterministic front-cover URL for MusicBrainz-only albums.
+
+**Refresh cadence.** A per-artist `meta_synced_at` stamp gates re-fetching: images/bio are refreshed only when that stamp is older than `SEEKR_META_REFRESH_DAYS` (default 30), so metadata doesn't tax every sync. Switching `SEEKR_BIO_SOURCE` re-fetches just the bio on the next sync without waiting out the window. Bios are stored in the database (the `artists.profile` column) alongside the source they came from (`bio_source`), so they ride along with a DB backup.
+
+**The image cache.** With `SEEKR_ART_CACHE` on (the default), sync downloads every image once into a persistent disk cache (`art_cache.py`) and the UI serves it from a local file forever after — so the UI never depends on a third-party CDN URL staying alive, and browsing never leaks page views to source CDNs. The cache lives at `SEEKR_ART_CACHE_DIR` (default `art-cache/` next to the DB, inside the Docker `/data` volume); failed/absent images are negative-marked and retried after 30 days. The UI's `<img>` tags always point at seekr's own art routes (`/ui/art/artist/{id}/{kind}`, `/ui/art/album/{id}`), which resolve the URL from the DB row server-side — no caller-supplied URL is ever fetched (no SSRF surface). With the cache off, those routes redirect to the source URL instead, so the templates don't change.
+
+---
+
+## Downloading your albums
+
+Owned albums can be downloaded from the web UI as ZIP archives — a single album from its row (`download`), or every owned album of an artist from the **Download ZIP** button on the artist page. Archives are built on the fly and stream immediately: entries are stored uncompressed (audio is already compressed), nothing is staged on disk, and a discography ZIP is laid out as `Artist/Album (Year)/track…`. Because the size isn't known up front, browsers show indeterminate progress and interrupted downloads can't resume. Downloads are a **web-UI-only** feature — there's no JSON API equivalent.
+
+This is the one feature that needs the server to touch your actual music files, so it takes a little more setup than the rest of seekr. Three pieces, all optional until you want it:
+
+### 1. Mount the music library into the container (read-only)
+
+By default the container has no access to your music — it only stores metadata. Give it a read-only view of the library by uncommenting the second volume in `docker-compose.yaml` and pointing it at your host path:
+
+```yaml
+    volumes:
+      - ./data:/data
+      - /srv/music:/music:ro      # host path : container path : read-only
+```
+
+The mapping is `HOST_PATH:CONTAINER_PATH:ro`. The host side (`/srv/music`) is wherever your library actually lives on the machine running Docker; the container side (`/music`) is the path the server sees. `:ro` makes the mount read-only — seekr only ever reads, never writes, so there's no reason to grant write access. Editing a volume requires recreating the container (`docker compose up -d`), so this step is not live.
+
+### 2. Set `SEEKR_MUSIC_ROOT`
+
+Set `SEEKR_MUSIC_ROOT` to the **container-side** mount path — `/music` for the example above — in `.env` (or on the Settings page, where it applies live without a restart). Blank (the default) disables downloads and hides every download link.
+
+> **The same variable means two different paths.** The *server* reads `SEEKR_MUSIC_ROOT` as the path it sees — the container mount, `/music`. The host-side `seekr scan` CLI reads the *same variable name* as **its** default scan root — the host path, `/srv/music`. That's deliberate: each process reads it as "where the music is, from my point of view." What matters is that **both point at the root of the same tree**, because `seekr scan` reports each album's directory *relative to its scan root* and the server later joins that relative path onto its own root. With the example above: the CLI scans `/srv/music` and reports `Pink Floyd/Animals (1977)`; the server joins it onto `/music` → `/music/Pink Floyd/Animals (1977)`, which is the same files. (If the CLI runs inside the container, just use `/music` on both sides. Either way, scan the *root* of the library, not a subfolder, or the relative paths won't line up.)
+
+### 3. Run `seekr scan`
+
+The scan reports each matched album's directory along with marking it owned, and the server stores it (in `albums.path`). Only albums that are both **owned** and **located** get a download link.
+
+Albums owned by **earlier** scans (before this feature, or before the path was learned) need **one full, non-`--incremental` re-scan** to backfill their locations — the incremental signature cache skips unchanged folders *before* the path-backfill check runs, so an incremental scan won't repair them. Manual owns (`seekr own`, the web UI's *own* button) carry no location and stay non-downloadable until the next scan finds them on disk.
+
+### Behaviour at download time
+
+An album whose folder has since moved or vanished returns 404 — re-scan to fix. A discography ZIP silently skips any vanished folders and includes the rest, 404ing only when nothing at all is downloadable. The ZIP builder skips symlinks and re-validates that every path stays under the music root, so a tampered DB row or planted link can't pull in files from outside the library.
+
+---
+
 ## Troubleshooting
 
 **`docker compose up` fails with "env file not found"**
@@ -655,11 +767,17 @@ Every request except `/health` and the docs paths needs `X-API-Key: <value>`. Do
 **Albums showing up twice for the same release**
 The deduplicator matches by normalised title. Significantly different editions ("Dummy" vs "Dummy: Deluxe Edition" with parenthetical suffixes) will be treated as different albums. There's no built-in merge — manual cleanup in the DB is required.
 
+**No download links appear in the web UI**
+Download links only show for albums that are both **owned** and **located**. Check, in order: (1) `SEEKR_MUSIC_ROOT` is set to the container-side mount path (e.g. `/music`) — if it's blank, every link is hidden; (2) the `/music` volume is actually mounted (`docker exec seekr ls /music` should list your library — recreate the container with `docker compose up -d` after editing the volume); (3) you've run a full, non-`--incremental` `seekr scan` since enabling the feature, so the server has learned each album's path. Manual owns carry no path until a scan finds them on disk.
+
+**A download returns 404**
+The album's folder has moved or vanished since the last scan (or `SEEKR_MUSIC_ROOT` and the `seekr scan` root point at different trees, so the stored relative path doesn't resolve under the server's root). Re-scan from the library root to refresh the stored paths, and confirm both the server's `SEEKR_MUSIC_ROOT` and the CLI's scan root point at the same tree — see [Downloading your albums](#downloading-your-albums).
+
 ---
 
 ## Data & backups
 
-The entire application state lives in a single SQLite file.
+The authoritative application state lives in a single SQLite file — including artist biographies and any UI-saved setting overrides. The only thing kept outside it is the artwork image cache (`art-cache/`, alongside the DB in the `/data` volume): worth backing up to avoid re-downloading, but fully regenerable, since a later sync re-fetches any missing image.
 
 | Mode | DB location |
 |---|---|
@@ -679,17 +797,24 @@ There's no separate config to back up — settings live in environment variables
 
 ```
 .
-├── main.py               # FastAPI app: routes, auth middleware, lifespan
-├── sync.py               # Per-artist + bulk sync orchestration, source registry
+├── main.py               # FastAPI app: JSON API routes, auth middleware, lifespan
+├── web.py                # Server-rendered web UI (HTMX + Jinja2): /ui, downloads, art, settings
+├── webauth.py            # Pure request-gating decision (session vs API key); unit-tested
+├── settings.py           # Config catalog: env→DB-override resolution, validation, UI editability
+├── sync.py               # Per-artist + bulk sync orchestration, source registry, meta fetch
 ├── db.py                 # SQLite data access layer (writes serialised via lock)
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
+├── art_cache.py          # Persistent on-disk image cache (artist/album artwork)
+├── zipstream.py          # Streaming ZIP builder for the album downloads
+├── templates/            # Jinja2 templates for the web UI (pages + HTMX partials)
+├── static/               # CSS + bundled htmx.min.js (no build step)
 ├── sources/              # Source clients
 │   ├── __init__.py       #   BaseClient + LanePool + RateLimiter + RemoteAlbum/RemoteTrack
-│   ├── discogs.py        #   Discogs client
+│   ├── discogs.py        #   Discogs client (releases, masters, artist meta/bio)
 │   ├── musicbrainz.py    #   MusicBrainz client
-│   ├── deezer.py         #   Deezer client
-│   └── lastfm.py         #   Last.fm client (tag → top artists; discovery only)
+│   ├── deezer.py         #   Deezer client (releases + artist images)
+│   └── lastfm.py         #   Last.fm client (tag → top artists; artist bios)
 │
 ├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
 │   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)
@@ -709,7 +834,8 @@ There's no separate config to back up — settings live in environment variables
 ├── build_seekr.sh        # Build & push to a private registry
 ├── env.example           # Annotated env-var template
 ├── requirements.txt      # Server runtime dependencies
-└── requirements-cli.txt  # Minimal deps for the `seekr` CLI on a host machine
+├── requirements-cli.txt  # Minimal deps for the `seekr` CLI on a host machine
+└── requirements-dev.txt  # Test-only deps (httpx for TestClient, coverage) on top of runtime
 ```
 
 > **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer` regardless.
@@ -751,25 +877,29 @@ The server is a single uvicorn worker. Background work (full syncs) runs via Fas
 
 ### Data flow: `POST /artists`
 
+Both `main.add_artist` (the JSON API) and `web.add_artist` (the UI) delegate to one shared pipeline, `sync.add_and_sync_artist`, so dedup/resolve/add/initial-sync behave identically regardless of entry point. (`main` translates its result into the API's 409 contract; `web` parks it in a status panel.)
+
 ```
 HTTP request
     │ {source, source_artist_id, name, [discogs_id], [mb_id], [deezer_id], monitor_mode}
     ▼
-main.add_artist
-    ├─► db.find_artist_by_any_cross_ref       (idempotency check; 409 if already present)
+sync.add_and_sync_artist
+    ├─► db.find_artist_by_any_cross_ref       (idempotency check; "exists" → 409 on the API)
     ├─► sources.musicbrainz.resolve_artist    (name → MB ID — only if mb_id not supplied)
     ├─► sources.deezer.resolve_artist         (name → Deezer ID — only if deezer_id not supplied)
     ├─► db.add_artist                         (returns new local id)
     └─► sync.sync_artist(artist_id)
             ├─► _collect_discogs     ─┐ (only if discogs_id present)
             ├─► _collect_musicbrainz ─┼─► merge by normalised title
-            ├─► _collect_deezer       ┘   (source_priority wins)
+            ├─► _collect_deezer       ┘   (source_priority wins; MB wins release_type)
             ├─► db.upsert_albums
-            └─► _fetch_tracks_for_artist (only if monitored & unowned)
-                    └─► tries each source in priority order
+            ├─► _fetch_tracks_for_artist  (only monitored & unowned, by track_scope)
+            │       └─► tries each source in priority order
+            ├─► _fetch_artist_meta        (images + bio, gated by SEEKR_META_REFRESH_DAYS)
+            └─► _warm_art_for_artist      (download artwork into the disk cache; if SEEKR_ART_CACHE)
 ```
 
-If the sync raises, `add_artist` calls `db.remove_artist(artist_id)` to roll back the row — no half-added artists.
+If the sync raises, `add_and_sync_artist` calls `db.remove_artist(artist_id)` to roll back the row — no half-added artists.
 
 Each source's `_collect_*` step is guarded by whether the corresponding cross-reference ID is present on the artist row. An artist anchored on MusicBrainz with no Discogs or Deezer IDs will only sync from MusicBrainz; that's the expected behaviour for artists who don't exist on all three services.
 
@@ -807,6 +937,9 @@ Currently shipped migrations:
 | 002 | `unique_cross_refs` | Replaces the non-unique partial indexes on `artists.discogs_id` / `mb_id` / `deezer_id` with **UNIQUE** partial indexes. The non-unique form left it possible for two `artists` rows to point at the same external artist if two `POST /artists` requests raced past the application-level pre-check before either insert landed — common during collection imports, where collaborations cause the same contributing artist to be resolved from multiple albums in parallel. The unique form forces the second insert to fail hard at the DB layer; `db.add_artist` catches the `IntegrityError`, looks up the existing row by any cross-ref, and returns its `id` — so the caller's "ensure this artist is monitored" intent is satisfied either way. |
 | 003 | `settings` | Adds the generic key/value `settings` table backing runtime state that isn't artist/album data. |
 | 004 | `genres` | Adds `genres` (one row per distinct genre, deduped on a normalized key) and the `album_genres` junction. Genres are album-level, read from the user's file tags by the importers; an artist's genres are aggregated from its albums at query time using a share rule (a genre must appear on a configurable fraction of the artist's tagged albums — see `SEEKR_GENRE_MIN_SHARE`) capped to the top N most popular (`SEEKR_GENRE_MAX_PER_ARTIST`), so a one-off album doesn't pollute the set and a sprawling tag list stays tidy. There is no stored `artist_genres` table, so tuning the rule needs no re-scan or rebuild. Both junction sides cascade on delete. |
+| 005 | `artists_name_index` | Adds an index on `artists(name COLLATE NOCASE)`. The library view, its COUNT, and the bulk-sync path all order by name; this makes the common unfiltered listing index-ordered instead of a full-table sort per request. |
+| 006 | `artist_meta` | Adds the artwork/bio columns: `image` (full-size hero image URL; `thumb` keeps the small one), `bio_source` (which source `profile` came from), and `meta_synced_at` (when images/bio were last refreshed — gates re-fetching against `SEEKR_META_REFRESH_DAYS`). `profile`/`thumb` have existed since m001 and are now populated by the sync meta fetch. See [Artwork & biographies](#artwork--biographies). |
+| 007 | `album_path` | Adds `albums.path` — the album's directory relative to the music root (POSIX form), written by `seekr scan` / `import-collection` and read by the web UI's ZIP download routes. NULL = location unknown. Preserved across un-own (like `wanted`). See [Downloading your albums](#downloading-your-albums). |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 
@@ -838,17 +971,19 @@ pip install -r requirements-cli.txt
 
 `requests` alone is enough for the everyday commands (`add`, `sync`, `want`, `scan`, etc.); `mutagen` and `tqdm` are lazy-imported the first time `seekr import-collection` runs, and the CLI prints a clear `pip install` hint if they're missing.
 
-### Running the smoke tests
+### Running the tests
 
-The project ships a small stdlib `unittest` suite covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, and the CLI's inline helpers (tag-ID classification, summary rendering). It is not a comprehensive functional test suite — it's a safety net against silent regressions in the bits of code that touch user data.
+The project ships a `unittest` suite (under `tests/`) covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, the settings catalog and migrations, each source client, the art cache and ZIP streamer, the CLI's inline helpers (tag-ID classification, summary rendering), and the JSON API + web UI routes (exercised through the real ASGI stack with Starlette's `TestClient`). It's a regression safety net, not exhaustive end-to-end coverage.
+
+The route tests need `httpx` (which backs `TestClient`), so install the dev requirements rather than just the runtime ones:
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt   # Linux/macOS: .venv/bin/python
+.venv/Scripts/python -m pip install -r requirements-dev.txt   # Linux/macOS: .venv/bin/python
 .venv/Scripts/python -m unittest discover -v
 ```
 
-Runs in ~3 seconds, no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
+Runs in a few seconds, no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
 
 The same suite runs in CI on every push and pull request to `main` via `.github/workflows/test.yml`. The workflow file lives under `.github/workflows/` because that path is recognised by both GitHub Actions and Gitea/Forgejo Actions, so the same file works on either host.
 

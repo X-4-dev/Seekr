@@ -321,16 +321,20 @@ button.danger {
   color: #2a0f08;
 }
 
-/* Quiet text button (nav sign-out + table row actions) */
-button.link {
+/* Quiet text button (nav sign-out + table row actions). The anchor variant
+   covers row actions that are real links (album download). */
+button.link,
+.actions a.link {
   background: none;
   box-shadow: none;
   color: var(--muted);
   padding: 0;
   font-weight: 600;
   transform: none;
+  text-decoration: none;
 }
-button.link:hover { color: var(--gold-2); filter: none; transform: none; }
+button.link:hover,
+.actions a.link:hover { color: var(--gold-2); filter: none; transform: none; }
 .logout { margin: 0; }
 
 /* ---------- Inputs ---------- */

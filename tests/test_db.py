@@ -335,6 +335,35 @@ class OwnershipAndMonitorTest(_DBFixture):
     def test_set_monitor_mode_missing_artist_returns_false(self):
         self.assertFalse(self.db.set_monitor_mode(999_999, "none"))
 
+    def test_set_owned_with_path_stores_it(self):
+        self.db.set_owned(self.first_id, True, path="Test/First (2000)")
+        self.assertEqual(self.db.get_album(self.first_id)["path"],
+                         "Test/First (2000)")
+
+    def test_set_owned_without_path_preserves_existing(self):
+        self.db.set_owned(self.first_id, True, path="Test/First (2000)")
+        self.db.set_owned(self.first_id, False)
+        # Re-own from the web UI (no filesystem context) — path survives.
+        self.db.set_owned(self.first_id, True)
+        self.assertEqual(self.db.get_album(self.first_id)["path"],
+                         "Test/First (2000)")
+
+    def test_unown_preserves_path(self):
+        self.db.set_owned(self.first_id, True, path="Test/First (2000)")
+        self.db.set_owned(self.first_id, False)
+        self.assertEqual(self.db.get_album(self.first_id)["path"],
+                         "Test/First (2000)")
+
+    def test_set_album_path_updates(self):
+        self.db.set_owned(self.first_id, True, path="Old/First")
+        self.db.set_album_path(self.first_id, "New/First (2000)")
+        self.assertEqual(self.db.get_album(self.first_id)["path"],
+                         "New/First (2000)")
+
+    def test_albums_have_path_column(self):
+        # m007: fresh DBs must expose the scan-reported path column.
+        self.assertIsNone(self.db.get_album(self.first_id)["path"])
+
 
 class TrackCandidatesTest(_DBFixture):
     """get_track_candidates selects the album set a track fetch should

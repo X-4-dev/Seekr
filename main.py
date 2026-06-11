@@ -217,6 +217,33 @@ class AlbumGenresRequest(BaseModel):
     genres: list[str]
 
 
+class AlbumOwnRequest(BaseModel):
+    """Optional body for POST /albums/{id}/own. `path` is the album's
+    directory relative to the music root, POSIX separators (e.g.
+    'Pink Floyd/Animals (1977)'), as matched by `seekr scan` /
+    `import-collection`. Old clients POST with no body; that stays valid."""
+    path: Optional[str] = None
+
+
+_PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")
+
+
+def _validate_album_path(path: str) -> str:
+    """Validate a scan-reported album path before it's persisted. This is
+    the real traversal defense — the download endpoints re-check containment
+    under the music root, but nothing hostile should reach the DB at all."""
+    path = path.strip()
+    if (
+        not path
+        or path.startswith("/")
+        or _PATH_BAD_RE.search(path)
+        or re.match(r"^[A-Za-z]:", path)
+        or ".." in path.split("/")
+    ):
+        raise HTTPException(422, "invalid album path")
+    return path.rstrip("/")
+
+
 # ---------------------------------------------------------------------------
 # Lifespan
 # ---------------------------------------------------------------------------
@@ -759,13 +786,18 @@ def artist_albums(artist_id: int):
 
 
 @app.post("/albums/{album_id}/own")
-def mark_owned(album_id: int):
+def mark_owned(album_id: int, body: Optional[AlbumOwnRequest] = None):
     album = db.get_album(album_id)
     if not album:
         raise HTTPException(404, "Album not found")
+    path = _validate_album_path(body.path) if body and body.path else None
     if album["owned"]:
+        # The scan's already-owned branch re-POSTs only to report a new or
+        # backfilled location; keep the status old clients expect.
+        if path and path != album["path"]:
+            db.set_album_path(album_id, path)
         return {"status": "already_owned"}
-    db.set_owned(album_id, True)
+    db.set_owned(album_id, True, path=path)
     return {"status": "ok"}
 
 
