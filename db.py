@@ -58,16 +58,41 @@ _write_lock = threading.Lock()
 # The three knobs are resolved at query time (DB override from the settings
 # page -> environment -> default) by Database._genre_formula_params, so a UI
 # edit takes effect on the next page load with no restart.
+#
+# The derived (artist_id, genre_id) relation is *materialized* into the
+# artist_genres table (m010) rather than recomputed inline: the genre filter's
+# predicate can't be pushed below the window function in the SQL below, so
+# computing it per query meant full passes over album_genres on every
+# genre-filtered library request. Reads (filter, tag hydration, counts) hit
+# the table; writes keep it current:
+#   - set_album_genres re-derives just its album's artist (one album's tags
+#     only ever move that artist's rows) via the artist-scoped variant of
+#     the aggregation SQL, so the refresh only reads that artist's albums;
+#   - remove_artist is handled by the FK cascade (the aggregation is
+#     per-artist, so no other artist's rows depend on the removed one);
+#   - a settings write or a fresh process marks the whole table stale, and
+#     the next read rebuilds it (_ensure_artist_genres).
 
 # Derived (artist_id, genre_id) relation: the pairs that pass the rule above.
 # `hits` = how many of the artist's albums carry the genre; `total` = how many
 # of the artist's albums carry *any* genre (its tagged-album base). Genres that
 # clear the share rule are ranked by popularity (`hits` desc, name as a stable
-# tiebreak) and capped to the top SEEKR_GENRE_MAX_PER_ARTIST per artist. Three
-# bound params, in placeholder order: min-albums-for-agg, min-share,
-# max-per-artist (see _genre_formula_params). album_genres only has rows for
-# owned/scanned albums, so this aggregates over a small slice of the catalog.
-_ARTIST_GENRE_PAIRS_SQL = """
+# tiebreak) and capped to the top SEEKR_GENRE_MAX_PER_ARTIST per artist.
+# album_genres only has rows for owned/scanned albums, so this aggregates over
+# a small slice of the catalog. Only the artist_genres maintenance paths run
+# this SQL; queries read the materialized table.
+#
+# Two variants from one template. The whole-catalog form (empty scope, three
+# bound params in placeholder order: min-albums-for-agg, min-share,
+# max-per-artist — see _genre_formula_params) backs the full rebuild. The
+# per-artist form scopes *both* inner GROUP BYs to one artist (two extra
+# leading params, the artist id twice) and backs set_album_genres's targeted
+# refresh: scoping only the outer query isn't enough, because SQLite pushes
+# such a predicate into the hits subquery but still materializes the totals
+# subquery over every album — O(catalog) per scanned album. The aggregation
+# is per-artist, so the scoped form returns exactly the unscoped form's rows
+# for that artist.
+_ARTIST_GENRE_PAIRS_TEMPLATE = """
     SELECT artist_id, genre_id
     FROM (
         SELECT c.artist_id AS artist_id, c.genre_id AS genre_id,
@@ -80,6 +105,7 @@ _ARTIST_GENRE_PAIRS_SQL = """
                    COUNT(DISTINCT ag.album_id) AS hits
             FROM album_genres ag
             JOIN albums al ON al.id = ag.album_id
+            {scope}
             GROUP BY al.artist_id, ag.genre_id
         ) c
         JOIN (
@@ -87,6 +113,7 @@ _ARTIST_GENRE_PAIRS_SQL = """
                    COUNT(DISTINCT ag.album_id) AS total
             FROM album_genres ag
             JOIN albums al ON al.id = ag.album_id
+            {scope}
             GROUP BY al.artist_id
         ) t ON t.artist_id = c.artist_id
         JOIN genres g ON g.id = c.genre_id
@@ -95,12 +122,18 @@ _ARTIST_GENRE_PAIRS_SQL = """
     WHERE rank <= ?
 """
 
+_ARTIST_GENRE_PAIRS_SQL = _ARTIST_GENRE_PAIRS_TEMPLATE.format(scope="")
+_ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL = _ARTIST_GENRE_PAIRS_TEMPLATE.format(
+    scope="WHERE al.artist_id = ?"
+)
+
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
-    """SQLite-callable accent/ligature/case folding for name search.
+    """Accent/ligature/case folding for artist-name storage and search.
 
-    Delegates to :func:`matching.normalize_title` so the library search folds
-    text the same way album matching does. NULL passes through unchanged."""
+    Delegates to :func:`matching.normalize_title` so the persisted
+    ``artists.normalized_name`` column and the search needles bound against
+    it fold text the same way album matching does. None passes through."""
     if value is None:
         return None
     return normalize_title(value)
@@ -132,6 +165,22 @@ class Database:
         # delete_setting invalidate it (and _genre_cache, whose contents
         # depend on these params) so a UI edit applies on the next query.
         self._genre_params_cache: Optional[list] = None
+        # Cached collection_stats() result (same pattern as _genre_cache).
+        # Its two numbers only change when album rows appear/disappear or
+        # flip owned: upsert_albums, set_owned, and remove_artist (cascade)
+        # invalidate it; no other writer touches the counted columns.
+        self._stats_cache: Optional[dict] = None
+        # Staleness tracking for the materialized artist_genres table (see
+        # the aggregation comment above). A generation counter rather than a
+        # bool so an invalidation can't be lost to a racing rebuild: writers
+        # bump _artist_genres_gen, _ensure_artist_genres records the
+        # generation it rebuilt to, and any bump that lands mid-rebuild
+        # leaves the two unequal so the next read rebuilds again. Starts
+        # unequal: the table is rebuilt on first use each process lifetime,
+        # which also repairs drift from anything that wrote album_genres
+        # while this process wasn't running.
+        self._artist_genres_gen = 0
+        self._artist_genres_built = -1
 
     # ------------------------------------------------------------------
     # Connection helpers
@@ -146,14 +195,6 @@ class Database:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
-        # Expose the canonical accent/ligature/case folding used everywhere
-        # else for matching as a SQL function, so the library name search can
-        # match across accents ("Sinead" -> "Sinéad", "Trentemoller" ->
-        # "Trentemøller"). deterministic=True lets SQLite reuse the result and
-        # use it in indexed/optimised contexts.
-        conn.create_function(
-            "seekr_normalize", 1, _normalize_search, deterministic=True
-        )
         self._tls.conn = conn
         return conn
 
@@ -189,6 +230,33 @@ class Database:
         ]
         self._genre_params_cache = params
         return list(params)
+
+    def _ensure_artist_genres(self) -> None:
+        """Rebuild the materialized artist_genres table if a full rebuild is
+        pending (first use this process, or the formula knobs changed).
+
+        Every reader of artist_genres calls this first; it's a no-op integer
+        compare when the table is current. The per-artist refresh in
+        set_album_genres keeps the table correct between rebuilds, so this
+        only fires on the rare whole-relation invalidations."""
+        gen = self._artist_genres_gen
+        if self._artist_genres_built == gen:
+            return
+        with self._tx() as conn:
+            # Re-read under the write lock: another thread may have rebuilt
+            # while we waited on it.
+            gen = self._artist_genres_gen
+            if self._artist_genres_built == gen:
+                return
+            conn.execute("DELETE FROM artist_genres")
+            conn.execute(
+                f"""
+                INSERT INTO artist_genres (artist_id, genre_id)
+                SELECT artist_id, genre_id FROM ({_ARTIST_GENRE_PAIRS_SQL})
+                """,
+                self._genre_formula_params(),
+            )
+        self._artist_genres_built = gen
 
     def ping(self) -> None:
         """Cheap reachability probe for health checks. Raises on failure."""
@@ -264,12 +332,13 @@ class Database:
                 cur = conn.execute(
                     """
                     INSERT INTO artists
-                        (source, source_artist_id, name, profile, thumb,
-                         discogs_id, mb_id, deezer_id,
+                        (source, source_artist_id, name, normalized_name,
+                         profile, thumb, discogs_id, mb_id, deezer_id,
                          monitor_mode, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (source, source_artist_id, name, profile, thumb,
+                    (source, source_artist_id, name,
+                     _normalize_search(name) or "", profile, thumb,
                      discogs_id, mb_id, deezer_id,
                      monitor_mode, _now()),
                 )
@@ -355,21 +424,23 @@ class Database:
         """Build the shared WHERE clause + params for the artist list and its
         COUNT. Filters compose with AND:
 
-          - ``q``: accent-insensitive substring match on ``name``. Both the
-            query and the stored name are folded through
-            :func:`matching.normalize_title` (NFKD accent stripping, ligature
-            folding, case folding) so "Sinead" matches "Sinéad" and
+          - ``q``: accent-insensitive substring match on ``name``. The query
+            is folded through :func:`matching.normalize_title` (NFKD accent
+            stripping, ligature folding, case folding) and matched against
+            the persisted ``normalized_name`` column (same folding, written
+            at insert / backfilled by m011) so "Sinead" matches "Sinéad" and
             "Trentemoller" matches "Trentemøller". A query that folds to
             nothing (e.g. punctuation only) drops the filter.
-          - ``letter``: first-letter bucket for the A–Z jump rail. The name is
-            accent-folded first (see ``q``), so 'A'–'Z' match the base-letter
-            prefix ("Ágætis"->A, "Björk"->B) and '#' buckets everything whose
-            folded form does *not* start with a Latin letter (digits, symbols,
-            non-Latin scripts).
+          - ``letter``: first-letter bucket for the A–Z jump rail. Matches
+            the base-letter prefix of ``normalized_name`` ("Ágætis"->A,
+            "Björk"->B); '#' buckets everything whose folded form does *not*
+            start with a Latin letter (digits, symbols, non-Latin scripts).
           - ``genre_ids``: keep only artists for whom ANY of these genres is an
             aggregated genre (OR within the set) — i.e. it clears the share rule
             in ``_ARTIST_GENRE_PAIRS_SQL``, the same predicate that decides the
-            displayed tags. Empty/None: no filter.
+            displayed tags. Empty/None: no filter. Reads the materialized
+            artist_genres table; callers that pass genre_ids must call
+            :meth:`_ensure_artist_genres` before executing the query.
         """
         where: list[str] = []
         params: list = []
@@ -380,18 +451,18 @@ class Database:
             # substring — no ESCAPE handling needed.
             needle = _normalize_search(q)
             if needle:
-                where.append("seekr_normalize(name) LIKE ?")
+                where.append("normalized_name LIKE ?")
                 params.append(f"%{needle}%")
 
         if letter:
-            # Fold the name through the same normalization as ``q`` so the
-            # rail buckets by base letter: "Ágætis" answers 'A', "Björk"
-            # answers 'B'. normalize_title lowercases, so '#' tests against
+            # normalized_name is stored lowercase, so '#' tests against
             # [a-z] and the letter branch compares the lowercase letter.
+            # The column's NOCASE collation lets the prefix LIKE use
+            # idx_artists_normalized_name.
             if letter == "#":
-                where.append("seekr_normalize(name) NOT GLOB '[a-z]*'")
+                where.append("normalized_name NOT GLOB '[a-z]*'")
             else:
-                where.append("seekr_normalize(name) LIKE ?")
+                where.append("normalized_name LIKE ?")
                 params.append(f"{letter[:1].lower()}%")
 
         if genre_ids:
@@ -399,12 +470,11 @@ class Database:
             where.append(
                 f"""
                 id IN (
-                    SELECT artist_id FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
-                    WHERE ag.genre_id IN ({placeholders})
+                    SELECT artist_id FROM artist_genres
+                    WHERE genre_id IN ({placeholders})
                 )
                 """
             )
-            params.extend(self._genre_formula_params())
             params.extend(genre_ids)
 
         return where, params
@@ -417,6 +487,19 @@ class Database:
     ) -> int:
         """Total artists matching the same filters as :meth:`get_artists` —
         the page header's running tally, computed without paging the rows."""
+        if genre_ids and len(genre_ids) == 1 and not q and not letter:
+            # A single genre with no other filters — what the genres page's
+            # chips produce. get_all_genres() already counts qualifying
+            # artists per genre from the same artist_genres rows this would
+            # COUNT, and it's cached; reuse it. A genre missing from that
+            # list qualifies for no artist, so its tally is zero. (Multiple
+            # genres can't reuse the counts — artists overlap across them.)
+            for g in self.get_all_genres():
+                if g["id"] == genre_ids[0]:
+                    return g["artist_count"]
+            return 0
+        if genre_ids:
+            self._ensure_artist_genres()
         where, params = self._artist_filter(q, genre_ids, letter)
         sql = "SELECT COUNT(*) AS n FROM artists"
         if where:
@@ -447,6 +530,8 @@ class Database:
         aggregation query and its one-placeholder-per-artist IN list, which
         can exceed SQLite's bound-variable limit on older builds.
         """
+        if genre_ids or with_genres:
+            self._ensure_artist_genres()
         where, params = self._artist_filter(q, genre_ids, letter)
 
         sql = "SELECT * FROM artists"
@@ -466,8 +551,9 @@ class Database:
 
     def _attach_genres(self, conn: sqlite3.Connection, artists: list[dict]) -> None:
         """Populate each artist dict's ``genres`` key with its aggregated
-        genres ([{id, name}], name-sorted) in a single grouped query. Uses the
-        share rule in ``_ARTIST_GENRE_PAIRS_SQL``, not the raw album union."""
+        genres ([{id, name}], name-sorted) in a single grouped query. Reads
+        the materialized artist_genres table — the share rule, not the raw
+        album union; the caller has already run _ensure_artist_genres."""
         for a in artists:
             a["genres"] = []
         if not artists:
@@ -478,12 +564,12 @@ class Database:
         rows = conn.execute(
             f"""
             SELECT ag.artist_id AS artist_id, g.id AS id, g.name AS name
-            FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
+            FROM artist_genres ag
             JOIN genres g ON g.id = ag.genre_id
             WHERE ag.artist_id IN ({placeholders})
             ORDER BY g.name COLLATE NOCASE
             """,
-            [*self._genre_formula_params(), *ids],
+            ids,
         ).fetchall()
         for r in rows:
             by_id[r["artist_id"]]["genres"].append({"id": r["id"], "name": r["name"]})
@@ -521,8 +607,16 @@ class Database:
 
     def collection_stats(self) -> dict:
         """Headline tallies for the library masthead: total albums and owned
-        albums (artist + genre counts are already to hand in the view). One
-        round-trip of cheap COUNT/SUM scans."""
+        albums (artist + genre counts are already to hand in the view).
+
+        Cached: the COUNT/SUM scans walk the whole albums table, which is
+        wasted work on every library page load when nothing changed. The
+        writers that can move either number (upsert_albums, set_owned,
+        remove_artist) invalidate the cache. A copy is returned so a caller
+        can't mutate the cached dict."""
+        cached = self._stats_cache
+        if cached is not None:
+            return dict(cached)
         with self._ro() as conn:
             row = conn.execute(
                 """
@@ -530,7 +624,9 @@ class Database:
                        (SELECT COALESCE(SUM(owned), 0) FROM albums) AS owned
                 """
             ).fetchone()
-        return {"albums": row["albums"], "owned": row["owned"]}
+        result = {"albums": row["albums"], "owned": row["owned"]}
+        self._stats_cache = result
+        return dict(result)
 
     def find_artist_by_any_cross_ref(
         self,
@@ -593,8 +689,12 @@ class Database:
                 "DELETE FROM artists WHERE id = ?",
                 (artist_id,),
             )
-        # The cascade deleted the artist's album_genres links.
+        # The cascade deleted the artist's album_genres links and its
+        # materialized artist_genres rows; the aggregation is per-artist, so
+        # no other artist's rows depend on the removed one — no rebuild.
+        # It also deleted the artist's albums, so the masthead tallies moved.
         self._genre_cache = None
+        self._stats_cache = None
 
     def update_artist_synced_at(self, artist_id: int) -> None:
         with self._tx() as conn:
@@ -825,6 +925,11 @@ class Database:
                 """,
                 rows,
             )
+        # New rows move the masthead's album tally (conflict-updates never
+        # touch `owned`, but they don't change the count either — only the
+        # insert arm matters, and telling them apart costs more than the
+        # recompute).
+        self._stats_cache = None
 
     # ------------------------------------------------------------------
     # Album reads
@@ -984,6 +1089,7 @@ class Database:
                     """,
                     (monitored, _now(), album_id),
                 )
+        self._stats_cache = None
 
     def set_album_path(self, album_id: int, path: str) -> None:
         """Update the scan-reported album directory path. Used when a scan
@@ -1186,6 +1292,31 @@ class Database:
                     """,
                     [(album_id, r["id"]) for r in rows],
                 )
+            # Refresh the materialized aggregation for the one artist this
+            # rewrite can affect (the share rule is computed per artist, so
+            # no other artist's rows move). The scoped SQL re-derives from
+            # just this artist's albums, so the call stays cheap even when a
+            # scan runs it once per album over a large catalog.
+            row = conn.execute(
+                "SELECT artist_id FROM albums WHERE id = ?", (album_id,)
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "DELETE FROM artist_genres WHERE artist_id = ?",
+                    (row["artist_id"],),
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO artist_genres (artist_id, genre_id)
+                    SELECT artist_id, genre_id
+                    FROM ({_ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL})
+                    """,
+                    [
+                        row["artist_id"],
+                        row["artist_id"],
+                        *self._genre_formula_params(),
+                    ],
+                )
         self._genre_cache = None
 
     def get_all_genres(self) -> list[dict]:
@@ -1204,17 +1335,19 @@ class Database:
         cached = self._genre_cache
         if cached is not None:
             return list(cached)
+        self._ensure_artist_genres()
         with self._ro() as conn:
+            # artist_genres pairs are unique (composite PK), so COUNT(*) per
+            # genre is the distinct-artist tally.
             rows = conn.execute(
-                f"""
+                """
                 SELECT g.id AS id, g.name AS name,
-                       COUNT(DISTINCT ag.artist_id) AS artist_count
+                       COUNT(*) AS artist_count
                 FROM genres g
-                JOIN ({_ARTIST_GENRE_PAIRS_SQL}) ag ON ag.genre_id = g.id
+                JOIN artist_genres ag ON ag.genre_id = g.id
                 GROUP BY g.id
                 ORDER BY g.name COLLATE NOCASE
-                """,
-                self._genre_formula_params(),
+                """
             ).fetchall()
             result = [dict(r) for r in rows]
         self._genre_cache = result
@@ -1224,16 +1357,17 @@ class Database:
         """One artist's aggregated genres ([{id, name}], name-sorted) — the
         genres that clear the share rule in ``_ARTIST_GENRE_PAIRS_SQL``, the
         same set shown on the library rows and matched by the genre filter."""
+        self._ensure_artist_genres()
         with self._ro() as conn:
             rows = conn.execute(
-                f"""
+                """
                 SELECT g.id AS id, g.name AS name
-                FROM ({_ARTIST_GENRE_PAIRS_SQL}) ag
+                FROM artist_genres ag
                 JOIN genres g ON g.id = ag.genre_id
                 WHERE ag.artist_id = ?
                 ORDER BY g.name COLLATE NOCASE
                 """,
-                [*self._genre_formula_params(), artist_id],
+                (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1284,11 +1418,13 @@ class Database:
 
     def _invalidate_settings_caches(self) -> None:
         """A settings write may have changed the genre-formula knobs, which
-        feed both the cached params and every cached aggregation built from
-        them — drop both unconditionally (writes are rare, recompute is
-        cheap) rather than pattern-matching on the key."""
+        feed the cached params, every cached aggregation built from them, and
+        the materialized artist_genres table — drop/stale all of them
+        unconditionally (writes are rare, recompute is cheap) rather than
+        pattern-matching on the key."""
         self._genre_params_cache = None
         self._genre_cache = None
+        self._artist_genres_gen += 1
 
     # ------------------------------------------------------------------
     # Users (accounts + permission roles)

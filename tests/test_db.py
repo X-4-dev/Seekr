@@ -6,11 +6,14 @@ and :memory: instances aren't shared across connections."""
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
+import migrations
 from db import VALID_RELEASE_TYPES, Database
+from matching import normalize_title
 
 
 def _album_record(
@@ -68,7 +71,45 @@ class InitTest(_DBFixture):
         self.assertIn("tracks", tables)
         self.assertIn("genres", tables)
         self.assertIn("album_genres", tables)
+        self.assertIn("artist_genres", tables)
         self.assertIn("schema_migrations", tables)
+
+    def test_m011_backfills_normalized_name(self):
+        # Rows inserted before m011 (no normalized_name column yet) must get
+        # the folded form on upgrade, and be searchable through it after.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.db"
+            conn = sqlite3.connect(str(path))
+            try:
+                migrations._ensure_migrations_table(conn)
+                for name, fn, _ in migrations.MIGRATIONS:
+                    if name == "011_artists_normalized_name":
+                        break
+                    with conn:
+                        fn(conn)
+                        migrations._record(conn, name)
+                with conn:
+                    conn.execute(
+                        "INSERT INTO artists"
+                        " (source, source_artist_id, name, monitor_mode, added_at)"
+                        " VALUES ('discogs', '1', 'Sinéad O''Connor', 'all',"
+                        " '2026-01-01T00:00:00+00:00')"
+                    )
+                migrations.run(conn)
+                row = conn.execute(
+                    "SELECT normalized_name FROM artists"
+                ).fetchone()
+                self.assertEqual(row[0], normalize_title("Sinéad O'Connor"))
+            finally:
+                conn.close()
+            db = Database(str(path))
+            try:
+                self.assertEqual(
+                    [a["name"] for a in db.get_artists(q="sinead")],
+                    ["Sinéad O'Connor"],
+                )
+            finally:
+                db.close()
 
     def test_init_is_idempotent(self):
         # Re-running init() must not re-apply migrations.
@@ -917,6 +958,154 @@ class GenreAggregationTest(_DBFixture):
         self.assertEqual(
             [g["name"] for g in self.db.get_all_genres()], ["Trip-Hop"],
         )
+
+
+class ArtistGenresMaterializationTest(_DBFixture):
+    """The m010 artist_genres table materializes the share-rule aggregation;
+    these tests pin the maintenance paths that keep it from serving stale
+    data: the per-artist refresh in set_album_genres, the remove_artist
+    cascade, the first-read rebuild on a fresh Database instance, and the
+    count_artists single-genre shortcut that reads the cached tallies."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Portishead",
+        )
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        self.dummy = self.db.get_albums_for_artist(self.aid)[0]["id"]
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+
+    def _gid(self, name):
+        for g in self.db.get_all_genres():
+            if g["name"] == name:
+                return g["id"]
+        raise AssertionError(f"genre {name!r} not in use")
+
+    def test_set_album_genres_refreshes_built_table(self):
+        # Prime the materialized table, then rewrite the album's tags. The
+        # rewrite must update the table in place (set_album_genres does a
+        # per-artist re-derive, not a stale-marking), so the very next reads
+        # see the new aggregation without any full rebuild having run.
+        trip_hop = self._gid("Trip-Hop")
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(genre_ids=[trip_hop])],
+            ["Portishead"],
+        )
+        self.db.set_album_genres(self.dummy, ["Dub"])
+        self.assertEqual(self.db.get_artists(genre_ids=[trip_hop]), [])
+        dub = self._gid("Dub")
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(genre_ids=[dub])],
+            ["Portishead"],
+        )
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_artist(self.aid)],
+            ["Dub"],
+        )
+        # No full rebuild was pending — the targeted refresh carried it.
+        self.assertEqual(
+            self.db._artist_genres_built, self.db._artist_genres_gen
+        )
+
+    def test_remove_artist_cascades_built_table(self):
+        # Prime, then remove: the FK cascade (not a rebuild) must clear the
+        # artist's materialized rows, so the filter and the in-use genre
+        # list go empty immediately.
+        trip_hop = self._gid("Trip-Hop")
+        self.db.get_artists(genre_ids=[trip_hop])  # prime
+        self.db.remove_artist(self.aid)
+        self.assertEqual(self.db.get_artists(genre_ids=[trip_hop]), [])
+        self.assertEqual(self.db.get_all_genres(), [])
+        with self.db._ro() as conn:
+            n = conn.execute(
+                "SELECT COUNT(*) AS n FROM artist_genres"
+            ).fetchone()["n"]
+        self.assertEqual(n, 0)
+
+    def test_fresh_instance_rebuilds_on_first_read(self):
+        # A new Database on the same file (process restart) starts with the
+        # table marked stale; its first read rebuilds from album_genres, so
+        # rows written outside set_album_genres's refresh are repaired.
+        trip_hop = self._gid("Trip-Hop")
+        with self.db._tx() as conn:
+            conn.execute("DELETE FROM artist_genres")  # simulate drift
+        db2 = Database(str(self.db_path))
+        try:
+            self.assertEqual(
+                [a["name"] for a in db2.get_artists(genre_ids=[trip_hop])],
+                ["Portishead"],
+            )
+        finally:
+            db2.close()
+
+    def test_count_artists_single_genre_matches_filter(self):
+        # The single-genre/no-other-filters tally comes from the cached
+        # get_all_genres() counts; it must equal what the SQL path returns.
+        other, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Massive Attack",
+        )
+        self.db.upsert_albums(other, [_album_record("Mezzanine", 1998)])
+        mezz = self.db.get_albums_for_artist(other)[0]["id"]
+        self.db.set_album_genres(mezz, ["Trip-Hop"])
+
+        trip_hop = self._gid("Trip-Hop")
+        self.assertEqual(self.db.count_artists(genre_ids=[trip_hop]), 2)
+        self.assertEqual(
+            self.db.count_artists(genre_ids=[trip_hop]),
+            len(self.db.get_artists(genre_ids=[trip_hop])),
+        )
+        # A genre id that qualifies for no artist counts zero.
+        self.assertEqual(self.db.count_artists(genre_ids=[999999]), 0)
+        # Composed filters take the SQL path and still agree.
+        self.assertEqual(
+            self.db.count_artists(q="massive", genre_ids=[trip_hop]), 1
+        )
+        self.assertEqual(
+            self.db.count_artists(letter="P", genre_ids=[trip_hop]), 1
+        )
+
+
+class CollectionStatsTest(_DBFixture):
+    """collection_stats() is cached; every test primes the cache with a read
+    *before* writing so a missed invalidation shows up as a stale tally."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Portishead",
+        )
+
+    def test_empty(self):
+        self.assertEqual(self.db.collection_stats(), {"albums": 0, "owned": 0})
+
+    def test_upsert_albums_invalidates(self):
+        self.db.collection_stats()  # prime
+        self.db.upsert_albums(self.aid, [
+            _album_record("Dummy", 1994),
+            _album_record("Portishead", 1997),
+        ])
+        self.assertEqual(self.db.collection_stats(), {"albums": 2, "owned": 0})
+
+    def test_set_owned_invalidates(self):
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        album = self.db.get_albums_for_artist(self.aid)[0]["id"]
+        self.db.collection_stats()  # prime
+        self.db.set_owned(album, True)
+        self.assertEqual(self.db.collection_stats(), {"albums": 1, "owned": 1})
+        self.db.set_owned(album, False)
+        self.assertEqual(self.db.collection_stats(), {"albums": 1, "owned": 0})
+
+    def test_remove_artist_invalidates(self):
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        self.db.collection_stats()  # prime
+        self.db.remove_artist(self.aid)
+        self.assertEqual(self.db.collection_stats(), {"albums": 0, "owned": 0})
+
+    def test_caller_mutation_does_not_poison_cache(self):
+        stats = self.db.collection_stats()
+        stats["albums"] = 999
+        self.assertEqual(self.db.collection_stats()["albums"], 0)
 
 
 class SettingsTest(_DBFixture):

@@ -28,6 +28,8 @@ import logging
 import sqlite3
 from typing import Callable
 
+from matching import normalize_title
+
 log = logging.getLogger(__name__)
 
 
@@ -281,13 +283,14 @@ def _m003_settings(conn: sqlite3.Connection) -> None:
 #   - album_genres: many-to-many between albums and genres. ON DELETE CASCADE
 #     on both sides means removing an album or artist cleans up its links.
 #
-# An artist's genre set is derived by aggregating its albums' genres at query
-# time — there is no artist_genres table. It is not the raw union: a genre
-# counts for an artist only if it appears on a meaningful share of their
-# tagged albums (the "hybrid share" rule in db._ARTIST_GENRE_PAIRS_SQL), so a
-# one-off collaboration doesn't graft an alien genre on. Coverage is owned
-# albums only (the only ones with files to read tags from); artists with no
-# owned music simply have no genres.
+# An artist's genre set is derived by aggregating its albums' genres. It is
+# not the raw union: a genre counts for an artist only if it appears on a
+# meaningful share of their tagged albums (the "hybrid share" rule in
+# db._ARTIST_GENRE_PAIRS_SQL), so a one-off collaboration doesn't graft an
+# alien genre on. Coverage is owned albums only (the only ones with files to
+# read tags from); artists with no owned music simply have no genres. The
+# aggregation was originally computed at query time; m010 materializes it
+# into the artist_genres table.
 # ---------------------------------------------------------------------------
 
 
@@ -428,6 +431,43 @@ def _m009_user_role_rename(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Migration 010: materialized artist↔genre pairs
+#
+# The artist-level genre aggregation (the share rule documented at
+# db._ARTIST_GENRE_PAIRS_SQL) used to be computed inline by every query that
+# needed it. The genre filter can't push its predicate below the window
+# function in that SQL, so each genre-filtered library request paid full
+# passes over album_genres. This table materializes the derived relation;
+# db.Database keeps it current (per-artist refresh on set_album_genres, full
+# rebuild when the formula knobs change — see _ensure_artist_genres).
+#
+# Created empty: populating it needs the formula knobs, which resolve through
+# the settings catalog (DB override -> env -> default) that migrations can't
+# see. The first read after startup builds it.
+# ---------------------------------------------------------------------------
+
+
+def _m010_artist_genres(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS artist_genres (
+            artist_id INTEGER NOT NULL
+                REFERENCES artists(id) ON DELETE CASCADE,
+            genre_id  INTEGER NOT NULL
+                REFERENCES genres(id) ON DELETE CASCADE,
+            PRIMARY KEY (artist_id, genre_id)
+        );
+
+        -- Reverse lookup (genre -> artists) for the library filter; carries
+        -- artist_id so the lookup is index-only. The composite PK already
+        -- covers artist -> genres.
+        CREATE INDEX IF NOT EXISTS idx_artist_genres_genre
+            ON artist_genres(genre_id, artist_id);
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
 # Registry
 #
 # Each entry is (name, fn, manages_own_tx). The manages_own_tx flag is
@@ -435,6 +475,44 @@ def _m009_user_role_rename(conn: sqlite3.Connection) -> None:
 # (which can't be done inside a transaction). When True, the migration is
 # responsible for its own BEGIN/COMMIT/ROLLBACK and for calling _record().
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Migration 011: persisted normalized artist name
+#
+# The library search and A–Z letter rail used to fold names at query time via
+# the seekr_normalize SQL function — a per-row callback into Python, so every
+# search keystroke full-scanned the artists table through the interpreter
+# (and twice per request: page rows + header COUNT). The folded form is
+# deterministic, so persist it instead: matching.normalize_title output,
+# written on insert and backfilled here.
+#
+# COLLATE NOCASE on the column lets SQLite's (case-insensitive) LIKE prefix
+# optimization use the index for the letter rail; stored values are already
+# lowercase, so NOCASE never changes a comparison's outcome.
+#
+# Invariant: any future path that writes artists.name must write
+# normalized_name in step (today add_artist is the only name writer).
+# ---------------------------------------------------------------------------
+
+
+def _m011_artists_normalized_name(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        ALTER TABLE artists ADD COLUMN normalized_name
+            TEXT NOT NULL DEFAULT '' COLLATE NOCASE;
+        CREATE INDEX IF NOT EXISTS idx_artists_normalized_name
+            ON artists(normalized_name);
+        """
+    )
+    # Backfill in Python: the folding lives in matching.normalize_title and
+    # this must not depend on the caller's connection having the (now
+    # removed) seekr_normalize SQL function registered.
+    rows = conn.execute("SELECT id, name FROM artists").fetchall()
+    conn.executemany(
+        "UPDATE artists SET normalized_name = ? WHERE id = ?",
+        [(normalize_title(r[1]) or "", r[0]) for r in rows],
+    )
+
 
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
@@ -446,6 +524,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("007_album_path", _m007_album_path, False),
     ("008_users", _m008_users, False),
     ("009_user_role_rename", _m009_user_role_rename, False),
+    ("010_artist_genres", _m010_artist_genres, False),
+    ("011_artists_normalized_name", _m011_artists_normalized_name, False),
 ]
 
 
