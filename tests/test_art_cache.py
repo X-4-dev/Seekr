@@ -25,12 +25,36 @@ import art_cache
 from art_cache import ArtCache, caa_release_group_url, recompress
 
 
-def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg"):
-    return SimpleNamespace(
-        status_code=status,
-        headers={"Content-Type": ctype},
-        content=body,
-    )
+class _FakeResp:
+    """A minimal streamed-response stand-in: fetch() now calls the session
+    with stream=True, reads the body via iter_content, and closes the
+    response as a context manager."""
+
+    def __init__(self, status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg",
+                 clen="auto"):
+        self.status_code = status
+        self.headers = {"Content-Type": ctype}
+        if clen == "auto":
+            clen = str(len(body))
+        if clen is not None:
+            self.headers["Content-Length"] = clen
+        self._body = body
+        self.closed = False
+
+    def iter_content(self, chunk_size=65536):
+        for i in range(0, len(self._body), chunk_size):
+            yield self._body[i:i + chunk_size]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+        return False
+
+
+def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg", clen="auto"):
+    return _FakeResp(status=status, ctype=ctype, body=body, clen=clen)
 
 
 def _img_bytes(width=600, height=400, fmt="JPEG", mode="RGB"):
@@ -49,7 +73,7 @@ class _CacheFixture(unittest.TestCase):
         self._tmp.cleanup()
 
     def _fetch(self, url, response, calls=None, max_edge=None):
-        def _get(u, timeout=None):
+        def _get(u, timeout=None, stream=False):
             if calls is not None:
                 calls.append(u)
             return response
@@ -111,16 +135,27 @@ class FetchTest(_CacheFixture):
     def test_transport_failure_negative_cached(self):
         import requests
 
-        def _boom(u, timeout=None):
+        def _boom(u, timeout=None, stream=False):
             raise requests.ConnectionError("down")
         with patch.object(self.cache._session, "get", side_effect=_boom):
             self.assertIsNone(self.cache.fetch("http://cdn/down"))
         self.assertTrue(self.cache._negative_fresh("http://cdn/down"))
 
-    def test_oversized_body_rejected(self):
+    def test_oversized_body_rejected_by_declared_length(self):
+        # A server honest about Content-Length is rejected before the body is
+        # read at all (the streamed iter_content is never consumed).
         big = b"x" * (art_cache.MAX_IMAGE_BYTES + 1)
-        self.assertIsNone(self._fetch("http://cdn/huge", _resp(body=big)))
+        resp = _resp(body=big)
+        self.assertIsNone(self._fetch("http://cdn/huge", resp))
         self.assertTrue(self.cache._negative_fresh("http://cdn/huge"))
+
+    def test_oversized_body_rejected_mid_stream_when_length_undeclared(self):
+        # No Content-Length (or a lying one): the cap is enforced while
+        # reading, so a warming thread still can't buffer an unbounded body.
+        big = b"x" * (art_cache.MAX_IMAGE_BYTES + 1)
+        self.assertIsNone(
+            self._fetch("http://cdn/huge2", _resp(body=big, clen=None)))
+        self.assertTrue(self.cache._negative_fresh("http://cdn/huge2"))
 
     def test_no_tmp_files_left_behind(self):
         self._fetch("http://cdn/x.jpg", _resp())
@@ -199,7 +234,7 @@ class WarmTest(_CacheFixture):
     def test_warm_skips_nones_dupes_and_cached(self):
         calls = []
         self._fetch("http://cdn/a.jpg", _resp(), calls)  # pre-cached
-        def _get(u, timeout=None):
+        def _get(u, timeout=None, stream=False):
             calls.append(u)
             return _resp()
         with patch.object(self.cache._session, "get", side_effect=_get):

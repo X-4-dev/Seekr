@@ -1289,6 +1289,18 @@ class WithGenresFlagTest(_DBFixture):
         self.db.add_artist(source="discogs", source_artist_id="1", name="A")
         self.assertEqual(self.db.get_artists()[0]["genres"], [])
 
+    def test_columns_selects_explicit_shape_only(self):
+        self.db.add_artist(source="discogs", source_artist_id="1", name="A",
+                           discogs_id=5)
+        rows = self.db.get_artists(
+            with_genres=False, columns=("id", "name", "synced_at"))
+        self.assertEqual(set(rows[0]), {"id", "name", "synced_at"})
+        self.assertNotIn("profile", rows[0])  # no bio dragged along
+
+    def test_columns_rejects_unknown_column(self):
+        with self.assertRaises(ValueError):
+            self.db.get_artists(columns=("id", "name", "bogus"))
+
 
 class GenreCacheTest(_DBFixture):
     """get_all_genres is cached; the writers that change its inputs

@@ -25,6 +25,7 @@ from fastapi import (
     Query,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -487,7 +488,13 @@ async def _auth_middleware(request, call_next):
     # old full access. Public paths skip the lookup; they need no auth anyway.
     if request.session.get("authed") and not is_public(path):
         user_id = request.session.get("user_id")
-        user = db.get_user(user_id) if user_id is not None else None
+        # get_user is a synchronous SQLite point read; run it on the threadpool
+        # so a slow disk / WAL checkpoint blocks only this request rather than
+        # stalling the whole event loop (this middleware runs on every request).
+        user = (
+            await run_in_threadpool(db.get_user, user_id)
+            if user_id is not None else None
+        )
         if user is None or request.session.get("pwfp") != hash_fingerprint(
             user["password_hash"]
         ):

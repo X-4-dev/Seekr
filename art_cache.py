@@ -50,6 +50,7 @@ from typing import Iterable, Optional
 
 import requests
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 log = logging.getLogger(__name__)
 
@@ -93,7 +94,18 @@ _EXT_BY_TYPE = {
     "image/webp": "webp",
 }
 _TYPE_BY_EXT = {v: k for k, v in _EXT_BY_TYPE.items()}
-KNOWN_EXTS = tuple(_EXT_BY_TYPE.values())
+# Extension probe order for lookup(): webp first, because ingest recompression
+# stores virtually everything as .webp now, so the common hit is found on the
+# first stat() instead of the fourth (and every warm pass re-stats the cache).
+KNOWN_EXTS = ("webp", "jpg", "png", "gif")
+# Stay in lockstep with the stored types if a new one is ever added above.
+assert set(KNOWN_EXTS) == set(_EXT_BY_TYPE.values())
+
+# Concurrent download cap for the shared session's connection pool. Sync
+# warming fans out over up to MAX_WORKERS (<=64) threads; the default
+# requests pool (size 10) would discard and re-TLS-handshake connections past
+# that, so size the pool to the worst-case warm concurrency.
+_HTTP_POOL_SIZE = 64
 
 
 def caa_release_group_url(mb_release_group_id: str, size: int = 250) -> str:
@@ -148,6 +160,14 @@ class ArtCache:
         self.root.mkdir(parents=True, exist_ok=True)
         self._session = requests.Session()
         self._session.headers["User-Agent"] = user_agent
+        # Size the connection pool to the warm concurrency so parallel sync
+        # warming reuses keep-alive connections instead of churning TLS
+        # handshakes once it exceeds the default pool size of 10.
+        adapter = HTTPAdapter(
+            pool_connections=_HTTP_POOL_SIZE, pool_maxsize=_HTTP_POOL_SIZE,
+        )
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
         # Global download pacing (see MIN_FETCH_INTERVAL). Lock guards only
         # the schedule bookkeeping; the sleep happens outside it.
         self._pace_lock = threading.Lock()
@@ -199,6 +219,19 @@ class ArtCache:
         if wait > 0:
             time.sleep(wait)
 
+    @staticmethod
+    def _read_capped(resp: requests.Response) -> Optional[bytes]:
+        """Read a streamed response body, aborting once it passes
+        MAX_IMAGE_BYTES. Returns the bytes, or None if the cap was exceeded —
+        so a server that lies about (or omits) Content-Length still can't make
+        a warming thread buffer an unbounded body."""
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_IMAGE_BYTES:
+                return None
+        return bytes(buf)
+
     def fetch(self, url: str, *, max_edge: Optional[int] = None) -> Optional[CachedArt]:
         """Return the cached image for `url`, downloading it on first use.
 
@@ -219,28 +252,48 @@ class ArtCache:
 
         self._pace()
         try:
-            resp = self._session.get(url, timeout=_TIMEOUT)
+            # stream=True so we can reject by status/type/size before pulling
+            # the whole body into memory (warming runs this on many threads at
+            # once — an unbounded body per thread is the real memory hazard).
+            resp = self._session.get(url, timeout=_TIMEOUT, stream=True)
         except requests.RequestException as exc:
             log.warning("art fetch failed for %s: %s", url, exc)
             self._record_miss(url)
             return None
 
-        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        ext = _EXT_BY_TYPE.get(ctype)
-        body = resp.content
-        if resp.status_code != 200 or ext is None or not body:
-            # 404s (e.g. CAA has no art) are routine — log quietly.
-            log.debug(
-                "art fetch miss for %s (status=%s, type=%r, bytes=%d)",
-                url, resp.status_code, ctype, len(body),
+        with resp:
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            ext = _EXT_BY_TYPE.get(ctype)
+            if resp.status_code != 200 or ext is None:
+                # 404s (e.g. CAA has no art) are routine — log quietly. The
+                # body is left undrained; the `with` closes the connection.
+                log.debug(
+                    "art fetch miss for %s (status=%s, type=%r)",
+                    url, resp.status_code, ctype,
+                )
+                self._record_miss(url)
+                return None
+            # Reject an oversize image on its declared length before reading a
+            # single byte, where the server is honest about Content-Length.
+            declared = resp.headers.get("Content-Length")
+            if declared is not None and declared.isdigit() and int(declared) > MAX_IMAGE_BYTES:
+                log.warning(
+                    "art fetch for %s declares %s bytes — over the %d cap; "
+                    "treating as a miss", url, declared, MAX_IMAGE_BYTES,
+                )
+                self._record_miss(url)
+                return None
+            body = self._read_capped(resp)
+
+        if body is None:
+            log.warning(
+                "art fetch for %s exceeded the %d byte cap mid-stream; "
+                "treating as a miss", url, MAX_IMAGE_BYTES,
             )
             self._record_miss(url)
             return None
-        if len(body) > MAX_IMAGE_BYTES:
-            log.warning(
-                "art fetch for %s returned %d bytes — over the %d cap; "
-                "treating as a miss", url, len(body), MAX_IMAGE_BYTES,
-            )
+        if not body:
+            log.debug("art fetch for %s returned an empty body", url)
             self._record_miss(url)
             return None
 

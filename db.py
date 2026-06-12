@@ -143,6 +143,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Columns of the artists table — the allowlist for get_artists(columns=...),
+# which interpolates names into the SELECT. Callers pass literals, but
+# validating against this set keeps a typo (or any future caller) from
+# building a broken or injected query.
+_ARTIST_COLUMNS = frozenset({
+    "id", "source", "source_artist_id", "name", "profile", "thumb",
+    "discogs_id", "mb_id", "deezer_id", "monitor_mode", "added_at", "synced_at",
+})
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -562,6 +572,7 @@ class Database:
         with_genres: bool = True,
         slim: bool = False,
         cross_ref: bool = False,
+        columns: Optional[tuple[str, ...]] = None,
     ) -> list[dict]:
         """Return artists (filtered, name-sorted) each with a ``genres`` list
         attached (distinct genres across the artist's albums; empty for artists
@@ -590,12 +601,24 @@ class Database:
         so the whole-library fetch the importers do carries no bios and runs
         no genre hydration (nor its one-placeholder-per-artist IN list).
         ``cross_ref`` takes precedence over ``slim`` if both are set.
+
+        ``columns`` selects an explicit column list (validated against
+        ``_ARTIST_COLUMNS``) for callers that need a specific slim shape the
+        flags above don't cover — e.g. the full-library sync walk, which wants
+        only ``id, name, synced_at`` and must not drag every ``profile`` bio
+        into the worker dispatch list. It takes precedence over both flags;
+        pair it with ``with_genres=False``.
         """
         if genre_ids or with_genres:
             self._ensure_artist_genres()
         where, params = self._artist_filter(q, genre_ids, letter)
 
-        if cross_ref:
+        if columns is not None:
+            bad = [c for c in columns if c not in _ARTIST_COLUMNS]
+            if bad:
+                raise ValueError(f"unknown artist column(s): {bad}")
+            cols = ", ".join(columns)
+        elif cross_ref:
             cols = "id, name, discogs_id, mb_id, deezer_id"
         elif slim:
             cols = "id, name"
