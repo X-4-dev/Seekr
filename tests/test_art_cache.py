@@ -10,6 +10,7 @@ is stubbed at the session level.
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import time
@@ -18,8 +19,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image
+
 import art_cache
-from art_cache import ArtCache, caa_release_group_url
+from art_cache import ArtCache, caa_release_group_url, recompress
 
 
 def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg"):
@@ -28,6 +31,12 @@ def _resp(status=200, ctype="image/jpeg", body=b"\xff\xd8fakejpeg"):
         headers={"Content-Type": ctype},
         content=body,
     )
+
+
+def _img_bytes(width=600, height=400, fmt="JPEG", mode="RGB"):
+    buf = io.BytesIO()
+    Image.new(mode, (width, height), "purple").save(buf, fmt)
+    return buf.getvalue()
 
 
 class _CacheFixture(unittest.TestCase):
@@ -39,13 +48,13 @@ class _CacheFixture(unittest.TestCase):
         self.cache.close()
         self._tmp.cleanup()
 
-    def _fetch(self, url, response, calls=None):
+    def _fetch(self, url, response, calls=None, max_edge=None):
         def _get(u, timeout=None):
             if calls is not None:
                 calls.append(u)
             return response
         with patch.object(self.cache._session, "get", side_effect=_get):
-            return self.cache.fetch(url)
+            return self.cache.fetch(url, max_edge=max_edge)
 
 
 class FetchTest(_CacheFixture):
@@ -117,6 +126,73 @@ class FetchTest(_CacheFixture):
         self._fetch("http://cdn/x.jpg", _resp())
         leftovers = [p for p in self.cache.root.iterdir() if ".tmp-" in p.name]
         self.assertEqual(leftovers, [])
+
+
+class RecompressOnIngestTest(_CacheFixture):
+    def test_oversized_download_stored_shrunk_as_webp(self):
+        art = self._fetch(
+            "http://cdn/big.jpg", _resp(body=_img_bytes(600, 400)),
+            max_edge=128,
+        )
+        self.assertEqual(art.media_type, "image/webp")
+        self.assertTrue(art.path.name.endswith(".webp"))
+        with Image.open(art.path) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertLessEqual(max(img.size), 128)
+
+    def test_small_image_not_upscaled(self):
+        art = self._fetch(
+            "http://cdn/small.png",
+            _resp(ctype="image/png", body=_img_bytes(40, 30, fmt="PNG")),
+            max_edge=128,
+        )
+        with Image.open(art.path) as img:
+            self.assertEqual(img.size, (40, 30))  # re-encoded, not resized
+
+    def test_undecodable_body_stored_verbatim(self):
+        # Bytes the CDN claims are a JPEG but aren't must still be cached
+        # as-is (better a broken original than a lost image), under the
+        # content-type's extension.
+        art = self._fetch(
+            "http://cdn/x.jpg", _resp(body=b"\xff\xd8not-actually-jpeg"),
+            max_edge=128,
+        )
+        self.assertEqual(art.media_type, "image/jpeg")
+        self.assertEqual(art.path.read_bytes(), b"\xff\xd8not-actually-jpeg")
+
+    def test_no_max_edge_stores_original(self):
+        body = _img_bytes(600, 400)
+        art = self._fetch("http://cdn/raw.jpg", _resp(body=body))
+        self.assertEqual(art.path.read_bytes(), body)
+
+
+class RecompressHelperTest(unittest.TestCase):
+    def test_shrinks_and_reencodes(self):
+        packed = recompress(_img_bytes(1000, 500), 128)
+        body, media_type = packed
+        self.assertEqual(media_type, "image/webp")
+        with Image.open(io.BytesIO(body)) as img:
+            self.assertEqual(img.format, "WEBP")
+            self.assertEqual(max(img.size), 128)
+
+    def test_palette_mode_converted(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (300, 300), "purple").convert("P").save(buf, "PNG")
+        packed = recompress(buf.getvalue(), 128)
+        self.assertIsNotNone(packed)
+        with Image.open(io.BytesIO(packed[0])) as img:
+            self.assertIn(img.mode, ("RGB", "RGBA"))
+
+    def test_animated_gif_left_alone(self):
+        # A WebP re-encode would keep only the first frame — the original
+        # must be stored instead.
+        frames = [Image.new("RGB", (300, 300), c) for c in ("red", "blue")]
+        buf = io.BytesIO()
+        frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:])
+        self.assertIsNone(recompress(buf.getvalue(), 128))
+
+    def test_garbage_returns_none(self):
+        self.assertIsNone(recompress(b"not an image at all", 128))
 
 
 class WarmTest(_CacheFixture):

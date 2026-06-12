@@ -25,11 +25,21 @@ Fetches happen on two paths with very different tempo — sync warming
 (bulk, parallel workers) and browser-triggered fetch-through (sporadic) —
 so a small global throttle paces actual downloads to stay polite to the
 image CDNs. Cache hits never wait.
+
+Stored images are recompressed on ingest: downscaled to the size class the
+UI actually renders (album covers paint in 38px rows, the artist hero is
+116px — see COVER_MAX_EDGE / ARTIST_MAX_EDGE) and re-encoded as WebP.
+Sources serve far bigger files (Deezer XL is 1000×1000, Discogs primaries
+are full-resolution scans), which at library scale adds up to tens of GB
+of pixels no page ever shows. Callers pass their size class to fetch()/
+warm(); art_migrate.py applies the same treatment to files cached before
+recompression existed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import os
 import threading
@@ -39,6 +49,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 import requests
+from PIL import Image
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +69,17 @@ MIN_FETCH_INTERVAL = 0.1
 # Refuse to store absurdly large bodies — covers are tens of KB; anything
 # in the tens of MB is not the image we asked for.
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+# Size classes for ingest recompression, driven by what the UI renders.
+# Album covers only ever paint in the 38px album-row box (114 device px at
+# 3x DPR); the artist hero is 116px (348 at 3x). Both caps leave headroom
+# over those, and images are never upscaled to reach them.
+COVER_MAX_EDGE = 128
+ARTIST_MAX_EDGE = 512
+
+# WebP at this quality is visually transparent at these sizes and roughly
+# halves what an equivalent JPEG would take.
+WEBP_QUALITY = 80
 
 _TIMEOUT = (10, 30)
 
@@ -82,6 +104,34 @@ def caa_release_group_url(mb_release_group_id: str, size: int = 250) -> str:
         "https://coverartarchive.org/release-group/"
         f"{mb_release_group_id}/front-{size}"
     )
+
+
+def recompress(body: bytes, max_edge: int) -> Optional[tuple[bytes, str]]:
+    """Shrink an image to fit max_edge×max_edge (never upscaling) and
+    re-encode it as WebP; returns (bytes, media_type).
+
+    None means "store the original": the bytes wouldn't decode, or the
+    image is animated (a WebP re-encode would keep only the first frame).
+    A decode quirk must never cost us the image itself.
+    """
+    try:
+        img = Image.open(io.BytesIO(body))
+        if getattr(img, "is_animated", False):
+            return None
+        # Palette/exotic modes resample badly and WebP won't take them —
+        # normalize to RGB(A) first, keeping any transparency.
+        if img.mode not in ("RGB", "RGBA"):
+            has_alpha = "A" in img.getbands() or "transparency" in img.info
+            img = img.convert("RGBA" if has_alpha else "RGB")
+        if img.width > max_edge or img.height > max_edge:
+            img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, "WEBP", quality=WEBP_QUALITY)
+    except Exception:
+        log.warning("image recompression failed (%d bytes); storing the "
+                    "original", len(body), exc_info=True)
+        return None
+    return out.getvalue(), "image/webp"
 
 
 @dataclass(slots=True)
@@ -149,8 +199,13 @@ class ArtCache:
         if wait > 0:
             time.sleep(wait)
 
-    def fetch(self, url: str) -> Optional[CachedArt]:
+    def fetch(self, url: str, *, max_edge: Optional[int] = None) -> Optional[CachedArt]:
         """Return the cached image for `url`, downloading it on first use.
+
+        `max_edge` is the caller's size class (COVER_MAX_EDGE /
+        ARTIST_MAX_EDGE): new downloads are recompressed to it before
+        storage. None stores the original bytes. Already-cached files are
+        served as-is either way — resizing them is art_migrate.py's job.
 
         None means "no image": a previous failure within NEGATIVE_TTL, or a
         download that failed / didn't return a supported image type (which
@@ -189,6 +244,13 @@ class ArtCache:
             self._record_miss(url)
             return None
 
+        media_type = ctype
+        if max_edge is not None:
+            packed = recompress(body, max_edge)
+            if packed is not None:
+                body, media_type = packed
+                ext = "webp"
+
         key = self._key(url)
         final = self.root / f"{key}.{ext}"
         tmp = self.root / f"{key}.tmp-{os.getpid()}-{threading.get_ident()}"
@@ -207,9 +269,14 @@ class ArtCache:
             self._miss_marker(url).unlink(missing_ok=True)
         except OSError:
             pass
-        return CachedArt(path=final, media_type=ctype)
+        return CachedArt(path=final, media_type=media_type)
 
-    def warm(self, urls: Iterable[Optional[str]]) -> int:
+    def warm(
+        self,
+        urls: Iterable[Optional[str]],
+        *,
+        max_edge: Optional[int] = None,
+    ) -> int:
         """Ensure every URL is cached (or negative-marked); returns how many
         were newly downloaded. Nones and duplicates are tolerated so callers
         can pass raw column values. Never raises."""
@@ -217,7 +284,7 @@ class ArtCache:
         for url in {u for u in urls if u}:
             try:
                 if self.lookup(url) is None and not self._negative_fresh(url):
-                    if self.fetch(url) is not None:
+                    if self.fetch(url, max_edge=max_edge) is not None:
                         fetched += 1
             except Exception:
                 log.exception("art warming failed for %s", url)

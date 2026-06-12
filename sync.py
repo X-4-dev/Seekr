@@ -643,13 +643,20 @@ def _warm_art_for_artist(db: Database, artist_id: int) -> None:
     artist = db.get_artist(artist_id)
     if not artist:
         return
-    urls: list[Optional[str]] = [artist.get("thumb"), artist.get("image")]
+    covers: list[Optional[str]] = []
     for album in db.get_albums_for_artist(artist_id):
         url = album.get("thumb")
         if not url and album.get("mb_release_group_id"):
             url = art_cache.caa_release_group_url(album["mb_release_group_id"])
-        urls.append(url)
-    fetched = art_cache.cache_for(db).warm(urls)
+        covers.append(url)
+    # Each class is recompressed to what the UI renders it at (38px album
+    # rows vs the 116px hero) — see the art_cache module docstring.
+    cache = art_cache.cache_for(db)
+    fetched = cache.warm(
+        [artist.get("thumb"), artist.get("image")],
+        max_edge=art_cache.ARTIST_MAX_EDGE,
+    )
+    fetched += cache.warm(covers, max_edge=art_cache.COVER_MAX_EDGE)
     if fetched:
         log.info("art cache: stored %d new image(s) for %s",
                  fetched, artist["name"])

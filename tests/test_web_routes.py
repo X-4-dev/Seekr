@@ -34,6 +34,7 @@ try:
 except Exception:  # pragma: no cover - exercised only without httpx
     _HAS_TESTCLIENT = False
 
+import art_cache
 import main
 import web
 import webauth
@@ -371,16 +372,19 @@ class UiGetPageTest(_RouteFixture):
 
 
 class _StubArtCache:
-    """Stands in for art_cache.cache_for(db): records requested URLs and
-    serves a real on-disk JPEG so FileResponse has something to send."""
+    """Stands in for art_cache.cache_for(db): records requested URLs (and
+    each request's size class) and serves a real on-disk JPEG so
+    FileResponse has something to send."""
 
     def __init__(self, root: Path):
         self._root = root
         self.fetched: list[str] = []
+        self.max_edges: list[int] = []
 
-    def fetch(self, url):
+    def fetch(self, url, *, max_edge=None):
         import art_cache as _ac
         self.fetched.append(url)
+        self.max_edges.append(max_edge)
         if "missing" in url:
             return None
         path = self._root / "stub.jpg"
@@ -419,6 +423,7 @@ class ArtRouteTest(_RouteFixture):
         self.assertEqual(r.content, b"\xff\xd8stub")
         self.assertIn("max-age=604800", r.headers.get("cache-control", ""))
         self.assertEqual(self.art.fetched, ["http://cdn.example/alb.jpg"])
+        self.assertEqual(self.art.max_edges, [art_cache.COVER_MAX_EDGE])
 
     def test_album_art_resolves_caa_for_mb_only(self):
         aid = self._artist("A")
@@ -446,6 +451,11 @@ class ArtRouteTest(_RouteFixture):
             "http://cdn.example/big.jpg",   # image prefers the full size
             "http://cdn.example/small.jpg",  # thumb prefers the small one
         ])
+        # Both kinds are artist-class: the size cap is per use, not per URL.
+        self.assertEqual(
+            self.art.max_edges,
+            [art_cache.ARTIST_MAX_EDGE, art_cache.ARTIST_MAX_EDGE],
+        )
         # An artist with only a thumb still answers the image kind.
         aid2 = self._artist("ThumbOnly", sid="2", thumb="http://cdn.example/t.jpg")
         self.client.get(f"/ui/art/artist/{aid2}/image", headers=_HEADERS)

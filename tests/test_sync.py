@@ -14,6 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import art_cache
 import sync
 from db import Database
 from sync import (
@@ -963,10 +964,12 @@ class FetchArtistMetaTest(_SyncDBFixture):
 
 class _RecordingArtCache:
     def __init__(self):
+        # One (url set, max_edge) entry per warm() call — the warmer makes
+        # one call per size class.
         self.warmed: list = []
 
-    def warm(self, urls):
-        self.warmed.append({u for u in urls if u})
+    def warm(self, urls, *, max_edge=None):
+        self.warmed.append(({u for u in urls if u}, max_edge))
         return 0
 
 
@@ -1009,12 +1012,13 @@ class WarmArtForArtistTest(_SyncDBFixture):
         cache = _RecordingArtCache()
         with patch("art_cache.cache_for", return_value=cache):
             sync._warm_art_for_artist(self.db, aid)
-        self.assertEqual(cache.warmed, [{
-            "http://cdn/artist-t.jpg",
-            "http://cdn/artist-xl.jpg",
-            "http://cdn/alb.jpg",
-            "https://coverartarchive.org/release-group/rg-uuid/front-250",
-        }])  # the bare album contributes nothing
+        self.assertEqual(cache.warmed, [
+            ({"http://cdn/artist-t.jpg", "http://cdn/artist-xl.jpg"},
+             art_cache.ARTIST_MAX_EDGE),
+            ({"http://cdn/alb.jpg",
+              "https://coverartarchive.org/release-group/rg-uuid/front-250"},
+             art_cache.COVER_MAX_EDGE),
+        ])  # the bare album contributes nothing
 
     def test_disabled_setting_skips_warming_entirely(self):
         aid = self._seed()
@@ -1040,9 +1044,11 @@ class WarmArtForArtistTest(_SyncDBFixture):
         with patch("art_cache.cache_for", return_value=cache):
             report = sync.sync_artist(reg, self.db, aid)
         self.assertEqual(report.errors, [])
-        # The freshly-upserted album's cover was part of the warming pass.
-        self.assertEqual(len(cache.warmed), 1)
-        self.assertIn("http://cdn/a.jpg", cache.warmed[0])
+        # The freshly-upserted album's cover was part of the warming pass,
+        # in the cover size class.
+        covers, max_edge = cache.warmed[-1]
+        self.assertIn("http://cdn/a.jpg", covers)
+        self.assertEqual(max_edge, art_cache.COVER_MAX_EDGE)
 
     def test_warming_failure_does_not_block_synced_at(self):
         aid, _ = self.db.add_artist(

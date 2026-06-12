@@ -797,13 +797,15 @@ def partial_lastfm_status(request: Request, poll: int = 0):
 _ART_HEADERS = {"Cache-Control": "public, max-age=604800"}
 
 
-def _serve_art(request: Request, url: Optional[str]) -> Response:
+def _serve_art(request: Request, url: Optional[str], max_edge: int) -> Response:
+    """`max_edge` is the route's size class (cover vs artist hero) — first
+    downloads are recompressed to it before they hit the disk cache."""
     if not url:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     db = request.app.state.db
     if not settings_catalog.resolve_typed(db, "SEEKR_ART_CACHE"):
         return RedirectResponse(url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
-    art = art_cache.cache_for(db).fetch(url)
+    art = art_cache.cache_for(db).fetch(url, max_edge=max_edge)
     if art is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return FileResponse(art.path, media_type=art.media_type, headers=_ART_HEADERS)
@@ -823,7 +825,7 @@ def artist_art(request: Request, artist_id: int, kind: str):
         url = artist.get("image") or artist.get("thumb")
     else:
         url = artist.get("thumb") or artist.get("image")
-    return _serve_art(request, url)
+    return _serve_art(request, url, art_cache.ARTIST_MAX_EDGE)
 
 
 @router.get("/ui/art/album/{album_id}", include_in_schema=False)
@@ -839,7 +841,7 @@ def album_art(request: Request, album_id: int):
     url = album.get("thumb")
     if not url and album.get("mb_release_group_id"):
         url = art_cache.caa_release_group_url(album["mb_release_group_id"])
-    return _serve_art(request, url)
+    return _serve_art(request, url, art_cache.COVER_MAX_EDGE)
 
 
 # ---------------------------------------------------------------------------

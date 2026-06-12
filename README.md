@@ -128,7 +128,7 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SEEKR_BIO_SOURCE` | No | Where artist biographies come from: `discogs` (default — the profile rides along free with the image fetch), `lastfm` (wiki text, reads better, one extra call per artist, CC-BY-SA with attribution), or `off`. Applies live. |
 | `SEEKR_META_REFRESH_DAYS` | No | How often (days) sync re-fetches an artist's images and bio. Higher values spare the rate budget. Default: `30`. Applies live. |
 | `SEEKR_ART_CACHE` | No | When on (default), sync downloads every artist image and album cover into a persistent local cache and the UI serves them from disk forever after, so artwork survives dead source URLs. Set to `0` to serve redirects to source CDNs instead. Applies live. |
-| `SEEKR_ART_CACHE_DIR` | No | Directory the image cache lives in. Default: `art-cache/` next to the SQLite DB (inside the Docker `/data` volume). Budget very roughly ~30 KB per image. |
+| `SEEKR_ART_CACHE_DIR` | No | Directory the image cache lives in. Default: `art-cache/` next to the SQLite DB (inside the Docker `/data` volume). Images are recompressed to display size on ingest — budget very roughly ~5 KB per album cover and ~30 KB per artist image. |
 | `SEEKR_API_KEY` | No | Shared secret — if set, requests must include `X-API-Key: <value>` (only `/health` and the web UI's login/static assets are exempt); a valid web-UI session also authorises requests. **When unset, seekr refuses to start** (the API would be open) unless `SEEKR_ALLOW_OPEN_API=1`. |
 | `SEEKR_ALLOW_OPEN_API` | No | Opt-in escape hatch for the unauthenticated-API startup guard. With `SEEKR_API_KEY` unset, set this to `1` to let seekr boot with an open JSON API — **only** on a trusted/local network. Leave blank on anything internet-exposed. |
 | `SEEKR_ENABLE_DOCS` | No | Set to `1` to serve the interactive API docs (`/docs`), ReDoc (`/redoc`), and the OpenAPI schema (`/openapi.json`). Off by default — they enumerate the whole API surface, which a public deploy needn't advertise. |
@@ -778,6 +778,14 @@ The web UI shows an image for each artist (a hero shot on the detail page, a sma
 
 **The image cache.** With `SEEKR_ART_CACHE` on (the default), sync downloads every image once into a persistent disk cache (`art_cache.py`) and the UI serves it from a local file forever after — so the UI never depends on a third-party CDN URL staying alive, and browsing never leaks page views to source CDNs. The cache lives at `SEEKR_ART_CACHE_DIR` (default `art-cache/` next to the DB, inside the Docker `/data` volume); failed/absent images are negative-marked and retried after 30 days. The UI's `<img>` tags always point at seekr's own art routes (`/ui/art/artist/{id}/{kind}`, `/ui/art/album/{id}`), which resolve the URL from the DB row server-side — no caller-supplied URL is ever fetched (no SSRF surface). With the cache off, those routes redirect to the source URL instead, so the templates don't change.
 
+**Cache size.** Sources serve far bigger images than the UI ever renders (Discogs primaries are full-resolution scans; the artist hero is 116px), so images are recompressed on ingest: downscaled to their display size class — album covers to 128px, artist images to 512px, never upscaled — and re-encoded as WebP. Expect roughly ~5 KB per cover and ~30 KB per artist image. A cache populated before this existed (or after heavy meta churn) can be brought in line with the one-off pass below — it shrinks every oversized file in place and, with `--prune`, deletes files no DB row references anymore (nothing else ever deletes from the cache). Safe to run while seekr is up:
+
+```sh
+docker exec seekr python art_migrate.py --dry-run   # survey what would change
+docker exec seekr python art_migrate.py             # recompress in place
+docker exec seekr python art_migrate.py --prune     # also delete orphans
+```
+
 ---
 
 ## Downloading your albums
@@ -920,6 +928,7 @@ There's no separate config to back up — settings live in environment variables
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
 ├── art_cache.py          # Persistent on-disk image cache (artist/album artwork)
+├── art_migrate.py        # One-off cache recompression/prune pass (see Artwork & biographies)
 ├── zipstream.py          # Streaming ZIP builder for the album downloads
 ├── templates/            # Jinja2 templates for the web UI (pages + HTMX partials)
 ├── static/               # CSS + bundled htmx.min.js (no build step)
