@@ -44,3 +44,16 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    # Drop all Linux capabilities — the app runs as non-root and binds a
+    # high port (8000), so it needs none of them.
+    cap_drop:
+      - ALL
+
+    # Block privilege escalation (setuid binaries, etc.) inside the container.
+    security_opt:
+      - no-new-privileges:true
+
+    # Resource ceilings so a runaway sync / art-warm can't exhaust the host.
+    mem_limit: 2g
+    pids_limit: 256
+    cpus: 2.0
