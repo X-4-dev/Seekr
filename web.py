@@ -436,6 +436,7 @@ def _artist_page(db, q: str, genres: list[int], letter: str, offset: int):
         letter=letter or None,
         limit=PAGE_SIZE + 1,
         offset=offset,
+        slim=True,  # the index renders only id/name; skip bios and URLs
     )
     has_more = len(rows) > PAGE_SIZE
     page = rows[:PAGE_SIZE]

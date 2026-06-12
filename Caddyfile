@@ -60,11 +60,12 @@ seekr.example.com {
 		#       'unsafe-inline'. Moving those to /static files + CSP nonces lets
 		#       you drop 'unsafe-inline' here.
 		#   style-src 'unsafe-inline'   — several templates use inline style="".
-		#   style-src/font-src fonts.*  — base.html loads Google Fonts.
 		#   img-src https:              — artwork routes 307-redirect to source
 		#       CDNs when SEEKR_ART_CACHE is off; with the cache on (default)
 		#       images are same-origin and you can narrow this to 'self' data:.
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+		# Fonts are self-hosted under /static/fonts, so font-src/style-src
+		# need only 'self' — no fonts.googleapis.com / fonts.gstatic.com.
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 
 		# Remove Caddy's own Server header from proxied responses.
 		-Server

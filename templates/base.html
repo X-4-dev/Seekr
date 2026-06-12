@@ -6,9 +6,14 @@
   <meta name="color-scheme" content="dark">
   <title>{% block title %}seekr{% endblock %}</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23100f0d'/%3E%3Ccircle cx='16' cy='16' r='15' fill='none' stroke='%23e6a93c' stroke-width='1.5'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23e6a93c'/%3E%3Ccircle cx='16' cy='16' r='1.4' fill='%23100f0d'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,900&family=Hanken+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  {# Fonts are self-hosted (static/fonts.css + static/fonts/) so first paint
+     never blocks on fonts.googleapis.com. The two latin faces every page
+     renders with are preloaded so their fetch starts with the HTML instead
+     of after fonts.css parses; crossorigin is mandatory on font preloads
+     even same-origin, or the browser refetches. #}
+  <link rel="preload" href="/static/fonts/hanken-grotesk-v12-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/fraunces-v38-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="{{ static_url('fonts.css') }}">
   <link rel="stylesheet" href="{{ static_url('app.css') }}">
   <script src="{{ static_url('htmx.min.js') }}" defer></script>
 </head>

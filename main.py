@@ -392,6 +392,19 @@ async def lifespan(app: FastAPI):
     sources = build_sources_from_env(overrides)
     app.state.sources = sources  # read by the web UI routes (web.py)
     app.state.boot_config = settings_catalog.boot_snapshot(db)
+
+    # Warm the lazy first-read work (artist_genres rebuild + the library's
+    # genre/stats caches) off the request path: the rebuild is pending at
+    # every startup by design, and without this the first /ui hit after a
+    # restart pays it inline. A failure here is non-fatal — the first
+    # request just falls back to doing the work lazily, as before.
+    def _warm_db_caches() -> None:
+        try:
+            db.warm_caches()
+        except Exception:
+            log.exception("startup cache warm failed; first request will retry")
+
+    threading.Thread(target=_warm_db_caches, name="db-cache-warm", daemon=True).start()
     try:
         yield
     finally:
@@ -512,9 +525,25 @@ app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
 # (POST /sync or the web UI) started it. Replaced wholesale (never mutated)
 # so readers always see a consistent snapshot; rendered by the UI sync page.
 app.state.full_sync_state = {"summary": None, "error": None, "params": None}
+class _ImmutableStaticFiles(StaticFiles):
+    """StaticFiles with a far-future Cache-Control. Safe because every
+    /static URL is content-addressed: templates reference assets through
+    static_url() (?v=<content hash>) and the font files carry their upstream
+    version in the filename — a changed file is always a new URL. Without
+    this, browsers revalidate app.css/htmx.min.js (conditional GET → 304)
+    on every navigation. The header rides on 304s too so clients that
+    cached a response from before this header stop revalidating."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 app.mount(
     "/static",
-    StaticFiles(directory=str(Path(__file__).parent / "static")),
+    _ImmutableStaticFiles(directory=str(Path(__file__).parent / "static")),
     name="static",
 )
 app.include_router(web_router)

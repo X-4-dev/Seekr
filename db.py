@@ -258,6 +258,19 @@ class Database:
             )
         self._artist_genres_built = gen
 
+    def warm_caches(self) -> None:
+        """Pre-pay the lazy first-read work so no user request has to: the
+        artist_genres rebuild (pending at every startup by design — the
+        generation counter starts stale, see :meth:`_ensure_artist_genres`)
+        plus the genre-list and stats caches the library page renders.
+        Run from a background thread at startup. Racing real requests is
+        fine — the rebuild serialises on the write lock and the caches are
+        atomic attribute swaps — so a request that lands first simply does
+        the work itself, exactly as before."""
+        self._ensure_artist_genres()
+        self.get_all_genres()
+        self.collection_stats()
+
     def ping(self) -> None:
         """Cheap reachability probe for health checks. Raises on failure."""
         with self._ro() as conn:
@@ -515,6 +528,7 @@ class Database:
         limit: Optional[int] = None,
         offset: int = 0,
         with_genres: bool = True,
+        slim: bool = False,
     ) -> list[dict]:
         """Return artists (filtered, name-sorted) each with a ``genres`` list
         attached (distinct genres across the artist's albums; empty for artists
@@ -529,12 +543,18 @@ class Database:
         (the bulk sync walks all of them) use this to avoid both the
         aggregation query and its one-placeholder-per-artist IN list, which
         can exceed SQLite's bound-variable limit on older builds.
+
+        ``slim=True`` selects only ``id`` and ``name`` — all the library
+        index renders — instead of every column. The full row drags
+        ``profile`` (multi-KB bios once the meta fetch has run) through
+        SQLite for each of the page's rows just to be discarded; the slim
+        select is also covered outright by ``idx_artists_name``.
         """
         if genre_ids or with_genres:
             self._ensure_artist_genres()
         where, params = self._artist_filter(q, genre_ids, letter)
 
-        sql = "SELECT * FROM artists"
+        sql = "SELECT id, name FROM artists" if slim else "SELECT * FROM artists"
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY name COLLATE NOCASE, name"
