@@ -321,6 +321,20 @@ class AlbumGenresRequest(BaseModel):
     genres: list[str]
 
 
+class AlbumGenresBulkItem(BaseModel):
+    """One album's genre rewrite within a bulk request."""
+    album_id: int
+    genres: list[str]
+
+
+class AlbumGenresBulkRequest(BaseModel):
+    """Replace the genre sets of many albums in one write transaction.
+    Same semantics per item as POST /albums/{id}/genres; the importers
+    batch their per-album pushes through this to amortize the per-commit
+    WAL fsync (and the HTTP round trip) across the batch."""
+    items: list[AlbumGenresBulkItem]
+
+
 class AlbumOwnRequest(BaseModel):
     """Optional body for POST /albums/{id}/own. `path` is the album's
     directory relative to the music root, POSIX separators (e.g.
@@ -1018,6 +1032,22 @@ def mark_owned(album_id: int, body: Optional[AlbumOwnRequest] = None):
         return {"status": "already_owned"}
     db.set_owned(album_id, True, path=path)
     return {"status": "ok"}
+
+
+@app.post("/albums/genres")
+def set_album_genres_bulk(body: AlbumGenresBulkRequest):
+    """Bulk form of POST /albums/{id}/genres: one write transaction for the
+    whole batch. Unknown album ids are skipped and reported back rather than
+    failing the batch — the scan importers tolerate per-album genre failures
+    and shouldn't lose the rest of a batch to one stale id."""
+    missing = db.set_album_genres_bulk(
+        [(item.album_id, item.genres) for item in body.items]
+    )
+    return {
+        "status": "ok",
+        "updated": len(body.items) - len(missing),
+        "missing": missing,
+    }
 
 
 @app.post("/albums/{album_id}/genres")

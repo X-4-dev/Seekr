@@ -447,8 +447,9 @@ class SeekrClient:
     def get(self, path: str, *, tolerate: tuple[int, ...] = (), **params):
         return self._request("GET", path, params=params or None, tolerate=tolerate)
 
-    def post(self, path: str, payload: Optional[dict] = None):
-        return self._request("POST", path, json=payload)
+    def post(self, path: str, payload: Optional[dict] = None,
+             *, tolerate: tuple[int, ...] = ()):
+        return self._request("POST", path, json=payload, tolerate=tolerate)
 
     def put(self, path: str, payload: Optional[dict] = None):
         return self._request("PUT", path, json=payload)
@@ -1661,6 +1662,10 @@ def _run_scan(
         for d in matched_dirs:
             new_state[str(d)] = list(sigs[d])
 
+    # Push the final partial genre batch before reporting (a dry-run queues
+    # nothing, so this is a no-op there).
+    _flush_album_genres(ctx)
+
     # A dry-run never converged the server, so don't advance the baseline.
     if not dry_run:
         _save_scan_state(music_root, new_state)
@@ -2277,6 +2282,15 @@ class _CollectionCtx:
     # relative to this so the container-side SEEKR_MUSIC_ROOT can resolve
     # them. None disables path reporting.
     music_root: Optional[Path] = None
+    # Genre pushes queued for the bulk endpoint: (album_id, title, genres)
+    # tuples, flushed every _GENRE_BATCH_SIZE albums and at end of run
+    # (_flush_album_genres). title is only for failure logs. The lock covers
+    # the list: import-collection appends from its worker threads.
+    genre_batch: list[tuple[int, str, list[str]]] = field(default_factory=list)
+    genre_batch_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Flipped on the first 404/405 from POST /albums/genres (server predates
+    # the bulk endpoint); later batches go straight to per-album posts.
+    genre_bulk_unsupported: bool = False
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:
@@ -2705,10 +2719,68 @@ def _match_album_by_tag_ids(
     return None
 
 
+# Albums per POST /albums/genres flush. Each server-side commit costs a WAL
+# fsync (~3 ms) and each request a round trip; 50 amortizes both to noise
+# while keeping a lost batch (failed POST) small.
+_GENRE_BATCH_SIZE = 50
+
+
+def _post_album_genres_one(
+    ctx: _CollectionCtx, album_id: int, album_title: str, genres: list[str],
+) -> None:
+    """Single-album genre POST — the pre-bulk wire call, kept as the
+    fallback for servers without POST /albums/genres."""
+    res = ctx.client.post(f"/albums/{album_id}/genres", {"genres": genres})
+    if request_failed(res):
+        log.warning("failed to set genres for %s (album_id=%d): HTTP %d %s",
+                    album_title, album_id, res.status_code, res.detail)
+        _bump(ctx, "albums_genres_failed")
+        return
+    _bump(ctx, "albums_genres_set")
+
+
+def _post_genre_batch(
+    ctx: _CollectionCtx, batch: list[tuple[int, str, list[str]]],
+) -> None:
+    """Send one accumulated batch to the bulk endpoint.
+
+    A 404/405 means the server predates POST /albums/genres: replay this
+    batch per-album and route every later batch the same way. Other failures
+    drop the whole batch (logged + counted) — same never-abort contract as
+    the old per-album push, just with a coarser failure unit."""
+    if not ctx.genre_bulk_unsupported:
+        res = ctx.client.post(
+            "/albums/genres",
+            {"items": [{"album_id": aid, "genres": g} for aid, _, g in batch]},
+            tolerate=(404, 405),
+        )
+        if not request_failed(res):
+            missing = set(res.get("missing") or [])
+            for aid, title, _ in batch:
+                if aid in missing:
+                    log.warning("failed to set genres for %s (album_id=%d): "
+                                "no such album", title, aid)
+            _bump(ctx, "albums_genres_set", len(batch) - len(missing))
+            if missing:
+                _bump(ctx, "albums_genres_failed", len(missing))
+            return
+        if res.status_code not in (404, 405):
+            log.warning("bulk genre update failed (%d albums): HTTP %d %s",
+                        len(batch), res.status_code, res.detail)
+            _bump(ctx, "albums_genres_failed", len(batch))
+            return
+        log.info("server has no bulk genre endpoint; using per-album posts")
+        ctx.genre_bulk_unsupported = True
+    for aid, title, genres in batch:
+        _post_album_genres_one(ctx, aid, title, genres)
+
+
 def _set_album_genres(
     ctx: _CollectionCtx, album_id: int, album_title: str, genres: list[str],
 ) -> None:
-    """Push an album's file-tag genres to the server for the matched row.
+    """Queue an album's file-tag genres for the matched row; full batches
+    flush to the bulk endpoint as they fill, and _flush_album_genres pushes
+    the remainder at end of run — callers must arrange that.
 
     Independent of ownership so re-tagging refreshes genres on already-owned
     albums too. A no-op when the album had no genre tag. Skipped (logged
@@ -2719,13 +2791,22 @@ def _set_album_genres(
         log.info("[DRY] would set genres %s: %s", genres, album_title)
         _bump(ctx, "albums_genres_set")
         return
-    res = ctx.client.post(f"/albums/{album_id}/genres", {"genres": genres})
-    if request_failed(res):
-        log.warning("failed to set genres for %s (album_id=%d): HTTP %d %s",
-                    album_title, album_id, res.status_code, res.detail)
-        _bump(ctx, "albums_genres_failed")
-        return
-    _bump(ctx, "albums_genres_set")
+    with ctx.genre_batch_lock:
+        ctx.genre_batch.append((album_id, album_title, genres))
+        if len(ctx.genre_batch) < _GENRE_BATCH_SIZE:
+            return
+        batch, ctx.genre_batch = ctx.genre_batch, []
+    _post_genre_batch(ctx, batch)
+
+
+def _flush_album_genres(ctx: _CollectionCtx) -> None:
+    """Push any genre updates still queued below the batch threshold. Must
+    run after the last _set_album_genres call (end of scan walk / after the
+    import worker pool joins)."""
+    with ctx.genre_batch_lock:
+        batch, ctx.genre_batch = ctx.genre_batch, []
+    if batch:
+        _post_genre_batch(ctx, batch)
 
 
 def _process_collection_artist(
@@ -2916,6 +2997,10 @@ def _run_import_collection(
                 progress.update(1)
 
         progress.close()
+
+        # Workers have joined; push the final partial genre batch so its
+        # results land in the stats below.
+        _flush_album_genres(ctx)
 
         summary_body = _render_import_summary(
             music_root=music_root,

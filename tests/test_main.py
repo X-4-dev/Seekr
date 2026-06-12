@@ -374,6 +374,32 @@ class AlbumEndpointsTest(_MainFixture):
         self.assertEqual(main.mark_album_wanted(self.album_id)["status"], "ok")
         self.assertEqual(main.unmark_album_wanted(self.album_id)["status"], "ok")
 
+    def test_set_album_genres_ok_and_404(self):
+        res = main.set_album_genres(
+            self.album_id, main.AlbumGenresRequest(genres=["Trip-Hop"]))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_album(self.album_id)],
+            ["Trip-Hop"],
+        )
+        with self.assertRaises(HTTPException):
+            main.set_album_genres(
+                999, main.AlbumGenresRequest(genres=["Rock"]))
+
+    def test_set_album_genres_bulk_reports_missing(self):
+        res = main.set_album_genres_bulk(main.AlbumGenresBulkRequest(items=[
+            main.AlbumGenresBulkItem(
+                album_id=self.album_id, genres=["Trip-Hop", "Electronic"]),
+            main.AlbumGenresBulkItem(album_id=999, genres=["Rock"]),
+        ]))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["missing"], [999])
+        self.assertEqual(
+            {g["name"] for g in self.db.get_genres_for_album(self.album_id)},
+            {"Trip-Hop", "Electronic"},
+        )
+
     def test_fetch_album_tracks_no_tracks_found(self):
         with patch.object(main, "fetch_tracks_for_single_album", return_value=None):
             res = main.fetch_album_tracks(self.album_id)

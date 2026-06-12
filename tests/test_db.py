@@ -836,6 +836,112 @@ class GenreTest(_DBFixture):
         self.assertEqual(self.db.get_all_genres(), [])
 
 
+class GenreBulkTest(_DBFixture):
+    """set_album_genres_bulk: one transaction for many albums (the scan
+    importers batch their per-album pushes through it). Must match
+    set_album_genres semantics per item, skip-and-report unknown albums,
+    and keep the materialized aggregation + genre cache current."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Portishead",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Dummy", 1994),
+            _album_record("Portishead", 1997),
+        ])
+        albums = {a["title"]: a for a in self.db.get_albums_for_artist(self.aid)}
+        self.dummy = albums["Dummy"]["id"]
+        self.self_titled = albums["Portishead"]["id"]
+
+    def test_bulk_sets_many_albums_across_artists(self):
+        bid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Aphex Twin",
+        )
+        self.db.upsert_albums(bid, [_album_record("SAW", 1992)])
+        saw = self.db.get_albums_for_artist(bid)[0]["id"]
+
+        missing = self.db.set_album_genres_bulk([
+            (self.dummy, ["Trip-Hop", "Electronic"]),
+            (self.self_titled, ["Trip-Hop"]),
+            (saw, ["IDM"]),
+        ])
+        self.assertEqual(missing, [])
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_album(self.dummy)],
+            ["Electronic", "Trip-Hop"],
+        )
+        gids = {g["name"]: g["id"] for g in self.db.get_all_genres()}
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(genre_ids=[gids["IDM"]])],
+            ["Aphex Twin"],
+        )
+        self.assertEqual(
+            {a["name"]
+             for a in self.db.get_artists(genre_ids=[gids["Trip-Hop"]])},
+            {"Portishead"},
+        )
+
+    def test_bulk_replaces_and_clears_like_per_album(self):
+        self.db.set_album_genres(self.dummy, ["Rock"])
+        self.db.set_album_genres(self.self_titled, ["Rock"])
+        self.db.set_album_genres_bulk([
+            (self.dummy, ["Jazz", "Funk"]),
+            (self.self_titled, []),
+        ])
+        self.assertEqual(
+            {g["name"] for g in self.db.get_genres_for_album(self.dummy)},
+            {"Jazz", "Funk"},
+        )
+        self.assertEqual(self.db.get_genres_for_album(self.self_titled), [])
+
+    def test_bulk_skips_and_reports_missing_albums(self):
+        missing = self.db.set_album_genres_bulk([
+            (self.dummy, ["Trip-Hop"]),
+            (999999, ["Rock"]),
+        ])
+        self.assertEqual(missing, [999999])
+        # The valid item still landed; the missing one wrote nothing (no
+        # stray "Rock" genre row shows up as in-use).
+        self.assertEqual(
+            [g["name"] for g in self.db.get_genres_for_album(self.dummy)],
+            ["Trip-Hop"],
+        )
+        self.assertNotIn(
+            "Rock", {g["name"] for g in self.db.get_all_genres()}
+        )
+
+    def test_bulk_refreshes_built_table_without_full_rebuild(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        gids = {g["name"]: g["id"] for g in self.db.get_all_genres()}
+        # Prime the materialized table, then rewrite via bulk: the targeted
+        # per-artist refresh (not a stale-marking) must carry the change.
+        self.assertEqual(
+            len(self.db.get_artists(genre_ids=[gids["Trip-Hop"]])), 1
+        )
+        self.db.set_album_genres_bulk([(self.dummy, ["Dub"])])
+        self.assertEqual(
+            self.db.get_artists(genre_ids=[gids["Trip-Hop"]]), []
+        )
+        dub = {g["name"]: g["id"] for g in self.db.get_all_genres()}["Dub"]
+        self.assertEqual(
+            [a["name"] for a in self.db.get_artists(genre_ids=[dub])],
+            ["Portishead"],
+        )
+        self.assertEqual(
+            self.db._artist_genres_built, self.db._artist_genres_gen
+        )
+
+    def test_bulk_invalidates_genre_cache(self):
+        self.db.set_album_genres(self.dummy, ["Trip-Hop"])
+        self.db.get_all_genres()  # prime the cache
+        self.db.set_album_genres_bulk([(self.self_titled, ["Ambient"])])
+        self.assertIn(
+            "Ambient", {g["name"] for g in self.db.get_all_genres()}
+        )
+
+
 class GenreAggregationTest(_DBFixture):
     """Artist-level genres are aggregated with the 30% share rule, not the raw
     album union: a genre tagged on only a small fraction of a sizeable catalog

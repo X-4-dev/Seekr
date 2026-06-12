@@ -1262,17 +1262,20 @@ class Database:
     # Genres (album-level, aggregated to artists)
     # ------------------------------------------------------------------
 
-    def set_album_genres(self, album_id: int, genres: list[str]) -> None:
-        """Replace an album's genre set with ``genres`` (the genre strings
-        read from the album's file tags).
+    def _write_album_genres(
+        self, conn: sqlite3.Connection, album_id: int, genres: list[str],
+    ) -> Optional[int]:
+        """Rewrite one album's genre links inside the caller's transaction.
 
-        Names are deduped by their normalized form (see normalize_genre), so
-        casing/separator variants collapse onto one ``genres`` row; the
-        first-seen display casing is kept as that row's ``name``. Passing an
-        empty list (or one that normalizes to nothing) clears the album's
-        genres. Idempotent: re-running with the same tags is a no-op beyond
-        rewriting the link rows.
-        """
+        Returns the album's artist_id — whose materialized aggregation the
+        caller must refresh before committing — or None when the album
+        doesn't exist (nothing written)."""
+        row = conn.execute(
+            "SELECT artist_id FROM albums WHERE id = ?", (album_id,)
+        ).fetchone()
+        if row is None:
+            return None
+
         # Dedup by normalized key, preserving first-seen display name.
         seen: dict[str, str] = {}
         for raw in genres:
@@ -1284,60 +1287,99 @@ class Database:
                 continue
             seen.setdefault(norm, name)
 
-        with self._tx() as conn:
-            conn.execute(
-                "DELETE FROM album_genres WHERE album_id = ?", (album_id,)
+        conn.execute(
+            "DELETE FROM album_genres WHERE album_id = ?", (album_id,)
+        )
+        if seen:
+            conn.executemany(
+                """
+                INSERT INTO genres (name, normalized_name)
+                VALUES (?, ?)
+                ON CONFLICT(normalized_name) DO NOTHING
+                """,
+                [(name, norm) for norm, name in seen.items()],
             )
-            if seen:
-                conn.executemany(
-                    """
-                    INSERT INTO genres (name, normalized_name)
-                    VALUES (?, ?)
-                    ON CONFLICT(normalized_name) DO NOTHING
-                    """,
-                    [(name, norm) for norm, name in seen.items()],
-                )
-                placeholders = ",".join("?" * len(seen))
-                rows = conn.execute(
-                    f"""
-                    SELECT id FROM genres
-                    WHERE normalized_name IN ({placeholders})
-                    """,
-                    list(seen),
-                ).fetchall()
-                conn.executemany(
-                    """
-                    INSERT OR IGNORE INTO album_genres (album_id, genre_id)
-                    VALUES (?, ?)
-                    """,
-                    [(album_id, r["id"]) for r in rows],
-                )
-            # Refresh the materialized aggregation for the one artist this
-            # rewrite can affect (the share rule is computed per artist, so
-            # no other artist's rows move). The scoped SQL re-derives from
-            # just this artist's albums, so the call stays cheap even when a
-            # scan runs it once per album over a large catalog.
-            row = conn.execute(
-                "SELECT artist_id FROM albums WHERE id = ?", (album_id,)
-            ).fetchone()
-            if row is not None:
-                conn.execute(
-                    "DELETE FROM artist_genres WHERE artist_id = ?",
-                    (row["artist_id"],),
-                )
-                conn.execute(
-                    f"""
-                    INSERT INTO artist_genres (artist_id, genre_id)
-                    SELECT artist_id, genre_id
-                    FROM ({_ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL})
-                    """,
-                    [
-                        row["artist_id"],
-                        row["artist_id"],
-                        *self._genre_formula_params(),
-                    ],
-                )
+            placeholders = ",".join("?" * len(seen))
+            rows = conn.execute(
+                f"""
+                SELECT id FROM genres
+                WHERE normalized_name IN ({placeholders})
+                """,
+                list(seen),
+            ).fetchall()
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO album_genres (album_id, genre_id)
+                VALUES (?, ?)
+                """,
+                [(album_id, r["id"]) for r in rows],
+            )
+        return row["artist_id"]
+
+    def _refresh_artist_genres_for(
+        self, conn: sqlite3.Connection, artist_id: int,
+    ) -> None:
+        """Re-derive one artist's rows in the materialized artist_genres
+        table, inside the caller's transaction (the share rule is computed
+        per artist, so no other artist's rows move). The scoped SQL
+        re-derives from just this artist's albums, so the call stays cheap
+        even when a scan runs it once per album over a large catalog."""
+        conn.execute(
+            "DELETE FROM artist_genres WHERE artist_id = ?", (artist_id,)
+        )
+        conn.execute(
+            f"""
+            INSERT INTO artist_genres (artist_id, genre_id)
+            SELECT artist_id, genre_id
+            FROM ({_ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL})
+            """,
+            [artist_id, artist_id, *self._genre_formula_params()],
+        )
+
+    def set_album_genres(self, album_id: int, genres: list[str]) -> None:
+        """Replace an album's genre set with ``genres`` (the genre strings
+        read from the album's file tags).
+
+        Names are deduped by their normalized form (see normalize_genre), so
+        casing/separator variants collapse onto one ``genres`` row; the
+        first-seen display casing is kept as that row's ``name``. Passing an
+        empty list (or one that normalizes to nothing) clears the album's
+        genres. Idempotent: re-running with the same tags is a no-op beyond
+        rewriting the link rows.
+        """
+        with self._tx() as conn:
+            artist_id = self._write_album_genres(conn, album_id, genres)
+            if artist_id is not None:
+                self._refresh_artist_genres_for(conn, artist_id)
         self._genre_cache = None
+
+    def set_album_genres_bulk(
+        self, items: list[tuple[int, list[str]]],
+    ) -> list[int]:
+        """set_album_genres for many albums in one write transaction.
+
+        The scan/importer clients push genres for every matched album; doing
+        that one album per transaction costs a WAL fsync each (~3 ms), which
+        dominates scan throughput on a large catalog. Batching commits once
+        for the whole list, and the per-artist aggregation refresh runs once
+        per distinct artist rather than once per album.
+
+        Albums that don't exist are skipped (the batch is not aborted) and
+        their ids returned, so the API layer can report them without failing
+        the albums that did land."""
+        missing: list[int] = []
+        artist_ids: set[int] = set()
+        with self._tx() as conn:
+            for album_id, genres in items:
+                artist_id = self._write_album_genres(conn, album_id, genres)
+                if artist_id is None:
+                    missing.append(album_id)
+                else:
+                    artist_ids.add(artist_id)
+            for artist_id in artist_ids:
+                self._refresh_artist_genres_for(conn, artist_id)
+        self._genre_cache = None
+        return missing
 
     def get_all_genres(self) -> list[dict]:
         """Genres that are actually in use, for the genres subpage / filter.
