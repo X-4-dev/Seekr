@@ -142,7 +142,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional, TypeVar
+from typing import Any, Iterable, NamedTuple, Optional, TypeVar
 from urllib.parse import urlencode
 
 import requests
@@ -542,7 +542,9 @@ def get_monitored_artists(c: SeekrClient) -> dict[str, ArtistRecord]:
     Raises SystemExit on API failure — treating failure as "no artists
     monitored" would silently re-add every artist on next import.
     """
-    artists = c.get("/artists")
+    # slim=1: only the identity + cross-ref columns _make_record reads. Old
+    # servers ignore the param and return the full (superset) rows.
+    artists = c.get("/artists", slim=1)
     if request_failed(artists):
         log.error("could not fetch monitored artists — aborting to avoid duplicates")
         raise SystemExit(2)
@@ -563,7 +565,7 @@ def get_monitored_artists_by_cross_ref(
 ]:
     """Load every monitored artist into three lookup tables keyed by each
     cross-reference ID — Discogs, MusicBrainz, Deezer."""
-    artists = c.get("/artists")
+    artists = c.get("/artists", slim=1)
     if request_failed(artists):
         log.error("could not fetch monitored artists — aborting to avoid duplicates")
         raise SystemExit(2)
@@ -1335,10 +1337,19 @@ def _scan_mark_owned_for_dir(
     Returns the set of album directories that matched a monitored album row
     (already-owned, freshly marked owned, or a dry-run would-mark) without
     hitting an API failure. Directories with no matching row are left out so
-    the incremental scan retries them next run (retry-on-no-match)."""
+    the incremental scan retries them next run (retry-on-no-match).
+
+    Every own/path write this artist needs is collected and pushed as a single
+    bulk POST /albums/own (one write transaction, one round trip) instead of
+    one POST per album. The bulk result decides which dirs landed, so the
+    retry-on-failure cache semantics are preserved exactly."""
     c = ctx.client
     albums_by_artist: dict[int, list] = {}
     matched_dirs: set[Path] = set()
+    # Own/path writes deferred to one bulk POST. Each entry carries the album
+    # id + path for the request and the (kind, title, dir) needed to bump the
+    # right stat and record the dir in the incremental cache on success.
+    pending: list[_OwnWrite] = []
 
     for album_dir in album_dirs:
         raw = album_dir.name.strip()
@@ -1389,21 +1400,14 @@ def _scan_mark_owned_for_dir(
                     log.info("[DRY] would update path: %s — %s -> %s",
                              artist_name, matched["title"], relpath)
                     _bump(ctx, "albums_path_updated")
+                    matched_dirs.add(album_dir)
                 else:
-                    res = c.post(f"/albums/{matched['id']}/own",
-                                 {"path": relpath})
-                    if request_failed(res):
-                        log.error("path update failed: %s — %s (HTTP %d)",
-                                  artist_name, matched["title"],
-                                  res.status_code)
-                        _bump(ctx, "albums_failed")
-                        # Stay out of matched_dirs so an incremental re-scan
-                        # retries the update (retry-on-no-match semantics).
-                        continue
-                    log.info("updated path: %s — %s", artist_name,
-                             matched["title"])
-                    _bump(ctx, "albums_path_updated")
-            matched_dirs.add(album_dir)
+                    pending.append(_OwnWrite(
+                        album_id=matched["id"], path=relpath,
+                        kind="path", title=matched["title"], album_dir=album_dir,
+                    ))
+            else:
+                matched_dirs.add(album_dir)
             continue
 
         if ctx.dry_run:
@@ -1412,18 +1416,83 @@ def _scan_mark_owned_for_dir(
             matched_dirs.add(album_dir)
             continue
 
-        res = c.post(f"/albums/{matched['id']}/own",
-                     {"path": relpath} if relpath else None)
-        if request_failed(res):
-            log.error("failed: %s — %s (HTTP %d)",
-                      artist_name, matched["title"], res.status_code)
-            _bump(ctx, "albums_failed")
-            continue
-        log.info("marked owned: %s — %s", artist_name, matched["title"])
-        _bump(ctx, "albums_marked_owned")
-        matched_dirs.add(album_dir)
+        pending.append(_OwnWrite(
+            album_id=matched["id"], path=relpath,
+            kind="own", title=matched["title"], album_dir=album_dir,
+        ))
+
+    if pending:
+        matched_dirs |= _post_owned_batch(ctx, artist_name, pending)
 
     return matched_dirs
+
+
+class _OwnWrite(NamedTuple):
+    """One queued own/path write for the per-artist bulk own POST."""
+    album_id: int
+    path: Optional[str]
+    kind: str   # "own" (mark owned) or "path" (already-owned path backfill)
+    title: str
+    album_dir: Path
+
+
+def _post_owned_batch(
+    ctx: "_CollectionCtx", artist_name: str, pending: list["_OwnWrite"],
+) -> set[Path]:
+    """Push one artist's queued own/path writes as a single bulk POST, falling
+    back to per-album posts against a server without the bulk endpoint.
+
+    Returns the album directories whose write landed — the dirs the caller may
+    record in the incremental cache. A missing id (stale row) or a failed
+    request leaves its dir out so the next scan retries it (same retry-on-no-
+    match contract the old per-album path had, just batched)."""
+    def _ok(item: "_OwnWrite") -> None:
+        if item.kind == "own":
+            log.info("marked owned: %s — %s", artist_name, item.title)
+            _bump(ctx, "albums_marked_owned")
+        else:
+            log.info("updated path: %s — %s", artist_name, item.title)
+            _bump(ctx, "albums_path_updated")
+
+    matched: set[Path] = set()
+    if not ctx.own_bulk_unsupported:
+        res = ctx.client.post(
+            "/albums/own",
+            {"items": [{"album_id": w.album_id, "path": w.path} for w in pending]},
+            tolerate=(404, 405),
+        )
+        if not request_failed(res):
+            missing = set(res.get("missing") or [])
+            for item in pending:
+                if item.album_id in missing:
+                    log.error("failed: %s — %s (album_id=%d not found)",
+                              artist_name, item.title, item.album_id)
+                    _bump(ctx, "albums_failed")
+                    continue
+                _ok(item)
+                matched.add(item.album_dir)
+            return matched
+        if res.status_code not in (404, 405):
+            log.error("bulk own failed (%d albums): HTTP %d %s",
+                      len(pending), res.status_code, res.detail)
+            _bump(ctx, "albums_failed", len(pending))
+            return matched
+        log.info("server has no bulk own endpoint; using per-album posts")
+        ctx.own_bulk_unsupported = True
+
+    for item in pending:
+        res = ctx.client.post(
+            f"/albums/{item.album_id}/own",
+            {"path": item.path} if item.path else None,
+        )
+        if request_failed(res):
+            log.error("failed: %s — %s (HTTP %d)",
+                      artist_name, item.title, res.status_code)
+            _bump(ctx, "albums_failed")
+            continue
+        _ok(item)
+        matched.add(item.album_dir)
+    return matched
 
 
 # ---------------------------------------------------------------------------
@@ -1530,14 +1599,96 @@ def _save_scan_state(music_root: Path, albums: dict[str, list]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _scan_one_artist_dir(
+    ctx: "_CollectionCtx", artist_dir: Path,
+    state: dict[str, list], *, incremental: bool, add_artists: bool,
+    ID3=None, ID3NoHeaderError=None,
+) -> dict[str, list]:
+    """Process one artist directory and return its contribution to the
+    incremental-scan cache ({album_dir_str: signature}).
+
+    This is one scan worker: the bulk-scan loop runs it over a thread pool the
+    same way import-collection fans out _process_collection_artist. Everything
+    it touches on the shared ctx is concurrency-safe — stats go through
+    _bump's lock, artist add/dedup through monitored_lock, genre and own writes
+    through their own batched helpers — so the only per-call state is local.
+    The returned dict is merged by the caller (no shared new_state to lock)."""
+    contributions: dict[str, list] = {}
+    artist_name = artist_dir.name.strip()
+    try:
+        album_dirs = sorted(
+            d for d in artist_dir.iterdir()
+            if d.is_dir() and not d.name.startswith(".")
+        )
+    except (PermissionError, OSError):
+        return contributions
+
+    # One signature per album dir (None == no audio, i.e. nothing to do).
+    # In incremental mode an unchanged signature is carried forward and the
+    # directory isn't reprocessed; only changed/new dirs reach the API.
+    sigs = {d: _album_signature(d) for d in album_dirs}
+    sigs = {d: s for d, s in sigs.items() if s is not None}
+
+    changed_dirs: list[Path] = []
+    for d in album_dirs:
+        sig = sigs.get(d)
+        if sig is None:
+            continue
+        cached = state.get(str(d))
+        if incremental and cached == list(sig):
+            contributions[str(d)] = cached  # unchanged: keep, don't reprocess
+            _bump(ctx, "albums_skipped_unchanged")
+        else:
+            changed_dirs.append(d)
+
+    if not changed_dirs:
+        if sigs:
+            _bump(ctx, "artists_skipped_unchanged")
+        return contributions
+
+    rec = ctx.monitored_by_name.get(artist_lookup_key(artist_name))
+    if rec is not None:
+        artist_ids = [rec.artist_id]
+    elif not add_artists:
+        _bump(ctx, "artists_not_in_db")
+        return contributions
+    else:
+        tag_ids = (
+            _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
+            if ID3 is not None else []
+        )
+        artist_ids = _scan_resolve_and_add(ctx, artist_name, tag_ids)
+        if not artist_ids:
+            log.warning("could not resolve/add artist: %s", artist_name)
+            _bump(ctx, "artists_not_added")
+            return contributions
+        # A dry-run add returns the -1 placeholder, so there's no real
+        # artist on the server to fetch albums from — report and move on.
+        if artist_ids == [-1]:
+            log.info("[DRY] would add artist then mark its albums owned: %s",
+                     artist_name)
+            return contributions
+
+    matched_dirs = _scan_mark_owned_for_dir(
+        ctx, artist_name, changed_dirs, artist_ids, ID3, ID3NoHeaderError,
+    )
+    # Record only matched dirs (retry-on-no-match): a no-match or a failed
+    # POST stays out of the cache so the next run retries it.
+    for d in matched_dirs:
+        contributions[str(d)] = list(sigs[d])
+    return contributions
+
+
 def _run_scan(
     music_root: Path, *, dry_run: bool,
     add_artists: bool = True, monitor_mode: str = "all",
-    incremental: bool = False,
+    incremental: bool = False, workers: int = 1,
 ) -> int:
     c = client()
 
-    artists_resp = c.get("/artists")
+    # slim=1: only the identity + cross-ref columns _make_record reads (old
+    # servers ignore it and return the full superset rows).
+    artists_resp = c.get("/artists", slim=1)
     if request_failed(artists_resp):
         log.error("could not fetch /artists (HTTP %d %s)",
                   artists_resp.status_code, artists_resp.detail)
@@ -1598,69 +1749,30 @@ def _run_scan(
         if d.is_dir() and not d.name.startswith(".")
     )
 
-    for artist_dir in artist_dirs:
-        artist_name = artist_dir.name.strip()
-        try:
-            album_dirs = sorted(
-                d for d in artist_dir.iterdir()
-                if d.is_dir() and not d.name.startswith(".")
-            )
-        except (PermissionError, OSError):
-            continue
-
-        # One signature per album dir (None == no audio, i.e. nothing to do).
-        # In incremental mode an unchanged signature is carried forward and the
-        # directory isn't reprocessed; only changed/new dirs reach the API.
-        sigs = {d: _album_signature(d) for d in album_dirs}
-        sigs = {d: s for d, s in sigs.items() if s is not None}
-
-        changed_dirs: list[Path] = []
-        for d in album_dirs:
-            sig = sigs.get(d)
-            if sig is None:
+    # Fan the per-artist work out over a thread pool. Each artist is a serial
+    # chain of proxied upstream calls, so the work is I/O-latency-bound and
+    # scales with worker count up to the rotator's IP pool — the same model
+    # import-collection uses. Each worker returns its own cache contribution;
+    # the main thread merges them as futures complete (no shared new_state to
+    # lock). ctx serializes the genuinely shared writes internally.
+    log.info("scanning %d artist directories with %d worker(s)",
+             len(artist_dirs), workers)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {
+            ex.submit(
+                _scan_one_artist_dir, ctx, artist_dir, state,
+                incremental=incremental, add_artists=add_artists,
+                ID3=ID3, ID3NoHeaderError=ID3NoHeaderError,
+            ): artist_dir
+            for artist_dir in artist_dirs
+        }
+        for fut in as_completed(futs):
+            exc = fut.exception()
+            if exc:
+                log.error("scan worker failed for %s: %s",
+                          futs[fut].name, exc)
                 continue
-            cached = state.get(str(d))
-            if incremental and cached == list(sig):
-                new_state[str(d)] = cached  # unchanged: keep, don't reprocess
-                stats["albums_skipped_unchanged"] += 1
-            else:
-                changed_dirs.append(d)
-
-        if not changed_dirs:
-            if sigs:
-                stats["artists_skipped_unchanged"] += 1
-            continue
-
-        rec = by_name.get(artist_lookup_key(artist_name))
-        if rec is not None:
-            artist_ids = [rec.artist_id]
-        elif not add_artists:
-            stats["artists_not_in_db"] += 1
-            continue
-        else:
-            tag_ids = (
-                _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
-                if ID3 is not None else []
-            )
-            artist_ids = _scan_resolve_and_add(ctx, artist_name, tag_ids)
-            if not artist_ids:
-                log.warning("could not resolve/add artist: %s", artist_name)
-                stats["artists_not_added"] += 1
-                continue
-            # A dry-run add returns the -1 placeholder, so there's no real
-            # artist on the server to fetch albums from — report and move on.
-            if artist_ids == [-1]:
-                log.info("[DRY] would add artist then mark its albums owned: %s",
-                         artist_name)
-                continue
-
-        matched_dirs = _scan_mark_owned_for_dir(
-            ctx, artist_name, changed_dirs, artist_ids, ID3, ID3NoHeaderError,
-        )
-        # Record only matched dirs (retry-on-no-match): a no-match or a failed
-        # POST stays out of the cache so the next run retries it.
-        for d in matched_dirs:
-            new_state[str(d)] = list(sigs[d])
+            new_state.update(fut.result())
 
     # Push the final partial genre batch before reporting (a dry-run queues
     # nothing, so this is a no-op there).
@@ -1704,6 +1816,13 @@ def cmd_scan(args: list[str]) -> None:
              "before that check runs) — so run a full scan (omit this flag) "
              "after any DB rebuild or after enabling ZIP downloads.",
     )
+    p.add_argument(
+        "--workers", type=int, default=None,
+        help="client-side concurrency for the per-artist scan. Default: "
+             "MAX_WORKERS, else PROXY_IP_COUNT, else "
+             f"{DEFAULT_IMPORT_WORKERS} (clamped to 1-{MAX_IMPORT_WORKERS}); "
+             "mirrors import-collection so the same env var scales both.",
+    )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
 
@@ -1713,6 +1832,12 @@ def cmd_scan(args: list[str]) -> None:
 
     _setup_logging(verbose=ns.verbose)
 
+    workers = (
+        _clamp_import_workers(ns.workers)
+        if ns.workers is not None
+        else _default_import_workers()
+    )
+
     root = Path(ns.music_root).expanduser().resolve()
     if not root.exists() or not root.is_dir():
         error(f"invalid music root: {root}")
@@ -1720,7 +1845,7 @@ def cmd_scan(args: list[str]) -> None:
     sys.exit(_run_scan(
         root, dry_run=ns.dry_run,
         add_artists=ns.add_artists, monitor_mode=ns.monitor_mode,
-        incremental=ns.incremental,
+        incremental=ns.incremental, workers=workers,
     ))
 
 
@@ -2291,6 +2416,9 @@ class _CollectionCtx:
     # Flipped on the first 404/405 from POST /albums/genres (server predates
     # the bulk endpoint); later batches go straight to per-album posts.
     genre_bulk_unsupported: bool = False
+    # Same idea for POST /albums/own (the scan's per-artist bulk own): flipped
+    # on the first 404/405 so later artists skip straight to per-album posts.
+    own_bulk_unsupported: bool = False
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:

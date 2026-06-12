@@ -122,6 +122,21 @@ class ArtistReadTest(_MainFixture):
         filtered = main.list_artists(q="port")
         self.assertEqual([a["name"] for a in filtered], ["Portishead"])
 
+    def test_list_artists_slim_returns_cross_ref_columns_only(self):
+        self._add_artist("Portishead", sid="1", discogs_id=11,
+                         mb_id="mbid-1", deezer_id=21)
+        rows = main.list_artists(q=None, slim=True)
+        self.assertEqual(len(rows), 1)
+        # Slim carries the identity + cross-ref columns the importers need...
+        self.assertEqual(
+            rows[0],
+            {"id": rows[0]["id"], "name": "Portishead",
+             "discogs_id": 11, "mb_id": "mbid-1", "deezer_id": 21},
+        )
+        # ...and nothing else (no bio/profile, no genres hydration).
+        self.assertNotIn("profile", rows[0])
+        self.assertNotIn("genres", rows[0])
+
     def test_get_artist_404(self):
         with self.assertRaises(HTTPException) as cm:
             main.get_artist(999)
@@ -399,6 +414,27 @@ class AlbumEndpointsTest(_MainFixture):
             {g["name"] for g in self.db.get_genres_for_album(self.album_id)},
             {"Trip-Hop", "Electronic"},
         )
+
+    def test_mark_owned_bulk_marks_and_reports_missing(self):
+        res = main.mark_owned_bulk(main.AlbumOwnBulkRequest(items=[
+            main.AlbumOwnBulkItem(album_id=self.album_id, path="Test/A (2000)"),
+            main.AlbumOwnBulkItem(album_id=999, path=None),
+        ]))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["missing"], [999])
+        row = self.db.get_album(self.album_id)
+        self.assertEqual(row["owned"], 1)
+        self.assertEqual(row["path"], "Test/A (2000)")
+
+    def test_mark_owned_bulk_rejects_bad_paths(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.mark_owned_bulk(main.AlbumOwnBulkRequest(items=[
+                main.AlbumOwnBulkItem(album_id=self.album_id, path="../escape"),
+            ]))
+        self.assertEqual(cm.exception.status_code, 422)
+        # The batch 422'd before any write: the album stays unowned.
+        self.assertEqual(self.db.get_album(self.album_id)["owned"], 0)
 
     def test_fetch_album_tracks_no_tracks_found(self):
         with patch.object(main, "fetch_tracks_for_single_album", return_value=None):

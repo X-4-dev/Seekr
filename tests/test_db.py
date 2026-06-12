@@ -405,6 +405,42 @@ class OwnershipAndMonitorTest(_DBFixture):
         # m007: fresh DBs must expose the scan-reported path column.
         self.assertIsNone(self.db.get_album(self.first_id)["path"])
 
+    def test_set_owned_bulk_marks_owned_with_paths(self):
+        missing = self.db.set_owned_bulk([
+            (self.first_id, "Test/First (2000)"),
+            (self.second_id, None),
+        ])
+        self.assertEqual(missing, [])
+        first = self.db.get_album(self.first_id)
+        second = self.db.get_album(self.second_id)
+        # Same own semantics as set_owned(.., True): monitored cleared, locked.
+        self.assertEqual(first["owned"], 1)
+        self.assertEqual(first["monitored"], 0)
+        self.assertEqual(first["monitor_override"], 1)
+        self.assertEqual(first["path"], "Test/First (2000)")
+        self.assertEqual(second["owned"], 1)
+        self.assertIsNone(second["path"])
+
+    def test_set_owned_bulk_reports_missing_without_aborting(self):
+        missing = self.db.set_owned_bulk([
+            (self.first_id, None),
+            (999_999, None),
+        ])
+        self.assertEqual(missing, [999_999])
+        # The real album still got owned despite the stale id in the batch.
+        self.assertEqual(self.db.get_album(self.first_id)["owned"], 1)
+
+    def test_set_owned_bulk_already_owned_only_updates_changed_path(self):
+        self.db.set_owned(self.first_id, True, path="Old/First")
+        # No path: an already-owned, web-UI-style own must not clobber the
+        # stored location.
+        self.db.set_owned_bulk([(self.first_id, None)])
+        self.assertEqual(self.db.get_album(self.first_id)["path"], "Old/First")
+        # A changed path backfills.
+        self.db.set_owned_bulk([(self.first_id, "New/First (2000)")])
+        self.assertEqual(self.db.get_album(self.first_id)["path"],
+                         "New/First (2000)")
+
 
 class TrackCandidatesTest(_DBFixture):
     """get_track_candidates selects the album set a track fetch should
