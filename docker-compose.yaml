@@ -37,7 +37,7 @@ services:
       # - /path/to/your/music:/music:ro
 
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8000/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
       interval: 30s
       timeout: 5s
       retries: 3

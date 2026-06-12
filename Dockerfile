@@ -67,7 +67,7 @@ EXPOSE 8000
 
 # Healthcheck hits the unauthenticated /health route.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- http://localhost:8000/health > /dev/null || exit 1
+    CMD wget -qO- http://127.0.0.1:8000/health > /dev/null || exit 1
 
 # tini → uvicorn. Single worker because the in-process write lock and
 # APScheduler-less BackgroundTasks both assume one process.
