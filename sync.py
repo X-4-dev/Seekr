@@ -838,11 +838,14 @@ def sync_all_artists(
     if max_workers is None:
         max_workers = default_parallel_artists(db)
 
-    # Genre hydration skipped: the sync only needs id/name/synced_at, and
+    # The sync only needs id/name/synced_at, so select exactly those: a full
+    # SELECT * drags every artist's multi-KB `profile` bio into the dispatch
+    # list (and the futures dict pins it for the whole multi-hour run), and
     # attaching genres runs the aggregation query plus an IN list with one
-    # placeholder per artist — wasted work (and a bound-variable-limit risk
-    # on older SQLite) for a 15k-artist walk.
-    artists = db.get_artists(with_genres=False)
+    # placeholder per artist — all wasted work for a 15k-artist walk.
+    artists = db.get_artists(
+        with_genres=False, columns=("id", "name", "synced_at"),
+    )
     total = len(artists)
 
     filters_applied: list[str] = []
@@ -972,7 +975,10 @@ def backfill_discogs_ids(
 
     Returns a summary dict: scanned/resolved/filled/skipped_collision/unresolved.
     """
-    artists = db.get_artists(with_genres=False)
+    # Only id/name/discogs_id are touched here; skip the bios a SELECT * drags.
+    artists = db.get_artists(
+        with_genres=False, columns=("id", "name", "discogs_id"),
+    )
     if name_prefix:
         needle = name_prefix.strip().casefold()
         artists = [a for a in artists if a["name"].casefold().startswith(needle)]

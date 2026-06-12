@@ -25,6 +25,7 @@ from fastapi import (
     Query,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -343,6 +344,21 @@ class AlbumOwnRequest(BaseModel):
     path: Optional[str] = None
 
 
+class AlbumOwnBulkItem(BaseModel):
+    """One album in a bulk own request. `path` is optional and validated the
+    same way as the single endpoint's body."""
+    album_id: int
+    path: Optional[str] = None
+
+
+class AlbumOwnBulkRequest(BaseModel):
+    """Mark many albums owned in one write transaction. Same per-item
+    semantics as POST /albums/{id}/own; the scan batches its per-album owns
+    through this to amortize the per-commit WAL fsync (and the HTTP round
+    trip) across the batch."""
+    items: list[AlbumOwnBulkItem]
+
+
 class UserCreateRequest(BaseModel):
     """Create an account. `role` is one of webauth.ROLES (admin/user/downloader);
     `password` must be at least MIN_PASSWORD_LEN characters."""
@@ -472,7 +488,13 @@ async def _auth_middleware(request, call_next):
     # old full access. Public paths skip the lookup; they need no auth anyway.
     if request.session.get("authed") and not is_public(path):
         user_id = request.session.get("user_id")
-        user = db.get_user(user_id) if user_id is not None else None
+        # get_user is a synchronous SQLite point read; run it on the threadpool
+        # so a slow disk / WAL checkpoint blocks only this request rather than
+        # stalling the whole event loop (this middleware runs on every request).
+        user = (
+            await run_in_threadpool(db.get_user, user_id)
+            if user_id is not None else None
+        )
         if user is None or request.session.get("pwfp") != hash_fingerprint(
             user["password_hash"]
         ):
@@ -638,7 +660,24 @@ def list_artists(
         description="Comma-separated genre ids; returns artists having at "
         "least one album tagged with ANY of them (OR).",
     ),
+    slim: bool = Query(
+        False,
+        description="Return only identity + cross-reference columns "
+        "(id, name, discogs_id, mb_id, deezer_id) and skip genre hydration. "
+        "The shape the scan/import CLIs need to build their dedup tables, "
+        "without dragging multi-KB bios across the wire. Old servers ignore "
+        "this param and return the full rows (a superset), so the CLIs can "
+        "send it unconditionally.",
+    ),
 ):
+    if slim:
+        return [
+            _clean_artist(a)
+            for a in db.get_artists(
+                q=q, genre_ids=_parse_genre_ids(genres),
+                cross_ref=True, with_genres=False,
+            )
+        ]
     return [_clean_artist(a) for a in db.get_artists(q=q, genre_ids=_parse_genre_ids(genres))]
 
 
@@ -1016,6 +1055,27 @@ def artist_albums(artist_id: int):
     if not db.get_artist(artist_id):
         raise HTTPException(404, "Artist not found")
     return db.get_albums_for_artist(artist_id)
+
+
+@app.post("/albums/own")
+def mark_owned_bulk(body: AlbumOwnBulkRequest):
+    """Bulk form of POST /albums/{id}/own: one write transaction for the whole
+    batch. Paths are validated per item; an invalid path 422s the request (the
+    scan only ever sends paths it derived from the music root). Unknown album
+    ids are skipped and reported back rather than failing the batch — the scan
+    tolerates per-album own failures and shouldn't lose the rest of a batch to
+    one stale id."""
+    items = [
+        (item.album_id,
+         _validate_album_path(item.path) if item.path else None)
+        for item in body.items
+    ]
+    missing = db.set_owned_bulk(items)
+    return {
+        "status": "ok",
+        "updated": len(items) - len(missing),
+        "missing": missing,
+    }
 
 
 @app.post("/albums/{album_id}/own")

@@ -143,6 +143,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Columns of the artists table — the allowlist for get_artists(columns=...),
+# which interpolates names into the SELECT. Callers pass literals, but
+# validating against this set keeps a typo (or any future caller) from
+# building a broken or injected query.
+_ARTIST_COLUMNS = frozenset({
+    "id", "source", "source_artist_id", "name", "profile", "thumb",
+    "discogs_id", "mb_id", "deezer_id", "monitor_mode", "added_at", "synced_at",
+})
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -561,6 +571,8 @@ class Database:
         offset: int = 0,
         with_genres: bool = True,
         slim: bool = False,
+        cross_ref: bool = False,
+        columns: Optional[tuple[str, ...]] = None,
     ) -> list[dict]:
         """Return artists (filtered, name-sorted) each with a ``genres`` list
         attached (distinct genres across the artist's albums; empty for artists
@@ -581,12 +593,38 @@ class Database:
         ``profile`` (multi-KB bios once the meta fetch has run) through
         SQLite for each of the page's rows just to be discarded; the slim
         select is also covered outright by ``idx_artists_name``.
+
+        ``cross_ref=True`` selects the identity + cross-reference columns
+        (``id, name, discogs_id, mb_id, deezer_id``) and nothing else — the
+        shape the scan/import CLIs need to build their dedup lookup tables.
+        Like ``slim`` it skips ``profile``; pair it with ``with_genres=False``
+        so the whole-library fetch the importers do carries no bios and runs
+        no genre hydration (nor its one-placeholder-per-artist IN list).
+        ``cross_ref`` takes precedence over ``slim`` if both are set.
+
+        ``columns`` selects an explicit column list (validated against
+        ``_ARTIST_COLUMNS``) for callers that need a specific slim shape the
+        flags above don't cover — e.g. the full-library sync walk, which wants
+        only ``id, name, synced_at`` and must not drag every ``profile`` bio
+        into the worker dispatch list. It takes precedence over both flags;
+        pair it with ``with_genres=False``.
         """
         if genre_ids or with_genres:
             self._ensure_artist_genres()
         where, params = self._artist_filter(q, genre_ids, letter)
 
-        sql = "SELECT id, name FROM artists" if slim else "SELECT * FROM artists"
+        if columns is not None:
+            bad = [c for c in columns if c not in _ARTIST_COLUMNS]
+            if bad:
+                raise ValueError(f"unknown artist column(s): {bad}")
+            cols = ", ".join(columns)
+        elif cross_ref:
+            cols = "id, name, discogs_id, mb_id, deezer_id"
+        elif slim:
+            cols = "id, name"
+        else:
+            cols = "*"
+        sql = f"SELECT {cols} FROM artists"
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY name COLLATE NOCASE, name"
@@ -1156,6 +1194,73 @@ class Database:
                     (monitored, _now(), album_id),
                 )
         self._stats_cache = None
+
+    def set_owned_bulk(
+        self, items: list[tuple[int, Optional[str]]],
+    ) -> list[int]:
+        """Mark many albums owned (with optional scan-reported paths) in one
+        write transaction — the bulk form of the own/path branch of
+        :meth:`set_owned` and :meth:`set_album_path`.
+
+        The scan marks every matched album owned; doing that one album per
+        transaction costs a WAL fsync each (~3 ms) plus an HTTP round trip,
+        which dominates a first-time / post-rebuild scan of a large library.
+        Batching commits once for the whole list.
+
+        Per item ``(album_id, path)``:
+
+        * a not-yet-owned album is owned (``monitored`` cleared,
+          ``monitor_override`` set, exactly as ``set_owned(.., True)`` with the
+          default ``force_monitor=False``); ``path`` is written when given.
+        * an already-owned album is left owned and only its ``path`` is
+          updated, and only when a non-empty value that differs is supplied —
+          mirroring the ``mark_owned`` endpoint's already-owned branch so a
+          web-UI own (no path) isn't clobbered.
+
+        Albums that don't exist are skipped (the batch is not aborted) and
+        their ids returned, so the API layer can report them without failing
+        the rest of the batch."""
+        missing: list[int] = []
+        now = _now()
+        with self._tx() as conn:
+            for album_id, path in items:
+                row = conn.execute(
+                    "SELECT owned, path FROM albums WHERE id = ?",
+                    (album_id,),
+                ).fetchone()
+                if row is None:
+                    missing.append(album_id)
+                    continue
+                if row["owned"]:
+                    # Already owned: only a changed, non-empty path is a write.
+                    if path is not None and path != row["path"]:
+                        conn.execute(
+                            "UPDATE albums SET path = ?, updated_at = ? WHERE id = ?",
+                            (path, now, album_id),
+                        )
+                    continue
+                if path is not None:
+                    conn.execute(
+                        """
+                        UPDATE albums SET
+                            owned = 1, monitored = 0, monitor_override = 1,
+                            path = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (path, now, album_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE albums SET
+                            owned = 1, monitored = 0, monitor_override = 1,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, album_id),
+                    )
+        self._stats_cache = None
+        return missing
 
     def set_album_path(self, album_id: int, path: str) -> None:
         """Update the scan-reported album directory path. Used when a scan

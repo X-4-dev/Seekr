@@ -84,13 +84,16 @@ class ArtistLookupKeyTest(unittest.TestCase):
 class _FakeClient:
     def __init__(
         self, artists, albums_by_id, *, post_ok=True,
-        search=None, add_response=None,
+        search=None, add_response=None, bulk_own_unsupported=False,
     ):
         self._artists = artists
         self._albums = albums_by_id
         self.posts: list[str] = []
         self.post_payloads: list[tuple[str, dict | None]] = []
         self._post_ok = post_ok
+        # Simulate a server that predates POST /albums/own (404), so the scan
+        # falls back to per-album /albums/{id}/own posts.
+        self._bulk_own_unsupported = bulk_own_unsupported
         # Discogs name-search results + the POST /artists response, used by
         # the add-missing-artist path. Default to "no search hits" so tests
         # that don't opt in see an unknown artist simply not get added.
@@ -107,7 +110,7 @@ class _FakeClient:
         aid = int(path.split("/")[2])
         return self._albums.get(aid, [])
 
-    def post(self, path, payload=None):
+    def post(self, path, payload=None, *, tolerate=()):
         self.posts.append(path)
         self.post_payloads.append((path, payload))
         if path == "/artists":
@@ -116,9 +119,15 @@ class _FakeClient:
                 return cli._RequestFailed(500, "boom")
             resp = self._add_response
             return resp() if callable(resp) else resp
-        if self._post_ok:
-            return {"status": "ok"}
-        return cli._RequestFailed(500, "boom")
+        if path == "/albums/own" and self._bulk_own_unsupported:
+            return cli._RequestFailed(404, "no such route")
+        if not self._post_ok:
+            return cli._RequestFailed(500, "boom")
+        if path == "/albums/own":
+            # Bulk own: report nothing missing so every queued item lands.
+            items = (payload or {}).get("items", [])
+            return {"status": "ok", "updated": len(items), "missing": []}
+        return {"status": "ok"}
 
 
 def _music_tree(tmp: Path, layout: dict):
@@ -147,11 +156,38 @@ class RunScanTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
-        # The own POST carries the album dir relative to the scan root, in
-        # POSIX form regardless of host OS.
+        # The own write is batched into one bulk POST per artist; the item
+        # carries the album dir relative to the scan root, POSIX form
+        # regardless of host OS.
         self.assertEqual(fake.post_payloads, [
-            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+            ("/albums/own",
+             {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])
+
+    def test_bulk_own_falls_back_to_per_album_on_404(self):
+        # An old server without POST /albums/own (404) makes the scan replay
+        # the batch as per-album /albums/{id}/own posts.
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)", "Roseland (1998)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [
+                {"id": 10, "title": "Dummy", "year": 1994, "owned": 0},
+                {"id": 11, "title": "Roseland", "year": 1998, "owned": 0},
+            ]},
+            bulk_own_unsupported=True,
+        )
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        # One bulk attempt (404), then a per-album post for each matched album
+        # (dirs scan in sorted order, so the per-album posts are deterministic).
+        self.assertEqual(fake.posts.count("/albums/own"), 1)
+        per_album = {p: payload for p, payload in fake.post_payloads
+                     if p != "/albums/own"}
+        self.assertEqual(per_album, {
+            "/albums/10/own": {"path": "Portishead/Dummy (1994)"},
+            "/albums/11/own": {"path": "Portishead/Roseland (1998)"},
+        })
 
     def test_dry_run_does_not_post(self):
         _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
@@ -185,7 +221,8 @@ class RunScanTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             cli._run_scan(self.root, dry_run=False)
         self.assertEqual(fake.post_payloads, [
-            ("/albums/10/own", {"path": "Portishead/Dummy (1994)"}),
+            ("/albums/own",
+             {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])
 
     def test_already_owned_backfill_dry_run_does_not_post(self):
@@ -241,7 +278,12 @@ class RunScanTest(unittest.TestCase):
         # Default monitor mode for scan-added artists is "all".
         self.assertEqual(fake.added_payloads[0]["monitor_mode"], "all")
         self.assertIn("/artists", fake.posts)
-        self.assertIn("/albums/22/own", fake.posts)
+        self.assertIn("/albums/own", fake.posts)
+        self.assertEqual(
+            fake.post_payloads[-1],
+            ("/albums/own",
+             {"items": [{"album_id": 22, "path": "Boards of Canada/Geogaddi (2002)"}]}),
+        )
 
     def test_dry_run_does_not_add_unknown_artist(self):
         _music_tree(self.root, {"Boards of Canada": ["Geogaddi (2002)"]})
@@ -396,7 +438,7 @@ class IncrementalScanTest(unittest.TestCase):
         first = self._fake(owned=0)
         with patch.object(cli, "client", return_value=first):
             cli._run_scan(self.root, dry_run=False, incremental=True)
-        self.assertEqual(first.posts, ["/albums/10/own"])
+        self.assertEqual(first.posts, ["/albums/own"])
         self.assertTrue(self.state_file.exists())
 
         # Nothing changed on disk; the second run must not hit the API at all.
@@ -418,7 +460,7 @@ class IncrementalScanTest(unittest.TestCase):
         second = self._fake(owned=0)
         with patch.object(cli, "client", return_value=second):
             cli._run_scan(self.root, dry_run=False, incremental=True)
-        self.assertEqual(second.posts, ["/albums/10/own"])
+        self.assertEqual(second.posts, ["/albums/own"])
 
     def test_no_match_not_cached_and_retried(self):
         import json
