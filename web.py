@@ -278,12 +278,16 @@ _RELEASE_TYPE_ORDER = (
 
 def _prepare_albums(
     db, artist_id: int, sort: str, direction: str, owned: str, rtype: str = "all"
-) -> tuple[list[dict], str, str, str, str, list[str]]:
+) -> tuple[list[dict], str, str, str, str, list[str], bool]:
     """Fetch an artist's albums and apply the requested owned/release-type
     filters and column sort. Returns the albums plus the normalized state
-    (sort, direction, owned, rtype) and the release types present on the
+    (sort, direction, owned, rtype), the release types present on the
     artist (in canonical order) so callers can echo valid state and build
-    the type dropdown."""
+    the type dropdown, and ``has_downloadable`` — whether any of the
+    artist's albums is owned with a scan-reported path. The last is computed
+    over the *unfiltered* fetch so ?owned=missing doesn't hide the
+    discography download button, and is returned here so callers don't
+    re-query the whole album list to learn it."""
     if sort not in _ALBUM_SORTS:
         sort = "year"
     if direction not in ("asc", "desc"):
@@ -299,6 +303,8 @@ def _prepare_albums(
     release_types = [t for t in _RELEASE_TYPE_ORDER if t in present]
     if rtype not in present:
         rtype = "all"
+    # Likewise computed over the full list, before the filters below prune it.
+    has_downloadable = any(a["owned"] and a.get("path") for a in albums)
 
     if owned == "owned":
         albums = [a for a in albums if a["owned"]]
@@ -307,7 +313,7 @@ def _prepare_albums(
     if rtype != "all":
         albums = [a for a in albums if a["release_type"] == rtype]
     albums.sort(key=_ALBUM_SORTS[sort], reverse=(direction == "desc"))
-    return albums, sort, direction, owned, rtype, release_types
+    return albums, sort, direction, owned, rtype, release_types, has_downloadable
 
 
 def _albums_fragment(
@@ -321,7 +327,7 @@ def _albums_fragment(
 ) -> Response:
     """Render just the albums table — the HTMX swap target shared by the
     sort/filter controls and the monitor-mode and want-all actions."""
-    albums, sort, direction, owned, rtype, release_types = _prepare_albums(
+    albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
         db, artist["id"], sort, direction, owned, rtype
     )
     return templates.TemplateResponse(
@@ -841,7 +847,7 @@ def artist_art(request: Request, artist_id: int, kind: str):
     other so a half-populated row still shows something."""
     if kind not in ("thumb", "image"):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    artist = request.app.state.db.get_artist(artist_id)
+    artist = request.app.state.db.get_artist_art(artist_id)
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     if kind == "image":
@@ -856,7 +862,7 @@ def album_art(request: Request, album_id: int):
     """An album's cover: the merged source thumb, else the Cover Art
     Archive's deterministic URL for MB-only albums (404 when CAA has no
     art — the template's onerror reveals the placeholder)."""
-    album = request.app.state.db.get_album(album_id)
+    album = request.app.state.db.get_album_art(album_id)
     # Downloaders only ever see owned albums (see album_tracks) — keep their
     # reachable artwork consistent with that.
     if album is None or (not _is_member(request) and not album["owned"]):
@@ -1029,8 +1035,8 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
-    albums, sort, direction, owned, rtype, release_types = _prepare_albums(
-        db, artist_id, sort, direction, owned, rtype
+    albums, sort, direction, owned, rtype, release_types, has_downloadable = (
+        _prepare_albums(db, artist_id, sort, direction, owned, rtype)
     )
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
@@ -1047,12 +1053,10 @@ def artist_detail(
             rtype=rtype,
             release_types=release_types,
             downloads_enabled=downloads_enabled,
-            # Computed over the unfiltered list so ?owned=missing doesn't
-            # hide the discography download button.
-            has_downloadable=downloads_enabled and any(
-                a["owned"] and a.get("path")
-                for a in db.get_albums_for_artist(artist_id)
-            ),
+            # has_downloadable comes from _prepare_albums (computed over the
+            # unfiltered list, so ?owned=missing doesn't hide the discography
+            # download button) — no second full album query needed.
+            has_downloadable=downloads_enabled and has_downloadable,
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
             **_artist_sync_ctx(artist),
@@ -1258,7 +1262,7 @@ def artist_sync_status(
     # sort/filter, carried by hx-include) so the new discography shows up
     # without a manual reload.
     if poll and _artist_sync_state.get("artist_id") == artist_id:
-        albums, sort, direction, owned, rtype, release_types = _prepare_albums(
+        albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
             db, artist_id, sort, direction, owned, rtype
         )
         ctx.update(

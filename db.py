@@ -170,6 +170,15 @@ class Database:
         # flip owned: upsert_albums, set_owned, and remove_artist (cascade)
         # invalidate it; no other writer touches the counted columns.
         self._stats_cache: Optional[dict] = None
+        # Cached settings-table reads, keyed by settings key -> stored value
+        # (None when the key has no row). get_setting populates it; every
+        # write path (set_setting/delete_setting) clears it via
+        # _invalidate_settings_caches. The settings table is tiny and rarely
+        # written but read on hot paths (per art request, per page that
+        # checks downloads), so a fresh SELECT each time was pure waste.
+        # Cleared by atomic dict swap, like the other caches, so a racing
+        # populate at worst writes into the discarded dict.
+        self._settings_value_cache: dict = {}
         # Staleness tracking for the materialized artist_genres table (see
         # the aggregation comment above). A generation counter rather than a
         # bool so an invalidation can't be lost to a racing rebuild: writers
@@ -195,6 +204,17 @@ class Database:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
+        # synchronous=NORMAL is the durability-safe pairing with WAL: it drops
+        # an fsync per commit (the ~3 ms cost set_album_genres_bulk fights with
+        # batching, and every scan/import/sync write pays) while still being
+        # corruption-safe — the only exposure is losing the *last* committed
+        # transaction on an OS crash/power loss, never a damaged file. The rest
+        # are pure read/scratch speedups: a larger per-connection page cache
+        # (~16 MB), in-memory temp tables/sorts, and memory-mapped reads.
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA mmap_size=268435456")
         self._tls.conn = conn
         return conn
 
@@ -424,6 +444,18 @@ class Database:
         with self._ro() as conn:
             row = conn.execute(
                 "SELECT * FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_artist_art(self, artist_id: int) -> Optional[dict]:
+        """Just the image URLs the art endpoint needs ({image, thumb}), or
+        None when the artist doesn't exist. Avoids dragging ``profile`` (the
+        multi-KB bio) through SQLite on every hero-image request — the
+        narrow select is also covered outright by the artist's PK."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT image, thumb FROM artists WHERE id = ?",
                 (artist_id,),
             ).fetchone()
             return dict(row) if row else None
@@ -963,6 +995,20 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def get_album_art(self, album_id: int) -> Optional[dict]:
+        """Just the fields the album-art endpoint needs ({owned, thumb,
+        mb_release_group_id}), or None when the album doesn't exist. Skips
+        the rest of the wide album row on a per-cover-image hot path."""
+        with self._ro() as conn:
+            row = conn.execute(
+                """
+                SELECT owned, thumb, mb_release_group_id
+                FROM albums WHERE id = ?
+                """,
+                (album_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def get_albums_for_artist(self, artist_id: int) -> list[dict]:
         with self._ro() as conn:
             rows = conn.execute(
@@ -1453,11 +1499,16 @@ class Database:
     # ------------------------------------------------------------------
 
     def get_setting(self, key: str) -> Optional[str]:
+        cache = self._settings_value_cache
+        if key in cache:
+            return cache[key]
         with self._ro() as conn:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key = ?", (key,)
             ).fetchone()
-            return row["value"] if row else None
+            value = row["value"] if row else None
+        cache[key] = value
+        return value
 
     def set_setting(self, key: str, value: str) -> None:
         with self._tx() as conn:
@@ -1487,6 +1538,10 @@ class Database:
         self._genre_params_cache = None
         self._genre_cache = None
         self._artist_genres_gen += 1
+        # Drop cached settings reads (atomic swap, not .clear(), so a
+        # concurrent reader either sees the old full dict or the new empty
+        # one — never a half-cleared one).
+        self._settings_value_cache = {}
 
     # ------------------------------------------------------------------
     # Users (accounts + permission roles)

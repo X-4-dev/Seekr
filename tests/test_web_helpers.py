@@ -80,14 +80,14 @@ class PrepareAlbumsTest(unittest.TestCase):
 
     def test_release_types_offered_in_canonical_order(self):
         # Album precedes EP in the canonical order regardless of insertion.
-        *_, release_types = web._prepare_albums(
+        *_, release_types, _ = web._prepare_albums(
             self.db, self.aid, sort="year", direction="asc", owned="all",
         )
         self.assertEqual(release_types, ["Album", "EP"])
 
     def test_unknown_release_type_falls_back_to_all(self):
         # A type the artist has no releases of is ignored, not an empty table.
-        albums, *_, rtype, _ = web._prepare_albums(
+        albums, *_, rtype, _, _ = web._prepare_albums(
             self.db, self.aid, sort="year", direction="asc", owned="all",
             rtype="Soundtrack",
         )
@@ -95,7 +95,7 @@ class PrepareAlbumsTest(unittest.TestCase):
         self.assertEqual(len(albums), 3)
 
     def test_invalid_params_normalised(self):
-        albums, sort, direction, owned, rtype, release_types = web._prepare_albums(
+        albums, sort, direction, owned, rtype, release_types, _ = web._prepare_albums(
             self.db, self.aid, sort="bogus", direction="sideways", owned="weird",
             rtype="weird",
         )
