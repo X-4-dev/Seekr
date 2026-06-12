@@ -4,11 +4,11 @@
   <th class="sortable {{ 'sorted' if active else '' }}">
     {# Real href so the header is keyboard-focusable and Enter-activatable;
        htmx intercepts the click when JS is on. #}
-    <a href="/ui/artists/{{ artist.id }}/albums?sort={{ key }}&dir={{ next_dir }}&owned={{ owned }}"
+    <a href="/ui/artists/{{ artist.id }}/albums?sort={{ key }}&dir={{ next_dir }}&owned={{ owned }}&rtype={{ rtype }}"
        hx-get="/ui/artists/{{ artist.id }}/albums"
        hx-target="#albums-wrap" hx-swap="innerHTML"
        hx-vals='{"sort": "{{ key }}", "dir": "{{ next_dir }}"}'
-       hx-include="#owned-filter">
+       hx-include="#owned-filter, #rtype-filter">
       {{ label }}{% if active %} <span class="sort-arrow">{{ '▲' if dir == 'asc' else '▼' }}</span>{% endif %}
     </a>
   </th>
@@ -20,12 +20,27 @@
     <select id="owned-filter" name="owned"
             hx-get="/ui/artists/{{ artist.id }}/albums"
             hx-target="#albums-wrap" hx-swap="innerHTML"
+            hx-include="#rtype-filter"
             hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}"}'>
       <option value="all" {{ 'selected' if owned == 'all' else '' }}>All</option>
       <option value="owned" {{ 'selected' if owned == 'owned' else '' }}>Owned</option>
       <option value="missing" {{ 'selected' if owned == 'missing' else '' }}>Missing</option>
     </select>
   </label>
+  {% if release_types %}
+  <label class="inline">Type
+    <select id="rtype-filter" name="rtype"
+            hx-get="/ui/artists/{{ artist.id }}/albums"
+            hx-target="#albums-wrap" hx-swap="innerHTML"
+            hx-include="#owned-filter"
+            hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}"}'>
+      <option value="all" {{ 'selected' if rtype == 'all' else '' }}>All types</option>
+      {% for t in release_types %}
+      <option value="{{ t }}" {{ 'selected' if rtype == t else '' }}>{{ t }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
 </div>
 {% endif %}
 {# State for the page-level monitor-mode / want-all controls to preserve via hx-include. #}
@@ -33,7 +48,7 @@
 <input type="hidden" id="dir-state" name="dir" value="{{ dir }}">
 
 {% if not albums %}
-  <div class="empty">{{ 'No albums match this filter.' if owned != 'all' else 'No albums synced yet.' }}</div>
+  <div class="empty">{{ 'No albums match this filter.' if owned != 'all' or rtype != 'all' else 'No albums synced yet.' }}</div>
 {% else %}
 <div class="table-scroll">
 <table class="albums">

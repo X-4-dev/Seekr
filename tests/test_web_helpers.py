@@ -71,11 +71,37 @@ class PrepareAlbumsTest(unittest.TestCase):
     def test_missing_filter(self):
         self.assertEqual(set(self._titles(owned="missing")), {"Alpha", "NoYear"})
 
-    def test_invalid_params_normalised(self):
-        albums, sort, direction, owned = web._prepare_albums(
-            self.db, self.aid, sort="bogus", direction="sideways", owned="weird",
+    def test_release_type_filter(self):
+        self.assertEqual(set(self._titles(rtype="Album")), {"Beta", "NoYear"})
+        self.assertEqual(self._titles(rtype="EP"), ["Alpha"])
+
+    def test_release_type_filter_combines_with_owned(self):
+        self.assertEqual(self._titles(owned="missing", rtype="Album"), ["NoYear"])
+
+    def test_release_types_offered_in_canonical_order(self):
+        # Album precedes EP in the canonical order regardless of insertion.
+        *_, release_types = web._prepare_albums(
+            self.db, self.aid, sort="year", direction="asc", owned="all",
         )
-        self.assertEqual((sort, direction, owned), ("year", "asc", "all"))
+        self.assertEqual(release_types, ["Album", "EP"])
+
+    def test_unknown_release_type_falls_back_to_all(self):
+        # A type the artist has no releases of is ignored, not an empty table.
+        albums, *_, rtype, _ = web._prepare_albums(
+            self.db, self.aid, sort="year", direction="asc", owned="all",
+            rtype="Soundtrack",
+        )
+        self.assertEqual(rtype, "all")
+        self.assertEqual(len(albums), 3)
+
+    def test_invalid_params_normalised(self):
+        albums, sort, direction, owned, rtype, release_types = web._prepare_albums(
+            self.db, self.aid, sort="bogus", direction="sideways", owned="weird",
+            rtype="weird",
+        )
+        self.assertEqual(
+            (sort, direction, owned, rtype), ("year", "asc", "all", "all"),
+        )
 
 
 class CsrfHelperTest(unittest.TestCase):

@@ -307,6 +307,35 @@ class UiGetPageTest(_RouteFixture):
         )
         self.assertEqual(r.status_code, 200)
 
+    def test_release_type_filter_dropdown_and_filtering(self):
+        aid = self._artist("Typed")
+        self.db.upsert_albums(aid, [
+            {
+                "title": "Full Length", "year": 2000, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": 1,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            },
+            {
+                "title": "Short One", "year": 2001, "thumb": None,
+                "release_type": "EP", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": 2,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            },
+        ])
+        # The detail page offers the type dropdown with the present types.
+        detail = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertIn('id="rtype-filter"', detail.text)
+        self.assertIn(">Album</option>", detail.text)
+        self.assertIn(">EP</option>", detail.text)
+        # Filtering to EP drops the Album row from the fragment.
+        ep = self.client.get(
+            f"/ui/artists/{aid}/albums?rtype=EP", headers=_HEADERS
+        )
+        self.assertEqual(ep.status_code, 200)
+        self.assertIn("Short One", ep.text)
+        self.assertNotIn("Full Length", ep.text)
+
     def test_album_cover_falls_back_to_cover_art_archive(self):
         # An MB-only album has no source thumb; its row links the Cover Art
         # Archive's deterministic front-cover URL instead. An album with

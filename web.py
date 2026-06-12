@@ -267,14 +267,23 @@ _ALBUM_SORTS = {
     "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
 }
 _OWNED_FILTERS = ("all", "owned", "missing")
+# Canonical display order for the release-type filter dropdown — the common
+# types first, then the rest. Only types actually present on the artist are
+# offered, so the menu never lists an option that filters to nothing.
+_RELEASE_TYPE_ORDER = (
+    "Album", "EP", "Single", "Compilation", "Live",
+    "Soundtrack", "Remix", "Mixtape", "Demo", "Other",
+)
 
 
 def _prepare_albums(
-    db, artist_id: int, sort: str, direction: str, owned: str
-) -> tuple[list[dict], str, str, str]:
-    """Fetch an artist's albums and apply the requested owned-filter and
-    column sort. Returns the albums plus the normalized (sort, direction,
-    owned) so callers can echo valid state back into the template."""
+    db, artist_id: int, sort: str, direction: str, owned: str, rtype: str = "all"
+) -> tuple[list[dict], str, str, str, str, list[str]]:
+    """Fetch an artist's albums and apply the requested owned/release-type
+    filters and column sort. Returns the albums plus the normalized state
+    (sort, direction, owned, rtype) and the release types present on the
+    artist (in canonical order) so callers can echo valid state and build
+    the type dropdown."""
     if sort not in _ALBUM_SORTS:
         sort = "year"
     if direction not in ("asc", "desc"):
@@ -283,12 +292,22 @@ def _prepare_albums(
         owned = "all"
 
     albums = db.get_albums_for_artist(artist_id)
+    # Release types present on the artist, in canonical order — the options
+    # the dropdown offers. Computed before any filtering so the menu is stable
+    # regardless of the active owned/type filter.
+    present = {a["release_type"] for a in albums if a["release_type"]}
+    release_types = [t for t in _RELEASE_TYPE_ORDER if t in present]
+    if rtype not in present:
+        rtype = "all"
+
     if owned == "owned":
         albums = [a for a in albums if a["owned"]]
     elif owned == "missing":
         albums = [a for a in albums if not a["owned"]]
+    if rtype != "all":
+        albums = [a for a in albums if a["release_type"] == rtype]
     albums.sort(key=_ALBUM_SORTS[sort], reverse=(direction == "desc"))
-    return albums, sort, direction, owned
+    return albums, sort, direction, owned, rtype, release_types
 
 
 def _albums_fragment(
@@ -298,11 +317,12 @@ def _albums_fragment(
     sort: str = "year",
     direction: str = "asc",
     owned: str = "all",
+    rtype: str = "all",
 ) -> Response:
     """Render just the albums table — the HTMX swap target shared by the
     sort/filter controls and the monitor-mode and want-all actions."""
-    albums, sort, direction, owned = _prepare_albums(
-        db, artist["id"], sort, direction, owned
+    albums, sort, direction, owned, rtype, release_types = _prepare_albums(
+        db, artist["id"], sort, direction, owned, rtype
     )
     return templates.TemplateResponse(
         request,
@@ -313,6 +333,8 @@ def _albums_fragment(
             "sort": sort,
             "dir": direction,
             "owned": owned,
+            "rtype": rtype,
+            "release_types": release_types,
             "downloads_enabled": _downloads_enabled(request),
             **_caps(request),
         },
@@ -995,6 +1017,7 @@ def artist_detail(
     sort: str = "year",
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
+    rtype: str = "all",
 ):
     db = request.app.state.db
     artist = db.get_artist(artist_id)
@@ -1005,8 +1028,8 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
-    albums, sort, direction, owned = _prepare_albums(
-        db, artist_id, sort, direction, owned
+    albums, sort, direction, owned, rtype, release_types = _prepare_albums(
+        db, artist_id, sort, direction, owned, rtype
     )
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
@@ -1020,6 +1043,8 @@ def artist_detail(
             sort=sort,
             dir=direction,
             owned=owned,
+            rtype=rtype,
+            release_types=release_types,
             downloads_enabled=downloads_enabled,
             # Computed over the unfiltered list so ?owned=missing doesn't
             # hide the discography download button.
@@ -1041,8 +1066,9 @@ def artist_albums(
     sort: str = "year",
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
+    rtype: str = "all",
 ):
-    """HTMX fragment behind the sort-header links and the owned filter."""
+    """HTMX fragment behind the sort-header links and the owned/type filters."""
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
@@ -1050,7 +1076,7 @@ def artist_albums(
     # Downloaders are pinned to owned albums (see artist_detail).
     if not _is_member(request):
         owned = "owned"
-    return _albums_fragment(request, db, artist, sort, direction, owned)
+    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
 
 
 @router.post("/ui/artists/{artist_id}/monitor-mode", include_in_schema=False)
@@ -1061,6 +1087,7 @@ def set_monitor_mode(
     sort: str = Form("year"),
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
+    rtype: str = Form("all"),
 ):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -1070,7 +1097,7 @@ def set_monitor_mode(
     if not db.set_monitor_mode(artist_id, monitor_mode):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return _albums_fragment(
-        request, db, db.get_artist(artist_id), sort, direction, owned
+        request, db, db.get_artist(artist_id), sort, direction, owned, rtype
     )
 
 
@@ -1081,6 +1108,7 @@ def mark_all_wanted(
     sort: str = Form("year"),
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
+    rtype: str = Form("all"),
 ):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -1096,7 +1124,7 @@ def mark_all_wanted(
         except Exception:
             log.exception("track fetch failed for %s", artist["name"])
     db.set_wanted_for_artist(artist_id, True)
-    return _albums_fragment(request, db, artist, sort, direction, owned)
+    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
 
 
 @router.post("/ui/artists/{artist_id}/unwanted", include_in_schema=False)
@@ -1106,6 +1134,7 @@ def unmark_all_wanted(
     sort: str = Form("year"),
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
+    rtype: str = Form("all"),
 ):
     """Clear every wanted mark for the artist — the inverse of
     mark_all_wanted (and the UI face of DELETE /artists/{id}/wanted)."""
@@ -1116,7 +1145,7 @@ def unmark_all_wanted(
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     db.set_wanted_for_artist(artist_id, False)
-    return _albums_fragment(request, db, artist, sort, direction, owned)
+    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
 
 
 @router.post("/ui/artists/{artist_id}/delete", include_in_schema=False)
@@ -1211,6 +1240,7 @@ def artist_sync_status(
     sort: str = "year",
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
+    rtype: str = "all",
 ):
     running = _artist_sync_lock.locked()
     if poll and running:
@@ -1227,12 +1257,13 @@ def artist_sync_status(
     # sort/filter, carried by hx-include) so the new discography shows up
     # without a manual reload.
     if poll and _artist_sync_state.get("artist_id") == artist_id:
-        albums, sort, direction, owned = _prepare_albums(
-            db, artist_id, sort, direction, owned
+        albums, sort, direction, owned, rtype, release_types = _prepare_albums(
+            db, artist_id, sort, direction, owned, rtype
         )
         ctx.update(
             refresh_albums=True, albums=albums,
             sort=sort, dir=direction, owned=owned,
+            rtype=rtype, release_types=release_types,
         )
     return templates.TemplateResponse(
         request, "_artist_sync_status.html", ctx,
