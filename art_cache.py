@@ -40,13 +40,16 @@ from __future__ import annotations
 
 import hashlib
 import io
+import ipaddress
 import logging
 import os
+import socket
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
@@ -144,6 +147,83 @@ def recompress(body: bytes, max_edge: int) -> Optional[tuple[bytes, str]]:
                     "original", len(body), exc_info=True)
         return None
     return out.getvalue(), "image/webp"
+
+
+# ---------------------------------------------------------------------------
+# SSRF guard
+#
+# Image URLs reach this module from the DB (artist thumb/image, album cover).
+# Most are server-derived from the sources, but the `thumb` on POST /artists
+# and /ui/add is caller-supplied, so a low-privilege user could otherwise
+# point an <img> at an internal address and have the server fetch it (the
+# fetch is a direct outbound request — it does NOT ride the source proxy).
+# Restrict outbound art fetches to http(s) URLs that resolve exclusively to
+# public, routable addresses; anything pointing at loopback, link-local
+# (incl. cloud metadata 169.254.169.254), private, or otherwise reserved
+# space is refused before a connection is made.
+#
+# Residual risk: DNS rebinding (a name that passes this check then re-resolves
+# to a private IP at connect time) is not fully closed here — requests resolves
+# the name again itself. For an artwork cache that is an acceptable trade-off;
+# the higher-value attacks (direct internal hostnames/IPs, metadata IPs) are
+# blocked.
+# ---------------------------------------------------------------------------
+
+
+def _addr_is_public(host: str) -> bool:
+    """True only if every address `host` resolves to is global/public.
+    A literal IP is checked directly; a hostname is resolved and ALL of its
+    A/AAAA records must be public (fail closed on resolution error)."""
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError, OSError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        sockaddr = info[4]
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return False
+        # Unwrap IPv4-mapped IPv6 (::ffff:127.0.0.1) and other embedded-IPv4
+        # forms (6to4, Teredo) to their IPv4 address: the category flags below
+        # don't reliably classify the wrapper, so a mapped loopback/private
+        # address could otherwise slip through. Re-check against the real IPv4.
+        mapped = getattr(ip, "ipv4_mapped", None) or getattr(
+            ip, "sixtofour", None
+        ) or getattr(ip, "teredo", None)
+        if mapped is not None:
+            # teredo returns (server, client); the client is the routable host.
+            ip = mapped[1] if isinstance(mapped, tuple) else mapped
+        # is_global is the strict test; also reject the categories it doesn't
+        # always cover, so reserved/loopback/link-local/private all fail.
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def is_fetchable_url(url: str) -> bool:
+    """Whether `url` is safe for the server to fetch: an http(s) URL whose
+    host resolves only to public addresses (see the SSRF-guard note above)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    host = parts.hostname
+    if not host:
+        return False
+    return _addr_is_public(host)
 
 
 @dataclass(slots=True)
@@ -248,6 +328,15 @@ class ArtCache:
         if hit is not None:
             return hit
         if self._negative_fresh(url):
+            return None
+
+        # SSRF guard: never let the server fetch a non-public/non-http(s)
+        # target. The URL can be caller-influenced (the `thumb` on add), and
+        # this fetch is a direct outbound request, not proxied. Negative-mark
+        # it so a poisoned row isn't re-checked (and re-resolved) every render.
+        if not is_fetchable_url(url):
+            log.warning("art fetch refused for non-public/invalid URL: %s", url)
+            self._record_miss(url)
             return None
 
         self._pace()

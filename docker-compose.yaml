@@ -1,12 +1,14 @@
 services:
   seekr:
-    build: .
-    image: seekr:latest
+    image: registry.example/seekr:latest
     container_name: seekr
     restart: unless-stopped
 
+    # Bind to loopback only: traffic must enter through the Caddy edge
+    # (TLS, security headers, CrowdSec). Publishing on 0.0.0.0 would expose
+    # the app directly over plain HTTP and bypass the edge — see Caddyfile.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
     # All environment configuration lives in .env. See .env.example for the
     # full list of supported variables and their defaults. env_file is more

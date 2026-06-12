@@ -1530,7 +1530,11 @@ def partial_source_health(request: Request):
             if not ok:
                 note = "empty response — bad token/key or upstream trouble"
         except Exception as exc:
-            note = f"{type(exc).__name__}: {exc}"[:160]
+            # redact_url strips any proxy credential the exception may carry
+            # (requests' ProxyError embeds the full scheme://user:pass@host).
+            note = settings_catalog.redact_url(
+                f"{type(exc).__name__}: {exc}"
+            )[:160]
             log.warning("source health probe failed for %s: %s", name, note)
         return {
             "name": name, "ok": ok, "note": note,

@@ -77,7 +77,12 @@ class _CacheFixture(unittest.TestCase):
             if calls is not None:
                 calls.append(u)
             return response
-        with patch.object(self.cache._session, "get", side_effect=_get):
+        # These tests stub the network and use non-resolvable fake hosts to
+        # exercise the caching/disk behaviour; the SSRF URL guard (which does
+        # real DNS resolution and is covered by SsrfGuardTest below) would
+        # reject those hosts before the stub, so neutralize it here.
+        with patch.object(self.cache._session, "get", side_effect=_get), \
+                patch("art_cache.is_fetchable_url", return_value=True):
             return self.cache.fetch(url, max_edge=max_edge)
 
 
@@ -237,7 +242,10 @@ class WarmTest(_CacheFixture):
         def _get(u, timeout=None, stream=False):
             calls.append(u)
             return _resp()
-        with patch.object(self.cache._session, "get", side_effect=_get):
+        # Fake hosts + stubbed network: bypass the DNS-based SSRF guard, which
+        # is covered on its own in SsrfGuardTest.
+        with patch.object(self.cache._session, "get", side_effect=_get), \
+                patch("art_cache.is_fetchable_url", return_value=True):
             fetched = self.cache.warm([
                 None, "http://cdn/a.jpg", "http://cdn/b.jpg",
                 "http://cdn/b.jpg",
@@ -280,6 +288,63 @@ class HelpersTest(unittest.TestCase):
                 first = art_cache.cache_for(db)
                 second = art_cache.cache_for(db)
             self.assertIs(first, second)
+
+
+class SsrfGuardTest(_CacheFixture):
+    """The outbound art fetch must refuse non-public / non-http(s) targets so
+    a caller-supplied image URL (the `thumb` on add) can't make the server
+    reach internal addresses (cloud metadata, loopback, RFC1918, …)."""
+
+    def test_is_fetchable_url_rejects_unsafe_targets(self):
+        for url in (
+            "http://169.254.169.254/latest/meta-data/",  # cloud metadata
+            "http://127.0.0.1:8000/health",              # loopback IP
+            "http://localhost/x",                         # loopback name
+            "http://10.0.0.5/x",                          # private
+            "http://192.168.1.10/x",                      # private
+            "http://[::1]/x",                             # ipv6 loopback
+            "file:///etc/passwd",                         # non-http scheme
+            "gopher://host/x",                            # non-http scheme
+            "http:///nohost",                             # no host
+        ):
+            self.assertFalse(
+                art_cache.is_fetchable_url(url), f"should reject {url}"
+            )
+
+    def test_is_fetchable_url_allows_public_https(self):
+        # Patch DNS so the test doesn't depend on the network; the public IP
+        # makes the guard return True.
+        addrinfo = [(None, None, None, None, ("93.184.216.34", 0))]
+        with patch("art_cache.socket.getaddrinfo", return_value=addrinfo):
+            self.assertTrue(
+                art_cache.is_fetchable_url("https://i.discogs.com/x.jpg")
+            )
+
+    def test_is_fetchable_url_rejects_ipv4_mapped_private(self):
+        # A hostname that resolves to an IPv4-mapped IPv6 wrapper around an
+        # internal address (::ffff:127.0.0.1, ::ffff:10.0.0.5) must be unwrapped
+        # and rejected — the IPv6 category flags alone don't catch the mapping.
+        for mapped in ("::ffff:127.0.0.1", "::ffff:10.0.0.5", "::ffff:169.254.169.254"):
+            addrinfo = [(None, None, None, None, (mapped, 0, 0, 0))]
+            with patch("art_cache.socket.getaddrinfo", return_value=addrinfo):
+                self.assertFalse(
+                    art_cache.is_fetchable_url("http://sneaky.example/x"),
+                    f"should reject mapped {mapped}",
+                )
+
+    def test_fetch_refuses_unsafe_url_without_network(self):
+        # A poisoned row pointing at the metadata IP must never reach the
+        # session, and must be negative-cached so it isn't re-resolved.
+        with patch.object(
+            self.cache._session, "get",
+            side_effect=AssertionError("SSRF guard let the request through"),
+        ):
+            self.assertIsNone(
+                self.cache.fetch("http://169.254.169.254/latest/meta-data/")
+            )
+        self.assertTrue(
+            self.cache._negative_fresh("http://169.254.169.254/latest/meta-data/")
+        )
 
 
 if __name__ == "__main__":
