@@ -1,0 +1,42 @@
+{% macro result_row(label, count, names) %}
+  {% if names %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for n in names %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+{% if error %}
+  <div class="error-box">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="lastfm-summary">
+    <p class="lead">Similar to <strong>{{ summary.seed_artist }}</strong> — {{ summary.requested }}
+      artist{{ '' if summary.requested == 1 else 's' }} returned.</p>
+    <ul class="results">
+      {{ result_row("Added", summary.added, summary.added_names) }}
+      {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
+      {{ result_row("No MusicBrainz id (skipped)", summary.no_mbid, summary.no_mbid_names) }}
+      {% if summary.failed %}
+      <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
+      {% endif %}
+    </ul>
+    {% if summary.added %}
+    <p><a href="/ui">View your library →</a></p>
+    {% endif %}
+    {% if summary.errors %}
+    <details>
+      <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+{% endif %}

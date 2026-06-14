@@ -93,6 +93,12 @@ Identifiers:
                                                 Last.fm has no mbid for are
                                                 skipped.
 
+    seekr lastfm-similar-import <artist>     Discover and add the artists Last.fm
+                                                considers similar to a seed artist
+                                                (e.g. 'Radiohead'). Same options
+                                                as lastfm-tag-import: --count,
+                                                --monitor-mode, --resync-existing.
+
     seekr import-collection <path>           Import a tagged music collection
                                                 (reads source IDs from MP3 tags
                                                 for accurate cross-source artist
@@ -3298,6 +3304,60 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
             print(f"    - {err}")
 
 
+def cmd_lastfm_similar_import(args: list[str]) -> None:
+    p = argparse.ArgumentParser(prog="seekr lastfm-similar-import")
+    p.add_argument("artist", help="seed artist name, e.g. 'Radiohead'")
+    p.add_argument(
+        "--count", type=int, default=25,
+        help="number of similar artists to import (1-1000, default 25)",
+    )
+    p.add_argument(
+        "--monitor-mode", default="all",
+        choices=["none", "all", "selected"],
+        help="monitor mode for imported artists (default: all, which monitors "
+             "every album of each imported artist)",
+    )
+    p.add_argument(
+        "--resync-existing", action="store_true",
+        help="re-sync artists that are already in the library (refreshes "
+             "their discographies; spends extra rate-limited source calls)",
+    )
+    ns = p.parse_args(args)
+
+    if not (1 <= ns.count <= 1000):
+        error("--count must be between 1 and 1000")
+
+    # Same long-running, add-and-sync-per-artist shape as the tag import: size
+    # the client timeout to the import so it rides out the whole run rather than
+    # timing out mid-flight. Floor 600s; ~30s/artist; cap 1h.
+    timeout = max(600, min(ns.count * 30, 3600))
+    c = SeekrClient(BASE_URL, api_key=API_KEY, timeout=timeout)
+    try:
+        result = c.post("/import/lastfm-similar", {
+            "artist": ns.artist,
+            "count": ns.count,
+            "monitor_mode": ns.monitor_mode,
+            "resync_existing": ns.resync_existing,
+        })
+    finally:
+        c.close()
+
+    if request_failed(result):
+        error(f"import failed ({result.status_code}): "
+              f"{result.detail or 'request failed'}")
+
+    print(f"Similar to '{result.get('seed_artist', ns.artist)}': "
+          f"{result.get('requested', 0)} artists returned")
+    print(f"  added:           {result.get('added', 0)}")
+    print(f"  already present: {result.get('already_existing', 0)}")
+    print(f"  no MusicBrainz id (skipped): {result.get('no_mbid', 0)}")
+    failed = result.get("failed", 0)
+    if failed:
+        print(f"  failed:          {failed}")
+        for err in result.get("errors", [])[:10]:
+            print(f"    - {err}")
+
+
 # ===========================================================================
 # § main
 # ===========================================================================
@@ -3321,6 +3381,7 @@ COMMANDS = {
     "scan": cmd_scan,
     "import-collection": cmd_import_collection,
     "lastfm-tag-import": cmd_lastfm_tag_import,
+    "lastfm-similar-import": cmd_lastfm_similar_import,
 }
 
 
