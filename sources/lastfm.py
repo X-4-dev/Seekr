@@ -1,15 +1,17 @@
 """
-Last.fm source client — artist *discovery* by tag.
+Last.fm source client — artist *discovery*.
 
 Unlike the discogs/musicbrainz/deezer clients, Last.fm is not a content
 source: it never supplies albums or tracks and is not part of the sync
-priority chain. It exists only to answer "who are the top artists for this
-tag?" (e.g. 'shoegaze', 'post-rock'), which the tag importer then feeds into
-the normal artist-add flow keyed on each artist's MusicBrainz id.
+priority chain. It exists only to answer discovery questions that feed the
+normal artist-add flow keyed on each artist's MusicBrainz id:
+  - "who are the top artists for this tag?" (`tag.gettopartists`, e.g.
+    'shoegaze', 'post-rock') — the tag importer.
+  - "who is similar to this artist?" (`artist.getSimilar`) — the
+    similar-artists importer.
 
-Mirrors Lidarr's Last.fm "Tag" import list: a single call to
-`tag.gettopartists` returning up to `limit` artists, each with a name and an
-(often empty) MusicBrainz id.
+Mirrors Lidarr's Last.fm import lists: a single call returning up to `limit`
+artists, each with a name and an (often empty) MusicBrainz id.
 """
 
 from __future__ import annotations
@@ -146,6 +148,54 @@ class LastfmClient(BaseClient):
             return []
 
         container = data.get("topartists")
+        if not isinstance(container, dict):
+            return []
+        artists = container.get("artist")
+        if not isinstance(artists, list):
+            return []
+
+        out: list[dict] = []
+        for item in artists:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("name") or "").strip()
+            if not name:
+                continue
+            mbid = (item.get("mbid") or "").strip() or None
+            out.append({"name": name, "mbid": mbid})
+        return out
+
+    def similar_artists(self, artist: str, limit: int = 25) -> list[dict]:
+        """Return the artists Last.fm considers similar to `artist`.
+
+        Each entry is ``{"name": str, "mbid": str | None}``, ordered as Last.fm
+        returns them (descending similarity). As with `top_artists_for_tag`, the
+        MusicBrainz id is what the importer anchors on, but Last.fm leaves it
+        empty for many artists; those come back with ``mbid=None`` and are the
+        caller's to skip or resolve by name.
+
+        Returns ``[]`` on a transport failure or a response without a usable
+        ``similarartists.artist`` array.
+        """
+        artist = (artist or "").strip()
+        if not artist:
+            return []
+        limit = max(1, min(int(limit), MAX_LIMIT))
+
+        data = self.get_json(
+            API_BASE,
+            params={
+                "method": "artist.getSimilar",
+                "artist": artist,
+                "limit": limit,
+                "api_key": self._api_key,
+                "format": "json",
+            },
+        )
+        if not data:
+            return []
+
+        container = data.get("similarartists")
         if not isinstance(container, dict):
             return []
         artists = container.get("artist")

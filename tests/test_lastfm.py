@@ -1,12 +1,13 @@
-"""Tests for the Last.fm tag importer.
+"""Tests for the Last.fm tag and similar-artists importers.
 
 Covers three layers without any network:
-  - LastfmClient.top_artists_for_tag response parsing (mbid handling, null
-    tolerance, limit clamping) with get_json stubbed.
+  - LastfmClient.top_artists_for_tag / similar_artists response parsing (mbid
+    handling, null tolerance, limit clamping) with get_json stubbed.
   - lane_count / per-IP floor selection, matching the other source clients.
-  - import_lastfm_tag orchestration: mbid-only filtering and the
-    added/already_existing/no_mbid/failed tally, with add_and_sync_artist
-    stubbed.
+  - import_lastfm_tag / import_lastfm_similar orchestration: mbid-only filtering
+    and the added/already_existing/no_mbid/failed tally, with add_and_sync_artist
+    stubbed. Both importers share _import_artist_list, so the similar tests focus
+    on the seed-label difference and re-confirm the shared mechanics.
 """
 
 from __future__ import annotations
@@ -96,6 +97,78 @@ class TopArtistsParseTest(unittest.TestCase):
         self.assertFalse(LastfmClient("", "ua").enabled)
 
 
+class SimilarArtistsParseTest(unittest.TestCase):
+    """artist.getSimilar parsing — same shape as top_artists_for_tag but keyed
+    on the `similarartists` container instead of `topartists`."""
+
+    def _client(self) -> LastfmClient:
+        return LastfmClient("key", "ua")
+
+    def test_parses_name_and_mbid(self):
+        c = self._client()
+        payload = {"similarartists": {"artist": [
+            {"name": "Ride", "mbid": "def-456"},
+            {"name": "Lush", "mbid": "ghi-789"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("Slowdive", 25)
+        self.assertEqual(out, [
+            {"name": "Ride", "mbid": "def-456"},
+            {"name": "Lush", "mbid": "ghi-789"},
+        ])
+
+    def test_empty_mbid_becomes_none(self):
+        c = self._client()
+        payload = {"similarartists": {"artist": [{"name": "Nobody", "mbid": ""}]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("Slowdive")
+        self.assertEqual(out, [{"name": "Nobody", "mbid": None}])
+
+    def test_drops_nameless_entries(self):
+        c = self._client()
+        payload = {"similarartists": {"artist": [
+            {"name": "", "mbid": "x"},
+            {"mbid": "y"},
+            "garbage",
+            {"name": "Real", "mbid": "z"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("Slowdive")
+        self.assertEqual(out, [{"name": "Real", "mbid": "z"}])
+
+    def test_missing_or_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, {}, {"similarartists": None}, {"similarartists": {}},
+                        {"similarartists": {"artist": None}},
+                        {"similarartists": {"artist": {}}},
+                        {"topartists": {"artist": [{"name": "X"}]}}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.similar_artists("x"), [], payload)
+
+    def test_blank_artist_short_circuits(self):
+        c = self._client()
+        with patch.object(c, "get_json") as gj:
+            self.assertEqual(c.similar_artists("   "), [])
+        gj.assert_not_called()
+
+    def test_request_params_and_limit_clamp(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return {"similarartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.similar_artists("Radiohead", 99999)
+        self.assertEqual(seen["params"]["method"], "artist.getSimilar")
+        self.assertEqual(seen["params"]["artist"], "Radiohead")
+        self.assertEqual(seen["params"]["api_key"], "key")
+        self.assertEqual(seen["params"]["format"], "json")
+        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+
+
 # ---------------------------------------------------------------------------
 # Lane / rate-floor configuration
 # ---------------------------------------------------------------------------
@@ -123,6 +196,9 @@ class _FakeLastfm:
         self._artists = artists
 
     def top_artists_for_tag(self, tag, limit):
+        return self._artists
+
+    def similar_artists(self, artist, limit):
         return self._artists
 
 
@@ -316,6 +392,143 @@ class ImportLastfmTagTest(unittest.TestCase):
             )
         self.assertEqual(resynced, [])
         self.assertFalse(summary["resync_existing"])
+
+
+class ImportLastfmSimilarTest(unittest.TestCase):
+    """import_lastfm_similar shares _import_artist_list with the tag importer,
+    so these confirm the seed-label difference plus the shared mbid-filter,
+    wanted-marking, and resync behavior through the similar entry point."""
+
+    def _sources(self, artists):
+        return SimpleNamespace(lastfm=_FakeLastfm(artists))
+
+    def test_summary_uses_seed_artist_label(self):
+        artists = [{"name": "Has", "mbid": "uuid-1"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_similar(
+                self._sources(artists), _FakeDb(), "Radiohead", 25,
+            )
+        # The seed is labelled seed_artist, not tag.
+        self.assertEqual(summary["seed_artist"], "Radiohead")
+        self.assertNotIn("tag", summary)
+        self.assertEqual(summary["requested"], 1)
+        self.assertEqual(summary["added"], 1)
+
+    def test_skips_artists_without_mbid(self):
+        artists = [
+            {"name": "Has", "mbid": "uuid-1"},
+            {"name": "Missing", "mbid": None},
+        ]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_similar(
+                self._sources(artists), _FakeDb(), "Radiohead", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["no_mbid"], 1)
+        self.assertEqual(summary["added_names"], ["Has"])
+        self.assertEqual(summary["no_mbid_names"], ["Missing"])
+        # Anchored on MusicBrainz, like the tag importer.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["source"], "musicbrainz")
+        self.assertEqual(calls[0]["source_artist_id"], "uuid-1")
+        self.assertEqual(calls[0]["mb_id"], "uuid-1")
+
+    def test_tallies_existing_and_failed(self):
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+            {"name": "Boom", "mbid": "u3"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            if source_artist_id == "u3":
+                raise RuntimeError("sync blew up")
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_similar(
+                self._sources(artists), _FakeDb(), "Radiohead", 25,
+                monitor_mode="all",
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["already_existing"], 1)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["added_names"], ["New"])
+        self.assertEqual(summary["already_existing_names"], ["Old"])
+        self.assertIn("Boom", summary["errors"][0])
+
+    def test_no_addable_artists_returns_early(self):
+        artists = [{"name": "A", "mbid": None}, {"name": "B", "mbid": None}]
+        with patch.object(sync, "add_and_sync_artist") as add_mock:
+            summary = sync.import_lastfm_similar(
+                self._sources(artists), _FakeDb(), "Radiohead", 25,
+            )
+        add_mock.assert_not_called()
+        self.assertEqual(summary["no_mbid"], 2)
+        self.assertEqual(summary["added"], 0)
+
+    def test_monitor_all_marks_wanted_selected_does_not(self):
+        artists = [{"name": "New", "mbid": "u1"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        db_all = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_similar(
+                self._sources(artists), db_all, "Radiohead", 25,
+                monitor_mode="all",
+            )
+        self.assertEqual(db_all.wanted_calls, [(7, True)])
+
+        db_sel = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_similar(
+                self._sources(artists), db_sel, "Radiohead", 25,
+                monitor_mode="selected",
+            )
+        self.assertEqual(db_sel.wanted_calls, [])
+
+    def test_resync_existing_refreshes_only_existing(self):
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        resynced = []
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "sync_artist",
+                          side_effect=lambda s, d, aid, **kw: resynced.append(aid)):
+            summary = sync.import_lastfm_similar(
+                self._sources(artists), _FakeDb(), "Radiohead", 25,
+                monitor_mode="all", resync_existing=True,
+            )
+        self.assertEqual(resynced, [9])
+        self.assertTrue(summary["resync_existing"])
 
 
 class ArtistBioTest(unittest.TestCase):

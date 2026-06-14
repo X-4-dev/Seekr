@@ -56,6 +56,7 @@ from sync import (
     default_parallel_artists,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    import_lastfm_similar,
     import_lastfm_tag,
     parse_duration,
     summarize_sync_reports,
@@ -310,6 +311,21 @@ class LastfmTagImportRequest(BaseModel):
     them as-is; off by default because it spends rate-limited source calls.
     """
     tag: str
+    count: int = 25
+    monitor_mode: MonitorMode = "all"
+    resync_existing: bool = False
+
+
+class LastfmSimilarImportRequest(BaseModel):
+    """Import the artists Last.fm considers similar to a seed artist.
+
+    Each returned artist is added anchored on its MusicBrainz id and given an
+    initial sync. `monitor_mode` defaults to 'all', so every album of every
+    imported artist is monitored. `resync_existing` re-syncs artists that are
+    already in the library (refreshing their discographies) instead of leaving
+    them as-is; off by default because it spends rate-limited source calls.
+    """
+    artist: str
     count: int = 25
     monitor_mode: MonitorMode = "all"
     resync_existing: bool = False
@@ -796,6 +812,28 @@ def import_lastfm_tag_endpoint(body: LastfmTagImportRequest):
 
     return import_lastfm_tag(
         sources, db, tag, body.count,
+        monitor_mode=body.monitor_mode,
+        resync_existing=body.resync_existing,
+    )
+
+
+@app.post("/import/lastfm-similar")
+def import_lastfm_similar_endpoint(body: LastfmSimilarImportRequest):
+    """Add the top `count` artists Last.fm considers similar to `artist`.
+
+    Returns a summary of how many artists were added, already existed, lacked a
+    MusicBrainz id (skipped), or failed. The work runs synchronously — each
+    added artist gets a full initial sync — so a large `count` can take a
+    while; keep it modest (the default is 25).
+    """
+    artist = body.artist.strip()
+    if not artist:
+        raise HTTPException(400, "artist is required")
+    if not (1 <= body.count <= 1000):
+        raise HTTPException(400, "count must be between 1 and 1000")
+
+    return import_lastfm_similar(
+        sources, db, artist, body.count,
         monitor_mode=body.monitor_mode,
         resync_existing=body.resync_existing,
     )

@@ -31,6 +31,7 @@
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
         {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add</a>{% endif %}
         {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm</a>{% endif %}
+        {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar</a>{% endif %}
         {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
         {% if is_admin %}
         <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>

@@ -59,6 +59,7 @@ from sync import (
     default_parallel_artists,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    import_lastfm_similar,
     import_lastfm_tag,
     parse_duration,
     summarize_sync_reports,
@@ -162,6 +163,14 @@ _MONITOR_MODES = ("all", "selected", "none")
 # wholesale (never mutated) so readers always see a consistent snapshot.
 _lastfm_import_lock = threading.Lock()
 _lastfm_import_state: dict = {"tag": None, "summary": None, "error": None}
+
+# Separate lock/state for the similar-artists importer so a tag import and a
+# similar import can run back-to-back without clobbering each other's status
+# panel (same single-running-job-per-kind contract as the tag importer above).
+_lastfm_similar_import_lock = threading.Lock()
+_lastfm_similar_import_state: dict = {
+    "seed_artist": None, "summary": None, "error": None,
+}
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -804,6 +813,130 @@ def partial_lastfm_status(request: Request, poll: int = 0):
         tag=state.get("tag"),
         # While running, the state holds no outcome yet; gate anyway so a
         # stale read can't flash the previous run's result mid-import.
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Last.fm similar-artists importer
+#
+# A near-mirror of the tag importer above, seeded by an artist name instead of
+# a tag (sources.lastfm.similar_artists / sync.import_lastfm_similar). It runs
+# under its own lock/state so the two importers don't share a status panel.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/lastfm-similar", include_in_schema=False)
+def lastfm_similar_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "lastfm_similar.html",
+        _ctx(request, nav_active="lastfm-similar", monitor_modes=_MONITOR_MODES),
+    )
+
+
+def _lastfm_similar_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    seed_artist: Optional[str] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the similar-import status panel — the swap target shared by the
+    form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_lastfm_similar_status.html",
+        _ctx(request, running=running, seed_artist=seed_artist,
+             summary=summary, error=error),
+    )
+
+
+@router.post("/ui/lastfm-similar", include_in_schema=False)
+def lastfm_similar_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    artist: str = Form(...),
+    count: int = Form(25),
+    monitor_mode: str = Form("all"),
+    resync_existing: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a similar-artists import in the background and return the polling
+    panel. Mirrors lastfm_import, seeded by an artist name."""
+    global _lastfm_similar_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lastfm_similar_status_response(
+            request, running=_lastfm_similar_import_lock.locked(),
+            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
+            error="Session expired — reload and try again.",
+        )
+
+    artist = artist.strip()
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    count = max(1, min(count, 1000))
+    # Unchecked checkboxes aren't posted at all; a checked one sends "on".
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    if not artist:
+        return _lastfm_similar_status_response(
+            request, running=_lastfm_similar_import_lock.locked(),
+            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
+            error="Enter an artist to import.",
+        )
+
+    if not _lastfm_similar_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _lastfm_similar_status_response(
+            request, running=True,
+            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
+        )
+
+    _lastfm_similar_import_state = {
+        "seed_artist": artist, "summary": None, "error": None,
+    }
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lastfm_similar_import_state
+        try:
+            summary = import_lastfm_similar(
+                sources, db, artist, count,
+                monitor_mode=monitor_mode, resync_existing=resync,
+            )
+            _lastfm_similar_import_state = {
+                "seed_artist": artist, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("Last.fm similar import failed for %r", artist)
+            _lastfm_similar_import_state = {
+                "seed_artist": artist, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lastfm_similar_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lastfm_similar_status_response(
+        request, running=True, seed_artist=artist,
+    )
+
+
+@router.get("/ui/partials/lastfm-similar-status", include_in_schema=False)
+def partial_lastfm_similar_status(request: Request, poll: int = 0):
+    state = _lastfm_similar_import_state
+    running = _lastfm_similar_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lastfm_similar_status_response(
+        request,
+        running=running,
+        seed_artist=state.get("seed_artist"),
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )

@@ -1220,8 +1220,70 @@ def import_lastfm_tag(
     Fetches the tag's top artists, then adds (and initial-syncs) each one that
     carries a MusicBrainz id, anchored on MusicBrainz. Artists without an mbid
     are skipped and tallied — Last.fm leaves the field empty for many of them.
-    Per-artist syncs run on a bounded thread pool (same worker model as
-    sync_all_artists), so a rotating proxy's lanes are exercised.
+
+    See ``_import_artist_list`` for the shared add/sync mechanics and the
+    summary shape (the seed label here is ``tag``).
+    """
+    artists = sources.lastfm.top_artists_for_tag(tag, count)
+    return _import_artist_list(
+        sources, db, artists,
+        seed_key="tag", seed_value=tag,
+        monitor_mode=monitor_mode,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+    )
+
+
+def import_lastfm_similar(
+    sources: SourceRegistry,
+    db: Database,
+    seed_artist: str,
+    count: int = 25,
+    monitor_mode: str = "all",
+    *,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Import the top `count` artists Last.fm considers similar to `seed_artist`.
+
+    Fetches the seed artist's similar artists, then adds (and initial-syncs)
+    each one that carries a MusicBrainz id, anchored on MusicBrainz. Artists
+    without an mbid are skipped and tallied — Last.fm leaves the field empty for
+    many of them.
+
+    See ``_import_artist_list`` for the shared add/sync mechanics and the
+    summary shape (the seed label here is ``seed_artist``).
+    """
+    artists = sources.lastfm.similar_artists(seed_artist, count)
+    return _import_artist_list(
+        sources, db, artists,
+        seed_key="seed_artist", seed_value=seed_artist,
+        monitor_mode=monitor_mode,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+    )
+
+
+def _import_artist_list(
+    sources: SourceRegistry,
+    db: Database,
+    artists: list[dict],
+    *,
+    seed_key: str,
+    seed_value: str,
+    monitor_mode: str = "all",
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Add (and initial-sync) each Last.fm-discovered artist that has an mbid.
+
+    Shared by `import_lastfm_tag` and `import_lastfm_similar`: the only thing
+    that differs between them is how `artists` was produced and how the seed is
+    labelled in the summary (`seed_key`/`seed_value`, e.g. ``tag``/``"shoegaze"``
+    or ``seed_artist``/``"Radiohead"``). Each artist is added anchored on its
+    MusicBrainz id; ones without an mbid are skipped and tallied. Per-artist
+    syncs run on a bounded thread pool (same worker model as sync_all_artists),
+    so a rotating proxy's lanes are exercised.
 
     When `resync_existing` is set, artists that already exist are re-synced
     (their discography refreshed across every source) instead of being left
@@ -1229,15 +1291,13 @@ def import_lastfm_tag(
     default because a re-sync spends rate-limited source calls per artist.
 
     Returns a summary dict:
-      ``{tag, requested, added, already_existing, no_mbid, failed, errors,
-      resync_existing}`` plus the matching ``added_names`` /
+      ``{<seed_key>, requested, added, already_existing, no_mbid, failed,
+      errors, resync_existing}`` plus the matching ``added_names`` /
       ``already_existing_names`` / ``no_mbid_names`` lists (sorted) so the UI
       can show who fell into each bucket.
     """
-    artists = sources.lastfm.top_artists_for_tag(tag, count)
-
     summary = {
-        "tag": tag,
+        seed_key: seed_value,
         "requested": len(artists),
         "added": 0,
         "already_existing": 0,
