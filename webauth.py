@@ -237,6 +237,9 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/lastfm"),                   # Last.fm page
     _compile("POST", r"/ui/lastfm"),                  # Last.fm: submit
     _compile("GET", r"/ui/partials/lastfm-status"),   # Last.fm: status poll
+    _compile("GET", r"/ui/lastfm-similar"),           # Similar-artists page
+    _compile("POST", r"/ui/lastfm-similar"),          # Similar-artists: submit
+    _compile("GET", r"/ui/partials/lastfm-similar-status"),  # Similar: status poll
     _compile("GET", r"/ui/wanted"),                   # Wanted page
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export
     _compile("POST", r"/ui/wanted/remove"),           # Remove from wanted list
