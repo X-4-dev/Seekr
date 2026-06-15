@@ -419,7 +419,7 @@ class UserCommandTest(unittest.TestCase):
             cli.cmd_user(["add", "carol", "--password", "carolpass1"])
         post.assert_called_once_with(
             "/users",
-            {"username": "carol", "password": "carolpass1", "role": "downloader"},
+            {"username": "carol", "password": "carolpass1", "role": "downloader", "name": "carol"},
         )
 
     def test_add_explicit_role(self):
