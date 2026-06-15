@@ -1685,16 +1685,18 @@ class Database:
                 "SELECT COUNT(*) FROM users WHERE role = ?", ("admin",)
             ).fetchone()[0]
 
-    def create_user(self, username: str, password_hash: str, role: str) -> int:
+    def create_user(
+        self, username: str, password_hash: str, role: str, name: str
+    ) -> int:
         """Insert a user and return its id. Raises sqlite3.IntegrityError if
         the username already exists (UNIQUE COLLATE NOCASE)."""
         with self._tx() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO users (username, password_hash, role, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO users (username, password_hash, role, name, created_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (username, password_hash, role, _now()),
+                (username, password_hash, role, name, _now()),
             )
             return int(cur.lastrowid)
 
@@ -1709,6 +1711,12 @@ class Database:
         with self._tx() as conn:
             conn.execute(
                 "UPDATE users SET role = ? WHERE id = ?", (role, user_id)
+            )
+
+    def update_user_name(self, user_id: int, name: str) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET name = ? WHERE id = ?", (name, user_id)
             )
 
     def delete_user(self, user_id: int) -> None:

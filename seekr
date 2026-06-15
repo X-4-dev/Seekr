@@ -54,12 +54,15 @@ Usage:
     seekr own <album_id> [...]               Mark albums as owned
 
     seekr user list                          List accounts and their roles
-    seekr user add <username> [--role admin|user|downloader] [--password PW]
+    seekr user add <username> [--role admin|user|downloader] [--password PW] [--name NAME]
                                              Create an account (role defaults
-                                                to downloader; prompts for the
-                                                password if --password omitted).
+                                                to downloader; display name
+                                                defaults to the username;
+                                                prompts for the password if
+                                                --password omitted).
     seekr user passwd <username> [--password PW]
                                              Reset a user's password
+    seekr user name <username> <new name>    Change a user's display name
     seekr user role <username> <admin|user|downloader>
                                              Change a user's permission group
     seekr user remove <username> [...]       Delete accounts (the last admin
@@ -1129,8 +1132,9 @@ _USER_ROLES = ("admin", "user", "downloader")
 
 _USER_USAGE = (
     "Usage: seekr user list\n"
-    "       seekr user add <username> [--role admin|user|downloader] [--password PW]\n"
+    "       seekr user add <username> [--role admin|user|downloader] [--password PW] [--name NAME]\n"
     "       seekr user passwd <username> [--password PW]\n"
+    "       seekr user name <username> <new name>\n"
     "       seekr user role <username> <admin|user|downloader>\n"
     "       seekr user remove <username> [...]"
 )
@@ -1168,19 +1172,22 @@ def cmd_user(args: list[str]) -> None:
         if not users:
             print("No users.")
             return
-        print(f"{'ID':>5}  {'Role':<11}  {'Created':<10}  Username")
-        print(f"{'':->5}  {'':-<11}  {'':-<10}  {'':-<20}")
+        print(f"{'ID':>5}  {'Role':<11}  {'Created':<10}  {'Username':<20}  Name")
+        print(f"{'':->5}  {'':-<11}  {'':-<10}  {'':-<20}  {'':-<20}")
         for u in users:
             created = (u.get("created_at") or "")[:10]
-            print(f"{u['id']:>5}  {u['role']:<11}  {created:<10}  {u['username']}")
+            print(f"{u['id']:>5}  {u['role']:<11}  {created:<10}  "
+                  f"{u['username']:<20}  {u.get('name') or ''}")
         print(f"\n{len(users)} user(s)")
 
     elif action == "add":
         rest, role = _extract_flag(rest, "--role")
         rest, password = _extract_flag(rest, "--password")
+        rest, name = _extract_flag(rest, "--name")
         if len(rest) != 1:
             error(_USER_USAGE)
         username = rest[0]
+        name = name or username  # default the display name to the handle
         role = role or "downloader"
         if role not in _USER_ROLES:
             error(f"Invalid role {role!r}. Must be one of: "
@@ -1188,9 +1195,18 @@ def cmd_user(args: list[str]) -> None:
         if password is None:
             password = _prompt_password()
         api_post("/users", {
-            "username": username, "password": password, "role": role,
+            "username": username, "password": password,
+            "role": role, "name": name,
         })
         print(f"Created user {username!r} ({role}).")
+
+    elif action == "name":
+        if len(rest) < 2:
+            error(_USER_USAGE)
+        user = _resolve_user(rest[0])
+        new_name = " ".join(rest[1:])
+        api_put(f"/users/{user['id']}/name", {"name": new_name})
+        print(f"{user['username']!r}: name set to {new_name!r}.")
 
     elif action == "passwd":
         rest, password = _extract_flag(rest, "--password")

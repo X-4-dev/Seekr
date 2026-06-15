@@ -37,6 +37,7 @@ from matching import strip_disambiguation
 from web import router as web_router
 from webauth import (
     MIN_PASSWORD_LEN,
+    NAME_RULE,
     ROLE_ADMIN,
     ROLES,
     USERNAME_RULE,
@@ -46,6 +47,7 @@ from webauth import (
     hash_password,
     is_public,
     is_ui_path,
+    valid_name,
     valid_username,
 )
 from sync import (
@@ -139,7 +141,7 @@ def _seed_admin_from_env(db: Database) -> None:
     password in the UI is not undone on the next restart."""
     if not SEEKR_UI_PASSWORD or db.count_users() > 0:
         return
-    db.create_user("admin", hash_password(SEEKR_UI_PASSWORD), ROLE_ADMIN)
+    db.create_user("admin", hash_password(SEEKR_UI_PASSWORD), ROLE_ADMIN, "admin")
     logging.getLogger("seekr").info(
         "seeded initial 'admin' user from SEEKR_UI_PASSWORD"
     )
@@ -377,10 +379,12 @@ class AlbumOwnBulkRequest(BaseModel):
 
 class UserCreateRequest(BaseModel):
     """Create an account. `role` is one of webauth.ROLES (admin/user/downloader);
-    `password` must be at least MIN_PASSWORD_LEN characters."""
+    `password` must be at least MIN_PASSWORD_LEN characters; `name` is the
+    required display name (webauth.valid_name)."""
     username: str
     password: str
     role: str
+    name: str
 
 
 class UserPasswordRequest(BaseModel):
@@ -389,6 +393,10 @@ class UserPasswordRequest(BaseModel):
 
 class UserRoleRequest(BaseModel):
     role: str
+
+
+class UserNameRequest(BaseModel):
+    name: str
 
 
 _PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")
@@ -1404,6 +1412,7 @@ def _clean_user(u: dict) -> dict:
     return {
         "id": u["id"],
         "username": u["username"],
+        "name": u["name"],
         "role": u["role"],
         "created_at": u["created_at"],
     }
@@ -1417,10 +1426,13 @@ def list_users():
 @app.post("/users", status_code=status.HTTP_201_CREATED)
 def create_user(body: UserCreateRequest):
     username = body.username.strip()
+    name = body.name.strip()
     if not username:
         raise HTTPException(400, "username is required")
     if not valid_username(username):
         raise HTTPException(400, USERNAME_RULE)
+    if not valid_name(name):
+        raise HTTPException(400, NAME_RULE)
     if body.role not in ROLES:
         raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
     if len(body.password) < MIN_PASSWORD_LEN:
@@ -1430,7 +1442,9 @@ def create_user(body: UserCreateRequest):
     # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
     # arbiter, so two concurrent creates can't slip past a pre-check.
     try:
-        user_id = db.create_user(username, hash_password(body.password), body.role)
+        user_id = db.create_user(
+            username, hash_password(body.password), body.role, name
+        )
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"user '{username}' already exists")
     return _clean_user(db.get_user(user_id))
@@ -1464,6 +1478,17 @@ def set_user_role(user_id: int, body: UserRoleRequest):
         raise HTTPException(409, "cannot change the role of the only admin")
     db.update_user_role(user_id, body.role)
     return {"status": "ok", "id": user_id, "role": body.role}
+
+
+@app.put("/users/{user_id}/name")
+def set_user_name(user_id: int, body: UserNameRequest):
+    if db.get_user(user_id) is None:
+        raise HTTPException(404, "User not found")
+    name = body.name.strip()
+    if not valid_name(name):
+        raise HTTPException(400, NAME_RULE)
+    db.update_user_name(user_id, name)
+    return {"status": "ok", "id": user_id, "name": name}
 
 
 @app.delete("/users/{user_id}")

@@ -53,6 +53,21 @@ def valid_username(username: str) -> bool:
     return USERNAME_RE.fullmatch(username) is not None
 
 
+# Human-friendly display name shown in the header, the users table and the JSON
+# API. Free-form (unlike the login handle) but bounded and free of control
+# characters, since it ends up rendered into admin-facing markup. Enforced by
+# both the web UI (web.py) and the JSON API (main.py).
+NAME_MAX_LEN = 64
+NAME_RULE = f"Name is required and at most {NAME_MAX_LEN} characters."
+
+
+def valid_name(name: str) -> bool:
+    name = name.strip()
+    if not name or len(name) > NAME_MAX_LEN:
+        return False
+    return all(ch == " " or ch.isprintable() for ch in name)
+
+
 # ---------------------------------------------------------------------------
 # Password hashing (stdlib only — no external dependency)
 #

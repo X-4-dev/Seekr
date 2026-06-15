@@ -536,14 +536,16 @@ class UsersApiTest(_MainFixture):
     directly (like the rest of this module) and assert on the HTTPException
     codes for the guard rails."""
 
-    def _create(self, username="bob", password="bobpass1234", role="downloader"):
+    def _create(self, username="bob", password="bobpass1234",
+                role="downloader", name="Bob"):
         return main.create_user(main.UserCreateRequest(
-            username=username, password=password, role=role,
+            username=username, password=password, role=role, name=name,
         ))
 
     def test_create_lists_and_hides_hash(self):
-        created = self._create()
+        created = self._create(name="Bob Jones")
         self.assertEqual(created["username"], "bob")
+        self.assertEqual(created["name"], "Bob Jones")
         self.assertEqual(created["role"], "downloader")
         self.assertNotIn("password_hash", created)
         listed = main.list_users()
@@ -572,6 +574,28 @@ class UsersApiTest(_MainFixture):
         with self.assertRaises(HTTPException) as cm:
             self._create(username="bob")  # case-insensitive clash
         self.assertEqual(cm.exception.status_code, 409)
+
+    def test_create_blank_name_400(self):
+        with self.assertRaises(HTTPException) as cm:
+            self._create(name="   ")
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_set_name_ok(self):
+        uid = self._create()["id"]
+        res = main.set_user_name(uid, main.UserNameRequest(name="  New Name  "))
+        self.assertEqual(res["name"], "New Name")  # stripped
+        self.assertEqual(self.db.get_user(uid)["name"], "New Name")
+
+    def test_set_name_blank_400(self):
+        uid = self._create()["id"]
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_name(uid, main.UserNameRequest(name=""))
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_set_name_404(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.set_user_name(999, main.UserNameRequest(name="Ghost"))
+        self.assertEqual(cm.exception.status_code, 404)
 
     def test_set_password_hashes(self):
         uid = self._create()["id"]

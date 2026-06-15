@@ -738,14 +738,14 @@ class UiPostTest(_RouteFixture):
         self.assertIn("Fetch from sources", r.text)  # retry stays available
 
     def test_login_submit_wrong_password_401(self):
-        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin", "Admin")
         r = self.client.post(
             "/login", data={"username": "admin", "password": "wrong"},
         )
         self.assertEqual(r.status_code, 401)
 
     def test_login_submit_correct_password_redirects(self):
-        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin", "Admin")
         r = self.client.post(
             "/login",
             data={"username": "admin", "password": "pw"},
@@ -757,7 +757,7 @@ class UiPostTest(_RouteFixture):
         # A tight throttle keeps the test fast; the production default is
         # constructed the same way in web.py.
         web._login_throttle = webauth.LoginThrottle(per_user=2)
-        self.db.create_user("admin", webauth.hash_password("pw"), "admin")
+        self.db.create_user("admin", webauth.hash_password("pw"), "admin", "Admin")
         for _ in range(2):
             r = self.client.post(
                 "/login", data={"username": "admin", "password": "wrong"},
@@ -1624,8 +1624,8 @@ class RoleAccessTest(_RouteFixture):
         # Session cookies are Secure (https-only); serve over https so the
         # TestClient stores and replays them. API-key tests don't need this.
         self.client.base_url = "https://testserver"
-        self.db.create_user("admin", webauth.hash_password("adminpass1"), "admin")
-        self.db.create_user("dl", webauth.hash_password("dlpass1234"), "downloader")
+        self.db.create_user("admin", webauth.hash_password("adminpass1"), "admin", "Admin")
+        self.db.create_user("dl", webauth.hash_password("dlpass1234"), "downloader", "Downie")
 
     def _login(self, username, password):
         r = self.client.post(
@@ -1732,7 +1732,7 @@ class UsersGroupAccessTest(_RouteFixture):
     def setUp(self):
         super().setUp()
         self.client.base_url = "https://testserver"  # Secure session cookie
-        self.db.create_user("usr", webauth.hash_password("usrpass1234"), "user")
+        self.db.create_user("usr", webauth.hash_password("usrpass1234"), "user", "Regular User")
         self.aid = self._artist("Pink Floyd")
         self.db.upsert_albums(self.aid, [
             {"title": "Animals", "year": 1977, "thumb": None,
@@ -1833,7 +1833,7 @@ class UserManagementTest(_RouteFixture):
         super().setUp()
         self.client.base_url = "https://testserver"  # see RoleAccessTest
         self.admin_id = self.db.create_user(
-            "admin", webauth.hash_password("adminpass1"), "admin"
+            "admin", webauth.hash_password("adminpass1"), "admin", "Admin"
         )
 
     def _login_admin(self):
@@ -1853,7 +1853,7 @@ class UserManagementTest(_RouteFixture):
         csrf = self._login_admin()
         r = self.client.post(
             "/ui/users/create",
-            data={"csrf": csrf, "username": "bob",
+            data={"csrf": csrf, "username": "bob", "name": "Bob Jones",
                   "password": "bobpass1234", "role": "downloader"},
             follow_redirects=False,
         )
@@ -1861,7 +1861,43 @@ class UserManagementTest(_RouteFixture):
         u = self.db.get_user_by_username("bob")
         self.assertIsNotNone(u)
         self.assertEqual(u["role"], "downloader")
+        self.assertEqual(u["name"], "Bob Jones")
         self.assertTrue(webauth.verify_password("bobpass1234", u["password_hash"]))
+
+    def test_create_rejects_blank_name(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            "/ui/users/create",
+            data={"csrf": csrf, "username": "bob", "name": "  ",
+                  "password": "bobpass1234", "role": "downloader"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIsNone(self.db.get_user_by_username("bob"))
+
+    def test_set_name(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob"
+        )
+        r = self.client.post(
+            f"/ui/users/{uid}/name",
+            data={"csrf": csrf, "name": "Robert Jones"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(uid)["name"], "Robert Jones")
+
+    def test_set_name_self_updates_header(self):
+        csrf = self._login_admin()
+        r = self.client.post(
+            f"/ui/users/{self.admin_id}/name",
+            data={"csrf": csrf, "name": "The Boss"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        # The header reflects the new name without re-login.
+        page = self.client.get("/ui")
+        self.assertIn("The Boss", page.text)
 
     def test_create_rejects_short_password(self):
         csrf = self._login_admin()
@@ -1903,7 +1939,7 @@ class UserManagementTest(_RouteFixture):
 
     def test_reset_password(self):
         csrf = self._login_admin()
-        uid = self.db.create_user("bob", webauth.hash_password("oldpass1234"), "downloader")
+        uid = self.db.create_user("bob", webauth.hash_password("oldpass1234"), "downloader", "Bob")
         r = self.client.post(
             f"/ui/users/{uid}/password",
             data={"csrf": csrf, "password": "newpass1234"},
@@ -1936,7 +1972,7 @@ class SessionRevalidationTest(_RouteFixture):
         super().setUp()
         self.client.base_url = "https://testserver"  # Secure session cookie
         self.uid = self.db.create_user(
-            "boss", webauth.hash_password("bosspass1234"), "admin"
+            "boss", webauth.hash_password("bosspass1234"), "admin", "Boss"
         )
         r = self.client.post(
             "/login",
@@ -2005,7 +2041,7 @@ class SessionRevalidationTest(_RouteFixture):
         # A role this build doesn't recognise (e.g. renamed by a later
         # migration) maps to no surface; the session must be logged out
         # rather than bounced to /ui (which would be denied again, forever).
-        self.db.create_user("odd", webauth.hash_password("oddpass1234"), "wheel")
+        self.db.create_user("odd", webauth.hash_password("oddpass1234"), "wheel", "Odd")
         r = self.client.post(
             "/login",
             data={"username": "odd", "password": "oddpass1234"},

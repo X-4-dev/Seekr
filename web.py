@@ -261,7 +261,10 @@ def _ctx(request: Request, **extra) -> dict:
     """Template context with the session CSRF token and role/permission flags
     always available (for the <body> hx-headers, hidden form fields, and the
     permission gating in base.html and the artist templates)."""
-    ctx = {"csrf": request.session.get("csrf", "")}
+    ctx = {
+        "csrf": request.session.get("csrf", ""),
+        "name": request.session.get("name", ""),
+    }
     ctx.update(_caps(request))
     ctx.update(extra)
     return ctx
@@ -421,6 +424,7 @@ def login_submit(
     request.session.clear()
     request.session["authed"] = True
     request.session["user_id"] = user["id"]
+    request.session["name"] = user["name"]
     request.session["role"] = user["role"]
     # Password-hash fingerprint: the auth middleware re-checks it on every
     # request, so a password reset revokes this session immediately.
@@ -2052,6 +2056,7 @@ def users_create(
     request: Request,
     csrf: str = Form(""),
     username: str = Form(""),
+    name: str = Form(""),
     password: str = Form(""),
     role: str = Form(""),
 ):
@@ -2061,11 +2066,14 @@ def users_create(
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
     username = username.strip()
+    name = name.strip()
     _BAD = status.HTTP_400_BAD_REQUEST
     if not username:
         return _users_page(request, error="Username is required.", status_code=_BAD)
     if not webauth.valid_username(username):
         return _users_page(request, error=webauth.USERNAME_RULE, status_code=_BAD)
+    if not webauth.valid_name(name):
+        return _users_page(request, error=webauth.NAME_RULE, status_code=_BAD)
     if role not in ROLES:
         return _users_page(request, error="Pick a valid role.", status_code=_BAD)
     if len(password) < _MIN_PASSWORD_LEN:
@@ -2077,7 +2085,7 @@ def users_create(
     # No look-before-insert: the UNIQUE COLLATE NOCASE constraint is the
     # arbiter, so two concurrent creates can't slip past a pre-check.
     try:
-        db.create_user(username, webauth.hash_password(password), role)
+        db.create_user(username, webauth.hash_password(password), role, name)
     except sqlite3.IntegrityError:
         return _users_page(
             request, error=f"User “{username}” already exists.", status_code=_BAD
@@ -2147,6 +2155,36 @@ def users_set_role(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
     db.update_user_role(user_id, role)
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/name", include_in_schema=False)
+def users_set_name(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    name: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    if db.get_user(user_id) is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    name = name.strip()
+    if not webauth.valid_name(name):
+        return _users_page(
+            request, error=webauth.NAME_RULE,
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    db.update_user_name(user_id, name)
+    if user_id == request.session.get("user_id"):
+        # Editing your own name should update the header immediately rather
+        # than waiting for the next sign-in.
+        request.session["name"] = name
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

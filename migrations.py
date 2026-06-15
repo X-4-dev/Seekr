@@ -514,6 +514,24 @@ def _m011_artists_normalized_name(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 012: human-friendly display name on accounts
+#
+# Accounts shipped with only a login handle (username). The UI now shows a
+# display name in the header and the users table, so add a required name
+# column. DEFAULT '' lets the ALTER satisfy NOT NULL on existing rows; the
+# backfill then seeds each current account's name from its username. New
+# inserts always supply a non-empty name (validated by webauth.valid_name).
+# ---------------------------------------------------------------------------
+
+
+def _m012_users_name(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''"
+    )
+    conn.execute("UPDATE users SET name = username WHERE name = ''")
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -526,6 +544,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("009_user_role_rename", _m009_user_role_rename, False),
     ("010_artist_genres", _m010_artist_genres, False),
     ("011_artists_normalized_name", _m011_artists_normalized_name, False),
+    ("012_users_name", _m012_users_name, False),
 ]
 
 
