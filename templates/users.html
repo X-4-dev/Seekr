@@ -24,6 +24,10 @@
              maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,31}"
              title="Letters, digits, dots, dashes or underscores (max 32)">
     </label>
+    <label>Name
+      <input type="text" name="name" autocomplete="off" required
+             maxlength="64" title="Display name (max 64 characters)">
+    </label>
     <label>Password
       <input type="password" name="password" autocomplete="new-password"
              minlength="8" required>
@@ -48,6 +52,7 @@
     <thead>
       <tr>
         <th>Username</th>
+        <th>Name</th>
         <th>Role</th>
         <th>Created</th>
         <th>Reset password</th>
@@ -60,6 +65,14 @@
         <td>
           {{ u.username }}
           {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
+        </td>
+        <td>
+          <form method="post" action="/ui/users/{{ u.id }}/name" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="text" name="name" value="{{ u.name }}"
+                   autocomplete="off" maxlength="64" required>
+            <button type="submit" class="link">set</button>
+          </form>
         </td>
         <td>
           <form method="post" action="/ui/users/{{ u.id }}/role" class="inline-form">

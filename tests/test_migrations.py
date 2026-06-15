@@ -121,6 +121,24 @@ class SchemaTest(unittest.TestCase):
         roles = dict(conn.execute("SELECT username, role FROM users"))
         self.assertEqual(roles, {"m": "user", "d": "downloader"})
 
+    def test_m012_backfills_name_from_username(self):
+        # A DB created before m012 has users without a display name. The
+        # migration adds a NOT NULL `name` column (DEFAULT '' so the ALTER
+        # succeeds on existing rows) and must backfill each account's name
+        # from its username, since every account now requires a non-empty
+        # display name.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:11]):
+            migrations.run(conn)  # through 011, before the name column
+        with conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, created_at) "
+                "VALUES ('alice', 'h', 'admin', 't'), ('bob', 'h', 'user', 't')"
+            )
+        migrations.run(conn)
+        names = dict(conn.execute("SELECT username, name FROM users"))
+        self.assertEqual(names, {"alice": "alice", "bob": "bob"})
+
     def test_m002_tolerates_pre_existing_duplicate_cross_refs(self):
         """A DB that lived through the pre-m002 race holds the very
         duplicates m002 guards against; the migration must clear the
