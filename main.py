@@ -533,6 +533,12 @@ async def _auth_middleware(request, call_next):
             )
         if request.session.get("role") != user["role"]:
             request.session["role"] = user["role"]
+        # Keep the cached display name fresh too: the row is already loaded,
+        # so an admin renaming any account (or a rename from another device)
+        # shows up in that session's header on its next request rather than at
+        # cookie expiry. Mirrors the role refresh above.
+        if request.session.get("name") != user["name"]:
+            request.session["name"] = user["name"]
     # Role gate: a restricted session (downloader/user) may reach only its
     # allowlisted surface (webauth.can_access). This is the real security
     # boundary — templates merely hide what's denied here. Admins and key-only
