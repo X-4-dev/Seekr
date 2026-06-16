@@ -97,6 +97,7 @@ enable_search_denylist = None
 max_search_failures = None
 search_workers = None
 per_artist_search = None
+broad_search_concurrency = None
 artist_search_min_albums = None
 artist_search_response_limit = None
 artist_search_file_limit = None
@@ -707,9 +708,20 @@ def _index_responses(search_results):
     filetype: {username: {uploadSpeed, hasFreeUploadSlot, filetype: [dirs]}}.
     Mirrors the original search_for_album indexing loop and is result-source
     agnostic, so it serves both the per-album cache and the per-artist shared set.
+
+    Users below minimum_peer_upload_speed, and users left with no directories
+    matching a configured filetype/quality, are pruned so the retained index holds
+    only users that can actually yield a candidate.
     """
     results = {}
+    # Mirror slskd's server-side minimumPeerUploadSpeed filter client-side: the
+    # same uploadSpeed field the server compares against, so any slow peer that
+    # slips into the responses is dropped before we retain anything for it. 0
+    # disables the filter (the default), preserving prior behavior.
+    min_upload_speed = config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0)
     for result in search_results:
+        if min_upload_speed and result.get("uploadSpeed", 0) < min_upload_speed:
+            continue
         username = result["username"]
         if username not in results:
             results[username] = {}
@@ -721,11 +733,29 @@ def _index_responses(search_results):
             file_dir = file["filename"].rsplit("\\", 1)[0]
             for allowed_filetype in allowed_filetypes:
                 if verify_filetype(file, allowed_filetype):
-                    if allowed_filetype not in results[username]:
-                        results[username][allowed_filetype] = []
-                    if file_dir not in results[username][allowed_filetype]:
-                        results[username][allowed_filetype].append(file_dir)
-    return results
+                    # Per-filetype dirs are accumulated in a dict used as an ordered
+                    # set: O(1) dedup (vs. the previous O(dirs) `not in list` scan,
+                    # which was quadratic for users returning many directories on a
+                    # broad search) while preserving first-seen order. Converted to a
+                    # compact tuple below.
+                    results[username].setdefault(allowed_filetype, {})[file_dir] = None
+    # Convert the ordered-set dicts to tuples and drop users left with no directory
+    # matching any configured filetype/quality: they keep only the
+    # uploadSpeed/hasFreeUploadSlot stub, can never yield a candidate, and would
+    # otherwise be iterated (and skipped) for every album.
+    indexed_results = {}
+    for username, indexed in results.items():
+        filetypes = {
+            allowed_filetype: tuple(indexed[allowed_filetype])
+            for allowed_filetype in allowed_filetypes
+            if allowed_filetype in indexed
+        }
+        if not filetypes:
+            continue
+        filetypes["uploadSpeed"] = indexed["uploadSpeed"]
+        filetypes["hasFreeUploadSlot"] = indexed["hasFreeUploadSlot"]
+        indexed_results[username] = filetypes
+    return indexed_results
 
 
 def _build_search_query(raw_query):
@@ -777,7 +807,16 @@ def search_for_artist(artist_name):
     )
     if results is None:
         return None
-    return _index_responses(results)
+    indexed = _index_responses(results)
+    # The raw broad-search payload (the per-artist memory driver: up to
+    # artist_search_response_limit responses x artist_search_file_limit file
+    # dicts) is no longer needed once indexed down to directory strings. Drop it
+    # and hint the allocator to release the pages now, before returning, so only
+    # the small indexed dict is retained and RSS doesn't park at the per-search
+    # high-water mark across the rest of the run.
+    del results
+    trim_memory()
+    return indexed
 
 
 def _release_reservations(usernames):
@@ -1140,55 +1179,100 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
                     _record(_per_album_fallback(album), album)
         return grab_list, failed_search, failed_grab
 
-    # Parallel two-phase pool. Phase 1 runs the broad searches concurrently;
-    # phase 2 runs one small task per album so a single huge artist can't pin the
-    # pool's wall-clock. See the plan's thread-safety notes: search_for_artist
-    # returns a fresh dict and touches no shared mutable state; a group's shared
-    # dict is read-only during matching; fallback search_for_album writes only its
-    # own search_cache[id]; user_load/folder_cache/broken_user stay lock-guarded;
-    # grab_list is keyed per album_id; failed_* are appended on the main thread.
+    # Parallel, memory-bounded waves. A single flat two-phase pool would maximize
+    # album parallelism but has to hold *every* artist's indexed result set from
+    # the moment its broad search finishes until the whole run ends — with broad,
+    # extensive discographies that retained set, not the transient payload, is the
+    # RAM driver. Instead we process broad artists in waves of
+    # broad_search_concurrency: run the wave's broad searches, drain all of their
+    # albums through the flat per-album pool, then drop the wave's result sets
+    # before the next wave. Peak retained memory is bounded to ~one wave of result
+    # sets (matching the raw-payload bound), and because the old design was already
+    # strictly two-phase (album work never overlapped broad searches) total
+    # throughput is unchanged — only the first download starts sooner.
+    #
+    # Thread-safety (unchanged): search_for_artist returns a fresh dict and touches
+    # no shared mutable state; a wave's shared dict is read-only during matching;
+    # fallback search_for_album writes only its own search_cache[id];
+    # user_load/folder_cache/broken_user stay lock-guarded; grab_list is keyed per
+    # album_id; failed_* are appended on the main thread.
     logger.info(f"Processing albums per-artist with {search_workers} parallel workers")
 
-    # Phase 1: broad searches.
-    artist_results = {}
-    if broad_groups:
+    def _run_album_pool(tasks):
+        # tasks: list of (album, shared_results, is_broad). One small task per album
+        # across the full search_workers pool; matching only reads shared_results,
+        # so albums of the same artist run concurrently safely. A single huge artist
+        # can't pin the pool because each album is its own task.
+        def process_album(album, shared_results, broad):
+            try:
+                if broad:
+                    return _process_album(album, shared_results), album
+                return _per_album_fallback(album), album
+            except Exception:
+                # A crashed worker must not abort the batch; record it and continue.
+                logger.exception(
+                    f"Worker crashed processing {album['artistName']} - {album['title']}"
+                )
+                return "failed_grab", album
+
         with ThreadPoolExecutor(max_workers=search_workers) as executor:
+            futures = [
+                executor.submit(process_album, album, shared, broad)
+                for album, shared, broad in tasks
+            ]
+            for future in as_completed(futures):
+                outcome, album = future.result()
+                _record(outcome, album)
+
+    broad_artists = list(broad_groups)
+    wave_size = max(1, broad_search_concurrency)
+    if broad_artists:
+        wave_count = (len(broad_artists) + wave_size - 1) // wave_size
+        logger.info(
+            f"Running {len(broad_artists)} broad artist search(es) in "
+            f"{wave_count} wave(s) of up to {wave_size}"
+        )
+    for i in range(0, len(broad_artists), wave_size):
+        wave = broad_artists[i:i + wave_size]
+        # Phase 1 (this wave): broad searches. Concurrency is already capped at
+        # wave_size, so each in-flight raw payload is bounded too.
+        wave_results = {}
+        with ThreadPoolExecutor(max_workers=wave_size) as executor:
             broad_futures = {
                 executor.submit(search_for_artist, artist): artist
-                for artist in broad_groups
+                for artist in wave
             }
             for future in as_completed(broad_futures):
                 artist = broad_futures[future]
                 try:
-                    artist_results[artist] = future.result()
+                    wave_results[artist] = future.result()
                 except Exception:
                     # A crashed broad search must not abort the batch; treat it as
                     # a miss so every album of the artist falls back per-album.
                     logger.exception(f"Worker crashed running broad search for artist: {artist}")
-                    artist_results[artist] = None
+                    wave_results[artist] = None
+        # Phase 2 (this wave): drain every album of the wave's artists through the
+        # flat pool, then release the wave's result sets before the next wave.
+        tasks = [
+            (album, wave_results.get(artist), True)
+            for artist in wave
+            for album in broad_groups[artist]
+        ]
+        _run_album_pool(tasks)
+        del tasks
+        wave_results.clear()
+        trim_memory()
 
-    # Phase 2: flat per-album pool.
-    def process_album(album, artist, broad):
-        try:
-            if broad:
-                return _process_album(album, artist_results.get(artist)), album
-            return _per_album_fallback(album), album
-        except Exception:
-            # A crashed worker must not abort the batch; record it and continue.
-            logger.exception(
-                f"Worker crashed processing {album['artistName']} - {album['title']}"
-            )
-            return "failed_grab", album
+    # Direct (non-broad) groups carry no shared result set, so they have no
+    # retained-memory cost; run them all through one final flat pool.
+    direct_tasks = [
+        (album, None, False)
+        for group_albums in direct_groups.values()
+        for album in group_albums
+    ]
+    if direct_tasks:
+        _run_album_pool(direct_tasks)
 
-    with ThreadPoolExecutor(max_workers=search_workers) as executor:
-        futures = []
-        for artist, group_albums in groups.items():
-            broad = artist in broad_groups
-            for album in group_albums:
-                futures.append(executor.submit(process_album, album, artist, broad))
-        for future in as_completed(futures):
-            outcome, album = future.result()
-            _record(outcome, album)
     return grab_list, failed_search, failed_grab
 
 
@@ -2263,7 +2347,7 @@ def load_settings(cfg):
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
     global allowed_filetypes, config, search_workers, rejection_decay_hours
-    global per_artist_search, artist_search_min_albums, artist_search_response_limit
+    global per_artist_search, artist_search_min_albums, artist_search_response_limit, broad_search_concurrency
     global artist_search_file_limit, artist_search_timeout, artist_search_min_response_file_count
 
     config = cfg
@@ -2314,6 +2398,12 @@ def load_settings(cfg):
     # raised limits below) shared across all of their albums, falling back to the
     # per-album search for any album the broad pass misses.
     per_artist_search = cfg.getboolean("Search Settings", "per_artist_search", fallback=False)
+    # Cap on simultaneous broad artist searches. Each in-flight broad search holds
+    # a full raw response payload in RAM (the per-artist memory driver), so this
+    # bounds peak memory to ~this many payloads independently of search_workers,
+    # letting artist_search_file_limit stay high. Clamped to >= 1; the effective
+    # value is min(search_workers, broad_search_concurrency).
+    broad_search_concurrency = max(1, cfg.getint("Search Settings", "broad_search_concurrency", fallback=2))
     # Clamp to >= 2: a value below 2 makes every single-album artist "broad
     # eligible", so each such album pays a broad artist search AND a per-album
     # fallback on a miss — a guaranteed double search that defeats the feature.
