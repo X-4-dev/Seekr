@@ -564,15 +564,45 @@ def get_or_fetch_directory(username, file_dir):
             event.wait(timeout=DIRECTORY_FETCH_WAIT)
 
 
-def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
+def _dir_name_matches_album(file_dir, album_title):
+    """
+    Cheap name-only pre-filter for the per-artist broad path. A broad artist
+    search returns every folder that merely mentions the artist — compilations,
+    DJ sets, year mixes, unrelated albums — and fetching each one to compare its
+    track list is the per-artist cost driver (one slskd directory call per
+    candidate). Decide from the folder NAME alone whether it could plausibly hold
+    this album, so only promising folders are fetched.
+
+    Deliberately lenient: a broad miss falls back to a per-album search, so the
+    only cost of dropping a real album folder here is one extra search, never a
+    lost download. Keep a folder if at least half of the album title's
+    significant (>= 3 char) words appear in its name.
+    """
+    basename = file_dir.rsplit("\\", 1)[-1].lower()
+    norm_dir = re.sub(r"[^a-z0-9]+", " ", basename)
+    tokens = [t for t in re.sub(r"[^a-z0-9]+", " ", album_title.lower()).split() if len(t) >= 3]
+    if not tokens:
+        # Title too short to filter on (all stop-words/short tokens) — don't prune.
+        return True
+    present = sum(1 for t in tokens if t in norm_dir)
+    return present / len(tokens) >= 0.5
+
+
+def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False):
     """
     Does the actual match checking on a single disk/album.
+
+    prefilter_dirs (per-artist broad path only): skip folders whose name can't be
+    this album before fetching them, to bound the directory-fetch fan-out.
     """
     logger.debug(f"Current broken users {broken_user}")
     with folder_cache_lock:
         if username in broken_user:
             return False, {}, ""
     for file_dir in file_dirs:
+        if prefilter_dirs and not _dir_name_matches_album(file_dir, album_title):
+            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
+            continue
         status, directory = get_or_fetch_directory(username, file_dir)
         if status == "broken":
             return False, {}, ""
@@ -817,14 +847,17 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     grace_seconds = (search_timeout_ms / 1000) + 30
     poll_deadline = time.time() + grace_seconds
     hard_deadline = time.time() + grace_seconds + 1800
+    state_obj = {}
     while True:
         try:
-            state = slskd.searches.state(search["id"], False)["state"]
+            state_obj = slskd.searches.state(search["id"], False)
+            state = state_obj["state"]
         except Exception:
             # A transient read failure (e.g. search not registered yet) shouldn't
             # end the wait — keep polling until the deadline.
             logger.debug(f"Failed to read search state for {query}; retrying", exc_info=True)
             state = "InProgress"
+            state_obj = {}
         if "Completed" in state:
             break
         if "InProgress" not in state:
@@ -833,15 +866,57 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
             # slot, so defer it.
             poll_deadline = time.time() + grace_seconds
         if time.time() > poll_deadline or time.time() > hard_deadline:
-            logger.error(f"Search did not complete within the timeout window (last state: {state}): {query}")
-            if delete_searches:
+            # The search overran our poll window. A popular broad query (e.g. the
+            # per-artist artist-name search) can stay "InProgress" indefinitely as
+            # responses keep trickling in, never self-completing. slskd does not
+            # expose any responses while a search is InProgress — only once it
+            # reaches a terminal state — so discarding here throws away the
+            # hundreds of responses already gathered. Instead, stop the search to
+            # force it terminal, then fall through to harvest what it collected.
+            logger.info(
+                f"Search exceeded the poll window (last state: {state}); stopping "
+                f"to harvest partial results: {query}"
+            )
+            try:
+                slskd.searches.stop(search["id"])
+            except Exception:
+                logger.debug(f"Failed to stop search {search['id']}", exc_info=True)
+            # Wait briefly for slskd to finalize the search so its responses become
+            # fetchable.
+            stop_deadline = time.time() + 15
+            while time.time() < stop_deadline:
                 try:
-                    slskd.searches.delete(search["id"])
+                    state_obj = slskd.searches.state(search["id"], False)
+                    state = state_obj["state"]
                 except Exception:
-                    logger.warning(f"Failed to delete timed-out search {search['id']} from SLSKD", exc_info=True)
-            return None
+                    state_obj = {}
+                    state = "InProgress"
+                if "Completed" in state:
+                    break
+                time.sleep(1)
+            break
         time.sleep(1)
+    # slskd flips a search to "Completed" before its matched responses are fully
+    # available from the responses endpoint. For large searches (the broad
+    # per-artist ones especially — hundreds of responses, thousands of files) an
+    # immediate fetch returns an empty or partial list, which _run_search would
+    # otherwise misread as "no results" and return None. If we got fewer than the
+    # responseCount slskd reported in the state, give the payload a moment to
+    # materialise, stopping as soon as it stops growing (filterResponses can
+    # legitimately cap the final count below responseCount, so we can't simply
+    # wait to reach it) or after a short deadline.
+    expected = state_obj.get("responseCount", 0) if isinstance(state_obj, dict) else 0
     search_results = slskd.searches.search_responses(search["id"])
+    if len(search_results) < expected:
+        settle_deadline = time.time() + 10
+        while time.time() < settle_deadline:
+            time.sleep(1)
+            refreshed = slskd.searches.search_responses(search["id"])
+            if len(refreshed) <= len(search_results):
+                break
+            search_results = refreshed
+            if len(search_results) >= expected:
+                break
     logger.info(
         f"Search returned {len(search_results)} results "
         f"(final state: '{state}', waited {time.time() - search_start:.1f}s): {query}"
@@ -980,7 +1055,7 @@ def _release_reservations(usernames):
             user_load[username] = max(0, user_load.get(username, 0) - 1)
 
 
-def try_enqueue(album, all_tracks, results, allowed_filetype):
+def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=False):
     """
     Single album match and enqueue.
     Collects all valid matches then picks the least-loaded user
@@ -997,7 +1072,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype):
             continue
         logger.debug(f"Parsing result from user: {username}")
         file_dirs = results[username][allowed_filetype]
-        found, directory, file_dir = check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title)
+        found, directory, file_dir = check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
         if found:
             candidates.append((username, directory, file_dir))
     if not candidates:
@@ -1052,7 +1127,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype):
     return False, None
 
 
-def try_multi_enqueue(album, results, allowed_filetype):
+def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
     """
     Multi-disk/media path. Collects all valid per-disk candidates
     and assigns each disk to the least-loaded available user.
@@ -1082,7 +1157,7 @@ def try_multi_enqueue(album, results, allowed_filetype):
             if allowed_filetype not in results[username]:
                 continue
             file_dirs = results[username][allowed_filetype]
-            found, directory, file_dir = check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title)
+            found, directory, file_dir = check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
             if found:
                 disk_candidates.append((username, directory, file_dir))
         if not disk_candidates:
@@ -1163,15 +1238,20 @@ def find_download(album, grab_list, results=None):
     creates a search_cache entry.
     """
     album_id = album["id"]
+    # results passed in == per-artist broad shared set; None == this album's own
+    # per-album search cache. Only the broad set needs the directory-name
+    # pre-filter: it holds every artist-mentioning folder, whereas the per-album
+    # cache is already narrowed by the album-specific search query.
+    prefilter_dirs = results is not None
     results = search_cache[album_id] if results is None else results
     media = album["media"]
     # Flatten all tracks from all media for the single-album path
     all_tracks = [track for medium in media for track in medium["tracks"]]
     for allowed_filetype in allowed_filetypes:
         logger.info(f"Checking for Quality: {allowed_filetype}")
-        found, downloads = try_enqueue(album, all_tracks, results, allowed_filetype)
+        found, downloads = try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs)
         if not found and len(media) > 1:
-            found, downloads = try_multi_enqueue(album, results, allowed_filetype)
+            found, downloads = try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs)
         if found:
             grab_list[album_id] = {
                 "files": downloads,
@@ -1264,6 +1344,21 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
     is never worse than today.
     """
 
+    # Capture-rate instrumentation. Counts, for broad-eligible albums only, how
+    # often the single broad artist search actually contained the album (a "hit",
+    # no per-album search needed) vs. how often the album fell back to a per-album
+    # search (a "miss"). This is the metric that decides whether per-artist mode
+    # pays off for a given library: a broad search only beats per-album when it
+    # produces more hits than it costs searches. Guarded by a lock because
+    # _process_album runs in worker threads under search_workers > 1.
+    stats = {"broad_hit": 0, "broad_miss": 0, "no_broad_set": 0,
+             "fallback_recovered": 0, "fallback_failed": 0}
+    stats_lock = threading.Lock()
+
+    def _bump(key):
+        with stats_lock:
+            stats[key] += 1
+
     def _per_album_fallback(album):
         # Today's exact per-album flow: search, match, account for failures.
         if search_for_album(album):
@@ -1280,9 +1375,15 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
         # only reads `shared_results`, so it is safe to share across the artist's
         # albums concurrently.
         if shared_results is not None and find_download(album, grab_list, shared_results):
+            _bump("broad_hit")
             return "queued"
         # Broad miss (or no broad results): fall back to the per-album search.
-        return _per_album_fallback(album)
+        if shared_results is None:
+            _bump("no_broad_set")
+        _bump("broad_miss")
+        outcome = _per_album_fallback(album)
+        _bump("fallback_recovered" if outcome == "queued" else "fallback_failed")
+        return outcome
 
     # Preserve wanted-list order while grouping by artist.
     groups = {}
@@ -1306,6 +1407,51 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
         elif outcome == "failed_grab":
             failed_grab.append(album)
 
+    def _log_capture_summary():
+        # Reports the broad-search capture rate and the net search economics vs.
+        # pure per-album mode. Called on the main thread after all album work for
+        # the run has completed, so reads of `stats` need no lock.
+        broad_albums = stats["broad_hit"] + stats["broad_miss"]
+        if broad_albums == 0:
+            # No broad-eligible artists this run — nothing to report.
+            return
+        broad_searches = len(broad_groups)
+        direct_albums = sum(len(g) for g in direct_groups.values())
+        hit_pct = 100.0 * stats["broad_hit"] / broad_albums
+        # Each broad-eligible album that missed, plus every direct (small-group)
+        # album, costs one per-album search. Broad hits cost none (they reuse the
+        # shared set). The broad searches themselves cost one each.
+        per_album_searches = stats["broad_miss"] + direct_albums
+        total_searches = broad_searches + per_album_searches
+        total_albums = broad_albums + direct_albums
+        # Pure per-album mode would run exactly one search per album.
+        net = total_albums - total_searches
+        if net > 0:
+            verdict = f"saved {net} search(es)"
+        elif net < 0:
+            verdict = f"cost {-net} extra search(es)"
+        else:
+            verdict = "broke even"
+        no_set = (f", {stats['no_broad_set']} had no usable broad result set"
+                  if stats["no_broad_set"] else "")
+        logger.info(
+            f"Per-artist capture: {stats['broad_hit']}/{broad_albums} broad-eligible "
+            f"album(s) matched the broad search ({hit_pct:.1f}%) across {broad_searches} "
+            f"artist search(es); {stats['broad_miss']} fell back to per-album "
+            f"({stats['fallback_recovered']} then found, {stats['fallback_failed']} not "
+            f"found{no_set})."
+        )
+        if direct_albums:
+            logger.info(
+                f"Per-artist: {direct_albums} album(s) in small groups "
+                f"(< artist_search_min_albums) used per-album search directly."
+            )
+        logger.info(
+            f"Per-artist search economics: {broad_searches} broad + {per_album_searches} "
+            f"per-album = {total_searches} search(es) this run, vs {total_albums} in pure "
+            f"per-album mode — {verdict}."
+        )
+
     if search_workers <= 1:
         # Sequential: iterate groups in order. A broad-eligible group runs one
         # artist search, then matches each album against the shared dict (which is
@@ -1326,6 +1472,7 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
             else:
                 for album in group_albums:
                     _record(_per_album_fallback(album), album)
+        _log_capture_summary()
         return grab_list, failed_search, failed_grab
 
     # Parallel, memory-bounded waves. A single flat two-phase pool would maximize
@@ -1427,6 +1574,7 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
     if direct_tasks:
         _run_album_pool(direct_tasks)
 
+    _log_capture_summary()
     return grab_list, failed_search, failed_grab
 
 

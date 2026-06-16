@@ -201,16 +201,72 @@ class TestSearchForAlbum:
         # Delete failure must not break a successful search.
         assert s.search_for_album(self._album()) is True
 
-    def test_timeout_returns_false_and_deletes(self, s, mock_slskd, monkeypatch):
+    def test_responses_settle_after_completed_state(self, s, mock_slskd):
+        # slskd reports Completed with responseCount=2, but the responses endpoint
+        # lags: the first fetch is empty (the race), then the payload materialises.
+        # _run_search must wait for it instead of treating the search as empty.
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {
+            "state": "Completed, ResponseLimitReached", "responseCount": 2}
+        populated = [
+            {"username": "u1", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir\\song.flac"}]},
+            {"username": "u2", "uploadSpeed": 400, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir2\\song.flac"}]},
+        ]
+        # Empty first, then the full set on the settle re-fetch.
+        mock_slskd.searches.search_responses.side_effect = [[], populated, populated]
+        assert s.search_for_album(self._album()) is True
+        assert set(s.search_cache[1].keys()) == {"u1", "u2"}
+
+    def test_empty_search_does_not_wait_for_responses(self, s, mock_slskd):
+        # A genuinely empty search (no responseCount) must return promptly, not
+        # spin the settle loop.
+        s.config = _make_config()
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {"state": "Completed, TimedOut"}
+        mock_slskd.searches.search_responses.return_value = []
+        assert s.search_for_album(self._album()) is False
+        # Only the initial fetch — no settle re-fetch when nothing was expected.
+        assert mock_slskd.searches.search_responses.call_count == 1
+
+    def test_overrun_stops_search_and_harvests_partial_results(self, s, mock_slskd, monkeypatch):
+        # A search that overruns the poll window (popular broad query that stays
+        # InProgress) is stopped to force it terminal, then its accumulated
+        # responses are harvested instead of discarded.
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        s.delete_searches = True
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        # InProgress while polling; Completed once stop() forces it terminal.
+        mock_slskd.searches.state.side_effect = (
+            [{"state": "InProgress"}]
+            + [{"state": "Completed, Cancelled", "responseCount": 1}] * 5
+        )
+        harvested = [{"username": "u", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+                      "files": [{"filename": "remote\\dir\\song.flac"}]}]
+        mock_slskd.searches.search_responses.return_value = harvested
+        times = iter([0, 0, 0])  # search_start, poll/hard deadlines low; checks high
+        monkeypatch.setattr(s.time, "time", lambda: next(times, 100000))
+        assert s.search_for_album(self._album()) is True
+        mock_slskd.searches.stop.assert_called_once_with("sid")
+        assert "u" in s.search_cache[1]
+
+    def test_overrun_with_no_responses_returns_false_and_deletes(self, s, mock_slskd, monkeypatch):
+        # Overrun + nothing gathered (e.g. stuck queued) still cleans up and fails.
         s.config = _make_config()
         s.delete_searches = True
         mock_slskd.searches.search_text.return_value = {"id": "sid"}
-        # Never completes.
-        mock_slskd.searches.state.return_value = {"state": "InProgress"}
-        # Force time past poll_deadline immediately.
-        times = iter([0, 0, 100000, 100000, 100000])
+        mock_slskd.searches.state.side_effect = (
+            [{"state": "InProgress"}] + [{"state": "Completed, Cancelled"}] * 5
+        )
+        mock_slskd.searches.search_responses.return_value = []
+        times = iter([0, 0, 0])
         monkeypatch.setattr(s.time, "time", lambda: next(times, 100000))
         assert s.search_for_album(self._album()) is False
+        mock_slskd.searches.stop.assert_called_once()
         mock_slskd.searches.delete.assert_called()
 
 
@@ -243,6 +299,64 @@ class TestIndexResponsesUploadSpeedFilter:
         s.per_artist_search = True
         indexed = s._index_responses(self._responses())
         assert set(indexed.keys()) == {"fast", "slow"}
+
+
+# --------------------------------------------------------------------------- #
+# _dir_name_matches_album — per-artist broad-path directory pre-filter
+# --------------------------------------------------------------------------- #
+class TestDirNamePrefilter:
+    def test_keeps_matching_album_folder(self, s):
+        assert s._dir_name_matches_album(
+            r"music\Above & Beyond - Group Therapy (2011)", "Group Therapy") is True
+
+    def test_drops_compilation_noise(self, s):
+        assert s._dir_name_matches_album(
+            r"music\A State Of Trance Year Mix 2021", "Group Therapy") is False
+
+    def test_short_title_not_pruned(self, s):
+        # No significant (>= 3 char) tokens -> never prune.
+        assert s._dir_name_matches_album(r"music\Whatever Folder", "U 2") is True
+
+    def test_half_of_significant_tokens_kept(self, s):
+        # 2 of 3 significant tokens present -> kept (lenient threshold).
+        assert s._dir_name_matches_album(
+            r"music\Group Therapy Live", "Group Therapy Sessions") is True
+
+    def test_below_half_dropped(self, s):
+        # 1 of 3 significant tokens present -> dropped.
+        assert s._dir_name_matches_album(
+            r"music\Group Best Of", "Group Therapy Sessions") is False
+
+
+# --------------------------------------------------------------------------- #
+# check_for_match — pre-filter gating
+# --------------------------------------------------------------------------- #
+class TestCheckForMatchPrefilter:
+    def _dirs(self):
+        return (r"x\Group Therapy (2011)", r"x\A State Of Trance 2021")
+
+    def test_prefilter_skips_fetch_for_name_mismatch(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        s.broken_user = []
+        fetched = []
+        monkeypatch.setattr(s, "get_or_fetch_directory",
+                            lambda u, d: (fetched.append(d), ("ok", {"files": []}))[1])
+        s.check_for_match([{"title": "t"}], "flac", self._dirs(), "u",
+                          "Group Therapy", prefilter_dirs=True)
+        # The noise compilation folder is never fetched.
+        assert fetched == [r"x\Group Therapy (2011)"]
+
+    def test_no_prefilter_fetches_all(self, s, monkeypatch):
+        # Per-album path (prefilter_dirs=False): every candidate dir is fetched,
+        # exactly as before.
+        s.allowed_filetypes = ["flac"]
+        s.broken_user = []
+        fetched = []
+        monkeypatch.setattr(s, "get_or_fetch_directory",
+                            lambda u, d: (fetched.append(d), ("ok", {"files": []}))[1])
+        s.check_for_match([{"title": "t"}], "flac", self._dirs(), "u",
+                          "Group Therapy", prefilter_dirs=False)
+        assert len(fetched) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -621,6 +735,44 @@ class TestSearchAndQueuePerArtist:
         # Only the broad misses fell back to a per-album search.
         assert sorted(per_album) == [2, 3]
         assert sorted(a["id"] for a in fs) == [2, 3]
+
+    def test_capture_summary_logged(self, s, monkeypatch, caplog):
+        # Albums 1-3 hit the broad set; album 4 misses but per-album recovers it.
+        s.search_workers = 1
+        shared = {"u": {"flac": ["d"]}}
+        monkeypatch.setattr(s, "search_for_artist", lambda name: shared)
+
+        def fake_find(a, grab, results=None):
+            if a["id"] in (1, 2, 3) and results is shared:
+                grab[a["id"]] = {"x": 1}
+                return True
+            if a["id"] == 4 and results is None:  # per-album fallback finds it
+                grab[a["id"]] = {"x": 1}
+                return True
+            return False
+        monkeypatch.setattr(s, "find_download", fake_find)
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "handle_search_failure", lambda a: None)
+        albums = [self._album(i) for i in (1, 2, 3, 4)]
+        with caplog.at_level("INFO"):
+            s.search_and_queue(albums)
+        text = caplog.text
+        # 3 of 4 broad-eligible albums matched the single broad search.
+        assert "3/4 broad-eligible album(s) matched the broad search (75.0%)" in text
+        assert "1 fell back to per-album (1 then found, 0 not found)" in text
+        # 1 broad + 1 per-album = 2 searches vs 4 albums => 2 saved.
+        assert "saved 2 search(es)" in text
+
+    def test_no_capture_summary_when_no_broad_eligible(self, s, monkeypatch, caplog):
+        # All artists below the broad threshold -> no capture summary at all.
+        s.search_workers = 1
+        monkeypatch.setattr(s, "search_for_artist", lambda name: None)
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "find_download",
+                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+        with caplog.at_level("INFO"):
+            s.search_and_queue([self._album(1, "B"), self._album(2, "B")])
+        assert "Per-artist capture" not in caplog.text
 
     def test_broad_search_crash_treated_as_miss_sequential(self, s, monkeypatch):
         s.search_workers = 1
