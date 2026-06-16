@@ -2,6 +2,7 @@
 import json
 import time
 from datetime import datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -60,6 +61,33 @@ class TestSearchDenylist:
         denylist = {}
         s.update_search_denylist(denylist, 7, success=True)
         assert denylist == {}
+
+
+# --------------------------------------------------------------------------- #
+# atomic writes: an interrupted save must not corrupt the existing file
+# --------------------------------------------------------------------------- #
+class TestAtomicWrite:
+    def test_interrupted_save_preserves_existing_file(self, s, tmp_path, monkeypatch):
+        path = str(tmp_path / "grab.json")
+        # An existing, complete file from a previous run.
+        s.save_grab_list(path, {1: {"title": "Old"}})
+        assert s.load_grab_list(path) == {1: {"title": "Old"}}
+        # Simulate the process dying mid-write: json.dump raises after the temp
+        # file is opened but before os.replace runs.
+        monkeypatch.setattr(json, "dump", MagicMock(side_effect=IOError("crash")))
+        s.save_grab_list(path, {2: {"title": "New"}})  # swallowed, not raised
+        # The original file must be intact (never truncated), and no leftover
+        # temp file should remain in the directory.
+        assert s.load_grab_list(path) == {1: {"title": "Old"}}
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_save_replaces_atomically(self, s, tmp_path):
+        # No temp file should survive a normal successful save either.
+        path = str(tmp_path / "grab.json")
+        s.save_grab_list(path, {1: {"title": "A"}})
+        s.save_grab_list(path, {2: {"title": "B"}})
+        assert s.load_grab_list(path) == {2: {"title": "B"}}
+        assert list(tmp_path.glob("*.tmp")) == []
 
 
 # --------------------------------------------------------------------------- #

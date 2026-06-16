@@ -90,6 +90,13 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     original inline implementation; the broad per-artist path raises the limit
     params. `label` only flavours the opening log line ("album" vs "artist").
     """
+    # A query can come back empty (e.g. an album title made up entirely of
+    # search_blacklist words, stripped to nothing by _build_search_query).
+    # slskd would reject or wildly over-match an empty-text search, so treat it
+    # as a failed search rather than issuing it.
+    if not query or not query.strip():
+        logger.warning(f"Skipping {label} search: empty query after filtering")
+        return None
     logger.info(f"Searching for {label}: {query}")
     search_start = time.time()
     try:

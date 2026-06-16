@@ -23,6 +23,11 @@ def _match_ratio(wanted_filename, prepended_filename, slskd_filename, full_match
     if even the upper bound can't reach the minimum, the bound (necessarily
     below the minimum) stands in for the exact value, which never changes the
     match outcome since sub-minimum ratios all fail the same way.
+
+    All three filename arguments are already lowercased by album_match, so the
+    comparison here is case-insensitive; the full_matcher's seq2 must be the
+    same lowercased filename as slskd_filename for the cached and recomputed
+    variants to score the same candidate.
     """
     variants = (
         (wanted_filename, None),
@@ -59,26 +64,38 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
     if not wanted_tracks:
         return False
     total_match = 0.0
-    extension = filetype.split(" ")[0]
+    extension = filetype.split(" ")[0].lower()
+    # Match case-insensitively: a peer's casing of a title/filename ("THE LETTER"
+    # vs "The Letter") carries no signal about whether the file is the wanted
+    # track, but difflib.SequenceMatcher compares character-for-character, so a
+    # case difference needlessly drags the ratio down and can drop a valid match.
+    # Lowercasing both sides — the candidate filename (bound as seq2 below and
+    # also split for truncation inside _match_ratio) and the wanted/prepended
+    # names — removes that penalty without loosening what actually matches.
+    #
     # One matcher per candidate file with the filename bound as seq2.
     # SequenceMatcher caches its seq2 preprocessing, so matching several
     # wanted names against the same file only pays that cost once.
     file_matchers = []
     for slskd_track in slskd_tracks:
+        filename = slskd_track["filename"].lower()
         matcher = difflib.SequenceMatcher()
-        matcher.set_seq2(slskd_track["filename"])
-        file_matchers.append((slskd_track["filename"], matcher))
+        matcher.set_seq2(filename)
+        file_matchers.append((filename, matcher))
     for wanted_track in wanted_tracks:
-        wanted_filename = wanted_track["title"] + "." + extension
-        prepended_filename = album_title + " " + wanted_filename
+        wanted_filename = (wanted_track["title"] + "." + extension).lower()
+        prepended_filename = album_title.lower() + " " + wanted_filename
         best_match = 0.0
         for slskd_filename, matcher in file_matchers:
             ratio = soularr._match_ratio(wanted_filename, prepended_filename, slskd_filename, matcher)
             if ratio > best_match:
                 best_match = ratio
-        if best_match <= soularr.minimum_match_ratio:
+        if best_match < soularr.minimum_match_ratio:
             # Every wanted track must match, so one miss fails the album —
-            # no point scoring the remaining tracks.
+            # no point scoring the remaining tracks. Uses the same `< minimum`
+            # boundary as _match_ratio's accept test (`ratio >= minimum`) so a
+            # best candidate landing exactly on the threshold isn't accepted
+            # there only to be rejected here.
             return False
         total_match += best_match
     logger.info(f"Found match from user: {username} for {len(wanted_tracks)} tracks! Track attributes: {filetype}")
@@ -89,13 +106,19 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
 
 def album_track_num(directory):
     files = directory["files"]
-    allowed_filetypes_no_attributes = [item.split(" ")[0] for item in soularr.allowed_filetypes]
+    # Lowercase both sides: peer filenames frequently use uppercase extensions
+    # (.FLAC, .MP3) while allowed_filetypes comes from config as-typed. A
+    # case-sensitive compare here would undercount those files and fail the
+    # count gate in check_for_match, silently dropping otherwise-valid folders.
+    # Mirrors the case-insensitive comparison already done in download_filter.
+    allowed_filetypes_no_attributes = [item.split(" ")[0].lower() for item in soularr.allowed_filetypes]
     count = 0
     index = -1
     filetype = ""
     for file in files:
-        if file["filename"].split(".")[-1] in allowed_filetypes_no_attributes:
-            new_index = allowed_filetypes_no_attributes.index(file["filename"].split(".")[-1])
+        current_filetype = file["filename"].split(".")[-1].lower()
+        if current_filetype in allowed_filetypes_no_attributes:
+            new_index = allowed_filetypes_no_attributes.index(current_filetype)
             if index == -1:
                 index = new_index
                 filetype = allowed_filetypes_no_attributes[index]
@@ -212,7 +235,11 @@ def filter_list(albums):
 
 
 def verify_filetype(file, allowed_filetype):
-    current_filetype = file["filename"].split(".")[-1]
+    # Lowercase the extension so peers using uppercase extensions (.FLAC, .MP3)
+    # are still recognised; allowed_filetype is lowercased at the comparison
+    # below. This keeps verify_filetype consistent with download_filter and
+    # album_track_num, all of which match extensions case-insensitively.
+    current_filetype = file["filename"].split(".")[-1].lower()
     bitdepth = None
     samplerate = None
     bitrate = None
@@ -223,7 +250,7 @@ def verify_filetype(file, allowed_filetype):
     if "bitDepth" in file:
         bitdepth = file["bitDepth"]
     # Check if the types match up for the current files type and the current type from the config
-    if current_filetype == allowed_filetype.split(" ")[0]:
+    if current_filetype == allowed_filetype.split(" ")[0].lower():
         # Check if the current type from the config specifies other attributes than the filetype (bitrate etc)
         if " " in allowed_filetype:
             selected_attributes = allowed_filetype.split(" ")[1]
