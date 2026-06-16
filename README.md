@@ -263,6 +263,16 @@ Benchmark (12-track album against 40 candidate directories of 14 files each): 10
 
 With `search_workers > 1`, worker results are consumed via `as_completed` rather than in submission order, so one slow album no longer delays failure accounting for the albums queued behind it.
 
+### Hybrid per-artist search (opt-in)
+
+By default Soularr runs one Soulseek search per wanted album. For libraries where some artists have many missing albums, that is one network search per album — the slowest, most rate-limited part of a run. Setting `per_artist_search = true` enables a hybrid mode that groups wanted albums by artist:
+
+- An artist with at least `artist_search_min_albums` (default 3) wanted albums gets **one broad artist search** (raised limits via `artist_search_response_limit` / `artist_search_file_limit` / `artist_search_timeout` / `artist_search_min_response_file_count`), whose results are shared across all of that artist's albums. This collapses N per-album searches into ~1 when comprehensive sharers exist.
+- Any album the broad search does **not** match falls back to the existing per-album search, so recall is never worse than per-album mode.
+- Artists with fewer than `artist_search_min_albums` wanted albums skip the broad search entirely and go straight to the per-album path, avoiding a wasted double-search on a miss.
+
+With `per_artist_search = false` (the default), behavior is identical to the per-album search path. With `search_workers > 1`, per-artist mode uses a two-phase pool: phase 1 runs the broad searches concurrently, phase 2 runs one small task per album so a single huge artist can't pin the pool's wall-clock. `artist_search_file_limit` is the main memory driver in this mode (the parallel path holds every broad-eligible artist's shared result set from the end of phase 1 through phase 2) — size it against the box's RAM.
+
 ### Smaller, faster Docker builds
 
 The image is now based on `python:3.11-slim` (several hundred MB smaller than full `python:3.11`), and dependencies are installed in their own layer before the source copy — editing `soularr.py` no longer re-runs `apt-get` and `pip` on rebuild. `run.sh` drops its `ps`-based instance check (`ps` is unavailable in slim, and the check was redundant: each cycle runs in the foreground, so runs can never overlap).
@@ -398,6 +408,20 @@ title_blacklist =
 remove_wanted_on_failure = true
 enable_search_denylist = false
 max_search_failures = 3
+
+# Opt-in hybrid per-artist search. false (default) = one search per wanted album.
+# true = group albums by artist and run one broad search per artist (shared across
+# that artist's albums), falling back to a per-album search on any broad miss.
+per_artist_search = false
+# Minimum wanted albums an artist needs before a broad search runs (smaller groups
+# use the per-album path). Default 3.
+artist_search_min_albums = 3
+# Broad-search limits. artist_search_file_limit is the main memory driver — size it
+# against available RAM. artist_search_timeout should exceed search_timeout.
+artist_search_response_limit = 250
+artist_search_file_limit = 50000
+artist_search_timeout = 60000
+artist_search_min_response_file_count = 1
 
 # Max number of rejected downloads from a single user before they are
 # permanently added to ignored_users and persisted to rejected_users.txt.

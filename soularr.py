@@ -96,6 +96,12 @@ remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
 search_workers = None
+per_artist_search = None
+artist_search_min_albums = None
+artist_search_response_limit = None
+artist_search_file_limit = None
+artist_search_timeout = None
+artist_search_min_response_file_count = None
 folder_cache_max_folders = 5000
 max_user_rejections = None
 rejection_decay_hours = None
@@ -608,40 +614,37 @@ def downloads_all_done(downloads):
 # Search & Enqueue
 # ===========================================================================
 
-def search_for_album(album):
-    album_title = album["title"]
-    artist_name = album["artistName"]
-    album_id = album["id"]
-    if len(album_title) == 1:
-        query = artist_name + " " + album_title
-    else:
-        query = artist_name + " " + album_title if config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
-    original_query = query
-    for word in search_blacklist:
-        if word:
-            pattern = re.compile(re.escape(word), re.IGNORECASE)
-            query = pattern.sub("", query)
-    # Clean up double spaces
-    query = " ".join(query.split())
-    if query != original_query:
-        logger.info(f"Filtered search query: '{original_query}' -> '{query}'")
+def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1):
+    """
+    Run a single Soulseek search and return its raw responses list.
+
+    Wraps the slskd search_text call, the settle sleep, the poll-to-"Completed"
+    loop (with both deadlines and queued-state handling), the responses fetch,
+    and the delete_searches cleanup. Returns the responses list, or None on
+    timeout/failure/empty. Behaviour for the per-album path is identical to the
+    original inline implementation; the broad per-artist path raises the limit
+    params.
+    """
     logger.info(f"Searching for album: {query}")
     search_start = time.time()
     try:
         search = slskd.searches.search_text(
             searchText=query,
-            searchTimeout=config.getint("Search Settings", "search_timeout", fallback=5000),
+            searchTimeout=search_timeout,
+            fileLimit=file_limit,
             filterResponses=True,
             maximumPeerQueueLength=config.getint("Search Settings", "maximum_peer_queue", fallback=50),
             minimumPeerUploadSpeed=config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0),
+            minimumResponseFileCount=min_response_file_count,
+            responseLimit=response_limit,
         )
     except Exception:
         logger.exception(f"Failed to perform search via SLSKD: {query}")
-        return False
+        return None
     # Short settle before the first poll — slskd sometimes doesn't register the
     # search immediately after creation.
     time.sleep(2)
-    search_timeout_ms = config.getint("Search Settings", "search_timeout", fallback=5000)
+    search_timeout_ms = search_timeout
     # Wait for slskd to actually finish the search. A search progresses through
     # "Requested"/"Queued" -> "InProgress" -> a terminal state, which Soulseek.NET
     # always reports as "Completed, <reason>" (TimedOut, Errored, Cancelled,
@@ -680,7 +683,7 @@ def search_for_album(album):
                     slskd.searches.delete(search["id"])
                 except Exception:
                     logger.warning(f"Failed to delete timed-out search {search['id']} from SLSKD", exc_info=True)
-            return False
+            return None
         time.sleep(1)
     search_results = slskd.searches.search_responses(search["id"])
     logger.info(
@@ -694,26 +697,86 @@ def search_for_album(album):
         except Exception:
             logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
     if not len(search_results) > 0:
-        return False
-    if album_id not in search_cache:
-        search_cache[album_id] = {}
+        return None
+    return search_results
+
+
+def _index_responses(search_results):
+    """
+    Build a fresh result index from a raw responses list, keyed by user and
+    filetype: {username: {uploadSpeed, hasFreeUploadSlot, filetype: [dirs]}}.
+    Mirrors the original search_for_album indexing loop and is result-source
+    agnostic, so it serves both the per-album cache and the per-artist shared set.
+    """
+    results = {}
     for result in search_results:
         username = result["username"]
-        if username not in search_cache[album_id]:
-            search_cache[album_id][username] = {}
-        search_cache[album_id][username]["uploadSpeed"] = result.get("uploadSpeed", 0)
-        search_cache[album_id][username]["hasFreeUploadSlot"] = result.get("hasFreeUploadSlot", False)
+        if username not in results:
+            results[username] = {}
+        results[username]["uploadSpeed"] = result.get("uploadSpeed", 0)
+        results[username]["hasFreeUploadSlot"] = result.get("hasFreeUploadSlot", False)
         logger.debug(f"Caching and truncating results for user: {username}")
         init_files = result["files"]
         for file in init_files:
             file_dir = file["filename"].rsplit("\\", 1)[0]
             for allowed_filetype in allowed_filetypes:
                 if verify_filetype(file, allowed_filetype):
-                    if allowed_filetype not in search_cache[album_id][username]:
-                        search_cache[album_id][username][allowed_filetype] = []
-                    if file_dir not in search_cache[album_id][username][allowed_filetype]:
-                        search_cache[album_id][username][allowed_filetype].append(file_dir)
+                    if allowed_filetype not in results[username]:
+                        results[username][allowed_filetype] = []
+                    if file_dir not in results[username][allowed_filetype]:
+                        results[username][allowed_filetype].append(file_dir)
+    return results
+
+
+def _build_search_query(raw_query):
+    """Apply the configured search_blacklist stripping and double-space cleanup."""
+    query = raw_query
+    original_query = query
+    for word in search_blacklist:
+        if word:
+            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            query = pattern.sub("", query)
+    # Clean up double spaces
+    query = " ".join(query.split())
+    if query != original_query:
+        logger.info(f"Filtered search query: '{original_query}' -> '{query}'")
+    return query
+
+
+def search_for_album(album):
+    album_title = album["title"]
+    artist_name = album["artistName"]
+    album_id = album["id"]
+    if len(album_title) == 1:
+        raw_query = artist_name + " " + album_title
+    else:
+        raw_query = artist_name + " " + album_title if config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
+    query = _build_search_query(raw_query)
+    results = _run_search(query, search_timeout=config.getint("Search Settings", "search_timeout", fallback=5000))
+    if results is None:
+        return False
+    search_cache[album_id] = _index_responses(results)
     return True
+
+
+def search_for_artist(artist_name):
+    """
+    Run a single broad, artist-only search with raised result limits and return
+    the indexed result set (the same shape as a search_cache entry). Returns None
+    on timeout/failure/empty. Does NOT touch search_cache — the caller shares the
+    returned dict across all of the artist's albums.
+    """
+    query = _build_search_query(artist_name)
+    results = _run_search(
+        query,
+        search_timeout=artist_search_timeout,
+        file_limit=artist_search_file_limit,
+        response_limit=artist_search_response_limit,
+        min_response_file_count=artist_search_min_response_file_count,
+    )
+    if results is None:
+        return None
+    return _index_responses(results)
 
 
 def _release_reservations(usernames):
@@ -900,14 +963,18 @@ def try_multi_enqueue(album, results, allowed_filetype):
         return False, None
 
 
-def find_download(album, grab_list):
+def find_download(album, grab_list, results=None):
     """
     Main loop over search results and user directories. Tries the single-album
     path first; falls back to the multi-disk path if the album has more than
     one medium.
+
+    `results` defaults to the album's own search_cache entry (per-album path);
+    the per-artist path passes a shared result set so a broad-matched album never
+    creates a search_cache entry.
     """
     album_id = album["id"]
-    results = search_cache[album_id]
+    results = search_cache[album_id] if results is None else results
     media = album["media"]
     # Flatten all tracks from all media for the single-album path
     all_tracks = [track for medium in media for track in medium["tracks"]]
@@ -936,6 +1003,9 @@ def search_and_queue(albums):
     grab_list = {}
     failed_grab = []
     failed_search = []
+
+    if per_artist_search:
+        return _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab)
 
     if search_workers <= 1:
         # Original sequential behavior: search and enqueue interleaved per album.
@@ -990,6 +1060,127 @@ def search_and_queue(albums):
                 failed_search.append(album)
             elif outcome == "failed_grab":
                 failed_grab.append(album)
+    return grab_list, failed_search, failed_grab
+
+
+def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
+    """
+    Hybrid per-artist search (opt-in via per_artist_search). Group wanted albums
+    by artist; for artists with >= artist_search_min_albums wanted albums run one
+    broad search and match every album against the shared result set, falling
+    back to the per-album search for any album not matched. Smaller groups go
+    straight to the per-album path.
+
+    The per-album fallback mirrors the non-per-artist behaviour exactly, so recall
+    is never worse than today.
+    """
+
+    def _per_album_fallback(album):
+        # Today's exact per-album flow: search, match, account for failures.
+        if search_for_album(album):
+            if find_download(album, grab_list):
+                return "queued"
+            return "failed_grab"
+        # Account for (and possibly remove) the album right away so a restart
+        # mid-cycle won't re-search it. Thread-safe.
+        handle_search_failure(album)
+        return "failed_search"
+
+    def _process_album(album, shared_results):
+        # Matched in the broad pass — no extra per-album search. find_download
+        # only reads `shared_results`, so it is safe to share across the artist's
+        # albums concurrently.
+        if shared_results is not None and find_download(album, grab_list, shared_results):
+            return "queued"
+        # Broad miss (or no broad results): fall back to the per-album search.
+        return _per_album_fallback(album)
+
+    # Preserve wanted-list order while grouping by artist.
+    groups = {}
+    for album in albums:
+        groups.setdefault(album["artistName"], []).append(album)
+
+    # Broad-eligible: enough wanted albums to justify a broad search even if it
+    # misses (each miss still costs a fallback per-album search). Direct: smaller
+    # groups that skip the broad search entirely.
+    broad_groups = {}
+    direct_groups = {}
+    for artist, group_albums in groups.items():
+        if len(group_albums) >= artist_search_min_albums:
+            broad_groups[artist] = group_albums
+        else:
+            direct_groups[artist] = group_albums
+
+    def _record(outcome, album):
+        if outcome == "failed_search":
+            failed_search.append(album)
+        elif outcome == "failed_grab":
+            failed_grab.append(album)
+
+    if search_workers <= 1:
+        # Sequential: iterate groups in order. A broad-eligible group runs one
+        # artist search, then matches each album against the shared dict (which is
+        # released when the group finishes). Direct groups go straight to the
+        # per-album fallback.
+        for artist, group_albums in groups.items():
+            if artist in broad_groups:
+                shared = search_for_artist(artist)
+                for album in group_albums:
+                    _record(_process_album(album, shared), album)
+            else:
+                for album in group_albums:
+                    _record(_per_album_fallback(album), album)
+        return grab_list, failed_search, failed_grab
+
+    # Parallel two-phase pool. Phase 1 runs the broad searches concurrently;
+    # phase 2 runs one small task per album so a single huge artist can't pin the
+    # pool's wall-clock. See the plan's thread-safety notes: search_for_artist
+    # returns a fresh dict and touches no shared mutable state; a group's shared
+    # dict is read-only during matching; fallback search_for_album writes only its
+    # own search_cache[id]; user_load/folder_cache/broken_user stay lock-guarded;
+    # grab_list is keyed per album_id; failed_* are appended on the main thread.
+    logger.info(f"Processing albums per-artist with {search_workers} parallel workers")
+
+    # Phase 1: broad searches.
+    artist_results = {}
+    if broad_groups:
+        with ThreadPoolExecutor(max_workers=search_workers) as executor:
+            broad_futures = {
+                executor.submit(search_for_artist, artist): artist
+                for artist in broad_groups
+            }
+            for future in as_completed(broad_futures):
+                artist = broad_futures[future]
+                try:
+                    artist_results[artist] = future.result()
+                except Exception:
+                    # A crashed broad search must not abort the batch; treat it as
+                    # a miss so every album of the artist falls back per-album.
+                    logger.exception(f"Worker crashed running broad search for artist: {artist}")
+                    artist_results[artist] = None
+
+    # Phase 2: flat per-album pool.
+    def process_album(album, artist, broad):
+        try:
+            if broad:
+                return _process_album(album, artist_results.get(artist)), album
+            return _per_album_fallback(album), album
+        except Exception:
+            # A crashed worker must not abort the batch; record it and continue.
+            logger.exception(
+                f"Worker crashed processing {album['artistName']} - {album['title']}"
+            )
+            return "failed_grab", album
+
+    with ThreadPoolExecutor(max_workers=search_workers) as executor:
+        futures = []
+        for artist, group_albums in groups.items():
+            broad = artist in broad_groups
+            for album in group_albums:
+                futures.append(executor.submit(process_album, album, artist, broad))
+        for future in as_completed(futures):
+            outcome, album = future.result()
+            _record(outcome, album)
     return grab_list, failed_search, failed_grab
 
 
@@ -2064,6 +2255,8 @@ def load_settings(cfg):
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
     global allowed_filetypes, config, search_workers, rejection_decay_hours
+    global per_artist_search, artist_search_min_albums, artist_search_response_limit
+    global artist_search_file_limit, artist_search_timeout, artist_search_min_response_file_count
 
     config = cfg
 
@@ -2107,6 +2300,19 @@ def load_settings(cfg):
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
+    # Opt-in hybrid per-artist search. When False, behaviour is identical to the
+    # per-album search path. When True, artists with at least
+    # artist_search_min_albums wanted albums get one broad artist search (with the
+    # raised limits below) shared across all of their albums, falling back to the
+    # per-album search for any album the broad pass misses.
+    per_artist_search = cfg.getboolean("Search Settings", "per_artist_search", fallback=False)
+    artist_search_min_albums = cfg.getint("Search Settings", "artist_search_min_albums", fallback=3)
+    artist_search_response_limit = cfg.getint("Search Settings", "artist_search_response_limit", fallback=250)
+    # artist_search_file_limit is the memory driver for broad searches: more files
+    # held per response = more RAM, especially in the parallel two-phase path.
+    artist_search_file_limit = cfg.getint("Search Settings", "artist_search_file_limit", fallback=50000)
+    artist_search_timeout = cfg.getint("Search Settings", "artist_search_timeout", fallback=60000)
+    artist_search_min_response_file_count = cfg.getint("Search Settings", "artist_search_min_response_file_count", fallback=1)
 
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
     allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
