@@ -39,6 +39,7 @@ _DEFAULT_GLOBALS = {
     "enable_search_denylist": False,
     "max_search_failures": 3,
     "search_workers": 1,
+    "search_min_interval": 0.0,
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
     "allowed_filetypes": ["flac", "mp3"],
@@ -68,6 +69,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "broken_user", [])
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "user_rejections", {})
+    monkeypatch.setattr(soularr, "_last_search_time", 0.0)
 
     # File paths -> temp dir.
     monkeypatch.setattr(soularr, "lock_file_path", str(tmp_path / ".soularr.lock"))

@@ -263,6 +263,12 @@ Benchmark (12-track album against 40 candidate directories of 14 files each): 10
 
 With `search_workers > 1`, worker results are consumed via `as_completed` rather than in submission order, so one slow album no longer delays failure accounting for the albums queued behind it.
 
+**Sizing `search_workers`:** each worker drives two phases per album — the Soulseek search, then the match/enqueue work (directory listings, enqueue calls). Only the second phase scales freely. SLSKD runs a limited number of searches concurrently (commonly **2**) and queues the rest, so the *search* phase doesn't speed up past that limit no matter how many workers you add — extra workers just sit holding a queued search (Soularr waits these out; see [the queued-search handling below](#queued-searches-are-waited-out-not-timed-out)). Since search time usually dominates, **`2–3` is the practical sweet spot**: enough to keep SLSKD's search slots full and overlap enqueue work, without bursting more search-creation calls at SLSKD's rate limiter (see *Search rate-limit handling* below). Higher values mainly deepen SLSKD's internal queue and raise the chance of a `429`; they don't make searching faster.
+
+### Queued searches are waited out, not timed out
+
+SLSKD only runs a couple of network searches at once; anything beyond that sits in a `Queued`/`Requested` state until a slot frees up. Soularr polls each search to a terminal `Completed` state and, while a search is merely queued (not yet `InProgress`), keeps deferring its per-search timeout — so waiting for a slot never counts against `search_timeout`. A separate absolute cap (~30 min) guards against a permanently stuck search. Because the number of simultaneously-live searches is bounded by `search_workers` (per-album path) or the per-artist wave size, the queue is never deep enough for that cap to bite in normal operation. This concurrency limit is distinct from the create-endpoint **rate** limit (`429`) handled by retry/backoff and `search_min_interval`.
+
 ### Hybrid per-artist search (opt-in)
 
 By default Soularr runs one Soulseek search per wanted album. For libraries where some artists have many missing albums, that is one network search per album — the slowest, most rate-limited part of a run. Setting `per_artist_search = true` enables a hybrid mode that groups wanted albums by artist:
@@ -274,6 +280,15 @@ By default Soularr runs one Soulseek search per wanted album. For libraries wher
 `minimum_peer_upload_speed` is enforced by SLSKD server-side (via the `minimumPeerUploadSpeed` search parameter) in every mode, so the per-artist path does not re-filter on speed client-side.
 
 With `per_artist_search = false` (the default), behavior is identical to the per-album search path. With `search_workers > 1`, per-artist mode runs in memory-bounded **waves**: each wave runs up to `min(search_workers, broad_search_concurrency)` broad searches concurrently, then drains every album of that wave's artists through a flat worker pool before the next wave starts — so one huge artist can't pin the pool's wall-clock, and only one wave's shared result sets are held in memory at a time (each wave's sets are released before the next begins). `artist_search_file_limit` and the wave size are the main memory drivers in this mode — size them against the box's RAM.
+
+**Sizing `broad_search_concurrency`:** the default of `2` already matches SLSKD's typical concurrent-search limit, so a wave's broad searches both run immediately with no queueing. Raising it above SLSKD's limit is counterproductive — the extra broad searches just queue inside SLSKD while more worker threads sit blocked holding large broad-result payloads in RAM (the per-artist memory driver). Leave it at `2` unless you've raised SLSKD's own concurrent-search limit.
+
+### Search rate-limit handling (429)
+
+SLSKD (or a reverse proxy in front of it) can rate-limit the search-creation endpoint, returning HTTP `429 Too Many Requests` — most likely with `search_workers > 1` or `per_artist_search`, where a wave can burst several searches at once. Soularr handles this in two layers:
+
+- **Reactive:** every search-creation call retries on `429` (up to 5 attempts), honouring the response's `Retry-After` header when present, otherwise an exponential backoff (capped at 30s) with jitter so concurrent workers don't retry in lockstep. A `429` is no longer treated as a search miss — which previously dumped every album of the artist onto the per-album fallback path, bursting *more* searches at the already-throttled endpoint. Non-`429` HTTP errors fail fast (no retry).
+- **Proactive:** `search_min_interval` (seconds, default `0` = off) enforces a minimum gap between consecutive search-creation calls across all workers, pacing requests so the limit isn't hit in the first place. Set it to e.g. `0.5` if you see `429`s; it floors at `0`.
 
 ### Smaller, faster Docker builds
 

@@ -4,6 +4,7 @@ import re
 import os
 import sys
 import time
+import random
 import shutil
 import difflib
 import configparser
@@ -96,6 +97,7 @@ remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
 search_workers = None
+search_min_interval = None
 per_artist_search = None
 broad_search_concurrency = None
 artist_search_min_albums = None
@@ -149,6 +151,15 @@ enqueue_lock = threading.Lock()
 # failure_list.txt append, and the discogsr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
 search_failure_lock = threading.Lock()
+# Paces slskd search-creation calls. slskd (or a proxy in front of it)
+# rate-limits the search endpoint, and parallel waves can burst several
+# search_text calls at once. search_throttle_lock + _last_search_time enforce a
+# configurable minimum gap (search_min_interval seconds) between consecutive
+# search creations across all worker threads, proactively avoiding 429s rather
+# than only reacting to them with backoff. _last_search_time is a monotonic
+# timestamp, so it is never compared against wall-clock time.
+search_throttle_lock = threading.Lock()
+_last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None
 folder_cache_path = None
@@ -695,6 +706,70 @@ def downloads_all_done(downloads):
 # Search & Enqueue
 # ===========================================================================
 
+def _throttle_search():
+    """
+    Enforce search_min_interval seconds between consecutive slskd search-creation
+    calls across all worker threads. With parallel waves several workers may try
+    to create searches at the same instant; pacing them here proactively avoids
+    slskd's rate limit (429) instead of only reacting to it with backoff. A value
+    of 0 (the default) disables the throttle. The wait is taken while holding
+    search_throttle_lock so the gap is enforced globally, not per-thread.
+    """
+    global _last_search_time
+    if not search_min_interval or search_min_interval <= 0:
+        return
+    with search_throttle_lock:
+        wait = search_min_interval - (time.monotonic() - _last_search_time)
+        if wait > 0:
+            time.sleep(wait)
+        _last_search_time = time.monotonic()
+
+
+def _search_text_with_retry(**kwargs):
+    """
+    Create a slskd search, retrying on HTTP 429 (Too Many Requests).
+
+    slskd (or a reverse proxy in front of it) rate-limits the search-creation
+    endpoint. A 429 is transient and usually carries a Retry-After hint, so we
+    back off and retry rather than letting it bubble up as a permanent search
+    failure. That matters most in per-artist parallel mode: a wave fires several
+    broad searches at once, and if one 429s and is treated as a miss, every album
+    of that artist falls back to its own per-album search — bursting even more
+    searches at the same already-overloaded endpoint and compounding the rate
+    limiting. Backing off here keeps one transient 429 from cascading into a
+    search storm.
+    """
+    max_attempts = 5
+    for attempt in range(1, max_attempts + 1):
+        try:
+            _throttle_search()
+            return slskd.searches.search_text(**kwargs)
+        except requests.exceptions.HTTPError as ex:
+            response = getattr(ex, "response", None)
+            status = getattr(response, "status_code", None)
+            if status != 429 or attempt == max_attempts:
+                raise
+            # Honour Retry-After when slskd sends it; otherwise exponential
+            # backoff capped at 30s. Add jitter so concurrent workers don't retry
+            # in lockstep and immediately re-collide on the same rate-limit window.
+            delay = None
+            if response is not None:
+                retry_after = response.headers.get("Retry-After")
+                if retry_after is not None:
+                    try:
+                        delay = float(retry_after)
+                    except ValueError:
+                        delay = None
+            if delay is None:
+                delay = min(2 ** attempt, 30)
+            delay += random.uniform(0, 1)
+            logger.warning(
+                f"slskd rate-limited search creation (HTTP 429), attempt "
+                f"{attempt}/{max_attempts}; backing off {delay:.1f}s"
+            )
+            time.sleep(delay)
+
+
 def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1, label="album"):
     """
     Run a single Soulseek search and return its raw responses list.
@@ -709,7 +784,7 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     logger.info(f"Searching for {label}: {query}")
     search_start = time.time()
     try:
-        search = slskd.searches.search_text(
+        search = _search_text_with_retry(
             searchText=query,
             searchTimeout=search_timeout,
             fileLimit=file_limit,
@@ -2425,7 +2500,7 @@ def load_settings(cfg):
     global use_extension_whitelist, extensions_whitelist
     global minimum_match_ratio, max_albums_per_run, remove_wanted_on_failure
     global enable_search_denylist, max_search_failures
-    global allowed_filetypes, config, search_workers, rejection_decay_hours
+    global allowed_filetypes, config, search_workers, rejection_decay_hours, search_min_interval
     global per_artist_search, artist_search_min_albums, artist_search_response_limit, broad_search_concurrency
     global artist_search_file_limit, artist_search_timeout, artist_search_min_response_file_count
 
@@ -2471,6 +2546,12 @@ def load_settings(cfg):
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
+    # Minimum seconds enforced between consecutive slskd search-creation calls,
+    # across all workers, to proactively avoid slskd's search-endpoint rate limit
+    # (429). 0 (the default) disables the throttle. Floored at 0 so a negative
+    # value can't be read as "wait forever". Useful with search_workers > 1 /
+    # per-artist waves when slskd or a fronting proxy rate-limits searches.
+    search_min_interval = max(0.0, cfg.getfloat("Search Settings", "search_min_interval", fallback=0.0))
     # Opt-in hybrid per-artist search. When False, behaviour is identical to the
     # per-album search path. When True, artists with at least
     # artist_search_min_albums wanted albums get one broad artist search (with the

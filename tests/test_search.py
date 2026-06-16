@@ -1,7 +1,17 @@
 """Tests for the search, candidate selection and enqueue pipeline."""
 import configparser
+from unittest.mock import MagicMock
 
 import pytest
+import requests
+
+
+def _http_error(status, retry_after=None):
+    """Build a requests HTTPError carrying a response with the given status."""
+    resp = MagicMock()
+    resp.status_code = status
+    resp.headers = {} if retry_after is None else {"Retry-After": str(retry_after)}
+    return requests.exceptions.HTTPError(response=resp)
 
 
 def _make_config(**search_settings):
@@ -51,6 +61,76 @@ class TestSearchForAlbum:
         s.config = _make_config()
         mock_slskd.searches.search_text.side_effect = Exception("boom")
         assert s.search_for_album(self._album()) is False
+
+    def test_search_text_retries_on_429(self, s, mock_slskd):
+        # A transient slskd rate limit must be retried, not treated as a miss.
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.searches.search_text.side_effect = [
+            _http_error(429),
+            _http_error(429, retry_after=1),
+            {"id": "sid"},
+        ]
+        mock_slskd.searches.state.return_value = {"state": "Completed, TimedOut"}
+        mock_slskd.searches.search_responses.return_value = [{
+            "username": "u", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+            "files": [{"filename": "remote\\dir\\song.flac"}],
+        }]
+        assert s.search_for_album(self._album()) is True
+        assert mock_slskd.searches.search_text.call_count == 3
+
+    def test_search_text_non_429_http_error_not_retried(self, s, mock_slskd):
+        # Non-rate-limit HTTP errors are real failures — fail fast, don't retry.
+        s.config = _make_config()
+        mock_slskd.searches.search_text.side_effect = _http_error(500)
+        assert s.search_for_album(self._album()) is False
+        assert mock_slskd.searches.search_text.call_count == 1
+
+    def test_search_text_gives_up_after_persistent_429(self, s, mock_slskd):
+        # A bounded number of retries, then surface the failure (per-album fallback
+        # still applies upstream) rather than retrying forever.
+        s.config = _make_config()
+        mock_slskd.searches.search_text.side_effect = _http_error(429)
+        assert s.search_for_album(self._album()) is False
+        assert mock_slskd.searches.search_text.call_count == 5
+
+    def _success_slskd(self, mock_slskd):
+        mock_slskd.searches.search_text.return_value = {"id": "sid"}
+        mock_slskd.searches.state.return_value = {"state": "Completed, TimedOut"}
+        mock_slskd.searches.search_responses.return_value = [{
+            "username": "u", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+            "files": [{"filename": "remote\\dir\\song.flac"}],
+        }]
+
+    def test_search_min_interval_paces_calls(self, s, mock_slskd, monkeypatch):
+        # The throttle waits out the remaining interval before creating a search.
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        s.search_min_interval = 5.0
+        s._last_search_time = 0.0
+        clock = {"t": 0.0}
+        sleeps = []
+        monkeypatch.setattr(s.time, "monotonic", lambda: clock["t"])
+
+        def fake_sleep(d):
+            sleeps.append(d)
+            clock["t"] += d
+        monkeypatch.setattr(s.time, "sleep", fake_sleep)
+        self._success_slskd(mock_slskd)
+        assert s.search_for_album(self._album()) is True
+        # First sleep is the full interval (no time has elapsed since _last_search_time).
+        assert sleeps[0] == 5.0
+
+    def test_search_min_interval_zero_disables_throttle(self, s, mock_slskd, monkeypatch):
+        s.config = _make_config()
+        s.allowed_filetypes = ["flac"]
+        s.search_min_interval = 0.0
+        sleeps = []
+        monkeypatch.setattr(s.time, "sleep", lambda d: sleeps.append(d))
+        self._success_slskd(mock_slskd)
+        assert s.search_for_album(self._album()) is True
+        # No throttle wait — only the post-create settle sleep (2s) remains.
+        assert 5.0 not in sleeps
 
     def test_blacklist_strips_words_from_query(self, s, mock_slskd):
         s.config = _make_config()
