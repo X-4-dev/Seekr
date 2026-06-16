@@ -1,0 +1,265 @@
+"""
+On-disk persistence: search denylist, rejected users, per-user rejection
+timestamps, the peer folder cache, and the grab list.
+"""
+import os
+import json
+import logging
+from datetime import datetime
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def load_search_denylist(file_path):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as file:
+            return json.load(file)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
+        return {}
+
+
+def save_search_denylist(file_path, denylist):
+    try:
+        with open(file_path, "w") as file:
+            json.dump(denylist, file, indent=2)
+    except IOError as ex:
+        logger.error(f"Error saving search denylist: {ex}")
+
+
+def is_search_denylisted(denylist, album_id, max_failures):
+    album_key = str(album_id)
+    if album_key in denylist:
+        return denylist[album_key]["failures"] >= max_failures
+    return False
+
+
+def update_search_denylist(denylist, album_id, success):
+    album_key = str(album_id)
+    current_datetime = datetime.now()
+    current_datetime_str = current_datetime.strftime("%Y-%m-%dT%H:%M:%S")
+    if success:
+        if album_key in denylist:
+            logger.info("Removing album from denylist: %s", denylist[album_key]["album_id"])
+            del denylist[album_key]
+    else:
+        if album_key in denylist:
+            denylist[album_key]["failures"] += 1
+            denylist[album_key]["last_attempt"] = current_datetime_str
+            logger.info(f"Incremented denylist failures for album {album_key} (now {denylist[album_key]['failures']})")
+        else:
+            logger.info(f"Adding album to denylist: {album_key}")
+            denylist[album_key] = {
+                "failures": 1,
+                "last_attempt": current_datetime_str,
+                "album_id": album_id,
+            }
+
+
+def load_rejected_users(file_path):
+    if not os.path.exists(file_path):
+        return []
+    try:
+        with open(file_path, "r") as f:
+            return [line.strip() for line in f if line.strip()]
+    except IOError as ex:
+        logger.warning(f"Error loading rejected users: {ex}")
+        return []
+
+
+def save_rejected_users(file_path, users):
+    try:
+        with open(file_path, "w") as f:
+            for user in users:
+                f.write(f"{user}\n")
+    except IOError as ex:
+        logger.error(f"Error saving rejected users: {ex}")
+
+
+REJECTION_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_old_rejections(timestamps, decay_hours):
+    """
+    Returns only the rejection timestamps that fall within the decay window
+    (now - decay_hours). decay_hours <= 0 disables decay and keeps everything.
+    Malformed timestamps are dropped.
+    """
+    if not timestamps:
+        return []
+    if decay_hours is None or decay_hours <= 0:
+        # Decay disabled: keep every well-formed timestamp.
+        kept = []
+        for ts in timestamps:
+            if isinstance(ts, str):
+                kept.append(ts)
+        return kept
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = []
+    for ts in timestamps:
+        try:
+            when = datetime.strptime(ts, REJECTION_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            continue
+        if when >= cutoff:
+            kept.append(ts)
+    return kept
+
+
+def load_rejections(file_path, decay_hours):
+    """
+    Loads the persisted per-user rejection timestamps so a user's tally
+    accumulates across runs rather than resetting each invocation, while old
+    rejections outside the decay window age out. Returns {} on a missing/corrupt
+    file. Each value is a list of ISO timestamps; an int value from the older
+    countonly format is accepted and treated as that many rejections "now".
+    """
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("Rejections file had unexpected shape; starting with no rejections.")
+        return {}
+    rejections = {}
+    expired = 0
+    for user, value in data.items():
+        # Backward compatibility with the earlier count-only format.
+        if isinstance(value, int):
+            now = datetime.now().strftime(REJECTION_TS_FORMAT)
+            value = [now] * value
+        if not isinstance(value, list):
+            logger.warning(f"Ignoring malformed rejection entry for user {user!r}: {value!r}")
+            continue
+        kept = soularr.prune_old_rejections(value, decay_hours)
+        if kept:
+            rejections[user] = kept
+        elif value:
+            expired += 1
+    if expired:
+        logger.info(f"Rejections: aged out all entries for {expired} user(s) outside the decay window")
+    return rejections
+
+
+def save_rejections(file_path, rejections):
+    try:
+        with open(file_path, "w") as f:
+            json.dump(rejections, f, indent=2)
+    except IOError as ex:
+        logger.error(f"Error saving rejections: {ex}")
+
+
+def cap_folder_cache(cache, max_folders):
+    """
+    Evicts the oldest folder entries (by cached_at) until the cache holds at
+    most max_folders entries across all users. Bounds the cache's memory and
+    on-disk size regardless of TTL or how many albums are processed per run.
+    0 (or less) = unlimited. Mutates and returns the cache.
+    """
+    if max_folders <= 0:
+        return cache
+    total = sum(len(folders) for folders in cache.values())
+    if total <= max_folders:
+        return cache
+    all_entries = [
+        (data.get("cached_at", 0), username, folder)
+        for username, folders in cache.items()
+        for folder, data in folders.items()
+    ]
+    all_entries.sort()
+    for _, username, folder in all_entries[: total - max_folders]:
+        del cache[username][folder]
+        if not cache[username]:
+            del cache[username]
+    logger.info(
+        f"Folder cache: evicted {total - max_folders} oldest folder entr(ies) "
+        f"to stay under the {max_folders} entry cap"
+    )
+    return cache
+
+
+def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
+    """
+    Loads the persisted folder cache from disk, discarding any entries
+    older than ttl_hours to prevent stale peer directory data building up.
+    """
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            raw = json.load(f)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading folder cache: {ex}. Starting with empty cache.")
+        return {}
+    cutoff = datetime.now().timestamp() - (ttl_hours * 3600)
+    cleaned = {}
+    expired = 0
+    for username, folders in raw.items():
+        valid_folders = {
+            folder: data for folder, data in folders.items()
+            if data.get("cached_at", 0) >= cutoff
+        }
+        if valid_folders:
+            cleaned[username] = valid_folders
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Folder cache: expired {expired} user entr(ies) older than {ttl_hours}h")
+    cleaned = soularr.cap_folder_cache(cleaned, max_folders)
+    logger.info(f"Loaded folder cache with {len(cleaned)} user entr(ies)")
+    return cleaned
+
+
+def save_folder_cache(file_path, cache, max_folders=5000):
+    """
+    Saves the folder cache to disk, injecting a cached_at timestamp into each
+    entry that doesn't have one yet so TTL can be enforced on the next load.
+    Entries loaded from a previous run keep their original timestamp —
+    re-stamping them here would reset the TTL on every save, so entries on a
+    regularly-scheduled instance would never expire.
+    """
+    try:
+        stamped = {}
+        now = datetime.now().timestamp()
+        for username, folders in cache.items():
+            stamped[username] = {}
+            for folder, data in folders.items():
+                entry = dict(data)
+                entry.setdefault("cached_at", now)
+                stamped[username][folder] = entry
+        stamped = soularr.cap_folder_cache(stamped, max_folders)
+        with open(file_path, "w") as f:
+            json.dump(stamped, f, indent=2)
+        logger.info(f"Saved folder cache with {len(stamped)} user entr(ies)")
+    except IOError as ex:
+        logger.error(f"Error saving folder cache: {ex}")
+
+
+def save_grab_list(file_path, grab_list):
+    try:
+        with open(file_path, "w") as f:
+            json.dump(grab_list, f, indent=2)
+    except IOError as ex:
+        logger.error(f"Error saving grab list: {ex}")
+
+
+def load_grab_list(file_path):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            raw = json.load(f)
+        # JSON keys are always strings; coerce album IDs back to int to match
+        # what the Lidarr API and the rest of the code expect
+        return {int(k): v for k, v in raw.items()}
+    except (json.JSONDecodeError, IOError, ValueError) as ex:
+        logger.warning(f"Error loading grab list: {ex}. Starting with empty grab list.")
+        return {}

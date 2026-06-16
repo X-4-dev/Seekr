@@ -1,8 +1,8 @@
 # Soularr test suite
 
-Unit tests for `soularr.py`. The suite is fully self-contained: no real slskd or
-discogsr instance is contacted, no real downloads happen, and `time.sleep` is
-stubbed so polling loops run instantly.
+Unit tests for the `soularr` package. The suite is fully self-contained: no real
+slskd or discogsr instance is contacted, no real downloads happen, and
+`time.sleep` is stubbed so polling loops run instantly.
 
 ## Running
 
@@ -12,13 +12,14 @@ pytest                       # run everything
 pytest --cov=soularr --cov-report=term-missing   # with coverage
 ```
 
-Coverage is ~98% of `soularr.py`.
+Coverage is ~98% of the `soularr` package.
 
 ## How it works
 
-`soularr.py` is a flat script that keeps its configuration in module-level
-globals and talks to slskd through a single module-level proxy object. The tests
-take advantage of that:
+`soularr` is a package whose submodules share one namespace (the top-level
+`soularr` module): all configuration lives in module-level globals there and
+slskd is reached through a single shared proxy object, with every submodule
+referencing them as `soularr.<name>`. The tests take advantage of that:
 
 - **`conftest.py`** — an autouse fixture resets every mutable global to a known
   default before each test and repoints all file-path globals at a per-test

@@ -1,0 +1,857 @@
+"""
+Search & enqueue: running Soulseek searches (per-album and broad per-artist),
+indexing responses, selecting least-loaded peers, and enqueueing downloads.
+"""
+import re
+import time
+import random
+import threading
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def _throttle_search():
+    """
+    Enforce search_min_interval seconds between consecutive slskd search-creation
+    calls across all worker threads. With parallel waves several workers may try
+    to create searches at the same instant; pacing them here proactively avoids
+    slskd's rate limit (429) instead of only reacting to it with backoff. A value
+    of 0 (the default) disables the throttle. The wait is taken while holding
+    search_throttle_lock so the gap is enforced globally, not per-thread.
+    """
+    if not soularr.search_min_interval or soularr.search_min_interval <= 0:
+        return
+    with soularr.search_throttle_lock:
+        wait = soularr.search_min_interval - (time.monotonic() - soularr._last_search_time)
+        if wait > 0:
+            time.sleep(wait)
+        soularr._last_search_time = time.monotonic()
+
+
+def _search_text_with_retry(**kwargs):
+    """
+    Create a slskd search, retrying on HTTP 429 (Too Many Requests).
+
+    slskd (or a reverse proxy in front of it) rate-limits the search-creation
+    endpoint. A 429 is transient and usually carries a Retry-After hint, so we
+    back off and retry rather than letting it bubble up as a permanent search
+    failure. That matters most in per-artist parallel mode: a wave fires several
+    broad searches at once, and if one 429s and is treated as a miss, every album
+    of that artist falls back to its own per-album search — bursting even more
+    searches at the same already-overloaded endpoint and compounding the rate
+    limiting. Backing off here keeps one transient 429 from cascading into a
+    search storm.
+    """
+    max_attempts = 5
+    for attempt in range(1, max_attempts + 1):
+        try:
+            soularr._throttle_search()
+            return soularr.slskd.searches.search_text(**kwargs)
+        except requests.exceptions.HTTPError as ex:
+            response = getattr(ex, "response", None)
+            status = getattr(response, "status_code", None)
+            if status != 429 or attempt == max_attempts:
+                raise
+            # Honour Retry-After when slskd sends it; otherwise exponential
+            # backoff capped at 30s. Add jitter so concurrent workers don't retry
+            # in lockstep and immediately re-collide on the same rate-limit window.
+            delay = None
+            if response is not None:
+                retry_after = response.headers.get("Retry-After")
+                if retry_after is not None:
+                    try:
+                        delay = float(retry_after)
+                    except ValueError:
+                        delay = None
+            if delay is None:
+                delay = min(2 ** attempt, 30)
+            delay += random.uniform(0, 1)
+            logger.warning(
+                f"slskd rate-limited search creation (HTTP 429), attempt "
+                f"{attempt}/{max_attempts}; backing off {delay:.1f}s"
+            )
+            time.sleep(delay)
+
+
+def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1, label="album"):
+    """
+    Run a single Soulseek search and return its raw responses list.
+
+    Wraps the slskd search_text call, the settle sleep, the poll-to-"Completed"
+    loop (with both deadlines and queued-state handling), the responses fetch,
+    and the delete_searches cleanup. Returns the responses list, or None on
+    timeout/failure/empty. Behaviour for the per-album path is identical to the
+    original inline implementation; the broad per-artist path raises the limit
+    params. `label` only flavours the opening log line ("album" vs "artist").
+    """
+    logger.info(f"Searching for {label}: {query}")
+    search_start = time.time()
+    try:
+        search = soularr._search_text_with_retry(
+            searchText=query,
+            searchTimeout=search_timeout,
+            fileLimit=file_limit,
+            filterResponses=True,
+            maximumPeerQueueLength=soularr.config.getint("Search Settings", "maximum_peer_queue", fallback=50),
+            minimumPeerUploadSpeed=soularr.config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0),
+            minimumResponseFileCount=min_response_file_count,
+            responseLimit=response_limit,
+        )
+    except Exception:
+        logger.exception(f"Failed to perform search via SLSKD: {query}")
+        return None
+    # Short settle before the first poll — slskd sometimes doesn't register the
+    # search immediately after creation.
+    time.sleep(2)
+    search_timeout_ms = search_timeout
+    # Wait for slskd to actually finish the search. A search progresses through
+    # "Requested"/"Queued" -> "InProgress" -> a terminal state, which Soulseek.NET
+    # always reports as "Completed, <reason>" (TimedOut, Errored, Cancelled,
+    # ResponseLimitReached, FileLimitReached). slskd only runs a couple of network
+    # searches at once; anything beyond that limit sits in the "Queued" state until
+    # a slot frees up. The only safe terminal signal is "Completed" in the state —
+    # so we keep polling on everything else (Queued/Requested/InProgress).
+    #
+    # Two deadlines: `poll_deadline` enforces slskd's own searchTimeout (plus grace)
+    # but only once the search is actually active — while it's still queued behind
+    # the concurrency limit we keep pushing it forward, since that wait isn't the
+    # search timing out. `hard_deadline` is a last-resort cap so a permanently stuck
+    # search can't pin a worker forever.
+    grace_seconds = (search_timeout_ms / 1000) + 30
+    poll_deadline = time.time() + grace_seconds
+    hard_deadline = time.time() + grace_seconds + 1800
+    state_obj = {}
+    while True:
+        try:
+            state_obj = soularr.slskd.searches.state(search["id"], False)
+            state = state_obj["state"]
+        except Exception:
+            # A transient read failure (e.g. search not registered yet) shouldn't
+            # end the wait — keep polling until the deadline.
+            logger.debug(f"Failed to read search state for {query}; retrying", exc_info=True)
+            state = "InProgress"
+            state_obj = {}
+        if "Completed" in state:
+            break
+        if "InProgress" not in state:
+            # Still queued/requested behind slskd's search concurrency limit; the
+            # per-search timeout shouldn't run down while we're only waiting for a
+            # slot, so defer it.
+            poll_deadline = time.time() + grace_seconds
+        if time.time() > poll_deadline or time.time() > hard_deadline:
+            # The search overran our poll window. A popular broad query (e.g. the
+            # per-artist artist-name search) can stay "InProgress" indefinitely as
+            # responses keep trickling in, never self-completing. slskd does not
+            # expose any responses while a search is InProgress — only once it
+            # reaches a terminal state — so discarding here throws away the
+            # hundreds of responses already gathered. Instead, stop the search to
+            # force it terminal, then fall through to harvest what it collected.
+            logger.info(
+                f"Search exceeded the poll window (last state: {state}); stopping "
+                f"to harvest partial results: {query}"
+            )
+            try:
+                soularr.slskd.searches.stop(search["id"])
+            except Exception:
+                logger.debug(f"Failed to stop search {search['id']}", exc_info=True)
+            # Wait briefly for slskd to finalize the search so its responses become
+            # fetchable.
+            stop_deadline = time.time() + 15
+            while time.time() < stop_deadline:
+                try:
+                    state_obj = soularr.slskd.searches.state(search["id"], False)
+                    state = state_obj["state"]
+                except Exception:
+                    state_obj = {}
+                    state = "InProgress"
+                if "Completed" in state:
+                    break
+                time.sleep(1)
+            break
+        time.sleep(1)
+    # slskd flips a search to "Completed" before its matched responses are fully
+    # available from the responses endpoint. For large searches (the broad
+    # per-artist ones especially — hundreds of responses, thousands of files) an
+    # immediate fetch returns an empty or partial list, which _run_search would
+    # otherwise misread as "no results" and return None. If we got fewer than the
+    # responseCount slskd reported in the state, give the payload a moment to
+    # materialise, stopping as soon as it stops growing (filterResponses can
+    # legitimately cap the final count below responseCount, so we can't simply
+    # wait to reach it) or after a short deadline.
+    expected = state_obj.get("responseCount", 0) if isinstance(state_obj, dict) else 0
+    search_results = soularr.slskd.searches.search_responses(search["id"])
+    if len(search_results) < expected:
+        settle_deadline = time.time() + 10
+        while time.time() < settle_deadline:
+            time.sleep(1)
+            refreshed = soularr.slskd.searches.search_responses(search["id"])
+            if len(refreshed) <= len(search_results):
+                break
+            search_results = refreshed
+            if len(search_results) >= expected:
+                break
+    logger.info(
+        f"Search returned {len(search_results)} results "
+        f"(final state: '{state}', waited {time.time() - search_start:.1f}s): {query}"
+    )
+    if soularr.delete_searches:
+        try:
+            soularr.slskd.searches.delete(search["id"])
+            logger.debug(f"Deleted search: {search['id']}")
+        except Exception:
+            logger.warning(f"Failed to delete search {search['id']} from SLSKD", exc_info=True)
+    if not len(search_results) > 0:
+        return None
+    return search_results
+
+
+def _index_responses(search_results):
+    """
+    Build a fresh result index from a raw responses list, keyed by user and
+    filetype: {username: {uploadSpeed, hasFreeUploadSlot, filetype: [dirs]}}.
+    Mirrors the original search_for_album indexing loop and is result-source
+    agnostic, so it serves both the per-album cache and the per-artist shared set.
+
+    Upload-speed filtering (minimum_peer_upload_speed) is applied by slskd
+    server-side in _run_search, so it is intentionally not repeated here. Users
+    left with no directories matching a configured filetype/quality are pruned,
+    so the retained index holds only users that can actually yield a candidate.
+    """
+    results = {}
+    for result in search_results:
+        username = result["username"]
+        if username not in results:
+            results[username] = {}
+        results[username]["uploadSpeed"] = result.get("uploadSpeed", 0)
+        results[username]["hasFreeUploadSlot"] = result.get("hasFreeUploadSlot", False)
+        logger.debug(f"Caching and truncating results for user: {username}")
+        init_files = result["files"]
+        for file in init_files:
+            file_dir = file["filename"].rsplit("\\", 1)[0]
+            for allowed_filetype in soularr.allowed_filetypes:
+                if soularr.verify_filetype(file, allowed_filetype):
+                    # Per-filetype dirs are accumulated in a dict used as an ordered
+                    # set: O(1) dedup (vs. the previous O(dirs) `not in list` scan,
+                    # which was quadratic for users returning many directories on a
+                    # broad search) while preserving first-seen order. Converted to a
+                    # compact tuple below.
+                    results[username].setdefault(allowed_filetype, {})[file_dir] = None
+    # Convert the ordered-set dicts to tuples and drop users left with no directory
+    # matching any configured filetype/quality: they keep only the
+    # uploadSpeed/hasFreeUploadSlot stub, can never yield a candidate, and would
+    # otherwise be iterated (and skipped) for every album.
+    indexed_results = {}
+    for username, indexed in results.items():
+        filetypes = {
+            allowed_filetype: tuple(indexed[allowed_filetype])
+            for allowed_filetype in soularr.allowed_filetypes
+            if allowed_filetype in indexed
+        }
+        if not filetypes:
+            continue
+        filetypes["uploadSpeed"] = indexed["uploadSpeed"]
+        filetypes["hasFreeUploadSlot"] = indexed["hasFreeUploadSlot"]
+        indexed_results[username] = filetypes
+    return indexed_results
+
+
+def _build_search_query(raw_query):
+    """Apply the configured search_blacklist stripping and double-space cleanup."""
+    query = raw_query
+    original_query = query
+    for word in soularr.search_blacklist:
+        if word:
+            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            query = pattern.sub("", query)
+    # Clean up double spaces
+    query = " ".join(query.split())
+    if query != original_query:
+        logger.info(f"Filtered search query: '{original_query}' -> '{query}'")
+    return query
+
+
+def search_for_album(album):
+    album_title = album["title"]
+    artist_name = album["artistName"]
+    album_id = album["id"]
+    if len(album_title) == 1:
+        raw_query = artist_name + " " + album_title
+    else:
+        raw_query = artist_name + " " + album_title if soularr.config.getboolean("Search Settings", "album_prepend_artist", fallback=False) else album_title
+    query = soularr._build_search_query(raw_query)
+    results = soularr._run_search(query, search_timeout=soularr.config.getint("Search Settings", "search_timeout", fallback=5000))
+    if results is None:
+        return False
+    soularr.search_cache[album_id] = soularr._index_responses(results)
+    return True
+
+
+def search_for_artist(artist_name):
+    """
+    Run a single broad, artist-only search with raised result limits and return
+    the indexed result set (the same shape as a search_cache entry). Returns None
+    on timeout/failure/empty. Does NOT touch search_cache — the caller shares the
+    returned dict across all of the artist's albums.
+    """
+    query = soularr._build_search_query(artist_name)
+    results = soularr._run_search(
+        query,
+        search_timeout=soularr.artist_search_timeout,
+        file_limit=soularr.artist_search_file_limit,
+        response_limit=soularr.artist_search_response_limit,
+        min_response_file_count=soularr.artist_search_min_response_file_count,
+        label="artist",
+    )
+    if results is None:
+        return None
+    indexed = soularr._index_responses(results)
+    # The raw broad-search payload (the per-artist memory driver: up to
+    # artist_search_response_limit responses x artist_search_file_limit file
+    # dicts) is no longer needed once indexed down to directory strings. Drop it
+    # and hint the allocator to release the pages now, before returning, so only
+    # the small indexed dict is retained and RSS doesn't park at the per-search
+    # high-water mark across the rest of the run.
+    del results
+    soularr.trim_memory()
+    return indexed
+
+
+def _release_reservations(usernames):
+    """
+    Release user_load slots that were reserved during candidate selection but
+    whose enqueue ultimately failed (or whose multi-disk album was rolled back).
+    """
+    if not usernames:
+        return
+    with soularr.enqueue_lock:
+        for username in usernames:
+            soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
+
+
+def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=False):
+    """
+    Single album match and enqueue.
+    Collects all valid matches then picks the least-loaded user
+    to distribute bandwidth across peers.
+    """
+    album_title = album["title"]
+    artist_name = album["artistName"]
+    candidates = []
+    for username in results:
+        if username in soularr.ignored_users:
+            logger.debug(f"Skipping ignored user: {username}")
+            continue
+        if allowed_filetype not in results[username]:
+            continue
+        logger.debug(f"Parsing result from user: {username}")
+        file_dirs = results[username][allowed_filetype]
+        found, directory, file_dir = soularr.check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
+        if found:
+            candidates.append((username, directory, file_dir))
+    if not candidates:
+        logger.debug(f"No candidates found for {artist_name} - {album_title}")
+        return False, None
+    logger.info(f"Found {len(candidates)} candidate(s) for {artist_name} - {album_title}")
+    # Try candidates least-loaded first. The sort (which reads user_load) and the
+    # load reservation (incrementing user_load) run together under enqueue_lock so
+    # concurrent albums don't all select the same peer. The slow enqueue itself
+    # runs outside the lock; a failed enqueue releases the reservation and the
+    # next-best candidate is tried.
+    # Sort key: current load (asc), free slot (free first), upload speed (fastest first), username (stable)
+    remaining = list(candidates)
+    while remaining:
+        with soularr.enqueue_lock:
+            remaining.sort(key=lambda c: (
+                soularr.user_load.get(c[0], 0),
+                not results[c[0]].get("hasFreeUploadSlot", False),
+                -results[c[0]].get("uploadSpeed", 0),
+                c[0],
+            ))
+            username, directory, file_dir = remaining.pop(0)
+            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+        logger.info(
+            f"Selecting least-loaded candidate: {username} (load now {soularr.user_load[username]}, "
+            f"speed {results[username].get('uploadSpeed', 0)}, "
+            f"free slot {results[username].get('hasFreeUploadSlot', False)})"
+        )
+        filtered = soularr.download_filter(allowed_filetype, directory)
+        # Build the full remote paths on copies — the file dicts are shared
+        # with folder_cache and must not be mutated.
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        try:
+            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            if downloads is not None and len(downloads) > 0:
+                logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                return True, downloads
+            else:
+                soularr._release_reservations([username])
+                logger.info(
+                    f"Failed to enqueue download to slskd for "
+                    f"{artist_name} - {album_title} from {username}, trying next candidate..."
+                )
+        except Exception as e:
+            soularr._release_reservations([username])
+            logger.warning(f"Exception enqueueing tracks: {e}")
+            logger.info(
+                f"Exception enqueueing download to slskd for "
+                f"{artist_name} - {album_title} from {username}, trying next candidate..."
+            )
+    logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
+    return False, None
+
+
+def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
+    """
+    Multi-disk/media path. Collects all valid per-disk candidates
+    and assigns each disk to the least-loaded available user.
+    """
+    album_title = album["title"]
+    artist_name = album["artistName"]
+    media = album["media"]
+    split_release = []
+    for medium in media:
+        disk = {
+            "source": None,
+            "tracks": medium["tracks"],
+            "disk_no": medium["mediumNumber"],
+            "disk_count": len(media),
+        }
+        split_release.append(disk)
+    total = len(split_release)
+    # Users reserved (user_load incremented) during assignment. Released if the
+    # album fails to enqueue fully so a rolled-back album doesn't inflate load.
+    reserved_users = []
+    for disk in split_release:
+        disk_candidates = []
+        for username in results:
+            if username in soularr.ignored_users:
+                logger.debug(f"Skipping ignored user: {username}")
+                continue
+            if allowed_filetype not in results[username]:
+                continue
+            file_dirs = results[username][allowed_filetype]
+            found, directory, file_dir = soularr.check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
+            if found:
+                disk_candidates.append((username, directory, file_dir))
+        if not disk_candidates:
+            soularr._release_reservations(reserved_users)
+            return False, None
+        # Sort + reserve under the lock so concurrent albums don't all pick the
+        # same least-loaded peer for their disks.
+        with soularr.enqueue_lock:
+            disk_candidates.sort(key=lambda c: (
+                soularr.user_load.get(c[0], 0),
+                not results[c[0]].get("hasFreeUploadSlot", False),
+                -results[c[0]].get("uploadSpeed", 0),
+                c[0],
+            ))
+            username, directory, file_dir = disk_candidates[0]
+            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+            reserved_users.append(username)
+        directory = soularr.download_filter(allowed_filetype, directory)
+        disk["source"] = (username, directory, file_dir)
+        logger.info(
+            f"Disk {disk['disk_no']}: {len(disk_candidates)} candidate(s), "
+            f"assigned to least-loaded user: {username} (load now {soularr.user_load[username]}, "
+            f"speed {results[username].get('uploadSpeed', 0)}, "
+            f"free slot {results[username].get('hasFreeUploadSlot', False)})"
+        )
+    # All disks have a source — enqueue them
+    all_downloads = []
+    enqueued = 0
+    for disk in split_release:
+        username, directory, file_dir = disk["source"]
+        # Build the full remote paths on copies — the file dicts are shared
+        # with folder_cache and must not be mutated.
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
+        try:
+            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            if downloads is not None and len(downloads) > 0:
+                for file in downloads:
+                    file["disk_no"] = disk["disk_no"]
+                    file["disk_count"] = disk["disk_count"]
+                all_downloads.extend(downloads)
+                enqueued += 1
+            else:
+                logger.info(
+                    f"Failed to enqueue download to slskd for "
+                    f"{artist_name} - {album_title} from {username}"
+                )
+                if len(all_downloads) > 0:
+                    soularr.cancel_and_delete(all_downloads)
+                soularr._release_reservations(reserved_users)
+                return False, None
+        except Exception:
+            logger.exception("Exception enqueueing tracks")
+            logger.info(
+                f"Exception enqueueing download to slskd for "
+                f"{artist_name} - {album_title} from {username}"
+            )
+            if len(all_downloads) > 0:
+                soularr.cancel_and_delete(all_downloads)
+            soularr._release_reservations(reserved_users)
+            return False, None
+    if enqueued == total:
+        return True, all_downloads
+    else:
+        if len(all_downloads) > 0:
+            soularr.cancel_and_delete(all_downloads)
+        soularr._release_reservations(reserved_users)
+        return False, None
+
+
+def find_download(album, grab_list, results=None):
+    """
+    Main loop over search results and user directories. Tries the single-album
+    path first; falls back to the multi-disk path if the album has more than
+    one medium.
+
+    `results` defaults to the album's own search_cache entry (per-album path);
+    the per-artist path passes a shared result set so a broad-matched album never
+    creates a search_cache entry.
+    """
+    album_id = album["id"]
+    # results passed in == per-artist broad shared set; None == this album's own
+    # per-album search cache. Only the broad set needs the directory-name
+    # pre-filter: it holds every artist-mentioning folder, whereas the per-album
+    # cache is already narrowed by the album-specific search query.
+    prefilter_dirs = results is not None
+    results = soularr.search_cache[album_id] if results is None else results
+    media = album["media"]
+    # Flatten all tracks from all media for the single-album path
+    all_tracks = [track for medium in media for track in medium["tracks"]]
+    for allowed_filetype in soularr.allowed_filetypes:
+        logger.info(f"Checking for Quality: {allowed_filetype}")
+        found, downloads = soularr.try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs)
+        if not found and len(media) > 1:
+            found, downloads = soularr.try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs)
+        if found:
+            grab_list[album_id] = {
+                "files": downloads,
+                "filetype": allowed_filetype,
+                "title": album["title"],
+                "artist": album["artistName"],
+                # releaseDate may be absent or null for some Discogsr records;
+                # fall back to an empty year rather than crashing the whole run.
+                "year": (album.get("releaseDate") or "")[0:4],
+                "release_type": album.get("release_type", "Album"),
+            }
+            return True
+    logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
+    return False
+
+
+def search_and_queue(albums):
+    grab_list = {}
+    failed_grab = []
+    failed_search = []
+
+    if soularr.per_artist_search:
+        return soularr._search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab)
+
+    if soularr.search_workers <= 1:
+        # Original sequential behavior: search and enqueue interleaved per album.
+        for album in albums:
+            if soularr.search_for_album(album):
+                if not soularr.find_download(album, grab_list):
+                    failed_grab.append(album)
+            else:
+                # Account for (and possibly remove) the album right away so a
+                # restart mid-cycle won't re-search it.
+                soularr.handle_search_failure(album)
+                failed_search.append(album)
+        return grab_list, failed_search, failed_grab
+
+    # Parallel path: each worker runs the full search -> match -> enqueue pipeline
+    # for a single album, mirroring the sequential per-album flow. This keeps
+    # downloads starting as soon as an album matches instead of deferring all
+    # matching until every search finishes. Shared state is safe: search_for_album
+    # writes only its own search_cache[album_id] key; find_download's folder_cache
+    # /broken_user and user_load access is guarded by folder_cache_lock and
+    # enqueue_lock; grab_list is written per-album_id (distinct keys, GIL-safe).
+    # The failed_* lists are appended here on the main thread as futures
+    # complete, so they're never mutated concurrently from workers.
+    logger.info(f"Processing albums with {soularr.search_workers} parallel workers")
+
+    def process_album(album):
+        try:
+            if not soularr.search_for_album(album):
+                # Account for (and possibly remove) the album right away so a
+                # restart mid-cycle won't re-search it. Thread-safe.
+                soularr.handle_search_failure(album)
+                return "failed_search", album
+            if soularr.find_download(album, grab_list):
+                return "queued", album
+            return "failed_grab", album
+        except Exception:
+            # A crashed worker must not abort the batch; record it and continue.
+            logger.exception(
+                f"Worker crashed processing {album['artistName']} - {album['title']}"
+            )
+            return "failed_grab", album
+
+    with ThreadPoolExecutor(max_workers=soularr.search_workers) as executor:
+        # as_completed rather than executor.map: map yields in submission
+        # order, so one slow album would delay failure accounting for every
+        # album behind it. process_album catches its own exceptions, so
+        # result() never raises here.
+        futures = [executor.submit(process_album, album) for album in albums]
+        for future in as_completed(futures):
+            outcome, album = future.result()
+            if outcome == "failed_search":
+                failed_search.append(album)
+            elif outcome == "failed_grab":
+                failed_grab.append(album)
+    return grab_list, failed_search, failed_grab
+
+
+def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
+    """
+    Hybrid per-artist search (opt-in via per_artist_search). Group wanted albums
+    by artist; for artists with >= artist_search_min_albums wanted albums run one
+    broad search and match every album against the shared result set, falling
+    back to the per-album search for any album not matched. Smaller groups go
+    straight to the per-album path.
+
+    The per-album fallback mirrors the non-per-artist behaviour exactly, so recall
+    is never worse than today.
+    """
+
+    # Capture-rate instrumentation. Counts, for broad-eligible albums only, how
+    # often the single broad artist search actually contained the album (a "hit",
+    # no per-album search needed) vs. how often the album fell back to a per-album
+    # search (a "miss"). This is the metric that decides whether per-artist mode
+    # pays off for a given library: a broad search only beats per-album when it
+    # produces more hits than it costs searches. Guarded by a lock because
+    # _process_album runs in worker threads under search_workers > 1.
+    stats = {"broad_hit": 0, "broad_miss": 0, "no_broad_set": 0,
+             "fallback_recovered": 0, "fallback_failed": 0}
+    stats_lock = threading.Lock()
+
+    def _bump(key):
+        with stats_lock:
+            stats[key] += 1
+
+    def _per_album_fallback(album):
+        # Today's exact per-album flow: search, match, account for failures.
+        if soularr.search_for_album(album):
+            if soularr.find_download(album, grab_list):
+                return "queued"
+            return "failed_grab"
+        # Account for (and possibly remove) the album right away so a restart
+        # mid-cycle won't re-search it. Thread-safe.
+        soularr.handle_search_failure(album)
+        return "failed_search"
+
+    def _process_album(album, shared_results):
+        # Matched in the broad pass — no extra per-album search. find_download
+        # only reads `shared_results`, so it is safe to share across the artist's
+        # albums concurrently.
+        if shared_results is not None and soularr.find_download(album, grab_list, shared_results):
+            _bump("broad_hit")
+            return "queued"
+        # Broad miss (or no broad results): fall back to the per-album search.
+        if shared_results is None:
+            _bump("no_broad_set")
+        _bump("broad_miss")
+        outcome = _per_album_fallback(album)
+        _bump("fallback_recovered" if outcome == "queued" else "fallback_failed")
+        return outcome
+
+    # Preserve wanted-list order while grouping by artist.
+    groups = {}
+    for album in albums:
+        groups.setdefault(album["artistName"], []).append(album)
+
+    # Broad-eligible: enough wanted albums to justify a broad search even if it
+    # misses (each miss still costs a fallback per-album search). Direct: smaller
+    # groups that skip the broad search entirely.
+    broad_groups = {}
+    direct_groups = {}
+    for artist, group_albums in groups.items():
+        if len(group_albums) >= soularr.artist_search_min_albums:
+            broad_groups[artist] = group_albums
+        else:
+            direct_groups[artist] = group_albums
+
+    def _record(outcome, album):
+        if outcome == "failed_search":
+            failed_search.append(album)
+        elif outcome == "failed_grab":
+            failed_grab.append(album)
+
+    def _log_capture_summary():
+        # Reports the broad-search capture rate and the net search economics vs.
+        # pure per-album mode. Called on the main thread after all album work for
+        # the run has completed, so reads of `stats` need no lock.
+        broad_albums = stats["broad_hit"] + stats["broad_miss"]
+        if broad_albums == 0:
+            # No broad-eligible artists this run — nothing to report.
+            return
+        broad_searches = len(broad_groups)
+        direct_albums = sum(len(g) for g in direct_groups.values())
+        hit_pct = 100.0 * stats["broad_hit"] / broad_albums
+        # Each broad-eligible album that missed, plus every direct (small-group)
+        # album, costs one per-album search. Broad hits cost none (they reuse the
+        # shared set). The broad searches themselves cost one each.
+        per_album_searches = stats["broad_miss"] + direct_albums
+        total_searches = broad_searches + per_album_searches
+        total_albums = broad_albums + direct_albums
+        # Pure per-album mode would run exactly one search per album.
+        net = total_albums - total_searches
+        if net > 0:
+            verdict = f"saved {net} search(es)"
+        elif net < 0:
+            verdict = f"cost {-net} extra search(es)"
+        else:
+            verdict = "broke even"
+        no_set = (f", {stats['no_broad_set']} had no usable broad result set"
+                  if stats["no_broad_set"] else "")
+        logger.info(
+            f"Per-artist capture: {stats['broad_hit']}/{broad_albums} broad-eligible "
+            f"album(s) matched the broad search ({hit_pct:.1f}%) across {broad_searches} "
+            f"artist search(es); {stats['broad_miss']} fell back to per-album "
+            f"({stats['fallback_recovered']} then found, {stats['fallback_failed']} not "
+            f"found{no_set})."
+        )
+        if direct_albums:
+            logger.info(
+                f"Per-artist: {direct_albums} album(s) in small groups "
+                f"(< artist_search_min_albums) used per-album search directly."
+            )
+        logger.info(
+            f"Per-artist search economics: {broad_searches} broad + {per_album_searches} "
+            f"per-album = {total_searches} search(es) this run, vs {total_albums} in pure "
+            f"per-album mode — {verdict}."
+        )
+
+    if soularr.search_workers <= 1:
+        # Sequential: iterate groups in order. A broad-eligible group runs one
+        # artist search, then matches each album against the shared dict (which is
+        # released when the group finishes). Direct groups go straight to the
+        # per-album fallback.
+        for artist, group_albums in groups.items():
+            if artist in broad_groups:
+                try:
+                    shared = soularr.search_for_artist(artist)
+                except Exception:
+                    # A crashed broad search must not abort the run; treat it as a
+                    # miss so every album of the artist falls back per-album (same
+                    # as the parallel phase-1 handling below).
+                    logger.exception(f"Broad search failed for artist: {artist}")
+                    shared = None
+                for album in group_albums:
+                    _record(_process_album(album, shared), album)
+            else:
+                for album in group_albums:
+                    _record(_per_album_fallback(album), album)
+        _log_capture_summary()
+        return grab_list, failed_search, failed_grab
+
+    # Parallel, memory-bounded waves. A single flat two-phase pool would maximize
+    # album parallelism but has to hold *every* artist's indexed result set from
+    # the moment its broad search finishes until the whole run ends — with broad,
+    # extensive discographies that retained set, not the transient payload, is the
+    # RAM driver. Instead we process broad artists in waves of
+    # broad_search_concurrency: run the wave's broad searches, drain all of their
+    # albums through the flat per-album pool, then drop the wave's result sets
+    # before the next wave. Peak retained memory is bounded to ~one wave of result
+    # sets (matching the raw-payload bound), and because the old design was already
+    # strictly two-phase (album work never overlapped broad searches) total
+    # throughput is unchanged — only the first download starts sooner.
+    #
+    # Thread-safety (unchanged): search_for_artist returns a fresh dict and touches
+    # no shared mutable state; a wave's shared dict is read-only during matching;
+    # fallback search_for_album writes only its own search_cache[id];
+    # user_load/folder_cache/broken_user stay lock-guarded; grab_list is keyed per
+    # album_id; failed_* are appended on the main thread.
+    logger.info(f"Processing albums per-artist with {soularr.search_workers} parallel workers")
+
+    def _run_album_pool(tasks):
+        # tasks: list of (album, shared_results, is_broad). One small task per album
+        # across the full search_workers pool; matching only reads shared_results,
+        # so albums of the same artist run concurrently safely. A single huge artist
+        # can't pin the pool because each album is its own task.
+        def process_album(album, shared_results, broad):
+            try:
+                if broad:
+                    return _process_album(album, shared_results), album
+                return _per_album_fallback(album), album
+            except Exception:
+                # A crashed worker must not abort the batch; record it and continue.
+                logger.exception(
+                    f"Worker crashed processing {album['artistName']} - {album['title']}"
+                )
+                return "failed_grab", album
+
+        with ThreadPoolExecutor(max_workers=soularr.search_workers) as executor:
+            futures = [
+                executor.submit(process_album, album, shared, broad)
+                for album, shared, broad in tasks
+            ]
+            for future in as_completed(futures):
+                outcome, album = future.result()
+                _record(outcome, album)
+
+    broad_artists = list(broad_groups)
+    # Effective concurrency is min(search_workers, broad_search_concurrency): the
+    # broad phase shares the same worker budget as the album phase, and running
+    # more concurrent broad searches than search_workers would exceed the
+    # documented bound and inflate the in-flight raw-payload peak this wave size is
+    # meant to cap. Clamped to >= 1 so a wave always makes progress.
+    wave_size = max(1, min(soularr.search_workers, soularr.broad_search_concurrency))
+    if broad_artists:
+        wave_count = (len(broad_artists) + wave_size - 1) // wave_size
+        logger.info(
+            f"Running {len(broad_artists)} broad artist search(es) in "
+            f"{wave_count} wave(s) of up to {wave_size}"
+        )
+    for i in range(0, len(broad_artists), wave_size):
+        wave = broad_artists[i:i + wave_size]
+        # Phase 1 (this wave): broad searches. Concurrency is already capped at
+        # wave_size, so each in-flight raw payload is bounded too.
+        wave_results = {}
+        with ThreadPoolExecutor(max_workers=wave_size) as executor:
+            broad_futures = {
+                executor.submit(soularr.search_for_artist, artist): artist
+                for artist in wave
+            }
+            for future in as_completed(broad_futures):
+                artist = broad_futures[future]
+                try:
+                    wave_results[artist] = future.result()
+                except Exception:
+                    # A crashed broad search must not abort the batch; treat it as
+                    # a miss so every album of the artist falls back per-album.
+                    logger.exception(f"Worker crashed running broad search for artist: {artist}")
+                    wave_results[artist] = None
+        # Phase 2 (this wave): drain every album of the wave's artists through the
+        # flat pool, then release the wave's result sets before the next wave.
+        tasks = [
+            (album, wave_results.get(artist), True)
+            for artist in wave
+            for album in broad_groups[artist]
+        ]
+        _run_album_pool(tasks)
+        del tasks
+        wave_results.clear()
+        soularr.trim_memory()
+
+    # Direct (non-broad) groups carry no shared result set, so they have no
+    # retained-memory cost; run them all through one final flat pool.
+    direct_tasks = [
+        (album, None, False)
+        for group_albums in direct_groups.values()
+        for album in group_albums
+    ]
+    if direct_tasks:
+        _run_album_pool(direct_tasks)
+
+    _log_capture_summary()
+    return grab_list, failed_search, failed_grab

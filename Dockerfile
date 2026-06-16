@@ -10,7 +10,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt
 
-COPY soularr.py run.sh ./
+COPY soularr/ ./soularr/
+COPY run.sh ./
 
 RUN sed -i 's/\r$//' run.sh \
     && chmod +x run.sh

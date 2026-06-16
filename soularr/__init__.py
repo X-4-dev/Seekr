@@ -1,0 +1,158 @@
+#!/usr/bin/env python
+"""
+Soularr package.
+
+soularr.py was split into focused submodules (matching, search, monitor, ...) for
+readability, but the program still uses a single shared namespace: this package.
+All configuration and mutable runtime state lives here as module-level globals,
+and every submodule references shared state and cross-module functions as
+`soularr.<name>` (resolved at call time). That keeps the existing test suite —
+which reads/patches `soularr.<name>` — working unchanged after the split.
+
+`__init__` therefore: (1) imports the shared third-party modules so `soularr.time`,
+`soularr.requests`, etc. exist for patching; (2) declares every global; then
+(3) re-exports each submodule's public API (plus the private `_`-prefixed names
+that other modules call as `soularr._name`).
+"""
+import logging
+import threading
+
+# Shared third-party/stdlib modules are exposed as attributes of this package so
+# the rest of the code (and the tests) can reference/patch soularr.time.sleep,
+# soularr.requests.get, soularr.music_tag.load_file, soularr.slskd_api.SlskdClient.
+import time  # noqa: F401
+import requests  # noqa: F401
+import music_tag  # noqa: F401
+import slskd_api  # noqa: F401
+
+from soularr.slskd_client import _SlskdClientProxy
+
+# === API Clients & Logging ===
+# Thread-local proxy: each thread gets its own SlskdClient/Session so parallel
+# search and match workers don't share a non-thread-safe requests.Session.
+slskd = _SlskdClientProxy()
+config = None
+logger = logging.getLogger("soularr")
+
+# === Configuration Constants ===
+slskd_api_key = None
+slskd_download_dir = None
+slskd_host_url = None
+discogsr_host_url = None
+delete_searches = None
+stalled_speed_threshold = None
+stalled_speed_polls = None
+slskd_url_base = None
+ignored_users = []
+download_filtering = None
+use_extension_whitelist = None
+extensions_whitelist = []
+minimum_match_ratio = None
+max_albums_per_run = None
+remove_wanted_on_failure = None
+enable_search_denylist = None
+max_search_failures = None
+search_workers = None
+search_min_interval = None
+per_artist_search = None
+broad_search_concurrency = None
+artist_search_min_albums = None
+artist_search_response_limit = None
+artist_search_file_limit = None
+artist_search_timeout = None
+artist_search_min_response_file_count = None
+folder_cache_max_folders = 5000
+max_user_rejections = None
+rejection_decay_hours = None
+allowed_filetypes = []
+lock_file_path = None
+config_file_path = None
+failure_file_path = None
+denylist_file_path = None
+search_blacklist = []
+title_blacklist = []
+
+# === Runtime State & Caches ===
+search_cache = {}
+folder_cache = {}
+# Negative cache of (username, file_dir) pairs whose directory fetch returned an
+# HTTP 500 from slskd. A 500 is a peer-side path-parsing failure (e.g. malformed
+# paths like @@ysjlc\...), not a connectivity issue, and reliably recurs for the
+# same folder. Without remembering it, every album that lists the same peer dir
+# re-fetches and re-500s, spinning the same folder endlessly. Kept in memory for
+# the run only (not persisted) and guarded by folder_cache_lock.
+failed_folders = set()
+# Single-flight registry: (username, file_dir) -> threading.Event for a fetch
+# currently in progress. When search_workers > 1, many album workers list the
+# same popular peer and would each fire an identical (and heavy) directory fetch
+# before any of them populates folder_cache. The first thread to want a folder
+# registers an Event here and does the network fetch; the others wait on it and
+# then read the cached result instead of issuing a duplicate request. Guarded by
+# folder_cache_lock.
+inflight_fetches = {}
+broken_user = []
+user_load = {}
+# Maps username -> list of ISO timestamps, one per rejected download. Persisted
+# across runs and pruned to a sliding decay window so old rejections age out and
+# only the recent count is compared against max_user_rejections.
+user_rejections = {}
+# Locks guarding shared mutable state when the search/match phases run in
+# parallel (search_workers > 1). folder_cache_lock guards folder_cache,
+# failed_folders, inflight_fetches and broken_user; enqueue_lock guards the
+# user_load candidate selection + load
+# reservation so concurrent albums don't all pile onto the same peer. Both are
+# held only around in-memory dict ops, never around slskd network calls.
+folder_cache_lock = threading.Lock()
+enqueue_lock = threading.Lock()
+# Guards the immediate search-failure handling (denylist read/increment/save,
+# failure_list.txt append, and the discogsr wanted DELETE) so concurrent search
+# workers don't corrupt the denylist file or interleave failure-list writes.
+search_failure_lock = threading.Lock()
+# Paces slskd search-creation calls. slskd (or a proxy in front of it)
+# rate-limits the search endpoint, and parallel waves can burst several
+# search_text calls at once. search_throttle_lock + _last_search_time enforce a
+# configurable minimum gap (search_min_interval seconds) between consecutive
+# search creations across all worker threads, proactively avoiding 429s rather
+# than only reacting to them with backoff. _last_search_time is a monotonic
+# timestamp, so it is never compared against wall-clock time.
+search_throttle_lock = threading.Lock()
+_last_search_time = 0.0
+rejected_users_path = None
+rejections_path = None
+folder_cache_path = None
+grab_list_file_path = None
+# Memoized result of the slskd version check. The slskd version cannot change
+# during a single run, so we only query it once instead of on every folder fetch.
+slskd_version_supported = None
+
+
+# === Submodule re-exports ===
+# Public API onto the package namespace so soularr.<func> resolves everywhere.
+from soularr.utils import *  # noqa: E402,F401,F403
+from soularr.slskd_client import *  # noqa: E402,F401,F403
+from soularr.persistence import *  # noqa: E402,F401,F403
+from soularr.discogsr import *  # noqa: E402,F401,F403
+from soularr.matching import *  # noqa: E402,F401,F403
+from soularr.slskd_ops import *  # noqa: E402,F401,F403
+from soularr.importer import *  # noqa: E402,F401,F403
+from soularr.search import *  # noqa: E402,F401,F403
+from soularr.failures import *  # noqa: E402,F401,F403
+from soularr.monitor import *  # noqa: E402,F401,F403
+from soularr.config_loader import *  # noqa: E402,F401,F403
+from soularr.cli import *  # noqa: E402,F401,F403
+
+# `from x import *` skips underscore names, but several modules call these as
+# soularr._name (and the tests reference some directly), so re-export explicitly.
+from soularr.utils import _pid_running  # noqa: E402,F401
+from soularr.matching import _match_ratio  # noqa: E402,F401
+from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album  # noqa: E402,F401
+from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401
+from soularr.search import (  # noqa: E402,F401
+    _throttle_search,
+    _search_text_with_retry,
+    _run_search,
+    _index_responses,
+    _build_search_query,
+    _release_reservations,
+    _search_and_queue_per_artist,
+)

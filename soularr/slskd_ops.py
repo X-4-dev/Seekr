@@ -1,0 +1,309 @@
+"""
+Direct SLSKD interactions: cancelling/deleting downloads, fetching and caching
+peer directory listings, matching against them, and enqueueing/polling downloads.
+"""
+import os
+import re
+import time
+import threading
+import logging
+
+import requests
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def cancel_and_delete(files):
+    affected_dirs = set()
+    for file in files:
+        try:
+            soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"])
+        except Exception:
+            logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
+        delete_dir = file["file_dir"].split("\\")[-1]
+        delete_path = os.path.join(soularr.slskd_download_dir, delete_dir)
+        affected_dirs.add(delete_path)
+        # Delete only the specific file we downloaded rather than rmtree-ing the
+        # whole directory. Two different albums whose remote folders share the
+        # same basename map to the same local path, so a blind rmtree could wipe
+        # a co-located album's files.
+        local_file = os.path.join(delete_path, file["filename"].split("\\")[-1])
+        if os.path.exists(local_file):
+            try:
+                os.remove(local_file)
+            except Exception:
+                logger.warning(f"Failed to delete file {local_file}", exc_info=True)
+    # Remove source directories that are now empty; leave non-empty ones
+    # (partial downloads or a co-located album still occupying the folder).
+    for delete_path in affected_dirs:
+        if os.path.isdir(delete_path):
+            try:
+                os.rmdir(delete_path)
+            except OSError:
+                pass
+
+
+# How long a waiting thread blocks on an in-flight fetch of the same folder
+# before giving up and fetching itself. The fetcher's own slskd call has its own
+# network timeout; this is just a safety valve so a wedged fetcher can't pin a
+# waiter forever.
+DIRECTORY_FETCH_WAIT = 60
+
+
+def _fetch_directory(username, file_dir):
+    """
+    Perform the actual slskd directory fetch for a single (user, folder) and
+    record the outcome in the shared caches. Returns one of:
+      ("ok", directory)   - fetched and cached, usable for matching
+      ("skip", None)      - HTTP 500 (peer-side path error); negative-cached
+      ("broken", None)    - other error; user marked broken, abort this user
+    """
+    logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
+    version_check = soularr.is_slskd_version_supported()
+    try:
+        if version_check:
+            directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
+        else:
+            directory = soularr.slskd.users.directory(username=username, directory=file_dir)
+    except requests.exceptions.HTTPError as e:
+        # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
+        # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
+        # issue, not a connectivity problem, so skip this folder without marking
+        # the user broken and without printing a full traceback.
+        logger.warning(
+            f'SLSKD returned HTTP {e.response.status_code} fetching directory '
+            f'"{file_dir}" from "{username}" — skipping this folder.'
+        )
+        # Remember the failure so other albums listing this same peer dir
+        # don't re-fetch it and trigger the same 500 over and over.
+        with soularr.folder_cache_lock:
+            soularr.failed_folders.add((username, file_dir))
+        return "skip", None
+    except Exception:
+        logger.exception(f'Error getting directory from user: "{username}"')
+        with soularr.folder_cache_lock:
+            if username not in soularr.broken_user:
+                soularr.broken_user.append(username)
+        logger.debug(f"Updated broken users {soularr.broken_user}")
+        return "broken", None
+    # Slim before caching/matching: only the fields the pipeline reads
+    # are kept, so the cache stays small in memory and on disk.
+    directory = soularr.slim_directory(directory)
+    with soularr.folder_cache_lock:
+        # setdefault avoids a lost-update race where one thread resets
+        # folder_cache[username] to {} after another has stored a dir.
+        soularr.folder_cache.setdefault(username, {})[file_dir] = directory
+    return "ok", directory
+
+
+def get_or_fetch_directory(username, file_dir):
+    """
+    Return the slskd directory listing for (username, file_dir), fetching it once
+    across all worker threads. Concurrent callers wanting the same folder coalesce
+    onto a single network fetch via inflight_fetches rather than each issuing their
+    own (which is what produced the repeated "not in cache" fetches per folder).
+
+    Returns one of ("cached"|"ok", directory), ("skip", None), ("broken", None).
+    """
+    while True:
+        with soularr.folder_cache_lock:
+            cached = soularr.folder_cache.get(username, {}).get(file_dir)
+            if cached is not None:
+                return "cached", cached
+            if (username, file_dir) in soularr.failed_folders:
+                return "skip", None
+            if username in soularr.broken_user:
+                return "broken", None
+            event = soularr.inflight_fetches.get((username, file_dir))
+            if event is None:
+                # No fetch in flight for this folder: claim it.
+                event = threading.Event()
+                soularr.inflight_fetches[(username, file_dir)] = event
+                am_fetcher = True
+            else:
+                am_fetcher = False
+        if am_fetcher:
+            try:
+                return soularr._fetch_directory(username, file_dir)
+            finally:
+                # Wake waiters and clear the slot whether the fetch succeeded,
+                # 500'd, or marked the user broken — the result is now recorded in
+                # folder_cache / failed_folders / broken_user, so waiters re-read it.
+                with soularr.folder_cache_lock:
+                    soularr.inflight_fetches.pop((username, file_dir), None)
+                event.set()
+        else:
+            # Another worker is already fetching this exact folder. Wait for it and
+            # loop to read the recorded result. If it wedges past the timeout, the
+            # next iteration finds the slot cleared and we fetch it ourselves.
+            event.wait(timeout=DIRECTORY_FETCH_WAIT)
+
+
+def _dir_name_matches_album(file_dir, album_title):
+    """
+    Cheap name-only pre-filter for the per-artist broad path. A broad artist
+    search returns every folder that merely mentions the artist — compilations,
+    DJ sets, year mixes, unrelated albums — and fetching each one to compare its
+    track list is the per-artist cost driver (one slskd directory call per
+    candidate). Decide from the folder NAME alone whether it could plausibly hold
+    this album, so only promising folders are fetched.
+
+    Deliberately lenient: a broad miss falls back to a per-album search, so the
+    only cost of dropping a real album folder here is one extra search, never a
+    lost download. Keep a folder if at least half of the album title's
+    significant (>= 3 char) words appear in its name.
+    """
+    basename = file_dir.rsplit("\\", 1)[-1].lower()
+    norm_dir = re.sub(r"[^a-z0-9]+", " ", basename)
+    tokens = [t for t in re.sub(r"[^a-z0-9]+", " ", album_title.lower()).split() if len(t) >= 3]
+    if not tokens:
+        # Title too short to filter on (all stop-words/short tokens) — don't prune.
+        return True
+    present = sum(1 for t in tokens if t in norm_dir)
+    return present / len(tokens) >= 0.5
+
+
+def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False):
+    """
+    Does the actual match checking on a single disk/album.
+
+    prefilter_dirs (per-artist broad path only): skip folders whose name can't be
+    this album before fetching them, to bound the directory-fetch fan-out.
+    """
+    logger.debug(f"Current broken users {soularr.broken_user}")
+    with soularr.folder_cache_lock:
+        if username in soularr.broken_user:
+            return False, {}, ""
+    for file_dir in file_dirs:
+        if prefilter_dirs and not soularr._dir_name_matches_album(file_dir, album_title):
+            logger.debug(f"Pre-filter skip (name mismatch): {username} / {file_dir}")
+            continue
+        status, directory = soularr.get_or_fetch_directory(username, file_dir)
+        if status == "broken":
+            return False, {}, ""
+        if status == "skip":
+            # Folder already known-bad (500) or otherwise unusable; move on.
+            continue
+        if status == "cached":
+            logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
+        # Cached directories are shared read-only: matching only reads them and
+        # download_filter/try_enqueue copy rather than mutate, so no defensive
+        # deepcopy is needed.
+        track_num = len(tracks)
+        tracks_info = soularr.album_track_num(directory)
+        if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
+            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title):
+                return True, directory, file_dir
+            else:
+                continue
+    return False, {}, ""
+
+
+def slskd_do_enqueue(username, files, file_dir):
+    """
+    Takes a list of files to download and returns a list of files that were successfully added to the download queue.
+    It also adds to each file the details needed to track that specific file.
+    After enqueue, any files SLSKD queued from the same directory that weren't in the requested
+    list (e.g. .nfo, .jpg queued because SLSKD operates at directory level) are cancelled.
+    """
+    downloads = []
+    try:
+        enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
+    except Exception:
+        logger.debug("Enqueue failed", exc_info=True)
+        return None
+    if not enqueue:
+        return None
+    requested_filenames = {f["filename"] for f in files}
+    # Poll for slskd to register the enqueued transfers rather than relying on a
+    # single fixed sleep. Under parallel load slskd is slower to surface newly
+    # enqueued downloads, and a one-shot sleep would frequently find nothing —
+    # making a successful enqueue look like a failure and leaving the album
+    # un-tracked. Poll until our directory shows up with at least one requested
+    # file, or give up after a bounded wait.
+    deadline = time.time() + 30
+    target_dir = None
+    while True:
+        time.sleep(2)
+        try:
+            download_list = soularr.slskd.transfers.get_downloads(username=username)
+        except Exception:
+            logger.warning(f"Failed to get download status for {username} after enqueue", exc_info=True)
+            if time.time() > deadline:
+                return None
+            continue
+        target_dir = None
+        for directory in download_list.get("directories", []):
+            if directory["directory"] == file_dir:
+                target_dir = directory
+                break
+        if target_dir is not None and any(
+            f["filename"] in requested_filenames for f in target_dir["files"]
+        ):
+            break
+        if time.time() > deadline:
+            logger.warning(
+                f"Enqueued files for {username} did not appear in slskd downloads "
+                f"within timeout (dir: {file_dir}) — treating as failed enqueue."
+            )
+            return None
+    for slskd_file in target_dir["files"]:
+        if slskd_file["filename"] in requested_filenames:
+            # This is a file we wanted — track it
+            downloads.append({
+                "filename": slskd_file["filename"],
+                "id": slskd_file["id"],
+                "file_dir": file_dir,
+                "username": username,
+                "size": slskd_file["size"],
+            })
+        else:
+            # SLSKD queued this file but we didn't request it — cancel it
+            logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
+            try:
+                soularr.slskd.transfers.cancel_download(username=username, id=slskd_file["id"])
+            except Exception:
+                logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
+    return downloads
+
+
+def slskd_download_status(downloads):
+    """
+    Takes a list of files and gets the status of each file and packs it into the file object.
+    """
+    ok = True
+    for file in downloads:
+        try:
+            status = soularr.slskd.transfers.get_download(file["username"], file["id"])
+            file["status"] = status
+        except Exception:
+            logger.exception(f"Error getting download status of {file['filename']}")
+            file["status"] = None
+            ok = False
+    return ok
+
+
+def downloads_all_done(downloads):
+    """
+    Checks the status of all the files in an album and returns a flag if all
+    done as well as a list of files with errors to check (None if no errors).
+    """
+    all_done = True
+    error_list = []
+    for file in downloads:
+        if file["status"] is not None:
+            if not file["status"]["state"] == "Completed, Succeeded":
+                all_done = False
+            if file["status"]["state"] in [
+                "Completed, Cancelled",
+                "Completed, TimedOut",
+                "Completed, Errored",
+                "Completed, Rejected",
+                "Completed, Aborted",
+            ]:
+                error_list.append(file)
+    if not len(error_list) > 0:
+        error_list = None
+    return all_done, error_list

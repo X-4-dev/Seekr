@@ -292,7 +292,7 @@ SLSKD (or a reverse proxy in front of it) can rate-limit the search-creation end
 
 ### Smaller, faster Docker builds
 
-The image is now based on `python:3.11-slim` (several hundred MB smaller than full `python:3.11`), and dependencies are installed in their own layer before the source copy — editing `soularr.py` no longer re-runs `apt-get` and `pip` on rebuild. `run.sh` drops its `ps`-based instance check (`ps` is unavailable in slim, and the check was redundant: each cycle runs in the foreground, so runs can never overlap).
+The image is now based on `python:3.11-slim` (several hundred MB smaller than full `python:3.11`), and dependencies are installed in their own layer before the source copy — editing the source no longer re-runs `apt-get` and `pip` on rebuild. `run.sh` drops its `ps`-based instance check (`ps` is unavailable in slim, and the check was redundant: each cycle runs in the foreground, so runs can never overlap).
 
 ---
 
@@ -344,13 +344,36 @@ The inline `match` cases are extracted into named inner functions with docstring
 
 The file is divided into clearly labelled sections: Matching & Filtering, Release Selection, SLSKD Interactions, Search & Enqueue, Import & Post-Download Processing, Download Monitoring, Lidarr Queue & Records, Persistence, Utilities, Startup, Entry Point.
 
+### Split into a package
+
+The single ~2,900-line `soularr.py` is now the `soularr/` package, with each former section in its own module for readability and navigation:
+
+| Module | Responsibility |
+| --- | --- |
+| `__init__.py` | Shared namespace: all configuration + runtime-state globals, the `slskd` client proxy, and re-exports of every submodule's API |
+| `__main__.py` | `python -m soularr` entry point |
+| `slskd_client.py` | Thread-local SLSKD client proxy and version detection |
+| `utils.py` | Memory trimming, Docker detection, lock file, logging setup |
+| `matching.py` | Filename matching, download filtering, file-type verification |
+| `slskd_ops.py` | Peer directory fetch/cache, match checking, enqueue/status |
+| `search.py` | Per-album and broad per-artist search, indexing, peer selection |
+| `importer.py` | Staging completed albums and writing audio tags |
+| `monitor.py` | Download-state classification and the monitoring loop |
+| `failures.py` | Failure list, search-failure handling, denylist reconciliation |
+| `discogsr.py` | Fetching and removing discogsr wanted records |
+| `persistence.py` | Denylist, rejected users, rejections, folder cache, grab list |
+| `config_loader.py` | Argument parsing and `config.ini` loading into the globals |
+| `cli.py` | Per-cycle orchestration, resume logic, and `main()` |
+
+The split is purely organisational: behaviour, config keys, and CLI flags are unchanged. All shared state and cross-module calls resolve through the single `soularr` namespace, so the full test suite (324 tests) passes unchanged. The container now launches the program with `python -m soularr` instead of `python soularr.py`.
+
 ---
 
 ## Reloading Configuration
 
 **You do not need to restart the container to apply `config.ini` changes.**
 
-Soularr is not a long-running daemon. In Docker, `run.sh` runs the script on a loop: each `SCRIPT_INTERVAL` tick spawns a fresh `soularr.py` process that reads `config.ini` from disk on startup. Every setting is re-read into memory on every run.
+Soularr is not a long-running daemon. In Docker, `run.sh` runs the script on a loop: each `SCRIPT_INTERVAL` tick spawns a fresh `python -m soularr` process that reads `config.ini` from disk on startup. Every setting is re-read into memory on every run.
 
 To reload the config:
 
