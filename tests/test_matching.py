@@ -80,6 +80,25 @@ class TestAlbumMatch:
         # "flac 24/192" -> extension is "flac"
         assert s.album_match(wanted, slskd, "user", "flac 24/192", "Album") is True
 
+    def test_case_insensitive_match(self, s):
+        # Casing differences between wanted titles and peer filenames carry no
+        # signal; matching must be case-insensitive. At a strict ratio this only
+        # passes if case is normalized on both sides.
+        s.minimum_match_ratio = 0.99
+        wanted = [{"title": "Track One"}, {"title": "Track Two"}]
+        slskd = [
+            {"filename": "TRACK ONE.FLAC"},
+            {"filename": "track two.flac"},
+        ]
+        assert s.album_match(wanted, slskd, "user", "flac", "Album") is True
+
+    def test_case_insensitive_prepend_variant(self, s):
+        # The album-title-prepended variant must also match case-insensitively.
+        s.minimum_match_ratio = 0.95
+        wanted = [{"title": "1"}]
+        slskd = [{"filename": "GREATEST HITS 1.FLAC"}]
+        assert s.album_match(wanted, slskd, "user", "flac", "Greatest Hits") is True
+
 
 # --------------------------------------------------------------------------- #
 # album_track_num
@@ -116,6 +135,16 @@ class TestAlbumTrackNum:
         result = s.album_track_num(directory)
         assert result == {"count": 1, "filetype": "flac"}
 
+    def test_uppercase_extension_counted(self, s):
+        # Peers commonly use uppercase extensions; they must still be counted.
+        s.allowed_filetypes = ["flac"]
+        directory = {"files": [
+            {"filename": "a.FLAC"},
+            {"filename": "b.Flac"},
+        ]}
+        result = s.album_track_num(directory)
+        assert result == {"count": 2, "filetype": "flac"}
+
 
 # --------------------------------------------------------------------------- #
 # verify_filetype
@@ -126,6 +155,11 @@ class TestVerifyFiletype:
 
     def test_extension_mismatch(self, s):
         assert s.verify_filetype({"filename": "x.mp3"}, "flac") is False
+
+    def test_uppercase_extension_matches(self, s):
+        # Uppercase peer extensions must verify against lowercase config types.
+        assert s.verify_filetype({"filename": "x.FLAC"}, "flac") is True
+        assert s.verify_filetype({"filename": "x.MP3", "bitRate": 320}, "mp3 320") is True
 
     def test_bitrate_match(self, s):
         f = {"filename": "x.mp3", "bitRate": 320}

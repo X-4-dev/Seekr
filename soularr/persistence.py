@@ -12,6 +12,45 @@ import soularr
 logger = logging.getLogger("soularr")
 
 
+def _atomic_write(file_path, write_fn):
+    """
+    Write file_path atomically: write to a sibling temp file, flush + fsync it,
+    then os.replace it onto the target. A reader (and the next run) therefore
+    always sees either the previous complete file or the new complete file,
+    never a half-written one.
+
+    These files are rewritten frequently — the grab list on every monitor poll —
+    and the process can be stopped at any moment (scheduler, container restart,
+    OOM). A plain open("w") + json.dump truncates the file before rewriting it,
+    so an interruption mid-write leaves corrupt JSON; the loaders then silently
+    reset that file to empty, losing in-flight download / denylist / rejection
+    state. os.replace closes that window.
+
+    The temp file is a sibling of the target (same directory), so the replace
+    stays on one filesystem — a cross-device rename is not atomic and would
+    raise. It is created with a plain open() that fails fast if the directory is
+    unwritable (unlike tempfile.mkstemp, which retries TMP_MAX times on Windows).
+    The pid suffix keeps two Soularr instances sharing the same files from
+    colliding on the temp name; within one instance, writes to any given file
+    are already serialized (the denylist by search_failure_lock, the rest from a
+    single thread).
+    """
+    tmp_path = f"{file_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        # Don't leave the temp file behind if writing or replacing failed.
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def load_search_denylist(file_path):
     if not os.path.exists(file_path):
         return {}
@@ -25,9 +64,8 @@ def load_search_denylist(file_path):
 
 def save_search_denylist(file_path, denylist):
     try:
-        with open(file_path, "w") as file:
-            json.dump(denylist, file, indent=2)
-    except IOError as ex:
+        _atomic_write(file_path, lambda file: json.dump(denylist, file, indent=2))
+    except OSError as ex:
         logger.error(f"Error saving search denylist: {ex}")
 
 
@@ -72,11 +110,12 @@ def load_rejected_users(file_path):
 
 
 def save_rejected_users(file_path, users):
+    def _write(f):
+        for user in users:
+            f.write(f"{user}\n")
     try:
-        with open(file_path, "w") as f:
-            for user in users:
-                f.write(f"{user}\n")
-    except IOError as ex:
+        _atomic_write(file_path, _write)
+    except OSError as ex:
         logger.error(f"Error saving rejected users: {ex}")
 
 
@@ -151,9 +190,8 @@ def load_rejections(file_path, decay_hours):
 
 def save_rejections(file_path, rejections):
     try:
-        with open(file_path, "w") as f:
-            json.dump(rejections, f, indent=2)
-    except IOError as ex:
+        _atomic_write(file_path, lambda f: json.dump(rejections, f, indent=2))
+    except OSError as ex:
         logger.error(f"Error saving rejections: {ex}")
 
 
@@ -236,18 +274,16 @@ def save_folder_cache(file_path, cache, max_folders=5000):
                 entry.setdefault("cached_at", now)
                 stamped[username][folder] = entry
         stamped = soularr.cap_folder_cache(stamped, max_folders)
-        with open(file_path, "w") as f:
-            json.dump(stamped, f, indent=2)
+        _atomic_write(file_path, lambda f: json.dump(stamped, f, indent=2))
         logger.info(f"Saved folder cache with {len(stamped)} user entr(ies)")
-    except IOError as ex:
+    except OSError as ex:
         logger.error(f"Error saving folder cache: {ex}")
 
 
 def save_grab_list(file_path, grab_list):
     try:
-        with open(file_path, "w") as f:
-            json.dump(grab_list, f, indent=2)
-    except IOError as ex:
+        _atomic_write(file_path, lambda f: json.dump(grab_list, f, indent=2))
+    except OSError as ex:
         logger.error(f"Error saving grab list: {ex}")
 
 
