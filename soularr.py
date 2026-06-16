@@ -116,6 +116,21 @@ title_blacklist = []
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
+# Negative cache of (username, file_dir) pairs whose directory fetch returned an
+# HTTP 500 from slskd. A 500 is a peer-side path-parsing failure (e.g. malformed
+# paths like @@ysjlc\...), not a connectivity issue, and reliably recurs for the
+# same folder. Without remembering it, every album that lists the same peer dir
+# re-fetches and re-500s, spinning the same folder endlessly. Kept in memory for
+# the run only (not persisted) and guarded by folder_cache_lock.
+failed_folders = set()
+# Single-flight registry: (username, file_dir) -> threading.Event for a fetch
+# currently in progress. When search_workers > 1, many album workers list the
+# same popular peer and would each fire an identical (and heavy) directory fetch
+# before any of them populates folder_cache. The first thread to want a folder
+# registers an Event here and does the network fetch; the others wait on it and
+# then read the cached result instead of issuing a duplicate request. Guarded by
+# folder_cache_lock.
+inflight_fetches = {}
 broken_user = []
 user_load = {}
 # Maps username -> list of ISO timestamps, one per rejected download. Persisted
@@ -123,8 +138,9 @@ user_load = {}
 # only the recent count is compared against max_user_rejections.
 user_rejections = {}
 # Locks guarding shared mutable state when the search/match phases run in
-# parallel (search_workers > 1). folder_cache_lock guards folder_cache and
-# broken_user; enqueue_lock guards the user_load candidate selection + load
+# parallel (search_workers > 1). folder_cache_lock guards folder_cache,
+# failed_folders, inflight_fetches and broken_user; enqueue_lock guards the
+# user_load candidate selection + load
 # reservation so concurrent albums don't all pile onto the same peer. Both are
 # held only around in-memory dict ops, never around slskd network calls.
 folder_cache_lock = threading.Lock()
@@ -441,6 +457,102 @@ def cancel_and_delete(files):
                 pass
 
 
+# How long a waiting thread blocks on an in-flight fetch of the same folder
+# before giving up and fetching itself. The fetcher's own slskd call has its own
+# network timeout; this is just a safety valve so a wedged fetcher can't pin a
+# waiter forever.
+DIRECTORY_FETCH_WAIT = 60
+
+
+def _fetch_directory(username, file_dir):
+    """
+    Perform the actual slskd directory fetch for a single (user, folder) and
+    record the outcome in the shared caches. Returns one of:
+      ("ok", directory)   - fetched and cached, usable for matching
+      ("skip", None)      - HTTP 500 (peer-side path error); negative-cached
+      ("broken", None)    - other error; user marked broken, abort this user
+    """
+    logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
+    version_check = is_slskd_version_supported()
+    try:
+        if version_check:
+            directory = slskd.users.directory(username=username, directory=file_dir)[0]
+        else:
+            directory = slskd.users.directory(username=username, directory=file_dir)
+    except requests.exceptions.HTTPError as e:
+        # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
+        # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
+        # issue, not a connectivity problem, so skip this folder without marking
+        # the user broken and without printing a full traceback.
+        logger.warning(
+            f'SLSKD returned HTTP {e.response.status_code} fetching directory '
+            f'"{file_dir}" from "{username}" — skipping this folder.'
+        )
+        # Remember the failure so other albums listing this same peer dir
+        # don't re-fetch it and trigger the same 500 over and over.
+        with folder_cache_lock:
+            failed_folders.add((username, file_dir))
+        return "skip", None
+    except Exception:
+        logger.exception(f'Error getting directory from user: "{username}"')
+        with folder_cache_lock:
+            if username not in broken_user:
+                broken_user.append(username)
+        logger.debug(f"Updated broken users {broken_user}")
+        return "broken", None
+    # Slim before caching/matching: only the fields the pipeline reads
+    # are kept, so the cache stays small in memory and on disk.
+    directory = slim_directory(directory)
+    with folder_cache_lock:
+        # setdefault avoids a lost-update race where one thread resets
+        # folder_cache[username] to {} after another has stored a dir.
+        folder_cache.setdefault(username, {})[file_dir] = directory
+    return "ok", directory
+
+
+def get_or_fetch_directory(username, file_dir):
+    """
+    Return the slskd directory listing for (username, file_dir), fetching it once
+    across all worker threads. Concurrent callers wanting the same folder coalesce
+    onto a single network fetch via inflight_fetches rather than each issuing their
+    own (which is what produced the repeated "not in cache" fetches per folder).
+
+    Returns one of ("cached"|"ok", directory), ("skip", None), ("broken", None).
+    """
+    while True:
+        with folder_cache_lock:
+            cached = folder_cache.get(username, {}).get(file_dir)
+            if cached is not None:
+                return "cached", cached
+            if (username, file_dir) in failed_folders:
+                return "skip", None
+            if username in broken_user:
+                return "broken", None
+            event = inflight_fetches.get((username, file_dir))
+            if event is None:
+                # No fetch in flight for this folder: claim it.
+                event = threading.Event()
+                inflight_fetches[(username, file_dir)] = event
+                am_fetcher = True
+            else:
+                am_fetcher = False
+        if am_fetcher:
+            try:
+                return _fetch_directory(username, file_dir)
+            finally:
+                # Wake waiters and clear the slot whether the fetch succeeded,
+                # 500'd, or marked the user broken — the result is now recorded in
+                # folder_cache / failed_folders / broken_user, so waiters re-read it.
+                with folder_cache_lock:
+                    inflight_fetches.pop((username, file_dir), None)
+                event.set()
+        else:
+            # Another worker is already fetching this exact folder. Wait for it and
+            # loop to read the recorded result. If it wedges past the timeout, the
+            # next iteration finds the slot cleared and we fetch it ourselves.
+            event.wait(timeout=DIRECTORY_FETCH_WAIT)
+
+
 def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
     """
     Does the actual match checking on a single disk/album.
@@ -450,49 +562,17 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title):
         if username in broken_user:
             return False, {}, ""
     for file_dir in file_dirs:
-        with folder_cache_lock:
-            cached = folder_cache.get(username, {}).get(file_dir)
-        if cached is not None:
+        status, directory = get_or_fetch_directory(username, file_dir)
+        if status == "broken":
+            return False, {}, ""
+        if status == "skip":
+            # Folder already known-bad (500) or otherwise unusable; move on.
+            continue
+        if status == "cached":
             logger.debug(f"User: {username} Folder: {file_dir} in cache. Using cached value")
-            # Cached directories are shared read-only: matching only reads them
-            # and download_filter/try_enqueue copy rather than mutate, so no
-            # defensive deepcopy is needed.
-            directory = cached
-        else:
-            logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
-            version_check = is_slskd_version_supported()
-            # Network fetch is intentionally performed without the lock held. Two
-            # threads can race to fetch the same (user, dir) — harmless, the second
-            # write just overwrites with equivalent data.
-            try:
-                if version_check:
-                    directory = slskd.users.directory(username=username, directory=file_dir)[0]
-                else:
-                    directory = slskd.users.directory(username=username, directory=file_dir)
-            except requests.exceptions.HTTPError as e:
-                # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
-                # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
-                # issue, not a connectivity problem, so skip this folder without marking
-                # the user broken and without printing a full traceback.
-                logger.warning(
-                    f'SLSKD returned HTTP {e.response.status_code} fetching directory '
-                    f'"{file_dir}" from "{username}" — skipping this folder.'
-                )
-                continue
-            except Exception:
-                logger.exception(f'Error getting directory from user: "{username}"')
-                with folder_cache_lock:
-                    if username not in broken_user:
-                        broken_user.append(username)
-                logger.debug(f"Updated broken users {broken_user}")
-                return False, {}, ""
-            # Slim before caching/matching: only the fields the pipeline reads
-            # are kept, so the cache stays small in memory and on disk.
-            directory = slim_directory(directory)
-            with folder_cache_lock:
-                # setdefault avoids a lost-update race where one thread resets
-                # folder_cache[username] to {} after another has stored a dir.
-                folder_cache.setdefault(username, {})[file_dir] = directory
+        # Cached directories are shared read-only: matching only reads them and
+        # download_filter/try_enqueue copy rather than mutate, so no defensive
+        # deepcopy is needed.
         track_num = len(tracks)
         tracks_info = album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
@@ -2433,8 +2513,10 @@ def load_settings(cfg):
 def initialize_runtime_state(cfg):
     """Reset in-memory caches and load the persisted folder cache."""
     global search_cache, broken_user, user_load, user_rejections, folder_cache
-    global folder_cache_max_folders
+    global folder_cache_max_folders, failed_folders, inflight_fetches
     search_cache = {}
+    failed_folders = set()
+    inflight_fetches = {}
     broken_user = []
     user_load = {}
     # Persisted across runs so a user's rejection tally accumulates over time

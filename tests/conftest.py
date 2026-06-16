@@ -63,6 +63,8 @@ def reset_state(monkeypatch, tmp_path):
     # Runtime caches.
     monkeypatch.setattr(soularr, "search_cache", {})
     monkeypatch.setattr(soularr, "folder_cache", {})
+    monkeypatch.setattr(soularr, "failed_folders", set())
+    monkeypatch.setattr(soularr, "inflight_fetches", {})
     monkeypatch.setattr(soularr, "broken_user", [])
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "user_rejections", {})

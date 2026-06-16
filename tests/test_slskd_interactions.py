@@ -1,5 +1,6 @@
 """Tests for slskd interaction helpers."""
 import os
+import threading
 
 import pytest
 import requests
@@ -196,6 +197,61 @@ class TestCheckForMatch:
         assert found is False
         # HTTP error does NOT mark the user broken.
         assert "u" not in s.broken_user
+
+    def test_http_error_negative_cached_no_refetch(self, s, mock_slskd):
+        # A 500 must be remembered so the same (user, folder) isn't re-fetched
+        # by a later album, which previously spun the folder endlessly.
+        resp = requests.Response()
+        resp.status_code = 500
+        err = requests.exceptions.HTTPError(response=resp)
+        mock_slskd.users.directory.side_effect = err
+        first, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert first is False
+        assert ("u", "d") in s.failed_folders
+        assert mock_slskd.users.directory.call_count == 1
+        # Second pass over the same folder must skip the network entirely.
+        second, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert second is False
+        assert mock_slskd.users.directory.call_count == 1
+
+    def test_concurrent_match_fetches_folder_once(self, s, mock_slskd):
+        # When multiple workers match the same peer/folder at once they must
+        # coalesce onto a single network fetch instead of each issuing their own
+        # (the cause of the "3 hits per folder" duplicate fetching).
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        s.slskd_version_supported = True
+        payload = {"files": [{"filename": "Track One.flac"}]}
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_directory(username, directory):
+            # Hold the fetch open so every thread is guaranteed to be waiting on
+            # the same in-flight fetch before it completes.
+            started.set()
+            release.wait(5)
+            return [payload]
+
+        mock_slskd.users.directory.side_effect = slow_directory
+
+        results = []
+
+        def worker():
+            results.append(
+                s.check_for_match([{"title": "Track One"}], "flac", ["d"], "u", "Album")
+            )
+
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        started.wait(5)
+        release.set()
+        for t in threads:
+            t.join(5)
+
+        assert all(found for found, _, _ in results)
+        # The folder was fetched exactly once despite three concurrent matchers.
+        assert mock_slskd.users.directory.call_count == 1
 
     def test_generic_error_marks_user_broken(self, s, mock_slskd):
         mock_slskd.users.directory.side_effect = Exception("boom")
