@@ -1,0 +1,201 @@
+"""
+Startup: argument parsing, config file loading/validation, and populating the
+shared settings + runtime-state globals from config.ini.
+"""
+import os
+import sys
+import argparse
+import configparser
+import logging
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+class EnvInterpolation(configparser.ExtendedInterpolation):
+    """
+    Interpolation which expands environment variables in values.
+    Borrowed from https://stackoverflow.com/a/68068943
+    """
+    def before_read(self, parser, section, option, value):
+        value = super().before_read(parser, section, option, value)
+        return os.path.expandvars(value)
+
+
+def parse_args():
+    """Parse and return command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="""Soularr reads all of your "wanted" albums from discogsr and downloads them using Slskd"""
+    )
+    default_data_directory = os.getcwd()
+    if soularr.is_docker():
+        default_data_directory = "/data"
+    parser.add_argument(
+        "-c", "--config-dir",
+        default=default_data_directory,
+        const=default_data_directory,
+        nargs="?",
+        type=str,
+        help="Config directory (default: %(default)s)",
+    )
+    parser.add_argument(
+        "-v", "--var-dir",
+        default=default_data_directory,
+        const=default_data_directory,
+        nargs="?",
+        type=str,
+        help="Var directory (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--no-lock-file",
+        action="store_false",
+        dest="lock_file",
+        default=True,
+        help="Disable lock file creation",
+    )
+    return parser.parse_args()
+
+
+def setup_file_paths(args):
+    """Set all global file path variables derived from the parsed args."""
+    soularr.lock_file_path = os.path.join(args.var_dir, ".soularr.lock")
+    soularr.config_file_path = os.path.join(args.config_dir, "config.ini")
+    soularr.failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
+    soularr.denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
+    soularr.rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
+    soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")
+    soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
+    soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
+
+
+def load_and_validate_config():
+    """
+    Reads config.ini from disk. Logs a helpful error and exits if the file is missing.
+    Returns the populated ConfigParser object on success.
+    """
+    cfg = configparser.ConfigParser(interpolation=EnvInterpolation())
+    if os.path.exists(soularr.config_file_path):
+        cfg.read(soularr.config_file_path)
+        return cfg
+    if soularr.is_docker():
+        logger.error(
+            'Config file does not exist! Please mount "/data" and place your "config.ini" file there. '
+            'Alternatively, pass `--config-dir /directory/of/your/liking` as post arguments to store the config somewhere else.'
+        )
+    else:
+        logger.error(
+            "Config file does not exist! Please place it in the working directory. "
+            "Alternatively, pass `--config-dir /directory/of/your/liking` as post arguments to store the config somewhere else."
+        )
+    logger.error("See: https://github.com/mrusse/soularr/blob/main/config.ini for an example config file.")
+    if os.path.exists(soularr.lock_file_path) and not soularr.is_docker():
+        os.remove(soularr.lock_file_path)
+    # Non-zero so schedulers (cron/systemd/healthchecks) see the failure.
+    sys.exit(1)
+
+
+def load_settings(cfg):
+    """Read all user-facing settings from the config into global variables."""
+    soularr.config = cfg
+
+    soularr.slskd_api_key = cfg["Slskd"]["api_key"]
+    soularr.slskd_download_dir = cfg["Slskd"]["download_dir"]
+    soularr.slskd_host_url = cfg["Slskd"]["host_url"]
+    soularr.discogsr_host_url = cfg["Discogsr"]["host_url"]
+    # Minimum transfer speed (bytes/sec) a file must maintain between poll
+    # cycles — measured from bytesTransferred deltas — to not count as stalled.
+    # Default: 100 bytes/sec — anything slower counts as no progress.
+    soularr.stalled_speed_threshold = cfg.getint("Slskd", "stalled_speed_threshold", fallback=100)
+    # Number of consecutive poll cycles all InProgress files must be below
+    # stalled_speed_threshold before the album is declared stalled and cancelled.
+    # At the 5-second poll interval, the default of 12 means ~60 seconds of no progress.
+    soularr.stalled_speed_polls = cfg.getint("Slskd", "stalled_speed_polls", fallback=12)
+    soularr.delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
+    soularr.slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
+
+    raw_ignored = cfg.get("Search Settings", "ignored_users", fallback="").split(",")
+    persisted_rejected = soularr.load_rejected_users(soularr.rejected_users_path)
+    soularr.ignored_users = [u for u in list(set(raw_ignored + persisted_rejected)) if u]
+    if persisted_rejected:
+        logger.info(f"Loaded {len(persisted_rejected)} previously rejected user(s): {persisted_rejected}")
+
+    soularr.max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
+    # How long (in hours) a rejection counts toward max_user_rejections before it
+    # ages out. 0 disables decay (rejections accumulate forever). Default: 7 days.
+    soularr.rejection_decay_hours = cfg.getint("Search Settings", "rejection_decay_hours", fallback=168)
+    soularr.search_blacklist = [w.strip() for w in cfg.get("Search Settings", "search_blacklist", fallback="").split(",") if w.strip()]
+    soularr.title_blacklist = [w.strip().lower() for w in cfg.get("Search Settings", "title_blacklist", fallback="").split(",") if w.strip()]
+    soularr.download_filtering = cfg.getboolean("Download Settings", "download_filtering", fallback=False)
+    soularr.use_extension_whitelist = cfg.getboolean("Download Settings", "use_extension_whitelist", fallback=False)
+    soularr.extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
+    soularr.minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
+    # Cap on how many wanted records we'll process per run (0 = unlimited).
+    # Discogsr returns the full list in one response, so this just caps locally.
+    soularr.max_albums_per_run = cfg.getint("Search Settings", "max_albums_per_run", fallback=0)
+    soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
+    soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
+    soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)
+    # Number of album searches to run concurrently. 1 = original sequential behavior.
+    # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
+    soularr.search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
+    # Minimum seconds enforced between consecutive slskd search-creation calls,
+    # across all workers, to proactively avoid slskd's search-endpoint rate limit
+    # (429). 0 (the default) disables the throttle. Floored at 0 so a negative
+    # value can't be read as "wait forever". Useful with search_workers > 1 /
+    # per-artist waves when slskd or a fronting proxy rate-limits searches.
+    soularr.search_min_interval = max(0.0, cfg.getfloat("Search Settings", "search_min_interval", fallback=0.0))
+    # Opt-in hybrid per-artist search. When False, behaviour is identical to the
+    # per-album search path. When True, artists with at least
+    # artist_search_min_albums wanted albums get one broad artist search (with the
+    # raised limits below) shared across all of their albums, falling back to the
+    # per-album search for any album the broad pass misses.
+    soularr.per_artist_search = cfg.getboolean("Search Settings", "per_artist_search", fallback=False)
+    # Cap on simultaneous broad artist searches. Each in-flight broad search holds
+    # a full raw response payload in RAM (the per-artist memory driver), so this
+    # bounds peak memory to ~this many payloads independently of search_workers,
+    # letting artist_search_file_limit stay high. Clamped to >= 1; the effective
+    # value is min(search_workers, broad_search_concurrency).
+    soularr.broad_search_concurrency = max(1, cfg.getint("Search Settings", "broad_search_concurrency", fallback=2))
+    # Clamp to >= 2: a value below 2 makes every single-album artist "broad
+    # eligible", so each such album pays a broad artist search AND a per-album
+    # fallback on a miss — a guaranteed double search that defeats the feature.
+    soularr.artist_search_min_albums = max(2, cfg.getint("Search Settings", "artist_search_min_albums", fallback=3))
+    soularr.artist_search_response_limit = cfg.getint("Search Settings", "artist_search_response_limit", fallback=250)
+    # artist_search_file_limit is the memory driver for broad searches: more files
+    # held per response = more RAM, especially in the parallel two-phase path.
+    soularr.artist_search_file_limit = cfg.getint("Search Settings", "artist_search_file_limit", fallback=50000)
+    soularr.artist_search_timeout = cfg.getint("Search Settings", "artist_search_timeout", fallback=60000)
+    soularr.artist_search_min_response_file_count = cfg.getint("Search Settings", "artist_search_min_response_file_count", fallback=1)
+
+    raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
+    soularr.allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
+
+
+def initialize_runtime_state(cfg):
+    """Reset in-memory caches and load the persisted folder cache."""
+    soularr.search_cache = {}
+    soularr.failed_folders = set()
+    soularr.inflight_fetches = {}
+    soularr.broken_user = []
+    soularr.user_load = {}
+    # Persisted across runs so a user's rejection tally accumulates over time
+    # rather than resetting every invocation; entries outside the decay window
+    # are pruned on load so old rejections age out.
+    soularr.user_rejections = soularr.load_rejections(soularr.rejections_path, soularr.rejection_decay_hours)
+    # Total folder entries kept across all users (0 = unlimited). Full peer
+    # directory listings are heavy, so this bounds memory regardless of TTL.
+    soularr.folder_cache_max_folders = cfg.getint("Slskd", "folder_cache_max_folders", fallback=5000)
+    soularr.folder_cache = soularr.load_folder_cache(
+        soularr.folder_cache_path,
+        ttl_hours=cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24),
+        max_folders=soularr.folder_cache_max_folders,
+    )
+    # Parsing a large cache spikes the heap well past its steady-state size;
+    # hand the freed pages back so RSS reflects what's actually live.
+    soularr.trim_memory()
+
+
+def initialize_api_clients():
+    """Configure the thread-local SLSKD client proxy with the connection settings."""
+    soularr.slskd.configure(host=soularr.slskd_host_url, api_key=soularr.slskd_api_key, url_base=soularr.slskd_url_base)

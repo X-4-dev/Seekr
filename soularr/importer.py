@@ -1,0 +1,121 @@
+"""
+Import & post-download processing: staging completed albums into the import
+folder, tagging audio files, and rolling back on failure.
+"""
+import os
+import shutil
+import logging
+
+import music_tag
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def _failed_entry_from_album_data(album_data):
+    """Build a minimal failed_grab-shaped dict (id/title/artistName) from in-flight album_data."""
+    return {
+        "id": album_data["album_id"],
+        "title": album_data["title"],
+        "artistName": album_data["artist"],
+    }
+
+
+def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab):
+    """
+    Moves all album files into the staging import folder.
+    Returns (rm_dirs, success). On failure, rolls back all moved files and cleans up.
+    """
+    rm_dirs = []
+    moved_files_history = []
+    for file in album_data["files"]:
+        file_folder = file["file_dir"].split("\\")[-1]
+        filename = file["filename"].split("\\")[-1]
+        src_folder = os.path.join(soularr.slskd_download_dir, file_folder)
+        if src_folder not in rm_dirs:
+            rm_dirs.append(src_folder)
+        src_file = os.path.join(src_folder, filename)
+        if "disk_no" in file and "disk_count" in file and file["disk_count"] > 1:
+            filename = f"Disk {file['disk_no']} - {filename}"
+        dst_file = os.path.join(import_folder_fullpath, filename)
+        file["import_path"] = dst_file
+        try:
+            shutil.move(src_file, dst_file)
+            moved_files_history.append((src_file, dst_file))
+        except FileNotFoundError:
+            # Source file is missing — most likely already moved by an external
+            # tool (e.g. beets). Log a clean warning and skip this file so the
+            # rest of the album can still be imported normally.
+            logger.warning(
+                f"Source file not found, skipping (may have been imported externally): {src_file}"
+            )
+            continue
+        except Exception:
+            logger.exception(f"Failed to move: {file['filename']} to staging folder. Rolling back...")
+            for src, dst in reversed(moved_files_history):
+                try:
+                    shutil.move(dst, src)
+                except Exception:
+                    logger.exception(f"Critical failure during rollback: could not move {dst} back to {src}")
+            try:
+                os.rmdir(import_folder_fullpath)
+            except OSError:
+                logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
+            failed_grab.append(soularr._failed_entry_from_album_data(album_data))
+            return rm_dirs, False
+    return rm_dirs, True
+
+
+def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
+    """Removes source directories after a successful file move, skipping non-empty ones."""
+    for rm_dir in rm_dirs:
+        if not rm_dir == import_folder_fullpath:
+            try:
+                os.rmdir(rm_dir)
+            except OSError:
+                logger.warning(f"Skipping removal of {rm_dir} because it's not empty.")
+
+
+def write_audio_tags(album_data):
+    """Writes album-level metadata tags to all audio files in the import folder."""
+    audio_extension = album_data["filetype"].split(" ")[0]
+    for file in album_data["files"]:
+        if not file["import_path"].lower().endswith(f".{audio_extension}"):
+            logger.debug(f"Skipping tag writing for non-audio file: {file['import_path']}")
+            continue
+        try:
+            song = music_tag.load_file(file["import_path"])
+            if "disk_no" in file:
+                song["discnumber"] = file["disk_no"]
+                song["totaldiscs"] = file["disk_count"]
+            song["albumartist"] = album_data["artist"]
+            song["album"] = album_data["title"]
+            song.save()
+        except Exception:
+            logger.exception(f"Error writing tags for: {file['import_path']}")
+
+
+def process_completed_album(album_data, failed_grab):
+    release_type = album_data.get("release_type", "Album")
+    folder_name = album_data["artist"] + " - " + album_data["title"]
+    # Year may be blank when the source record had no releaseDate — skip the
+    # empty "()" segment in that case.
+    if album_data["year"]:
+        folder_name += " (" + album_data["year"] + ")"
+    if release_type and release_type != "Album":
+        folder_name += f" [{release_type}]"
+    import_folder_name = soularr.sanitize_folder_name(folder_name)
+    import_folder_fullpath = os.path.join(soularr.slskd_download_dir, import_folder_name)
+    album_data["import_folder"] = import_folder_fullpath
+    os.makedirs(import_folder_fullpath, exist_ok=True)
+    rm_dirs, move_ok = soularr.move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
+    if not move_ok:
+        return
+    soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
+    soularr.write_audio_tags(album_data)
+    logger.info(
+        f"Staged for import: {album_data['artist']} - {album_data['title']} "
+        f"({release_type}) at {import_folder_fullpath}"
+    )
+    soularr.delete_from_wanted(album_data["album_id"])

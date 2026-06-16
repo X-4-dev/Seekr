@@ -400,6 +400,18 @@ The file is divided into labelled sections: Matching & Filtering, Release Select
 
 ---
 
+### Refactor: `soularr.py` split into a package
+
+**Problem:** the program had grown to a single ~2,900-line `soularr.py`, which was hard to navigate, review, and extend.
+
+**Changed:** `soularr.py` is now the `soularr/` package, with each former section in its own module — `slskd_client`, `utils`, `matching`, `slskd_ops`, `search`, `importer`, `monitor`, `failures`, `discogsr`, `persistence`, `config_loader`, and `cli` — plus `__init__.py` (the shared namespace holding all configuration/runtime-state globals and the `slskd` proxy, re-exporting every submodule) and `__main__.py` (the `python -m soularr` entry point).
+
+The split is purely organisational — no behaviour, config key, or CLI flag changed. All shared state and cross-module calls resolve through the single `soularr` namespace (`soularr.<name>`), so the existing test suite (324 tests) passes unchanged.
+
+- **Docker:** `Dockerfile` now copies the `soularr/` package and `run.sh` launches the program with `python -u -m soularr` instead of `python -u /app/soularr.py`. No base-image or dependency changes. Rebuild the image to pick up the package layout.
+
+---
+
 ## Config Reference
 
 Complete `config.ini` with all changes annotated.
