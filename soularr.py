@@ -614,7 +614,7 @@ def downloads_all_done(downloads):
 # Search & Enqueue
 # ===========================================================================
 
-def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1):
+def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, min_response_file_count=1, label="album"):
     """
     Run a single Soulseek search and return its raw responses list.
 
@@ -623,9 +623,9 @@ def _run_search(query, *, search_timeout, file_limit=10000, response_limit=100, 
     and the delete_searches cleanup. Returns the responses list, or None on
     timeout/failure/empty. Behaviour for the per-album path is identical to the
     original inline implementation; the broad per-artist path raises the limit
-    params.
+    params. `label` only flavours the opening log line ("album" vs "artist").
     """
-    logger.info(f"Searching for album: {query}")
+    logger.info(f"Searching for {label}: {query}")
     search_start = time.time()
     try:
         search = slskd.searches.search_text(
@@ -773,6 +773,7 @@ def search_for_artist(artist_name):
         file_limit=artist_search_file_limit,
         response_limit=artist_search_response_limit,
         min_response_file_count=artist_search_min_response_file_count,
+        label="artist",
     )
     if results is None:
         return None
@@ -1124,7 +1125,14 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
         # per-album fallback.
         for artist, group_albums in groups.items():
             if artist in broad_groups:
-                shared = search_for_artist(artist)
+                try:
+                    shared = search_for_artist(artist)
+                except Exception:
+                    # A crashed broad search must not abort the run; treat it as a
+                    # miss so every album of the artist falls back per-album (same
+                    # as the parallel phase-1 handling below).
+                    logger.exception(f"Broad search failed for artist: {artist}")
+                    shared = None
                 for album in group_albums:
                     _record(_process_album(album, shared), album)
             else:
@@ -2306,7 +2314,10 @@ def load_settings(cfg):
     # raised limits below) shared across all of their albums, falling back to the
     # per-album search for any album the broad pass misses.
     per_artist_search = cfg.getboolean("Search Settings", "per_artist_search", fallback=False)
-    artist_search_min_albums = cfg.getint("Search Settings", "artist_search_min_albums", fallback=3)
+    # Clamp to >= 2: a value below 2 makes every single-album artist "broad
+    # eligible", so each such album pays a broad artist search AND a per-album
+    # fallback on a miss — a guaranteed double search that defeats the feature.
+    artist_search_min_albums = max(2, cfg.getint("Search Settings", "artist_search_min_albums", fallback=3))
     artist_search_response_limit = cfg.getint("Search Settings", "artist_search_response_limit", fallback=250)
     # artist_search_file_limit is the memory driver for broad searches: more files
     # held per response = more RAM, especially in the parallel two-phase path.

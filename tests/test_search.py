@@ -438,3 +438,124 @@ class TestSearchAndQueue:
         monkeypatch.setattr(s, "search_for_album", boom)
         grab, failed_search, failed_grab = s.search_and_queue([self._album(1)])
         assert len(failed_grab) == 1
+
+
+# --------------------------------------------------------------------------- #
+# search_and_queue — per-artist (hybrid) mode
+# --------------------------------------------------------------------------- #
+class TestSearchAndQueuePerArtist:
+    def _album(self, aid, artist="A"):
+        return {"id": aid, "title": f"T{aid}", "artistName": artist}
+
+    @pytest.fixture(autouse=True)
+    def _enable_per_artist(self, s):
+        # The per-artist globals aren't in conftest defaults; set sane values.
+        s.per_artist_search = True
+        s.artist_search_min_albums = 3
+        s.artist_search_response_limit = 250
+        s.artist_search_file_limit = 50000
+        s.artist_search_timeout = 60000
+        s.artist_search_min_response_file_count = 1
+        yield
+        s.per_artist_search = None
+
+    def test_eligible_artist_runs_one_broad_search(self, s, monkeypatch):
+        s.search_workers = 1
+        artist_calls = []
+        monkeypatch.setattr(s, "search_for_artist",
+                            lambda name: artist_calls.append(name) or {"u": {"flac": ["d"]}})
+        # Every album matches against the shared broad result set.
+        monkeypatch.setattr(s, "find_download",
+                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+        per_album = []
+        monkeypatch.setattr(s, "search_for_album", lambda a: per_album.append(a["id"]) or True)
+        albums = [self._album(1), self._album(2), self._album(3)]
+        grab, fs, fg = s.search_and_queue(albums)
+        assert artist_calls == ["A"]          # exactly one broad search
+        assert per_album == []                # no per-album searches on broad hits
+        assert set(grab.keys()) == {1, 2, 3}
+        assert fs == [] and fg == []
+
+    def test_small_group_skips_broad_and_uses_per_album(self, s, monkeypatch):
+        s.search_workers = 1
+        artist_calls = []
+        monkeypatch.setattr(s, "search_for_artist", lambda name: artist_calls.append(name) or None)
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "find_download",
+                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+        # Only 2 albums for artist B -> below the default min of 3.
+        albums = [self._album(1, "B"), self._album(2, "B")]
+        grab, fs, fg = s.search_and_queue(albums)
+        assert artist_calls == []             # no broad search for a small group
+        assert set(grab.keys()) == {1, 2}
+
+    def test_broad_miss_falls_back_to_per_album(self, s, monkeypatch):
+        s.search_workers = 1
+        shared = {"u": {"flac": ["d"]}}
+        monkeypatch.setattr(s, "search_for_artist", lambda name: shared)
+        # Album 1 matches in the broad set; 2 and 3 miss the broad set.
+        def fake_find(a, grab, results=None):
+            if results is shared and a["id"] == 1:
+                grab[a["id"]] = {"x": 1}
+                return True
+            return False
+        monkeypatch.setattr(s, "find_download", fake_find)
+        per_album = []
+        monkeypatch.setattr(s, "search_for_album", lambda a: per_album.append(a["id"]) or False)
+        monkeypatch.setattr(s, "handle_search_failure", lambda a: None)
+        albums = [self._album(1), self._album(2), self._album(3)]
+        grab, fs, fg = s.search_and_queue(albums)
+        assert set(grab.keys()) == {1}
+        # Only the broad misses fell back to a per-album search.
+        assert sorted(per_album) == [2, 3]
+        assert sorted(a["id"] for a in fs) == [2, 3]
+
+    def test_broad_search_crash_treated_as_miss_sequential(self, s, monkeypatch):
+        s.search_workers = 1
+
+        def boom(name):
+            raise RuntimeError("broad crash")
+
+        monkeypatch.setattr(s, "search_for_artist", boom)
+        per_album = []
+        monkeypatch.setattr(s, "search_for_album",
+                            lambda a: per_album.append(a["id"]) or True)
+        monkeypatch.setattr(s, "find_download",
+                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+        albums = [self._album(1), self._album(2), self._album(3)]
+        # Must not raise; all albums fall back to per-album.
+        grab, fs, fg = s.search_and_queue(albums)
+        assert sorted(per_album) == [1, 2, 3]
+        assert set(grab.keys()) == {1, 2, 3}
+
+    def test_parallel_per_artist_mixed_groups(self, s, monkeypatch):
+        s.search_workers = 4
+        shared = {"u": {"flac": ["d"]}}
+        monkeypatch.setattr(s, "search_for_artist",
+                            lambda name: shared if name == "A" else None)
+        def fake_find(a, grab, results=None):
+            # Broad hit only for album 1 of artist A.
+            if results is shared and a["id"] == 1:
+                grab[a["id"]] = {"x": 1}
+                return True
+            return False
+        monkeypatch.setattr(s, "find_download", fake_find)
+        # Per-album fallback succeeds for everything else.
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        def fallback_find(a, grab, results=None):
+            grab[a["id"]] = {"x": 1}
+            return True
+        # find_download is shared; distinguish broad vs per-album by `results`.
+        def find_router(a, grab, results=None):
+            if results is None:
+                return fallback_find(a, grab)
+            return fake_find(a, grab, results)
+        monkeypatch.setattr(s, "find_download", find_router)
+        monkeypatch.setattr(s, "handle_search_failure", lambda a: None)
+        albums = [
+            self._album(1, "A"), self._album(2, "A"), self._album(3, "A"),  # broad eligible
+            self._album(4, "B"), self._album(5, "B"),                       # direct
+        ]
+        grab, fs, fg = s.search_and_queue(albums)
+        assert set(grab.keys()) == {1, 2, 3, 4, 5}
+        assert fs == [] and fg == []
