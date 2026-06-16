@@ -135,6 +135,44 @@ class TestSearchForAlbum:
 
 
 # --------------------------------------------------------------------------- #
+# _index_responses — minimum_peer_upload_speed gating
+# --------------------------------------------------------------------------- #
+class TestIndexResponsesUploadSpeedFilter:
+    def _responses(self):
+        return [
+            {"username": "fast", "uploadSpeed": 500, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir\\song.flac"}]},
+            {"username": "slow", "uploadSpeed": 50, "hasFreeUploadSlot": True,
+             "files": [{"filename": "remote\\dir\\song.flac"}]},
+        ]
+
+    def test_default_path_ignores_upload_speed_filter(self, s):
+        # Per-album (feature-off) path: slow peers are retained, preserving the
+        # pre-feature behavior even when the setting is non-default.
+        s.config = _make_config(minimum_peer_upload_speed="100")
+        s.allowed_filetypes = ["flac"]
+        s.per_artist_search = None
+        indexed = s._index_responses(self._responses())
+        assert set(indexed.keys()) == {"fast", "slow"}
+
+    def test_per_artist_path_prunes_slow_peers(self, s):
+        # Per-artist mode: peers below the threshold are pruned from the shared set.
+        s.config = _make_config(minimum_peer_upload_speed="100")
+        s.allowed_filetypes = ["flac"]
+        s.per_artist_search = True
+        indexed = s._index_responses(self._responses())
+        assert set(indexed.keys()) == {"fast"}
+
+    def test_zero_threshold_retains_all_in_per_artist_mode(self, s):
+        # 0 disables the filter regardless of mode.
+        s.config = _make_config(minimum_peer_upload_speed="0")
+        s.allowed_filetypes = ["flac"]
+        s.per_artist_search = True
+        indexed = s._index_responses(self._responses())
+        assert set(indexed.keys()) == {"fast", "slow"}
+
+
+# --------------------------------------------------------------------------- #
 # _release_reservations
 # --------------------------------------------------------------------------- #
 class TestReleaseReservations:
@@ -456,6 +494,7 @@ class TestSearchAndQueuePerArtist:
         s.artist_search_file_limit = 50000
         s.artist_search_timeout = 60000
         s.artist_search_min_response_file_count = 1
+        s.broad_search_concurrency = 2
         yield
         s.per_artist_search = None
 
@@ -559,3 +598,47 @@ class TestSearchAndQueuePerArtist:
         grab, fs, fg = s.search_and_queue(albums)
         assert set(grab.keys()) == {1, 2, 3, 4, 5}
         assert fs == [] and fg == []
+
+    def test_broad_concurrency_clamped_to_search_workers(self, s, monkeypatch):
+        # broad_search_concurrency must never run more concurrent broad searches
+        # than search_workers, otherwise the documented memory bound (one wave of
+        # raw payloads, sized by the worker budget) is exceeded.
+        import threading
+        s.search_workers = 2
+        s.broad_search_concurrency = 8  # intentionally larger than search_workers
+        s.artist_search_min_albums = 2
+
+        in_flight = 0
+        peak = 0
+        lock = threading.Lock()
+        hold = threading.Event()  # released once peak has been observed
+
+        def fake_search_for_artist(name):
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            # Block so concurrent broad searches in the same wave actually overlap
+            # (time.sleep is a no-op under conftest). Released after a short wait so
+            # the test never hangs; the wait is long enough for a full wave to
+            # accumulate in_flight.
+            hold.wait(timeout=0.2)
+            with lock:
+                in_flight -= 1
+            return None  # treat as miss; albums fall back
+
+        monkeypatch.setattr(s, "search_for_artist", fake_search_for_artist)
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "find_download",
+                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+        monkeypatch.setattr(s, "handle_search_failure", lambda a: None)
+        # Four broad-eligible artists, each with 2 albums.
+        albums = []
+        aid = 0
+        for artist in ("A", "B", "C", "D"):
+            for _ in range(2):
+                aid += 1
+                albums.append(self._album(aid, artist))
+        grab, fs, fg = s.search_and_queue(albums)
+        assert peak <= 2  # never exceeded the search_workers budget
+        assert len(grab) == 8

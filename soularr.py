@@ -709,16 +709,22 @@ def _index_responses(search_results):
     Mirrors the original search_for_album indexing loop and is result-source
     agnostic, so it serves both the per-album cache and the per-artist shared set.
 
-    Users below minimum_peer_upload_speed, and users left with no directories
-    matching a configured filetype/quality, are pruned so the retained index holds
-    only users that can actually yield a candidate.
+    In per-artist mode, users below minimum_peer_upload_speed are pruned; in all
+    modes, users left with no directories matching a configured filetype/quality
+    are pruned, so the retained index holds only users that can actually yield a
+    candidate.
     """
     results = {}
-    # Mirror slskd's server-side minimumPeerUploadSpeed filter client-side: the
-    # same uploadSpeed field the server compares against, so any slow peer that
-    # slips into the responses is dropped before we retain anything for it. 0
-    # disables the filter (the default), preserving prior behavior.
-    min_upload_speed = config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0)
+    # Mirror slskd's server-side minimumPeerUploadSpeed filter client-side, but
+    # only in per-artist mode: that path shares one broad result set across many
+    # albums, so pruning slow peers up front keeps the retained index small. The
+    # default per-album path leaves upload-speed filtering to slskd's server-side
+    # filter, preserving prior behavior. 0 disables the filter regardless.
+    min_upload_speed = (
+        config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0)
+        if per_artist_search
+        else 0
+    )
     for result in search_results:
         if min_upload_speed and result.get("uploadSpeed", 0) < min_upload_speed:
             continue
@@ -1225,7 +1231,12 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
                 _record(outcome, album)
 
     broad_artists = list(broad_groups)
-    wave_size = max(1, broad_search_concurrency)
+    # Effective concurrency is min(search_workers, broad_search_concurrency): the
+    # broad phase shares the same worker budget as the album phase, and running
+    # more concurrent broad searches than search_workers would exceed the
+    # documented bound and inflate the in-flight raw-payload peak this wave size is
+    # meant to cap. Clamped to >= 1 so a wave always makes progress.
+    wave_size = max(1, min(search_workers, broad_search_concurrency))
     if broad_artists:
         wave_count = (len(broad_artists) + wave_size - 1) // wave_size
         logger.info(

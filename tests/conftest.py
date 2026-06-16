@@ -45,6 +45,7 @@ _DEFAULT_GLOBALS = {
     "search_blacklist": [],
     "title_blacklist": [],
     "slskd_version_supported": True,
+    "per_artist_search": None,
 }
 
 
