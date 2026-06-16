@@ -135,7 +135,7 @@ class TestSearchForAlbum:
 
 
 # --------------------------------------------------------------------------- #
-# _index_responses — minimum_peer_upload_speed gating
+# _index_responses — upload-speed filtering is slskd's job (server-side)
 # --------------------------------------------------------------------------- #
 class TestIndexResponsesUploadSpeedFilter:
     def _responses(self):
@@ -146,26 +146,19 @@ class TestIndexResponsesUploadSpeedFilter:
              "files": [{"filename": "remote\\dir\\song.flac"}]},
         ]
 
-    def test_default_path_ignores_upload_speed_filter(self, s):
-        # Per-album (feature-off) path: slow peers are retained, preserving the
-        # pre-feature behavior even when the setting is non-default.
+    def test_no_client_side_prune_in_per_album_mode(self, s):
+        # Upload-speed filtering is left to slskd's server-side
+        # minimumPeerUploadSpeed; _index_responses never prunes on speed.
         s.config = _make_config(minimum_peer_upload_speed="100")
         s.allowed_filetypes = ["flac"]
         s.per_artist_search = None
         indexed = s._index_responses(self._responses())
         assert set(indexed.keys()) == {"fast", "slow"}
 
-    def test_per_artist_path_prunes_slow_peers(self, s):
-        # Per-artist mode: peers below the threshold are pruned from the shared set.
+    def test_no_client_side_prune_in_per_artist_mode(self, s):
+        # Per-artist mode shares the same indexer and likewise does no client-side
+        # speed prune, even with a non-zero threshold set.
         s.config = _make_config(minimum_peer_upload_speed="100")
-        s.allowed_filetypes = ["flac"]
-        s.per_artist_search = True
-        indexed = s._index_responses(self._responses())
-        assert set(indexed.keys()) == {"fast"}
-
-    def test_zero_threshold_retains_all_in_per_artist_mode(self, s):
-        # 0 disables the filter regardless of mode.
-        s.config = _make_config(minimum_peer_upload_speed="0")
         s.allowed_filetypes = ["flac"]
         s.per_artist_search = True
         indexed = s._index_responses(self._responses())

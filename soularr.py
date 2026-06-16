@@ -789,25 +789,13 @@ def _index_responses(search_results):
     Mirrors the original search_for_album indexing loop and is result-source
     agnostic, so it serves both the per-album cache and the per-artist shared set.
 
-    In per-artist mode, users below minimum_peer_upload_speed are pruned; in all
-    modes, users left with no directories matching a configured filetype/quality
-    are pruned, so the retained index holds only users that can actually yield a
-    candidate.
+    Upload-speed filtering (minimum_peer_upload_speed) is applied by slskd
+    server-side in _run_search, so it is intentionally not repeated here. Users
+    left with no directories matching a configured filetype/quality are pruned,
+    so the retained index holds only users that can actually yield a candidate.
     """
     results = {}
-    # Mirror slskd's server-side minimumPeerUploadSpeed filter client-side, but
-    # only in per-artist mode: that path shares one broad result set across many
-    # albums, so pruning slow peers up front keeps the retained index small. The
-    # default per-album path leaves upload-speed filtering to slskd's server-side
-    # filter, preserving prior behavior. 0 disables the filter regardless.
-    min_upload_speed = (
-        config.getint("Search Settings", "minimum_peer_upload_speed", fallback=0)
-        if per_artist_search
-        else 0
-    )
     for result in search_results:
-        if min_upload_speed and result.get("uploadSpeed", 0) < min_upload_speed:
-            continue
         username = result["username"]
         if username not in results:
             results[username] = {}
