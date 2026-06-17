@@ -594,8 +594,9 @@ app.state.full_sync_state = {"summary": None, "error": None, "params": None}
 # Short-lived download plans: a download-confirmation preview walks the album
 # dir(s) once and stashes the resolved file list here under a token, so the
 # user's confirmed download reuses it instead of walking again. Keyed by token;
-# bounded by TTL + a cap in web.py. Safe as one process-wide dict because we run
-# a single uvicorn worker.
+# bounded by TTL + a cap in web.py. A single process-wide dict (one uvicorn
+# worker); every read-modify-write goes through _download_plans_lock in web.py
+# because sync route handlers run concurrently in Starlette's threadpool.
 app.state.download_plans = {}
 class _ImmutableStaticFiles(StaticFiles):
     """StaticFiles with a far-future Cache-Control. Safe because every

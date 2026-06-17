@@ -1114,6 +1114,11 @@ def _zip_response(stem: str, members: list[tuple[str, Path]]) -> StreamingRespon
 _PLAN_TTL = 300.0   # seconds a stashed plan stays usable after the preview
 _PLAN_MAX = 64      # cap on concurrent plans before the oldest are evicted
 
+# Sync route handlers run in Starlette's threadpool, so concurrent requests can
+# touch app.state.download_plans on different threads at once. Guard every
+# read-modify-write of that dict with this lock (mirrors _full_sync_lock etc.).
+_download_plans_lock = threading.Lock()
+
 
 def _human_bytes(n: int) -> str:
     """Binary-prefixed size, one decimal past KB (e.g. '2.4 GB', '900 KB')."""
@@ -1147,18 +1152,19 @@ def _stash_plan(
     Prunes expired entries and evicts the oldest once over the cap."""
     plans: dict = app.state.download_plans
     now = time.monotonic()
-    for tok in [t for t, e in plans.items() if now - e["created"] > _PLAN_TTL]:
-        plans.pop(tok, None)
-    while len(plans) >= _PLAN_MAX:
-        oldest = min(plans, key=lambda t: plans[t]["created"])
-        plans.pop(oldest, None)
     token = secrets.token_urlsafe(16)
-    plans[token] = {
-        "kind": kind,
-        "target_id": target_id,
-        "members": members,
-        "created": now,
-    }
+    with _download_plans_lock:
+        for tok in [t for t, e in plans.items() if now - e["created"] > _PLAN_TTL]:
+            plans.pop(tok, None)
+        while len(plans) >= _PLAN_MAX:
+            oldest = min(plans, key=lambda t: plans[t]["created"])
+            plans.pop(oldest, None)
+        plans[token] = {
+            "kind": kind,
+            "target_id": target_id,
+            "members": members,
+            "created": now,
+        }
     return token
 
 
@@ -1169,7 +1175,8 @@ def _take_plan(
     matches the kind/target. Otherwise None (the caller walks fresh)."""
     if not token:
         return None
-    entry = app.state.download_plans.pop(token, None)
+    with _download_plans_lock:
+        entry = app.state.download_plans.pop(token, None)
     if entry is None:
         return None
     if entry["kind"] != kind or entry["target_id"] != target_id:
@@ -2365,8 +2372,8 @@ def users_set_name(
         )
     db.update_user_name(user_id, name)
     if user_id == request.session.get("user_id"):
-        # Editing your own name should update the header immediately rather
-        # than waiting for the next sign-in.
+        # Keep your own live session in sync with the rename rather than
+        # waiting for the next sign-in.
         request.session["name"] = name
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
