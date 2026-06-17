@@ -1584,13 +1584,24 @@ def wanted(request: Request):
 
 
 @router.post("/ui/wanted/remove", include_in_schema=False)
-def remove_wanted(request: Request, album_ids: list[int] = Form(default=[])):
+async def remove_wanted(request: Request):
     """Un-want the selected albums (drops them from the Wanted view without
     touching ownership), then re-render the list with refreshed counts."""
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
+    # Parse the form ourselves with a generous field cap. The Wanted list posts
+    # one `album_ids` checkbox per release, so clearing a large selection
+    # (1000+) otherwise trips Starlette's default 1000-field form limit, which
+    # raises a 400 during dependency resolution before this handler ever runs —
+    # forcing the user to fall back to per-artist Unwant-all. The field count is
+    # bounded by the user's own wanted list, so a high cap is safe.
+    form = await request.form(max_fields=1_000_000)
     db = request.app.state.db
-    for album_id in album_ids:
+    for raw in form.getlist("album_ids"):
+        try:
+            album_id = int(raw)
+        except (TypeError, ValueError):
+            continue
         db.set_album_wanted(album_id, False)
     return _wanted_fragment(request, db)
 
