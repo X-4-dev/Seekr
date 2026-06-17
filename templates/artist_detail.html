@@ -102,14 +102,15 @@
           hx-post="/ui/artists/{{ artist.id }}/sync"
           hx-target="#artist-sync-status" hx-swap="outerHTML">Sync now</button>
   {% endif %}
-  {# Plain anchor, no hx- attributes: the browser handles the streamed ZIP
-     as a file download. Hidden entirely until SEEKR_MUSIC_ROOT is set and
+  {# Opens a size-confirmation modal (#modal) first; the modal's Download link
+     starts the streamed ZIP. Hidden entirely until SEEKR_MUSIC_ROOT is set and
      a scan has reported at least one owned album's location. Available to
      downloaders too — it's their main action. #}
   {% if has_downloadable %}
-  <a class="button-link ghost"
-     title="Download every owned album with a known location as one ZIP"
-     href="/ui/artists/{{ artist.id }}/download">Download ZIP</a>
+  <button class="button-link ghost" type="button"
+          title="Download every owned album with a known location as one ZIP"
+          hx-get="/ui/artists/{{ artist.id }}/download/preview"
+          hx-target="#modal" hx-swap="innerHTML">Download ZIP</button>
   {% endif %}
 </div>
 

@@ -1527,6 +1527,96 @@ class DownloadTest(_RouteFixture):
         self.assertIn("Portishead - Dummy.zip",
                       r.headers["content-disposition"])
 
+    def test_album_preview_reports_size_and_counts(self):
+        self._enable()
+        # Two 2-byte files -> 4 bytes, 2 files, 1 album.
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        r = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Portishead — Dummy", r.text)
+        self.assertIn("2 files", r.text)
+        self.assertIn("4 bytes", r.text)
+        # The confirm link carries a plan token back to the real endpoint.
+        self.assertRegex(
+            r.text, rf"/ui/albums/{album_id}/download\?plan=[\w-]+")
+
+    def test_artist_preview_counts_albums(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        self._album("Third", 2008, 2)
+        r = self.client.get(f"/ui/artists/{self.aid}/download/preview",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("2 albums", r.text)
+        self.assertRegex(
+            r.text, rf"/ui/artists/{self.aid}/download\?plan=[\w-]+")
+
+    def test_preview_plan_token_reused_without_rewalk(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # The confirmed download with the token must not walk the dir again.
+        with patch.object(web, "_zip_members",
+                          side_effect=AssertionError("re-walked")) as walk:
+            r = self.client.get(
+                f"/ui/albums/{album_id}/download?plan={token}",
+                headers=_HEADERS)
+            walk.assert_not_called()
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+        # The plan is single-use: a second download with the same token falls
+        # back to a fresh walk (and still succeeds).
+        r2 = self.client.get(f"/ui/albums/{album_id}/download?plan={token}",
+                             headers=_HEADERS)
+        with self._zip(r2) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+
+    def test_download_falls_back_when_plan_expired(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # Jump the clock past the plan TTL so the stashed token is stale: the
+        # confirmed download must re-walk the dir rather than reuse the plan,
+        # and still succeed (self-healing).
+        real = web.time.monotonic
+        with patch.object(web.time, "monotonic",
+                          side_effect=lambda: real() + web._PLAN_TTL + 1):
+            with patch.object(web, "_zip_members",
+                              wraps=web._zip_members) as walk:
+                r = self.client.get(
+                    f"/ui/albums/{album_id}/download?plan={token}",
+                    headers=_HEADERS)
+                walk.assert_called()
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+
+    def test_download_ignores_foreign_plan_token(self):
+        self._enable()
+        a1 = self._album("Dummy", 1994, 1)
+        a2 = self._album("Third", 2008, 2)
+        prev = self.client.get(f"/ui/albums/{a1}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # A token minted for a1 must not be honoured for a2 (kind/id guard);
+        # the endpoint falls back to a2's own fresh walk.
+        r = self.client.get(f"/ui/albums/{a2}/download?plan={token}",
+                            headers=_HEADERS)
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Third (2008)/01 track.mp3"])
+
+    def test_preview_404_when_not_owned(self):
+        self._enable()
+        unowned = self._album("Dummy", 1994, 1, own=False)
+        self.assertEqual(
+            self.client.get(f"/ui/albums/{unowned}/download/preview",
+                            headers=_HEADERS).status_code, 404)
+
     def test_artist_download_aggregates_and_skips_vanished(self):
         self._enable()
         self._album("Dummy", 1994, 1)
@@ -1611,6 +1701,79 @@ class DownloadTest(_RouteFixture):
         self._album("Dummy", 1994, 1, own=False)
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
         self.assertNotIn("Download ZIP", r.text)
+
+
+class DownloadPlanCacheTest(unittest.TestCase):
+    """Direct coverage of the _stash_plan/_take_plan TTL + eviction semantics
+    that the end-to-end DownloadTest can't easily force (no httpx needed)."""
+
+    def _app(self):
+        return SimpleNamespace(state=SimpleNamespace(download_plans={}))
+
+    def _members(self, tag):
+        return [(f"{tag}/01.mp3", Path(f"/music/{tag}/01.mp3"))]
+
+    def test_take_returns_stashed_members_then_single_use(self):
+        app = self._app()
+        members = self._members("a")
+        tok = web._stash_plan(app, "album", 7, members)
+        self.assertEqual(web._take_plan(app, tok, "album", 7), members)
+        # Popped on first take: a second take misses (caller walks fresh).
+        self.assertIsNone(web._take_plan(app, tok, "album", 7))
+
+    def test_take_none_token_is_a_miss(self):
+        app = self._app()
+        self.assertIsNone(web._take_plan(app, None, "album", 7))
+
+    def test_take_rejects_kind_or_id_mismatch(self):
+        app = self._app()
+        tok = web._stash_plan(app, "album", 7, self._members("a"))
+        # Wrong kind/id is a miss — and consumes the token, since _take_plan
+        # pops before it validates.
+        self.assertIsNone(web._take_plan(app, tok, "artist", 7))
+        self.assertIsNone(web._take_plan(app, tok, "album", 7))
+
+    def test_take_expires_after_ttl(self):
+        app = self._app()
+        members = self._members("a")
+        clock = {"t": 500.0}
+        with patch.object(web.time, "monotonic", side_effect=lambda: clock["t"]):
+            tok = web._stash_plan(app, "album", 7, members)
+            # Just inside the window: still a hit.
+            clock["t"] = 500.0 + web._PLAN_TTL - 1
+            self.assertEqual(web._take_plan(app, tok, "album", 7), members)
+            # A fresh plan, now aged past the TTL: miss.
+            tok2 = web._stash_plan(app, "album", 7, members)
+            clock["t"] += web._PLAN_TTL + 1
+            self.assertIsNone(web._take_plan(app, tok2, "album", 7))
+
+    def test_stash_prunes_expired_entries(self):
+        app = self._app()
+        clock = {"t": 0.0}
+        with patch.object(web.time, "monotonic", side_effect=lambda: clock["t"]):
+            stale = web._stash_plan(app, "album", 1, self._members("old"))
+            # A later stash, past the first one's TTL, prunes the stale entry.
+            clock["t"] = web._PLAN_TTL + 1
+            web._stash_plan(app, "album", 2, self._members("new"))
+            self.assertNotIn(stale, app.state.download_plans)
+            self.assertEqual(len(app.state.download_plans), 1)
+
+    def test_stash_evicts_oldest_over_cap(self):
+        app = self._app()
+        clock = {"t": 1000.0}
+        with patch.object(web.time, "monotonic", side_effect=lambda: clock["t"]):
+            tokens = []
+            for i in range(web._PLAN_MAX):
+                clock["t"] = 1000.0 + i
+                tokens.append(
+                    web._stash_plan(app, "album", i, self._members(str(i))))
+            self.assertEqual(len(app.state.download_plans), web._PLAN_MAX)
+            # One more over the cap evicts the oldest (i=0), not the newest.
+            clock["t"] = 1000.0 + web._PLAN_MAX
+            newtok = web._stash_plan(app, "album", 999, self._members("new"))
+            self.assertEqual(len(app.state.download_plans), web._PLAN_MAX)
+            self.assertIsNone(web._take_plan(app, tokens[0], "album", 0))
+            self.assertIsNotNone(web._take_plan(app, newtok, "album", 999))
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -1849,6 +2012,21 @@ class UserManagementTest(_RouteFixture):
         self.assertIsNotNone(m)
         return m.group(1)
 
+    def _session(self) -> dict:
+        """Decode the client's current signed session cookie. Mirrors how
+        Starlette's SessionMiddleware serializes it (base64 of JSON behind an
+        itsdangerous timestamp signature)."""
+        import base64
+        import json
+
+        import itsdangerous
+
+        cookie = self.client.cookies.get("session")
+        self.assertIsNotNone(cookie, "no session cookie set")
+        signer = itsdangerous.TimestampSigner(str(main._SESSION_SECRET))
+        data = signer.unsign(cookie, max_age=main._SESSION_MAX_AGE)
+        return json.loads(base64.b64decode(data))
+
     def test_create_user(self):
         csrf = self._login_admin()
         r = self.client.post(
@@ -1887,17 +2065,33 @@ class UserManagementTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertEqual(self.db.get_user(uid)["name"], "Robert Jones")
 
-    def test_set_name_self_updates_header(self):
+    def test_set_name_self_updates_session(self):
         csrf = self._login_admin()
+        self.assertEqual(self._session()["name"], "Admin")
         r = self.client.post(
             f"/ui/users/{self.admin_id}/name",
             data={"csrf": csrf, "name": "The Boss"},
             follow_redirects=False,
         )
         self.assertEqual(r.status_code, 303)
-        # The header reflects the new name without re-login.
-        page = self.client.get("/ui")
-        self.assertIn("The Boss", page.text)
+        # Renaming yourself refreshes the live session without re-login (the
+        # name was dropped from the nav in 29cfb70, so assert the session
+        # rather than the rendered header).
+        self.assertEqual(self._session()["name"], "The Boss")
+
+    def test_set_name_other_user_leaves_session(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob"
+        )
+        r = self.client.post(
+            f"/ui/users/{uid}/name",
+            data={"csrf": csrf, "name": "Robert"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        # Renaming someone else must not touch the admin's own session name.
+        self.assertEqual(self._session()["name"], "Admin")
 
     def test_create_rejects_short_password(self):
         csrf = self._login_admin()

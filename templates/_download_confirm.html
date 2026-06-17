@@ -1,0 +1,20 @@
+{# Download-confirmation modal. Returned by the /download/preview endpoints and
+   swapped into #modal in base.html. The numbers come from a single filesystem
+   walk done by the preview; the Download anchor carries the plan token so the
+   confirmed download reuses that walk instead of repeating it. base.html wires
+   up close-on-Cancel / backdrop / Escape and clears #modal after Download. #}
+<div class="modal-overlay" data-modal>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dl-confirm-title">
+    <h2 class="modal__title" id="dl-confirm-title">Confirm download</h2>
+    <p class="modal__body">
+      You're about to download <strong>{{ title }}</strong> —
+      {% if album_count != 1 %}{{ album_count }} albums, {% endif %}
+      {{ file_count }} file{{ '' if file_count == 1 else 's' }},
+      <strong>{{ size }}</strong>.
+    </p>
+    <div class="modal__actions">
+      <button type="button" class="button-link ghost" data-modal-close>Cancel</button>
+      <a class="button-link" href="{{ download_url }}" data-modal-close>Download</a>
+    </div>
+  </div>
+</div>

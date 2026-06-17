@@ -32,7 +32,11 @@
               hx-include="#owned-filter">un-own</button>
       {% endif %}
       {% if downloads_enabled and album.path %}
-      <a class="link" href="/ui/albums/{{ album.id }}/download">download</a>
+      {# Opens a size-confirmation modal (#modal) instead of downloading
+         straight away; the modal's Download link starts the actual ZIP. #}
+      <button class="link" type="button"
+              hx-get="/ui/albums/{{ album.id }}/download/preview"
+              hx-target="#modal" hx-swap="innerHTML">download</button>
       {% endif %}
     {% else %}
       {# Non-owned albums are never shown to downloaders (the route forces the
