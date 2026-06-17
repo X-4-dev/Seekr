@@ -20,6 +20,9 @@
 <body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
+  {# Host for HTMX-swapped modals (e.g. the download-size confirmation). Empty
+     until a preview fragment is swapped in; closing just empties it. #}
+  <div id="modal"></div>
   <header class="topbar">
     <div class="topbar__inner">
       <a class="brand" href="/ui">
@@ -89,6 +92,28 @@
         btn.setAttribute("aria-expanded", "true");
       }
     }, true);
+
+    // Modal close: the #modal host holds an HTMX-swapped confirmation dialog.
+    // Empty it on Cancel/Download click (the Download anchor's file download
+    // doesn't navigate, so the modal would otherwise linger), on a backdrop
+    // click, and on Escape. Delegated so it covers any future modal too.
+    (function () {
+      var host = document.getElementById("modal");
+      if (!host) return;
+      function close() { host.replaceChildren(); }
+      host.addEventListener("click", function (e) {
+        // Backdrop click (the overlay itself, not the dialog) or any element
+        // marked data-modal-close (Cancel button, Download anchor). Defer the
+        // close a tick so the Download anchor's default navigation (the file
+        // download) fires before we detach it from the DOM.
+        if (e.target.matches("[data-modal]") || e.target.closest("[data-modal-close]")) {
+          setTimeout(close, 0);
+        }
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && host.firstElementChild) close();
+      });
+    })();
 
     // Surface failed HTMX swaps. htmx ignores 4xx/5xx responses and network
     // errors silently, so without this a failed own/want/sort/search just

@@ -1527,6 +1527,75 @@ class DownloadTest(_RouteFixture):
         self.assertIn("Portishead - Dummy.zip",
                       r.headers["content-disposition"])
 
+    def test_album_preview_reports_size_and_counts(self):
+        self._enable()
+        # Two 2-byte files -> 4 bytes, 2 files, 1 album.
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        r = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Portishead — Dummy", r.text)
+        self.assertIn("2 files", r.text)
+        self.assertIn("4 bytes", r.text)
+        # The confirm link carries a plan token back to the real endpoint.
+        self.assertRegex(
+            r.text, rf"/ui/albums/{album_id}/download\?plan=[\w-]+")
+
+    def test_artist_preview_counts_albums(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        self._album("Third", 2008, 2)
+        r = self.client.get(f"/ui/artists/{self.aid}/download/preview",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("2 albums", r.text)
+        self.assertRegex(
+            r.text, rf"/ui/artists/{self.aid}/download\?plan=[\w-]+")
+
+    def test_preview_plan_token_reused_without_rewalk(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # The confirmed download with the token must not walk the dir again.
+        with patch.object(web, "_zip_members",
+                          side_effect=AssertionError("re-walked")) as walk:
+            r = self.client.get(
+                f"/ui/albums/{album_id}/download?plan={token}",
+                headers=_HEADERS)
+            walk.assert_not_called()
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+        # The plan is single-use: a second download with the same token falls
+        # back to a fresh walk (and still succeeds).
+        r2 = self.client.get(f"/ui/albums/{album_id}/download?plan={token}",
+                             headers=_HEADERS)
+        with self._zip(r2) as zf:
+            self.assertEqual(zf.namelist(), ["Dummy (1994)/01 track.mp3"])
+
+    def test_download_ignores_foreign_plan_token(self):
+        self._enable()
+        a1 = self._album("Dummy", 1994, 1)
+        a2 = self._album("Third", 2008, 2)
+        prev = self.client.get(f"/ui/albums/{a1}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # A token minted for a1 must not be honoured for a2 (kind/id guard);
+        # the endpoint falls back to a2's own fresh walk.
+        r = self.client.get(f"/ui/albums/{a2}/download?plan={token}",
+                            headers=_HEADERS)
+        with self._zip(r) as zf:
+            self.assertEqual(zf.namelist(), ["Third (2008)/01 track.mp3"])
+
+    def test_preview_404_when_not_owned(self):
+        self._enable()
+        unowned = self._album("Dummy", 1994, 1, own=False)
+        self.assertEqual(
+            self.client.get(f"/ui/albums/{unowned}/download/preview",
+                            headers=_HEADERS).status_code, 404)
+
     def test_artist_download_aggregates_and_skips_vanished(self):
         self._enable()
         self._album("Dummy", 1994, 1)

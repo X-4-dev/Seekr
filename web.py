@@ -1103,19 +1103,193 @@ def _zip_response(stem: str, members: list[tuple[str, Path]]) -> StreamingRespon
     )
 
 
-@router.get("/ui/albums/{album_id}/download", include_in_schema=False)
-def album_download(request: Request, album_id: int):
-    """One owned album as a ZIP. Member names sit under the album's own
-    directory name (year intact), e.g. 'Animals (1977)/01 Pigs.flac'."""
+# --- Download confirmation: size preview + single-walk plan cache -----------
+#
+# Clicking a download first GETs a /preview endpoint that walks the album
+# dir(s) once, reports the size/counts in a modal, and stashes the resolved
+# file list under a token in app.state.download_plans. The confirmed download
+# carries that token and reuses the list instead of walking again; a cache miss
+# (expired, direct URL, mismatch) falls back to a fresh walk so it self-heals.
+
+_PLAN_TTL = 300.0   # seconds a stashed plan stays usable after the preview
+_PLAN_MAX = 64      # cap on concurrent plans before the oldest are evicted
+
+
+def _human_bytes(n: int) -> str:
+    """Binary-prefixed size, one decimal past KB (e.g. '2.4 GB', '900 KB')."""
+    step = 1024.0
+    size = float(n)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < step or unit == "TB":
+            if unit == "bytes":
+                return f"{int(size)} bytes"
+            return f"{size:.1f} {unit}"
+        size /= step
+    return f"{size:.1f} TB"  # unreachable; keeps the type checker happy
+
+
+def _download_summary(members: list[tuple[str, Path]]) -> tuple[int, int]:
+    """(file_count, total_bytes) for a member list. A file that vanished between
+    the walk and the stat is skipped rather than failing the whole preview."""
+    total = 0
+    for _arc, p in members:
+        try:
+            total += p.stat().st_size
+        except OSError:
+            continue
+    return len(members), total
+
+
+def _stash_plan(
+    app, kind: str, target_id: int, members: list[tuple[str, Path]]
+) -> str:
+    """Cache a resolved member list under a fresh token; return the token.
+    Prunes expired entries and evicts the oldest once over the cap."""
+    plans: dict = app.state.download_plans
+    now = time.monotonic()
+    for tok in [t for t, e in plans.items() if now - e["created"] > _PLAN_TTL]:
+        plans.pop(tok, None)
+    while len(plans) >= _PLAN_MAX:
+        oldest = min(plans, key=lambda t: plans[t]["created"])
+        plans.pop(oldest, None)
+    token = secrets.token_urlsafe(16)
+    plans[token] = {
+        "kind": kind,
+        "target_id": target_id,
+        "members": members,
+        "created": now,
+    }
+    return token
+
+
+def _take_plan(
+    app, token: Optional[str], kind: str, target_id: int
+) -> Optional[list[tuple[str, Path]]]:
+    """Pop and return the member list for `token` iff it exists, is fresh, and
+    matches the kind/target. Otherwise None (the caller walks fresh)."""
+    if not token:
+        return None
+    entry = app.state.download_plans.pop(token, None)
+    if entry is None:
+        return None
+    if entry["kind"] != kind or entry["target_id"] != target_id:
+        return None
+    if time.monotonic() - entry["created"] > _PLAN_TTL:
+        return None
+    return entry["members"]
+
+
+def _album_members(db, root, album) -> list[tuple[str, Path]]:
+    """Resolved (arcname, path) members for one owned album, or [] if its dir
+    is gone. The album's own directory name is the arc prefix."""
+    album_dir = _album_dir(root, album)
+    if album_dir is None:
+        return []
+    return _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+
+
+def _artist_members(db, root, artist_id: int) -> tuple[list[tuple[str, Path]], int]:
+    """(members, album_count) across every located owned album of the artist,
+    deduping collaboration rows that share a directory."""
+    members: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    album_count = 0
+    for album in db.get_albums_for_artist(artist_id):
+        album_dir = _album_dir(root, album)
+        if album_dir is None or album_dir in seen:
+            continue
+        seen.add(album_dir)
+        album_count += 1
+        members.extend(_zip_members(album["path"], album_dir))
+    return members, album_count
+
+
+def _download_confirm(
+    request: Request,
+    *,
+    title: str,
+    download_url: str,
+    album_count: int,
+    members: list[tuple[str, Path]],
+) -> Response:
+    """Render the size-confirmation modal fragment for a pending download."""
+    file_count, total_bytes = _download_summary(members)
+    return templates.TemplateResponse(
+        request,
+        "_download_confirm.html",
+        _ctx(
+            request,
+            title=title,
+            download_url=download_url,
+            album_count=album_count,
+            file_count=file_count,
+            size=_human_bytes(total_bytes),
+        ),
+    )
+
+
+@router.get("/ui/albums/{album_id}/download/preview", include_in_schema=False)
+def album_download_preview(request: Request, album_id: int):
+    """Confirmation modal for one album: walk once, report size, stash the plan."""
     db = request.app.state.db
     root = _music_root(db)
     album = db.get_album(album_id)
     if root is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    album_dir = _album_dir(root, album)
-    if album_dir is None:
+    members = _album_members(db, root, album)
+    if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+    token = _stash_plan(request.app, "album", album_id, members)
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    return _download_confirm(
+        request,
+        title=f"{artist_name} — {album['title']}",
+        download_url=f"/ui/albums/{album_id}/download?plan={token}",
+        album_count=1,
+        members=members,
+    )
+
+
+@router.get("/ui/artists/{artist_id}/download/preview", include_in_schema=False)
+def artist_download_preview(request: Request, artist_id: int):
+    """Confirmation modal for the discography: walk once, report size, stash."""
+    db = request.app.state.db
+    root = _music_root(db)
+    artist = db.get_artist(artist_id)
+    if root is None or artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members, album_count = _artist_members(db, root, artist_id)
+    if not members:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    token = _stash_plan(request.app, "artist", artist_id, members)
+    return _download_confirm(
+        request,
+        title=strip_disambiguation(artist["name"]),
+        download_url=f"/ui/artists/{artist_id}/download?plan={token}",
+        album_count=album_count,
+        members=members,
+    )
+
+
+@router.get("/ui/albums/{album_id}/download", include_in_schema=False)
+def album_download(request: Request, album_id: int, plan: Optional[str] = None):
+    """One owned album as a ZIP. Member names sit under the album's own
+    directory name (year intact), e.g. 'Animals (1977)/01 Pigs.flac'.
+
+    Reuses the file list a preview stashed under `plan` when present and fresh;
+    otherwise walks the dir afresh, so direct (tokenless) URLs still work."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _take_plan(request.app, plan, "album", album_id)
+    if members is None:
+        album_dir = _album_dir(root, album)
+        if album_dir is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     artist = db.get_artist(album["artist_id"])
@@ -1124,26 +1298,24 @@ def album_download(request: Request, album_id: int):
 
 
 @router.get("/ui/artists/{artist_id}/download", include_in_schema=False)
-def artist_download(request: Request, artist_id: int):
+def artist_download(request: Request, artist_id: int, plan: Optional[str] = None):
     """Every downloadable (owned, located) album of the artist in one ZIP,
     laid out as the stored paths, e.g. 'Pink Floyd/Animals (1977)/01.flac'.
     Albums whose directory vanished are skipped rather than failing the
-    whole archive; 404 only when nothing at all is downloadable."""
+    whole archive; 404 only when nothing at all is downloadable.
+
+    Reuses the file list a preview stashed under `plan` when present and fresh;
+    otherwise walks afresh, so direct (tokenless) URLs still work."""
     db = request.app.state.db
     root = _music_root(db)
     artist = db.get_artist(artist_id)
     if root is None or artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members: list[tuple[str, Path]] = []
-    seen: set[Path] = set()
-    for album in db.get_albums_for_artist(artist_id):
-        album_dir = _album_dir(root, album)
-        # Collaboration rows can share one directory; dedup on the resolved
-        # dir so the archive doesn't carry the same files twice.
-        if album_dir is None or album_dir in seen:
-            continue
-        seen.add(album_dir)
-        members.extend(_zip_members(album["path"], album_dir))
+    members = _take_plan(request.app, plan, "artist", artist_id)
+    if members is None:
+        # Collaboration rows can share one directory; _artist_members dedups on
+        # the resolved dir so the archive doesn't carry the same files twice.
+        members, _count = _artist_members(db, root, artist_id)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return _zip_response(strip_disambiguation(artist["name"]), members)

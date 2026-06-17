@@ -591,6 +591,12 @@ app.state.full_sync_lock = _full_sync_lock  # read by the web UI sync page
 # (POST /sync or the web UI) started it. Replaced wholesale (never mutated)
 # so readers always see a consistent snapshot; rendered by the UI sync page.
 app.state.full_sync_state = {"summary": None, "error": None, "params": None}
+# Short-lived download plans: a download-confirmation preview walks the album
+# dir(s) once and stashes the resolved file list here under a token, so the
+# user's confirmed download reuses it instead of walking again. Keyed by token;
+# bounded by TTL + a cap in web.py. Safe as one process-wide dict because we run
+# a single uvicorn worker.
+app.state.download_plans = {}
 class _ImmutableStaticFiles(StaticFiles):
     """StaticFiles with a far-future Cache-Control. Safe because every
     /static URL is content-addressed: templates reference assets through

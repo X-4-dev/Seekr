@@ -1057,13 +1057,15 @@ a.genre-chip { text-decoration: none; }
   text-transform: none;
   letter-spacing: 0;
 }
-.controls .ghost {
+.controls .ghost,
+.modal .ghost {
   background: transparent;
   color: var(--fg-dim);
   border: 1px solid var(--line);
   box-shadow: none;
 }
-.controls .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+.controls .ghost:hover,
+.modal .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
 .synced-tag {
   font-family: var(--mono);
   font-size: 0.72rem;
@@ -1450,6 +1452,46 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 }
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+/* ---------- Modal (download-size confirmation) ---------- */
+
+/* Full-screen scrim above every other layer (#hx-error sits at 200). The
+   host #modal is empty until a preview fragment is swapped in. */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: rgba(8, 7, 6, 0.66);
+  animation: fade 0.15s both;
+}
+.modal {
+  width: min(28rem, 100%);
+  padding: 1.3rem 1.4rem 1.2rem;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  animation: rise 0.18s both;
+}
+.modal__title {
+  margin: 0 0 0.6rem;
+  font-size: 1.2rem;
+}
+.modal__body {
+  margin: 0 0 1.2rem;
+  color: var(--fg-dim);
+  line-height: 1.5;
+}
+.modal__body strong { color: var(--fg); }
+.modal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.7rem;
 }
 
 /* ---------- Responsive ---------- */
