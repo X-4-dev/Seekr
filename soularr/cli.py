@@ -11,7 +11,7 @@ import soularr
 logger = logging.getLogger("soularr")
 
 
-def grab_most_wanted(albums):
+def grab_most_wanted(albums, in_flight=None):
     """
     This is the "main loop" that calls all the functions to do all the work.
     Basic flow per item is as follows:
@@ -25,12 +25,25 @@ def grab_most_wanted(albums):
     handle_search_failure) so a mid-cycle restart won't re-search them. Download
     failures are deleted from discogsr here only when remove_wanted_on_failure is
     set AND (denylist disabled OR the album has hit max_search_failures).
+
+    in_flight holds albums still queued/downloading in slskd from a previous run
+    (the persisted grab list). They were excluded from this cycle's search (so
+    they're never re-enqueued) and are merged into the grab list here so they are
+    monitored to completion in the same pass as the newly-queued albums. This is
+    the single source of truth for what's in flight — there is no separate resume
+    pass that could clobber the persisted state.
     """
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
     # The search phase churns through large search-response payloads that are
     # garbage by now; release them before the (potentially hours-long)
     # monitoring phase pins the high-water mark as resident memory.
     soularr.trim_memory()
+    if in_flight:
+        # Merge previously-in-flight albums in for monitoring. New search results
+        # never key these album IDs (filter_list excluded them), so update() can't
+        # overwrite a fresh grab with a stale entry.
+        logger.info(f"Resuming {len(in_flight)} in-progress download(s) from previous run")
+        grab_list.update(in_flight)
     soularr.log_grab_summary(grab_list, failed_grab)
     logger.info(f"Waiting for downloads... monitor at: {''.join([soularr.slskd_host_url, soularr.slskd_url_base, 'downloads'])}")
     soularr.monitor_downloads(grab_list, failed_grab)
@@ -46,45 +59,31 @@ def grab_most_wanted(albums):
     return len(failed_search) + len(failed_grab)
 
 
-def resume_in_progress_downloads():
-    """
-    If a grab_list was persisted from a previous run, resume monitoring those
-    downloads before starting a new search cycle.
-    """
-    persisted_grab_list = soularr.load_grab_list(soularr.grab_list_file_path)
-    if not persisted_grab_list:
-        return
-    logger.info(f"Resuming {len(persisted_grab_list)} in-progress download(s) from previous run")
-    resume_failed = []
-    soularr.monitor_downloads(persisted_grab_list, resume_failed)
-    if os.path.exists(soularr.grab_list_file_path):
-        os.remove(soularr.grab_list_file_path)
-    # Record failures from the resumed run the same way a normal cycle does, so
-    # they aren't silently dropped (denylist accounting + optional wanted purge).
-    resume_failed = soularr.deduplicate_failed_grab(resume_failed)
-    if resume_failed:
-        soularr.log_failures([], resume_failed)
-        if soularr.enable_search_denylist:
-            denylist = soularr.load_search_denylist(soularr.denylist_file_path)
-            for album in resume_failed:
-                soularr.update_search_denylist(denylist, album["id"], False)
-            soularr.save_search_denylist(soularr.denylist_file_path, denylist)
-        if soularr.remove_wanted_on_failure:
-            soularr.purge_failed_from_wanted(resume_failed)
-
-
 def collect_wanted_records():
     """Fetch the wanted records from discogsr."""
     return soularr.get_records()
 
 
-def run_grab_cycle(wanted_records):
-    """Filter the wanted list then run the full search-download-import cycle."""
-    filtered = soularr.filter_list(wanted_records)
+def run_grab_cycle(wanted_records, in_flight=None):
+    """
+    Filter the wanted list then run the full search-download-import cycle.
+
+    in_flight holds albums still downloading from a previous run. Their IDs are
+    excluded from the search (so they're not re-enqueued) and the entries are
+    merged back in for monitoring. When every wanted record is already in flight,
+    filter_list returns None but there is still in-flight work to monitor.
+    """
+    in_flight = in_flight or {}
+    in_flight_ids = set(in_flight.keys())
+    filtered = soularr.filter_list(wanted_records, in_flight_ids)
     if filtered is None:
+        if in_flight:
+            # Nothing new to search, but previous-run downloads still need
+            # monitoring to completion.
+            return soularr.grab_most_wanted([], in_flight)
         logger.info("No releases wanted that aren't on the deny list and/or blacklisted")
         return 0
-    return soularr.grab_most_wanted(filtered)
+    return soularr.grab_most_wanted(filtered, in_flight)
 
 
 def report_final_results(failed_count):
@@ -124,12 +123,17 @@ def main():
         try:
             # Clear last run's failure record up front: failures are now appended
             # as they happen (search failures immediately, download failures at the
-            # end), covering both the resume and the new cycle in one invocation.
+            # end), covering both the in-flight resume and the new cycle in one
+            # invocation.
             soularr.reset_failure_list()
-            soularr.resume_in_progress_downloads()
+            # Albums still queued/downloading in slskd from a previous run. Loaded
+            # once here and threaded through the grab cycle so they are monitored
+            # alongside new downloads and excluded from the new search (preventing
+            # duplicate re-enqueues). There is no separate resume pass.
+            in_flight = soularr.load_grab_list(soularr.grab_list_file_path)
             wanted_records = soularr.collect_wanted_records()
-            if len(wanted_records) > 0:
-                failed_count = soularr.run_grab_cycle(wanted_records)
+            if len(wanted_records) > 0 or in_flight:
+                failed_count = soularr.run_grab_cycle(wanted_records, in_flight)
                 soularr.report_final_results(failed_count)
             else:
                 logger.info("No releases wanted. Exiting...")

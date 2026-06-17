@@ -186,7 +186,7 @@ def test_main_fatal_error_exits_nonzero(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
     monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
     monkeypatch.setattr(s, "reset_failure_list", lambda: None)
-    monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
+    monkeypatch.setattr(s, "load_grab_list", lambda p: {})
     monkeypatch.setattr(s, "collect_wanted_records",
                         MagicMock(side_effect=RuntimeError("boom")))
     monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)

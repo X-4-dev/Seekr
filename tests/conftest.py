@@ -28,6 +28,7 @@ _DEFAULT_GLOBALS = {
     "delete_searches": True,
     "stalled_speed_threshold": 100,
     "stalled_speed_polls": 12,
+    "vanished_transfer_polls": 6,
     "slskd_url_base": "/",
     "ignored_users": [],
     "download_filtering": False,

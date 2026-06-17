@@ -162,9 +162,11 @@ This document covers every change made to the original Soularr script: bug fixes
 
 **New behaviour:** Albums are classified into three states each poll cycle:
 
-- **`not_started`** — no bytes transferred and no file is `InProgress`. The album is queued locally or remotely. It is skipped for this session, left in `grab_list.json`, and resumed automatically on the next run via `resume_in_progress_downloads`.
+- **`not_started`** — no bytes transferred and no file is `InProgress`. The album is queued locally or remotely. It is skipped for this session and left in `grab_list.json`. On the next run it is loaded as *in-flight*, merged into that run's grab cycle, and monitored alongside the new downloads — and excluded from the new search so it is never re-searched or re-enqueued (which previously produced duplicate downloads).
 - **`downloading`** — at least one `InProgress` file is transferring bytes at or above `stalled_speed_threshold` (measured between poll cycles). Monitoring continues normally.
 - **`stalled`** — all `InProgress` files have transferred bytes below `stalled_speed_threshold` for `stalled_speed_polls` consecutive poll cycles. The album is cancelled and removed.
+
+Separately, if an album's transfers **vanish from slskd** (a status read returns HTTP 404 because the transfer was removed manually or lost in an slskd restart), the album can never complete. It is failed and removed for re-search next run once the condition persists for `vanished_transfer_polls` consecutive poll cycles. A finished file whose transfer slskd has merely cleaned up is *not* treated as vanished — its success is preserved — and a transient read failure (slskd briefly unreachable) only defers the album, so a momentary blip or full outage never fails it.
 
 The monitoring loop exits as soon as no `downloading` albums remain, immediately returning to the search cycle for new albums.
 
@@ -309,9 +311,8 @@ The original `main()` was a single 150+ line function containing argument parsin
 - `setup_logging(cfg)` — logging initialisation
 - `initialize_runtime_state(cfg)` — cache reset and folder cache load
 - `initialize_api_clients()` — SLSKD and Lidarr client construction
-- `resume_in_progress_downloads()` — previous-run resume
 - `collect_wanted_records()` — Lidarr wanted record fetching
-- `run_grab_cycle(wanted_records)` — filter and grab
+- `run_grab_cycle(wanted_records, in_flight)` — exclude in-flight albums from the filter, then search/grab and merge in-flight back in for monitoring
 - `report_final_results(failed_count)` — final log messages
 
 ### `process_completed_album()` split into stages
@@ -336,8 +337,7 @@ The single large function is split into:
 
 The inline `match` cases are extracted into named inner functions with docstrings:
 
-- `handle_cancelled_or_aborted(file, problems)`
-- `handle_timed_out_or_errored(file, problems)`
+- `handle_failed_file(file, problems)` — recovery path for a file that ended `TimedOut`, `Errored`, `Cancelled` or `Aborted`: retries the file and, if it can't be recovered, fails the **whole** album rather than dropping the file and importing a truncated album.
 - `handle_rejected(file, problems)`
 
 ### Section headers added throughout
@@ -419,6 +419,13 @@ stalled_speed_threshold = 100
 # are below stalled_speed_threshold before the album is declared stalled
 # and cancelled. Default of 12 = approximately 60 seconds of no progress.
 stalled_speed_polls = 12
+
+# NEW: Number of consecutive 5-second poll cycles an album's transfers must be
+# missing from slskd (HTTP 404 — removed manually or lost in an slskd restart)
+# before the album is failed and re-searched on the next run. Default of 6 =
+# approximately 30 seconds. A finished transfer that slskd has merely cleaned up
+# is not counted, and a transient read failure only defers the album.
+vanished_transfer_polls = 6
 
 # Folder cache TTL in hours. Cached peer directory listings older than this
 # are discarded on startup.

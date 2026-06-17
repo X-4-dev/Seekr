@@ -354,13 +354,39 @@ Supporting thread-safety work:
 
 The end-of-run handling in `grab_most_wanted` now processes only download failures (`failed_grab`) through `update_denylist_from_results` / `purge_failed_from_wanted`, since search failures have already been handled — avoiding a double increment. `grab_list` successes are still cleared from the denylist as before.
 
-**`failure_list.txt`:** writes are now **append** rather than overwrite. The file is reset once per process run by the new `reset_failure_list()` (called in `main()` before the resume step), so it reflects all failures from the whole invocation — resumed downloads plus the new cycle. A run that produces no failures now leaves the file empty rather than retaining the previous run's contents.
+**`failure_list.txt`:** writes are now **append** rather than overwrite. The file is reset once per process run by the new `reset_failure_list()` (called in `main()` before the in-flight grab list is loaded), so it reflects all failures from the whole invocation — in-flight downloads resumed from the previous run plus the new cycle. A run that produces no failures now leaves the file empty rather than retaining the previous run's contents.
+
+---
+
+### Bug: Albums imported truncated when a single track was cancelled/aborted
+
+**Problem:** `handle_cancelled_or_aborted` removed a single `Completed, Cancelled` / `Completed, Aborted` file from tracking and let the album's remaining files finish. The album then satisfied `downloads_all_done`, was imported as a *shorter* album, and removed from the wanted list — permanently truncated. One transfer the peer/slskd killed mid-album silently dropped a track.
+
+**Fix:** Cancelled/aborted files now go through the same recovery path as timeouts/errors (the renamed `handle_failed_file`): the file is retried with back-off, and if it can't be recovered the **whole** album is failed (`delete_album`) so it returns to the wanted list and is re-searched next run. A file is never dropped on its own — an album is only imported when *every* tracked track succeeded. The standalone `handle_cancelled_or_aborted` is removed.
+
+---
+
+### Bug: Albums with vanished slskd transfers carried forever
+
+**Problem:** If an album's transfers disappeared from slskd mid-download — removed manually in the slskd UI, or lost when slskd restarted and dropped its queue — `get_download` raised and `slskd_download_status` returned `False`, so `monitor_downloads` skipped the whole album every poll cycle. The album never classified as downloading, never completed, and was persisted to `grab_list.json` and carried across runs indefinitely (and, with the in-flight fix above, was excluded from re-search too), so it was never re-downloaded.
+
+**Fix:** `slskd_download_status` now distinguishes an HTTP 404 (the transfer genuinely no longer exists) from a transient read failure, flagging missing files with `status_missing` — but a file that already reached `Completed, Succeeded` is preserved (slskd cleaning up a finished transfer is normal, the file is on disk). The monitor's new `handle_status_read_failure` fails an album whose transfers stay missing for `vanished_transfer_polls` consecutive cycles (default 6, ~30s), cancelling any survivors and returning it to the wanted list for re-search. The loop keeps cycling through the grace window so the album fails within the same run. Transient failures (slskd briefly unreachable, a 5xx) only defer the album, so a momentary blip — or a full slskd outage hitting every album at once — never nukes the grab list.
+
+**New config key:** `vanished_transfer_polls`
+
+---
+
+### Bug: In-flight albums re-downloaded, producing duplicates
+
+**Problem:** Deferred (`not_started`) albums were persisted to `grab_list.json`, but `resume_in_progress_downloads` ran `monitor_downloads` (which re-persists deferrals) and then *unconditionally* deleted `grab_list.json` — erasing the just-saved deferrals. The album was still queued inside slskd and still on the discogsr wanted list, and the new search cycle's `filter_list` did not exclude in-flight albums, so it re-searched and re-enqueued them. A second copy of the same album downloaded (often from a different peer/folder), piling duplicate tracks into the album folder.
+
+**Fix:** The separate resume pass is removed. `main()` loads the persisted grab list once as the *in-flight* set and threads it through `run_grab_cycle`. In-flight album IDs are excluded from `filter_list` (so they're never re-searched/re-enqueued), and the in-flight entries are merged back into the grab list (`grab_list.update`) for `monitor_downloads` to drive to completion in the **same** pass as the new downloads. The unconditional `os.remove(grab_list.json)` is gone; the file is the single source of truth for in-flight work and is rewritten as albums complete. When every wanted record is already in flight, the run still monitors them instead of exiting.
 
 ---
 
 ### Refactor: `main()` split into focused functions
 
-The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `resume_in_progress_downloads`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results`.
+The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
 
 ---
 

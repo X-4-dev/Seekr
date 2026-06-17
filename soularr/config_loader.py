@@ -111,6 +111,12 @@ def load_settings(cfg):
     # stalled_speed_threshold before the album is declared stalled and cancelled.
     # At the 5-second poll interval, the default of 12 means ~60 seconds of no progress.
     soularr.stalled_speed_polls = cfg.getint("Slskd", "stalled_speed_polls", fallback=12)
+    # Number of consecutive poll cycles an album's transfers must be missing from
+    # slskd (HTTP 404 — removed manually or lost in an slskd restart) before the
+    # album is failed and re-searched on the next run. At the 5-second poll
+    # interval, the default of 6 means ~30 seconds. A small grace keeps a momentary
+    # read blip from failing an album whose transfers are actually still present.
+    soularr.vanished_transfer_polls = cfg.getint("Slskd", "vanished_transfer_polls", fallback=6)
     soularr.delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
     soularr.slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
 

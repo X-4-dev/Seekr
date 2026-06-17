@@ -208,9 +208,14 @@ def is_blacklisted(title: str) -> bool:
     return False
 
 
-def filter_list(albums):
+def filter_list(albums, in_flight_ids=None):
     # Album records are only ever read downstream, so the filtered list can
     # share the original dicts — no defensive copies needed.
+    # in_flight_ids: album IDs that are still queued/downloading in slskd from a
+    # previous run (the persisted grab list). They are excluded here so the new
+    # search cycle never re-searches and re-enqueues an album that is already in
+    # flight — the source of duplicate downloads piling into the album folder.
+    in_flight_ids = in_flight_ids or set()
     if soularr.enable_search_denylist:
         candidates = []
         denylist = soularr.load_search_denylist(soularr.denylist_file_path)
@@ -224,6 +229,11 @@ def filter_list(albums):
         candidates = albums
     list_to_download = []
     for album in candidates:
+        if album["id"] in in_flight_ids:
+            logger.info(
+                f"Skipping album already in flight from a previous run: "
+                f"{album['artistName']} - {album['title']} (ID: {album['id']})")
+            continue
         if soularr.is_blacklisted(album["title"]):
             logger.info(f"Skipping blacklisted album: {album['artistName']} - {album['title']} (ID: {album['id']})")
             continue

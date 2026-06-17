@@ -7,6 +7,7 @@ import re
 import time
 import threading
 import logging
+from urllib.parse import quote
 
 import requests
 
@@ -269,19 +270,74 @@ def slskd_do_enqueue(username, files, file_dir):
     return downloads
 
 
+def _download_is_missing(file, exc):
+    """
+    Decide whether a failed get_download means the transfer genuinely no longer
+    exists in slskd (HTTP 404) versus a transient read failure.
+
+    slskd_api's get_download calls response.json() without raise_for_status(), so
+    a real 404 with an empty body surfaces as a requests.JSONDecodeError whose
+    .response is None — the status code is lost. We therefore can't rely on the
+    raised exception carrying the status. Fast path: honour exc.response.status_code
+    when present (e.g. a wrapped HTTPError). Otherwise probe the endpoint directly
+    once to read the actual HTTP status; only a definitive 404 counts as missing.
+    A probe that itself errors out (slskd unreachable) is treated as transient.
+    """
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None) if response is not None else None
+    if status is None:
+        try:
+            transfers = soularr.slskd.transfers
+            url = f"{transfers.api_url}/transfers/downloads/{quote(str(file['username']))}/{file['id']}"
+            status = transfers.session.get(url).status_code
+        except Exception:
+            return False
+    return status == 404
+
+
 def slskd_download_status(downloads):
     """
-    Takes a list of files and gets the status of each file and packs it into the file object.
+    Takes a list of files and gets the status of each file and packs it into the
+    file object. Returns False if any file's status could not be read.
+
+    A failed read is classified so the monitor can react appropriately:
+      - slskd returns HTTP 404: the transfer no longer exists — it was removed
+        out from under us (manual removal in the slskd UI, or an slskd restart
+        that dropped the queue) and will never resume on its own. The file is
+        flagged "status_missing" so the monitor can eventually fail the album for
+        re-search instead of skipping it forever. EXCEPTION: a file that already
+        reached "Completed, Succeeded" is downloaded and on disk; slskd cleaning
+        up its finished transfer is normal, so its success is preserved and it is
+        not treated as missing.
+      - any other error (slskd briefly unreachable, a 5xx): transient. No
+        status_missing flag is set, so the monitor only skips the album for this
+        cycle — a momentary blip, or a full slskd outage hitting every album at
+        once, never fails the album.
     """
     ok = True
     for file in downloads:
         try:
-            status = soularr.slskd.transfers.get_download(file["username"], file["id"])
-            file["status"] = status
-        except Exception:
-            logger.exception(f"Error getting download status of {file['filename']}")
+            file["status"] = soularr.slskd.transfers.get_download(file["username"], file["id"])
+            file.pop("status_missing", None)
+        except Exception as e:
+            is_missing = _download_is_missing(file, e)
+            prev = file.get("status")
+            if is_missing and isinstance(prev, dict) and prev.get("state") == "Completed, Succeeded":
+                # Finished transfer cleaned up by slskd — the file is already
+                # downloaded, so keep the success and don't fail the album over it.
+                file.pop("status_missing", None)
+                continue
             file["status"] = None
             ok = False
+            if is_missing:
+                file["status_missing"] = True
+                logger.warning(
+                    f"Transfer for {file['filename']} no longer exists in slskd "
+                    f"(HTTP 404) — it was removed or lost from the queue."
+                )
+            else:
+                file.pop("status_missing", None)
+                logger.exception(f"Error getting download status of {file['filename']}")
     return ok
 
 

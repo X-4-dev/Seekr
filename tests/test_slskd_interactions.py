@@ -69,6 +69,86 @@ class TestSlskdDownloadStatus:
         ok = s.slskd_download_status(downloads)
         assert ok is False
         assert downloads[0]["status"] is None
+        # A generic (non-404) error is transient: it must NOT be flagged missing.
+        assert "status_missing" not in downloads[0]
+
+    def _http_404(self):
+        resp = requests.models.Response()
+        resp.status_code = 404
+        return requests.exceptions.HTTPError(response=resp)
+
+    def test_404_flags_status_missing(self, s, mock_slskd):
+        # A vanished transfer (slskd 404) is flagged so the monitor can fail the
+        # album for re-search instead of skipping it forever.
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert downloads[0]["status_missing"] is True
+
+    def test_404_via_jsondecodeerror_flags_status_missing(self, s, mock_slskd):
+        # Production path: slskd_api's get_download calls response.json() without
+        # raise_for_status(), so a real 404 with an empty body surfaces as a
+        # requests.JSONDecodeError whose .response is None — the status code is
+        # lost on the exception. Detection must fall back to probing the endpoint
+        # for the real HTTP status, otherwise the vanished-transfer feature never
+        # triggers in production and the album is carried forever.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        probe_resp = requests.models.Response()
+        probe_resp.status_code = 404
+        mock_slskd.transfers.session.get.return_value = probe_resp
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert downloads[0]["status_missing"] is True
+
+    def test_jsondecodeerror_non_404_probe_is_transient(self, s, mock_slskd):
+        # If the probe comes back non-404 (e.g. slskd returned a 5xx or a transient
+        # blip), the read is transient and must NOT be flagged missing.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        probe_resp = requests.models.Response()
+        probe_resp.status_code = 503
+        mock_slskd.transfers.session.get.return_value = probe_resp
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert "status_missing" not in downloads[0]
+
+    def test_failed_probe_treated_as_transient(self, s, mock_slskd):
+        # If the existence probe itself raises (slskd unreachable), we cannot prove
+        # the transfer is gone, so treat it as transient rather than failing the album.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        mock_slskd.transfers.session.get.side_effect = ConnectionError("down")
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert "status_missing" not in downloads[0]
+
+    def test_404_on_completed_file_preserves_success(self, s, mock_slskd):
+        # slskd cleaning up a finished transfer must NOT be treated as vanished:
+        # the file is on disk, so its success is preserved and the album can still
+        # be considered complete.
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        prev = {"state": "Completed, Succeeded", "bytesTransferred": 10}
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status": prev}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is True
+        assert downloads[0]["status"] == prev
+        assert "status_missing" not in downloads[0]
+
+    def test_recovered_read_clears_missing_flag(self, s, mock_slskd):
+        # A transfer that reappears clears the stale missing flag.
+        mock_slskd.transfers.get_download.return_value = {"state": "InProgress"}
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status_missing": True}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is True
+        assert "status_missing" not in downloads[0]
 
 
 # --------------------------------------------------------------------------- #

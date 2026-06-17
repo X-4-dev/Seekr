@@ -42,6 +42,7 @@ discogsr_host_url = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
+vanished_transfer_polls = None
 slskd_url_base = None
 ignored_users = []
 download_filtering = None

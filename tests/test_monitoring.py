@@ -2,6 +2,7 @@
 import time
 
 import pytest
+import requests
 
 
 def _file(state=None, speed=0, transferred=0, last_bytes=None, **extra):
@@ -232,27 +233,50 @@ class TestMonitorDownloads:
             return {"state": st[0], "bytesTransferred": st[1], "averageSpeed": st[2]}
         return side_effect
 
-    def test_partial_cancelled_file_removed_then_completes(self, s, mock_slskd, monkeypatch):
+    def test_partial_cancelled_file_retried_not_truncated(self, s, mock_slskd, monkeypatch):
+        # A single cancelled track must never be silently dropped and the album
+        # imported short. It is retried like a timeout/error; if it can't recover,
+        # the whole album is failed (returns to wanted) rather than imported
+        # truncated. Advancing the clock so the 30s retry back-off always elapses.
+        clock = {"t": 1000.0}
+
+        def fake_time():
+            clock["t"] += 100
+            return clock["t"]
+
+        monkeypatch.setattr(s.time, "time", fake_time)
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         imported = []
         monkeypatch.setattr(s, "process_completed_album",
                             lambda data, failed: imported.append(data["album_id"]))
-        # File a succeeded, file b cancelled -> b removed from tracking, then album completes.
+        requeues = []
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: requeues.append(1) or [{"id": "newid"}])
+        # File a succeeded; file b cancelled and stays cancelled after every
+        # requeue -> retried to the limit, then the album is given up on.
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
             "a": ("Completed, Succeeded", 10, 0),
             "b": ("Completed, Cancelled", 5, 0),
+            "newid": ("Completed, Cancelled", 5, 0),
         })
         grab_list = {1: {
             "title": "T", "artist": "A",
             "files": [
-                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d", "size": 10,
                  "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
-                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d", "size": 10,
                  "status": {"state": "Completed, Cancelled", "bytesTransferred": 5, "averageSpeed": 0}},
             ],
         }}
-        s.monitor_downloads(grab_list, [])
-        assert imported == [1]
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # The cancelled file was retried, not dropped...
+        assert len(requeues) >= 1
+        # ...and never recovered, so the album failed as a unit — never imported short.
+        assert imported == []
+        assert len(failed) == 1
+        assert 1 not in grab_list
 
     def test_all_cancelled_deletes_album(self, s, mock_slskd, monkeypatch):
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
@@ -433,3 +457,57 @@ class TestMonitorDownloads:
         s.monitor_downloads(grab_list, failed)
         # Album remains (deferred) since it never classified as downloading.
         assert 1 in grab_list
+        # A generic (transient) read failure must not start the vanished grace.
+        assert "vanished_polls" not in grab_list[1]
+
+    def _http_404(self):
+        resp = requests.models.Response()
+        resp.status_code = 404
+        return requests.exceptions.HTTPError(response=resp)
+
+    def test_vanished_transfer_fails_album(self, s, mock_slskd, monkeypatch):
+        # A transfer that 404s (removed from slskd / lost on restart) must
+        # eventually fail the album for re-search rather than be carried forever.
+        s.vanished_transfer_polls = 2
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d"}],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # Survivors cancelled, album failed and removed for re-search.
+        assert cancelled
+        assert len(failed) == 1
+        assert 1 not in grab_list
+
+    def test_vanished_transfer_recovers_before_threshold(self, s, mock_slskd, monkeypatch):
+        # If the transfer reappears before the grace elapses, the album is not
+        # failed — the missing flag and counter clear and monitoring continues.
+        s.vanished_transfer_polls = 5
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        imported = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda data, failed: imported.append(data["album_id"]))
+        # First poll 404s (missing), second poll succeeds -> album completes.
+        calls = {"n": 0}
+
+        def side_effect(username, file_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise self._http_404()
+            return {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+
+        mock_slskd.transfers.get_download.side_effect = side_effect
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 0}}],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        assert imported == [1]
+        assert failed == []

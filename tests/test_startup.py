@@ -174,62 +174,64 @@ class TestInitialize:
 
 
 # --------------------------------------------------------------------------- #
-# resume_in_progress_downloads
+# In-flight resume (merged into the single grab cycle, no separate resume pass)
 # --------------------------------------------------------------------------- #
-class TestResume:
-    def test_no_grab_list_returns_early(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
-        called = []
-        monkeypatch.setattr(s, "monitor_downloads", lambda g, f: called.append(1))
-        s.resume_in_progress_downloads()
-        assert called == []
+class TestInFlightResume:
+    def test_filter_list_excludes_in_flight_ids(self, s):
+        # Albums already in flight from a previous run must be dropped so the new
+        # search cycle never re-enqueues them (the duplicate-download source).
+        s.enable_search_denylist = False
+        s.title_blacklist = []
+        albums = [
+            {"id": 1, "title": "A", "artistName": "X"},
+            {"id": 2, "title": "B", "artistName": "Y"},
+        ]
+        out = s.filter_list(albums, {1})
+        assert [a["id"] for a in out] == [2]
 
-    def test_resumes_and_cleans_up(self, s, monkeypatch, tmp_path):
-        grab_file = tmp_path / "grab_list.json"
-        grab_file.write_text("{}")
-        s.grab_list_file_path = str(grab_file)
-        monkeypatch.setattr(s, "load_grab_list", lambda p: {1: {"id": 1}})
-        monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    def test_grab_most_wanted_merges_in_flight(self, s, monkeypatch):
+        # In-flight entries are merged into the grab list handed to the monitor,
+        # so they're monitored alongside the freshly-queued albums.
+        captured = {}
+        monkeypatch.setattr(s, "search_and_queue", lambda albums: ({2: {"new": True}}, [], []))
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        monkeypatch.setattr(s, "log_grab_summary", lambda g, f: None)
+        monkeypatch.setattr(s, "monitor_downloads",
+                            lambda grab, failed: captured.update(grab=dict(grab)))
+        monkeypatch.setattr(s, "deduplicate_failed_grab", lambda f: f)
+        monkeypatch.setattr(s, "log_failures", lambda fs, fg: None)
         s.enable_search_denylist = False
         s.remove_wanted_on_failure = False
-        s.resume_in_progress_downloads()
-        # grab_list file removed after resume.
-        assert not grab_file.exists()
-
-    def test_resume_failures_recorded(self, s, monkeypatch, tmp_path):
-        grab_file = tmp_path / "grab_list.json"
-        grab_file.write_text("{}")
-        s.grab_list_file_path = str(grab_file)
-        s.enable_search_denylist = True
-        s.remove_wanted_on_failure = True
-        monkeypatch.setattr(s, "load_grab_list", lambda p: {1: {"id": 1}})
-
-        # monitor_downloads reports a failure via the failed list.
-        def fake_monitor(grab, failed):
-            failed.append({"id": 7, "title": "T", "artistName": "A"})
-
-        monkeypatch.setattr(s, "monitor_downloads", fake_monitor)
-        purged = []
-        monkeypatch.setattr(s, "purge_failed_from_wanted", lambda f: purged.extend(f))
-        s.resume_in_progress_downloads()
-        # Denylist updated for the failure.
-        dl = s.load_search_denylist(s.denylist_file_path)
-        assert "7" in dl
-        assert purged
+        s.grab_most_wanted([{"id": 2}], {1: {"old": True}})
+        assert captured["grab"] == {2: {"new": True}, 1: {"old": True}}
 
 
 # --------------------------------------------------------------------------- #
 # run_grab_cycle / report_final_results / collect_wanted_records
 # --------------------------------------------------------------------------- #
 class TestRunGrabCycle:
-    def test_filtered_none_returns_zero(self, s, monkeypatch):
-        monkeypatch.setattr(s, "filter_list", lambda records: None)
+    def test_filtered_none_no_in_flight_returns_zero(self, s, monkeypatch):
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: None)
         assert s.run_grab_cycle([{"id": 1}]) == 0
 
+    def test_filtered_none_with_in_flight_still_monitors(self, s, monkeypatch):
+        # Every wanted record is already in flight: nothing new to search, but the
+        # in-flight downloads still need monitoring to completion.
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: None)
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted",
+                            lambda filtered, in_flight: captured.update(args=(filtered, in_flight)) or 0)
+        assert s.run_grab_cycle([{"id": 1}], {1: {"x": 1}}) == 0
+        assert captured["args"] == ([], {1: {"x": 1}})
+
     def test_runs_grab_most_wanted(self, s, monkeypatch):
-        monkeypatch.setattr(s, "filter_list", lambda records: records)
-        monkeypatch.setattr(s, "grab_most_wanted", lambda filtered: 3)
-        assert s.run_grab_cycle([{"id": 1}]) == 3
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: records)
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted",
+                            lambda filtered, in_flight: captured.update(in_flight=in_flight) or 3)
+        assert s.run_grab_cycle([{"id": 1}], {9: {"y": 1}}) == 3
+        # In-flight entries are threaded through to grab_most_wanted for merging.
+        assert captured["in_flight"] == {9: {"y": 1}}
 
     def test_collect_wanted_records(self, s, monkeypatch):
         monkeypatch.setattr(s, "get_records", lambda: [{"id": 1}])
@@ -325,7 +327,7 @@ class TestMain:
         monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
         monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
         monkeypatch.setattr(s, "reset_failure_list", lambda: None)
-        monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
         monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
         monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
         s.main()
@@ -349,10 +351,10 @@ class TestMain:
         monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
         monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
         monkeypatch.setattr(s, "reset_failure_list", lambda: None)
-        monkeypatch.setattr(s, "resume_in_progress_downloads", lambda: None)
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
         monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
         ran = []
-        monkeypatch.setattr(s, "run_grab_cycle", lambda recs: ran.append(recs) or 0)
+        monkeypatch.setattr(s, "run_grab_cycle", lambda recs, in_flight: ran.append(recs) or 0)
         monkeypatch.setattr(s, "report_final_results", lambda c: None)
         monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
         s.main()

@@ -123,28 +123,24 @@ def monitor_downloads(grab_list, failed_grab):
         del grab_list[album_id]
         soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
 
-    def handle_cancelled_or_aborted(file, problems):
+    def handle_failed_file(file, problems):
         """
-        Removes the cancelled/aborted file from tracking so it stops re-appearing
-        each poll cycle. Deletes the whole album only if every file was cancelled.
-        Returns True if the album was deleted and the outer loop should break.
-        """
-        if len(problems) == len(grab_list[album_id]["files"]):
-            delete_album("Failed grab of")
-            return True
-        logger.info(f"Download cancelled/aborted, removing file from tracking: {file['filename']}")
-        grab_list[album_id]["files"] = [
-            f for f in grab_list[album_id]["files"] if f["filename"] != file["filename"]
-        ]
-        return False
+        Recovery path for a single file that ended in a non-terminal-success
+        state — TimedOut, Errored, Cancelled or Aborted. Retries the file up to
+        5 times before giving up; if it can't be recovered the *whole* album is
+        failed (delete_album) so it returns to the wanted list and is re-searched
+        next run. Crucially, the file is never dropped from tracking on its own:
+        a partially-successful album must never be imported truncated.
 
-    def handle_timed_out_or_errored(file, problems):
-        """
-        Retries the file up to 5 times before giving up. Uses a non-blocking
-        30s back-off: on first detection the file is given a "retry_after"
-        timestamp and we return immediately so the monitor loop keeps polling
-        every other album. The actual requeue happens on a later poll cycle once
-        the back-off has elapsed.
+        Cancelled/Aborted are treated identically to TimedOut/Errored. A peer (or
+        slskd) killing one transfer mid-album is transient — often the peer went
+        offline — so it deserves the same retry, and on permanent failure the
+        album fails as a unit rather than importing short.
+
+        Uses a non-blocking 30s back-off: on first detection the file is given a
+        "retry_after" timestamp and we return immediately so the monitor loop
+        keeps polling every other album. The actual requeue happens on a later
+        poll cycle once the back-off has elapsed.
         Returns True if the album was deleted and the outer loop should break.
         """
         if len(problems) == len(grab_list[album_id]["files"]):
@@ -187,6 +183,44 @@ def monitor_downloads(grab_list, failed_grab):
                     delete_album("Failed grab of")
                     return True
         return False
+
+    def handle_status_read_failure(album_id):
+        """
+        Called when slskd_download_status couldn't read every file's status for
+        the album. Two cases:
+          - At least one file is flagged status_missing (slskd 404'd it): the
+            transfer vanished from slskd and the album can never complete. Count
+            it; once it persists for vanished_transfer_polls consecutive cycles,
+            fail the album (cancel any survivors, drop it, record the failure) so
+            it returns to the wanted list and is re-searched next run. Without
+            this an album whose transfers disappeared would be skipped every cycle
+            and carried in grab_list.json forever, never re-downloaded.
+          - No file is missing (purely transient read failure, e.g. slskd briefly
+            unreachable): reset the counter and defer the album to the next run, so
+            a momentary blip never fails it.
+        Returns True while the album is still pending in its vanished-transfer
+        grace window — the monitor loop must keep cycling so the grace can elapse
+        and the album be failed within this run (a missing transfer otherwise
+        leaves nothing "downloading", and the loop would exit before the grace
+        counter ever reached the threshold). Returns False once the album is
+        failed/deleted, or for a transient failure (deferred like any other
+        unreadable album).
+        """
+        files = grab_list[album_id]["files"]
+        if not any(f.get("status_missing") for f in files):
+            grab_list[album_id].pop("vanished_polls", None)
+            return False
+        grab_list[album_id]["vanished_polls"] = grab_list[album_id].get("vanished_polls", 0) + 1
+        if grab_list[album_id]["vanished_polls"] >= soularr.vanished_transfer_polls:
+            delete_album("Transfers vanished from slskd for")
+            return False
+        logger.warning(
+            f"Transfer(s) missing from slskd "
+            f"{grab_list[album_id]['vanished_polls']}/{soularr.vanished_transfer_polls} "
+            f"for: {grab_list[album_id]['title']} - {grab_list[album_id]['artist']} — "
+            f"will fail the album if they don't reappear."
+        )
+        return True
 
     def handle_rejected(file, problems):
         """
@@ -240,7 +274,17 @@ def monitor_downloads(grab_list, failed_grab):
         any_downloading = False
         for album_id in list(grab_list.keys()):
             if not soularr.slskd_download_status(grab_list[album_id]["files"]):
+                # Couldn't read every file's status. Either the transfers vanished
+                # from slskd (404 — fail the album after a grace period) or it's a
+                # transient read failure (defer this cycle). Don't fall through to
+                # classification. While an album sits in its vanished-transfer
+                # grace window, keep the loop alive so the grace can elapse and the
+                # album be failed this run rather than carried to the next.
+                if handle_status_read_failure(album_id):
+                    any_downloading = True
                 continue
+            # All statuses read cleanly — clear any pending vanished-transfer grace.
+            grab_list[album_id].pop("vanished_polls", None)
             album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
             state = soularr.classify_album_state(grab_list[album_id])
             if state == "not_started":
@@ -258,11 +302,9 @@ def monitor_downloads(grab_list, failed_grab):
                 for file in problems:
                     logger.debug(f"Checking {file['filename']}")
                     match file["status"]["state"]:
-                        case ("Completed, Cancelled" | "Completed, Aborted"):
-                            if handle_cancelled_or_aborted(file, problems):
-                                break
-                        case ("Completed, TimedOut" | "Completed, Errored"):
-                            if handle_timed_out_or_errored(file, problems):
+                        case ("Completed, Cancelled" | "Completed, Aborted"
+                              | "Completed, TimedOut" | "Completed, Errored"):
+                            if handle_failed_file(file, problems):
                                 break
                         case "Completed, Rejected":
                             if handle_rejected(file, problems):
