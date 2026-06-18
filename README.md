@@ -540,7 +540,14 @@ These files are written to the `--var-dir` directory (default: working directory
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` and `rejection_decay_hours`. Accumulates across runs; entries age out of the decay window. |
 | `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours` so a once-denylisted album is retried again. |
 | `download_blocklist.json` | Temporary album+peer blocks from failed downloads, written when `enable_download_blocklist = true`. A blocked peer is skipped for that album until the block ages out after `download_block_decay_hours`; the album itself stays wanted and is retried from other peers. |
-| `download_blocklist.json` | Temporary album+peer blocks from failed downloads, written when `enable_download_blocklist = true`. A blocked peer is skipped for that album until the block ages out after `download_block_decay_hours`; the album itself stays wanted and is retried from other peers. |
 | `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
 | `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
 | `.soularr.lock` | Lock file preventing concurrent runs. Stores the owning PID; a lock left behind by a crashed or killed process is detected as stale and replaced automatically. Not used in Docker. |
+
+## Troubleshooting
+
+### An album keeps being re-searched and re-downloaded every run
+
+The download blocklist blocks a failing peer per album, but the album-level give-up backstop (`max_download_failures`) only triggers once downloads have failed from that many *distinct* peers. If an album has only one seeder and that peer keeps failing, the distinct-peer threshold is never reached, so the album is re-searched and re-attempted every cron cycle until the block ages out after `download_block_decay_hours` (default 30 days). This is intentional — it is wasted work rather than data loss, and giving up after a single transient peer failure would be worse. To stop the retries sooner, lower `download_block_decay_hours`, or set `enable_download_blocklist = false` to fall back to the legacy search-denylist behaviour.
+
+If you set `download_block_decay_hours = 0` (never expire), `download_blocklist.json` will grow with every distinct album+peer failure and is never pruned by success, so keep decay enabled unless you have a reason not to.

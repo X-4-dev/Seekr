@@ -233,7 +233,7 @@ def monitor_downloads(grab_list, failed_grab):
         if grab_list[album_id]["vanished_polls"] >= soularr.vanished_transfer_polls:
             delete_album(
                 "Transfers vanished from slskd for",
-                block_users=[f["username"] for f in files if f.get("status_missing")],
+                block_users=[f.get("username") for f in files if f.get("status_missing")],
             )
             return False
         logger.warning(
@@ -321,7 +321,7 @@ def monitor_downloads(grab_list, failed_grab):
                 delete_album(
                     "Stalled (no transfer progress) for",
                     block_users=[
-                        f["username"] for f in grab_list[album_id]["files"]
+                        f.get("username") for f in grab_list[album_id]["files"]
                         if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
                     ],
                 )
