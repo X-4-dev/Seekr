@@ -20,17 +20,17 @@ def grab_most_wanted(albums, in_flight=None):
     Monitor download, perform retries and/or requeues.
     When all completed, files are staged in slskd_download_dir for an external
     importer (e.g. beets) to pick up.
-    Successful albums are deleted from discogsr's wanted list at staging time.
+    Successful albums are deleted from Seekr's wanted list at staging time.
     Search failures are accounted for and removed immediately (see
     handle_search_failure) so a mid-cycle restart won't re-search them. Download
     failures are treated as a per-peer problem: with enable_download_blocklist on
     (the default) each failed transfer temporarily blocks just that album+peer
     pair (recorded during monitoring) and the album stays wanted to be retried
     from another peer next run — it is not counted toward the search denylist, and
-    is removed from discogsr only once it has failed downloads from
+    is removed from Seekr only once it has failed downloads from
     max_download_failures distinct peers (the album-level give-up backstop). With
     the blocklist off, the legacy behaviour
-    applies: download failures are deleted from discogsr here when
+    applies: download failures are deleted from Seekr here when
     remove_wanted_on_failure is set AND (denylist disabled OR the album has hit
     max_search_failures).
 
@@ -69,7 +69,7 @@ def grab_most_wanted(albums, in_flight=None):
         soularr.update_denylist_from_results(denylist_failures, grab_list)
     # When the download blocklist is on, a download failure blocks only the bad
     # peer — the album stays wanted and is retried from other peers next run. It
-    # is removed from discogsr only once it crosses the album-level give-up
+    # is removed from Seekr only once it crosses the album-level give-up
     # threshold (failed downloads from max_download_failures distinct peers).
     # With the blocklist off, the legacy purge applies to every download failure.
     if soularr.remove_wanted_on_failure and len(failed_grab) > 0:
@@ -81,7 +81,7 @@ def grab_most_wanted(albums, in_flight=None):
 
 
 def collect_wanted_records():
-    """Fetch the wanted records from discogsr."""
+    """Fetch the wanted records from Seekr."""
     return soularr.get_records()
 
 

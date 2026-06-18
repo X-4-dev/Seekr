@@ -85,7 +85,7 @@ class TestLoadSettings:
             "url_base": "/", "delete_searches": "False",
             "stalled_speed_threshold": "200", "stalled_speed_polls": "5",
         }
-        cfg["Discogsr"] = {"host_url": "http://discogsr"}
+        cfg["Seekr"] = {"host_url": "http://seekr"}
         cfg["Search Settings"] = {
             "ignored_users": "alice,bob,",
             "max_user_rejections": "5",

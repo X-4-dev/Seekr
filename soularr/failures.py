@@ -1,6 +1,6 @@
 """
 Failure accounting: the failure list file, search-failure handling, removing
-failed albums from discogsr, and the run summary/denylist reconciliation.
+failed albums from Seekr, and the run summary/denylist reconciliation.
 """
 import logging
 
@@ -29,7 +29,7 @@ def handle_search_failure(album):
     already given up on this run won't be fetched and re-searched again.
 
     Increments the album's denylist failure count immediately and removes it from
-    discogsr's wanted list right away — but only once it has reached
+    Seekr's wanted list right away — but only once it has reached
     max_search_failures (or whenever the denylist is disabled), so a single
     transient failure still won't permanently drop an album when the denylist is
     on. Thread-safe; safe to call from parallel search workers.
@@ -44,7 +44,7 @@ def handle_search_failure(album):
                 should_delete = soularr.is_search_denylisted(denylist, album["id"], soularr.max_search_failures)
             else:
                 logger.info(
-                    f"Search failed for album {album['id']}; left in discogsr wanted list "
+                    f"Search failed for album {album['id']}; left in Seekr wanted list "
                     f"(remove_wanted_on_failure is off)"
                 )
         if should_delete and soularr.delete_from_wanted(album["id"]):
@@ -54,7 +54,7 @@ def handle_search_failure(album):
 
 def purge_failed_from_wanted(all_failed):
     """
-    Deletes failed albums from discogsr's wanted list. If the denylist is
+    Deletes failed albums from Seekr's wanted list. If the denylist is
     enabled, only deletes albums that have now hit max_search_failures —
     a single transient failure won't permanently drop an album.
     Writes a record of every DELETE'd album to failure_list.txt.
@@ -68,7 +68,7 @@ def purge_failed_from_wanted(all_failed):
         if len(to_delete) < len(all_failed):
             logger.info(
                 f"{len(all_failed) - len(to_delete)} failure(s) below max_search_failures "
-                f"threshold — leaving in discogsr wanted list for retry"
+                f"threshold — leaving in Seekr wanted list for retry"
             )
     else:
         to_delete = all_failed
@@ -84,7 +84,7 @@ def purge_failed_from_wanted(all_failed):
         with open(soularr.failure_file_path, "a") as f:
             for album in deleted:
                 f.write(f"{album['artistName']} - {album['title']}\n")
-        logger.info(f"Removed {len(deleted)} failed album(s) from discogsr wanted list; record written to {soularr.failure_file_path}")
+        logger.info(f"Removed {len(deleted)} failed album(s) from Seekr wanted list; record written to {soularr.failure_file_path}")
 
 
 def log_grab_summary(grab_list, failed_grab):
@@ -122,7 +122,7 @@ def log_failures(failed_search, failed_grab):
 def purge_exhausted_download_albums(failed_grab):
     """
     Album-level give-up backstop for the per-peer download blocklist. Removes from
-    discogsr's wanted list any album that has now failed downloads from at least
+    Seekr's wanted list any album that has now failed downloads from at least
     max_download_failures distinct peers (within the decay window — the count
     comes from the persisted blocklist, whose expired entries are pruned on load).
     Albums below the threshold stay wanted and are retried from other peers next
@@ -152,7 +152,7 @@ def purge_exhausted_download_albums(failed_grab):
                 f.write(f"{album['artistName']} - {album['title']}\n")
         logger.info(
             f"Gave up on {len(deleted)} album(s) after failed downloads from "
-            f">= {threshold} distinct peer(s); removed from discogsr wanted list. "
+            f">= {threshold} distinct peer(s); removed from Seekr wanted list. "
             f"Record written to {soularr.failure_file_path}"
         )
 

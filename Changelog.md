@@ -346,11 +346,11 @@ Supporting thread-safety work:
 
 ---
 
-### Behaviour: Failed searches removed from discogsr immediately
+### Behaviour: Failed searches removed from Seekr immediately
 
-**Original:** Albums that failed to find a search match were collected into `failed_search` and only acted on at the very end of `grab_most_wanted` — after the entire search phase *and* the full download-monitoring phase had finished. If Soularr was stopped or restarted before that point (a long monitoring phase, a crash, a container restart), the unfindable albums were still in discogsr's wanted list and got fetched and re-searched from scratch on the next run.
+**Original:** Albums that failed to find a search match were collected into `failed_search` and only acted on at the very end of `grab_most_wanted` — after the entire search phase *and* the full download-monitoring phase had finished. If Soularr was stopped or restarted before that point (a long monitoring phase, a crash, a container restart), the unfindable albums were still in Seekr's wanted list and got fetched and re-searched from scratch on the next run.
 
-**Changed:** Search failures are now accounted for the instant they occur, inside `search_and_queue` (both the sequential and parallel paths), via the new `handle_search_failure`. It increments the album's denylist failure count and removes it from discogsr's wanted list right away — but only once it has reached `max_search_failures` (or whenever `enable_search_denylist` is off), so the retry semantics are unchanged; a single transient failure still won't permanently drop an album. With the denylist on but `remove_wanted_on_failure` off, the failure is still counted and the album is left in the wanted list. The work is guarded by a new `search_failure_lock` so concurrent search workers can't corrupt the denylist JSON or interleave failure-list writes.
+**Changed:** Search failures are now accounted for the instant they occur, inside `search_and_queue` (both the sequential and parallel paths), via the new `handle_search_failure`. It increments the album's denylist failure count and removes it from Seekr's wanted list right away — but only once it has reached `max_search_failures` (or whenever `enable_search_denylist` is off), so the retry semantics are unchanged; a single transient failure still won't permanently drop an album. With the denylist on but `remove_wanted_on_failure` off, the failure is still counted and the album is left in the wanted list. The work is guarded by a new `search_failure_lock` so concurrent search workers can't corrupt the denylist JSON or interleave failure-list writes.
 
 The end-of-run handling in `grab_most_wanted` now processes only download failures (`failed_grab`) through `update_denylist_from_results` / `purge_failed_from_wanted`, since search failures have already been handled — avoiding a double increment. `grab_list` successes are still cleared from the denylist as before.
 
@@ -378,7 +378,7 @@ The end-of-run handling in `grab_most_wanted` now processes only download failur
 
 ### Bug: In-flight albums re-downloaded, producing duplicates
 
-**Problem:** Deferred (`not_started`) albums were persisted to `grab_list.json`, but `resume_in_progress_downloads` ran `monitor_downloads` (which re-persists deferrals) and then *unconditionally* deleted `grab_list.json` — erasing the just-saved deferrals. The album was still queued inside slskd and still on the discogsr wanted list, and the new search cycle's `filter_list` did not exclude in-flight albums, so it re-searched and re-enqueued them. A second copy of the same album downloaded (often from a different peer/folder), piling duplicate tracks into the album folder.
+**Problem:** Deferred (`not_started`) albums were persisted to `grab_list.json`, but `resume_in_progress_downloads` ran `monitor_downloads` (which re-persists deferrals) and then *unconditionally* deleted `grab_list.json` — erasing the just-saved deferrals. The album was still queued inside slskd and still on the Seekr wanted list, and the new search cycle's `filter_list` did not exclude in-flight albums, so it re-searched and re-enqueued them. A second copy of the same album downloaded (often from a different peer/folder), piling duplicate tracks into the album folder.
 
 **Fix:** The separate resume pass is removed. `main()` loads the persisted grab list once as the *in-flight* set and threads it through `run_grab_cycle`. In-flight album IDs are excluded from `filter_list` (so they're never re-searched/re-enqueued), and the in-flight entries are merged back into the grab list (`grab_list.update`) for `monitor_downloads` to drive to completion in the **same** pass as the new downloads. The unconditional `os.remove(grab_list.json)` is gone; the file is the single source of truth for in-flight work and is rewritten as albums complete. When every wanted record is already in flight, the run still monitors them instead of exiting.
 
@@ -401,7 +401,7 @@ The end-of-run handling in `grab_most_wanted` now processes only download failur
 **Changed:** Download failures are now tracked per (album, peer) pair in a new `download_blocklist.json`, decoupled from the search denylist:
 - On the first failed transfer, that specific peer is blocked for that specific album (block-on-first-failure) and the block is persisted immediately. Only the failing peer is blocked — a peer that delivered its part of a multi-disc album is not.
 - During enqueue candidate selection (`try_enqueue` / `try_multi_enqueue`), peers blocked for the album are skipped, so the next run retries the album from a *different* peer.
-- The album itself stays wanted: download failures no longer increment the search denylist and no longer remove the album from discogsr. Successful grabs still clear any prior search-failure denylist entry.
+- The album itself stays wanted: download failures no longer increment the search denylist and no longer remove the album from Seekr. Successful grabs still clear any prior search-failure denylist entry.
 - Blocks age out after `download_block_decay_hours` (same decay mechanism as the search denylist), so a peer that had a transient problem becomes eligible for that album again later.
 - Gated by `enable_download_blocklist` (default on). With it off, the legacy behaviour is preserved exactly (download failures feed the denylist / wanted removal).
 
@@ -459,7 +459,7 @@ The file is divided into labelled sections: Matching & Filtering, Release Select
 
 **Problem:** the program had grown to a single ~2,900-line `soularr.py`, which was hard to navigate, review, and extend.
 
-**Changed:** `soularr.py` is now the `soularr/` package, with each former section in its own module — `slskd_client`, `utils`, `matching`, `slskd_ops`, `search`, `importer`, `monitor`, `failures`, `discogsr`, `persistence`, `config_loader`, and `cli` — plus `__init__.py` (the shared namespace holding all configuration/runtime-state globals and the `slskd` proxy, re-exporting every submodule) and `__main__.py` (the `python -m soularr` entry point).
+**Changed:** `soularr.py` is now the `soularr/` package, with each former section in its own module — `slskd_client`, `utils`, `matching`, `slskd_ops`, `search`, `importer`, `monitor`, `failures`, `seekr`, `persistence`, `config_loader`, and `cli` — plus `__init__.py` (the shared namespace holding all configuration/runtime-state globals and the `slskd` proxy, re-exporting every submodule) and `__main__.py` (the `python -m soularr` entry point).
 
 The split is purely organisational — no behaviour, config key, or CLI flag changed. All shared state and cross-module calls resolve through the single `soularr` namespace (`soularr.<name>`), so the existing test suite (324 tests) passes unchanged.
 

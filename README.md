@@ -360,7 +360,7 @@ The single ~2,900-line `soularr.py` is now the `soularr/` package, with each for
 | `importer.py` | Staging completed albums and writing audio tags |
 | `monitor.py` | Download-state classification and the monitoring loop |
 | `failures.py` | Failure list, search-failure handling, denylist reconciliation |
-| `discogsr.py` | Fetching and removing discogsr wanted records |
+| `seekr.py` | Fetching and removing Seekr wanted records |
 | `persistence.py` | Search denylist, download blocklist, rejected users, rejections, folder cache, grab list |
 | `config_loader.py` | Argument parsing and `config.ini` loading into the globals |
 | `cli.py` | Per-cycle orchestration, resume logic, and `main()` |

@@ -38,7 +38,7 @@ logger = logging.getLogger("soularr")
 slskd_api_key = None
 slskd_download_dir = None
 slskd_host_url = None
-discogsr_host_url = None
+seekr_host_url = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
@@ -119,7 +119,7 @@ download_blocklist = {}
 folder_cache_lock = threading.Lock()
 enqueue_lock = threading.Lock()
 # Guards the immediate search-failure handling (denylist read/increment/save,
-# failure_list.txt append, and the discogsr wanted DELETE) so concurrent search
+# failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
 search_failure_lock = threading.Lock()
 # Paces slskd search-creation calls. slskd (or a proxy in front of it)
@@ -145,7 +145,7 @@ slskd_version_supported = None
 from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
-from soularr.discogsr import *  # noqa: E402,F401,F403
+from soularr.seekr import *  # noqa: E402,F401,F403
 from soularr.matching import *  # noqa: E402,F401,F403
 from soularr.slskd_ops import *  # noqa: E402,F401,F403
 from soularr.importer import *  # noqa: E402,F401,F403

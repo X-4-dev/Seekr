@@ -554,7 +554,7 @@ def find_download(album, grab_list, results=None):
                 "filetype": allowed_filetype,
                 "title": album["title"],
                 "artist": album["artistName"],
-                # releaseDate may be absent or null for some Discogsr records;
+                # releaseDate may be absent or null for some Seekr records;
                 # fall back to an empty year rather than crashing the whole run.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),

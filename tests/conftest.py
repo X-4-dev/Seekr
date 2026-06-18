@@ -5,7 +5,7 @@ soularr.py is a flat module that keeps most of its configuration in module-level
 globals which its functions read directly. To test those functions in isolation
 we (a) import the module once, (b) reset every mutable global to a known default
 before each test, and (c) patch out the network client and time.sleep so nothing
-ever touches a real slskd/discogsr instance or actually waits.
+ever touches a real slskd/Seekr instance or actually waits.
 """
 import sys
 import os
@@ -24,7 +24,7 @@ _DEFAULT_GLOBALS = {
     "slskd_api_key": "test-key",
     "slskd_download_dir": "/downloads",
     "slskd_host_url": "http://slskd:5030",
-    "discogsr_host_url": "http://discogsr:8001",
+    "seekr_host_url": "http://seekr:8001",
     "delete_searches": True,
     "stalled_speed_threshold": 100,
     "stalled_speed_polls": 12,

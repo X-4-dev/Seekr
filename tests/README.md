@@ -1,7 +1,7 @@
 # Soularr test suite
 
 Unit tests for the `soularr` package. The suite is fully self-contained: no real
-slskd or discogsr instance is contacted, no real downloads happen, and
+slskd or Seekr instance is contacted, no real downloads happen, and
 `time.sleep` is stubbed so polling loops run instantly.
 
 ## Running
@@ -42,7 +42,7 @@ referencing them as `soularr.<name>`. The tests take advantage of that:
 | `test_import.py` | file move, tagging and staging (`process_completed_album` & helpers) |
 | `test_monitoring.py` | `classify_album_state`, `monitor_downloads` (completion, stall, retry, reject) |
 | `test_failures.py` | failure accounting, denylist updates, summary logging, `grab_most_wanted` |
-| `test_discogsr.py` | `delete_from_wanted`, `get_records` |
+| `test_seekr.py` | `delete_from_wanted`, `get_records` |
 | `test_utils.py` | docker detection, version checks, logging, the slskd proxy, env interpolation |
 | `test_startup.py` | arg parsing, config/settings loading, init, resume, `main` |
 | `test_edge_cases.py` | scattered error-handling branches |

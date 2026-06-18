@@ -26,7 +26,7 @@ class EnvInterpolation(configparser.ExtendedInterpolation):
 def parse_args():
     """Parse and return command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="""Soularr reads all of your "wanted" albums from discogsr and downloads them using Slskd"""
+        description="""Soularr reads all of your "wanted" albums from Seekr and downloads them using Slskd"""
     )
     default_data_directory = os.getcwd()
     if soularr.is_docker():
@@ -103,7 +103,7 @@ def load_settings(cfg):
     soularr.slskd_api_key = cfg["Slskd"]["api_key"]
     soularr.slskd_download_dir = cfg["Slskd"]["download_dir"]
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
-    soularr.discogsr_host_url = cfg["Discogsr"]["host_url"]
+    soularr.seekr_host_url = cfg["Seekr"]["host_url"]
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.
@@ -138,7 +138,7 @@ def load_settings(cfg):
     soularr.extensions_whitelist = [e.strip() for e in cfg.get("Download Settings", "extensions_whitelist", fallback="txt,jpg").split(",") if e.strip()]
     soularr.minimum_match_ratio = cfg.getfloat("Search Settings", "minimum_filename_match_ratio", fallback=0.5)
     # Cap on how many wanted records we'll process per run (0 = unlimited).
-    # Discogsr returns the full list in one response, so this just caps locally.
+    # Seekr returns the full list in one response, so this just caps locally.
     soularr.max_albums_per_run = cfg.getint("Search Settings", "max_albums_per_run", fallback=0)
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
