@@ -26,9 +26,32 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     """
     Moves all album files into the staging import folder.
     Returns (rm_dirs, success). On failure, rolls back all moved files and cleans up.
+
+    Completeness is enforced: every tracked file must end up in the staging folder.
+    A missing source file, a move error, or any expected file not present after the
+    moves rolls the whole album back and fails it (so it returns to the wanted list
+    and is re-searched) rather than staging the album truncated. The album was only
+    handed here after every file reached "Completed, Succeeded", so a file missing
+    now is an anomaly, not the normal case.
     """
     rm_dirs = []
     moved_files_history = []
+
+    def _rollback():
+        # Undo every move performed so far, drop the (now-empty) staging folder,
+        # and record the album as failed. Shared by all failure exits below so a
+        # partially-staged album never lingers half-moved.
+        for src, dst in reversed(moved_files_history):
+            try:
+                shutil.move(dst, src)
+            except Exception:
+                logger.exception(f"Critical failure during rollback: could not move {dst} back to {src}")
+        try:
+            os.rmdir(import_folder_fullpath)
+        except OSError:
+            logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
+        failed_grab.append(soularr._failed_entry_from_album_data(album_data))
+
     for file in album_data["files"]:
         file_folder = file["file_dir"].split("\\")[-1]
         filename = file["filename"].split("\\")[-1]
@@ -44,26 +67,34 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
             shutil.move(src_file, dst_file)
             moved_files_history.append((src_file, dst_file))
         except FileNotFoundError:
-            # Source file is missing — most likely already moved by an external
-            # tool (e.g. beets). Log a clean warning and skip this file so the
-            # rest of the album can still be imported normally.
-            logger.warning(
-                f"Source file not found, skipping (may have been imported externally): {src_file}"
+            # Source file is missing even though the album was reported complete.
+            # Staging would produce a truncated album, so roll back and fail it for
+            # re-search rather than importing it short.
+            logger.error(
+                f"Source file missing at import, cannot stage complete album: {src_file}. "
+                f"Rolling back and failing album for re-search."
             )
-            continue
+            _rollback()
+            return rm_dirs, False
         except Exception:
             logger.exception(f"Failed to move: {file['filename']} to staging folder. Rolling back...")
-            for src, dst in reversed(moved_files_history):
-                try:
-                    shutil.move(dst, src)
-                except Exception:
-                    logger.exception(f"Critical failure during rollback: could not move {dst} back to {src}")
-            try:
-                os.rmdir(import_folder_fullpath)
-            except OSError:
-                logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
-            failed_grab.append(soularr._failed_entry_from_album_data(album_data))
+            _rollback()
             return rm_dirs, False
+    # Completeness check: every tracked file must now be present in the staging
+    # folder. Guards against a file vanishing between its move and this point (e.g.
+    # an external tool sweeping the folder) or otherwise not landing where expected,
+    # so an album is never staged for import with files missing.
+    missing = [file["import_path"] for file in album_data["files"]
+               if not os.path.isfile(file["import_path"])]
+    if missing:
+        logger.error(
+            f"Completeness check failed for {album_data['artist']} - {album_data['title']}: "
+            f"{len(missing)} of {len(album_data['files'])} expected file(s) missing from "
+            f"staging folder ({', '.join(os.path.basename(m) for m in missing)}). "
+            f"Rolling back and failing album for re-search."
+        )
+        _rollback()
+        return rm_dirs, False
     return rm_dirs, True
 
 

@@ -62,7 +62,7 @@ class TestMoveFiles:
         assert ok is True
         assert (import_folder / "Disk 2 - song.flac").exists()
 
-    def test_missing_source_skipped(self, s, tmp_path):
+    def test_missing_source_fails_album(self, s, tmp_path):
         s.slskd_download_dir = str(tmp_path)
         import_folder = tmp_path / "import"
         import_folder.mkdir()
@@ -70,9 +70,59 @@ class TestMoveFiles:
             "file_dir": "remote\\SrcFolder",
             "filename": "remote\\SrcFolder\\gone.flac",
         }]
-        # Source file never created -> FileNotFoundError handled, still ok.
-        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), [])
-        assert ok is True
+        # Source file never created -> completeness enforced: album fails and is
+        # recorded for re-search rather than staged truncated.
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+        # Staging folder is cleaned up on failure.
+        assert not import_folder.exists()
+
+    def test_missing_one_of_several_fails_and_rolls_back(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "a.flac").write_text("a")
+        # b.flac never created -> album is incomplete.
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\a.flac"},
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\b.flac"},
+        ]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+        # The file that did move is rolled back to its source.
+        assert (src_dir / "a.flac").exists()
+        assert not import_folder.exists()
+
+    def test_completeness_check_after_vanished_move(self, s, tmp_path, monkeypatch):
+        # All moves "succeed" but a file disappears from the staging folder before
+        # the completeness check (e.g. an external sweep) -> album fails.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "remote\\SrcFolder",
+            "filename": "remote\\SrcFolder\\song.flac",
+        }]
+        real_move = s.shutil.move
+
+        def move_then_vanish(src, dst):
+            real_move(src, dst)
+            os.remove(dst)  # simulate the staged file vanishing
+
+        monkeypatch.setattr(s.shutil, "move", move_then_vanish)
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
 
     def test_move_failure_rolls_back(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)
