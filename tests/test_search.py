@@ -662,6 +662,39 @@ class TestFindDownload:
         assert grab[1]["track_count"] == 1
         assert grab[1]["match_ratio"] is None
 
+    def _album_outcomes(self, s):
+        import sqlite3
+        conn = sqlite3.connect(s.stats_db_path)
+        try:
+            return [r[0] for r in conn.execute("SELECT outcome FROM albums")]
+        finally:
+            conn.close()
+
+    def test_no_match_recorded_once_by_default(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"]}}}
+        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        s.stats_recorder = s.create_stats_recorder(s.stats_db_path)
+        s.stats_start_run()
+        assert s.find_download(self._album(), {}) is False
+        s.stats_finish_run()
+        s.stats_close()
+        assert self._album_outcomes(s) == ["no_match"]
+
+    def test_no_match_suppressed_on_broad_pass(self, s, monkeypatch):
+        # The per-artist broad pass passes record_outcome=False: a broad miss must
+        # not emit a no_match row (the per-album fallback records the real outcome),
+        # otherwise the album is double-counted.
+        s.allowed_filetypes = ["flac"]
+        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        s.stats_recorder = s.create_stats_recorder(s.stats_db_path)
+        s.stats_start_run()
+        shared_results = {"u": {"flac": ["d"]}}
+        assert s.find_download(self._album(), {}, shared_results, record_outcome=False) is False
+        s.stats_finish_run()
+        s.stats_close()
+        assert self._album_outcomes(s) == []
+
     def test_falls_back_to_multi_for_multi_disk(self, s, monkeypatch):
         s.allowed_filetypes = ["flac"]
         s.search_cache = {1: {"u": {"flac": ["d"]}}}
@@ -784,7 +817,7 @@ class TestSearchAndQueuePerArtist:
                             lambda name: artist_calls.append(name) or {"u": {"flac": ["d"]}})
         # Every album matches against the shared broad result set.
         monkeypatch.setattr(s, "find_download",
-                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+                            lambda a, grab, results=None, record_outcome=True: grab.update({a["id"]: {"x": 1}}) or True)
         per_album = []
         monkeypatch.setattr(s, "search_for_album", lambda a: per_album.append(a["id"]) or True)
         albums = [self._album(1), self._album(2), self._album(3)]
@@ -800,7 +833,7 @@ class TestSearchAndQueuePerArtist:
         monkeypatch.setattr(s, "search_for_artist", lambda name: artist_calls.append(name) or None)
         monkeypatch.setattr(s, "search_for_album", lambda a: True)
         monkeypatch.setattr(s, "find_download",
-                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+                            lambda a, grab, results=None, record_outcome=True: grab.update({a["id"]: {"x": 1}}) or True)
         # Only 2 albums for artist B -> below the default min of 3.
         albums = [self._album(1, "B"), self._album(2, "B")]
         grab, fs, fg = s.search_and_queue(albums)
@@ -812,7 +845,7 @@ class TestSearchAndQueuePerArtist:
         shared = {"u": {"flac": ["d"]}}
         monkeypatch.setattr(s, "search_for_artist", lambda name: shared)
         # Album 1 matches in the broad set; 2 and 3 miss the broad set.
-        def fake_find(a, grab, results=None):
+        def fake_find(a, grab, results=None, record_outcome=True):
             if results is shared and a["id"] == 1:
                 grab[a["id"]] = {"x": 1}
                 return True
@@ -834,7 +867,7 @@ class TestSearchAndQueuePerArtist:
         shared = {"u": {"flac": ["d"]}}
         monkeypatch.setattr(s, "search_for_artist", lambda name: shared)
 
-        def fake_find(a, grab, results=None):
+        def fake_find(a, grab, results=None, record_outcome=True):
             if a["id"] in (1, 2, 3) and results is shared:
                 grab[a["id"]] = {"x": 1}
                 return True
@@ -861,7 +894,7 @@ class TestSearchAndQueuePerArtist:
         monkeypatch.setattr(s, "search_for_artist", lambda name: None)
         monkeypatch.setattr(s, "search_for_album", lambda a: True)
         monkeypatch.setattr(s, "find_download",
-                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+                            lambda a, grab, results=None, record_outcome=True: grab.update({a["id"]: {"x": 1}}) or True)
         with caplog.at_level("INFO"):
             s.search_and_queue([self._album(1, "B"), self._album(2, "B")])
         assert "Per-artist capture" not in caplog.text
@@ -877,7 +910,7 @@ class TestSearchAndQueuePerArtist:
         monkeypatch.setattr(s, "search_for_album",
                             lambda a: per_album.append(a["id"]) or True)
         monkeypatch.setattr(s, "find_download",
-                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+                            lambda a, grab, results=None, record_outcome=True: grab.update({a["id"]: {"x": 1}}) or True)
         albums = [self._album(1), self._album(2), self._album(3)]
         # Must not raise; all albums fall back to per-album.
         grab, fs, fg = s.search_and_queue(albums)
@@ -889,7 +922,7 @@ class TestSearchAndQueuePerArtist:
         shared = {"u": {"flac": ["d"]}}
         monkeypatch.setattr(s, "search_for_artist",
                             lambda name: shared if name == "A" else None)
-        def fake_find(a, grab, results=None):
+        def fake_find(a, grab, results=None, record_outcome=True):
             # Broad hit only for album 1 of artist A.
             if results is shared and a["id"] == 1:
                 grab[a["id"]] = {"x": 1}
@@ -902,7 +935,7 @@ class TestSearchAndQueuePerArtist:
             grab[a["id"]] = {"x": 1}
             return True
         # find_download is shared; distinguish broad vs per-album by `results`.
-        def find_router(a, grab, results=None):
+        def find_router(a, grab, results=None, record_outcome=True):
             if results is None:
                 return fallback_find(a, grab)
             return fake_find(a, grab, results)
@@ -947,7 +980,7 @@ class TestSearchAndQueuePerArtist:
         monkeypatch.setattr(s, "search_for_artist", fake_search_for_artist)
         monkeypatch.setattr(s, "search_for_album", lambda a: True)
         monkeypatch.setattr(s, "find_download",
-                            lambda a, grab, results=None: grab.update({a["id"]: {"x": 1}}) or True)
+                            lambda a, grab, results=None, record_outcome=True: grab.update({a["id"]: {"x": 1}}) or True)
         monkeypatch.setattr(s, "handle_search_failure", lambda a: None)
         # Four broad-eligible artists, each with 2 albums.
         albums = []

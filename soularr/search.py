@@ -542,7 +542,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         return False, None
 
 
-def find_download(album, grab_list, results=None):
+def find_download(album, grab_list, results=None, record_outcome=True):
     """
     Main loop over search results and user directories. Tries the single-album
     path first; falls back to the multi-disk path if the album has more than
@@ -551,6 +551,11 @@ def find_download(album, grab_list, results=None):
     `results` defaults to the album's own search_cache entry (per-album path);
     the per-artist path passes a shared result set so a broad-matched album never
     creates a search_cache entry.
+
+    record_outcome: when True (the default), a miss records the album as a
+    "no_match" statistic. The per-artist broad pass sets it False so a broad miss
+    — which only means "not in the shared set, retry per-album" — isn't recorded
+    as a failure; the subsequent per-album fallback records the real outcome once.
     """
     album_id = album["id"]
     # results passed in == per-artist broad shared set; None == this album's own
@@ -587,8 +592,11 @@ def find_download(album, grab_list, results=None):
             return True
     logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
     # Search returned responses but no candidate file satisfied any allowed
-    # quality — distinct from a search that found nothing (search_failed).
-    soularr.stats_record_wanted(album, "no_match")
+    # quality — distinct from a search that found nothing (search_failed). Skipped
+    # on the per-artist broad pass (record_outcome=False) so a broad miss that is
+    # about to be retried per-album isn't double-counted.
+    if record_outcome:
+        soularr.stats_record_wanted(album, "no_match")
     return False
 
 
@@ -697,8 +705,10 @@ def _search_and_queue_per_artist(albums, grab_list, failed_search, failed_grab):
     def _process_album(album, shared_results):
         # Matched in the broad pass — no extra per-album search. find_download
         # only reads `shared_results`, so it is safe to share across the artist's
-        # albums concurrently.
-        if shared_results is not None and soularr.find_download(album, grab_list, shared_results):
+        # albums concurrently. record_outcome=False: a broad miss is not a failure
+        # (the per-album fallback below records the real outcome), so it must not
+        # emit a spurious "no_match" stat that double-counts the album.
+        if shared_results is not None and soularr.find_download(album, grab_list, shared_results, record_outcome=False):
             _bump("broad_hit")
             return "queued"
         # Broad miss (or no broad results): fall back to the per-album search.

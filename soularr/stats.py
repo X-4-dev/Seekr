@@ -224,7 +224,7 @@ class StatsRecorder:
         with self._lock:
             try:
                 self._conn.close()
-            except sqlite3.Error:
+            except Exception:
                 pass
 
 
@@ -261,7 +261,7 @@ def stats_start_run():
         return
     try:
         rec.start_run()
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: start_run failed", exc_info=True)
 
 
@@ -271,7 +271,7 @@ def stats_set_run_fields(**fields):
         return
     try:
         rec.set_run_fields(**fields)
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: set_run_fields failed", exc_info=True)
 
 
@@ -281,7 +281,7 @@ def stats_finish_run(exit_status="ok"):
         return
     try:
         rec.finish_run(exit_status=exit_status, retention_runs=soularr.stats_retention_runs or 0)
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: finish_run failed", exc_info=True)
 
 
@@ -291,7 +291,7 @@ def stats_close():
         return
     try:
         rec.close()
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: close failed", exc_info=True)
 
 
@@ -318,7 +318,7 @@ def stats_record_wanted(album, outcome, track_count=None):
             release_type=album.get("release_type", "Album"),
             track_count=track_count if track_count is not None else _track_count(album),
         )
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: record_wanted failed", exc_info=True)
 
 
@@ -340,7 +340,7 @@ def stats_record_grab(album_data, outcome, album_id=None):
             track_count=album_data.get("track_count"),
             match_ratio=album_data.get("match_ratio"),
         )
-    except sqlite3.Error:
+    except Exception:
         logger.debug("stats: record_grab failed", exc_info=True)
 
 

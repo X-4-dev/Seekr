@@ -142,6 +142,10 @@ def process_completed_album(album_data, failed_grab):
     os.makedirs(import_folder_fullpath, exist_ok=True)
     rm_dirs, move_ok = soularr.move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     if not move_ok:
+        # Downloaded fully but couldn't be staged (missing source file / failed
+        # move). It's rolled back into failed_grab and re-searched next run, so
+        # record it as a download failure rather than leaving it absent from stats.
+        soularr.stats_record_grab(album_data, "download_failed")
         return
     soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
     soularr.write_audio_tags(album_data)

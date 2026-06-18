@@ -203,6 +203,24 @@ class TestSafety:
         s.stats_finish_run()
         s.stats_close()
 
+    def test_malformed_files_do_not_raise(self, s):
+        # A best-effort capture must swallow bad payloads (non-dict file, status
+        # as a string, huge int size) rather than crash the import worker thread.
+        _recorder(s)
+        s.stats_start_run()
+        bad = {
+            "album_id": 7, "title": "T", "artist": "A", "year": "2020",
+            "release_type": "Album", "filetype": "flac",
+            "files": [
+                {"username": "u", "size": 10 ** 40,
+                 "status": "Completed, Errored"},  # status is a str, not a dict
+            ],
+        }
+        # Must not raise.
+        s.stats_record_grab(bad, "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
     def test_retention_prunes_old_runs(self, s):
         s.stats_retention_runs = 2
         _recorder(s)
