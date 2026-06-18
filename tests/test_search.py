@@ -560,6 +560,35 @@ class TestTryMultiEnqueue:
         assert ok is True
         assert info["ratio"] == pytest.approx(0.7)
 
+    def test_match_ratio_weighted_by_track_count(self, s, monkeypatch):
+        # Disks have unequal track counts, so the album ratio must be weighted by
+        # tracks, not a flat mean: a short bonus disc shouldn't swing it equally.
+        album = {
+            "id": 1, "title": "Album", "artistName": "Artist",
+            "media": [
+                {"mediumNumber": 1, "tracks": [{"title": "a"}, {"title": "b"}]},  # 2 trk
+                {"mediumNumber": 2, "tracks": [{"title": "c"}]},                  # 1 trk
+            ],
+        }
+        directory = {"files": [{"filename": "song.flac"}]}
+        ratios = iter([0.9, 0.6])  # disk1 (2 trk) -> 0.9, disk2 (1 trk) -> 0.6
+
+        def fake_check(*a, match_out=None, **k):
+            if match_out is not None:
+                match_out["ratio"] = next(ratios)
+            return True, directory, "d"
+
+        monkeypatch.setattr(s, "check_for_match", fake_check)
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        info = {}
+        ok, _ = s.try_multi_enqueue(album, results, "flac", match_info=info)
+        assert ok is True
+        # (0.9*2 + 0.6*1) / 3 = 0.8, not the flat-mean 0.75.
+        assert info["ratio"] == pytest.approx(0.8)
+
     def test_disk_without_candidate_fails(self, s, monkeypatch):
         # No candidate for any disk.
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (False, {}, ""))

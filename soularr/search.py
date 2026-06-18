@@ -447,8 +447,10 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
         }
         split_release.append(disk)
     total = len(split_release)
-    # Per-disk match ratios of the selected candidates, averaged into a single
-    # album-level ratio once all disks enqueue successfully.
+    # (ratio, track_count) of each selected disk's candidate, combined into a
+    # single track-count-weighted album ratio once all disks enqueue. Weighting by
+    # tracks keeps this comparable to the single-disk path's per-track mean, so a
+    # short bonus disc can't swing the album ratio as much as the main disc.
     disk_ratios = []
     # Users reserved (user_load incremented) during assignment. Released if the
     # album fails to enqueue fully so a rolled-back album doesn't inflate load.
@@ -487,7 +489,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
             reserved_users.append(username)
             if ratio is not None:
-                disk_ratios.append(ratio)
+                disk_ratios.append((ratio, len(disk["tracks"])))
         directory = soularr.download_filter(allowed_filetype, directory)
         disk["source"] = (username, directory, file_dir)
         logger.info(
@@ -533,7 +535,9 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             return False, None
     if enqueued == total:
         if match_info is not None and disk_ratios:
-            match_info["ratio"] = sum(disk_ratios) / len(disk_ratios)
+            total_weight = sum(w for _, w in disk_ratios)
+            if total_weight:
+                match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
         return True, all_downloads
     else:
         if len(all_downloads) > 0:

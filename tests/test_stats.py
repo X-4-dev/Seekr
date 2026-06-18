@@ -169,6 +169,57 @@ class TestReadApi:
         assert failures[0]["outcome"] == "search_failed"
         assert failures[0]["album_id"] == 2
 
+    def test_top_peers_counts_only_imported_transfers(self, s):
+        # A peer's "Top peers" totals must reflect delivered (imported) files only.
+        # Transfer rows are also written for failed/deferred albums, so a peer that
+        # appears in a download_failed album must not have those partial bytes/files
+        # counted here (and a deferred-then-imported album must not be double-counted).
+        peer = "shared_peer"
+        imported = {
+            "album_id": 1, "title": "Good", "artist": "A", "year": "2020",
+            "release_type": "Album", "filetype": "flac",
+            "files": [{"filename": "ok.flac", "username": peer, "size": 100,
+                       "status": {"state": "Completed, Succeeded",
+                                  "bytesTransferred": 100, "averageSpeed": 50}}],
+        }
+        failed = {
+            "album_id": 2, "title": "Bad", "artist": "A", "year": "2020",
+            "release_type": "Album", "filetype": "flac",
+            "files": [{"filename": "partial.flac", "username": peer, "size": 999,
+                       "status": {"state": "Completed, Errored",
+                                  "bytesTransferred": 50, "averageSpeed": 10}}],
+        }
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(imported, "imported")
+        s.stats_record_grab(failed, "download_failed")
+        s.stats_finish_run()
+        s.stats_close()
+
+        peers = s.stats_top_peers(s.stats_db_path)
+        assert len(peers) == 1
+        row = peers[0]
+        assert row["username"] == peer
+        # Only the imported file/bytes count; the failed album's 50 partial bytes
+        # and its file are excluded.
+        assert row["files"] == 1
+        assert row["bytes"] == 100
+
+    def test_totals_failed_counts_distinct_albums_across_runs(self, s):
+        # The same album failing in multiple runs (it returns to the wanted list
+        # and is retried) must count once in the lifetime "Failures" total, not
+        # once per attempt.
+        _recorder(s)
+        for _ in range(3):
+            s.stats_start_run()
+            s.stats_record_wanted(_wanted(99), "no_match")  # same album_id each run
+            s.stats_finish_run()
+        s.stats_close()
+
+        totals = s.stats_totals(s.stats_db_path)
+        assert totals["runs"] == 3
+        assert totals["failed"] == 1  # one distinct failed album, not 3 attempts
+
     def test_read_api_missing_db_returns_empty(self, s, tmp_path):
         missing = str(tmp_path / "nope.db")
         assert s.stats_recent_runs(missing) == []
@@ -176,6 +227,28 @@ class TestReadApi:
         assert s.stats_top_peers(missing) == []
         assert s.stats_quality_breakdown(missing) == []
         assert s.stats_recent_failures(missing) == []
+
+    def test_overview_serves_all_panels(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_wanted(_wanted(2), "search_failed")
+        s.stats_finish_run()
+        s.stats_close()
+
+        ov = s.stats_overview(s.stats_db_path)
+        assert ov["exists"] is True
+        assert ov["totals"]["imported"] == 1
+        assert ov["totals"]["failed"] == 1
+        assert len(ov["runs"]) == 1
+        assert ov["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
+        assert {p["username"] for p in ov["peers"]} == {"u1", "u2"}
+        assert len(ov["failures"]) == 1
+
+    def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
+        ov = s.stats_overview(str(tmp_path / "nope.db"))
+        assert ov == {"exists": False, "totals": {}, "runs": [],
+                      "quality": [], "peers": [], "failures": []}
 
 
 class TestSafety:

@@ -137,29 +137,36 @@ class StatsRecorder:
         with self._lock:
             if self._run_id is None:
                 return
-            cur = self._conn.execute(
-                "INSERT INTO albums (run_id, album_id, artist, title, year, "
-                "release_type, filetype, track_count, match_ratio, outcome, "
-                "file_count, bytes, peer_count, retries, recorded_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (self._run_id, album_id, artist, title, year, release_type,
-                 filetype, track_count, match_ratio, outcome, len(files),
-                 total_bytes, len(peers), retries,
-                 datetime.now().strftime(TS_FORMAT)),
-            )
-            album_row_id = cur.lastrowid
-            for f in files:
-                status = f.get("status") or {}
-                self._conn.execute(
-                    "INSERT INTO transfers (run_id, album_row_id, filename, "
-                    "file_dir, username, size, bytes_transferred, average_speed, "
-                    "state, retry, disk_no) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (self._run_id, album_row_id, f.get("filename"),
-                     f.get("file_dir"), f.get("username"), f.get("size"),
-                     status.get("bytesTransferred"), status.get("averageSpeed"),
-                     status.get("state"), f.get("retry") or 0, f.get("disk_no")),
+            try:
+                cur = self._conn.execute(
+                    "INSERT INTO albums (run_id, album_id, artist, title, year, "
+                    "release_type, filetype, track_count, match_ratio, outcome, "
+                    "file_count, bytes, peer_count, retries, recorded_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (self._run_id, album_id, artist, title, year, release_type,
+                     filetype, track_count, match_ratio, outcome, len(files),
+                     total_bytes, len(peers), retries,
+                     datetime.now().strftime(TS_FORMAT)),
                 )
-            self._conn.commit()
+                album_row_id = cur.lastrowid
+                for f in files:
+                    status = f.get("status") or {}
+                    self._conn.execute(
+                        "INSERT INTO transfers (run_id, album_row_id, filename, "
+                        "file_dir, username, size, bytes_transferred, average_speed, "
+                        "state, retry, disk_no) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (self._run_id, album_row_id, f.get("filename"),
+                         f.get("file_dir"), f.get("username"), f.get("size"),
+                         status.get("bytesTransferred"), status.get("averageSpeed"),
+                         status.get("state"), f.get("retry") or 0, f.get("disk_no")),
+                    )
+                self._conn.commit()
+            except Exception:
+                # Drop the half-written album/transfer rows so a later commit on
+                # this shared connection can't persist a partial album (album row
+                # without its transfers). Re-raise for the caller's wrapper to log.
+                self._conn.rollback()
+                raise
 
     def finish_run(self, exit_status="ok", retention_runs=0):
         with self._lock:
@@ -345,11 +352,20 @@ def stats_record_grab(album_data, outcome, album_id=None):
 
 
 # --------------------------------------------------------------------------- #
-# Read API for the WebUI statistics page. Each opens its own short-lived
-# connection so it works from a separate process, and tolerates a missing/empty
-# DB by returning empties.
+# Read API for the WebUI statistics page. Works from a separate process and
+# tolerates a missing/empty DB by returning empties. Each read accepts either a
+# DB path (opens a short-lived connection for that one query) or an already-open
+# connection, so the endpoint can serve every panel from a single connection via
+# stats_overview() instead of opening one per query.
 # --------------------------------------------------------------------------- #
-def _read_rows(path, query, params=()):
+def _read_rows(db, query, params=()):
+    if isinstance(db, sqlite3.Connection):
+        try:
+            return [dict(r) for r in db.execute(query, params)]
+        except sqlite3.Error as ex:
+            logger.warning(f"stats: read query failed: {ex}")
+            return []
+    path = db
     if not path or not os.path.exists(path):
         return []
     try:
@@ -364,47 +380,92 @@ def _read_rows(path, query, params=()):
         return []
 
 
-def stats_recent_runs(path, limit=50):
-    return _read_rows(path, "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+def stats_recent_runs(db, limit=50):
+    return _read_rows(db, "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
 
 
-def stats_totals(path):
+def stats_totals(db):
+    # imported / bytes are summed from the per-run columns: imports are terminal
+    # (an imported album leaves the wanted list, so it can't recur). "failed",
+    # though, must be a distinct-album count — a failed album returns to the wanted
+    # list and is retried every run, so SUM(per-run failure counts) would re-count
+    # the same album each cycle and balloon the lifetime figure. COUNT(DISTINCT
+    # album_id) over the failure rows reports unique albums that have failed.
     rows = _read_rows(
-        path,
-        "SELECT COUNT(*) AS runs, "
-        "COALESCE(SUM(imported_count), 0) AS imported, "
-        "COALESCE(SUM(failed_search_count + no_match_count + failed_download_count), 0) AS failed, "
-        "COALESCE(SUM(bytes_downloaded), 0) AS bytes_downloaded FROM runs",
+        db,
+        "SELECT "
+        "(SELECT COUNT(*) FROM runs) AS runs, "
+        "(SELECT COALESCE(SUM(imported_count), 0) FROM runs) AS imported, "
+        "(SELECT COUNT(DISTINCT album_id) FROM albums "
+        " WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
+        " AND album_id IS NOT NULL) AS failed, "
+        "(SELECT COALESCE(SUM(bytes_downloaded), 0) FROM runs) AS bytes_downloaded",
     )
     return rows[0] if rows else {}
 
 
-def stats_quality_breakdown(path):
+def stats_quality_breakdown(db):
     return _read_rows(
-        path,
+        db,
         "SELECT filetype, COUNT(*) AS albums, COALESCE(SUM(bytes), 0) AS bytes "
         "FROM albums WHERE outcome = 'imported' AND filetype != '' "
         "GROUP BY filetype ORDER BY albums DESC",
     )
 
 
-def stats_top_peers(path, limit=20):
+def stats_top_peers(db, limit=20):
+    # Join to albums and keep only imported-album transfers: a failed or deferred
+    # album also writes transfer rows (with partial/zero bytes), and a deferred
+    # album re-imported on a later run would otherwise have both runs' rows summed
+    # here. Restricting to outcome='imported' keeps this consistent with
+    # stats_totals/stats_quality_breakdown and counts each delivered file once.
     return _read_rows(
-        path,
-        "SELECT username, COUNT(*) AS files, "
-        "COALESCE(SUM(bytes_transferred), 0) AS bytes, "
-        "CAST(AVG(NULLIF(average_speed, 0)) AS INTEGER) AS avg_speed "
-        "FROM transfers WHERE username IS NOT NULL "
-        "GROUP BY username ORDER BY bytes DESC LIMIT ?",
+        db,
+        "SELECT t.username AS username, COUNT(*) AS files, "
+        "COALESCE(SUM(t.bytes_transferred), 0) AS bytes, "
+        "CAST(AVG(NULLIF(t.average_speed, 0)) AS INTEGER) AS avg_speed "
+        "FROM transfers t JOIN albums a ON a.id = t.album_row_id "
+        "WHERE t.username IS NOT NULL AND a.outcome = 'imported' "
+        "GROUP BY t.username ORDER BY bytes DESC LIMIT ?",
         (limit,),
     )
 
 
-def stats_recent_failures(path, limit=50):
+def stats_recent_failures(db, limit=50):
     return _read_rows(
-        path,
+        db,
         "SELECT run_id, album_id, artist, title, outcome, recorded_at FROM albums "
         "WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
         "ORDER BY id DESC LIMIT ?",
         (limit,),
     )
+
+
+def stats_overview(path, runs_limit=25, peers_limit=15, failures_limit=25):
+    """
+    Read everything the WebUI stats page needs over a single short-lived
+    connection, instead of one connect/close per panel. Returns the response
+    shape the /api/stats endpoint serves, including "exists". Tolerates a
+    missing/unopenable DB by reporting exists=False with empty sections.
+    """
+    empty = {"exists": False, "totals": {}, "runs": [],
+             "quality": [], "peers": [], "failures": []}
+    if not path or not os.path.exists(path):
+        return empty
+    try:
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+    except sqlite3.Error as ex:
+        logger.warning(f"stats: could not open DB for read: {ex}")
+        return empty
+    try:
+        return {
+            "exists": True,
+            "totals": stats_totals(conn),
+            "runs": stats_recent_runs(conn, limit=runs_limit),
+            "quality": stats_quality_breakdown(conn),
+            "peers": stats_top_peers(conn, limit=peers_limit),
+            "failures": stats_recent_failures(conn, limit=failures_limit),
+        }
+    finally:
+        conn.close()

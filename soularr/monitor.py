@@ -281,101 +281,120 @@ def monitor_downloads(grab_list, failed_grab):
         return True
 
     poll_count = 0
-    while True:
-        # Heap freed by completed imports and status polling otherwise stays
-        # resident for the rest of this (potentially hours-long) loop; trim it
-        # back to the OS every ~5 minutes of polling.
-        poll_count += 1
-        if poll_count % 60 == 0:
-            soularr.trim_memory()
-        # Whether any album classified as "downloading" this cycle and is still
-        # being tracked after its handlers ran. classify_album_state mutates the
-        # stall counter as a side effect, so it must be called exactly once per
-        # album per cycle — re-classifying for the exit check would double-count
-        # stall polls (halving the effective stall window) and could detect a
-        # stall without running the cancellation path.
-        any_downloading = False
-        for album_id in list(grab_list.keys()):
-            if not soularr.slskd_download_status(grab_list[album_id]["files"]):
-                # Couldn't read every file's status. Either the transfers vanished
-                # from slskd (404 — fail the album after a grace period) or it's a
-                # transient read failure (defer this cycle). Don't fall through to
-                # classification. While an album sits in its vanished-transfer
-                # grace window, keep the loop alive so the grace can elapse and the
-                # album be failed this run rather than carried to the next.
-                if handle_status_read_failure(album_id):
-                    any_downloading = True
-                continue
-            # All statuses read cleanly — clear any pending vanished-transfer grace.
-            grab_list[album_id].pop("vanished_polls", None)
-            album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
-            state = soularr.classify_album_state(grab_list[album_id])
-            if state == "not_started":
-                logger.debug(
-                    f"Album not yet started, deferring: "
-                    f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
-                )
-                continue
-            if state == "stalled":
-                # Block the peer(s) we were still waiting on — the ones whose
-                # transfers never finished — not any disk that already succeeded.
-                delete_album(
-                    "Stalled (no transfer progress) for",
-                    block_users=[
-                        f.get("username") for f in grab_list[album_id]["files"]
-                        if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
-                    ],
-                )
-                continue
-            # state == "downloading": handle problems or completion normally
-            if problems is not None:
-                logger.debug(f"Download problems detected for album_id: {album_id}")
-                for file in problems:
-                    logger.debug(f"Checking {file['filename']}")
-                    match file["status"]["state"]:
-                        case ("Completed, Cancelled" | "Completed, Aborted"
-                              | "Completed, TimedOut" | "Completed, Errored"):
-                            if handle_failed_file(file, problems):
-                                break
-                        case "Completed, Rejected":
-                            if handle_rejected(file, problems):
-                                break
-            else:
-                if album_done:
-                    album_data = grab_list[album_id]
-                    album_data["album_id"] = album_id
-                    logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
-                    del grab_list[album_id]
-                    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
-                    t = threading.Thread(
-                        target=threaded_import,
-                        args=(album_data,),
-                        daemon=True
+    try:
+        while True:
+            # Heap freed by completed imports and status polling otherwise stays
+            # resident for the rest of this (potentially hours-long) loop; trim it
+            # back to the OS every ~5 minutes of polling.
+            poll_count += 1
+            if poll_count % 60 == 0:
+                soularr.trim_memory()
+            # Whether any album classified as "downloading" this cycle and is still
+            # being tracked after its handlers ran. classify_album_state mutates the
+            # stall counter as a side effect, so it must be called exactly once per
+            # album per cycle — re-classifying for the exit check would double-count
+            # stall polls (halving the effective stall window) and could detect a
+            # stall without running the cancellation path.
+            any_downloading = False
+            # Albums whose status couldn't be read this cycle (transient slskd error).
+            # They survive in grab_list but their real state is unknown this cycle, so
+            # they must not be recorded as "deferred" (which means not-yet-started) if
+            # the loop happens to exit now.
+            read_failed_ids = set()
+            for album_id in list(grab_list.keys()):
+                if not soularr.slskd_download_status(grab_list[album_id]["files"]):
+                    # Couldn't read every file's status. Either the transfers vanished
+                    # from slskd (404 — fail the album after a grace period) or it's a
+                    # transient read failure (defer this cycle). Don't fall through to
+                    # classification. While an album sits in its vanished-transfer
+                    # grace window, keep the loop alive so the grace can elapse and the
+                    # album be failed this run rather than carried to the next.
+                    read_failed_ids.add(album_id)
+                    if handle_status_read_failure(album_id):
+                        any_downloading = True
+                    continue
+                # All statuses read cleanly — clear any pending vanished-transfer grace.
+                grab_list[album_id].pop("vanished_polls", None)
+                album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
+                state = soularr.classify_album_state(grab_list[album_id])
+                if state == "not_started":
+                    logger.debug(
+                        f"Album not yet started, deferring: "
+                        f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
                     )
-                    t.start()
-                    import_threads.append(t)
-            # Deleted/imported albums are gone from grab_list by now; anything
-            # still tracked here was "downloading" and needs another cycle.
-            if album_id in grab_list:
-                any_downloading = True
-        # Exit once no album is actively downloading.
-        # not_started albums that survived are persisted to grab_list.json
-        # below and will be resumed on the next run.
-        if not any_downloading:
-            if grab_list:
-                logger.info(
-                    f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
-                    "persisting for next run."
-                )
-                for album_id in grab_list:
-                    soularr.stats_record_grab(grab_list[album_id], "deferred", album_id=album_id)
-                soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
-            break
-        time.sleep(5)
-    logger.info(f"All downloads complete. Waiting for {len(import_threads)} import(s) to finish...")
-    for t in import_threads:
-        t.join()
-    logger.info("All imports complete.")
+                    continue
+                if state == "stalled":
+                    # Block the peer(s) we were still waiting on — the ones whose
+                    # transfers never finished — not any disk that already succeeded.
+                    delete_album(
+                        "Stalled (no transfer progress) for",
+                        block_users=[
+                            f.get("username") for f in grab_list[album_id]["files"]
+                            if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
+                        ],
+                    )
+                    continue
+                # state == "downloading": handle problems or completion normally
+                if problems is not None:
+                    logger.debug(f"Download problems detected for album_id: {album_id}")
+                    for file in problems:
+                        logger.debug(f"Checking {file['filename']}")
+                        match file["status"]["state"]:
+                            case ("Completed, Cancelled" | "Completed, Aborted"
+                                  | "Completed, TimedOut" | "Completed, Errored"):
+                                if handle_failed_file(file, problems):
+                                    break
+                            case "Completed, Rejected":
+                                if handle_rejected(file, problems):
+                                    break
+                else:
+                    if album_done:
+                        album_data = grab_list[album_id]
+                        album_data["album_id"] = album_id
+                        logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
+                        del grab_list[album_id]
+                        soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                        t = threading.Thread(
+                            target=threaded_import,
+                            args=(album_data,),
+                            daemon=True
+                        )
+                        t.start()
+                        import_threads.append(t)
+                # Deleted/imported albums are gone from grab_list by now; anything
+                # still tracked here was "downloading" and needs another cycle.
+                if album_id in grab_list:
+                    any_downloading = True
+            # Exit once no album is actively downloading.
+            # not_started albums that survived are persisted to grab_list.json
+            # below and will be resumed on the next run.
+            if not any_downloading:
+                if grab_list:
+                    logger.info(
+                        f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
+                        "persisting for next run."
+                    )
+                    for album_id in grab_list:
+                        # Skip albums we couldn't read this cycle: "deferred" means
+                        # not-yet-started, and we genuinely don't know their state.
+                        if album_id in read_failed_ids:
+                            continue
+                        soularr.stats_record_grab(grab_list[album_id], "deferred", album_id=album_id)
+                    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                break
+            time.sleep(5)
+    finally:
+        # Join import workers before returning OR propagating an exception.
+        # threaded_import runs record_album on daemon threads; a fatal error
+        # mid-monitor must not let the caller's except-handler run
+        # stats_finish_run while a worker is still writing (which would drop or
+        # under-count that album, or race the run-row finalize).
+        if import_threads:
+            logger.info(f"Waiting for {len(import_threads)} import(s) to finish...")
+            for t in import_threads:
+                t.join()
+            logger.info("All imports complete.")
+    logger.info("All downloads complete.")
     if import_threads:
         try:
             soularr.slskd.transfers.remove_completed_downloads()

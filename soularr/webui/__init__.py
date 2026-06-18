@@ -175,17 +175,11 @@ def create_app(config_dir, var_dir):
     @app.route("/api/stats")
     def get_stats():
         # The stats DB lives next to soularr's other state at var_dir/stats.db. It
-        # may not exist (statistics disabled, or no run has finished yet); the
-        # read helpers tolerate that by returning empties, so "exists" lets the UI
-        # show a friendly hint instead of a wall of zeros.
+        # may not exist (statistics disabled, or no run has finished yet);
+        # stats_overview tolerates that by reporting exists=False with empty
+        # sections, so the UI shows a friendly hint instead of a wall of zeros.
+        # It serves every panel from one connection rather than one per query.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
-        return jsonify({
-            "exists": os.path.exists(db_path),
-            "totals": stats.stats_totals(db_path),
-            "runs": stats.stats_recent_runs(db_path, limit=25),
-            "quality": stats.stats_quality_breakdown(db_path),
-            "peers": stats.stats_top_peers(db_path, limit=15),
-            "failures": stats.stats_recent_failures(db_path, limit=25),
-        })
+        return jsonify(stats.stats_overview(db_path))
 
     return app

@@ -100,6 +100,7 @@ es.onerror = () => { streamStatus.textContent = 'reconnecting…'; streamStatus.
 
 function fmtBytes(n) {
     n = Number(n) || 0;
+    if (n < 0) n = 0;  // byte totals are sums; a negative is bad data, not -X bytes
     if (n < 1024) return n + ' B';
     const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
     let i = -1;
@@ -115,6 +116,9 @@ function fmtSpeed(bytesPerSec) {
 function fmtDuration(seconds) {
     if (seconds === null || seconds === undefined || seconds === '') return '—';
     seconds = Math.round(Number(seconds));
+    // Clock skew (NTP step) during a run can make finished-started negative;
+    // clamp rather than render a nonsensical "-12s".
+    if (seconds < 0) seconds = 0;
     if (seconds < 60) return seconds + 's';
     const m = Math.floor(seconds / 60), s = seconds % 60;
     if (m < 60) return s ? `${m}m ${s}s` : `${m}m`;
