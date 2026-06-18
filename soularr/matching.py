@@ -60,7 +60,13 @@ def _match_ratio(wanted_filename, prepended_filename, slskd_filename, full_match
     return ratio
 
 
-def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
+def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, match_out=None):
+    """
+    Returns True if every wanted track matches a candidate file at or above
+    minimum_match_ratio. When match_out is a dict, the album's average per-track
+    match ratio is written to match_out["ratio"] on a successful match (used to
+    record match quality for the statistics page); it is left untouched on a miss.
+    """
     if not wanted_tracks:
         return False
     total_match = 0.0
@@ -98,9 +104,12 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title):
             # there only to be rejected here.
             return False
         total_match += best_match
+    average_ratio = total_match / len(wanted_tracks)
     logger.info(f"Found match from user: {username} for {len(wanted_tracks)} tracks! Track attributes: {filetype}")
-    logger.info(f"Average sequence match ratio: {total_match / len(wanted_tracks)}")
+    logger.info(f"Average sequence match ratio: {average_ratio}")
     logger.info("SUCCESSFUL MATCH")
+    if match_out is not None:
+        match_out["ratio"] = average_ratio
     return True
 
 

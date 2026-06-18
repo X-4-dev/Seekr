@@ -71,6 +71,7 @@ def setup_file_paths(args):
     soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
+    soularr.stats_db_path = os.path.join(args.var_dir, "stats.db")
 
 
 def load_and_validate_config():
@@ -201,6 +202,14 @@ def load_settings(cfg):
 
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
     soularr.allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
+
+    # Optional statistics capture for the WebUI stats page. Off by default so
+    # existing deployments gain no new file unless they opt in. The DB lives at
+    # stats_db_path (var_dir/stats.db, set in setup_file_paths).
+    soularr.enable_stats = cfg.getboolean("Statistics", "enable_stats", fallback=False)
+    # Keep only the most recent N runs (cascading their albums/transfers) to bound
+    # the DB's growth. 0 (default) keeps everything.
+    soularr.stats_retention_runs = cfg.getint("Statistics", "stats_retention_runs", fallback=0)
 
 
 def initialize_runtime_state(cfg):

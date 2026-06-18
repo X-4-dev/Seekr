@@ -139,6 +139,7 @@ def monitor_downloads(grab_list, failed_grab):
             "title": grab_list[album_id]["title"],
             "artistName": grab_list[album_id]["artist"],
         })
+        soularr.stats_record_grab(grab_list[album_id], "download_failed", album_id=album_id)
         del grab_list[album_id]
         soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
 
@@ -366,6 +367,8 @@ def monitor_downloads(grab_list, failed_grab):
                     f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
                     "persisting for next run."
                 )
+                for album_id in grab_list:
+                    soularr.stats_record_grab(grab_list[album_id], "deferred", album_id=album_id)
                 soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
             break
         time.sleep(5)

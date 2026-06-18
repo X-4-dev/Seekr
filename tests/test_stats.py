@@ -1,0 +1,240 @@
+"""Tests for the optional SQLite statistics capture (soularr/stats.py)."""
+import os
+import sqlite3
+
+import pytest
+
+
+def _imported_album(album_id=10):
+    """A grab_list-shaped album_data with two completed files from two peers."""
+    return {
+        "album_id": album_id,
+        "title": "Title",
+        "artist": "Artist",
+        "year": "2020",
+        "release_type": "Album",
+        "filetype": "flac",
+        "track_count": 2,
+        "match_ratio": 0.95,
+        "files": [
+            {"filename": "a.flac", "file_dir": "d", "username": "u1", "size": 100,
+             "retry": 1, "disk_no": 1,
+             "status": {"state": "Completed, Succeeded", "bytesTransferred": 100, "averageSpeed": 50}},
+            {"filename": "b.flac", "file_dir": "d", "username": "u2", "size": 200,
+             "status": {"state": "Completed, Succeeded", "bytesTransferred": 200, "averageSpeed": 80}},
+        ],
+    }
+
+
+def _wanted(album_id=11):
+    """A Seekr wanted-record-shaped album with two tracks."""
+    return {
+        "id": album_id,
+        "artistName": "Band",
+        "title": "Album X",
+        "releaseDate": "2019-05-01",
+        "release_type": "EP",
+        "media": [{"tracks": [{"title": "t1"}, {"title": "t2"}]}],
+    }
+
+
+def _query(path, sql, params=()):
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute(sql, params)]
+    finally:
+        conn.close()
+
+
+def _recorder(s):
+    s.stats_recorder = s.create_stats_recorder(s.stats_db_path)
+    return s.stats_recorder
+
+
+class TestCapture:
+    def test_full_run_capture(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_set_run_fields(wanted_count=5, filtered_count=4, in_flight_count=1,
+                               searched_count=4, queued_count=2)
+        s.stats_record_grab(_imported_album(), "imported")
+        s.stats_record_wanted(_wanted(), "search_failed")
+        s.stats_finish_run(exit_status="ok")
+        s.stats_close()
+
+        runs = s.stats_recent_runs(s.stats_db_path)
+        assert len(runs) == 1
+        run = runs[0]
+        assert run["wanted_count"] == 5
+        assert run["filtered_count"] == 4
+        assert run["in_flight_count"] == 1
+        assert run["searched_count"] == 4
+        assert run["queued_count"] == 2
+        assert run["imported_count"] == 1
+        assert run["failed_search_count"] == 1
+        assert run["bytes_downloaded"] == 300
+        assert run["exit_status"] == "ok"
+        assert run["duration_seconds"] is not None
+        assert run["started_at"] and run["finished_at"]
+
+    def test_album_and_transfer_aggregates(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(album_id=42), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
+        albums = _query(s.stats_db_path, "SELECT * FROM albums")
+        assert len(albums) == 1
+        album = albums[0]
+        assert album["album_id"] == 42
+        assert album["outcome"] == "imported"
+        assert album["file_count"] == 2
+        assert album["bytes"] == 300
+        assert album["peer_count"] == 2
+        assert album["retries"] == 1
+        assert album["filetype"] == "flac"
+        assert album["track_count"] == 2
+        assert album["match_ratio"] == 0.95
+
+        transfers = _query(s.stats_db_path, "SELECT * FROM transfers ORDER BY filename")
+        assert [t["username"] for t in transfers] == ["u1", "u2"]
+        assert transfers[0]["bytes_transferred"] == 100
+        assert transfers[0]["average_speed"] == 50
+        assert transfers[0]["state"] == "Completed, Succeeded"
+        assert transfers[0]["disk_no"] == 1
+        # All transfers belong to the one album row.
+        assert {t["album_row_id"] for t in transfers} == {album["id"]}
+
+    def test_wanted_record_track_count(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_wanted(_wanted(), "no_match")
+        s.stats_finish_run()
+        s.stats_close()
+
+        album = _query(s.stats_db_path, "SELECT * FROM albums")[0]
+        assert album["outcome"] == "no_match"
+        assert album["track_count"] == 2
+        assert album["year"] == "2019"
+        assert album["release_type"] == "EP"
+        assert album["file_count"] == 0
+
+    def test_outcome_counts_derived(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "download_failed")
+        s.stats_record_grab(_imported_album(3), "deferred")
+        s.stats_record_wanted(_wanted(4), "search_failed")
+        s.stats_record_wanted(_wanted(5), "no_match")
+        s.stats_finish_run()
+        s.stats_close()
+
+        run = s.stats_recent_runs(s.stats_db_path)[0]
+        assert run["imported_count"] == 1
+        assert run["failed_download_count"] == 1
+        assert run["deferred_count"] == 1
+        assert run["failed_search_count"] == 1
+        assert run["no_match_count"] == 1
+        # bytes_downloaded only counts imported albums.
+        assert run["bytes_downloaded"] == 300
+
+
+class TestReadApi:
+    def test_totals_and_breakdowns(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_wanted(_wanted(2), "search_failed")
+        s.stats_finish_run()
+        s.stats_close()
+
+        totals = s.stats_totals(s.stats_db_path)
+        assert totals["runs"] == 1
+        assert totals["imported"] == 1
+        assert totals["failed"] == 1
+        assert totals["bytes_downloaded"] == 300
+
+        quality = s.stats_quality_breakdown(s.stats_db_path)
+        assert quality == [{"filetype": "flac", "albums": 1, "bytes": 300}]
+
+        peers = s.stats_top_peers(s.stats_db_path)
+        assert {p["username"] for p in peers} == {"u1", "u2"}
+        assert all(p["files"] == 1 for p in peers)
+
+        failures = s.stats_recent_failures(s.stats_db_path)
+        assert len(failures) == 1
+        assert failures[0]["outcome"] == "search_failed"
+        assert failures[0]["album_id"] == 2
+
+    def test_read_api_missing_db_returns_empty(self, s, tmp_path):
+        missing = str(tmp_path / "nope.db")
+        assert s.stats_recent_runs(missing) == []
+        assert s.stats_totals(missing) == {}
+        assert s.stats_top_peers(missing) == []
+        assert s.stats_quality_breakdown(missing) == []
+        assert s.stats_recent_failures(missing) == []
+
+
+class TestSafety:
+    def test_noop_when_disabled(self, s):
+        # No recorder set: every capture call must be a harmless no-op and must
+        # not create the DB file.
+        assert s.stats_recorder is None
+        s.stats_start_run()
+        s.stats_set_run_fields(wanted_count=3)
+        s.stats_record_wanted(_wanted(), "search_failed")
+        s.stats_record_grab(_imported_album(), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        assert not os.path.exists(s.stats_db_path)
+
+    def test_errors_are_swallowed(self, s):
+        rec = _recorder(s)
+        # Close the underlying connection out from under the recorder; subsequent
+        # capture calls hit a closed DB but must never raise into the run.
+        rec.close()
+        s.stats_start_run()
+        s.stats_set_run_fields(queued_count=1)
+        s.stats_record_wanted(_wanted(), "search_failed")
+        s.stats_record_grab(_imported_album(), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
+    def test_malformed_files_do_not_raise(self, s):
+        # A best-effort capture must swallow bad payloads (non-dict file, status
+        # as a string, huge int size) rather than crash the import worker thread.
+        _recorder(s)
+        s.stats_start_run()
+        bad = {
+            "album_id": 7, "title": "T", "artist": "A", "year": "2020",
+            "release_type": "Album", "filetype": "flac",
+            "files": [
+                {"username": "u", "size": 10 ** 40,
+                 "status": "Completed, Errored"},  # status is a str, not a dict
+            ],
+        }
+        # Must not raise.
+        s.stats_record_grab(bad, "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
+    def test_retention_prunes_old_runs(self, s):
+        s.stats_retention_runs = 2
+        _recorder(s)
+        for i in range(4):
+            s.stats_start_run()
+            s.stats_record_wanted(_wanted(i), "search_failed")
+            s.stats_finish_run()
+        s.stats_close()
+
+        runs = s.stats_recent_runs(s.stats_db_path)
+        assert len(runs) == 2
+        # Albums of pruned runs are cascaded away.
+        albums = _query(s.stats_db_path, "SELECT COUNT(*) AS n FROM albums")
+        assert albums[0]["n"] == 2
+        kept_run_ids = {r["id"] for r in runs}
+        album_run_ids = {a["run_id"] for a in _query(s.stats_db_path, "SELECT run_id FROM albums")}
+        assert album_run_ids <= kept_run_ids

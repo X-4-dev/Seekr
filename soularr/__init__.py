@@ -80,6 +80,14 @@ denylist_file_path = None
 download_blocklist_path = None
 search_blacklist = []
 title_blacklist = []
+# Optional SQLite statistics capture (WebUI stats page). enable_stats gates it
+# entirely; when off, stats_recorder stays None and every capture call is a no-op.
+enable_stats = None
+stats_db_path = None
+stats_retention_runs = None
+# Set in cli.main once config is loaded: a stats.StatsRecorder, or None when
+# statistics are disabled or the stats DB couldn't be opened.
+stats_recorder = None
 
 # === Runtime State & Caches ===
 search_cache = {}
@@ -148,6 +156,7 @@ slskd_version_supported = None
 from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
+from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403
 from soularr.matching import *  # noqa: E402,F401,F403
 from soularr.slskd_ops import *  # noqa: E402,F401,F403

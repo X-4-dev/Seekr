@@ -34,6 +34,7 @@ def handle_search_failure(album):
     transient failure still won't permanently drop an album when the denylist is
     on. Thread-safe; safe to call from parallel search workers.
     """
+    soularr.stats_record_wanted(album, "search_failed")
     with soularr.search_failure_lock:
         should_delete = soularr.remove_wanted_on_failure
         if soularr.enable_search_denylist:

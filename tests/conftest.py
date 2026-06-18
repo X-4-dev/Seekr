@@ -52,6 +52,9 @@ _DEFAULT_GLOBALS = {
     "title_blacklist": [],
     "slskd_version_supported": True,
     "per_artist_search": None,
+    "enable_stats": False,
+    "stats_retention_runs": 0,
+    "stats_recorder": None,
 }
 
 
@@ -88,6 +91,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
+    monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
 
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
