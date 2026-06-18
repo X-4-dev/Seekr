@@ -15,8 +15,13 @@ import configparser
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from soularr import stats
+
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
+# Stats DB filename, kept in sync with soularr.config_loader.setup_file_paths
+# (var_dir/stats.db).
+STATS_DB_FILENAME = "stats.db"
 
 
 def _get_config_path(config_dir):
@@ -166,5 +171,21 @@ def create_app(config_dir, var_dir):
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.route("/api/stats")
+    def get_stats():
+        # The stats DB lives next to soularr's other state at var_dir/stats.db. It
+        # may not exist (statistics disabled, or no run has finished yet); the
+        # read helpers tolerate that by returning empties, so "exists" lets the UI
+        # show a friendly hint instead of a wall of zeros.
+        db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
+        return jsonify({
+            "exists": os.path.exists(db_path),
+            "totals": stats.stats_totals(db_path),
+            "runs": stats.stats_recent_runs(db_path, limit=25),
+            "quality": stats.stats_quality_breakdown(db_path),
+            "peers": stats.stats_top_peers(db_path, limit=15),
+            "failures": stats.stats_recent_failures(db_path, limit=25),
+        })
 
     return app
