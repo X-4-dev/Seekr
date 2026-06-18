@@ -28,13 +28,30 @@ def handle_search_failure(album):
     the end-of-run purge. This makes a mid-cycle stop/start safe: an album we've
     already given up on this run won't be fetched and re-searched again.
 
-    Increments the album's denylist failure count immediately and removes it from
-    Seekr's wanted list right away — but only once it has reached
-    max_search_failures (or whenever the denylist is disabled), so a single
-    transient failure still won't permanently drop an album when the denylist is
-    on. Thread-safe; safe to call from parallel search workers.
+    Records the "search_failed" outcome and then runs the shared search-side
+    failure accounting (see account_failed_album). Thread-safe; safe to call from
+    parallel search workers.
     """
     soularr.stats_record_wanted(album, "search_failed")
+    soularr.account_failed_album(album)
+
+
+def account_failed_album(album):
+    """
+    Search-side failure accounting for an album that could not be obtained from
+    this run's search results. Covers two cases that are equivalent for the
+    album's fate: the search returned nothing at all (handle_search_failure), or
+    it returned results but no usable candidate matched and nothing was enqueued
+    (a "no match"; see find_download/grab_most_wanted). Both mean the album can't
+    be satisfied from search this run, so both feed the same search denylist.
+
+    Increments the album's denylist failure count and removes it from Seekr's
+    wanted list — but only once it has reached max_search_failures (or whenever the
+    denylist is disabled), so a single transient failure won't permanently drop an
+    album when the denylist is on. Thread-safe; safe to call from parallel search
+    workers. Does not record statistics — the caller records the specific outcome
+    (search_failed vs no_match) so the two stay distinct on the stats page.
+    """
     with soularr.search_failure_lock:
         should_delete = soularr.remove_wanted_on_failure
         if soularr.enable_search_denylist:

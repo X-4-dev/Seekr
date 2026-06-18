@@ -22,7 +22,11 @@ def grab_most_wanted(albums, in_flight=None):
     importer (e.g. beets) to pick up.
     Successful albums are deleted from Seekr's wanted list at staging time.
     Search failures are accounted for and removed immediately (see
-    handle_search_failure) so a mid-cycle restart won't re-search them. Download
+    handle_search_failure) so a mid-cycle restart won't re-search them. A search
+    that returns results but yields no usable match (so nothing is enqueued) is
+    treated the same way — it feeds the search denylist and is removed at
+    max_search_failures — since the per-peer download path below can't account for
+    an album that was never downloaded. Download
     failures are treated as a per-peer problem: with enable_download_blocklist on
     (the default) each failed transfer temporarily blocks just that album+peer
     pair (recorded during monitoring) and the album stays wanted to be retried
@@ -43,6 +47,16 @@ def grab_most_wanted(albums, in_flight=None):
     """
     search_start = soularr.time.time()
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
+    # At this point failed_grab holds only search-time "no match" albums: the
+    # search returned results but no usable candidate matched, so nothing was
+    # enqueued. These were already accounted for on the search denylist and removed
+    # from Seekr the instant the miss was found (find_download -> account_failed_album),
+    # so they need no further handling here. Snapshot their IDs before monitoring
+    # appends genuine download failures (a peer was enqueued and its transfer
+    # failed), so the download-failure handling below operates only on real transfer
+    # failures and never re-processes a no-match — which, having no failed peer to
+    # block, the per-peer download path could not account for anyway.
+    no_match_ids = {album["id"] for album in failed_grab}
     # Record search-phase outcome counts before the in-flight merge so queued_count
     # reflects only what this cycle newly enqueued.
     soularr.stats_set_run_fields(
@@ -67,26 +81,29 @@ def grab_most_wanted(albums, in_flight=None):
     soularr.stats_set_run_fields(monitor_seconds=soularr.time.time() - monitor_start)
     failed_grab = soularr.deduplicate_failed_grab(failed_grab)
     soularr.log_failures(failed_search, failed_grab)
-    # Search failures were already handled (denylist + wanted removal) the instant
-    # they happened in search_and_queue, so only download failures remain to
-    # process here.
+    # Everything appended to failed_grab during monitoring is a genuine download
+    # failure; what was already there before monitoring is a search-time no-match
+    # (already accounted for in find_download). Process only real download failures.
+    download_failed = [album for album in failed_grab if album["id"] not in no_match_ids]
+    # Search failures and no-matches are accounted for the instant they happen in
+    # the search phase, so only genuine download failures remain to process here.
     if soularr.enable_search_denylist:
         # Successful grabs always clear any prior search-failure denylist entry.
         # Download failures only count toward the album-level search denylist when
         # the per-peer download blocklist is off; with it on they were recorded as
         # album+peer blocks during monitoring and must not also penalise the album.
-        denylist_failures = [] if soularr.enable_download_blocklist else failed_grab
+        denylist_failures = [] if soularr.enable_download_blocklist else download_failed
         soularr.update_denylist_from_results(denylist_failures, grab_list)
     # When the download blocklist is on, a download failure blocks only the bad
     # peer — the album stays wanted and is retried from other peers next run. It
     # is removed from Seekr only once it crosses the album-level give-up
     # threshold (failed downloads from max_download_failures distinct peers).
     # With the blocklist off, the legacy purge applies to every download failure.
-    if soularr.remove_wanted_on_failure and len(failed_grab) > 0:
+    if soularr.remove_wanted_on_failure and len(download_failed) > 0:
         if soularr.enable_download_blocklist:
-            soularr.purge_exhausted_download_albums(failed_grab)
+            soularr.purge_exhausted_download_albums(download_failed)
         else:
-            soularr.purge_failed_from_wanted(failed_grab)
+            soularr.purge_failed_from_wanted(download_failed)
     return len(failed_search) + len(failed_grab)
 
 

@@ -101,20 +101,24 @@ def test_version_supported_false_for_old(s, mock_slskd):
 # grab_most_wanted: denylist + purge branches exercised
 # --------------------------------------------------------------------------- #
 def test_grab_most_wanted_denylist_and_purge(s, monkeypatch):
+    # Blocklist off: a genuine download failure (appended during monitoring) feeds
+    # the search denylist and is removed via the legacy purge.
     s.enable_search_denylist = True
+    s.enable_download_blocklist = False
     s.remove_wanted_on_failure = True
-    monkeypatch.setattr(s, "search_and_queue",
-                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
-    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    dl_album = {"id": 3, "title": "G", "artistName": "y"}
+    monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], []))
+    # A download failure surfaces during monitoring, not from the search phase.
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: f.append(dl_album))
     updated = []
     purged = []
     monkeypatch.setattr(s, "update_denylist_from_results",
-                        lambda failed, grab: updated.append(1))
+                        lambda failed, grab: updated.append(failed))
     monkeypatch.setattr(s, "purge_failed_from_wanted", lambda f: purged.extend(f))
     count = s.grab_most_wanted([{"id": 3}])
     assert count == 1
-    assert updated
-    assert purged
+    assert updated == [[dl_album]]
+    assert purged == [dl_album]
 
 
 def test_grab_most_wanted_blocklist_skips_denylist_and_purge(s, monkeypatch):
@@ -124,9 +128,9 @@ def test_grab_most_wanted_blocklist_skips_denylist_and_purge(s, monkeypatch):
     s.enable_search_denylist = True
     s.enable_download_blocklist = True
     s.remove_wanted_on_failure = True
-    monkeypatch.setattr(s, "search_and_queue",
-                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
-    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    dl_album = {"id": 3, "title": "G", "artistName": "y"}
+    monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], []))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: f.append(dl_album))
     denylist_failures = []
     purged = []
     monkeypatch.setattr(s, "update_denylist_from_results",
@@ -140,6 +144,29 @@ def test_grab_most_wanted_blocklist_skips_denylist_and_purge(s, monkeypatch):
     assert purged == []
 
 
+def test_grab_most_wanted_no_match_excluded_from_download_handling(s, monkeypatch):
+    # A search-time no-match is in failed_grab BEFORE monitoring and is already
+    # accounted for in find_download (account_failed_album). grab_most_wanted must
+    # therefore NOT feed it to the download-failure handling (it has no failed peer
+    # to block, and would be double-counted on the legacy denylist path).
+    s.enable_search_denylist = True
+    s.enable_download_blocklist = True
+    s.remove_wanted_on_failure = True
+    nm_album = {"id": 7, "title": "NM", "artistName": "z"}
+    monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], [nm_album]))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    denylist_failures = []
+    exhausted = []
+    monkeypatch.setattr(s, "update_denylist_from_results",
+                        lambda failed, grab: denylist_failures.append(failed))
+    monkeypatch.setattr(s, "purge_exhausted_download_albums", lambda f: exhausted.extend(f))
+    count = s.grab_most_wanted([{"id": 7}])
+    assert count == 1
+    # No-match is not treated as a download failure.
+    assert denylist_failures == [[]]
+    assert exhausted == []
+
+
 def test_grab_most_wanted_blocklist_gives_up_at_threshold(s, monkeypatch):
     # An album that has failed downloads from >= max_download_failures distinct
     # peers is removed from the wanted list by the album-level give-up backstop.
@@ -151,9 +178,9 @@ def test_grab_most_wanted_blocklist_gives_up_at_threshold(s, monkeypatch):
         "3|a": {"album_id": 3, "username": "a", "blocked_at": "x"},
         "3|b": {"album_id": 3, "username": "b", "blocked_at": "x"},
     }
-    monkeypatch.setattr(s, "search_and_queue",
-                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
-    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    dl_album = {"id": 3, "title": "G", "artistName": "y"}
+    monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], []))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: f.append(dl_album))
     deleted = []
     monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
     s.grab_most_wanted([{"id": 3}])

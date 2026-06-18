@@ -601,6 +601,15 @@ def find_download(album, grab_list, results=None, record_outcome=True):
     # about to be retried per-album isn't double-counted.
     if record_outcome:
         soularr.stats_record_wanted(album, "no_match")
+        # Account for the miss right here, in the search worker the instant it is
+        # known — the same immediate, restart-safe handling handle_search_failure
+        # gives an empty search. Increments the search denylist and removes the
+        # album from Seekr at max_search_failures. Doing it now rather than at
+        # end-of-cycle means a stop/restart during the (potentially hours-long)
+        # monitoring phase can't lose it. A no-match enqueued no peer, so the
+        # per-peer download blocklist can never account for it; this is the only
+        # place it gets denylist/wanted handling.
+        soularr.account_failed_album(album)
     return False
 
 

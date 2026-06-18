@@ -703,12 +703,25 @@ class TestFindDownload:
         s.allowed_filetypes = ["flac"]
         s.search_cache = {1: {"u": {"flac": ["d"]}}}
         monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        monkeypatch.setattr(s, "account_failed_album", lambda album: None)
         s.stats_recorder = s.create_stats_recorder(s.stats_db_path)
         s.stats_start_run()
         assert s.find_download(self._album(), {}) is False
         s.stats_finish_run()
         s.stats_close()
         assert self._album_outcomes(s) == ["no_match"]
+
+    def test_no_match_accounts_failure_immediately(self, s, monkeypatch):
+        # A no-match must be accounted to the search denylist right here in the
+        # search worker (restart-safe), not deferred to end-of-cycle. Verifies
+        # account_failed_album is invoked for the missed album.
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"]}}}
+        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(album["id"]))
+        assert s.find_download(self._album(), {}) is False
+        assert accounted == [1]
 
     def test_no_match_suppressed_on_broad_pass(self, s, monkeypatch):
         # The per-artist broad pass passes record_outcome=False: a broad miss must
@@ -723,6 +736,18 @@ class TestFindDownload:
         s.stats_finish_run()
         s.stats_close()
         assert self._album_outcomes(s) == []
+
+    def test_no_match_on_broad_pass_does_not_account(self, s, monkeypatch):
+        # The broad pass (record_outcome=False) must not account the miss either —
+        # the per-album fallback records the real outcome, so accounting here would
+        # double-count and prematurely denylist an album still about to be searched.
+        s.allowed_filetypes = ["flac"]
+        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(album["id"]))
+        shared_results = {"u": {"flac": ["d"]}}
+        assert s.find_download(self._album(), {}, shared_results, record_outcome=False) is False
+        assert accounted == []
 
     def test_falls_back_to_multi_for_multi_disk(self, s, monkeypatch):
         s.allowed_filetypes = ["flac"]
@@ -743,6 +768,7 @@ class TestFindDownload:
         s.allowed_filetypes = ["flac"]
         s.search_cache = {1: {"u": {"flac": ["d"]}}}
         monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (False, None))
+        monkeypatch.setattr(s, "account_failed_album", lambda album: None)
         assert s.find_download(self._album(), {}) is False
 
     def test_missing_releasedate_yields_empty_year(self, s, monkeypatch):
