@@ -41,7 +41,15 @@ def grab_most_wanted(albums, in_flight=None):
     the single source of truth for what's in flight — there is no separate resume
     pass that could clobber the persisted state.
     """
+    search_start = soularr.time.time()
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
+    # Record search-phase outcome counts before the in-flight merge so queued_count
+    # reflects only what this cycle newly enqueued.
+    soularr.stats_set_run_fields(
+        searched_count=len(albums),
+        queued_count=len(grab_list),
+        search_seconds=soularr.time.time() - search_start,
+    )
     # The search phase churns through large search-response payloads that are
     # garbage by now; release them before the (potentially hours-long)
     # monitoring phase pins the high-water mark as resident memory.
@@ -54,7 +62,9 @@ def grab_most_wanted(albums, in_flight=None):
         grab_list.update(in_flight)
     soularr.log_grab_summary(grab_list, failed_grab)
     logger.info(f"Waiting for downloads... monitor at: {''.join([soularr.slskd_host_url, soularr.slskd_url_base, 'downloads'])}")
+    monitor_start = soularr.time.time()
     soularr.monitor_downloads(grab_list, failed_grab)
+    soularr.stats_set_run_fields(monitor_seconds=soularr.time.time() - monitor_start)
     failed_grab = soularr.deduplicate_failed_grab(failed_grab)
     soularr.log_failures(failed_search, failed_grab)
     # Search failures were already handled (denylist + wanted removal) the instant
@@ -96,14 +106,17 @@ def run_grab_cycle(wanted_records, in_flight=None):
     """
     in_flight = in_flight or {}
     in_flight_ids = set(in_flight.keys())
+    soularr.stats_set_run_fields(wanted_count=len(wanted_records), in_flight_count=len(in_flight))
     filtered = soularr.filter_list(wanted_records, in_flight_ids)
     if filtered is None:
+        soularr.stats_set_run_fields(filtered_count=0)
         if in_flight:
             # Nothing new to search, but previous-run downloads still need
             # monitoring to completion.
             return soularr.grab_most_wanted([], in_flight)
         logger.info("No releases wanted that aren't on the deny list and/or blacklisted")
         return 0
+    soularr.stats_set_run_fields(filtered_count=len(filtered))
     return soularr.grab_most_wanted(filtered, in_flight)
 
 
@@ -141,6 +154,11 @@ def main():
         folder_cache_loaded = True
         soularr.initialize_api_clients()
 
+        # Optional statistics capture. None when disabled or the DB can't be
+        # opened; every stats_* call below is then a no-op.
+        if soularr.enable_stats:
+            soularr.stats_recorder = soularr.create_stats_recorder(soularr.stats_db_path)
+
         try:
             # Clear last run's failure record up front: failures are now appended
             # as they happen (search failures immediately, download failures at the
@@ -154,17 +172,23 @@ def main():
             in_flight = soularr.load_grab_list(soularr.grab_list_file_path)
             wanted_records = soularr.collect_wanted_records()
             if len(wanted_records) > 0 or in_flight:
+                soularr.stats_start_run()
                 failed_count = soularr.run_grab_cycle(wanted_records, in_flight)
                 soularr.report_final_results(failed_count)
+                soularr.stats_finish_run(exit_status="ok")
             else:
                 logger.info("No releases wanted. Exiting...")
         except Exception:
+            # finish_run is a no-op if start_run never ran (e.g. a failure before
+            # the cycle began). Records the run as fatally aborted otherwise.
+            soularr.stats_finish_run(exit_status="fatal")
             # Lock file and folder cache are handled by the outer finally.
             # Non-zero so schedulers (cron/systemd/healthchecks) see the failure.
             logger.exception("Fatal error! Exiting...")
             sys.exit(1)
 
     finally:
+        soularr.stats_close()
         if folder_cache_loaded:
             soularr.save_folder_cache(soularr.folder_cache_path, soularr.folder_cache, max_folders=soularr.folder_cache_max_folders)
         # Only remove a lock this process actually acquired — a --no-lock-file

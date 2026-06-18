@@ -149,4 +149,8 @@ def process_completed_album(album_data, failed_grab):
         f"Staged for import: {album_data['artist']} - {album_data['title']} "
         f"({release_type}) at {import_folder_fullpath}"
     )
+    # Successful album: record the final per-file transfer stats (bytes/speed/state
+    # are still attached from the last status poll). Runs on an import worker
+    # thread; the recorder serialises its own writes.
+    soularr.stats_record_grab(album_data, "imported")
     soularr.delete_from_wanted(album_data["album_id"])

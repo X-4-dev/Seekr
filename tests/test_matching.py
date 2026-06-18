@@ -54,6 +54,21 @@ class TestAlbumMatch:
         ]
         assert s.album_match(wanted, slskd, "user", "flac", "Album") is True
 
+    def test_match_out_receives_ratio_on_success(self, s):
+        wanted = [{"title": "Track One"}, {"title": "Track Two"}]
+        slskd = [{"filename": "Track One.flac"}, {"filename": "Track Two.flac"}]
+        match_out = {}
+        assert s.album_match(wanted, slskd, "user", "flac", "Album", match_out=match_out) is True
+        # Exact filenames -> perfect average ratio.
+        assert match_out["ratio"] == 1.0
+
+    def test_match_out_untouched_on_miss(self, s):
+        wanted = [{"title": "Track One"}, {"title": "Completely Different Name"}]
+        slskd = [{"filename": "Track One.flac"}]
+        match_out = {}
+        assert s.album_match(wanted, slskd, "user", "flac", "Album", match_out=match_out) is False
+        assert "ratio" not in match_out
+
     def test_partial_match_returns_false(self, s):
         s.minimum_match_ratio = 0.5
         wanted = [{"title": "Track One"}, {"title": "Completely Different Name"}]

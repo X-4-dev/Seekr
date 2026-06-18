@@ -166,12 +166,15 @@ def _dir_name_matches_album(file_dir, album_title):
     return present / len(tokens) >= 0.5
 
 
-def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False):
+def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs=False, match_out=None):
     """
     Does the actual match checking on a single disk/album.
 
     prefilter_dirs (per-artist broad path only): skip folders whose name can't be
     this album before fetching them, to bound the directory-fetch fan-out.
+
+    match_out (optional dict): forwarded to album_match, which writes the average
+    match ratio into it on a successful match so callers can record match quality.
     """
     logger.debug(f"Current broken users {soularr.broken_user}")
     with soularr.folder_cache_lock:
@@ -195,7 +198,7 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
         track_num = len(tracks)
         tracks_info = soularr.album_track_num(directory)
         if tracks_info["count"] == track_num and tracks_info["filetype"] != "":
-            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title):
+            if soularr.album_match(tracks, directory["files"], username, allowed_filetype, album_title, match_out=match_out):
                 return True, directory, file_dir
             else:
                 continue

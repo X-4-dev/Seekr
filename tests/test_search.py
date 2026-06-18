@@ -414,6 +414,24 @@ class TestTryEnqueue:
         assert ok is True
         assert s.user_load["u"] == 1
 
+    def test_match_ratio_surfaced_to_match_info(self, s, monkeypatch):
+        directory = {"files": [{"filename": "song.flac"}]}
+
+        def fake_check(*a, match_out=None, **k):
+            if match_out is not None:
+                match_out["ratio"] = 0.77
+            return True, directory, "remote\\dir"
+
+        monkeypatch.setattr(s, "check_for_match", fake_check)
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        info = {}
+        ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac", match_info=info)
+        assert ok is True
+        assert info["ratio"] == 0.77
+
     def test_blocked_peer_skipped(self, s, monkeypatch):
         # Peer "u" is temporarily blocked for album 1 -> never even matched.
         s.enable_download_blocklist = True
@@ -522,6 +540,26 @@ class TestTryMultiEnqueue:
         # Each download tagged with disk number/count.
         assert all("disk_no" in d for d in downloads)
 
+    def test_match_ratio_averaged_across_disks(self, s, monkeypatch):
+        directory = {"files": [{"filename": "song.flac"}]}
+        # One candidate per disk, with ratios 0.8 then 0.6 -> album ratio 0.7.
+        ratios = iter([0.8, 0.6])
+
+        def fake_check(*a, match_out=None, **k):
+            if match_out is not None:
+                match_out["ratio"] = next(ratios)
+            return True, directory, "d"
+
+        monkeypatch.setattr(s, "check_for_match", fake_check)
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        info = {}
+        ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
+        assert ok is True
+        assert info["ratio"] == pytest.approx(0.7)
+
     def test_disk_without_candidate_fails(self, s, monkeypatch):
         # No candidate for any disk.
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (False, {}, ""))
@@ -594,6 +632,35 @@ class TestFindDownload:
         assert s.find_download(self._album(), grab) is True
         assert grab[1]["title"] == "Album"
         assert grab[1]["year"] == "2020"
+
+    def test_records_track_count_and_match_ratio(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"]}}}
+
+        def fake_enqueue(album, all_tracks, results, ft, prefilter=False, match_info=None):
+            if match_info is not None:
+                match_info["ratio"] = 0.91
+            return True, [{"f": 1}]
+
+        monkeypatch.setattr(s, "try_enqueue", fake_enqueue)
+        media = [
+            {"mediumNumber": 1, "tracks": [{"title": "t1"}, {"title": "t2"}]},
+            {"mediumNumber": 2, "tracks": [{"title": "t3"}]},
+        ]
+        grab = {}
+        assert s.find_download(self._album(media), grab) is True
+        assert grab[1]["track_count"] == 3
+        assert grab[1]["match_ratio"] == 0.91
+
+    def test_match_ratio_none_when_unavailable(self, s, monkeypatch):
+        # try_enqueue that doesn't populate match_info leaves match_ratio None.
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"]}}}
+        monkeypatch.setattr(s, "try_enqueue", lambda *a, **k: (True, [{"f": 1}]))
+        grab = {}
+        s.find_download(self._album(), grab)
+        assert grab[1]["track_count"] == 1
+        assert grab[1]["match_ratio"] is None
 
     def test_falls_back_to_multi_for_multi_disk(self, s, monkeypatch):
         s.allowed_filetypes = ["flac"]

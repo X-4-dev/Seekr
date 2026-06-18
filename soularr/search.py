@@ -341,11 +341,15 @@ def _release_reservations(usernames):
             soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
 
 
-def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=False):
+def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=False, match_info=None):
     """
     Single album match and enqueue.
     Collects all valid matches then picks the least-loaded user
     to distribute bandwidth across peers.
+
+    match_info (optional dict): when the album is successfully enqueued, the
+    selected candidate's average match ratio is written to match_info["ratio"]
+    so the caller can record match quality for the statistics page.
     """
     album_title = album["title"]
     artist_name = album["artistName"]
@@ -363,9 +367,10 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             continue
         logger.debug(f"Parsing result from user: {username}")
         file_dirs = results[username][allowed_filetype]
-        found, directory, file_dir = soularr.check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
+        match_out = {}
+        found, directory, file_dir = soularr.check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs, match_out=match_out)
         if found:
-            candidates.append((username, directory, file_dir))
+            candidates.append((username, directory, file_dir, match_out.get("ratio")))
     if not candidates:
         logger.debug(f"No candidates found for {artist_name} - {album_title}")
         return False, None
@@ -385,7 +390,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
                 -results[c[0]].get("uploadSpeed", 0),
                 c[0],
             ))
-            username, directory, file_dir = remaining.pop(0)
+            username, directory, file_dir, ratio = remaining.pop(0)
             soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
         logger.info(
             f"Selecting least-loaded candidate: {username} (load now {soularr.user_load[username]}, "
@@ -400,6 +405,8 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                if match_info is not None and ratio is not None:
+                    match_info["ratio"] = ratio
                 return True, downloads
             else:
                 soularr._release_reservations([username])
@@ -418,10 +425,14 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
     return False, None
 
 
-def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
+def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, match_info=None):
     """
     Multi-disk/media path. Collects all valid per-disk candidates
     and assigns each disk to the least-loaded available user.
+
+    match_info (optional dict): when every disk is successfully enqueued, the mean
+    of the selected disks' match ratios is written to match_info["ratio"] so the
+    caller can record match quality for the statistics page.
     """
     album_title = album["title"]
     artist_name = album["artistName"]
@@ -436,6 +447,9 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
         }
         split_release.append(disk)
     total = len(split_release)
+    # Per-disk match ratios of the selected candidates, averaged into a single
+    # album-level ratio once all disks enqueue successfully.
+    disk_ratios = []
     # Users reserved (user_load incremented) during assignment. Released if the
     # album fails to enqueue fully so a rolled-back album doesn't inflate load.
     reserved_users = []
@@ -453,9 +467,10 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
             if allowed_filetype not in results[username]:
                 continue
             file_dirs = results[username][allowed_filetype]
-            found, directory, file_dir = soularr.check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title, prefilter_dirs)
+            match_out = {}
+            found, directory, file_dir = soularr.check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title, prefilter_dirs, match_out=match_out)
             if found:
-                disk_candidates.append((username, directory, file_dir))
+                disk_candidates.append((username, directory, file_dir, match_out.get("ratio")))
         if not disk_candidates:
             soularr._release_reservations(reserved_users)
             return False, None
@@ -468,9 +483,11 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
                 -results[c[0]].get("uploadSpeed", 0),
                 c[0],
             ))
-            username, directory, file_dir = disk_candidates[0]
+            username, directory, file_dir, ratio = disk_candidates[0]
             soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
             reserved_users.append(username)
+            if ratio is not None:
+                disk_ratios.append(ratio)
         directory = soularr.download_filter(allowed_filetype, directory)
         disk["source"] = (username, directory, file_dir)
         logger.info(
@@ -515,6 +532,8 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
             soularr._release_reservations(reserved_users)
             return False, None
     if enqueued == total:
+        if match_info is not None and disk_ratios:
+            match_info["ratio"] = sum(disk_ratios) / len(disk_ratios)
         return True, all_downloads
     else:
         if len(all_downloads) > 0:
@@ -545,9 +564,10 @@ def find_download(album, grab_list, results=None):
     all_tracks = [track for medium in media for track in medium["tracks"]]
     for allowed_filetype in soularr.allowed_filetypes:
         logger.info(f"Checking for Quality: {allowed_filetype}")
-        found, downloads = soularr.try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs)
+        match_info = {}
+        found, downloads = soularr.try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs, match_info=match_info)
         if not found and len(media) > 1:
-            found, downloads = soularr.try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs)
+            found, downloads = soularr.try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs, match_info=match_info)
         if found:
             grab_list[album_id] = {
                 "files": downloads,
@@ -558,9 +578,17 @@ def find_download(album, grab_list, results=None):
                 # fall back to an empty year rather than crashing the whole run.
                 "year": (album.get("releaseDate") or "")[0:4],
                 "release_type": album.get("release_type", "Album"),
+                # Recorded for the statistics page. track_count is the wanted
+                # track total; match_ratio is the selected peer's average fuzzy
+                # match (None if matching was bypassed/unavailable).
+                "track_count": len(all_tracks),
+                "match_ratio": match_info.get("ratio"),
             }
             return True
     logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
+    # Search returned responses but no candidate file satisfied any allowed
+    # quality — distinct from a search that found nothing (search_failed).
+    soularr.stats_record_wanted(album, "no_match")
     return False
 
 
