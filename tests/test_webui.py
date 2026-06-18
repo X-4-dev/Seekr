@@ -60,6 +60,13 @@ class TestResolveLogPath:
         (data_dir / "config.ini").write_text("[Logging]\nfilename = custom.log\n", encoding="utf-8")
         assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "custom.log")
 
+    def test_expands_env_vars_like_soularr(self, data_dir, monkeypatch):
+        # soularr's EnvInterpolation expands ${VAR} in config values; the viewer
+        # must resolve to the same path or it tails a file that's never written.
+        monkeypatch.setenv("SOULARR_TEST_LOG", "envlog.log")
+        (data_dir / "config.ini").write_text("[Logging]\nfilename = ${SOULARR_TEST_LOG}\n", encoding="utf-8")
+        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "envlog.log")
+
 
 # --------------------------------------------------------------------------- #
 # /api/config

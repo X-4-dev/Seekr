@@ -49,16 +49,30 @@ def _resolve_log_path(config_dir, var_dir):
     filename = parser.get("Logging", "filename", fallback=None)
     if not filename:
         return default_path
+    # Match soularr's EnvInterpolation, which expands env vars in every config
+    # value — otherwise a filename like "${DATA}/soularr.log" would resolve
+    # differently here than in the process that writes the log.
+    filename = os.path.expandvars(filename)
     if os.path.isabs(filename):
         return filename
     return os.path.join(var_dir, filename)
+
+
+def _open_log(log_path):
+    """Open the log file and capture its inode for rotation detection."""
+    f = open(log_path, "r", encoding="utf-8", errors="replace")
+    try:
+        inode = os.fstat(f.fileno()).st_ino
+    except OSError:
+        inode = None
+    return f, inode
 
 
 def _tail_log(log_path):
     """
     Generator yielding SSE 'data:' frames for each log line: replays the existing
     file then follows appended lines. Survives the file not existing yet (run
-    hasn't started) and RotatingFileHandler rotations (file shrinks -> seek to 0).
+    hasn't started) and RotatingFileHandler rotations.
     """
     # Wait for the file to appear (a fresh data dir won't have it until the first
     # run logs something).
@@ -66,7 +80,8 @@ def _tail_log(log_path):
         yield ": waiting for log file\n\n"  # SSE comment frame keeps the connection alive
         time.sleep(2)
 
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+    f, inode = _open_log(log_path)
+    try:
         # Replay everything written so far, then follow.
         for line in f:
             yield f"data: {line.rstrip(chr(10))}\n\n"
@@ -75,15 +90,25 @@ def _tail_log(log_path):
             if line:
                 yield f"data: {line.rstrip(chr(10))}\n\n"
                 continue
-            # No new data. Detect rotation: if the file is now smaller than where
-            # we are, RotatingFileHandler rolled it over — start from the top.
+            # No new data. Detect a RotatingFileHandler rollover: the active file
+            # is renamed out (soularr.log -> soularr.log.1) and a fresh one created
+            # under the same name. Our fd still points at the renamed (old) inode,
+            # so we must REOPEN by path — seeking the old fd would only re-stream
+            # stale content and never see new lines. Detect it by inode change, or
+            # by the on-disk file being shorter than our position (truncation /
+            # filemode="w" restart).
             try:
-                if os.path.getsize(log_path) < f.tell():
-                    f.seek(0)
-                    continue
+                st = os.stat(log_path)
+                rotated = (inode is not None and st.st_ino != inode) or st.st_size < f.tell()
             except OSError:
-                pass
+                rotated = False
+            if rotated:
+                f.close()
+                f, inode = _open_log(log_path)
+                continue
             time.sleep(0.5)
+    finally:
+        f.close()
 
 
 def create_app(config_dir, var_dir):
