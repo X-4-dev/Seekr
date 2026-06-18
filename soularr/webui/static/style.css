@@ -35,8 +35,6 @@ html, body {
 
 .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; }
 .brand-mark { color: var(--accent); font-size: 20px; }
-.header-links a { color: var(--muted); text-decoration: none; }
-.header-links a:hover { color: var(--text); }
 
 .layout { display: flex; height: calc(100% - 52px); }
 
