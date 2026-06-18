@@ -37,7 +37,7 @@ def handle_search_failure(album):
     with soularr.search_failure_lock:
         should_delete = soularr.remove_wanted_on_failure
         if soularr.enable_search_denylist:
-            denylist = soularr.load_search_denylist(soularr.denylist_file_path)
+            denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
             soularr.update_search_denylist(denylist, album["id"], False)
             soularr.save_search_denylist(soularr.denylist_file_path, denylist)
             if should_delete:
@@ -60,7 +60,7 @@ def purge_failed_from_wanted(all_failed):
     Writes a record of every DELETE'd album to failure_list.txt.
     """
     if soularr.enable_search_denylist:
-        denylist = soularr.load_search_denylist(soularr.denylist_file_path)
+        denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
         to_delete = [
             album for album in all_failed
             if soularr.is_search_denylisted(denylist, album["id"], soularr.max_search_failures)
@@ -121,7 +121,7 @@ def log_failures(failed_search, failed_grab):
 
 def update_denylist_from_results(all_failed, grab_list):
     """Updates and saves the search denylist based on this run's successes and failures."""
-    denylist = soularr.load_search_denylist(soularr.denylist_file_path)
+    denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
     for album in all_failed:
         soularr.update_search_denylist(denylist, album["id"], False)
     for album_id in grab_list:

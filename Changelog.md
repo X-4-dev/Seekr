@@ -384,6 +384,16 @@ The end-of-run handling in `grab_most_wanted` now processes only download failur
 
 ---
 
+### Behaviour: Search denylist entries decay over time
+
+**Problem:** Once an album reached `max_search_failures` it was denylisted permanently. `filter_list` excludes denylisted albums from every search, and the only thing that clears a denylist entry is a *successful* grab — which can never happen for an album that is never searched. So a one-time bad patch (no seeders online that week, a transient slskd hiccup counted as a search miss) could blackhole an album forever. The entry recorded a `last_attempt` timestamp but nothing ever read it.
+
+**Changed:** Denylist entries now age out. A new `denylist_decay_hours` setting (default 720 = 30 days, `0` disables) defines how long an album stays denylisted after its most recent failed attempt. `load_search_denylist` prunes expired entries on load via the new `prune_expired_denylist` (mirroring `prune_old_rejections`), so a once-denylisted album becomes eligible for searching again after a quiet period; if it succeeds it's cleared, and if it fails again it simply starts climbing back toward the threshold. Entries with a missing or unparseable `last_attempt` are kept (never guessed stale). The pruned view is written back on the next save, so expired entries leave `search_denylist.json` permanently. With `denylist_decay_hours = 0` the original never-expire behaviour is preserved.
+
+**New config key:** `denylist_decay_hours`
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
@@ -496,6 +506,12 @@ remove_wanted_on_failure = true
 enable_search_denylist = false
 max_search_failures = 3
 
+# NEW: Hours a denylisted album stays denylisted before it ages out and is
+# retried, measured from its last failed attempt. 0 = never expire (original
+# behaviour). Default 720 (30 days). Only applies when enable_search_denylist
+# = true.
+denylist_decay_hours = 720
+
 # NEW: Maximum rejected downloads from one user before they are permanently
 # added to ignored_users and written to rejected_users.txt. Every rejection
 # counts immediately — there is no per-album retry buffer.
@@ -550,7 +566,7 @@ All written to `--var-dir` (default: working directory, or `/data` in Docker).
 | `grab_list.json` | In-progress downloads. Persisted each poll cycle and resumed on restart. | Base version |
 | `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. | Base version |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with config `ignored_users`. | Base version |
-| `search_denylist.json` | Albums exceeding `max_search_failures`. Consulted when `enable_search_denylist = true`. | Original |
+| `search_denylist.json` | Albums exceeding `max_search_failures`. Consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. | Original |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Now actually written (was only counted in the original). | Original (fixed) |
 | `.current_page.txt` | Page counter for `search_type = incrementing_page`. | Original |
 | `.soularr.lock` | Prevents concurrent runs. Not used in Docker. | Original |

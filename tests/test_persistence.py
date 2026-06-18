@@ -62,6 +62,48 @@ class TestSearchDenylist:
         s.update_search_denylist(denylist, 7, success=True)
         assert denylist == {}
 
+    # --- time-based decay -------------------------------------------------- #
+    def test_prune_disabled_keeps_everything(self, s):
+        denylist = {"1": {"failures": 3, "last_attempt": _ts(hours_ago=10_000), "album_id": 1}}
+        assert s.prune_expired_denylist(denylist, 0) == denylist
+        assert s.prune_expired_denylist(denylist, -5) == denylist
+
+    def test_prune_drops_entries_past_window(self, s):
+        denylist = {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=200), "album_id": 1},  # stale
+            "2": {"failures": 3, "last_attempt": _ts(hours_ago=10), "album_id": 2},   # fresh
+        }
+        kept = s.prune_expired_denylist(denylist, 100)
+        assert "1" not in kept
+        assert "2" in kept
+
+    def test_prune_keeps_entry_with_bad_or_missing_timestamp(self, s):
+        denylist = {
+            "1": {"failures": 3, "album_id": 1},                              # no last_attempt
+            "2": {"failures": 3, "last_attempt": "garbage", "album_id": 2},   # unparseable
+        }
+        assert s.prune_expired_denylist(denylist, 100) == denylist
+
+    def test_load_applies_decay_and_resave_persists_it(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        s.save_search_denylist(path, {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=800), "album_id": 1},
+            "2": {"failures": 3, "last_attempt": _ts(hours_ago=1), "album_id": 2},
+        })
+        loaded = s.load_search_denylist(path, decay_hours=720)
+        assert set(loaded) == {"2"}
+        # The aged-out entry stays gone once the decayed view is written back.
+        s.save_search_denylist(path, loaded)
+        assert set(s.load_search_denylist(path, decay_hours=0)) == {"2"}
+
+    def test_load_default_decay_is_disabled(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        s.save_search_denylist(path, {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=10_000), "album_id": 1},
+        })
+        # No decay_hours arg => decay off => ancient entry retained.
+        assert set(s.load_search_denylist(path)) == {"1"}
+
 
 # --------------------------------------------------------------------------- #
 # atomic writes: an interrupted save must not corrupt the existing file

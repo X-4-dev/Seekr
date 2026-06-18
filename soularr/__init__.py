@@ -53,6 +53,7 @@ max_albums_per_run = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
+denylist_decay_hours = None
 search_workers = None
 search_min_interval = None
 per_artist_search = None

@@ -218,7 +218,7 @@ def filter_list(albums, in_flight_ids=None):
     in_flight_ids = in_flight_ids or set()
     if soularr.enable_search_denylist:
         candidates = []
-        denylist = soularr.load_search_denylist(soularr.denylist_file_path)
+        denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
         for album in albums:
             if not soularr.is_search_denylisted(denylist, album["id"], soularr.max_search_failures):
                 candidates.append(album)

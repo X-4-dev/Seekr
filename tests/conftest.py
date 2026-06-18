@@ -39,6 +39,7 @@ _DEFAULT_GLOBALS = {
     "remove_wanted_on_failure": True,
     "enable_search_denylist": False,
     "max_search_failures": 3,
+    "denylist_decay_hours": 0,
     "search_workers": 1,
     "search_min_interval": 0.0,
     "max_user_rejections": 3,

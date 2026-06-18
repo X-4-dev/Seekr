@@ -51,15 +51,55 @@ def _atomic_write(file_path, write_fn):
         raise
 
 
-def load_search_denylist(file_path):
+DENYLIST_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_expired_denylist(denylist, decay_hours):
+    """
+    Returns only the denylist entries whose most recent failure (last_attempt)
+    falls within the decay window (now - decay_hours). decay_hours <= 0 disables
+    decay and keeps every entry.
+
+    This lets an album that was denylisted long ago become eligible for searching
+    again after a quiet period, instead of being blocked forever until a
+    successful grab clears it — a denylisted album is never searched, so without
+    decay it could never earn that clearing success. An entry with a missing or
+    malformed last_attempt is kept (we can't prove it's stale).
+    """
+    if not denylist:
+        return {}
+    if decay_hours is None or decay_hours <= 0:
+        return denylist
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = {}
+    expired = 0
+    for album_key, entry in denylist.items():
+        last_attempt = entry.get("last_attempt") if isinstance(entry, dict) else None
+        try:
+            when = datetime.strptime(last_attempt, DENYLIST_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            # Unparseable/absent timestamp: keep it rather than guess it's stale.
+            kept[album_key] = entry
+            continue
+        if when >= cutoff:
+            kept[album_key] = entry
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Search denylist: aged out {expired} album(s) not retried within {decay_hours}h")
+    return kept
+
+
+def load_search_denylist(file_path, decay_hours=0):
     if not os.path.exists(file_path):
         return {}
     try:
         with open(file_path, "r") as file:
-            return json.load(file)
+            denylist = json.load(file)
     except (json.JSONDecodeError, IOError) as ex:
         logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
         return {}
+    return soularr.prune_expired_denylist(denylist, decay_hours)
 
 
 def save_search_denylist(file_path, denylist):
@@ -79,7 +119,7 @@ def is_search_denylisted(denylist, album_id, max_failures):
 def update_search_denylist(denylist, album_id, success):
     album_key = str(album_id)
     current_datetime = datetime.now()
-    current_datetime_str = current_datetime.strftime("%Y-%m-%dT%H:%M:%S")
+    current_datetime_str = current_datetime.strftime(DENYLIST_TS_FORMAT)
     if success:
         if album_key in denylist:
             logger.info("Removing album from denylist: %s", denylist[album_key]["album_id"])

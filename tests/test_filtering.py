@@ -217,6 +217,18 @@ class TestFilterList:
         result = s.filter_list(albums)
         assert [a["id"] for a in result] == [2]
 
+    def test_decayed_denylist_entry_is_searched_again(self, s):
+        from datetime import datetime, timedelta
+        s.enable_search_denylist = True
+        s.max_search_failures = 3
+        s.denylist_decay_hours = 720
+        stale = (datetime.now() - timedelta(hours=800)).strftime("%Y-%m-%dT%H:%M:%S")
+        # Exhausted but last attempted well outside the decay window -> eligible.
+        s.save_search_denylist(s.denylist_file_path,
+                               {"1": {"failures": 3, "last_attempt": stale, "album_id": 1}})
+        result = s.filter_list([self._album(1)])
+        assert [a["id"] for a in result] == [1]
+
     def test_does_not_mutate_input(self, s):
         s.enable_search_denylist = False
         s.title_blacklist = []

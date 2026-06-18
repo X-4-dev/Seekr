@@ -455,6 +455,9 @@ title_blacklist =
 remove_wanted_on_failure = true
 enable_search_denylist = false
 max_search_failures = 3
+# Hours a denylisted album stays denylisted before it ages out and is retried,
+# measured from its last failed attempt. 0 = never expire. Default 720 (30 days).
+denylist_decay_hours = 720
 
 # Opt-in hybrid per-artist search. false (default) = one search per wanted album.
 # true = group albums by artist and run one broad search per artist (shared across
@@ -522,7 +525,7 @@ These files are written to the `--var-dir` directory (default: working directory
 | `folder_cache.json` | Cached peer directory listings, slimmed to the fields the matcher uses. Entries expire after `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` and `rejection_decay_hours`. Accumulates across runs; entries age out of the decay window. |
-| `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. |
+| `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours` so a once-denylisted album is retried again. |
 | `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
 | `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
 | `.soularr.lock` | Lock file preventing concurrent runs. Stores the owning PID; a lock left behind by a crashed or killed process is detected as stale and replaced automatically. Not used in Docker. |

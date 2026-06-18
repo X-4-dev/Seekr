@@ -142,6 +142,12 @@ def load_settings(cfg):
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)
+    # How long (in hours) a denylisted album stays denylisted before it ages out
+    # and becomes eligible for searching again. Measured from the album's most
+    # recent failed attempt. A denylisted album is never searched, so without
+    # decay it can only be cleared by a success it can never get. 0 disables decay
+    # (entries persist until a successful grab clears them). Default: 30 days.
+    soularr.denylist_decay_hours = cfg.getint("Search Settings", "denylist_decay_hours", fallback=720)
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     soularr.search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
