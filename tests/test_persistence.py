@@ -106,6 +106,94 @@ class TestSearchDenylist:
 
 
 # --------------------------------------------------------------------------- #
+# download blocklist (album+peer temporary blocks)
+# --------------------------------------------------------------------------- #
+class TestDownloadBlocklist:
+    def test_block_adds_entry(self, s):
+        bl = {}
+        s.block_album_user(bl, 42, "peer1")
+        assert s.is_album_user_blocked(bl, 42, "peer1") is True
+        assert bl["42|peer1"]["album_id"] == 42
+        assert bl["42|peer1"]["username"] == "peer1"
+        assert "blocked_at" in bl["42|peer1"]
+
+    def test_block_is_scoped_to_album_and_user(self, s):
+        bl = {}
+        s.block_album_user(bl, 42, "peer1")
+        assert s.is_album_user_blocked(bl, 42, "peer2") is False  # other peer
+        assert s.is_album_user_blocked(bl, 99, "peer1") is False  # other album
+
+    def test_block_refreshes_timestamp(self, s):
+        bl = {"42|peer1": {"album_id": 42, "username": "peer1", "blocked_at": _ts(hours_ago=100)}}
+        old = bl["42|peer1"]["blocked_at"]
+        s.block_album_user(bl, 42, "peer1")
+        assert bl["42|peer1"]["blocked_at"] != old
+        assert len(bl) == 1  # refreshed, not duplicated
+
+    def test_roundtrip_save_load(self, s, tmp_path):
+        path = str(tmp_path / "bl.json")
+        bl = {"42|peer1": {"album_id": 42, "username": "peer1", "blocked_at": _ts(hours_ago=1)}}
+        s.save_download_blocklist(path, bl)
+        assert s.load_download_blocklist(path) == bl
+
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_download_blocklist(str(tmp_path / "nope.json")) == {}
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "bl.json"
+        path.write_text("{not json")
+        assert s.load_download_blocklist(str(path)) == {}
+
+    def test_prune_disabled_keeps_everything(self, s):
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=10_000)}}
+        assert s.prune_expired_download_blocks(bl, 0) == bl
+
+    def test_prune_drops_entries_past_window(self, s):
+        bl = {
+            "1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=800)},  # stale
+            "2|u": {"album_id": 2, "username": "u", "blocked_at": _ts(hours_ago=1)},    # fresh
+        }
+        kept = s.prune_expired_download_blocks(bl, 720)
+        assert set(kept) == {"2|u"}
+
+    def test_prune_keeps_bad_timestamp(self, s):
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": "garbage"}}
+        assert s.prune_expired_download_blocks(bl, 720) == bl
+
+    def test_load_applies_decay(self, s, tmp_path):
+        path = str(tmp_path / "bl.json")
+        s.save_download_blocklist(path, {
+            "1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=800)},
+            "2|u": {"album_id": 2, "username": "u", "blocked_at": _ts(hours_ago=1)},
+        })
+        assert set(s.load_download_blocklist(path, decay_hours=720)) == {"2|u"}
+
+    def test_save_ioerror_swallowed(self, s, monkeypatch):
+        monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+        s.save_download_blocklist("/whatever", {})  # must not raise
+
+    def test_count_blocked_peers(self, s):
+        bl = {
+            "1|a": {"album_id": 1, "username": "a", "blocked_at": "x"},
+            "1|b": {"album_id": 1, "username": "b", "blocked_at": "x"},
+            "2|a": {"album_id": 2, "username": "a", "blocked_at": "x"},
+        }
+        assert s.count_blocked_peers(bl, 1) == 2
+        assert s.count_blocked_peers(bl, 2) == 1
+        assert s.count_blocked_peers(bl, 3) == 0
+
+    def test_count_blocked_peers_survives_save_load(self, s, tmp_path):
+        # album_id stays an int across the JSON round-trip, so the count still matches.
+        path = str(tmp_path / "bl.json")
+        bl = {}
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "b")
+        s.save_download_blocklist(path, bl)
+        loaded = s.load_download_blocklist(path)
+        assert s.count_blocked_peers(loaded, 1) == 2
+
+
+# --------------------------------------------------------------------------- #
 # atomic writes: an interrupted save must not corrupt the existing file
 # --------------------------------------------------------------------------- #
 class TestAtomicWrite:

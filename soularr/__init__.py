@@ -54,6 +54,9 @@ remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
 denylist_decay_hours = None
+enable_download_blocklist = None
+download_block_decay_hours = None
+max_download_failures = None
 search_workers = None
 search_min_interval = None
 per_artist_search = None
@@ -71,6 +74,7 @@ lock_file_path = None
 config_file_path = None
 failure_file_path = None
 denylist_file_path = None
+download_blocklist_path = None
 search_blacklist = []
 title_blacklist = []
 
@@ -98,6 +102,14 @@ user_load = {}
 # across runs and pruned to a sliding decay window so old rejections age out and
 # only the recent count is compared against max_user_rejections.
 user_rejections = {}
+# Maps "album_id|username" -> {album_id, username, blocked_at}. A temporary block
+# on downloading a specific album from a specific peer, recorded on the first
+# failed transfer and aged out after download_block_decay_hours. Loaded once at
+# startup (pruned), consulted during enqueue candidate selection to skip a peer
+# that already failed for that album, and rewritten when a new block is recorded
+# during monitoring. Unlike the search denylist this never gives up on the album
+# itself — only on the bad peer, until the block decays.
+download_blocklist = {}
 # Locks guarding shared mutable state when the search/match phases run in
 # parallel (search_workers > 1). folder_cache_lock guards folder_cache,
 # failed_folders, inflight_fetches and broken_user; enqueue_lock guards the

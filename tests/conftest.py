@@ -40,6 +40,9 @@ _DEFAULT_GLOBALS = {
     "enable_search_denylist": False,
     "max_search_failures": 3,
     "denylist_decay_hours": 0,
+    "enable_download_blocklist": False,
+    "download_block_decay_hours": 0,
+    "max_download_failures": 0,
     "search_workers": 1,
     "search_min_interval": 0.0,
     "max_user_rejections": 3,
@@ -71,6 +74,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "broken_user", [])
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "user_rejections", {})
+    monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)
 
     # File paths -> temp dir.
@@ -78,6 +82,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "config_file_path", str(tmp_path / "config.ini"))
     monkeypatch.setattr(soularr, "failure_file_path", str(tmp_path / "failure_list.txt"))
     monkeypatch.setattr(soularr, "denylist_file_path", str(tmp_path / "search_denylist.json"))
+    monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))
     monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
     monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))

@@ -141,6 +141,62 @@ class TestPurgeFailedFromWanted:
 
 
 # --------------------------------------------------------------------------- #
+# purge_exhausted_download_albums (album-level give-up backstop)
+# --------------------------------------------------------------------------- #
+class TestPurgeExhaustedDownloadAlbums:
+    def _blocks(self, *pairs):
+        return {f"{aid}|{u}": {"album_id": aid, "username": u, "blocked_at": "x"}
+                for aid, u in pairs}
+
+    def test_disabled_when_threshold_zero(self, s, monkeypatch):
+        s.max_download_failures = 0
+        s.download_blocklist = self._blocks((1, "a"), (1, "b"), (1, "c"))
+        called = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid) or True)
+        s.purge_exhausted_download_albums([{"id": 1, "title": "T", "artistName": "A"}])
+        assert called == []
+
+    def test_below_threshold_not_removed(self, s, monkeypatch):
+        s.max_download_failures = 3
+        s.download_blocklist = self._blocks((1, "a"), (1, "b"))  # only 2 distinct peers
+        called = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid) or True)
+        s.purge_exhausted_download_albums([{"id": 1, "title": "T", "artistName": "A"}])
+        assert called == []
+
+    def test_at_threshold_removed_and_recorded(self, s, monkeypatch):
+        s.max_download_failures = 3
+        s.download_blocklist = self._blocks((1, "a"), (1, "b"), (1, "c"))
+        called = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid) or True)
+        s.purge_exhausted_download_albums([{"id": 1, "title": "T1", "artistName": "A"}])
+        assert called == [1]
+        with open(s.failure_file_path) as f:
+            assert "A - T1" in f.read()
+
+    def test_single_repeated_peer_never_gives_up(self, s, monkeypatch):
+        # One peer blocked for album 1 — even at a low threshold the distinct-peer
+        # count stays 1, so the album is never permanently dropped (decay handles it).
+        s.max_download_failures = 2
+        s.download_blocklist = self._blocks((1, "a"))
+        called = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid) or True)
+        s.purge_exhausted_download_albums([{"id": 1, "title": "T", "artistName": "A"}])
+        assert called == []
+
+    def test_only_exhausted_album_removed(self, s, monkeypatch):
+        s.max_download_failures = 2
+        s.download_blocklist = self._blocks((1, "a"), (1, "b"), (2, "a"))  # album 1 exhausted, 2 not
+        called = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid) or True)
+        s.purge_exhausted_download_albums([
+            {"id": 1, "title": "T1", "artistName": "A"},
+            {"id": 2, "title": "T2", "artistName": "B"},
+        ])
+        assert called == [1]
+
+
+# --------------------------------------------------------------------------- #
 # logging helpers (smoke tests — just confirm no crash)
 # --------------------------------------------------------------------------- #
 class TestLoggingHelpers:

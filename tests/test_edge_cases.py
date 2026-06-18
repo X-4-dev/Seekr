@@ -117,6 +117,49 @@ def test_grab_most_wanted_denylist_and_purge(s, monkeypatch):
     assert purged
 
 
+def test_grab_most_wanted_blocklist_skips_denylist_and_purge(s, monkeypatch):
+    # With the per-peer download blocklist on, a download failure must NOT feed
+    # the album-level search denylist or remove the album from the wanted list —
+    # the peer was blocked during monitoring and the album stays wanted.
+    s.enable_search_denylist = True
+    s.enable_download_blocklist = True
+    s.remove_wanted_on_failure = True
+    monkeypatch.setattr(s, "search_and_queue",
+                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    denylist_failures = []
+    purged = []
+    monkeypatch.setattr(s, "update_denylist_from_results",
+                        lambda failed, grab: denylist_failures.append(failed))
+    monkeypatch.setattr(s, "purge_failed_from_wanted", lambda f: purged.extend(f))
+    count = s.grab_most_wanted([{"id": 3}])
+    assert count == 1
+    # update_denylist_from_results still called (to clear successes) but with no
+    # download failures, and the legacy purge never runs.
+    assert denylist_failures == [[]]
+    assert purged == []
+
+
+def test_grab_most_wanted_blocklist_gives_up_at_threshold(s, monkeypatch):
+    # An album that has failed downloads from >= max_download_failures distinct
+    # peers is removed from the wanted list by the album-level give-up backstop.
+    s.enable_search_denylist = False
+    s.enable_download_blocklist = True
+    s.remove_wanted_on_failure = True
+    s.max_download_failures = 2
+    s.download_blocklist = {
+        "3|a": {"album_id": 3, "username": "a", "blocked_at": "x"},
+        "3|b": {"album_id": 3, "username": "b", "blocked_at": "x"},
+    }
+    monkeypatch.setattr(s, "search_and_queue",
+                        lambda albums: ({}, [], [{"id": 3, "title": "G", "artistName": "y"}]))
+    monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+    deleted = []
+    monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+    s.grab_most_wanted([{"id": 3}])
+    assert deleted == [3]
+
+
 # --------------------------------------------------------------------------- #
 # Persistence IOError branches
 # --------------------------------------------------------------------------- #

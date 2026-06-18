@@ -414,6 +414,31 @@ class TestTryEnqueue:
         assert ok is True
         assert s.user_load["u"] == 1
 
+    def test_blocked_peer_skipped(self, s, monkeypatch):
+        # Peer "u" is temporarily blocked for album 1 -> never even matched.
+        s.enable_download_blocklist = True
+        s.download_blocklist = {"1|u": {"album_id": 1, "username": "u", "blocked_at": "x"}}
+        called = []
+        monkeypatch.setattr(s, "check_for_match",
+                            lambda *a, **k: called.append(1) or (True, {"files": []}, "d"))
+        results = {"u": {"flac": ["dir"]}}
+        ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
+        assert ok is False
+        assert called == []  # blocked peer never reaches check_for_match
+
+    def test_block_for_other_album_does_not_skip(self, s, monkeypatch):
+        # A block on a *different* album must not skip this peer for album 1.
+        s.enable_download_blocklist = True
+        s.download_blocklist = {"99|u": {"album_id": 99, "username": "u", "blocked_at": "x"}}
+        directory = {"files": [{"filename": "song.flac"}]}
+        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac")
+        assert ok is True
+
     def test_failed_enqueue_releases_reservation(self, s, monkeypatch):
         directory = {"files": [{"filename": "song.flac"}]}
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))

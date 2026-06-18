@@ -301,6 +301,51 @@ class TestMonitorDownloads:
         assert len(failed) == 1
         assert 1 not in grab_list
 
+    def test_failed_album_records_download_block(self, s, mock_slskd, monkeypatch):
+        # With the blocklist on, failing every file blocks just that peer for the
+        # album (recorded + persisted) so it's skipped for that album next run.
+        s.enable_download_blocklist = True
+        s.download_blocklist = {}
+        saved = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_download_blocklist", lambda p, b: saved.append(dict(b)))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Aborted", 5, 0),
+            "b": ("Completed, Cancelled", 5, 0),
+        })
+        grab_list = {7: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "peerX", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "Completed, Aborted", "bytesTransferred": 5, "averageSpeed": 0}},
+                {"username": "peerX", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Cancelled", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        s.monitor_downloads(grab_list, [])
+        assert s.is_album_user_blocked(s.download_blocklist, 7, "peerX") is True
+        assert saved  # block was persisted to disk
+
+    def test_no_block_recorded_when_disabled(self, s, mock_slskd, monkeypatch):
+        s.enable_download_blocklist = False
+        s.download_blocklist = {}
+        saved = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_download_blocklist", lambda p, b: saved.append(1))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Aborted", 5, 0),
+        })
+        grab_list = {7: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "peerX", "id": "a", "filename": "fa", "file_dir": "d",
+                       "status": {"state": "Completed, Aborted", "bytesTransferred": 5, "averageSpeed": 0}}],
+        }}
+        s.monitor_downloads(grab_list, [])
+        assert s.download_blocklist == {}
+        assert saved == []
+
     def test_errored_file_requeued_then_exhausted(self, s, mock_slskd, monkeypatch):
         # Advancing clock so the 30s retry back-off always elapses between polls.
         clock = {"t": 1000.0}

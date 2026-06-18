@@ -119,6 +119,44 @@ def log_failures(failed_search, failed_grab):
         logger.info(f"Download failed for Album: {album['title']} - Artist: {album['artistName']}")
 
 
+def purge_exhausted_download_albums(failed_grab):
+    """
+    Album-level give-up backstop for the per-peer download blocklist. Removes from
+    discogsr's wanted list any album that has now failed downloads from at least
+    max_download_failures distinct peers (within the decay window — the count
+    comes from the persisted blocklist, whose expired entries are pruned on load).
+    Albums below the threshold stay wanted and are retried from other peers next
+    run. Writes a record of every removed album to failure_list.txt.
+
+    Counting distinct peers (not total attempts) means an album with a single
+    repeatedly-failing peer never crosses the threshold — that case is left to
+    block decay rather than a permanent give-up. max_download_failures <= 0
+    disables the backstop entirely (pure decay).
+    """
+    threshold = soularr.max_download_failures
+    if threshold <= 0:
+        return
+    exhausted = [
+        album for album in failed_grab
+        if soularr.count_blocked_peers(soularr.download_blocklist, album["id"]) >= threshold
+    ]
+    if not exhausted:
+        return
+    deleted = []
+    for album in exhausted:
+        if soularr.delete_from_wanted(album["id"]):
+            deleted.append(album)
+    if deleted:
+        with open(soularr.failure_file_path, "a") as f:
+            for album in deleted:
+                f.write(f"{album['artistName']} - {album['title']}\n")
+        logger.info(
+            f"Gave up on {len(deleted)} album(s) after failed downloads from "
+            f">= {threshold} distinct peer(s); removed from discogsr wanted list. "
+            f"Record written to {soularr.failure_file_path}"
+        )
+
+
 def update_denylist_from_results(all_failed, grab_list):
     """Updates and saves the search denylist based on this run's successes and failures."""
     denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)

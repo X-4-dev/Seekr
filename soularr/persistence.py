@@ -138,6 +138,104 @@ def update_search_denylist(denylist, album_id, success):
             }
 
 
+DOWNLOAD_BLOCK_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _download_block_key(album_id, username):
+    # album_id is always an int (no '|'), so the key is unique per (album, user)
+    # pair. We never split it back apart — album_id and username are also stored
+    # in the value — so a '|' inside a username is harmless.
+    return f"{album_id}|{username}"
+
+
+def prune_expired_download_blocks(blocklist, decay_hours):
+    """
+    Returns only the album+peer blocks whose blocked_at falls within the decay
+    window (now - decay_hours). decay_hours <= 0 disables decay and keeps every
+    block. An entry with a missing or unparseable blocked_at is kept.
+
+    A block records that downloading a specific album from a specific peer failed,
+    so that peer is skipped for that album on subsequent runs — without giving up
+    on the album itself (other peers are still tried, and the album stays wanted).
+    Decay lets a peer that had a transient problem become eligible for that album
+    again later. Mirrors prune_expired_denylist.
+    """
+    if not blocklist:
+        return {}
+    if decay_hours is None or decay_hours <= 0:
+        return blocklist
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = {}
+    expired = 0
+    for key, entry in blocklist.items():
+        blocked_at = entry.get("blocked_at") if isinstance(entry, dict) else None
+        try:
+            when = datetime.strptime(blocked_at, DOWNLOAD_BLOCK_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            # Unparseable/absent timestamp: keep it rather than guess it's stale.
+            kept[key] = entry
+            continue
+        if when >= cutoff:
+            kept[key] = entry
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Download blocklist: aged out {expired} album+peer block(s) past the decay window")
+    return kept
+
+
+def load_download_blocklist(file_path, decay_hours=0):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as file:
+            blocklist = json.load(file)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
+        return {}
+    return soularr.prune_expired_download_blocks(blocklist, decay_hours)
+
+
+def save_download_blocklist(file_path, blocklist):
+    try:
+        _atomic_write(file_path, lambda file: json.dump(blocklist, file, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving download blocklist: {ex}")
+
+
+def is_album_user_blocked(blocklist, album_id, username):
+    return _download_block_key(album_id, username) in blocklist
+
+
+def count_blocked_peers(blocklist, album_id):
+    """
+    Number of distinct peers currently blocked for album_id. Because expired
+    blocks are pruned on load, this is effectively the count of distinct peers
+    that have failed this album within the decay window — the signal the
+    album-level download give-up threshold (max_download_failures) checks.
+    """
+    return sum(
+        1 for entry in blocklist.values()
+        if isinstance(entry, dict) and entry.get("album_id") == album_id
+    )
+
+
+def block_album_user(blocklist, album_id, username):
+    """
+    Records (or refreshes) a temporary block on downloading album_id from
+    username. Block-on-first-failure: one failed transfer is enough. Refreshing
+    blocked_at on a repeat failure restarts the decay window. Mutates blocklist.
+    """
+    key = _download_block_key(album_id, username)
+    now = datetime.now().strftime(DOWNLOAD_BLOCK_TS_FORMAT)
+    if key in blocklist:
+        blocklist[key]["blocked_at"] = now
+        logger.info(f"Refreshed download block for album {album_id} from peer {username}")
+    else:
+        blocklist[key] = {"album_id": album_id, "username": username, "blocked_at": now}
+        logger.info(f"Blocking downloads of album {album_id} from peer {username} (transfer failed)")
+
+
 def load_rejected_users(file_path):
     if not os.path.exists(file_path):
         return []

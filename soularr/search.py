@@ -354,6 +354,11 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
         if username in soularr.ignored_users:
             logger.debug(f"Skipping ignored user: {username}")
             continue
+        if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
+            soularr.download_blocklist, album["id"], username
+        ):
+            logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
+            continue
         if allowed_filetype not in results[username]:
             continue
         logger.debug(f"Parsing result from user: {username}")
@@ -439,6 +444,11 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False):
         for username in results:
             if username in soularr.ignored_users:
                 logger.debug(f"Skipping ignored user: {username}")
+                continue
+            if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
+                soularr.download_blocklist, album["id"], username
+            ):
+                logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
                 continue
             if allowed_filetype not in results[username]:
                 continue

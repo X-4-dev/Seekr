@@ -361,7 +361,7 @@ The single ~2,900-line `soularr.py` is now the `soularr/` package, with each for
 | `monitor.py` | Download-state classification and the monitoring loop |
 | `failures.py` | Failure list, search-failure handling, denylist reconciliation |
 | `discogsr.py` | Fetching and removing discogsr wanted records |
-| `persistence.py` | Denylist, rejected users, rejections, folder cache, grab list |
+| `persistence.py` | Search denylist, download blocklist, rejected users, rejections, folder cache, grab list |
 | `config_loader.py` | Argument parsing and `config.ini` loading into the globals |
 | `cli.py` | Per-cycle orchestration, resume logic, and `main()` |
 
@@ -458,6 +458,19 @@ max_search_failures = 3
 # Hours a denylisted album stays denylisted before it ages out and is retried,
 # measured from its last failed attempt. 0 = never expire. Default 720 (30 days).
 denylist_decay_hours = 720
+# Handle download (transfer) failures per-peer: a failed transfer temporarily
+# blocks just that album+peer pair (so the album is retried from another peer
+# next run) instead of counting toward the search denylist or dropping the album
+# from the wanted list. Default true.
+enable_download_blocklist = true
+# Hours an album+peer download block lasts before it ages out. 0 = never expire.
+# Default 720 (30 days).
+download_block_decay_hours = 720
+# Album-level give-up backstop: once an album has failed downloads from at least
+# this many distinct peers (within the decay window), it is removed from the
+# wanted list instead of being retried forever. 0 = no give-up (decay only).
+# Applies only when enable_download_blocklist and remove_wanted_on_failure are on.
+max_download_failures = 5
 
 # Opt-in hybrid per-artist search. false (default) = one search per wanted album.
 # true = group albums by artist and run one broad search per artist (shared across
@@ -526,6 +539,8 @@ These files are written to the `--var-dir` directory (default: working directory
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` and `rejection_decay_hours`. Accumulates across runs; entries age out of the decay window. |
 | `search_denylist.json` | Albums that have failed to match repeatedly. Skipped when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours` so a once-denylisted album is retried again. |
+| `download_blocklist.json` | Temporary album+peer blocks from failed downloads, written when `enable_download_blocklist = true`. A blocked peer is skipped for that album until the block ages out after `download_block_decay_hours`; the album itself stays wanted and is retried from other peers. |
+| `download_blocklist.json` | Temporary album+peer blocks from failed downloads, written when `enable_download_blocklist = true`. A blocked peer is skipped for that album until the block ages out after `download_block_decay_hours`; the album itself stays wanted and is retried from other peers. |
 | `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
 | `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
 | `.soularr.lock` | Lock file preventing concurrent runs. Stores the owning PID; a lock left behind by a crashed or killed process is detected as stale and replaced automatically. Not used in Docker. |

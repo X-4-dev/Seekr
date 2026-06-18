@@ -23,8 +23,16 @@ def grab_most_wanted(albums, in_flight=None):
     Successful albums are deleted from discogsr's wanted list at staging time.
     Search failures are accounted for and removed immediately (see
     handle_search_failure) so a mid-cycle restart won't re-search them. Download
-    failures are deleted from discogsr here only when remove_wanted_on_failure is
-    set AND (denylist disabled OR the album has hit max_search_failures).
+    failures are treated as a per-peer problem: with enable_download_blocklist on
+    (the default) each failed transfer temporarily blocks just that album+peer
+    pair (recorded during monitoring) and the album stays wanted to be retried
+    from another peer next run — it is not counted toward the search denylist, and
+    is removed from discogsr only once it has failed downloads from
+    max_download_failures distinct peers (the album-level give-up backstop). With
+    the blocklist off, the legacy behaviour
+    applies: download failures are deleted from discogsr here when
+    remove_wanted_on_failure is set AND (denylist disabled OR the album has hit
+    max_search_failures).
 
     in_flight holds albums still queued/downloading in slskd from a previous run
     (the persisted grab list). They were excluded from this cycle's search (so
@@ -51,11 +59,24 @@ def grab_most_wanted(albums, in_flight=None):
     soularr.log_failures(failed_search, failed_grab)
     # Search failures were already handled (denylist + wanted removal) the instant
     # they happened in search_and_queue, so only download failures remain to
-    # process here. grab_list successes are still cleared from the denylist.
+    # process here.
     if soularr.enable_search_denylist:
-        soularr.update_denylist_from_results(failed_grab, grab_list)
+        # Successful grabs always clear any prior search-failure denylist entry.
+        # Download failures only count toward the album-level search denylist when
+        # the per-peer download blocklist is off; with it on they were recorded as
+        # album+peer blocks during monitoring and must not also penalise the album.
+        denylist_failures = [] if soularr.enable_download_blocklist else failed_grab
+        soularr.update_denylist_from_results(denylist_failures, grab_list)
+    # When the download blocklist is on, a download failure blocks only the bad
+    # peer — the album stays wanted and is retried from other peers next run. It
+    # is removed from discogsr only once it crosses the album-level give-up
+    # threshold (failed downloads from max_download_failures distinct peers).
+    # With the blocklist off, the legacy purge applies to every download failure.
     if soularr.remove_wanted_on_failure and len(failed_grab) > 0:
-        soularr.purge_failed_from_wanted(failed_grab)
+        if soularr.enable_download_blocklist:
+            soularr.purge_exhausted_download_albums(failed_grab)
+        else:
+            soularr.purge_failed_from_wanted(failed_grab)
     return len(failed_search) + len(failed_grab)
 
 

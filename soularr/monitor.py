@@ -112,7 +112,26 @@ def monitor_downloads(grab_list, failed_grab):
             with failed_grab_lock:
                 failed_grab.extend(thread_failed)
 
-    def delete_album(reason):
+    def block_failing_peers(usernames):
+        """
+        Temporarily block the given peer(s) for the current album so they aren't
+        retried for it until the block decays. Recorded immediately on the first
+        failed transfer — a failed download is a per-peer problem, so the album
+        itself stays wanted and is re-searched against other peers next run rather
+        than being counted toward the album-level search denylist.
+        """
+        if not soularr.enable_download_blocklist:
+            return
+        recorded = False
+        for username in {u for u in usernames if u}:
+            soularr.block_album_user(soularr.download_blocklist, album_id, username)
+            recorded = True
+        if recorded:
+            soularr.save_download_blocklist(soularr.download_blocklist_path, soularr.download_blocklist)
+
+    def delete_album(reason, block_users=None):
+        if block_users:
+            block_failing_peers(block_users)
         soularr.cancel_and_delete(grab_list[album_id]["files"])
         logger.info(f"{reason} Album: {grab_list[album_id]['title']} Artist: {grab_list[album_id]['artist']}")
         failed_grab.append({
@@ -144,7 +163,7 @@ def monitor_downloads(grab_list, failed_grab):
         Returns True if the album was deleted and the outer loop should break.
         """
         if len(problems) == len(grab_list[album_id]["files"]):
-            delete_album("Failed grab of")
+            delete_album("Failed grab of", block_users=[p["username"] for p in problems])
             return True
         for download_file in grab_list[album_id]["files"]:
             if file["filename"] == download_file["filename"]:
@@ -177,10 +196,10 @@ def monitor_downloads(grab_list, failed_grab):
                         download_file["id"] = requeue[0]["id"]
                         _ = soularr.slskd_download_status(grab_list[album_id]["files"])
                     else:
-                        delete_album("Failed grab of")
+                        delete_album("Failed grab of", block_users=[file["username"]])
                         return True
                 else:
-                    delete_album("Failed grab of")
+                    delete_album("Failed grab of", block_users=[file["username"]])
                     return True
         return False
 
@@ -212,7 +231,10 @@ def monitor_downloads(grab_list, failed_grab):
             return False
         grab_list[album_id]["vanished_polls"] = grab_list[album_id].get("vanished_polls", 0) + 1
         if grab_list[album_id]["vanished_polls"] >= soularr.vanished_transfer_polls:
-            delete_album("Transfers vanished from slskd for")
+            delete_album(
+                "Transfers vanished from slskd for",
+                block_users=[f["username"] for f in files if f.get("status_missing")],
+            )
             return False
         logger.warning(
             f"Transfer(s) missing from slskd "
@@ -254,7 +276,7 @@ def monitor_downloads(grab_list, failed_grab):
                     f"User {rejecting_user} has been auto-added to ignored_users "
                     f"after {rejection_count} rejected download(s)"
                 )
-        delete_album("Rejected download, re-queuing for next search run:")
+        delete_album("Rejected download, re-queuing for next search run:", block_users=[rejecting_user])
         return True
 
     poll_count = 0
@@ -294,7 +316,15 @@ def monitor_downloads(grab_list, failed_grab):
                 )
                 continue
             if state == "stalled":
-                delete_album("Stalled (no transfer progress) for")
+                # Block the peer(s) we were still waiting on — the ones whose
+                # transfers never finished — not any disk that already succeeded.
+                delete_album(
+                    "Stalled (no transfer progress) for",
+                    block_users=[
+                        f["username"] for f in grab_list[album_id]["files"]
+                        if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
+                    ],
+                )
                 continue
             # state == "downloading": handle problems or completion normally
             if problems is not None:

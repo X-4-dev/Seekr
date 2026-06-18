@@ -63,6 +63,7 @@ def setup_file_paths(args):
     soularr.config_file_path = os.path.join(args.config_dir, "config.ini")
     soularr.failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
     soularr.denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
+    soularr.download_blocklist_path = os.path.join(args.var_dir, "download_blocklist.json")
     soularr.rejected_users_path = os.path.join(args.var_dir, "rejected_users.txt")
     soularr.rejections_path = os.path.join(args.var_dir, "rejections.json")
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
@@ -148,6 +149,21 @@ def load_settings(cfg):
     # decay it can only be cleared by a success it can never get. 0 disables decay
     # (entries persist until a successful grab clears them). Default: 30 days.
     soularr.denylist_decay_hours = cfg.getint("Search Settings", "denylist_decay_hours", fallback=720)
+    # Download (transfer) failures are handled per-peer, not per-album: instead of
+    # counting toward the search denylist or dropping the album from the wanted
+    # list, a failed transfer temporarily blocks just that album+peer pair so the
+    # album is retried next run from a different peer. Default on.
+    soularr.enable_download_blocklist = cfg.getboolean("Search Settings", "enable_download_blocklist", fallback=True)
+    # How long (in hours) an album+peer download block lasts before it ages out
+    # and that peer becomes eligible for that album again. 0 disables decay
+    # (blocks persist forever). Default: 30 days.
+    soularr.download_block_decay_hours = cfg.getint("Search Settings", "download_block_decay_hours", fallback=720)
+    # Album-level give-up backstop for the download blocklist: once an album has
+    # failed downloads from at least this many distinct peers (within the decay
+    # window), it is removed from the wanted list instead of being retried forever.
+    # 0 disables the backstop (rely on decay only). Only applies when
+    # enable_download_blocklist and remove_wanted_on_failure are both on.
+    soularr.max_download_failures = cfg.getint("Search Settings", "max_download_failures", fallback=5)
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     soularr.search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
@@ -195,6 +211,11 @@ def initialize_runtime_state(cfg):
     # rather than resetting every invocation; entries outside the decay window
     # are pruned on load so old rejections age out.
     soularr.user_rejections = soularr.load_rejections(soularr.rejections_path, soularr.rejection_decay_hours)
+    # Temporary album+peer download blocks, pruned to the decay window on load so
+    # peers that failed long ago become eligible again.
+    soularr.download_blocklist = soularr.load_download_blocklist(
+        soularr.download_blocklist_path, soularr.download_block_decay_hours
+    )
     # Total folder entries kept across all users (0 = unlimited). Full peer
     # directory listings are heavy, so this bounds memory regardless of TTL.
     soularr.folder_cache_max_folders = cfg.getint("Slskd", "folder_cache_max_folders", fallback=5000)

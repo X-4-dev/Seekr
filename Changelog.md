@@ -394,6 +394,25 @@ The end-of-run handling in `grab_most_wanted` now processes only download failur
 
 ---
 
+### Behaviour: Download failures blocked per-peer instead of per-album
+
+**Problem:** A failed *download* (a transfer that timed out, errored, was cancelled/aborted, stalled, vanished from slskd, or was rejected) was handled the same way as a failed *search*: it incremented the album-level search denylist and, with `remove_wanted_on_failure`, dropped the album from the wanted list. But a download failure is almost always a problem with the *peer*, not the album — the album matched fine, one peer just couldn't deliver. Penalising the album meant a single bad peer could denylist or unmonitor an album that other peers had readily available.
+
+**Changed:** Download failures are now tracked per (album, peer) pair in a new `download_blocklist.json`, decoupled from the search denylist:
+- On the first failed transfer, that specific peer is blocked for that specific album (block-on-first-failure) and the block is persisted immediately. Only the failing peer is blocked — a peer that delivered its part of a multi-disc album is not.
+- During enqueue candidate selection (`try_enqueue` / `try_multi_enqueue`), peers blocked for the album are skipped, so the next run retries the album from a *different* peer.
+- The album itself stays wanted: download failures no longer increment the search denylist and no longer remove the album from discogsr. Successful grabs still clear any prior search-failure denylist entry.
+- Blocks age out after `download_block_decay_hours` (same decay mechanism as the search denylist), so a peer that had a transient problem becomes eligible for that album again later.
+- Gated by `enable_download_blocklist` (default on). With it off, the legacy behaviour is preserved exactly (download failures feed the denylist / wanted removal).
+
+**Album-level give-up backstop:** so a truly undownloadable album isn't retried forever, `max_download_failures` (default 5) removes an album from the wanted list once it has failed downloads from that many *distinct* peers within the decay window (the count comes from the persisted blocklist). Counting distinct peers — not total attempts — means an album with a single repeatedly-failing peer never crosses the threshold and is left to block decay instead. `0` disables the backstop (pure decay). It only applies when `enable_download_blocklist` and `remove_wanted_on_failure` are both on.
+
+The blocklist is loaded once at startup (pruned to the decay window), consulted in-memory during the search/enqueue phase, and rewritten when a new block is recorded during monitoring. Rejections keep their existing global per-user counter (`max_user_rejections`) *and* now also record an album+peer block.
+
+**New config keys:** `enable_download_blocklist`, `download_block_decay_hours`, `max_download_failures`
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
@@ -512,6 +531,24 @@ max_search_failures = 3
 # = true.
 denylist_decay_hours = 720
 
+# NEW: Handle download (transfer) failures per-peer rather than per-album. A
+# failed transfer temporarily blocks just that album+peer pair (written to
+# download_blocklist.json) instead of counting toward the search denylist or
+# dropping the album from the wanted list, so the album is retried from another
+# peer next run. Default true; false restores the legacy album-level behaviour.
+enable_download_blocklist = true
+
+# NEW: Hours an album+peer download block lasts before it ages out and that peer
+# becomes eligible for that album again. 0 = never expire. Default 720 (30 days).
+download_block_decay_hours = 720
+
+# NEW: Album-level give-up backstop for the download blocklist. Once an album has
+# failed downloads from at least this many distinct peers (within the decay
+# window), it is removed from the wanted list instead of being retried forever.
+# 0 = no give-up (rely on decay only). Only applies when enable_download_blocklist
+# and remove_wanted_on_failure are both on.
+max_download_failures = 5
+
 # NEW: Maximum rejected downloads from one user before they are permanently
 # added to ignored_users and written to rejected_users.txt. Every rejection
 # counts immediately — there is no per-album retry buffer.
@@ -567,6 +604,7 @@ All written to `--var-dir` (default: working directory, or `/data` in Docker).
 | `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. | Base version |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with config `ignored_users`. | Base version |
 | `search_denylist.json` | Albums exceeding `max_search_failures`. Consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. | Original |
+| `download_blocklist.json` | Temporary album+peer blocks from failed downloads. Written when `enable_download_blocklist = true`; blocked peers are skipped for that album until they age out after `download_block_decay_hours`. | New |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Now actually written (was only counted in the original). | Original (fixed) |
 | `.current_page.txt` | Page counter for `search_type = incrementing_page`. | Original |
 | `.soularr.lock` | Prevents concurrent runs. Not used in Docker. | Original |
