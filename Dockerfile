@@ -16,6 +16,10 @@ COPY run.sh ./
 RUN sed -i 's/\r$//' run.sh \
     && chmod +x run.sh
 
+# WebUI (log viewer + config editor). Served by soularr.webui when WEBUI_ENABLED
+# is true (the default); templates/static ship inside the soularr/ package above.
+EXPOSE 8265
+
 ENV PYTHONUNBUFFERED=1
 ENV IN_DOCKER=Yes
 # Cap glibc per-thread malloc arenas: the import/search threads otherwise

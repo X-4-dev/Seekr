@@ -245,6 +245,33 @@ Both `hasFreeUploadSlot` and `uploadSpeed` are already present in every SLSKD se
 
 ---
 
+### Always-on persistent log file
+
+**Previous behaviour:** Soularr logged to the console only unless a `[Logging] filename` was explicitly configured. With nothing set, a finished run left no record on disk to inspect later.
+
+**New behaviour:** Logging now goes to **both** the console (so `docker logs` is unchanged) **and** a persistent, rotating log file, regardless of any other setting. The file defaults to `<var_dir>/soularr.log` (`/data/soularr.log` under Docker), is **appended** to across the per-cycle process restarts `run.sh` performs, and rotates at ~5 MB keeping 3 backups so it can't fill the data volume. `[Logging] filename` still overrides the location (relative paths resolve against the var dir); `filemode` still controls append vs truncate. If the file can't be opened, Soularr falls back to console-only logging rather than crashing the run.
+
+This file is what the new [WebUI](#webui) log viewer tails.
+
+---
+
+## WebUI
+
+A lightweight web interface (Flask + Waitress) for watching the live log and editing `config.ini` from a browser — no shelling into the container required. It is served on **port 8265** and is **enabled by default**; set `WEBUI_ENABLED=false` to turn it off.
+
+It runs as its own long-lived process started by `run.sh`, separate from the scheduled run loop, and is deliberately minimal:
+
+- **Logs** — streams the persistent log file live over Server-Sent Events, with severity colour-coding, an auto-scroll toggle, and a clear button. (It tails the same file described in [Always-on persistent log file](#always-on-persistent-log-file).)
+- **Settings** — loads `config.ini` into an editor and saves it back to disk. Saves are written atomically, so a run that happens to start mid-save always reads a complete file. Config changes are picked up on the next run (see [Reloading Configuration](#reloading-configuration)).
+
+It does **not** trigger runs and has **no authentication**, so expose it only on a trusted network (or behind your own authenticating reverse proxy). Docker users need to publish the port — the bundled `docker-compose.yml` maps `8265:8265`. Launched standalone, it honours the same `--config-dir`/`--var-dir` flags as Soularr plus `--host`/`--port`:
+
+```sh
+python -m soularr.webui --config-dir /data --var-dir /data
+```
+
+---
+
 ## Performance
 
 ### Album matching ~48x faster
@@ -543,6 +570,7 @@ These files are written to the `--var-dir` directory (default: working directory
 | `failure_list.txt` | Plain-text list of albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. |
 | `.current_page.txt` | Current page counter. Only used when `search_type = incrementing_page`. |
 | `.soularr.lock` | Lock file preventing concurrent runs. Stores the owning PID; a lock left behind by a crashed or killed process is detected as stale and replaced automatically. Not used in Docker. |
+| `soularr.log` | Persistent, rotating log file written on every run (in addition to console output). Appended across runs, rotates at ~5 MB keeping 3 backups. Location overridable via `[Logging] filename`. Tailed by the WebUI log viewer. |
 
 ## Troubleshooting
 

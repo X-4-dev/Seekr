@@ -72,6 +72,9 @@ rejection_decay_hours = None
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None
+# Path of the always-on persistent log file (default <var_dir>/soularr.log).
+# Set in setup_file_paths; an explicit [Logging] filename can override it.
+log_file_path = None
 failure_file_path = None
 denylist_file_path = None
 download_blocklist_path = None

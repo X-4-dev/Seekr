@@ -61,6 +61,9 @@ def setup_file_paths(args):
     """Set all global file path variables derived from the parsed args."""
     soularr.lock_file_path = os.path.join(args.var_dir, ".soularr.lock")
     soularr.config_file_path = os.path.join(args.config_dir, "config.ini")
+    # Default location of the persistent log file. An explicit [Logging] filename
+    # overrides it (resolve_log_path handles relative paths against var_dir).
+    soularr.log_file_path = os.path.join(args.var_dir, "soularr.log")
     soularr.failure_file_path = os.path.join(args.var_dir, "failure_list.txt")
     soularr.denylist_file_path = os.path.join(args.var_dir, "search_denylist.json")
     soularr.download_blocklist_path = os.path.join(args.var_dir, "download_blocklist.json")

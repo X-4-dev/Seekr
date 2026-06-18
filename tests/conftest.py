@@ -80,6 +80,7 @@ def reset_state(monkeypatch, tmp_path):
     # File paths -> temp dir.
     monkeypatch.setattr(soularr, "lock_file_path", str(tmp_path / ".soularr.lock"))
     monkeypatch.setattr(soularr, "config_file_path", str(tmp_path / "config.ini"))
+    monkeypatch.setattr(soularr, "log_file_path", str(tmp_path / "soularr.log"))
     monkeypatch.setattr(soularr, "failure_file_path", str(tmp_path / "failure_list.txt"))
     monkeypatch.setattr(soularr, "denylist_file_path", str(tmp_path / "search_denylist.json"))
     monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))

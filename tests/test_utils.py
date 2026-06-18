@@ -1,6 +1,7 @@
 """Tests for utility helpers: docker detection, version checking, logging setup, proxy, interpolation."""
 import configparser
 import logging
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -80,28 +81,70 @@ class TestIsSlskdVersionSupported:
 # setup_logging
 # --------------------------------------------------------------------------- #
 class TestSetupLogging:
-    def test_uses_logging_section(self, s, monkeypatch):
+    def _capture(self, s, monkeypatch):
+        """Capture the kwargs passed to basicConfig instead of reconfiguring the
+        real root logger (which would leak handlers across tests)."""
         captured = {}
         monkeypatch.setattr(s.logging, "basicConfig", lambda **kw: captured.update(kw))
+        return captured
+
+    def test_uses_logging_section(self, s, monkeypatch):
+        captured = self._capture(s, monkeypatch)
         cfg = configparser.ConfigParser(interpolation=None)
         cfg["Logging"] = {"level": "DEBUG", "format": "%(message)s"}
         s.setup_logging(cfg)
         assert captured["level"] == "DEBUG"
 
     def test_ignores_unknown_keys(self, s, monkeypatch):
-        captured = {}
-        monkeypatch.setattr(s.logging, "basicConfig", lambda **kw: captured.update(kw))
+        captured = self._capture(s, monkeypatch)
         cfg = configparser.ConfigParser()
         cfg["Logging"] = {"level": "INFO", "bogus": "x"}
         s.setup_logging(cfg)
+        # Only level + handlers reach basicConfig now; unknown keys never do.
         assert "bogus" not in captured
+        assert captured["level"] == "INFO"
 
-    def test_falls_back_to_default_conf(self, s, monkeypatch):
-        captured = {}
-        monkeypatch.setattr(s.logging, "basicConfig", lambda **kw: captured.update(kw))
+    def test_falls_back_to_default_level(self, s, monkeypatch):
+        captured = self._capture(s, monkeypatch)
         cfg = configparser.ConfigParser()  # no Logging section
         s.setup_logging(cfg)
-        assert captured == s.DEFAULT_LOGGING_CONF
+        assert captured["level"] == s.DEFAULT_LOGGING_CONF["level"]
+
+    def test_attaches_console_and_file_handlers(self, s, monkeypatch):
+        captured = self._capture(s, monkeypatch)
+        s.setup_logging(configparser.ConfigParser())
+        handler_types = {type(h).__name__ for h in captured["handlers"]}
+        assert "StreamHandler" in handler_types
+        assert "RotatingFileHandler" in handler_types
+
+    def test_persists_log_file_in_append_mode(self, s, tmp_path, monkeypatch):
+        # Pre-seed the file so we can prove setup_logging appends rather than
+        # truncating across the per-cycle process restarts run.sh performs.
+        log_path = tmp_path / "soularr.log"
+        log_path.write_text("previous run line\n", encoding="utf-8")
+        monkeypatch.setattr(s, "log_file_path", str(log_path))
+        try:
+            s.setup_logging(configparser.ConfigParser())
+            logging.getLogger("soularr").warning("new run line")
+        finally:
+            # Detach/flush the handlers we attached so the file is written and we
+            # don't leak handles into other tests.
+            root = logging.getLogger()
+            for h in list(root.handlers):
+                root.removeHandler(h)
+                h.close()
+        contents = log_path.read_text(encoding="utf-8")
+        assert "previous run line" in contents
+        assert "new run line" in contents
+
+    def test_falls_back_to_console_when_file_unopenable(self, s, monkeypatch):
+        captured = self._capture(s, monkeypatch)
+        # Point the log at a path whose parent is a file, so the directory can't
+        # be created and the file can't be opened.
+        monkeypatch.setattr(s, "log_file_path", os.path.join(__file__, "soularr.log"))
+        s.setup_logging(configparser.ConfigParser())
+        handler_types = {type(h).__name__ for h in captured["handlers"]}
+        assert handler_types == {"StreamHandler"}
 
 
 # --------------------------------------------------------------------------- #

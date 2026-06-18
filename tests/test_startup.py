@@ -46,6 +46,7 @@ class TestSetupFilePaths:
         s.setup_file_paths(args)
         assert s.lock_file_path == os.path.join("/var", ".soularr.lock")
         assert s.config_file_path == os.path.join("/cfg", "config.ini")
+        assert s.log_file_path == os.path.join("/var", "soularr.log")
         assert s.failure_file_path == os.path.join("/var", "failure_list.txt")
         assert s.denylist_file_path == os.path.join("/var", "search_denylist.json")
         assert s.rejected_users_path == os.path.join("/var", "rejected_users.txt")

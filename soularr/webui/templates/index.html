@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Soularr</title>
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <header class="header">
+        <div class="brand">
+            <span class="brand-mark">&#9835;</span>
+            <span class="brand-name">Soularr</span>
+        </div>
+        <div class="header-links">
+            <a href="https://github.com/mrusse/soularr" target="_blank" rel="noopener">GitHub</a>
+        </div>
+    </header>
+
+    <div class="layout">
+        <nav class="sidebar">
+            <button class="nav-btn active" id="nav-logs" onclick="showView('logs', this)">Logs</button>
+            <button class="nav-btn" id="nav-settings" onclick="showView('settings', this)">Settings</button>
+        </nav>
+
+        <main class="content">
+            <section class="view active" id="view-logs">
+                <div class="toolbar">
+                    <button class="btn active" id="scroll-btn" onclick="toggleScroll()">Auto-scroll</button>
+                    <button class="btn" onclick="clearLog()">Clear</button>
+                    <span class="status" id="stream-status">connecting&hellip;</span>
+                </div>
+                <div class="log" id="log"></div>
+            </section>
+
+            <section class="view" id="view-settings">
+                <div class="toolbar">
+                    <button class="btn" id="save-btn" onclick="saveConfig()">Save</button>
+                    <span class="config-path" id="config-path"></span>
+                </div>
+                <textarea class="config-editor" id="config-editor" spellcheck="false"
+                          placeholder="Loading config&hellip;"></textarea>
+            </section>
+        </main>
+    </div>
+
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

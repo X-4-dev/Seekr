@@ -4,6 +4,7 @@ lock file, and logging configuration.
 """
 import os
 import logging
+import logging.handlers
 
 import soularr
 
@@ -16,6 +17,13 @@ DEFAULT_LOGGING_CONF = {
     "format": "[%(levelname)s|%(module)s|L%(lineno)d] %(asctime)s: %(message)s",
     "datefmt": "%Y-%m-%dT%H:%M:%S%z",
 }
+
+# Rotation bounds for the always-on persistent log file. The file is appended to
+# across every per-cycle process restart (see run.sh), so without rotation it
+# would grow unbounded. ~5 MB x 3 backups keeps recent history without filling
+# the mounted data volume.
+LOG_MAX_BYTES = 5_000_000
+LOG_BACKUP_COUNT = 3
 
 
 def trim_memory():
@@ -93,10 +101,73 @@ def acquire_lock_file():
     return True
 
 
+def resolve_log_path(filename=None):
+    """
+    Resolve the path of the persistent log file. Defaults to
+    soularr.log_file_path (``<var_dir>/soularr.log``, set by setup_file_paths).
+    An explicit [Logging] filename overrides it: an absolute path is used as-is,
+    a relative path is resolved against the var dir so it lands alongside the
+    other runtime files (and inside the mounted /data dir under Docker). The
+    WebUI log viewer resolves the path the same way so writer and reader always
+    agree.
+    """
+    default_path = soularr.log_file_path or "soularr.log"
+    var_dir = os.path.dirname(default_path) or os.getcwd()
+    if not filename:
+        return default_path
+    if os.path.isabs(filename):
+        return filename
+    return os.path.join(var_dir, filename)
+
+
 def setup_logging(config):
+    """
+    Configure the root logger with a console handler plus an always-on rotating
+    file handler. The file is written regardless of whether the WebUI is enabled
+    so a persistent soularr.log always exists for after-the-fact inspection and
+    for the WebUI log viewer to tail.
+
+    Honours the optional [Logging] section (level / format / datefmt) and, for
+    the file, an optional `filename` (see resolve_log_path) and `filemode`
+    (default "a" — append, so the log survives the per-cycle process restarts
+    run.sh performs). If the file can't be opened, logging falls back to
+    console-only rather than crashing the run.
+    """
     if "Logging" in config:
         valid_keys = {"level", "format", "datefmt", "filename", "filemode"}
         log_config = {k: v for k, v in config["Logging"].items() if k in valid_keys}
     else:
-        log_config = DEFAULT_LOGGING_CONF
-    logging.basicConfig(**log_config)
+        log_config = dict(DEFAULT_LOGGING_CONF)
+
+    level = log_config.get("level", DEFAULT_LOGGING_CONF["level"])
+    fmt = log_config.get("format", DEFAULT_LOGGING_CONF["format"])
+    datefmt = log_config.get("datefmt", DEFAULT_LOGGING_CONF["datefmt"])
+    filemode = log_config.get("filemode", "a")
+
+    formatter = logging.Formatter(fmt=fmt, datefmt=datefmt)
+    handlers = [logging.StreamHandler()]
+
+    log_path = resolve_log_path(log_config.get("filename"))
+    try:
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_path,
+                mode=filemode,
+                maxBytes=LOG_MAX_BYTES,
+                backupCount=LOG_BACKUP_COUNT,
+                encoding="utf-8",
+            )
+        )
+    except OSError:
+        logger.warning("Could not open log file %s; logging to console only.", log_path)
+
+    for handler in handlers:
+        handler.setFormatter(formatter)
+
+    # force=True replaces any handlers left by a previous basicConfig/setup so a
+    # repeated call (e.g. in tests, or a re-run in the same interpreter) doesn't
+    # double-log or leave a stale file handle attached.
+    logging.basicConfig(level=level, handlers=handlers, force=True)
