@@ -139,6 +139,28 @@ class TestLoadSettings:
         s.load_settings(cfg)
         assert s.search_workers == 1
 
+    def test_processed_dir_unset_is_none(self, s, monkeypatch):
+        # Absent key -> None so the move-to-processed step stays a no-op (original
+        # behaviour: finished albums remain in download_dir).
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        s.load_settings(self._full_config())
+        assert s.processed_dir is None
+
+    def test_processed_dir_loaded_when_set(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "  /processed  "  # whitespace is stripped
+        s.load_settings(cfg)
+        assert s.processed_dir == "/processed"
+
+    def test_processed_dir_blank_is_none(self, s, monkeypatch):
+        # An empty/whitespace value is treated the same as unset.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "   "
+        s.load_settings(cfg)
+        assert s.processed_dir is None
+
 
 # --------------------------------------------------------------------------- #
 # initialize_runtime_state / initialize_api_clients

@@ -111,6 +111,13 @@ def load_settings(cfg):
     # an unset key preserves the original behaviour (album stays in download_dir).
     _processed = cfg.get("Slskd", "processed_dir", fallback="").strip()
     soularr.processed_dir = _processed or None
+    # Surface the resolved value so the move-to-processed step is never invisible:
+    # a falsy processed_dir makes move_album_to_processed a silent no-op, so without
+    # this an unset/unread key looks identical to a failed move in the logs.
+    if soularr.processed_dir:
+        logger.info(f"Processed dir set: completed albums will be moved to {soularr.processed_dir}")
+    else:
+        logger.info("Processed dir not set; completed albums remain in the download dir")
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
