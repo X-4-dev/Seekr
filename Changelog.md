@@ -423,6 +423,18 @@ The blocklist is loaded once at startup (pruned to the decay window), consulted 
 
 ---
 
+### Performance: Parallel directory gathering within an album
+
+**Problem:** Even with `search_workers > 1`, concurrency was only ever per-*album*. Within a single album, `try_enqueue` / `try_multi_enqueue` checked candidate peers strictly one at a time, and each check made a blocking slskd directory ("browse") call. A single slow peer therefore stalled matching for the entire album, and on a large result set the serial fetches dominated wall-clock time.
+
+**Changed:** The per-peer candidate gathering in both enqueue paths now runs through a shared `_collect_candidates` helper that fans the per-peer `check_for_match` calls out across a bounded pool (`folder_fetch_workers`, default 4). The cheap eligibility filters (ignored / download-blocked / wrong filetype) still run first so only worth-checking peers reach the pool, and the candidates are load-sorted afterwards exactly as before, so selection is unchanged. The existing folder-cache coalescing and locks already made concurrent `get_or_fetch_directory` calls safe.
+
+To stop nested concurrency (`search_workers` × `folder_fetch_workers`) from bursting browse calls and overloading slskd — the very condition that was causing fetch timeouts — a process-wide semaphore (`max_concurrent_fetches`, default 8) caps the total number of simultaneous directory fetches. It is held only around the network call, never during the retry back-off.
+
+**New config keys:** `folder_fetch_workers`, `max_concurrent_fetches`
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
@@ -528,6 +540,16 @@ folder_fetch_retries = 2
 # hold the valid match. 0 = never sideline (always skip just the folder).
 # Default 3.
 broken_user_threshold = 3
+
+# NEW: Peers checked concurrently when gathering directory listings for one
+# album (each is a blocking slskd browse call), so a slow peer no longer stalls
+# the whole album. 1 = sequential (original behaviour). Default 4.
+folder_fetch_workers = 4
+
+# NEW: Global ceiling on simultaneous slskd directory fetches across all album
+# workers, so search_workers x folder_fetch_workers can't burst browse calls and
+# overload slskd. Default 8.
+max_concurrent_fetches = 8
 
 [Search Settings]
 search_type = first_page

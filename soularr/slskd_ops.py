@@ -7,6 +7,7 @@ import re
 import time
 import threading
 import logging
+import contextlib
 from urllib.parse import quote
 
 import requests
@@ -77,10 +78,14 @@ def _fetch_directory(username, file_dir):
     last_error = None
     for attempt in range(1, attempts + 1):
         try:
-            if version_check:
-                directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
-            else:
-                directory = soularr.slskd.users.directory(username=username, directory=file_dir)
+            # Cap total simultaneous browse calls across all album workers so the
+            # per-album fan-out can't overwhelm slskd. The semaphore is held only
+            # around the network call, never during the back-off sleep below.
+            with (soularr.directory_fetch_semaphore or contextlib.nullcontext()):
+                if version_check:
+                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
+                else:
+                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)
         except requests.exceptions.HTTPError as e:
             # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
             # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side

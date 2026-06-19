@@ -51,6 +51,11 @@ _DEFAULT_GLOBALS = {
     # retry/threshold behaviour override these explicitly.
     "folder_fetch_retries": 0,
     "broken_user_threshold": 1,
+    # Tests default to sequential candidate gathering; the directory-fetch
+    # semaphore is left None (nullcontext) since tests don't build it. Tests
+    # exercising parallel gathering override folder_fetch_workers explicitly.
+    "folder_fetch_workers": 1,
+    "max_concurrent_fetches": 8,
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
     "allowed_filetypes": ["flac", "mp3"],
