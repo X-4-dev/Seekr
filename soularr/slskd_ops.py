@@ -7,6 +7,7 @@ import re
 import time
 import threading
 import logging
+import contextlib
 from urllib.parse import quote
 
 import requests
@@ -58,45 +59,94 @@ def _fetch_directory(username, file_dir):
     Perform the actual slskd directory fetch for a single (user, folder) and
     record the outcome in the shared caches. Returns one of:
       ("ok", directory)   - fetched and cached, usable for matching
-      ("skip", None)      - HTTP 500 (peer-side path error); negative-cached
-      ("broken", None)    - other error; user marked broken, abort this user
+      ("skip", None)      - this folder is unusable (HTTP 500 peer-side path error,
+                            or a transient fetch error that survived retries);
+                            negative-cached so it isn't re-fetched this run
+      ("broken", None)    - this peer has now failed broken_user_threshold folders;
+                            it is marked broken and the caller aborts it
+
+    Transient (non-HTTP) failures — connection resets, read timeouts, the kind an
+    overloaded slskd throws under search load — are retried folder_fetch_retries
+    times before giving up. Even then the default is to skip only the failing
+    folder, not the whole peer: a peer is sidelined (broken_user) only after it has
+    failed broken_user_threshold distinct folders, so one transient blip no longer
+    discards a peer that may hold the valid match.
     """
     logger.info(f"User: {username} Folder: {file_dir} not in cache. Fetching from SLSKD")
     version_check = soularr.is_slskd_version_supported()
-    try:
-        if version_check:
-            directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
+    attempts = (soularr.folder_fetch_retries or 0) + 1
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            # Cap total simultaneous browse calls across all album workers so the
+            # per-album fan-out can't overwhelm slskd. The semaphore is held only
+            # around the network call, never during the back-off sleep below.
+            with (soularr.directory_fetch_semaphore or contextlib.nullcontext()):
+                if version_check:
+                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)[0]
+                else:
+                    directory = soularr.slskd.users.directory(username=username, directory=file_dir)
+        except requests.exceptions.HTTPError as e:
+            # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
+            # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
+            # issue, not a connectivity problem, so skip this folder without marking
+            # the user broken and without printing a full traceback. Not retried —
+            # it reliably recurs for the same folder.
+            logger.warning(
+                f'SLSKD returned HTTP {e.response.status_code} fetching directory '
+                f'"{file_dir}" from "{username}" — skipping this folder.'
+            )
+            # Remember the failure so other albums listing this same peer dir
+            # don't re-fetch it and trigger the same 500 over and over.
+            with soularr.folder_cache_lock:
+                soularr.failed_folders.add((username, file_dir))
+            return "skip", None
+        except Exception as e:
+            last_error = e
+            if attempt < attempts:
+                # Short, capped back-off so a busy slskd has a moment to recover
+                # without pinning the fetcher (and any waiters on it) for long.
+                delay = min(2 ** attempt, 8)
+                logger.warning(
+                    f'Error fetching directory "{file_dir}" from "{username}" '
+                    f'(attempt {attempt}/{attempts}); retrying in {delay}s: {e}'
+                )
+                time.sleep(delay)
+                continue
+            break
         else:
-            directory = soularr.slskd.users.directory(username=username, directory=file_dir)
-    except requests.exceptions.HTTPError as e:
-        # SLSKD returns a 500 when it cannot parse or resolve a peer's directory
-        # path (e.g. malformed paths like @@uvcff\...). This is a known peer-side
-        # issue, not a connectivity problem, so skip this folder without marking
-        # the user broken and without printing a full traceback.
-        logger.warning(
-            f'SLSKD returned HTTP {e.response.status_code} fetching directory '
-            f'"{file_dir}" from "{username}" — skipping this folder.'
-        )
-        # Remember the failure so other albums listing this same peer dir
-        # don't re-fetch it and trigger the same 500 over and over.
-        with soularr.folder_cache_lock:
-            soularr.failed_folders.add((username, file_dir))
-        return "skip", None
-    except Exception:
-        logger.exception(f'Error getting directory from user: "{username}"')
-        with soularr.folder_cache_lock:
-            if username not in soularr.broken_user:
-                soularr.broken_user.append(username)
-        logger.debug(f"Updated broken users {soularr.broken_user}")
-        return "broken", None
-    # Slim before caching/matching: only the fields the pipeline reads
-    # are kept, so the cache stays small in memory and on disk.
-    directory = soularr.slim_directory(directory)
+            # Slim before caching/matching: only the fields the pipeline reads
+            # are kept, so the cache stays small in memory and on disk.
+            directory = soularr.slim_directory(directory)
+            with soularr.folder_cache_lock:
+                # setdefault avoids a lost-update race where one thread resets
+                # folder_cache[username] to {} after another has stored a dir.
+                soularr.folder_cache.setdefault(username, {})[file_dir] = directory
+                # A success clears the peer's failure tally so earlier transient
+                # blips don't accumulate toward sidelining a now-healthy peer.
+                soularr.user_fetch_failures.pop(username, None)
+            return "ok", directory
+    # Retries exhausted on a transient error. Negative-cache the folder so it isn't
+    # retried this run, then decide whether the peer as a whole has failed enough
+    # folders to be sidelined.
+    logger.warning(
+        f'Giving up on directory "{file_dir}" from "{username}" after {attempts} '
+        f'attempt(s): {last_error}'
+    )
     with soularr.folder_cache_lock:
-        # setdefault avoids a lost-update race where one thread resets
-        # folder_cache[username] to {} after another has stored a dir.
-        soularr.folder_cache.setdefault(username, {})[file_dir] = directory
-    return "ok", directory
+        soularr.failed_folders.add((username, file_dir))
+        threshold = soularr.broken_user_threshold or 0
+        if threshold > 0:
+            failures = soularr.user_fetch_failures.get(username, 0) + 1
+            soularr.user_fetch_failures[username] = failures
+            if failures >= threshold and username not in soularr.broken_user:
+                soularr.broken_user.append(username)
+                logger.warning(
+                    f'Peer "{username}" failed {failures} folder fetch(es) this run '
+                    f'(>= broken_user_threshold={threshold}); sidelining it for the rest of the run.'
+                )
+                return "broken", None
+    return "skip", None
 
 
 def get_or_fetch_directory(username, file_dir):

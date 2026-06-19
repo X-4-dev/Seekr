@@ -1,5 +1,6 @@
 """Tests for the search, candidate selection and enqueue pipeline."""
 import configparser
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -377,6 +378,68 @@ class TestReleaseReservations:
         s.user_load = {"u": 1}
         s._release_reservations([])
         assert s.user_load == {"u": 1}
+
+
+class TestCollectCandidates:
+    def _album(self):
+        return {"id": 1, "title": "Album", "artistName": "Artist"}
+
+    def test_collects_all_matching_peers(self, s, monkeypatch):
+        monkeypatch.setattr(
+            s, "check_for_match",
+            lambda tracks, ft, file_dirs, username, *a, **k: (True, {"u": username}, "d"),
+        )
+        results = {"a": {"flac": ["d"]}, "b": {"flac": ["d"]}, "c": {"flac": ["d"]}}
+        candidates = s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)
+        assert {c[0] for c in candidates} == {"a", "b", "c"}
+
+    def test_skips_ineligible_before_check(self, s, monkeypatch):
+        s.ignored_users = ["ign"]
+        s.enable_download_blocklist = True
+        s.download_blocklist = {"1|blk": {"album_id": 1, "username": "blk", "blocked_at": "x"}}
+        checked = []
+        monkeypatch.setattr(
+            s, "check_for_match",
+            lambda tracks, ft, file_dirs, username, *a, **k: checked.append(username) or (True, {}, "d"),
+        )
+        results = {
+            "ign": {"flac": ["d"]},          # ignored
+            "blk": {"flac": ["d"]},          # blocked for this album
+            "nomp3": {"mp3": ["d"]},         # lacks the requested filetype
+            "ok": {"flac": ["d"]},
+        }
+        candidates = s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)
+        assert [c[0] for c in candidates] == ["ok"]
+        assert checked == ["ok"]  # only the eligible peer was ever fetched/matched
+
+    def test_parallel_matches_sequential_result(self, s, monkeypatch):
+        monkeypatch.setattr(
+            s, "check_for_match",
+            lambda tracks, ft, file_dirs, username, *a, **k: (username != "miss", {}, "d"),
+        )
+        results = {u: {"flac": ["d"]} for u in ("a", "miss", "b", "c")}
+        s.folder_fetch_workers = 1
+        seq = {c[0] for c in s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)}
+        s.folder_fetch_workers = 4
+        par = {c[0] for c in s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)}
+        assert seq == par == {"a", "b", "c"}
+
+    def test_parallel_fetches_overlap(self, s, monkeypatch):
+        # With folder_fetch_workers > 1 the per-peer checks run concurrently rather
+        # than one slow peer stalling the rest.
+        s.folder_fetch_workers = 3
+        started = threading.Barrier(3, timeout=5)
+
+        def slow_check(tracks, ft, file_dirs, username, *a, **k):
+            # Every worker must reach the barrier for it to release — proves all
+            # three checks were in flight at once.
+            started.wait()
+            return True, {}, "d"
+
+        monkeypatch.setattr(s, "check_for_match", slow_check)
+        results = {u: {"flac": ["d"]} for u in ("a", "b", "c")}
+        candidates = s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)
+        assert {c[0] for c in candidates} == {"a", "b", "c"}
 
 
 # --------------------------------------------------------------------------- #

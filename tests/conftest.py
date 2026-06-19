@@ -45,6 +45,17 @@ _DEFAULT_GLOBALS = {
     "max_download_failures": 0,
     "search_workers": 1,
     "search_min_interval": 0.0,
+    # Tests default to no fetch retries (keeps call-count assertions simple) and a
+    # threshold of 1 (one fetch failure marks the peer broken, matching the
+    # pre-resilience behaviour most fetch tests assert). Tests exercising the new
+    # retry/threshold behaviour override these explicitly.
+    "folder_fetch_retries": 0,
+    "broken_user_threshold": 1,
+    # Tests default to sequential candidate gathering; the directory-fetch
+    # semaphore is left None (nullcontext) since tests don't build it. Tests
+    # exercising parallel gathering override folder_fetch_workers explicitly.
+    "folder_fetch_workers": 1,
+    "max_concurrent_fetches": 8,
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
     "allowed_filetypes": ["flac", "mp3"],
@@ -75,6 +86,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "failed_folders", set())
     monkeypatch.setattr(soularr, "inflight_fetches", {})
     monkeypatch.setattr(soularr, "broken_user", [])
+    monkeypatch.setattr(soularr, "user_fetch_failures", {})
     monkeypatch.setattr(soularr, "user_load", {})
     monkeypatch.setattr(soularr, "user_rejections", {})
     monkeypatch.setattr(soularr, "download_blocklist", {})

@@ -67,6 +67,24 @@ artist_search_file_limit = None
 artist_search_timeout = None
 artist_search_min_response_file_count = None
 folder_cache_max_folders = 5000
+# Resilience knobs for peer directory fetches (see slskd_ops._fetch_directory).
+# folder_fetch_retries: extra attempts on a transient (non-HTTP) fetch error
+# before giving up on a folder. broken_user_threshold: how many distinct folders
+# a peer must fail this run before the whole peer is sidelined (broken_user);
+# below it only the failing folder is skipped so the peer's other folders — which
+# may hold the valid match — still get a chance.
+folder_fetch_retries = None
+broken_user_threshold = None
+# Concurrency for gathering peer directory listings within a single album. Each
+# candidate peer's directory fetch is a blocking slskd "browse" call;
+# folder_fetch_workers fans them out so a slow peer doesn't stall the album.
+# max_concurrent_fetches is a global ceiling on simultaneous browse calls across
+# ALL album workers (search_workers x folder_fetch_workers), so parallelism can't
+# overwhelm slskd. Enforced by directory_fetch_semaphore (built in
+# initialize_runtime_state from max_concurrent_fetches).
+folder_fetch_workers = None
+max_concurrent_fetches = None
+directory_fetch_semaphore = None
 max_user_rejections = None
 rejection_decay_hours = None
 allowed_filetypes = []
@@ -108,6 +126,12 @@ failed_folders = set()
 # folder_cache_lock.
 inflight_fetches = {}
 broken_user = []
+# Maps username -> count of distinct folders whose directory fetch failed (after
+# retries) this run. A peer is only added to broken_user once this reaches
+# broken_user_threshold, so a single transient timeout no longer discards all of
+# a peer's folders. Reset each run and on the peer's first successful fetch.
+# Guarded by folder_cache_lock.
+user_fetch_failures = {}
 user_load = {}
 # Maps username -> list of ISO timestamps, one per rejected download. Persisted
 # across runs and pruned to a sliding decay window so old rejections age out and
@@ -180,5 +204,6 @@ from soularr.search import (  # noqa: E402,F401
     _index_responses,
     _build_search_query,
     _release_reservations,
+    _collect_candidates,
     _search_and_queue_per_artist,
 )

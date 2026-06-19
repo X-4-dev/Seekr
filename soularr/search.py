@@ -341,6 +341,62 @@ def _release_reservations(usernames):
             soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
 
 
+def _collect_candidates(album, tracks, results, allowed_filetype, prefilter_dirs):
+    """
+    Run check_for_match for every eligible peer in `results` and return the list of
+    matching candidates as (username, directory, file_dir, ratio) tuples.
+
+    The per-peer directory fetches are the slow part — one blocking slskd "browse"
+    call each — and were previously issued strictly one peer at a time, so a single
+    slow peer stalled the whole album. They are now fanned out across a bounded pool
+    (folder_fetch_workers); total slskd browse concurrency across all album workers
+    stays capped by the directory-fetch semaphore. check_for_match only mutates
+    lock-guarded shared state (folder_cache / broken_user / failed_folders via
+    get_or_fetch_directory) and otherwise reads `results` read-only, so running it
+    concurrently for several peers is safe and yields the same candidates as the
+    sequential loop (order is irrelevant — candidates are load-sorted afterwards).
+    """
+    # Cheap, side-effect-free eligibility filters first, so only peers worth a
+    # (possibly networked) match check are handed to the pool.
+    eligible = []
+    for username in results:
+        if username in soularr.ignored_users:
+            logger.debug(f"Skipping ignored user: {username}")
+            continue
+        if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
+            soularr.download_blocklist, album["id"], username
+        ):
+            logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
+            continue
+        if allowed_filetype not in results[username]:
+            continue
+        eligible.append(username)
+
+    def _check(username):
+        file_dirs = results[username][allowed_filetype]
+        match_out = {}
+        found, directory, file_dir = soularr.check_for_match(
+            tracks, allowed_filetype, file_dirs, username, album["title"], prefilter_dirs, match_out=match_out
+        )
+        if found:
+            return (username, directory, file_dir, match_out.get("ratio"))
+        return None
+
+    workers = max(1, soularr.folder_fetch_workers or 1)
+    candidates = []
+    if workers <= 1 or len(eligible) <= 1:
+        for username in eligible:
+            candidate = _check(username)
+            if candidate is not None:
+                candidates.append(candidate)
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(eligible))) as executor:
+            for candidate in executor.map(_check, eligible):
+                if candidate is not None:
+                    candidates.append(candidate)
+    return candidates
+
+
 def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=False, match_info=None):
     """
     Single album match and enqueue.
@@ -353,24 +409,7 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
     """
     album_title = album["title"]
     artist_name = album["artistName"]
-    candidates = []
-    for username in results:
-        if username in soularr.ignored_users:
-            logger.debug(f"Skipping ignored user: {username}")
-            continue
-        if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
-            soularr.download_blocklist, album["id"], username
-        ):
-            logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
-            continue
-        if allowed_filetype not in results[username]:
-            continue
-        logger.debug(f"Parsing result from user: {username}")
-        file_dirs = results[username][allowed_filetype]
-        match_out = {}
-        found, directory, file_dir = soularr.check_for_match(all_tracks, allowed_filetype, file_dirs, username, album_title, prefilter_dirs, match_out=match_out)
-        if found:
-            candidates.append((username, directory, file_dir, match_out.get("ratio")))
+    candidates = soularr._collect_candidates(album, all_tracks, results, allowed_filetype, prefilter_dirs)
     if not candidates:
         logger.debug(f"No candidates found for {artist_name} - {album_title}")
         return False, None
@@ -456,23 +495,7 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
     # album fails to enqueue fully so a rolled-back album doesn't inflate load.
     reserved_users = []
     for disk in split_release:
-        disk_candidates = []
-        for username in results:
-            if username in soularr.ignored_users:
-                logger.debug(f"Skipping ignored user: {username}")
-                continue
-            if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
-                soularr.download_blocklist, album["id"], username
-            ):
-                logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
-                continue
-            if allowed_filetype not in results[username]:
-                continue
-            file_dirs = results[username][allowed_filetype]
-            match_out = {}
-            found, directory, file_dir = soularr.check_for_match(disk["tracks"], allowed_filetype, file_dirs, username, album_title, prefilter_dirs, match_out=match_out)
-            if found:
-                disk_candidates.append((username, directory, file_dir, match_out.get("ratio")))
+        disk_candidates = soularr._collect_candidates(album, disk["tracks"], results, allowed_filetype, prefilter_dirs)
         if not disk_candidates:
             soularr._release_reservations(reserved_users)
             return False, None

@@ -7,6 +7,7 @@ import sys
 import argparse
 import configparser
 import logging
+import threading
 
 import soularr
 
@@ -124,6 +125,24 @@ def load_settings(cfg):
     soularr.vanished_transfer_polls = cfg.getint("Slskd", "vanished_transfer_polls", fallback=6)
     soularr.delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
     soularr.slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
+    # Extra attempts on a transient (non-HTTP, e.g. timeout/connection) directory
+    # fetch error before giving up on a folder. Floored at 0 (0 = a single attempt,
+    # no retry). Default 2 (up to 3 attempts).
+    soularr.folder_fetch_retries = max(0, cfg.getint("Slskd", "folder_fetch_retries", fallback=2))
+    # Distinct folders a peer must fail (after retries) in a run before the whole
+    # peer is sidelined for the rest of the run. Below this, only the failing
+    # folder is skipped so the peer's other folders still get a chance — a single
+    # transient timeout no longer discards a peer that holds the valid match.
+    # 0 disables sidelining entirely (always skip just the folder). Default 3.
+    soularr.broken_user_threshold = max(0, cfg.getint("Slskd", "broken_user_threshold", fallback=3))
+    # Peers checked concurrently when gathering directory listings for one album
+    # (each is a blocking slskd browse call). 1 = sequential (original behaviour).
+    # Clamped to >= 1. Default 4.
+    soularr.folder_fetch_workers = max(1, cfg.getint("Slskd", "folder_fetch_workers", fallback=4))
+    # Global ceiling on simultaneous slskd directory fetches across all album
+    # workers, so search_workers x folder_fetch_workers can't burst browse calls
+    # and overload slskd. Clamped to >= 1. Default 8.
+    soularr.max_concurrent_fetches = max(1, cfg.getint("Slskd", "max_concurrent_fetches", fallback=8))
 
     raw_ignored = cfg.get("Search Settings", "ignored_users", fallback="").split(",")
     persisted_rejected = soularr.load_rejected_users(soularr.rejected_users_path)
@@ -218,6 +237,9 @@ def initialize_runtime_state(cfg):
     soularr.failed_folders = set()
     soularr.inflight_fetches = {}
     soularr.broken_user = []
+    soularr.user_fetch_failures = {}
+    # Global cap on simultaneous slskd directory fetches (see max_concurrent_fetches).
+    soularr.directory_fetch_semaphore = threading.BoundedSemaphore(soularr.max_concurrent_fetches)
     soularr.user_load = {}
     # Persisted across runs so a user's rejection tally accumulates over time
     # rather than resetting every invocation; entries outside the decay window
