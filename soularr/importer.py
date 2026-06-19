@@ -108,6 +108,35 @@ def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
                 logger.warning(f"Skipping removal of {rm_dir} because it's not empty.")
 
 
+def move_album_to_processed(album_data, import_folder_fullpath):
+    """
+    Relocate a fully staged+tagged album folder from the download directory into
+    soularr.processed_dir (flat: processed_dir/<same folder name>). Returns the
+    final folder path. Best-effort: the album is already complete and tagged, so
+    a relocation failure logs and leaves the folder in place (returns the original
+    path) rather than failing the album.
+    """
+    if not soularr.processed_dir:
+        return import_folder_fullpath
+    folder_name = os.path.basename(os.path.normpath(import_folder_fullpath))
+    dst = os.path.join(soularr.processed_dir, folder_name)
+    try:
+        os.makedirs(soularr.processed_dir, exist_ok=True)
+        # shutil.move into an existing dir would nest the source inside it; replace
+        # a stale prior copy of the same album so the result is the canonical one.
+        if os.path.exists(dst):
+            logger.warning(f"Replacing existing processed album folder: {dst}")
+            shutil.rmtree(dst)
+        shutil.move(import_folder_fullpath, dst)
+        return dst
+    except Exception:
+        logger.exception(
+            f"Could not move staged album to processed dir ({import_folder_fullpath} "
+            f"-> {dst}); leaving it in the download directory."
+        )
+        return import_folder_fullpath
+
+
 def write_audio_tags(album_data):
     """Writes album-level metadata tags to all audio files in the import folder."""
     audio_extension = album_data["filetype"].split(" ")[0]
@@ -149,9 +178,17 @@ def process_completed_album(album_data, failed_grab):
         return
     soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
     soularr.write_audio_tags(album_data)
+    # Final step: relocate the complete, tagged folder out of the download dir into
+    # the processed dir (no-op when processed_dir is unset). Tagging happened above
+    # while the album was still in the download dir; we move the whole folder once.
+    final_folder = soularr.move_album_to_processed(album_data, import_folder_fullpath)
+    if final_folder != import_folder_fullpath:
+        album_data["import_folder"] = final_folder
+        for file in album_data["files"]:
+            file["import_path"] = os.path.join(final_folder, os.path.basename(file["import_path"]))
     logger.info(
         f"Staged for import: {album_data['artist']} - {album_data['title']} "
-        f"({release_type}) at {import_folder_fullpath}"
+        f"({release_type}) at {final_folder}"
     )
     # Successful album: record the final per-file transfer stats (bytes/speed/state
     # are still attached from the last status poll). Runs on an import worker

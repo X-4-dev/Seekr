@@ -181,6 +181,69 @@ class TestCleanupSourceDirs:
 
 
 # --------------------------------------------------------------------------- #
+# move_album_to_processed
+# --------------------------------------------------------------------------- #
+class TestMoveAlbumToProcessed:
+    def _staged(self, tmp_path):
+        staged = tmp_path / "download" / "Artist - Album (2020)"
+        staged.mkdir(parents=True)
+        (staged / "song.flac").write_text("data")
+        return staged
+
+    def test_noop_when_unset(self, s, tmp_path):
+        s.processed_dir = None
+        staged = self._staged(tmp_path)
+        result = s.move_album_to_processed(_album_data([]), str(staged))
+        assert result == str(staged)
+        assert staged.exists()
+
+    def test_moves_folder(self, s, tmp_path):
+        processed = tmp_path / "processed"
+        s.processed_dir = str(processed)
+        staged = self._staged(tmp_path)
+        result = s.move_album_to_processed(_album_data([]), str(staged))
+        final = processed / "Artist - Album (2020)"
+        assert result == str(final)
+        assert (final / "song.flac").exists()
+        assert not staged.exists()
+
+    def test_creates_processed_dir(self, s, tmp_path):
+        processed = tmp_path / "nested" / "processed"
+        s.processed_dir = str(processed)
+        staged = self._staged(tmp_path)
+        result = s.move_album_to_processed(_album_data([]), str(staged))
+        assert result == str(processed / "Artist - Album (2020)")
+        assert processed.is_dir()
+
+    def test_replaces_existing_destination(self, s, tmp_path):
+        processed = tmp_path / "processed"
+        s.processed_dir = str(processed)
+        # A stale prior copy of the same album already exists in processed_dir.
+        stale = processed / "Artist - Album (2020)"
+        stale.mkdir(parents=True)
+        (stale / "old.flac").write_text("old")
+        staged = self._staged(tmp_path)
+        result = s.move_album_to_processed(_album_data([]), str(staged))
+        final = processed / "Artist - Album (2020)"
+        assert result == str(final)
+        # New canonical copy replaces the stale one (no nesting, old file gone).
+        assert (final / "song.flac").exists()
+        assert not (final / "old.flac").exists()
+        assert not (final / "Artist - Album (2020)").exists()
+
+    def test_failure_leaves_folder_in_place(self, s, tmp_path, monkeypatch):
+        processed = tmp_path / "processed"
+        s.processed_dir = str(processed)
+        staged = self._staged(tmp_path)
+        monkeypatch.setattr(s.shutil, "move",
+                            MagicMock(side_effect=OSError("cross-device fail")))
+        result = s.move_album_to_processed(_album_data([]), str(staged))
+        # Best-effort: returns the original path and leaves the folder untouched.
+        assert result == str(staged)
+        assert (staged / "song.flac").exists()
+
+
+# --------------------------------------------------------------------------- #
 # write_audio_tags
 # --------------------------------------------------------------------------- #
 class TestWriteAudioTags:
@@ -237,6 +300,31 @@ class TestProcessCompletedAlbum:
         assert expected.exists()
         assert (expected / "song.flac").exists()
         assert deleted == [1]
+
+    def test_relocates_to_processed_dir(self, s, tmp_path, monkeypatch):
+        download = tmp_path / "download"
+        download.mkdir()
+        processed = tmp_path / "processed"
+        s.slskd_download_dir = str(download)
+        s.processed_dir = str(processed)
+        src_dir = download / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+        }]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        final = processed / "Artist - Album (2020)"
+        assert (final / "song.flac").exists()
+        # Nothing left behind in the download dir, and album_data/import paths
+        # point at the final location.
+        assert not (download / "Artist - Album (2020)").exists()
+        assert album["import_folder"] == str(final)
+        assert files[0]["import_path"] == str(final / "song.flac")
 
     def test_release_type_appended(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)

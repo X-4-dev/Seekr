@@ -434,6 +434,14 @@ download_dir = /path/to/slskd/downloads
 url_base = /
 delete_searches = true
 
+# NEW: Optional. After an album is fully downloaded, validated, and tagged, move
+# its finished folder out of download_dir into this directory, so it's clear
+# which albums have been completely processed and a downstream importer only ever
+# sees complete albums. Unset/empty = keep finished albums in download_dir
+# (original behaviour). Created automatically; may be a different volume (the move
+# falls back to copy+delete). Under Docker, add a matching volume mount.
+# processed_dir = /processed
+
 # CHANGED: stalled_timeout is removed.
 # Stall detection now uses transfer speed rather than a clock.
 

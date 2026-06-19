@@ -23,6 +23,7 @@ import soularr  # noqa: E402
 _DEFAULT_GLOBALS = {
     "slskd_api_key": "test-key",
     "slskd_download_dir": "/downloads",
+    "processed_dir": None,
     "slskd_host_url": "http://slskd:5030",
     "seekr_host_url": "http://seekr:8001",
     "delete_searches": True,

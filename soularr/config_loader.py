@@ -107,6 +107,10 @@ def load_settings(cfg):
 
     soularr.slskd_api_key = cfg["Slskd"]["api_key"]
     soularr.slskd_download_dir = cfg["Slskd"]["download_dir"]
+    # Optional destination for fully processed albums. Empty/whitespace -> None so
+    # an unset key preserves the original behaviour (album stays in download_dir).
+    _processed = cfg.get("Slskd", "processed_dir", fallback="").strip()
+    soularr.processed_dir = _processed or None
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]
     # Minimum transfer speed (bytes/sec) a file must maintain between poll

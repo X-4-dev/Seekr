@@ -489,6 +489,18 @@ The split is purely organisational — no behaviour, config key, or CLI flag cha
 
 ---
 
+### Behaviour: Completed albums moved to a processed directory
+
+**Problem:** After an album was downloaded, validated, and tagged, its folder was left in `slskd_download_dir` alongside raw/in-flight downloads. There was no clear signal of which albums had been fully processed and passed every check, and a downstream importer watching the download dir could see partial/raw folders.
+
+**Changed:** New optional `processed_dir` config key (`[Slskd]`). When set, the final import step relocates the complete, tagged album folder out of `slskd_download_dir` into `processed_dir` (flat: `processed_dir/Artist - Title (Year) [Type]`). The album is still built, validated (rollback + completeness), and tagged in the download dir exactly as before, then moved as a whole — so a watcher of `processed_dir` only ever sees complete albums (a same-volume move is atomic; a different volume falls back to copy+delete). The move is best-effort: a relocation failure logs and leaves the album in the download dir rather than failing an already-complete album, and a stale prior copy at the destination is replaced (no nesting). When `processed_dir` is unset, behaviour is identical to before.
+
+Implemented as `move_album_to_processed` in `importer.py`, called at the end of `process_completed_album`.
+
+- **Docker:** add a volume for the processed dir (e.g. `- /path/to/processed:/processed`) whose container path matches `processed_dir`; it may be a different volume than `/downloads`. See `docker-compose.yml`.
+
+---
+
 ## Config Reference
 
 Complete `config.ini` with all changes annotated.
@@ -506,6 +518,14 @@ host_url = http://localhost:5030
 download_dir = /path/to/slskd/downloads
 url_base = /
 delete_searches = true
+
+# NEW: Optional. After an album is fully downloaded, validated, and tagged, move
+# its finished folder out of download_dir into this directory, so it's clear
+# which albums have been completely processed and a downstream importer only ever
+# sees complete albums. Unset/empty = keep finished albums in download_dir
+# (original behaviour). Created automatically; may be a different volume (the move
+# falls back to copy+delete). Under Docker, add a matching volume mount.
+# processed_dir = /processed
 
 # REMOVED: stalled_timeout — replaced by speed-based stall detection
 # REMOVED: remote_queue_timeout — queued-but-not-started albums are now

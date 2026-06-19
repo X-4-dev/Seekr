@@ -18,8 +18,8 @@ def grab_most_wanted(albums, in_flight=None):
     Perform coarse search -> check search results for a match -> enqueue download.
     After that has happened for all downloads it shifts to monitoring:
     Monitor download, perform retries and/or requeues.
-    When all completed, files are staged in slskd_download_dir for an external
-    importer (e.g. beets) to pick up.
+    When all completed, files are staged in slskd_download_dir (then moved into
+    processed_dir if configured) for an external importer (e.g. beets) to pick up.
     Successful albums are deleted from Seekr's wanted list at staging time.
     Search failures are accounted for and removed immediately (see
     handle_search_failure) so a mid-cycle restart won't re-search them. A search

@@ -37,6 +37,11 @@ logger = logging.getLogger("soularr")
 # === Configuration Constants ===
 slskd_api_key = None
 slskd_download_dir = None
+# Optional. When set, a fully downloaded, validated, and tagged album folder is
+# moved out of slskd_download_dir into this directory as the final import step,
+# so it's clear which albums have been completely processed. None = leave the
+# finished album in slskd_download_dir (original behaviour).
+processed_dir = None
 slskd_host_url = None
 seekr_host_url = None
 delete_searches = None
