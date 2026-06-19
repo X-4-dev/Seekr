@@ -283,6 +283,62 @@ code {
   box-shadow: inset 0 0 0 1px rgba(230, 169, 60, 0.25);
 }
 
+/* Admin dropdown — a native <details> disclosure that keeps the admin-only
+   tools off the main row so the bar fits on one line like the user menu. */
+.nav-admin {
+  position: relative;
+}
+.nav-admin > summary {
+  /* Match .nav a exactly, plus a caret. */
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0.55rem 0.9rem;
+  border-radius: var(--radius-pill);
+  transition: color 0.15s, background 0.15s, box-shadow 0.15s;
+  cursor: pointer;
+  list-style: none;          /* hide default disclosure triangle (FF) */
+  user-select: none;
+}
+.nav-admin > summary::-webkit-details-marker { display: none; }  /* (Safari/Chrome) */
+.nav-admin > summary::after {
+  content: "";
+  display: inline-block;
+  width: 0.34em; height: 0.34em;
+  margin-left: 0.5em;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-0.12em) rotate(45deg);
+  transition: transform 0.15s;
+  vertical-align: middle;
+}
+.nav-admin[open] > summary::after { transform: translateY(0.05em) rotate(225deg); }
+.nav-admin > summary:hover { color: var(--fg); background: rgba(255,255,255,0.04); }
+.nav-admin > summary.active {
+  color: var(--gold-2);
+  background: rgba(230, 169, 60, 0.10);
+  box-shadow: inset 0 0 0 1px rgba(230, 169, 60, 0.25);
+}
+.nav-admin__menu {
+  position: absolute;
+  top: calc(100% + 0.45rem);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 11rem;
+  padding: 0.4rem;
+  background: linear-gradient(180deg, rgba(34, 30, 23, 0.98), rgba(26, 23, 18, 0.98));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  z-index: 60;
+}
+.nav-admin__menu a { display: block; }
+
 /* ---------- Container ---------- */
 
 .container {

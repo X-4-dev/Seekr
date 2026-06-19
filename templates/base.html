@@ -37,10 +37,16 @@
         {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar</a>{% endif %}
         {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
         {% if is_admin %}
-        <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
-        <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
-        <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
-        <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
+        {% set admin_active = nav_active in ['sync', 'settings', 'users', 'download-log'] %}
+        <details class="nav-admin">
+          <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
+          <div class="nav-admin__menu">
+            <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
+            <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
+            <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
+            <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
+          </div>
+        </details>
         {% endif %}
         <form method="post" action="/logout" class="logout">
           <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -113,6 +119,20 @@
       });
       document.addEventListener("keydown", function (e) {
         if (e.key === "Escape" && host.firstElementChild) close();
+      });
+    })();
+
+    // Admin dropdown: a native <details> disclosure. Close it when the user
+    // clicks anywhere outside it (native <details> only toggles on its own
+    // summary) and on Escape, so it behaves like a proper menu.
+    (function () {
+      var menu = document.querySelector(".nav-admin");
+      if (!menu) return;
+      document.addEventListener("click", function (e) {
+        if (menu.open && !menu.contains(e.target)) menu.open = false;
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && menu.open) menu.open = false;
       });
     })();
 
