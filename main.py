@@ -438,6 +438,16 @@ async def lifespan(app: FastAPI):
     global sources
     db.init()
     _seed_admin_from_env(db)
+    # Prune download-activity rows past the retention window. IP/User-Agent are
+    # PII, so this bounds how long they're kept; done at startup (cheap, once)
+    # rather than on a timer. Non-fatal — a failure just leaves old rows.
+    try:
+        _days = settings_catalog.resolve_typed(db, "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS")
+        _pruned = db.prune_download_log(_days if _days is not None else 0)
+        if _pruned:
+            log.info("pruned %d download-log row(s) past retention", _pruned)
+    except Exception:
+        log.exception("download-log retention prune failed")
     # UI-edited settings (stored in the DB) override the environment for
     # every non-sensitive key when the registry is built. The boot snapshot
     # records what the restart-required keys resolved to at THIS startup, so

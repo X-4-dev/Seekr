@@ -532,6 +532,50 @@ def _m012_users_name(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE users SET name = username WHERE name = ''")
 
 
+# ---------------------------------------------------------------------------
+# Migration 013: download activity log
+#
+# Records one row per album/discography download so the operator can attribute
+# data volume to an account and spot account sharing (one login streaming from
+# many IPs/devices). user_id is ON DELETE SET NULL — a deleted account's history
+# must survive for audit — and username/title are denormalized snapshots so the
+# row stays legible after the user or album row is gone. A row is inserted when
+# the stream starts (status='started') and updated to completed/aborted/error
+# with the actual bytes delivered when it ends; bytes_sent is the true transfer
+# volume, planned_bytes the pre-stream estimate. IP and user_agent are PII, so
+# old rows are pruned on startup per the download_log_retention_days setting.
+# ---------------------------------------------------------------------------
+
+
+def _m013_download_log(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS download_log (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            username      TEXT    NOT NULL DEFAULT '',
+            role          TEXT    NOT NULL DEFAULT '',
+            ip            TEXT    NOT NULL DEFAULT '',
+            user_agent    TEXT    NOT NULL DEFAULT '',
+            kind          TEXT    NOT NULL,
+            target_id     INTEGER NOT NULL,
+            title         TEXT    NOT NULL DEFAULT '',
+            file_count    INTEGER NOT NULL DEFAULT 0,
+            planned_bytes INTEGER NOT NULL DEFAULT 0,
+            bytes_sent    INTEGER NOT NULL DEFAULT 0,
+            status        TEXT    NOT NULL DEFAULT 'started',
+            started_at    TEXT    NOT NULL,
+            finished_at   TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_download_log_user
+            ON download_log(user_id);
+        CREATE INDEX IF NOT EXISTS idx_download_log_started
+            ON download_log(started_at);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -545,6 +589,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("010_artist_genres", _m010_artist_genres, False),
     ("011_artists_normalized_name", _m011_artists_normalized_name, False),
     ("012_users_name", _m012_users_name, False),
+    ("013_download_log", _m013_download_log, False),
 ]
 
 

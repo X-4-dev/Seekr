@@ -40,6 +40,7 @@
         <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
         <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
         <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
+        <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
         {% endif %}
         <form method="post" action="/logout" class="logout">
           <input type="hidden" name="csrf" value="{{ csrf }}">

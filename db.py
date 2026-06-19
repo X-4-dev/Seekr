@@ -18,7 +18,7 @@ import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 
 import migrations
@@ -1722,6 +1722,126 @@ class Database:
     def delete_user(self, user_id: int) -> None:
         with self._tx() as conn:
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+    # ------------------------------------------------------------------
+    # Download activity log (who downloaded what, how much, from where)
+    # ------------------------------------------------------------------
+
+    def start_download_log(
+        self,
+        *,
+        user_id: Optional[int],
+        username: str,
+        role: str,
+        ip: str,
+        user_agent: str,
+        kind: str,
+        target_id: int,
+        title: str,
+        file_count: int,
+        planned_bytes: int,
+    ) -> int:
+        """Record the start of a download and return the row id. The row is
+        closed out by finish_download_log when the stream ends. username/title
+        are snapshots so the row survives the user or album being deleted."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO download_log
+                    (user_id, username, role, ip, user_agent, kind, target_id,
+                     title, file_count, planned_bytes, bytes_sent, status,
+                     started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'started', ?)
+                """,
+                (user_id, username, role, ip, user_agent, kind, target_id,
+                 title, file_count, planned_bytes, _now()),
+            )
+            return int(cur.lastrowid)
+
+    def finish_download_log(
+        self, log_id: int, bytes_sent: int, status: str
+    ) -> None:
+        """Close out a download_log row with the actual bytes delivered and
+        the final disposition (completed | aborted | error)."""
+        with self._tx() as conn:
+            conn.execute(
+                """
+                UPDATE download_log
+                SET bytes_sent = ?, status = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (bytes_sent, status, _now(), log_id),
+            )
+
+    def list_download_log(
+        self,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+        user_id: Optional[int] = None,
+        since: Optional[str] = None,
+    ) -> list[dict]:
+        """Newest-first download rows, optionally filtered to one user and/or
+        to rows started at or after the ISO timestamp `since`."""
+        clauses: list[str] = []
+        params: list = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if since is not None:
+            clauses.append("started_at >= ?")
+            params.append(since)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.extend([limit, offset])
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM download_log
+                {where}
+                ORDER BY started_at DESC, id DESC
+                LIMIT ? OFFSET ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def download_log_ip_summary(
+        self, *, since: Optional[str] = None
+    ) -> list[dict]:
+        """Per-account rollup for spotting account sharing: distinct IP count,
+        download count, and total bytes delivered, busiest accounts first.
+        Restricted to rows started at or after `since` when given."""
+        where = "WHERE started_at >= ?" if since is not None else ""
+        params: list = [since] if since is not None else []
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    user_id,
+                    MAX(username)                AS username,
+                    COUNT(DISTINCT ip)           AS distinct_ips,
+                    COUNT(*)                     AS download_count,
+                    COALESCE(SUM(bytes_sent), 0) AS total_bytes
+                FROM download_log
+                {where}
+                GROUP BY user_id
+                ORDER BY distinct_ips DESC, total_bytes DESC
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def prune_download_log(self, days: int) -> int:
+        """Delete download rows started more than `days` ago; return the count
+        removed. A non-positive `days` is a no-op (retain everything)."""
+        if days <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM download_log WHERE started_at < ?", (cutoff,)
+            )
+            return cur.rowcount
 
     # ------------------------------------------------------------------
     # Tracks

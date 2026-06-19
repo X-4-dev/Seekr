@@ -148,5 +148,73 @@ class ConfigPredicateTest(unittest.TestCase):
         self.assertTrue(web._ui_enabled(_Db(1)))
 
 
+class ClientIpTest(unittest.TestCase):
+    @staticmethod
+    def _req(headers=None, host="9.9.9.9"):
+        return SimpleNamespace(
+            headers=headers or {},
+            client=SimpleNamespace(host=host) if host else None,
+        )
+
+    def test_prefers_leftmost_forwarded_for(self):
+        # Caddy appends; the original client is the first hop.
+        req = self._req(headers={"x-forwarded-for": "1.2.3.4, 10.0.0.1"})
+        self.assertEqual(web._client_ip(req), "1.2.3.4")
+
+    def test_falls_back_to_peer_without_header(self):
+        self.assertEqual(web._client_ip(self._req()), "9.9.9.9")
+
+    def test_empty_when_no_header_and_no_client(self):
+        self.assertEqual(web._client_ip(self._req(host=None)), "")
+
+
+class UserAgentTest(unittest.TestCase):
+    def test_truncates_to_cap(self):
+        req = SimpleNamespace(headers={"user-agent": "x" * 1000})
+        self.assertEqual(len(web._user_agent(req)), web._USER_AGENT_MAX)
+
+    def test_missing_is_empty(self):
+        self.assertEqual(web._user_agent(SimpleNamespace(headers={})), "")
+
+
+class CountingStreamTest(unittest.TestCase):
+    """_counting_stream tallies delivered bytes and reports the final
+    disposition exactly once, without ever breaking the response."""
+
+    def test_completed_reports_total_bytes(self):
+        seen = []
+        out = list(web._counting_stream(
+            iter([b"ab", b"cde"]), lambda n, s: seen.append((n, s))))
+        self.assertEqual(out, [b"ab", b"cde"])
+        self.assertEqual(seen, [(5, "completed")])
+
+    def test_aborted_on_early_close(self):
+        seen = []
+        gen = web._counting_stream(
+            iter([b"ab", b"cde"]), lambda n, s: seen.append((n, s)))
+        self.assertEqual(next(gen), b"ab")
+        gen.close()  # mimics a client disconnect (GeneratorExit)
+        self.assertEqual(seen, [(2, "aborted")])
+
+    def test_error_status_and_propagates(self):
+        seen = []
+
+        def boom():
+            yield b"ab"
+            raise ValueError("boom")
+
+        with self.assertRaises(ValueError):
+            list(web._counting_stream(
+                boom(), lambda n, s: seen.append((n, s))))
+        self.assertEqual(seen, [(2, "error")])
+
+    def test_on_done_failure_does_not_break_stream(self):
+        def boom(_n, _s):
+            raise RuntimeError("logging blew up")
+
+        out = list(web._counting_stream(iter([b"x"]), boom))
+        self.assertEqual(out, [b"x"])  # response unaffected
+
+
 if __name__ == "__main__":
     unittest.main()

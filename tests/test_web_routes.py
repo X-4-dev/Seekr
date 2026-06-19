@@ -1527,6 +1527,34 @@ class DownloadTest(_RouteFixture):
         self.assertIn("Portishead - Dummy.zip",
                       r.headers["content-disposition"])
 
+    def test_album_download_records_log_row(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        r = self.client.get(f"/ui/albums/{album_id}/download", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "album")
+        self.assertEqual(row["target_id"], album_id)
+        self.assertEqual(row["file_count"], 2)
+        self.assertEqual(row["planned_bytes"], 4)   # two 2-byte files
+        self.assertEqual(row["status"], "completed")
+        self.assertGreater(row["bytes_sent"], 0)     # full ZIP stream length
+        self.assertIn("Dummy", row["title"])
+
+    def test_artist_download_records_log_row(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        r = self.client.get(f"/ui/artists/{self.aid}/download", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "artist")
+        self.assertEqual(rows[0]["target_id"], self.aid)
+        self.assertEqual(rows[0]["status"], "completed")
+
     def test_album_preview_reports_size_and_counts(self):
         self._enable()
         # Two 2-byte files -> 4 bytes, 2 files, 1 album.
@@ -1694,7 +1722,10 @@ class DownloadTest(_RouteFixture):
         self._album("Dummy", 1994, 1)
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
         self.assertNotIn("Download ZIP", r.text)
-        self.assertNotIn("/download", r.text)
+        # The per-album/artist download trigger hits a /download/preview URL;
+        # match that precisely rather than a bare "/download" (which the
+        # admin "Downloads" nav link, /ui/download-log, also contains).
+        self.assertNotIn("/download/preview", r.text)
 
     def test_artist_page_hides_button_without_downloadable_albums(self):
         self._enable()
@@ -1821,11 +1852,18 @@ class RoleAccessTest(_RouteFixture):
 
     def test_downloader_blocked_from_admin_page_redirects(self):
         self._login("dl", "dlpass1234")
-        for path in ("/ui/settings", "/ui/add", "/ui/sync", "/ui/users"):
+        for path in ("/ui/settings", "/ui/add", "/ui/sync", "/ui/users",
+                     "/ui/download-log"):
             with self.subTest(path=path):
                 r = self.client.get(path, follow_redirects=False)
                 self.assertEqual(r.status_code, 303)
                 self.assertIn("/ui", r.headers["location"])
+
+    def test_admin_can_view_download_log(self):
+        self._login("admin", "adminpass1")
+        r = self.client.get("/ui/download-log")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Download log", r.text)
 
     def test_downloader_mutation_forbidden(self):
         aid, albums = self._owned_and_missing_artist()

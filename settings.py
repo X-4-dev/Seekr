@@ -250,6 +250,21 @@ SECTIONS = (
         ),
     },
     {
+        "title": "Download log",
+        "vars": (
+            Setting(
+                "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", KIND_PLAIN, "180",
+                "How long to keep download-activity rows (who downloaded what, "
+                "from which IP). Older rows are pruned on startup. IP and "
+                "User-Agent are personal data, so keep this no longer than you "
+                "need; 0 retains everything forever.",
+                editable=True,
+                value_type="int", min_value=0,
+                default="180",
+            ),
+        ),
+    },
+    {
         "title": "Outbound proxy",
         "vars": (
             Setting(

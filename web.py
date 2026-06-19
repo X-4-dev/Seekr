@@ -30,7 +30,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
 from typing import Optional
@@ -1085,21 +1085,117 @@ def _zip_members(prefix: str, album_dir: Path) -> list[tuple[str, Path]]:
     return members
 
 
-def _zip_response(stem: str, members: list[tuple[str, Path]]) -> StreamingResponse:
-    """Stream `members` as a ZIP named after `stem` (sanitized; ASCII
+def _zip_headers(stem: str) -> dict:
+    """Content-Disposition for a ZIP named after `stem` (sanitized; ASCII
     fallback plus RFC 5987 filename* so non-ASCII artist names survive)."""
     stem = _FILENAME_BAD_RE.sub("", stem).strip().strip(".") or "download"
     ascii_stem = stem.encode("ascii", "ignore").decode().strip() or "download"
     utf8_stem = urllib.parse.quote(stem, safe="")
+    return {
+        "Content-Disposition": (
+            f'attachment; filename="{ascii_stem}.zip"; '
+            f"filename*=UTF-8''{utf8_stem}.zip"
+        ),
+    }
+
+
+# User-Agent strings are unbounded; cap what we persist so a hostile client
+# can't bloat the download_log row.
+_USER_AGENT_MAX = 400
+
+
+def _client_ip(request: Request) -> str:
+    """The end user's IP for audit logging. seekr binds to loopback behind
+    Caddy (the only thing that can reach it), which sets X-Forwarded-For; the
+    original client is that header's left-most entry. Trusting it is safe
+    precisely because nothing but Caddy can connect. Fall back to the immediate
+    peer when the header is absent (a direct/local request)."""
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        first = xff.split(",")[0].strip()
+        if first:
+            return first
+    return request.client.host if request.client else ""
+
+
+def _user_agent(request: Request) -> str:
+    return request.headers.get("user-agent", "")[:_USER_AGENT_MAX]
+
+
+def _counting_stream(source, on_done):
+    """Yield from `source` while tallying the bytes sent, then call
+    on_done(bytes_sent, status) exactly once when the stream ends:
+    'completed' on a clean drain, 'aborted' when the client disconnects
+    (GeneratorExit), 'error' on any other failure. on_done failures are
+    swallowed so best-effort logging can never break the response."""
+    sent, final = 0, "aborted"  # default: client vanished mid-stream
+    try:
+        for chunk in source:
+            sent += len(chunk)
+            yield chunk
+        final = "completed"
+    except GeneratorExit:
+        raise  # client disconnect -> status stays 'aborted'
+    except Exception:
+        final = "error"
+        raise
+    finally:
+        try:
+            on_done(sent, final)
+        except Exception:
+            log.exception("download-log finish failed")
+
+
+def _logged_zip_response(
+    request: Request,
+    stem: str,
+    members: list[tuple[str, Path]],
+    *,
+    kind: str,
+    target_id: int,
+    title: str,
+) -> StreamingResponse:
+    """Stream `members` as a ZIP while recording the download in download_log:
+    a row opens here with the estimated size, then closes with the actual bytes
+    delivered and a final status when the stream ends or the client disconnects.
+    Logging is best-effort — every DB call is guarded so it can never break the
+    download itself."""
+    db = request.app.state.db
+    file_count, planned_bytes = _download_summary(members)
+    ip = _client_ip(request)
+    # The session carries the display name (not the login handle); store it as
+    # the who-snapshot so the row stays legible after the account is deleted.
+    who = request.session.get("name", "") or ""
+    log_id: Optional[int] = None
+    try:
+        log_id = db.start_download_log(
+            user_id=request.session.get("user_id"),
+            username=who,
+            role=request.session.get("role", "") or "",
+            ip=ip,
+            user_agent=_user_agent(request),
+            kind=kind,
+            target_id=target_id,
+            title=title,
+            file_count=file_count,
+            planned_bytes=planned_bytes,
+        )
+    except Exception:
+        log.exception("download-log start failed")
+    log.info(
+        "download user=%s id=%s ip=%s kind=%s target=%s files=%d bytes=%d",
+        who or "?", request.session.get("user_id"), ip,
+        kind, target_id, file_count, planned_bytes,
+    )
+
+    def _done(sent: int, final: str) -> None:
+        if log_id is not None:
+            db.finish_download_log(log_id, sent, final)
+
     return StreamingResponse(
-        zipstream.zip_stream(members),
+        _counting_stream(zipstream.zip_stream(members), _done),
         media_type="application/zip",
-        headers={
-            "Content-Disposition": (
-                f'attachment; filename="{ascii_stem}.zip"; '
-                f"filename*=UTF-8''{utf8_stem}.zip"
-            ),
-        },
+        headers=_zip_headers(stem),
     )
 
 
@@ -1301,7 +1397,11 @@ def album_download(request: Request, album_id: int, plan: Optional[str] = None):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     artist = db.get_artist(album["artist_id"])
     artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
-    return _zip_response(f"{artist_name} - {album['title']}", members)
+    title = f"{artist_name} — {album['title']}"
+    return _logged_zip_response(
+        request, f"{artist_name} - {album['title']}", members,
+        kind="album", target_id=album_id, title=title,
+    )
 
 
 @router.get("/ui/artists/{artist_id}/download", include_in_schema=False)
@@ -1325,7 +1425,11 @@ def artist_download(request: Request, artist_id: int, plan: Optional[str] = None
         members, _count = _artist_members(db, root, artist_id)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    return _zip_response(strip_disambiguation(artist["name"]), members)
+    artist_name = strip_disambiguation(artist["name"])
+    return _logged_zip_response(
+        request, artist_name, members,
+        kind="artist", target_id=artist_id, title=artist_name,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2239,6 +2343,38 @@ def users_page(request: Request):
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     return _users_page(request)
+
+
+# Download-log admin page. The summary rolls up the last N days and flags any
+# account seen from more than this many distinct IPs — the account-sharing
+# tell. The row list is capped so the page stays bounded on a busy instance.
+_DOWNLOAD_LOG_WINDOW_DAYS = 30
+_DOWNLOAD_LOG_SHARE_IPS = 2
+_DOWNLOAD_LOG_ROWS = 500
+
+
+@router.get("/ui/download-log", include_in_schema=False)
+def download_log_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    since = (
+        datetime.now(timezone.utc) - timedelta(days=_DOWNLOAD_LOG_WINDOW_DAYS)
+    ).isoformat()
+    return templates.TemplateResponse(
+        request,
+        "download_log.html",
+        _ctx(
+            request,
+            nav_active="download-log",
+            rows=db.list_download_log(limit=_DOWNLOAD_LOG_ROWS, since=since),
+            summary=db.download_log_ip_summary(since=since),
+            window_days=_DOWNLOAD_LOG_WINDOW_DAYS,
+            share_threshold=_DOWNLOAD_LOG_SHARE_IPS,
+            row_cap=_DOWNLOAD_LOG_ROWS,
+            human_bytes=_human_bytes,
+        ),
+    )
 
 
 @router.post("/ui/users/create", include_in_schema=False)

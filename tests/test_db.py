@@ -1388,5 +1388,83 @@ class PingTest(_DBFixture):
         self.db.ping()
 
 
+class DownloadLogTest(_DBFixture):
+    """The download_log helpers: open/close a row, list + filter, the
+    account-sharing rollup, and retention pruning."""
+
+    def _start(self, **kw):
+        params = dict(
+            user_id=None, username="alice", role="user", ip="1.2.3.4",
+            user_agent="UA", kind="album", target_id=1, title="A — X",
+            file_count=2, planned_bytes=100,
+        )
+        params.update(kw)
+        return self.db.start_download_log(**params)
+
+    def test_start_then_finish_records_actual_bytes(self):
+        log_id = self._start(planned_bytes=100)
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "started")
+        self.assertEqual(rows[0]["bytes_sent"], 0)
+        self.assertIsNone(rows[0]["finished_at"])
+
+        self.db.finish_download_log(log_id, 97, "completed")
+        row = self.db.list_download_log()[0]
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["bytes_sent"], 97)
+        self.assertEqual(row["planned_bytes"], 100)
+        self.assertIsNotNone(row["finished_at"])
+
+    def test_list_filters_by_user_and_orders_newest_first(self):
+        uid = self.db.create_user("bob", "h", "user", "Bob")
+        self._start(user_id=uid, username="Bob", target_id=1)
+        self._start(user_id=None, username="alice", target_id=2)
+        self.assertEqual(len(self.db.list_download_log()), 2)
+        mine = self.db.list_download_log(user_id=uid)
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["username"], "Bob")
+
+    def test_ip_summary_counts_distinct_ips_per_account(self):
+        uid = self.db.create_user("carol", "h", "downloader", "Carol")
+        for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.2"):
+            log_id = self._start(user_id=uid, username="Carol", ip=ip)
+            self.db.finish_download_log(log_id, 50, "completed")
+        summary = self.db.download_log_ip_summary()
+        self.assertEqual(len(summary), 1)
+        row = summary[0]
+        self.assertEqual(row["distinct_ips"], 2)
+        self.assertEqual(row["download_count"], 3)
+        self.assertEqual(row["total_bytes"], 150)
+
+    def test_history_survives_user_deletion(self):
+        uid = self.db.create_user("dave", "h", "user", "Dave")
+        self._start(user_id=uid, username="Dave")
+        self.db.delete_user(uid)
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["user_id"])      # FK set null
+        self.assertEqual(rows[0]["username"], "Dave")  # snapshot survives
+
+    def test_prune_removes_only_old_rows(self):
+        self._start()       # fresh row, started_at = now -> kept
+        old_id = self._start()
+        # Backdate one row well past any positive retention window. Open the
+        # write tx only around the UPDATE (start_download_log takes the same
+        # lock, so the id must be obtained before entering the tx).
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE download_log SET started_at = ? WHERE id = ?",
+                ("2000-01-01T00:00:00+00:00", old_id),
+            )
+        self.assertEqual(self.db.prune_download_log(30), 1)
+        self.assertEqual(len(self.db.list_download_log()), 1)
+
+    def test_prune_zero_days_is_noop(self):
+        self._start()
+        self.assertEqual(self.db.prune_download_log(0), 0)
+        self.assertEqual(len(self.db.list_download_log()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,7 @@ class CatalogTest(unittest.TestCase):
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
+                "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS",
             ]),
         )
 
