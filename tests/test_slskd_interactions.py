@@ -334,12 +334,76 @@ class TestCheckForMatch:
         assert mock_slskd.users.directory.call_count == 1
 
     def test_generic_error_marks_user_broken(self, s, mock_slskd):
+        # broken_user_threshold defaults to 1 in tests, so a single generic fetch
+        # failure sidelines the peer (the pre-resilience behaviour).
         mock_slskd.users.directory.side_effect = Exception("boom")
         found, _, _ = s.check_for_match(
             [{"title": "t"}], "flac", ["d"], "u", "Album"
         )
         assert found is False
         assert "u" in s.broken_user
+
+    def test_transient_error_retried_then_succeeds(self, s, mock_slskd):
+        # A transient fetch error is retried up to folder_fetch_retries times; a
+        # later attempt that succeeds yields a normal match and does not sideline
+        # the peer.
+        s.folder_fetch_retries = 2
+        s.broken_user_threshold = 1
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.side_effect = [
+            Exception("boom"),
+            Exception("boom again"),
+            [{"files": [{"filename": "Track One.flac"}]}],
+        ]
+        found, _, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is True
+        assert mock_slskd.users.directory.call_count == 3
+        assert "u" not in s.broken_user
+        assert ("u", "d") not in s.failed_folders
+
+    def test_single_folder_failure_below_threshold_skips_only_folder(self, s, mock_slskd):
+        # With a threshold above 1, one failed folder must NOT sideline the whole
+        # peer — only that folder is negative-cached so the peer's other folders
+        # still get a chance.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        mock_slskd.users.directory.side_effect = Exception("boom")
+        found, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert found is False
+        assert "u" not in s.broken_user
+        assert ("u", "d") in s.failed_folders
+        assert s.user_fetch_failures.get("u") == 1
+
+    def test_peer_sidelined_after_threshold_folders(self, s, mock_slskd):
+        # Once a peer has failed broken_user_threshold distinct folders it is
+        # sidelined for the rest of the run.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        mock_slskd.users.directory.side_effect = Exception("boom")
+        s.check_for_match([{"title": "t"}], "flac", ["d1"], "u", "Album")
+        assert "u" not in s.broken_user
+        s.check_for_match([{"title": "t"}], "flac", ["d2"], "u", "Album")
+        assert "u" in s.broken_user
+
+    def test_success_resets_failure_tally(self, s, mock_slskd):
+        # A successful fetch clears the peer's accumulated failure count so old
+        # transient blips don't eventually sideline a healthy peer.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 3
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.side_effect = [
+            Exception("boom"),
+            [{"files": [{"filename": "Track One.flac"}]}],
+        ]
+        s.check_for_match([{"title": "t"}], "flac", ["d1"], "u", "Album")
+        assert s.user_fetch_failures.get("u") == 1
+        found, _, _ = s.check_for_match([{"title": "Track One"}], "flac", ["d2"], "u", "Album")
+        assert found is True
+        assert "u" not in s.user_fetch_failures
 
     def test_count_mismatch_no_match(self, s, mock_slskd):
         s.allowed_filetypes = ["flac"]

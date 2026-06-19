@@ -413,6 +413,16 @@ The blocklist is loaded once at startup (pruned to the decay window), consulted 
 
 ---
 
+### Bug: One transient directory fetch failure discarded a whole peer's results
+
+**Problem:** `_fetch_directory` made a single peer-directory ("browse") call with no retry. Any non-HTTP error — a read/connection timeout, a reset, slskd briefly overloaded while serving many searches at once — added the *entire peer* to `broken_user`, after which `check_for_match` returned immediately for it and `get_or_fetch_directory` returned `"broken"` for every *other* folder of that peer for the rest of the run. So a single transient blip silently dropped all of a peer's folders, including the one holding the valid match. Under search volume this compounded: more load → more fetch timeouts → more peers sidelined → albums reported "no valid match" even though a manual search found the files.
+
+**Changed:** Transient (non-HTTP) fetch errors are now retried up to `folder_fetch_retries` times (default 2 → up to 3 attempts) with a short capped back-off. When retries are exhausted the failing folder is negative-cached (like the existing HTTP-500 path) and only that folder is skipped; the peer as a whole is sidelined (`broken_user`) only after it has failed `broken_user_threshold` *distinct* folders in the run (default 3, `0` disables sidelining). A successful fetch clears the peer's accumulated failure tally. HTTP 500s keep their existing immediate per-folder skip (peer-side path errors reliably recur and aren't retried).
+
+**New config keys:** `folder_fetch_retries`, `broken_user_threshold`
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
@@ -506,6 +516,18 @@ folder_cache_ttl_hours = 24
 # evicting oldest first. Bounds the cache's memory and on-disk size.
 # 0 = unlimited. Default 5000.
 folder_cache_max_folders = 5000
+
+# NEW: Extra attempts on a transient (non-HTTP, e.g. timeout/connection) peer
+# directory fetch error before giving up on a folder. 0 = single attempt.
+# Default 2 (up to 3 attempts).
+folder_fetch_retries = 2
+
+# NEW: Distinct folders a peer must fail (after retries) in one run before the
+# whole peer is sidelined for the rest of that run. Below this, only the failing
+# folder is skipped, so one transient timeout no longer discards a peer that may
+# hold the valid match. 0 = never sideline (always skip just the folder).
+# Default 3.
+broken_user_threshold = 3
 
 [Search Settings]
 search_type = first_page
