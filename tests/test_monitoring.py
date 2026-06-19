@@ -327,6 +327,33 @@ class TestMonitorDownloads:
         assert s.is_album_user_blocked(s.download_blocklist, 7, "peerX") is True
         assert saved  # block was persisted to disk
 
+    def test_block_takes_threshold_failures(self, s, mock_slskd, monkeypatch):
+        # With max_peer_download_failures = 2, one failed cycle records the failure
+        # but does NOT yet block the peer; a second failure crosses the threshold.
+        s.enable_download_blocklist = True
+        s.max_peer_download_failures = 2
+        s.download_blocklist = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_download_blocklist", lambda p, b: None)
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Aborted", 5, 0),
+        })
+
+        def _grab():
+            return {7: {
+                "title": "T", "artist": "A",
+                "files": [{"username": "peerX", "id": "a", "filename": "fa", "file_dir": "d",
+                           "status": {"state": "Completed, Aborted", "bytesTransferred": 5, "averageSpeed": 0}}],
+            }}
+
+        s.monitor_downloads(_grab(), [])
+        assert s.download_blocklist["7|peerX"]["failures"] == 1
+        assert s.is_album_user_blocked(s.download_blocklist, 7, "peerX", 2) is False  # 1 of 2
+        s.monitor_downloads(_grab(), [])
+        assert s.download_blocklist["7|peerX"]["failures"] == 2
+        assert s.is_album_user_blocked(s.download_blocklist, 7, "peerX", 2) is True   # 2 of 2
+
     def test_no_block_recorded_when_disabled(self, s, mock_slskd, monkeypatch):
         s.enable_download_blocklist = False
         s.download_blocklist = {}

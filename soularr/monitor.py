@@ -124,7 +124,10 @@ def monitor_downloads(grab_list, failed_grab):
             return
         recorded = False
         for username in {u for u in usernames if u}:
-            soularr.block_album_user(soularr.download_blocklist, album_id, username)
+            soularr.block_album_user(
+                soularr.download_blocklist, album_id, username,
+                soularr.max_peer_download_failures,
+            )
             recorded = True
         if recorded:
             soularr.save_download_blocklist(soularr.download_blocklist_path, soularr.download_blocklist)

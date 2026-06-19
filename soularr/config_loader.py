@@ -191,6 +191,15 @@ def load_settings(cfg):
     # 0 disables the backstop (rely on decay only). Only applies when
     # enable_download_blocklist and remove_wanted_on_failure are both on.
     soularr.max_download_failures = cfg.getint("Search Settings", "max_download_failures", fallback=5)
+    # Per-peer failure threshold for the download blocklist: how many failed
+    # transfers of an album from a single peer are tolerated before that album+peer
+    # pair is blocked (and the peer skipped for that album until the block decays).
+    # Mirrors max_search_failures for the search denylist; 1 = block on the first
+    # failure (the old behaviour). Distinct from max_download_failures, which counts
+    # how many *distinct blocked peers* an album may accumulate before it is dropped
+    # from the wanted list. Clamp to >= 1 so a bad value can't disable blocking
+    # entirely. Default 3.
+    soularr.max_peer_download_failures = max(1, cfg.getint("Search Settings", "max_peer_download_failures", fallback=3))
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     soularr.search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))

@@ -62,6 +62,7 @@ denylist_decay_hours = None
 enable_download_blocklist = None
 download_block_decay_hours = None
 max_download_failures = None
+max_peer_download_failures = None
 search_workers = None
 search_min_interval = None
 per_artist_search = None

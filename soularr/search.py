@@ -364,7 +364,7 @@ def _collect_candidates(album, tracks, results, allowed_filetype, prefilter_dirs
             logger.debug(f"Skipping ignored user: {username}")
             continue
         if soularr.enable_download_blocklist and soularr.is_album_user_blocked(
-            soularr.download_blocklist, album["id"], username
+            soularr.download_blocklist, album["id"], username, soularr.max_peer_download_failures
         ):
             logger.debug(f"Skipping peer temporarily blocked for this album: {username}")
             continue

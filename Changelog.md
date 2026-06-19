@@ -394,6 +394,16 @@ The end-of-run handling in `grab_most_wanted` now processes only download failur
 
 ---
 
+### Bug: Download blocklist locked out good peers after a single failure
+
+**Problem:** The per-peer download blocklist blocked an album+peer pair on the **first** failed transfer, for the full `download_block_decay_hours` window (default 30 days), and never cleared the block on a later success. A download failure, though, is frequently transient — the slskd startup race, a peer briefly offline, a momentary network blip. One such failure permanently sidelined an otherwise-good peer, and on a catalog where an album has few seeders the album could become undownloadable until the block aged out weeks later. Over many cron cycles `download_blocklist.json` accumulated blocks until every peer for an album was excluded, so downloads silently stopped — turning `enable_download_blocklist = false` "fixed" it because that routes the same failures through the more forgiving search denylist (which tolerates `max_search_failures` attempts).
+
+**Fix:** Each `(album, peer)` pair now keeps a `failures` counter. A peer is only skipped during candidate selection — and only counts toward the album-level give-up backstop — once it reaches `max_peer_download_failures` failed transfers (new key, default 3), mirroring how `max_search_failures` gates the search denylist. A single transient failure no longer locks a peer out. Legacy `download_blocklist.json` entries that predate the counter are treated as a single failure, so on upgrade they stop blocking under the default threshold (the album gets a fresh chance) while `max_peer_download_failures = 1` reproduces the old block-on-first-failure behaviour. Block recording (during monitoring) is unchanged in *when* it fires; only the threshold at which a recorded failure actually blocks a peer is new. Folder-fetch failures (HTTP 500 / transient browse errors) were already kept out of the persisted blocklist — they only affect per-run candidate selection — and remain so.
+
+**New config key:** `max_peer_download_failures`
+
+---
+
 ### Behaviour: Download failures blocked per-peer instead of per-album
 
 **Problem:** A failed *download* (a transfer that timed out, errored, was cancelled/aborted, stalled, vanished from slskd, or was rejected) was handled the same way as a failed *search*: it incremented the album-level search denylist and, with `remove_wanted_on_failure`, dropped the album from the wanted list. But a download failure is almost always a problem with the *peer*, not the album — the album matched fine, one peer just couldn't deliver. Penalising the album meant a single bad peer could denylist or unmonitor an album that other peers had readily available.
@@ -606,8 +616,16 @@ enable_download_blocklist = true
 # becomes eligible for that album again. 0 = never expire. Default 720 (30 days).
 download_block_decay_hours = 720
 
+# NEW: Failed transfers of an album from a single peer tolerated before that
+# album+peer pair is blocked (and the peer skipped for that album until the block
+# ages out). Mirrors max_search_failures, so a single transient failure no longer
+# locks out a good peer. 1 = block on first failure. Per-peer — distinct from
+# max_download_failures below, which counts distinct blocked peers per album.
+# Default 3.
+max_peer_download_failures = 3
+
 # NEW: Album-level give-up backstop for the download blocklist. Once an album has
-# failed downloads from at least this many distinct peers (within the decay
+# failed downloads from at least this many distinct blocked peers (within the decay
 # window), it is removed from the wanted list instead of being retried forever.
 # 0 = no give-up (rely on decay only). Only applies when enable_download_blocklist
 # and remove_wanted_on_failure are both on.
@@ -668,7 +686,7 @@ All written to `--var-dir` (default: working directory, or `/data` in Docker).
 | `folder_cache.json` | Cached peer directory listings. Entries expire after `folder_cache_ttl_hours`. | Base version |
 | `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with config `ignored_users`. | Base version |
 | `search_denylist.json` | Albums exceeding `max_search_failures`. Consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. | Original |
-| `download_blocklist.json` | Temporary album+peer blocks from failed downloads. Written when `enable_download_blocklist = true`; blocked peers are skipped for that album until they age out after `download_block_decay_hours`. | New |
+| `download_blocklist.json` | Per-(album, peer) failed-transfer counters. Written when `enable_download_blocklist = true`; a peer is skipped for that album once it reaches `max_peer_download_failures` failures, until the block ages out after `download_block_decay_hours`. | New |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Now actually written (was only counted in the original). | Original (fixed) |
 | `.current_page.txt` | Page counter for `search_type = incrementing_page`. | Original |
 | `.soularr.lock` | Prevents concurrent runs. Not used in Docker. | Original |

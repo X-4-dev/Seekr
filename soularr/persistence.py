@@ -203,37 +203,72 @@ def save_download_blocklist(file_path, blocklist):
         logger.error(f"Error saving download blocklist: {ex}")
 
 
-def is_album_user_blocked(blocklist, album_id, username):
-    return _download_block_key(album_id, username) in blocklist
-
-
-def count_blocked_peers(blocklist, album_id):
+def is_album_user_blocked(blocklist, album_id, username, threshold=1):
     """
-    Number of distinct peers currently blocked for album_id. Because expired
-    blocks are pruned on load, this is effectively the count of distinct peers
-    that have failed this album within the decay window — the signal the
-    album-level download give-up threshold (max_download_failures) checks.
+    True when album_id from username has accumulated at least `threshold` failed
+    transfers within the decay window — i.e. the peer should be skipped for this
+    album. A peer below the threshold has failed before but is still retried, so a
+    single transient failure (a brief peer/slskd blip) no longer locks it out for
+    the whole decay window.
+
+    Entries written before per-peer counting existed have no "failures" key; they
+    are treated as a single failure, so on upgrade an old block stops blocking once
+    threshold > 1 (it gets a fresh chance) and keeps blocking under threshold 1.
+    """
+    entry = blocklist.get(_download_block_key(album_id, username))
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("failures", 1) >= threshold
+
+
+def count_blocked_peers(blocklist, album_id, threshold=1):
+    """
+    Number of distinct peers currently blocked for album_id — counting only peers
+    that have reached `threshold` failures (i.e. are genuinely skipped during
+    search), not peers that have merely failed once and are still being retried.
+    Because expired blocks are pruned on load, this is the count of distinct
+    blocked peers within the decay window — the signal the album-level download
+    give-up threshold (max_download_failures) checks.
     """
     return sum(
         1 for entry in blocklist.values()
-        if isinstance(entry, dict) and entry.get("album_id") == album_id
+        if isinstance(entry, dict)
+        and entry.get("album_id") == album_id
+        and entry.get("failures", 1) >= threshold
     )
 
 
-def block_album_user(blocklist, album_id, username):
+def block_album_user(blocklist, album_id, username, threshold=1):
     """
-    Records (or refreshes) a temporary block on downloading album_id from
-    username. Block-on-first-failure: one failed transfer is enough. Refreshing
-    blocked_at on a repeat failure restarts the decay window. Mutates blocklist.
+    Records a failed transfer of album_id from username, incrementing that
+    album+peer pair's failure counter and (re)starting the decay window. The peer
+    is only skipped for the album once the counter reaches max_peer_download_failures
+    (see is_album_user_blocked) — one failed transfer is no longer enough, so a
+    transient blip doesn't lock out an otherwise-good peer. `threshold` is used only
+    for the log message. Mutates blocklist.
     """
     key = _download_block_key(album_id, username)
     now = datetime.now().strftime(DOWNLOAD_BLOCK_TS_FORMAT)
     if key in blocklist:
+        failures = blocklist[key].get("failures", 1) + 1
+        blocklist[key]["failures"] = failures
         blocklist[key]["blocked_at"] = now
-        logger.info(f"Refreshed download block for album {album_id} from peer {username}")
     else:
-        blocklist[key] = {"album_id": album_id, "username": username, "blocked_at": now}
-        logger.info(f"Blocking downloads of album {album_id} from peer {username} (transfer failed)")
+        failures = 1
+        blocklist[key] = {
+            "album_id": album_id, "username": username,
+            "failures": failures, "blocked_at": now,
+        }
+    if failures >= threshold:
+        logger.info(
+            f"Blocking downloads of album {album_id} from peer {username} "
+            f"(transfer failed, {failures}/{threshold})"
+        )
+    else:
+        logger.info(
+            f"Recorded download failure {failures}/{threshold} for album {album_id} "
+            f"from peer {username} (still eligible for retry)"
+        )
 
 
 def load_rejected_users(file_path):

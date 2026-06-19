@@ -192,6 +192,45 @@ class TestDownloadBlocklist:
         loaded = s.load_download_blocklist(path)
         assert s.count_blocked_peers(loaded, 1) == 2
 
+    # --- per-peer failure threshold -------------------------------------- #
+    def test_failures_increment_on_repeat(self, s):
+        bl = {}
+        s.block_album_user(bl, 1, "u")
+        assert bl["1|u"]["failures"] == 1
+        s.block_album_user(bl, 1, "u")
+        s.block_album_user(bl, 1, "u")
+        assert bl["1|u"]["failures"] == 3
+        assert len(bl) == 1  # same entry, not duplicated
+
+    def test_not_blocked_below_threshold(self, s):
+        bl = {}
+        s.block_album_user(bl, 1, "u", threshold=3)
+        # 1 of 3 failures -> still eligible for retry
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False
+        s.block_album_user(bl, 1, "u", threshold=3)
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False  # 2 of 3
+        s.block_album_user(bl, 1, "u", threshold=3)
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is True   # 3 of 3
+
+    def test_count_blocked_peers_respects_threshold(self, s):
+        bl = {}
+        # peer a reaches 2 failures, peer b only 1
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "b")
+        assert s.count_blocked_peers(bl, 1, threshold=2) == 1  # only "a" is blocked
+        assert s.count_blocked_peers(bl, 1, threshold=1) == 2  # both have failed
+
+    def test_legacy_entry_without_failures_count(self, s):
+        # Entries written before per-peer counting have no "failures" key: treated as
+        # a single failure, so they relax under threshold > 1 (fresh chance on upgrade)
+        # but still block under threshold 1.
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": "x"}}
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=1) is True
+        assert s.count_blocked_peers(bl, 1, threshold=3) == 0
+        assert s.count_blocked_peers(bl, 1, threshold=1) == 1
+
 
 # --------------------------------------------------------------------------- #
 # atomic writes: an interrupted save must not corrupt the existing file

@@ -44,6 +44,10 @@ _DEFAULT_GLOBALS = {
     "enable_download_blocklist": False,
     "download_block_decay_hours": 0,
     "max_download_failures": 0,
+    # Threshold of 1 = block on the first failure, matching the pre-threshold
+    # behaviour most blocklist tests assert. Tests exercising the new per-peer
+    # threshold override this explicitly.
+    "max_peer_download_failures": 1,
     "search_workers": 1,
     "search_min_interval": 0.0,
     # Tests default to no fetch retries (keeps call-count assertions simple) and a

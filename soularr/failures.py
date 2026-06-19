@@ -156,7 +156,9 @@ def purge_exhausted_download_albums(failed_grab):
         return
     exhausted = [
         album for album in failed_grab
-        if soularr.count_blocked_peers(soularr.download_blocklist, album["id"]) >= threshold
+        if soularr.count_blocked_peers(
+            soularr.download_blocklist, album["id"], soularr.max_peer_download_failures
+        ) >= threshold
     ]
     if not exhausted:
         return

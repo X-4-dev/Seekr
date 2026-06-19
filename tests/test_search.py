@@ -412,6 +412,23 @@ class TestCollectCandidates:
         assert [c[0] for c in candidates] == ["ok"]
         assert checked == ["ok"]  # only the eligible peer was ever fetched/matched
 
+    def test_blocked_peer_skipped_only_at_threshold(self, s, monkeypatch):
+        # With a per-peer threshold > 1, a peer below the threshold is still tried;
+        # only once it reaches the threshold is it skipped during candidate selection.
+        s.enable_download_blocklist = True
+        s.max_peer_download_failures = 3
+        monkeypatch.setattr(
+            s, "check_for_match",
+            lambda tracks, ft, file_dirs, username, *a, **k: (True, {}, "d"),
+        )
+        results = {"u": {"flac": ["d"]}}
+        # 2 of 3 failures -> still eligible
+        s.download_blocklist = {"1|u": {"album_id": 1, "username": "u", "failures": 2, "blocked_at": "x"}}
+        assert [c[0] for c in s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False)] == ["u"]
+        # 3 of 3 failures -> skipped
+        s.download_blocklist = {"1|u": {"album_id": 1, "username": "u", "failures": 3, "blocked_at": "x"}}
+        assert s._collect_candidates(self._album(), [{"title": "t"}], results, "flac", False) == []
+
     def test_parallel_matches_sequential_result(self, s, monkeypatch):
         monkeypatch.setattr(
             s, "check_for_match",
