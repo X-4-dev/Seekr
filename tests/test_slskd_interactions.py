@@ -480,3 +480,90 @@ class TestSlskdDoEnqueue:
         monkeypatch.setattr(s.time, "time", lambda: next(times, 9999))
         result = s.slskd_do_enqueue("u", [{"filename": "dir\\f.flac", "size": 1}], "dir")
         assert result is None
+
+
+# --------------------------------------------------------------------------- #
+# reconcile_in_flight — Phase 2 slskd-reconciled resume
+# --------------------------------------------------------------------------- #
+class TestReconcileInFlight:
+    def _live(self, *files):
+        """Build a get_all_downloads() payload from (username, file_id) pairs."""
+        by_user = {}
+        for username, file_id in files:
+            by_user.setdefault(username, []).append({"id": file_id, "state": "InProgress"})
+        return [
+            {"username": username, "directories": [{"directory": "d", "files": fs}]}
+            for username, fs in by_user.items()
+        ]
+
+    def _album(self, file_specs, **extra):
+        # file_specs: list of (username, id, status_state-or-None)
+        files = []
+        for username, file_id, state in file_specs:
+            f = {"username": username, "id": file_id, "file_dir": "d",
+                 "filename": f"d\\{file_id}.flac"}
+            if state is not None:
+                f["status"] = {"state": state}
+            files.append(f)
+        return {"files": files, "title": "T", "artist": "A", **extra}
+
+    def test_empty_returns_empty_without_query(self, s, mock_slskd):
+        assert s.reconcile_in_flight({}) == {}
+        mock_slskd.transfers.get_all_downloads.assert_not_called()
+
+    def test_album_with_all_files_present_is_kept(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"), ("u", "b"))
+        loaded = {1: self._album([("u", "a", "InProgress"), ("u", "b", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_album_with_missing_unfinished_file_dropped_and_survivors_cancelled(self, s, mock_slskd, monkeypatch):
+        # File "a" still in slskd, file "b" gone and not finished -> album dropped,
+        # and the surviving file "a" is cancelled so it doesn't linger.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([("u", "a", "InProgress"), ("u", "b", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert len(cancelled) == 1
+        assert [f["id"] for f in cancelled[0]] == ["a"]  # only the survivor
+
+    def test_completed_succeeded_file_absent_does_not_drop(self, s, mock_slskd):
+        # File "a" still present; file "b" gone but already a success (on disk) ->
+        # not counted as a vanished-unfinished file, so the album is kept.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        loaded = {1: self._album([
+            ("u", "a", "InProgress"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_album_with_no_present_files_dropped(self, s, mock_slskd, monkeypatch):
+        # Nothing of the album remains in slskd -> dropped, nothing to cancel.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([("u", "a", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert cancelled == []  # no survivors to cancel
+
+    def test_query_failure_trusts_loaded_unchanged(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.side_effect = Exception("slskd down")
+        loaded = {1: self._album([("u", "a", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        # Conservative: never lose in-flight state over a transient query failure.
+        assert result == loaded
+
+    def test_mixed_albums_kept_and_dropped(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"), ("u", "b"))
+        loaded = {
+            1: self._album([("u", "a", "InProgress")]),          # present -> kept
+            2: self._album([("u", "gone", "InProgress")]),       # missing -> dropped
+            3: self._album([("u", "b", "InProgress")]),          # present -> kept
+        }
+        result = s.reconcile_in_flight(loaded)
+        assert set(result.keys()) == {1, 3}

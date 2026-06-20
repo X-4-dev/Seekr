@@ -249,7 +249,9 @@ def main():
             # once here and threaded through the grab cycle so they are monitored
             # alongside new downloads and excluded from the new search (preventing
             # duplicate re-enqueues). There is no separate resume pass.
-            in_flight = soularr.load_grab_list(soularr.grab_list_file_path)
+            in_flight = soularr.reconcile_in_flight(
+                soularr.load_grab_list(soularr.grab_list_file_path)
+            )
             wanted_records = soularr.collect_wanted_records()
             if len(wanted_records) > 0 or in_flight:
                 soularr.stats_start_run()

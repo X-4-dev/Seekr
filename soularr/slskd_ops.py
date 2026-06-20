@@ -394,6 +394,99 @@ def slskd_download_status(downloads):
     return ok
 
 
+def reconcile_in_flight(loaded):
+    """
+    Validate a persisted grab list (grab_list.json) against what slskd actually
+    holds before resuming it, instead of blindly trusting the file (Phase 2).
+
+    slskd is the source of truth for *transfer existence*; the journal is the
+    source of truth for the album <-> file <-> Seekr linkage (which slskd doesn't
+    know). On restart a persisted album is only safe to resume if its transfers
+    are still in slskd: between runs slskd may have been restarted (dropping its
+    queue), had transfers removed in the UI, or finished+cleaned them up. Blindly
+    re-monitoring such an album would either spin forever waiting on a transfer
+    that will never resume, or — worse — import a partial/phantom album.
+
+    For each loaded album: keep it only if at least one of its files still exists
+    in slskd AND no still-unfinished file has vanished. If any unfinished file is
+    gone the album can never complete, so cancel whatever survivors remain (best
+    effort) and drop it — it stays wanted in Seekr and is re-searched next cycle.
+
+    Trade-off (deliberate): an album that genuinely finished but whose transfers
+    slskd already cleaned up before import becomes a re-download. That is rare and
+    strictly safer than importing a phantom/partial album. A file already recorded
+    as "Completed, Succeeded" in the journal is treated as on-disk, so its absence
+    from slskd does NOT count as a vanished-unfinished file.
+
+    If slskd can't be queried at all (a transient blip), fall back to trusting the
+    loaded list unchanged rather than dropping in-flight state over a momentary
+    error.
+    """
+    if not loaded:
+        return {}
+    try:
+        live = soularr.slskd.transfers.get_all_downloads()
+    except Exception:
+        logger.warning(
+            "Could not query slskd downloads for resume reconcile; "
+            "trusting the persisted grab list unchanged.", exc_info=True
+        )
+        return loaded
+    # Index every live transfer by (username, file_id). get_all_downloads returns a
+    # list of per-user objects: [{username, directories: [{directory, files:[{id,...}]}]}].
+    index = {}
+    for user in live or []:
+        uname = user.get("username")
+        for directory in user.get("directories", []) or []:
+            for file in directory.get("files", []) or []:
+                index[(uname, file.get("id"))] = file
+    reconciled = {}
+    dropped = 0
+    for album_id, entry in loaded.items():
+        files = entry.get("files", []) or []
+        present = []
+        missing_unfinished = False
+        for file in files:
+            key = (file.get("username"), file.get("id"))
+            if key in index:
+                present.append(file)
+            else:
+                # Absent from slskd. Only a problem if it wasn't already a success —
+                # a finished, on-disk file that slskd has since cleaned up is fine.
+                status = file.get("status")
+                already_done = (
+                    isinstance(status, dict)
+                    and status.get("state") == "Completed, Succeeded"
+                )
+                if not already_done:
+                    missing_unfinished = True
+        if present and not missing_unfinished:
+            reconciled[album_id] = entry
+        else:
+            # Can't complete this album: cancel any survivors, drop it, leave it
+            # wanted (it will be re-searched on the next cycle).
+            if present:
+                try:
+                    soularr.cancel_and_delete(present)
+                except Exception:
+                    logger.warning(
+                        f"Resume: failed to cancel survivors of album {album_id}",
+                        exc_info=True,
+                    )
+            dropped += 1
+            logger.info(
+                f"Resume: dropping album {album_id} "
+                f"({entry.get('title')} - {entry.get('artist')}) — transfers no "
+                f"longer in slskd; it will be re-searched."
+            )
+    if dropped:
+        logger.info(
+            f"Resume reconcile: kept {len(reconciled)} in-flight album(s), "
+            f"dropped {dropped} whose transfers are gone from slskd."
+        )
+    return reconciled
+
+
 def downloads_all_done(downloads):
     """
     Checks the status of all the files in an album and returns a flag if all
