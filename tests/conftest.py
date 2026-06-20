@@ -85,6 +85,9 @@ _DEFAULT_GLOBALS = {
     "slskd_startup_timeout": 300,
     "cache_flush_interval": 900,
     "shutdown_drain_seconds": 60,
+    # Phase 4.3 status reporting is off unless the daemon turns it on, so the
+    # suite never emits status files.
+    "_status_enabled": False,
 }
 
 
@@ -110,6 +113,8 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "user_rejections", {})
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)
+    # Phase 4.3 live status payload — fresh per test so accumulated fields can't leak.
+    monkeypatch.setattr(soularr, "_status", {})
 
     # File paths -> temp dir.
     monkeypatch.setattr(soularr, "lock_file_path", str(tmp_path / ".soularr.lock"))
@@ -123,6 +128,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
     monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
+    monkeypatch.setattr(soularr, "status_file_path", str(tmp_path / "status.json"))
 
     # The shutdown signal is a persistent module-level Event; clear it so a daemon
     # test that sets it can't leak a "shutting down" state into later tests.

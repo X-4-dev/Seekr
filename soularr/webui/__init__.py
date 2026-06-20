@@ -9,6 +9,7 @@ file (read/tail). It does not trigger runs and has no authentication, so expose
 it only on a trusted network.
 """
 import os
+import json
 import time
 import tempfile
 import configparser
@@ -22,6 +23,9 @@ DEFAULT_LOG_FILENAME = "soularr.log"
 # Stats DB filename, kept in sync with soularr.config_loader.setup_file_paths
 # (var_dir/stats.db).
 STATS_DB_FILENAME = "stats.db"
+# Daemon status filename, kept in sync with soularr.config_loader.setup_file_paths
+# (var_dir/status.json).
+STATUS_FILENAME = "status.json"
 
 
 def _get_config_path(config_dir):
@@ -181,5 +185,24 @@ def create_app(config_dir, var_dir):
         # It serves every panel from one connection rather than one per query.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
         return jsonify(stats.stats_overview(db_path))
+
+    @app.route("/api/status")
+    def get_status():
+        # The daemon writes status.json next to soularr's other state at
+        # var_dir/status.json. It is absent when statistics... err, when no daemon
+        # has run (run-once mode never writes it), so report exists=False so the UI
+        # shows a friendly hint rather than erroring. A half-written/corrupt file
+        # (read mid-rewrite, though the writer replaces atomically) is treated the
+        # same as absent.
+        path = os.path.join(app.config["VAR_DIR"], STATUS_FILENAME)
+        if not os.path.exists(path):
+            return jsonify({"exists": False})
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return jsonify({"exists": False})
+        data["exists"] = True
+        return jsonify(data)
 
     return app

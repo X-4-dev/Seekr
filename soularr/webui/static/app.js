@@ -14,6 +14,12 @@ function showView(name, btn) {
     } else if (name === 'stats') {
         loadStats();
     }
+    // The daemon status view polls while visible; stop polling when it's hidden.
+    if (name === 'status') {
+        startStatusPolling();
+    } else {
+        stopStatusPolling();
+    }
 }
 
 function loadConfig() {
@@ -95,6 +101,73 @@ const es = new EventSource('/stream');
 es.onopen = () => { streamStatus.textContent = 'live'; streamStatus.className = 'status live'; };
 es.onmessage = e => appendLine(e.data);
 es.onerror = () => { streamStatus.textContent = 'reconnecting…'; streamStatus.className = 'status err'; };
+
+// ---- Daemon status -------------------------------------------------------
+
+let statusTimer = null;
+
+function startStatusPolling() {
+    loadStatus();
+    if (statusTimer) clearInterval(statusTimer);
+    statusTimer = setInterval(loadStatus, 3000);
+}
+
+function stopStatusPolling() {
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+}
+
+function statusCard(label, value) {
+    const div = document.createElement('div');
+    div.className = 'stat-card';
+    const v = document.createElement('div');
+    v.className = 'stat-value';
+    v.textContent = value;
+    const l = document.createElement('div');
+    l.className = 'stat-label';
+    l.textContent = label;
+    div.append(v, l);
+    return div;
+}
+
+function fmtHeartbeat(epoch) {
+    if (!epoch) return '—';
+    const age = Math.max(0, Date.now() / 1000 - Number(epoch));
+    return age < 60 ? Math.round(age) + 's ago' : fmtDuration(age) + ' ago';
+}
+
+function loadStatus() {
+    const stateEl = document.getElementById('status-state');
+    const empty = document.getElementById('status-empty');
+    const cards = document.getElementById('status-cards');
+    fetch('/api/status')
+        .then(r => r.json())
+        .then(data => {
+            if (!data.exists) {
+                empty.style.display = 'block';
+                empty.textContent = 'No daemon status found. This panel is populated '
+                    + 'only while Soularr runs in daemon mode.';
+                cards.innerHTML = '';
+                stateEl.textContent = '';
+                return;
+            }
+            empty.style.display = 'none';
+            stateEl.textContent = (data.state || 'unknown')
+                + (data.slskd_healthy === false ? ' · slskd down' : '');
+            cards.innerHTML = '';
+            cards.append(
+                statusCard('State', data.state || '—'),
+                statusCard('Admitted', fmtNum(data.admitted)),
+                statusCard('Transferring', fmtNum(data.transferring)),
+                statusCard('Pending', fmtNum(data.pending)),
+                statusCard('Cycle', fmtNum(data.cycle)),
+                statusCard('Heartbeat', fmtHeartbeat(data.heartbeat)),
+            );
+        })
+        .catch(() => {
+            empty.style.display = 'block';
+            empty.textContent = 'Could not load daemon status.';
+        });
+}
 
 // ---- Statistics ----------------------------------------------------------
 

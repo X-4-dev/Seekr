@@ -151,6 +151,17 @@ shutdown_drain_seconds = None
 # so the run-once path is unaffected.
 shutdown_event = threading.Event()
 
+# === Phase 4.3: daemon status reporting ===
+# Path of the observable status.json (set in setup_file_paths). The daemon writes
+# a heartbeat + live window counts here for the WebUI /api/status panel and an
+# optional Docker HEALTHCHECK.
+status_file_path = None
+# Gate: status writes are a no-op unless the daemon turns this on, so run-once
+# batch runs and the test suite never emit a status file (see status.update_status).
+_status_enabled = False
+# The live status payload, merged + rewritten by status.update_status each update.
+_status = {}
+
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
@@ -224,6 +235,7 @@ slskd_version_supported = None
 from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
+from soularr.status import *  # noqa: E402,F401,F403
 from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403
 from soularr.matching import *  # noqa: E402,F401,F403
@@ -239,6 +251,7 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
 from soularr.utils import _pid_running  # noqa: E402,F401
+from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album  # noqa: E402,F401
 from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401

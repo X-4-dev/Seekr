@@ -5,6 +5,7 @@ The WebUI is a standalone process, so these exercise it directly via the Flask
 test client rather than through the soularr runtime globals.
 """
 import os
+import json
 
 import pytest
 
@@ -103,6 +104,31 @@ class TestConfigApi:
         client.post("/api/config", json={"content": "[Seekr]\n"})
         leftover = [p.name for p in data_dir.iterdir() if p.suffix == ".tmp"]
         assert leftover == []
+
+
+# --------------------------------------------------------------------------- #
+# /api/status  (Phase 4.3)
+# --------------------------------------------------------------------------- #
+class TestStatusApi:
+    def test_missing_status_reports_not_exists(self, client):
+        data = client.get("/api/status").get_json()
+        assert data == {"exists": False}
+
+    def test_returns_status_contents(self, client, data_dir):
+        payload = {"state": "running", "admitted": 2, "transferring": 1,
+                   "pending": 7, "heartbeat": 1234.5}
+        (data_dir / "status.json").write_text(json.dumps(payload), encoding="utf-8")
+        data = client.get("/api/status").get_json()
+        assert data["exists"] is True
+        assert data["state"] == "running"
+        assert data["admitted"] == 2
+        assert data["pending"] == 7
+
+    def test_corrupt_status_reports_not_exists(self, client, data_dir):
+        # A half-written / non-JSON file must not 500 the endpoint.
+        (data_dir / "status.json").write_text("{not valid json", encoding="utf-8")
+        data = client.get("/api/status").get_json()
+        assert data == {"exists": False}
 
 
 # --------------------------------------------------------------------------- #

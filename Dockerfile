@@ -26,5 +26,14 @@ ENV IN_DOCKER=Yes
 # multiply arenas and the freed-but-retained heap inflates container RSS.
 ENV MALLOC_ARENA_MAX=2
 
+# Optional daemon health check (Phase 4.3). In daemon mode Soularr writes
+# /data/status.json with a `heartbeat` epoch each poll; this marks the container
+# unhealthy if the heartbeat goes stale. Commented out by default because a
+# run-once (non-daemon) container never writes status.json and would always read
+# as unhealthy. Uncomment when running with DAEMON_MODE=true, and set the staleness
+# threshold to ~2x your daemon_poll_interval (default 300s -> 600s here).
+# HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
+#   CMD python -c "import json,time,sys; d=json.load(open('/data/status.json')); sys.exit(0 if time.time()-d.get('heartbeat',0) < 600 else 1)"
+
 ENTRYPOINT ["tini", "-g", "--"]
 CMD ["/app/run.sh"]

@@ -658,6 +658,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 1 for aid, st in state_by_id.items()
                 if st == "downloading" and aid in grab_list
             )
+            # Phase 4.3: publish the live window counts + heartbeat (a no-op outside
+            # daemon mode). Reflects this cycle's admitted/transferring/pending.
+            soularr.update_status(
+                state="running", admitted=len(grab_list), transferring=transferring,
+                pending=len(backlog_pending),
+            )
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:
                 soularr._apply_not_started_grace(
@@ -675,6 +681,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # file id and can drop/re-download an album that was actually fine.
                 logger.info("Shutdown requested — windowed monitor stopping admission.")
                 soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                # Phase 4.3: the bounded import drain runs in the finally below;
+                # surface "draining" (with the residual counts) while it does.
+                soularr.update_status(
+                    state="draining", admitted=len(grab_list),
+                    transferring=transferring, pending=len(backlog_pending),
+                )
                 break
             if not backlog_pending and not grab_list:
                 break

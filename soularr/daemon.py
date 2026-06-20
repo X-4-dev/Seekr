@@ -96,15 +96,34 @@ def run_daemon():
     soularr.shutdown_event.clear()
     soularr._install_signal_handlers()
     logger.info("Starting Soularr in daemon mode.")
+    # Phase 4.3: turn on status reporting for this process so the windowed driver
+    # and this loop emit status.json (a no-op outside daemon mode). Seed the
+    # payload with the resolved version and a "starting" state before the health
+    # wait, which can take ~20-30s.
+    soularr._status_enabled = True
+    soularr.update_status(
+        state="starting", slskd_healthy=False, version=soularr._resolve_version(),
+        cycle=0, last_cycle_outcome=None, admitted=0, transferring=0, pending=0,
+    )
     if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
         if soularr.shutdown_event.is_set():
             logger.info("Shutdown requested during startup; exiting daemon.")
+            soularr.update_status(state="draining")
         else:
             logger.error("slskd never became healthy; exiting daemon.")
+            soularr.update_status(state="idle", slskd_healthy=False)
+        # Status reporting is this process's daemon state; clear it on every exit
+        # path so a later in-process caller (e.g. the windowed monitor) doesn't
+        # keep emitting against a daemon that has already stopped.
+        soularr._status_enabled = False
         return
+    soularr.update_status(state="running", slskd_healthy=True)
 
     last_flush = soularr.time.time()
+    cycle = 0
     while not soularr.shutdown_event.is_set():
+        cycle += 1
+        soularr.update_status(state="running", cycle=cycle)
         try:
             # Clear the per-cycle failure record up front, then reconcile the
             # persisted in-flight list against slskd before resuming it.
@@ -118,16 +137,18 @@ def run_daemon():
                 try:
                     failed = soularr.run_grab_cycle(wanted, in_flight)
                     soularr.report_final_results(failed)
-                    soularr.stats_finish_run(
-                        exit_status="shutdown" if soularr.shutdown_event.is_set() else "ok"
-                    )
+                    outcome = "shutdown" if soularr.shutdown_event.is_set() else "ok"
+                    soularr.stats_finish_run(exit_status=outcome)
+                    soularr.update_status(last_cycle_outcome=outcome)
                 except Exception:
                     # One bad cycle must not kill the daemon — record it and keep
                     # looping so a transient Seekr/slskd failure self-heals.
                     soularr.stats_finish_run(exit_status="fatal")
+                    soularr.update_status(last_cycle_outcome="fatal")
                     logger.exception("Error during daemon cycle; continuing.")
             else:
                 logger.info("No wanted releases and nothing in flight; idling.")
+                soularr.update_status(state="idle", admitted=0, transferring=0, pending=0)
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
 
@@ -147,4 +168,6 @@ def run_daemon():
             break
         soularr._interruptible_sleep(soularr.daemon_poll_interval, soularr.shutdown_event)
 
+    soularr.update_status(state="draining")
+    soularr._status_enabled = False
     logger.info("Daemon loop exited.")

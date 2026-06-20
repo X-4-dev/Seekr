@@ -83,6 +83,9 @@ def setup_file_paths(args):
     soularr.folder_cache_path = os.path.join(args.var_dir, "folder_cache.json")
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
     soularr.stats_db_path = os.path.join(args.var_dir, "stats.db")
+    # Phase 4.3: observable daemon status (written only in daemon mode; read by the
+    # WebUI /api/status panel and an optional Docker HEALTHCHECK).
+    soularr.status_file_path = os.path.join(args.var_dir, "status.json")
 
 
 def load_and_validate_config():

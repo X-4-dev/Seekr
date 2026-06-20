@@ -53,6 +53,7 @@ class TestSetupFilePaths:
         assert s.rejections_path == os.path.join("/var", "rejections.json")
         assert s.folder_cache_path == os.path.join("/var", "folder_cache.json")
         assert s.grab_list_file_path == os.path.join("/var", "grab_list.json")
+        assert s.status_file_path == os.path.join("/var", "status.json")
 
 
 # --------------------------------------------------------------------------- #

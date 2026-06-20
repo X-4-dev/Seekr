@@ -123,6 +123,11 @@ class TestRunDaemon:
         monkeypatch.setattr(s, "stats_start_run", lambda: None)
         monkeypatch.setattr(s, "save_folder_cache", lambda *a, **k: None)
         monkeypatch.setattr(s, "trim_memory", lambda: None)
+        # Phase 4.3: silence status reporting by default so these cycle/flush tests
+        # aren't perturbed by status writes (which call time.time and shell out to
+        # git for the version). The dedicated status test overrides this.
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        monkeypatch.setattr(s, "_resolve_version", lambda: "test")
         s.shutdown_event.clear()
 
     def test_runs_cycles_until_shutdown(self, s, monkeypatch, _daemon_deps):
@@ -199,6 +204,40 @@ class TestRunDaemon:
         monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
         s.run_daemon()
         assert flushes == [1]
+
+    def test_writes_status_transitions(self, s, monkeypatch, _daemon_deps):
+        # Phase 4.3: the daemon reports its lifecycle via update_status. Override the
+        # fixture's no-op stub with a recorder of the state= argument.
+        states = []
+        monkeypatch.setattr(
+            s, "update_status",
+            lambda **k: states.append(k["state"]) if "state" in k else None,
+        )
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert states[0] == "starting"     # before the health wait
+        assert "running" in states         # healthy + cycle start
+        assert "idle" in states            # nothing wanted / in flight
+        assert states[-1] == "draining"    # on shutdown
+
+    def test_clears_status_enabled_on_exit(self, s, monkeypatch, _daemon_deps):
+        # Phase 4.3: run_daemon turns _status_enabled on for the process; it must
+        # turn it back off on exit so a later in-process caller (e.g. the windowed
+        # monitor in a subsequent run-once invocation) doesn't keep emitting status
+        # against a daemon that has already stopped.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert s._status_enabled is False
+
+    def test_clears_status_enabled_when_slskd_never_healthy(self, s, monkeypatch, _daemon_deps):
+        # The early-return path (slskd never healthy) must also clear the flag.
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        s.run_daemon()
+        assert s._status_enabled is False
 
 
 # --------------------------------------------------------------------------- #

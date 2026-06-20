@@ -18,6 +18,7 @@
     <div class="layout">
         <nav class="sidebar">
             <button class="nav-btn active" id="nav-logs" onclick="showView('logs', this)">Logs</button>
+            <button class="nav-btn" id="nav-status" onclick="showView('status', this)">Daemon</button>
             <button class="nav-btn" id="nav-stats" onclick="showView('stats', this)">Statistics</button>
             <button class="nav-btn" id="nav-settings" onclick="showView('settings', this)">Settings</button>
         </nav>
@@ -30,6 +31,17 @@
                     <span class="status" id="stream-status">connecting&hellip;</span>
                 </div>
                 <div class="log" id="log"></div>
+            </section>
+
+            <section class="view" id="view-status">
+                <div class="toolbar">
+                    <button class="btn" id="status-refresh" onclick="loadStatus()">Refresh</button>
+                    <span class="status" id="status-state"></span>
+                </div>
+                <div class="stats-scroll" id="status-body">
+                    <p class="stats-empty" id="status-empty">Loading daemon status&hellip;</p>
+                    <div class="stats-cards" id="status-cards"></div>
+                </div>
             </section>
 
             <section class="view" id="view-stats">
