@@ -389,6 +389,41 @@ class TestFolderCache:
         saved = json.loads(path.read_text())
         assert "cached_at" in saved["user"]["dir"]
 
+    # --- prune_folder_cache (Phase 4.5) ---
+    def test_prune_drops_expired_keeps_fresh(self, s):
+        now = time.time()
+        cache = {"u": {
+            "old": {"files": [], "cached_at": now - 48 * 3600},
+            "new": {"files": [], "cached_at": now},
+        }}
+        pruned = s.prune_folder_cache(cache, 24)
+        assert "new" in pruned["u"]
+        assert "old" not in pruned["u"]
+
+    def test_prune_drops_user_with_only_expired(self, s):
+        now = time.time()
+        cache = {"u": {"old": {"files": [], "cached_at": now - 48 * 3600}}}
+        assert s.prune_folder_cache(cache, 24) == {}
+
+    def test_prune_drops_undated_entries(self, s):
+        # Bulk maintenance treats an undated entry as stale (matches load-time
+        # behaviour); diverges deliberately from the read-time check which keeps it.
+        cache = {"u": {"undated": {"files": []}}}
+        assert s.prune_folder_cache(cache, 24) == {}
+
+    def test_prune_ttl_zero_keeps_everything(self, s):
+        cache = {"u": {"undated": {"files": []},
+                       "old": {"files": [], "cached_at": time.time() - 99 * 3600}}}
+        assert s.prune_folder_cache(cache, 0) is cache
+
+    def test_load_ttl_zero_keeps_everything(self, s, tmp_path):
+        # ttl_hours <= 0 disables expiry at load too (keep forever).
+        path = tmp_path / "fc.json"
+        old = time.time() - 99 * 3600
+        path.write_text(json.dumps({"u": {"d": {"files": [], "cached_at": old}}}))
+        loaded = s.load_folder_cache(str(path), ttl_hours=0)
+        assert "d" in loaded["u"]
+
     def test_fresh_entries_survive_load(self, s, tmp_path):
         path = tmp_path / "fc.json"
         cache = {"user": {"dir": {"files": [{"filename": "a.flac"}]}}}

@@ -250,7 +250,8 @@ class TestCheckForMatch:
         )
         assert found is True
         cached = s.folder_cache["gooduser"]["remote\\dir"]
-        assert set(cached.keys()) == {"name", "files"}
+        # Phase 4.5 stamps cached_at on the in-memory entry alongside the slim fields.
+        assert set(cached.keys()) == {"name", "files", "cached_at"}
         assert cached["files"] == [{"filename": "Track One.flac", "size": 999}]
         # The directory handed back for matching/enqueue is the slimmed one.
         assert directory is cached
@@ -424,6 +425,82 @@ class TestCheckForMatch:
             [{"title": "Track One"}], "flac", ["d"], "u", "Album"
         )
         assert found is True
+
+
+# --------------------------------------------------------------------------- #
+# Folder-cache TTL on read (Phase 4.5)
+# --------------------------------------------------------------------------- #
+class TestFolderCacheTTL:
+    def _payload(self):
+        return {"name": "d", "files": [{"filename": "Track One.flac"}]}
+
+    def test_fetch_stamps_cached_at(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        monkeypatch.setattr(s.time, "time", lambda: 1000.0)
+        mock_slskd.users.directory.return_value = [self._payload()]
+        status, directory = s._fetch_directory("u", "d")
+        assert status == "ok"
+        assert directory["cached_at"] == 1000.0
+        assert s.folder_cache["u"]["d"]["cached_at"] == 1000.0
+
+    def test_cache_entry_expired_helper(self, s, monkeypatch):
+        s.folder_cache_ttl_hours = 24
+        monkeypatch.setattr(s.time, "time", lambda: 1_000_000.0)
+        assert s._cache_entry_expired({"cached_at": 1_000_000.0 - 25 * 3600}) is True
+        assert s._cache_entry_expired({"cached_at": 1_000_000.0 - 1 * 3600}) is False
+        # Undated entries are kept (not expired) by the read-time check.
+        assert s._cache_entry_expired({"files": []}) is False
+        # ttl <= 0 disables expiry.
+        s.folder_cache_ttl_hours = 0
+        assert s._cache_entry_expired({"cached_at": 0}) is False
+
+    def test_fresh_cache_hit_served_without_fetch(self, s, mock_slskd):
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": __import__("time").time()}}}
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_expired_cache_hit_refetched(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        s.folder_cache_ttl_hours = 24
+        now = 2_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        # Stale entry older than 24h.
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 25 * 3600}}}
+        mock_slskd.users.directory.return_value = [self._payload()]
+        status, directory = s.get_or_fetch_directory("u", "d")
+        # Re-fetched (status "ok", not "cached") and re-stamped fresh.
+        assert status == "ok"
+        assert mock_slskd.users.directory.call_count == 1
+        assert s.folder_cache["u"]["d"]["cached_at"] == now
+
+    def test_expired_only_folder_removes_empty_user(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        s.folder_cache_ttl_hours = 24
+        now = 3_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 99 * 3600}}}
+        mock_slskd.users.directory.return_value = [self._payload()]
+        s.get_or_fetch_directory("u", "d")
+        # The user dict wasn't left dangling empty between drop and re-fetch insert.
+        assert s.folder_cache["u"]["d"]["cached_at"] == now
+
+    def test_ttl_zero_keeps_stale_cache_hit(self, s, mock_slskd, monkeypatch):
+        s.folder_cache_ttl_hours = 0
+        now = 4_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 9999 * 3600}}}
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_undated_cache_hit_kept(self, s, mock_slskd):
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache = {"u": {"d": {"name": "d", "files": []}}}  # no cached_at
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
 
 
 # --------------------------------------------------------------------------- #

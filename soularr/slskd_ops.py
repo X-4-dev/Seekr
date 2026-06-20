@@ -118,6 +118,12 @@ def _fetch_directory(username, file_dir):
             # Slim before caching/matching: only the fields the pipeline reads
             # are kept, so the cache stays small in memory and on disk.
             directory = soularr.slim_directory(directory)
+            # Phase 4.5: stamp the fetch time on the in-memory entry so the read-time
+            # TTL check (get_or_fetch_directory) and the periodic prune can age it
+            # out. Previously cached_at was injected only at save time, so a freshly
+            # fetched entry had no age until the next persist. soularr.time.time()
+            # for testability (matches the read-side comparison).
+            directory["cached_at"] = soularr.time.time()
             with soularr.folder_cache_lock:
                 # setdefault avoids a lost-update race where one thread resets
                 # folder_cache[username] to {} after another has stored a dir.
@@ -149,6 +155,24 @@ def _fetch_directory(username, file_dir):
     return "skip", None
 
 
+def _cache_entry_expired(entry):
+    """
+    True when a folder_cache entry is older than folder_cache_ttl_hours (Phase 4.5).
+    folder_cache_ttl_hours <= 0 disables expiry. An entry with a missing/None
+    cached_at is KEPT (returns False): a single cache lookup shouldn't trigger a
+    redundant re-fetch just because the age is unknown. This diverges deliberately
+    from prune_folder_cache, which drops undated entries during bulk maintenance —
+    after Phase 4.5 every fetched/saved entry is stamped, so this is purely defensive.
+    """
+    ttl = soularr.folder_cache_ttl_hours
+    if not ttl or ttl <= 0:
+        return False
+    cached_at = entry.get("cached_at")
+    if cached_at is None:
+        return False
+    return cached_at < soularr.time.time() - ttl * 3600
+
+
 def get_or_fetch_directory(username, file_dir):
     """
     Return the slskd directory listing for (username, file_dir), fetching it once
@@ -157,12 +181,24 @@ def get_or_fetch_directory(username, file_dir):
     own (which is what produced the repeated "not in cache" fetches per folder).
 
     Returns one of ("cached"|"ok", directory), ("skip", None), ("broken", None).
+
+    Phase 4.5: a cache hit older than folder_cache_ttl_hours is treated as a miss —
+    the stale entry is dropped and the folder re-fetched — so a long-lived daemon
+    never serves an out-of-date listing for a peer that reorganised/removed a folder.
     """
     while True:
         with soularr.folder_cache_lock:
             cached = soularr.folder_cache.get(username, {}).get(file_dir)
             if cached is not None:
-                return "cached", cached
+                if not soularr._cache_entry_expired(cached):
+                    return "cached", cached
+                # Expired: drop the stale entry and fall through to re-fetch so the
+                # listing is refreshed rather than served stale.
+                user_folders = soularr.folder_cache.get(username)
+                if user_folders is not None:
+                    user_folders.pop(file_dir, None)
+                    if not user_folders:
+                        soularr.folder_cache.pop(username, None)
             if (username, file_dir) in soularr.failed_folders:
                 return "skip", None
             if username in soularr.broken_user:

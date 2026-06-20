@@ -205,6 +205,30 @@ class TestRunDaemon:
         s.run_daemon()
         assert flushes == [1]
 
+    def test_maintain_folder_cache_prunes_caps_and_flushes(self, s, monkeypatch):
+        # Phase 4.5: the periodic maintenance prunes TTL-expired entries, caps, and
+        # flushes a snapshot to disk under the folder_cache_lock.
+        import time as _t
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache_max_folders = 5000
+        now = _t.time()
+        s.folder_cache = {"u": {
+            "stale": {"files": [], "cached_at": now - 48 * 3600},
+            "fresh": {"files": [], "cached_at": now},
+        }}
+        saved = {}
+        monkeypatch.setattr(s, "save_folder_cache",
+                            lambda p, c, max_folders=5000: saved.update(cache=c))
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s._maintain_folder_cache()
+        # In-memory cache was pruned in place.
+        assert "stale" not in s.folder_cache["u"]
+        assert "fresh" in s.folder_cache["u"]
+        # The flushed snapshot reflects the pruned cache and is an independent copy.
+        assert "stale" not in saved["cache"].get("u", {})
+        assert "fresh" in saved["cache"]["u"]
+        assert saved["cache"] is not s.folder_cache
+
     def test_writes_status_transitions(self, s, monkeypatch, _daemon_deps):
         # Phase 4.3: the daemon reports its lifecycle via update_status. Override the
         # fixture's no-op stub with a recorder of the state= argument.

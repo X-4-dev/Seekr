@@ -341,9 +341,13 @@ def initialize_runtime_state(cfg):
     # Total folder entries kept across all users (0 = unlimited). Full peer
     # directory listings are heavy, so this bounds memory regardless of TTL.
     soularr.folder_cache_max_folders = cfg.getint("Slskd", "folder_cache_max_folders", fallback=5000)
+    # Phase 4.5: promote the folder-cache TTL to a global so it is also enforced on
+    # every cache read and by the long-lived daemon's periodic prune, not only at
+    # load. Read once here, store it, and pass the same value to load_folder_cache.
+    soularr.folder_cache_ttl_hours = cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24)
     soularr.folder_cache = soularr.load_folder_cache(
         soularr.folder_cache_path,
-        ttl_hours=cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24),
+        ttl_hours=soularr.folder_cache_ttl_hours,
         max_folders=soularr.folder_cache_max_folders,
     )
     # Parsing a large cache spikes the heap well past its steady-state size;

@@ -398,6 +398,45 @@ def cap_folder_cache(cache, max_folders):
     return cache
 
 
+def prune_folder_cache(cache, ttl_hours):
+    """
+    Return a new folder cache with every entry older than ttl_hours (by cached_at)
+    dropped. ttl_hours <= 0 disables pruning and returns the cache unchanged (keep
+    forever) — matching the read-time TTL semantics in
+    slskd_ops.get_or_fetch_directory. Shared by load_folder_cache and the daemon's
+    periodic prune (Phase 4.5) so a long-lived process expires stale peer-directory
+    listings mid-run, not only at the next load.
+
+    A user left with no fresh folders is dropped entirely; a user with some stale
+    and some fresh folders keeps only the fresh ones.
+
+    DELIBERATE DIVERGENCE: an entry with a missing/None cached_at is treated as
+    age-unknown and DROPPED here. This bulk-maintenance sweep treats unknown age as
+    stale (preserving the original load-time behaviour where a missing cached_at
+    read as 0 = expired), whereas the per-lookup read-time check KEEPS an undated
+    cache hit (a single lookup shouldn't force a redundant re-fetch). After Phase
+    4.5 every fetched/saved entry carries cached_at, so the undated case is purely
+    defensive on both sides.
+    """
+    if ttl_hours is None or ttl_hours <= 0:
+        return cache
+    cutoff = datetime.now().timestamp() - (ttl_hours * 3600)
+    cleaned = {}
+    expired = 0
+    for username, folders in cache.items():
+        valid_folders = {
+            folder: data for folder, data in folders.items()
+            if data.get("cached_at", 0) >= cutoff
+        }
+        if valid_folders:
+            cleaned[username] = valid_folders
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Folder cache: expired {expired} user entr(ies) older than {ttl_hours}h")
+    return cleaned
+
+
 def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
     """
     Loads the persisted folder cache from disk, discarding any entries
@@ -411,20 +450,7 @@ def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
     except (json.JSONDecodeError, IOError) as ex:
         logger.warning(f"Error loading folder cache: {ex}. Starting with empty cache.")
         return {}
-    cutoff = datetime.now().timestamp() - (ttl_hours * 3600)
-    cleaned = {}
-    expired = 0
-    for username, folders in raw.items():
-        valid_folders = {
-            folder: data for folder, data in folders.items()
-            if data.get("cached_at", 0) >= cutoff
-        }
-        if valid_folders:
-            cleaned[username] = valid_folders
-        else:
-            expired += 1
-    if expired:
-        logger.info(f"Folder cache: expired {expired} user entr(ies) older than {ttl_hours}h")
+    cleaned = soularr.prune_folder_cache(raw, ttl_hours)
     cleaned = soularr.cap_folder_cache(cleaned, max_folders)
     logger.info(f"Loaded folder cache with {len(cleaned)} user entr(ies)")
     return cleaned

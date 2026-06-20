@@ -218,6 +218,10 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
     backlog from a fresh fetch), then loops until `event` (shutdown) is set. A
     failed refresh is logged and retried next interval — it must never kill the
     thread or the stream.
+
+    Phase 4.5: a continuous stream has no discrete-loop cache flush, so the refresher
+    also prunes + flushes the folder cache each wake (independently guarded so a
+    cache-maintenance failure can't abort the wanted-list refresh, or vice versa).
     """
     while not event.is_set():
         soularr._interruptible_sleep(interval, event)
@@ -227,3 +231,7 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
             soularr._refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab)
         except Exception:
             logger.exception("Backlog refresh failed; will retry next interval.")
+        try:
+            soularr._maintain_folder_cache()
+        except Exception:
+            logger.exception("Folder-cache maintenance failed; will retry next interval.")

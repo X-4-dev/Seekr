@@ -23,6 +23,34 @@ def _interruptible_sleep(seconds, event):
         event.wait(timeout=seconds)
 
 
+def _maintain_folder_cache():
+    """
+    Phase 4.5: prune TTL-expired folder-cache entries, cap, and flush to disk.
+
+    Used by the daemon's discrete-loop periodic flush AND the continuous-mode
+    refresher, so a long-lived process expires stale peer-directory listings
+    mid-run instead of only at the next load. The prune + cap + snapshot run under
+    folder_cache_lock (so a concurrent _fetch_directory insert can't race the
+    iteration), then the disk write runs on the snapshot OUTSIDE the lock (per
+    Invariant D — never hold a lock across the disk write).
+    """
+    with soularr.folder_cache_lock:
+        pruned = soularr.cap_folder_cache(
+            soularr.prune_folder_cache(soularr.folder_cache, soularr.folder_cache_ttl_hours),
+            soularr.folder_cache_max_folders,
+        )
+        soularr.folder_cache = pruned
+        # Shallow-copy the outer + per-user dicts under the lock so the save's
+        # iteration can't trip over a concurrent insert into the live cache (the
+        # per-entry dicts are immutable once cached, so they need no deep copy).
+        snapshot = {user: dict(folders) for user, folders in pruned.items()}
+    soularr.save_folder_cache(
+        soularr.folder_cache_path, snapshot,
+        max_folders=soularr.folder_cache_max_folders,
+    )
+    soularr.trim_memory()
+
+
 def _install_signal_handlers():
     """
     Install SIGTERM/SIGINT handlers that request a graceful shutdown by setting
@@ -102,8 +130,9 @@ def _run_continuous():
     eligible, so the refresher can discover newly-wanted albums without a restart.
 
     The folder cache is flushed by cli.main's shutdown finally; the discrete loop's
-    periodic cache_flush_interval flush does not apply to a single stream (a periodic
-    flush for long streams is left to Phase 4.5's cache management).
+    periodic cache_flush_interval flush does not apply to a single stream, so the
+    Phase 4.2 backlog refresher also prunes + flushes the folder cache each wake
+    (Phase 4.5) to keep a long stream's cached listings fresh and persisted.
     """
     soularr.update_status(state="running", cycle=1)
     try:
@@ -211,16 +240,13 @@ def run_daemon():
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
 
-        # Periodic folder-cache flush so a long-lived process persists the
+        # Periodic folder-cache maintenance so a long-lived process persists the
         # directory-listing work it accumulates between the start-up and shutdown
-        # flushes that cli.main performs.
+        # flushes that cli.main performs — and (Phase 4.5) expires TTL-stale entries
+        # mid-run rather than only at the next load.
         now = soularr.time.time()
         if soularr.cache_flush_interval and (now - last_flush) > soularr.cache_flush_interval:
-            soularr.save_folder_cache(
-                soularr.folder_cache_path, soularr.folder_cache,
-                max_folders=soularr.folder_cache_max_folders,
-            )
-            soularr.trim_memory()
+            soularr._maintain_folder_cache()
             last_flush = now
 
         if soularr.shutdown_event.is_set():

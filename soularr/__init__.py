@@ -102,6 +102,12 @@ artist_search_file_limit = None
 artist_search_timeout = None
 artist_search_min_response_file_count = None
 folder_cache_max_folders = 5000
+# Phase 4.5: max age (hours) a cached peer-directory listing is served before it is
+# treated as stale. Enforced at load, on every cache READ (get_or_fetch_directory),
+# and by a periodic prune in the long-lived daemon — so a peer that reorganises or
+# removes a folder mid-run isn't matched against an out-of-date listing forever.
+# <= 0 disables expiry (keep cached listings forever). Default 24.
+folder_cache_ttl_hours = 24
 # Resilience knobs for peer directory fetches (see slskd_ops._fetch_directory).
 # folder_fetch_retries: extra attempts on a transient (non-HTTP) fetch error
 # before giving up on a folder. broken_user_threshold: how many distinct folders
@@ -279,7 +285,7 @@ from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
-from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album  # noqa: E402,F401
+from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
 from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401
 from soularr.search import (  # noqa: E402,F401
     _throttle_search,
@@ -306,4 +312,5 @@ from soularr.daemon import (  # noqa: E402,F401
     _install_signal_handlers,
     _continuous_mode_enabled,
     _run_continuous,
+    _maintain_folder_cache,
 )

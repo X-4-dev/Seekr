@@ -74,6 +74,10 @@ _DEFAULT_GLOBALS = {
     # exercising parallel gathering override folder_fetch_workers explicitly.
     "folder_fetch_workers": 1,
     "max_concurrent_fetches": 8,
+    # Phase 4.5 folder-cache TTL. 24h matches the prior inline fallback, so the
+    # read-time expiry only fires for entries older than a day — never in the
+    # suite's short runs (Invariant A).
+    "folder_cache_ttl_hours": 24,
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
     "allowed_filetypes": ["flac", "mp3"],
