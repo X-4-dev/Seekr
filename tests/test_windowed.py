@@ -1,0 +1,285 @@
+"""Tests for the Phase 1 demand-driven download window: _release_album_load,
+the not-started grace, the windowed monitor driver, and the cli dispatch."""
+from collections import deque
+
+
+# --------------------------------------------------------------------------- #
+# _release_album_load
+# --------------------------------------------------------------------------- #
+class TestReleaseAlbumLoad:
+    def test_decrements_single(self, s):
+        s.user_load = {"u": 2}
+        s._release_album_load({"reserved_users": ["u"]})
+        assert s.user_load["u"] == 1
+
+    def test_decrements_multi_with_multiplicity(self, s):
+        # The same peer reserved twice (multi-disk) must be decremented twice.
+        s.user_load = {"u": 3, "v": 1}
+        s._release_album_load({"reserved_users": ["u", "u", "v"]})
+        assert s.user_load["u"] == 1
+        assert s.user_load["v"] == 0
+
+    def test_noop_without_reserved_users(self, s):
+        # Batch-path entries never carry reserved_users -> load untouched.
+        s.user_load = {"u": 2}
+        s._release_album_load({"files": []})
+        assert s.user_load["u"] == 2
+
+    def test_floors_at_zero(self, s):
+        s.user_load = {"u": 0}
+        s._release_album_load({"reserved_users": ["u"]})
+        assert s.user_load["u"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# _apply_not_started_grace
+# --------------------------------------------------------------------------- #
+class TestApplyNotStartedGrace:
+    def _entry(self, **extra):
+        return {
+            "files": [{"username": "u", "id": "1", "file_dir": "d", "filename": "f"}],
+            "reserved_users": ["u"], "title": "T", "artist": "A", **extra,
+        }
+
+    def test_increments_below_grace(self, s, monkeypatch):
+        s.not_started_grace_polls = 3
+        grab = {1: self._entry()}
+        s._apply_not_started_grace(grab, deque(), [], set(), {1: {"id": 1}}, {}, {1: "not_started"})
+        assert grab[1]["not_started_polls"] == 1
+        assert 1 in grab
+
+    def test_resets_when_started(self, s):
+        s.not_started_grace_polls = 3
+        grab = {1: self._entry(not_started_polls=2)}
+        s._apply_not_started_grace(grab, deque(), [], set(), {1: {"id": 1}}, {}, {1: "downloading"})
+        assert grab[1]["not_started_polls"] == 0
+
+    def test_reclaims_releases_and_readmits(self, s, monkeypatch):
+        s.not_started_grace_polls = 1
+        s.max_admit_retries = 2
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        s.user_load = {"u": 1}
+        album = {"id": 1}
+        grab = {1: self._entry(admit_retries=0)}
+        backlog = deque()
+        retries = {}
+        s._apply_not_started_grace(grab, backlog, [], set(), {1: album}, retries, {1: "not_started"})
+        assert 1 not in grab               # reclaimed
+        assert cancelled                   # transfers cancelled
+        assert s.user_load["u"] == 0       # reservation released
+        assert list(backlog) == [album]    # re-queued
+        assert retries == {1: 1}           # retry count bumped
+
+    def test_accounts_as_miss_when_retries_exhausted(self, s, monkeypatch):
+        s.not_started_grace_polls = 1
+        s.max_admit_retries = 0
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda a: accounted.append(a["id"]))
+        album = {"id": 1}
+        grab = {1: self._entry(admit_retries=0)}
+        failed, nm, backlog = [], set(), deque()
+        s._apply_not_started_grace(grab, backlog, failed, nm, {1: album}, {}, {1: "not_started"})
+        assert 1 not in grab
+        assert accounted == [1]            # treated like a no_match
+        assert nm == {1}
+        assert [a["id"] for a in failed] == [1]
+        assert list(backlog) == []         # not re-queued
+
+    def test_resumed_album_without_record_just_dropped(self, s, monkeypatch):
+        # An in-flight-resumed album (no albums_by_id entry, no stored record) that
+        # never starts is cancelled and dropped, not re-queued or accounted.
+        s.not_started_grace_polls = 1
+        s.max_admit_retries = 2
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda a: accounted.append(1))
+        entry = {"files": [{"username": "u", "id": "1", "file_dir": "d", "filename": "f"}],
+                 "title": "T", "artist": "A"}  # no reserved_users, no "album"
+        grab = {1: entry}
+        backlog = deque()
+        s._apply_not_started_grace(grab, backlog, [], set(), {}, {}, {1: "not_started"})
+        assert 1 not in grab
+        assert list(backlog) == []
+        assert accounted == []
+
+
+# --------------------------------------------------------------------------- #
+# monitor_downloads_windowed
+# --------------------------------------------------------------------------- #
+class TestMonitorDownloadsWindowed:
+    def _albums(self, n):
+        return [{"id": i, "title": f"T{i}", "artistName": "A",
+                 "media": [{"mediumNumber": 1, "tracks": []}]} for i in range(n)]
+
+    def test_window_never_exceeds_max_and_drains(self, s, monkeypatch):
+        s.max_active_albums = 2
+        albums = self._albums(5)
+        peak = {"v": 0}
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            for a in batch:
+                grab_list[a["id"]] = {"files": [], "title": a["title"], "artist": "A"}
+            peak["v"] = max(peak["v"], len(grab_list))
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            # Complete one album per cycle to free a slot.
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        admitted = s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert peak["v"] <= 2     # window cap respected
+        assert admitted == 5      # every album streamed through
+
+    def test_in_flight_seeds_window_then_refills(self, s, monkeypatch):
+        s.max_active_albums = 2
+        albums = self._albums(2)  # ids 0,1
+        in_flight = {9: {"files": [], "title": "old", "artist": "A"}}
+        admit_batches = []
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            admit_batches.append([a["id"] for a in batch])
+            for a in batch:
+                grab_list[a["id"]] = {"files": []}
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        grab = dict(in_flight)
+        s.monitor_downloads_windowed(grab, deque(albums), [], [], set(), {a["id"]: a for a in albums})
+        # First cycle: window already holds 1 in-flight album, so only 1 slot free.
+        assert admit_batches[0] == [0]
+
+    def test_exits_immediately_when_nothing_to_do(self, s, monkeypatch):
+        s.max_active_albums = 2
+        called = {"refill": 0, "poll": 0}
+
+        def fake_refill(*a, **k):
+            called["refill"] += 1
+            return 0
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            called["poll"] += 1
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        admitted = s.monitor_downloads_windowed({}, deque(), [], [], set(), {})
+        assert admitted == 0
+        # One poll cycle, then exit (backlog and grab_list both empty).
+        assert called["poll"] == 1
+        assert called["refill"] == 0  # nothing in backlog to admit
+
+    def test_shutdown_event_stops_admission(self, s, monkeypatch):
+        import threading
+        s.max_active_albums = 2
+        albums = self._albums(3)
+        ev = threading.Event()
+        ev.set()  # already shutting down
+        refilled = []
+        monkeypatch.setattr(s, "_refill",
+                            lambda *a, **k: refilled.append(1) or 0)
+        monkeypatch.setattr(s, "_poll_cycle",
+                            lambda grab_list, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}, shutdown_event=ev
+        )
+        assert refilled == []  # admission skipped while shutting down
+
+
+# --------------------------------------------------------------------------- #
+# grab_most_wanted dispatch
+# --------------------------------------------------------------------------- #
+class TestWindowedDispatch:
+    def _patch_batch(self, s, monkeypatch, windowed_sink):
+        monkeypatch.setattr(s, "grab_most_wanted_windowed",
+                            lambda albums, in_flight=None: windowed_sink.append(1))
+        monkeypatch.setattr(s, "search_and_queue", lambda albums: ({}, [], []))
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        monkeypatch.setattr(s, "log_grab_summary", lambda g, f: None)
+        monkeypatch.setattr(s, "monitor_downloads", lambda g, f: None)
+        monkeypatch.setattr(s, "deduplicate_failed_grab", lambda f: f)
+        monkeypatch.setattr(s, "log_failures", lambda fs, fg: None)
+        s.enable_search_denylist = False
+        s.remove_wanted_on_failure = False
+
+    def test_dispatches_to_windowed_when_enabled(self, s, monkeypatch):
+        s.max_active_albums = 2
+        s.per_artist_search = False
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted_windowed",
+                            lambda albums, in_flight=None: captured.update(a=albums, i=in_flight) or 0)
+        s.grab_most_wanted([{"id": 1}], {2: {"x": 1}})
+        assert captured["a"] == [{"id": 1}]
+        assert captured["i"] == {2: {"x": 1}}
+
+    def test_batch_path_when_window_disabled(self, s, monkeypatch):
+        s.max_active_albums = 0
+        windowed = []
+        self._patch_batch(s, monkeypatch, windowed)
+        s.grab_most_wanted([{"id": 1}], None)
+        assert windowed == []
+
+    def test_per_artist_uses_batch_even_with_window_set(self, s, monkeypatch):
+        # Per-artist windowing is deferred to Phase 4.7 — never use the windowed path.
+        s.max_active_albums = 2
+        s.per_artist_search = True
+        windowed = []
+        self._patch_batch(s, monkeypatch, windowed)
+        s.grab_most_wanted([{"id": 1}], None)
+        assert windowed == []
+
+
+# --------------------------------------------------------------------------- #
+# grab_most_wanted_windowed accounting
+# --------------------------------------------------------------------------- #
+class TestGrabMostWantedWindowed:
+    def test_download_failures_purged_not_no_matches(self, s, monkeypatch):
+        s.max_active_albums = 2
+        s.enable_search_denylist = False
+        s.enable_download_blocklist = True
+        s.remove_wanted_on_failure = True
+
+        # Simulate the monitor: a no-match (id 1, already accounted) and a genuine
+        # download failure (id 2) both end up in failed_grab; only id 1 is a no-match.
+        def fake_windowed(grab_list, backlog, failed_grab, failed_search, no_match_ids, abi, shutdown_event=None):
+            failed_grab.append({"id": 1, "title": "n", "artistName": "A"})
+            no_match_ids.add(1)
+            failed_grab.append({"id": 2, "title": "d", "artistName": "A"})
+            return 0
+
+        monkeypatch.setattr(s, "monitor_downloads_windowed", fake_windowed)
+        monkeypatch.setattr(s, "deduplicate_failed_grab", lambda f: f)
+        monkeypatch.setattr(s, "log_failures", lambda fs, fg: None)
+        purged = {}
+        monkeypatch.setattr(s, "purge_exhausted_download_albums",
+                            lambda failed: purged.update(ids=[a["id"] for a in failed]))
+        rc = s.grab_most_wanted_windowed([{"id": 1}, {"id": 2}], None)
+        # Only the genuine download failure (id 2) is purged; the no-match (id 1) was
+        # already accounted at match time and must not be re-processed here.
+        assert purged["ids"] == [2]
+        assert rc == 2  # len(failed_search)=0 + len(failed_grab)=2

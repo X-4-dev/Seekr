@@ -636,6 +636,343 @@ def find_download(album, grab_list, results=None, record_outcome=True):
     return False
 
 
+# --------------------------------------------------------------------------- #
+# Match/enqueue split (Phase 1 demand-driven window)
+#
+# find_download (above) stays the single-shot match+enqueue used by the original
+# batch path and its tests. The windowed path instead splits that work in two:
+# _match_album collects candidates (the slow, network-bound half) and enqueue_plan
+# performs the slskd enqueue moments later (so a matched peer's free upload slot is
+# still fresh). The two functions together reproduce find_download's externally
+# observable behaviour (chosen quality, grab entry, no_match/denylist accounting),
+# but as separable steps the demand-driven driver can interleave with monitoring.
+# --------------------------------------------------------------------------- #
+def _match_album(album, results=None, record_outcome=True):
+    """
+    Candidate-collection half of find_download: run the match for every
+    allowed_filetype (single-album and, for multi-medium releases, per-disk)
+    WITHOUT enqueueing anything. Returns a plan dict consumed by enqueue_plan, or
+    None when no filetype produced any usable candidate.
+
+    `results` resolution mirrors find_download: the album's own search_cache entry
+    (per-album path) unless a shared per-artist set is passed (then prefilter_dirs).
+
+    Each collected candidate is enriched from (username, directory, file_dir, ratio)
+    to (username, directory, file_dir, ratio, uploadSpeed, hasFreeUploadSlot) by
+    reading results[username], so enqueue_plan can rank peers without needing
+    `results` (the windowed path drops search_cache once an album is admitted).
+
+    On a total miss (no candidates anywhere) with record_outcome=True this performs
+    exactly find_download's miss handling — stats_record_wanted(no_match) +
+    account_failed_album — so the search denylist / Seekr removal happen the instant
+    the miss is known, restart-safe (§5.4 case (a)). The broad per-artist pass sets
+    record_outcome=False so a broad miss (retried per-album) isn't double-counted.
+    """
+    album_id = album["id"]
+    prefilter_dirs = results is not None
+    results = soularr.search_cache[album_id] if results is None else results
+    media = album["media"]
+    all_tracks = [track for medium in media for track in medium["tracks"]]
+    is_multi = len(media) > 1
+
+    def _enrich(cands):
+        enriched = []
+        for username, directory, file_dir, ratio in cands:
+            info = results.get(username, {})
+            enriched.append((
+                username, directory, file_dir, ratio,
+                info.get("uploadSpeed", 0), info.get("hasFreeUploadSlot", False),
+            ))
+        return enriched
+
+    filetype_plans = []
+    for allowed_filetype in soularr.allowed_filetypes:
+        single = _enrich(
+            soularr._collect_candidates(album, all_tracks, results, allowed_filetype, prefilter_dirs)
+        )
+        disks = None
+        if is_multi:
+            disks = []
+            for medium in media:
+                disk_tracks = medium["tracks"]
+                disk_cands = _enrich(
+                    soularr._collect_candidates(album, disk_tracks, results, allowed_filetype, prefilter_dirs)
+                )
+                if not disk_cands:
+                    # A multi-disk album needs a candidate for EVERY disk; if any
+                    # disk has none, this filetype can't satisfy the album via the
+                    # multi path (mirrors try_multi_enqueue's early-out).
+                    disks = None
+                    break
+                disks.append({
+                    "disk_no": medium["mediumNumber"],
+                    "disk_count": len(media),
+                    "tracks": disk_tracks,
+                    "candidates": disk_cands,
+                })
+        if single or disks:
+            filetype_plans.append({"filetype": allowed_filetype, "single": single, "multi": disks})
+
+    if not filetype_plans:
+        logger.info(f"No valid match found for {album['title']} - {album['artistName']}")
+        if record_outcome:
+            soularr.stats_record_wanted(album, "no_match")
+            soularr.account_failed_album(album)
+        return None
+
+    return {
+        "album": album,
+        "album_id": album_id,
+        "track_count": len(all_tracks),
+        "filetypes": filetype_plans,
+    }
+
+
+def _enqueue_single(album, candidates, allowed_filetype, match_info):
+    """
+    Least-loaded enqueue over pre-matched single-album candidates (6-tuples with
+    embedded uploadSpeed/hasFreeUploadSlot). Mirrors try_enqueue's selection loop
+    but needs no `results` (ranking data rides on the candidate) and returns the
+    list of usernames whose user_load it reserved, so the monitor can release the
+    reservation exactly when the album later leaves the grab list.
+    Returns (ok, downloads, reserved_users).
+    """
+    artist_name = album["artistName"]
+    album_title = album["title"]
+    if not candidates:
+        return False, None, []
+    remaining = list(candidates)
+    while remaining:
+        with soularr.enqueue_lock:
+            remaining.sort(key=lambda c: (
+                soularr.user_load.get(c[0], 0),
+                not c[5],          # hasFreeUploadSlot (free first)
+                -c[4],             # uploadSpeed (fastest first)
+                c[0],
+            ))
+            username, directory, file_dir, ratio, _speed, _free = remaining.pop(0)
+            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+        filtered = soularr.download_filter(allowed_filetype, directory)
+        # Build full remote paths on copies — the file dicts are shared with
+        # folder_cache and must not be mutated.
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in filtered["files"]]
+        try:
+            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            if downloads is not None and len(downloads) > 0:
+                logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
+                if ratio is not None:
+                    match_info["ratio"] = ratio
+                return True, downloads, [username]
+            soularr._release_reservations([username])
+            logger.info(
+                f"Failed to enqueue {artist_name} - {album_title} from {username}, "
+                f"trying next candidate..."
+            )
+        except Exception as e:
+            soularr._release_reservations([username])
+            logger.warning(f"Exception enqueueing tracks: {e}")
+            logger.info(
+                f"Exception enqueueing {artist_name} - {album_title} from {username}, "
+                f"trying next candidate..."
+            )
+    return False, None, []
+
+
+def _enqueue_multi(album, disks, allowed_filetype, match_info):
+    """
+    Per-disk enqueue over pre-matched multi-disk candidates. Mirrors
+    try_multi_enqueue: reserve a least-loaded peer per disk under enqueue_lock,
+    then enqueue each disk, rolling back (cancel + release reservations) on any
+    failure. Returns (ok, all_downloads, reserved_users).
+    """
+    artist_name = album["artistName"]
+    album_title = album["title"]
+    reserved_users = []
+    disk_ratios = []
+    sources = []
+    for disk in disks:
+        disk_candidates = list(disk["candidates"])
+        if not disk_candidates:
+            soularr._release_reservations(reserved_users)
+            return False, None, []
+        with soularr.enqueue_lock:
+            disk_candidates.sort(key=lambda c: (
+                soularr.user_load.get(c[0], 0),
+                not c[5],
+                -c[4],
+                c[0],
+            ))
+            username, directory, file_dir, ratio, _speed, _free = disk_candidates[0]
+            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+            reserved_users.append(username)
+            if ratio is not None:
+                disk_ratios.append((ratio, len(disk["tracks"])))
+        directory = soularr.download_filter(allowed_filetype, directory)
+        sources.append((disk, username, directory, file_dir))
+        logger.info(
+            f"Disk {disk['disk_no']}: assigned to least-loaded user {username} "
+            f"(load now {soularr.user_load[username]})"
+        )
+    all_downloads = []
+    for disk, username, directory, file_dir in sources:
+        files = [dict(f, filename=file_dir + "\\" + f["filename"]) for f in directory["files"]]
+        try:
+            downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
+            if downloads is not None and len(downloads) > 0:
+                for file in downloads:
+                    file["disk_no"] = disk["disk_no"]
+                    file["disk_count"] = disk["disk_count"]
+                all_downloads.extend(downloads)
+            else:
+                logger.info(
+                    f"Failed to enqueue {artist_name} - {album_title} from {username}"
+                )
+                if all_downloads:
+                    soularr.cancel_and_delete(all_downloads)
+                soularr._release_reservations(reserved_users)
+                return False, None, []
+        except Exception:
+            logger.exception("Exception enqueueing tracks")
+            if all_downloads:
+                soularr.cancel_and_delete(all_downloads)
+            soularr._release_reservations(reserved_users)
+            return False, None, []
+    if disk_ratios:
+        total_weight = sum(w for _, w in disk_ratios)
+        if total_weight:
+            match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
+    return True, all_downloads, reserved_users
+
+
+def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
+    """
+    Enqueue half of the match/enqueue split. Takes a plan from _match_album and
+    performs the actual slskd enqueue using the pre-matched candidates, writing the
+    grab_list entry on success. No searching or matching happens here, so the peer
+    selected was matched only moments ago (window freshness).
+
+    Tries each filetype in allowed-order; for each, the single-album path first,
+    then (multi-medium releases) the per-disk path — exactly find_download's
+    per-filetype order, so the chosen quality matches the batch path.
+
+    On total failure (no candidate/disk across any filetype enqueued) replicates
+    §5.4 case (b): append the album to failed_grab and, when record_no_match,
+    stats_record_wanted(no_match) + account_failed_album (an album that enqueued no
+    peer can't be accounted by the per-peer download path). Returns True on success.
+
+    The grab entry carries find_download's fields plus the windowed extras:
+    reserved_users (exact user_load reservation, released when the album leaves the
+    grab list), album (the full Seekr record, for re-admit on a not-started reclaim)
+    and admit_retries (how many times this album has already been re-admitted).
+    """
+    album = plan["album"]
+    album_id = plan["album_id"]
+    artist_name = album["artistName"]
+    album_title = album["title"]
+    for ft_plan in plan["filetypes"]:
+        allowed_filetype = ft_plan["filetype"]
+        match_info = {}
+        ok, downloads, reserved = _enqueue_single(album, ft_plan["single"], allowed_filetype, match_info)
+        if not ok and ft_plan["multi"]:
+            ok, downloads, reserved = _enqueue_multi(album, ft_plan["multi"], allowed_filetype, match_info)
+        if ok:
+            grab_list[album_id] = {
+                "files": downloads,
+                "filetype": allowed_filetype,
+                "title": album["title"],
+                "artist": album["artistName"],
+                # releaseDate may be absent or null for some Seekr records.
+                "year": (album.get("releaseDate") or "")[0:4],
+                "release_type": album.get("release_type", "Album"),
+                "track_count": plan["track_count"],
+                "match_ratio": match_info.get("ratio"),
+                # Windowed extras (additive; ignored by the importer and the batch path).
+                "reserved_users": reserved,
+                "album": album,
+                "admit_retries": plan.get("admit_retries", 0),
+            }
+            return True
+    logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
+    failed_grab.append(album)
+    if record_no_match:
+        soularr.stats_record_wanted(album, "no_match")
+        soularr.account_failed_album(album)
+    return False
+
+
+def _refill(batch, grab_list, failed_grab, failed_search, no_match_ids, admit_retries_by_id=None):
+    """
+    Just-in-time window refill: search → match → enqueue each album in `batch`,
+    admitting successes into grab_list. Mirrors search_and_queue's parallel
+    pipeline (one worker per album) so a peer is enqueued seconds after it is
+    matched (freshness). Returns the number of albums newly admitted.
+
+    Accounting parity (§5.4 / §7.4):
+      - A search failure is accounted by handle_search_failure inside the worker
+        (restart-safe) and recorded in failed_search (like the batch path).
+      - A no-match (no candidates) is accounted by _match_album; a total
+        enqueue-failure is accounted by enqueue_plan (both append to failed_grab in
+        enqueue_plan's case). Such ids are added to no_match_ids so
+        grab_most_wanted_windowed's download_failed = failed_grab − no_match_ids
+        stays correct: they enqueued no peer, so the per-peer download path can't
+        account for them. Genuine transfer failures are appended to failed_grab
+        later by the monitor and are NOT in no_match_ids.
+    """
+    admit_retries_by_id = admit_retries_by_id or {}
+
+    def process(album):
+        try:
+            if not soularr.search_for_album(album):
+                soularr.handle_search_failure(album)
+                return "failed_search", album
+            plan = soularr._match_album(album)
+            if plan is None:
+                return "no_match", album
+            plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
+            ok = soularr.enqueue_plan(plan, grab_list, failed_grab)
+            return ("queued" if ok else "download_fail"), album
+        except Exception:
+            logger.exception(
+                f"Worker crashed admitting {album['artistName']} - {album['title']}"
+            )
+            return "failed_grab", album
+        finally:
+            # search_cache[album_id] is only needed during match; drop it so a long
+            # windowed/daemon stream doesn't accumulate every album's results.
+            soularr.search_cache.pop(album["id"], None)
+
+    workers = max(1, soularr.search_workers)
+    if workers <= 1 or len(batch) <= 1:
+        outcomes = [process(album) for album in batch]
+    else:
+        outcomes = []
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(process, album) for album in batch]
+            for future in as_completed(futures):
+                outcomes.append(future.result())
+
+    queued = 0
+    for outcome, album in outcomes:
+        if outcome == "queued":
+            queued += 1
+        elif outcome == "failed_search":
+            failed_search.append(album)
+        elif outcome == "no_match":
+            # _match_album already accounted it (denylist/Seekr); record it like the
+            # batch path (failed_grab) and as a no_match so it isn't treated as a
+            # per-peer download failure.
+            failed_grab.append(album)
+            no_match_ids.add(album["id"])
+        elif outcome == "download_fail":
+            # enqueue_plan already appended to failed_grab and accounted it.
+            no_match_ids.add(album["id"])
+        else:  # failed_grab (worker crash)
+            failed_grab.append(album)
+            no_match_ids.add(album["id"])
+            soularr.account_failed_album(album)
+    return queued
+
+
 def search_and_queue(albums):
     grab_list = {}
     failed_grab = []

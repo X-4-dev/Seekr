@@ -1127,3 +1127,307 @@ class TestSearchAndQueuePerArtist:
         grab, fs, fg = s.search_and_queue(albums)
         assert peak <= 2  # never exceeded the search_workers budget
         assert len(grab) == 8
+
+
+# --------------------------------------------------------------------------- #
+# _match_album — the match half of the Phase 1 match/enqueue split
+# --------------------------------------------------------------------------- #
+class TestMatchAlbum:
+    def _album(self, media=None):
+        return {
+            "id": 1, "title": "Album", "artistName": "Artist",
+            "releaseDate": "2020-01-01",
+            "media": media or [{"mediumNumber": 1, "tracks": [{"title": "t1"}]}],
+        }
+
+    def test_returns_plan_and_enriches_candidates_without_enqueue(self, s, mock_slskd, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"], "uploadSpeed": 200, "hasFreeUploadSlot": True}}}
+        monkeypatch.setattr(s, "_collect_candidates",
+                            lambda album, tracks, results, ft, pf: [("u", {"files": []}, "d", 0.9)])
+        plan = s._match_album(self._album())
+        assert plan is not None
+        assert plan["album_id"] == 1 and plan["track_count"] == 1
+        ft_plan = plan["filetypes"][0]
+        assert ft_plan["filetype"] == "flac"
+        # Candidate enriched with uploadSpeed / hasFreeUploadSlot from results.
+        cand = ft_plan["single"][0]
+        assert cand[0] == "u" and cand[4] == 200 and cand[5] is True
+        # Matching must not enqueue anything.
+        mock_slskd.transfers.enqueue.assert_not_called()
+
+    def test_none_when_no_candidates_accounts_miss(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {}}
+        monkeypatch.setattr(s, "_collect_candidates", lambda *a, **k: [])
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(album["id"]))
+        assert s._match_album(self._album()) is None
+        assert accounted == [1]
+
+    def test_broad_pass_does_not_account(self, s, monkeypatch):
+        # record_outcome=False (broad per-artist pass): a miss must not account.
+        s.allowed_filetypes = ["flac"]
+        monkeypatch.setattr(s, "_collect_candidates", lambda *a, **k: [])
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(1))
+        shared = {"u": {"flac": ["d"]}}
+        assert s._match_album(self._album(), shared, record_outcome=False) is None
+        assert accounted == []
+
+    def test_multi_disk_requires_candidate_for_every_disk(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        media = [
+            {"mediumNumber": 1, "tracks": [{"title": "a"}]},
+            {"mediumNumber": 2, "tracks": [{"title": "b"}]},
+        ]
+        s.search_cache = {1: {"u": {"flac": ["d"], "uploadSpeed": 0, "hasFreeUploadSlot": False}}}
+        monkeypatch.setattr(s, "account_failed_album", lambda album: None)
+
+        def collect(album, tracks, results, ft, pf):
+            # Single (all tracks) and disk 2 find nothing; only disk 1 matches.
+            if tracks == media[0]["tracks"]:
+                return [("u", {"files": []}, "d", None)]
+            return []
+
+        monkeypatch.setattr(s, "_collect_candidates", collect)
+        # Disk 2 has no candidate -> multi unusable, single empty -> no plan.
+        assert s._match_album(self._album(media)) is None
+
+    def test_multi_disk_plan_built_when_all_disks_match(self, s, monkeypatch):
+        s.allowed_filetypes = ["flac"]
+        media = [
+            {"mediumNumber": 1, "tracks": [{"title": "a"}]},
+            {"mediumNumber": 2, "tracks": [{"title": "b"}]},
+        ]
+        s.search_cache = {1: {"u": {"flac": ["d"], "uploadSpeed": 50, "hasFreeUploadSlot": False}}}
+
+        def collect(album, tracks, results, ft, pf):
+            if tracks == media[0]["tracks"] or tracks == media[1]["tracks"]:
+                return [("u", {"files": []}, "d", None)]
+            return []  # the flattened single path finds nothing
+
+        monkeypatch.setattr(s, "_collect_candidates", collect)
+        plan = s._match_album(self._album(media))
+        assert plan is not None
+        disks = plan["filetypes"][0]["multi"]
+        assert [d["disk_no"] for d in disks] == [1, 2]
+        assert all(d["disk_count"] == 2 for d in disks)
+
+
+# --------------------------------------------------------------------------- #
+# enqueue_plan — the enqueue half of the Phase 1 match/enqueue split
+# --------------------------------------------------------------------------- #
+class TestEnqueuePlan:
+    def _plan(self, single=None, multi=None, filetypes=None):
+        album = {"id": 1, "title": "Album", "artistName": "Artist", "releaseDate": "2020-01-01"}
+        if filetypes is None:
+            filetypes = [{"filetype": "flac", "single": single or [], "multi": multi}]
+        return {"album": album, "album_id": 1, "track_count": 1, "filetypes": filetypes}
+
+    def test_success_builds_grab_entry_with_reserved_users(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        cand = ("u", {"files": [{"filename": "song.flac"}]}, "remote\\dir", 0.9, 100, True)
+        grab, failed = {}, []
+        assert s.enqueue_plan(self._plan(single=[cand]), grab, failed) is True
+        e = grab[1]
+        assert e["filetype"] == "flac" and e["year"] == "2020"
+        assert e["reserved_users"] == ["u"] and e["match_ratio"] == 0.9
+        assert e["track_count"] == 1 and e["admit_retries"] == 0
+        assert e["album"]["id"] == 1
+        assert s.user_load["u"] == 1
+        assert failed == []
+
+    def test_builds_full_remote_path_without_mutating_source(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        sent = {}
+
+        def fake_enqueue(username, files, file_dir):
+            sent["files"] = files
+            return [{"filename": files[0]["filename"], "id": "1"}]
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
+        directory = {"files": [{"filename": "song.flac"}]}
+        cand = ("u", directory, "remote\\dir", None, 0, False)
+        assert s.enqueue_plan(self._plan(single=[cand]), {}, []) is True
+        assert sent["files"][0]["filename"] == "remote\\dir\\song.flac"
+        assert directory["files"][0]["filename"] == "song.flac"  # untouched
+
+    def test_total_failure_accounts_and_appends(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue", lambda **k: None)
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(album["id"]))
+        cand = ("u", {"files": [{"filename": "s.flac"}]}, "remote\\dir", None, 0, False)
+        grab, failed = {}, []
+        assert s.enqueue_plan(self._plan(single=[cand]), grab, failed) is False
+        assert accounted == [1]
+        assert [a["id"] for a in failed] == [1]
+        assert s.user_load.get("u", 0) == 0  # reservation released
+
+    def test_total_failure_suppressed_when_record_no_match_false(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue", lambda **k: None)
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda album: accounted.append(1))
+        cand = ("u", {"files": [{"filename": "s.flac"}]}, "d", None, 0, False)
+        failed = []
+        assert s.enqueue_plan(self._plan(single=[cand]), {}, failed, record_no_match=False) is False
+        assert accounted == []          # not accounted...
+        assert [a["id"] for a in failed] == [1]  # ...but still appended to failed_grab
+
+    def test_falls_back_across_candidates(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+
+        def enq(username, files, file_dir):
+            return None if username == "bad" else [{"filename": "x", "id": "1"}]
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", enq)
+        bad = ("bad", {"files": [{"filename": "a.flac"}]}, "d", None, 0, False)
+        good = ("good", {"files": [{"filename": "a.flac"}]}, "d", None, 0, False)
+        grab = {}
+        assert s.enqueue_plan(self._plan(single=[bad, good]), grab, []) is True
+        assert grab[1]["reserved_users"] == ["good"]
+        assert s.user_load.get("bad", 0) == 0  # failed candidate released
+
+    def test_falls_back_across_filetypes(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+
+        def enq(username, files, file_dir):
+            return None if username == "flacuser" else [{"filename": "x", "id": "1"}]
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", enq)
+        flac_c = ("flacuser", {"files": [{"filename": "a.flac"}]}, "d", None, 0, False)
+        mp3_c = ("mp3user", {"files": [{"filename": "a.mp3"}]}, "d", None, 0, False)
+        filetypes = [
+            {"filetype": "flac", "single": [flac_c], "multi": None},
+            {"filetype": "mp3", "single": [mp3_c], "multi": None},
+        ]
+        grab = {}
+        assert s.enqueue_plan(self._plan(filetypes=filetypes), grab, []) is True
+        assert grab[1]["filetype"] == "mp3"
+
+    def _disk(self, no, tracks):
+        return {"disk_no": no, "disk_count": 2, "tracks": tracks,
+                "candidates": [("u", {"files": [{"filename": "s.flac"}]}, "d", 0.8, 0, False)]}
+
+    def test_multi_disk_success_records_all_reservations(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        multi = [self._disk(1, [{"t": 1}]), self._disk(2, [{"t": 2}])]
+        filetypes = [{"filetype": "flac", "single": [], "multi": multi}]
+        grab = {}
+        assert s.enqueue_plan(self._plan(filetypes=filetypes), grab, []) is True
+        # Both disks reserved the same peer -> multiplicity preserved.
+        assert grab[1]["reserved_users"] == ["u", "u"]
+        assert all("disk_no" in f for f in grab[1]["files"])
+        assert s.user_load["u"] == 2
+
+    def test_multi_disk_partial_failure_rolls_back(self, s, monkeypatch):
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        calls = {"n": 0}
+
+        def enq(username, files, file_dir):
+            calls["n"] += 1
+            return [{"filename": "x", "id": "1"}] if calls["n"] == 1 else None
+
+        monkeypatch.setattr(s, "slskd_do_enqueue", enq)
+        multi = [self._disk(1, [{"t": 1}]), self._disk(2, [{"t": 2}])]
+        filetypes = [{"filetype": "flac", "single": [], "multi": multi}]
+        grab = {}
+        assert s.enqueue_plan(self._plan(filetypes=filetypes), grab, []) is False
+        assert cancelled                       # rolled back disk 1's download
+        assert s.user_load.get("u", 0) == 0    # both reservations released
+        assert 1 not in grab
+
+
+# --------------------------------------------------------------------------- #
+# _refill — just-in-time window refill
+# --------------------------------------------------------------------------- #
+class TestRefill:
+    def _album(self, aid):
+        return {"id": aid, "title": f"T{aid}", "artistName": "A"}
+
+    def test_admits_and_drops_search_cache(self, s, monkeypatch):
+        s.search_workers = 1
+        s.search_cache = {1: {"x": 1}}
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "_match_album",
+                            lambda a: {"album": a, "album_id": a["id"], "filetypes": [], "track_count": 0})
+        monkeypatch.setattr(s, "enqueue_plan",
+                            lambda plan, grab, failed: grab.update({plan["album_id"]: {"x": 1}}) or True)
+        grab = {}
+        assert s._refill([self._album(1)], grab, [], [], set()) == 1
+        assert 1 in grab
+        assert 1 not in s.search_cache  # dropped once matched
+
+    def test_search_failure_recorded_separately(self, s, monkeypatch):
+        s.search_workers = 1
+        monkeypatch.setattr(s, "search_for_album", lambda a: False)
+        handled = []
+        monkeypatch.setattr(s, "handle_search_failure", lambda a: handled.append(a["id"]))
+        fs, nm = [], set()
+        assert s._refill([self._album(1)], {}, [], fs, nm) == 0
+        assert handled == [1]
+        assert [a["id"] for a in fs] == [1]
+        assert nm == set()  # search failure is not a no-match/download failure
+
+    def test_no_match_added_to_no_match_ids(self, s, monkeypatch):
+        s.search_workers = 1
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "_match_album", lambda a: None)  # accounts internally
+        fg, nm = [], set()
+        assert s._refill([self._album(1)], {}, fg, [], nm) == 0
+        assert nm == {1}
+        assert [a["id"] for a in fg] == [1]
+
+    def test_download_fail_added_to_no_match_ids(self, s, monkeypatch):
+        s.search_workers = 1
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "_match_album",
+                            lambda a: {"album": a, "album_id": a["id"], "filetypes": [], "track_count": 0})
+
+        def enq(plan, grab, failed):
+            failed.append(plan["album"])  # enqueue_plan appends on total failure
+            return False
+
+        monkeypatch.setattr(s, "enqueue_plan", enq)
+        fg, nm = [], set()
+        assert s._refill([self._album(1)], {}, fg, [], nm) == 0
+        assert nm == {1}
+        assert [a["id"] for a in fg] == [1]
+
+    def test_worker_crash_accounted(self, s, monkeypatch):
+        s.search_workers = 1
+
+        def boom(a):
+            raise RuntimeError("crash")
+
+        monkeypatch.setattr(s, "search_for_album", boom)
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda a: accounted.append(a["id"]))
+        fg, nm = [], set()
+        assert s._refill([self._album(1)], {}, fg, [], nm) == 0
+        assert accounted == [1]
+        assert nm == {1}
+        assert [a["id"] for a in fg] == [1]
+
+    def test_admit_retries_threaded_into_plan(self, s, monkeypatch):
+        s.search_workers = 1
+        monkeypatch.setattr(s, "search_for_album", lambda a: True)
+        monkeypatch.setattr(s, "_match_album",
+                            lambda a: {"album": a, "album_id": a["id"], "filetypes": [], "track_count": 0})
+        seen = {}
+
+        def enq(plan, grab, failed):
+            seen["retries"] = plan["admit_retries"]
+            return True
+
+        monkeypatch.setattr(s, "enqueue_plan", enq)
+        s._refill([self._album(1)], {}, [], [], set(), {1: 2})
+        assert seen["retries"] == 2

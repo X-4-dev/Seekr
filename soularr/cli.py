@@ -5,6 +5,7 @@ downloads, and the program entry point (main).
 import os
 import sys
 import logging
+from collections import deque
 
 import soularr
 
@@ -45,6 +46,13 @@ def grab_most_wanted(albums, in_flight=None):
     the single source of truth for what's in flight — there is no separate resume
     pass that could clobber the persisted state.
     """
+    # Phase 1 demand-driven window: when max_active_albums is set (and not the
+    # per-artist path, which is deferred to Phase 4.7), stream the wanted list
+    # keeping at most max_active_albums albums admitted, refilled just-in-time —
+    # instead of enqueueing every album up front and draining. Opt-in; with the
+    # default of 0 this branch is skipped and the original batch path runs.
+    if soularr.max_active_albums > 0 and not soularr.per_artist_search:
+        return soularr.grab_most_wanted_windowed(albums, in_flight)
     search_start = soularr.time.time()
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
     # At this point failed_grab holds only search-time "no match" albums: the
@@ -99,6 +107,61 @@ def grab_most_wanted(albums, in_flight=None):
     # is removed from Seekr only once it crosses the album-level give-up
     # threshold (failed downloads from max_download_failures distinct peers).
     # With the blocklist off, the legacy purge applies to every download failure.
+    if soularr.remove_wanted_on_failure and len(download_failed) > 0:
+        if soularr.enable_download_blocklist:
+            soularr.purge_exhausted_download_albums(download_failed)
+        else:
+            soularr.purge_failed_from_wanted(download_failed)
+    return len(failed_search) + len(failed_grab)
+
+
+def grab_most_wanted_windowed(albums, in_flight=None):
+    """
+    Demand-driven windowed variant of grab_most_wanted (Phase 1). Streams `albums`
+    through monitor_downloads_windowed, which keeps at most max_active_albums albums
+    admitted to slskd at once and searches+enqueues the next album just-in-time as a
+    slot frees, so a matched peer's free upload slot is still fresh at enqueue time.
+
+    in_flight (previous-run downloads, already excluded from `albums` by
+    run_grab_cycle's filter_list) seeds the grab list and occupies window slots
+    first; refill tops up the remainder. The post-monitoring accounting mirrors
+    grab_most_wanted's tail exactly: search failures and no-matches were accounted
+    the instant they happened (handle_search_failure / _match_album / enqueue_plan),
+    so only genuine monitor-time transfer failures (failed_grab − no_match_ids) feed
+    the denylist/blocklist purge here.
+    """
+    grab_list = dict(in_flight or {})
+    albums_by_id = {album["id"]: album for album in albums}
+    backlog_pending = deque(albums)
+    failed_search = []
+    failed_grab = []
+    no_match_ids = set()
+    if in_flight:
+        logger.info(f"Resuming {len(in_flight)} in-progress download(s) from previous run")
+    logger.info(
+        f"Demand-driven window: keeping up to {soularr.max_active_albums} album(s) "
+        f"admitted; {len(albums)} wanted to stream."
+    )
+    logger.info(f"Waiting for downloads... monitor at: {''.join([soularr.slskd_host_url, soularr.slskd_url_base, 'downloads'])}")
+    monitor_start = soularr.time.time()
+    admitted = soularr.monitor_downloads_windowed(
+        grab_list, backlog_pending, failed_grab, failed_search, no_match_ids, albums_by_id
+    )
+    # Search and monitoring interleave in windowed mode, so a single monitor_seconds
+    # (approximate) is recorded rather than the batch path's split search/monitor times.
+    soularr.stats_set_run_fields(
+        searched_count=len(albums),
+        queued_count=admitted,
+        monitor_seconds=soularr.time.time() - monitor_start,
+    )
+    failed_grab = soularr.deduplicate_failed_grab(failed_grab)
+    soularr.log_failures(failed_search, failed_grab)
+    # Everything in failed_grab that isn't a search-time no-match is a genuine
+    # monitor-time download failure (a peer was enqueued and its transfer failed).
+    download_failed = [album for album in failed_grab if album["id"] not in no_match_ids]
+    if soularr.enable_search_denylist:
+        denylist_failures = [] if soularr.enable_download_blocklist else download_failed
+        soularr.update_denylist_from_results(denylist_failures, grab_list)
     if soularr.remove_wanted_on_failure and len(download_failed) > 0:
         if soularr.enable_download_blocklist:
             soularr.purge_exhausted_download_albums(download_failed)

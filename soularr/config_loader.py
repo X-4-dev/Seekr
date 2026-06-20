@@ -174,6 +174,21 @@ def load_settings(cfg):
     # Cap on how many wanted records we'll process per run (0 = unlimited).
     # Seekr returns the full list in one response, so this just caps locally.
     soularr.max_albums_per_run = cfg.getint("Search Settings", "max_albums_per_run", fallback=0)
+    # Phase 1 demand-driven download window. max_active_albums caps how many albums
+    # are admitted to slskd at once (downloading or slskd-queued); when > 0 the
+    # windowed driver searches+enqueues exactly enough albums to keep the window
+    # full, refilling just-in-time as slots free. 0 (default) keeps the original
+    # enqueue-all-then-drain batch behaviour exactly. Floored at 0.
+    soularr.max_active_albums = max(0, cfg.getint("Download Settings", "max_active_albums", fallback=0))
+    # Consecutive not_started poll cycles (at the 5s interval) before an
+    # admitted-but-never-transferring album is reclaimed — cancelled and either
+    # re-searched or accounted — so a peer that queued the album but never sends a
+    # byte can't permanently hold a window slot. Floored at 1. Default 60 (~5min).
+    soularr.not_started_grace_polls = max(1, cfg.getint("Download Settings", "not_started_grace_polls", fallback=60))
+    # How many times a reclaimed not-started album is re-searched and re-admitted
+    # within a run before it is accounted as a failure (treated like a no-match,
+    # since nothing ever transferred to block a peer over). Floored at 0. Default 2.
+    soularr.max_admit_retries = max(0, cfg.getint("Download Settings", "max_admit_retries", fallback=2))
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)

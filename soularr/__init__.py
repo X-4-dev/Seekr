@@ -55,6 +55,18 @@ use_extension_whitelist = None
 extensions_whitelist = []
 minimum_match_ratio = None
 max_albums_per_run = None
+# === Phase 1: demand-driven download window ===
+# Max albums admitted to slskd at once (downloading OR slskd-queued). 0 =
+# unlimited (the original enqueue-all-then-drain batch behaviour). When > 0 the
+# windowed driver keeps at most this many albums in flight, refilling just-in-time
+# as slots free so a peer is searched moments before it is enqueued (freshness).
+max_active_albums = None
+# Consecutive not_started poll cycles before an admitted-but-never-transferring
+# album is reclaimed (cancelled, re-searched) so it can't stall window refill.
+not_started_grace_polls = None
+# Times a reclaimed not-started album is re-searched/re-admitted within a run
+# before being accounted as a failure.
+max_admit_retries = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
@@ -212,4 +224,11 @@ from soularr.search import (  # noqa: E402,F401
     _release_reservations,
     _collect_candidates,
     _search_and_queue_per_artist,
+    _match_album,
+    _refill,
+)
+from soularr.monitor import (  # noqa: E402,F401
+    _poll_cycle,
+    _release_album_load,
+    _apply_not_started_grace,
 )

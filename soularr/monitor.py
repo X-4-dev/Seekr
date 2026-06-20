@@ -97,11 +97,47 @@ def classify_album_state(album_entry):
     return "downloading"
 
 
-def monitor_downloads(grab_list, failed_grab):
-    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
-    import_threads = []
-    failed_grab_lock = threading.Lock()
+def _release_album_load(album_entry):
+    """
+    Decrement user_load for each username this album reserved at enqueue time
+    (stored as reserved_users by enqueue_plan), exactly once per reservation.
+    Called whenever an album leaves grab_list so a long-running windowed/daemon
+    stream doesn't see user_load grow monotonically and skew least-loaded peer
+    selection. A one-shot batch run never set reserved_users (and exits anyway),
+    so this is a no-op there.
+    """
+    reserved = album_entry.get("reserved_users")
+    if not reserved:
+        return
+    with soularr.enqueue_lock:
+        for username in reserved:
+            soularr.user_load[username] = max(0, soularr.user_load.get(username, 0) - 1)
 
+
+def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
+    """
+    Run one monitoring poll over every album in grab_list: read statuses, handle
+    vanished transfers, classify state, drive per-file recovery / rejection /
+    completion, and launch import threads for finished albums. Extracted from
+    monitor_downloads so the batch loop and the windowed driver share identical
+    per-album handling.
+
+    failed_grab_lock guards threaded_import's failed_grab.extend across import
+    threads; it is created once per monitor run and passed in (not per cycle) so
+    threads from different cycles serialize on the same lock.
+
+    Returns (any_downloading, read_failed_ids, state_by_id):
+      any_downloading - True if at least one album is still actively downloading
+                        (or in its vanished-transfer grace), so the loop must keep
+                        cycling.
+      read_failed_ids - album ids whose status couldn't be read this cycle (so the
+                        caller doesn't mis-record them as "deferred").
+      state_by_id     - {album_id: classified state} for albums whose status read
+                        cleanly this cycle. Lets the windowed grace handler act on
+                        the not_started state without re-classifying (classify_album_state
+                        mutates the stall counter and must run exactly once per
+                        album per cycle).
+    """
     def threaded_import(album_data):
         # Only touches album_data (already removed from grab_list) and failed_grab.
         # It must never read or serialize grab_list — that stays exclusively on the
@@ -143,6 +179,7 @@ def monitor_downloads(grab_list, failed_grab):
             "artistName": grab_list[album_id]["artist"],
         })
         soularr.stats_record_grab(grab_list[album_id], "download_failed", album_id=album_id)
+        soularr._release_album_load(grab_list[album_id])
         del grab_list[album_id]
         soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
 
@@ -283,6 +320,116 @@ def monitor_downloads(grab_list, failed_grab):
         delete_album("Rejected download, re-queuing for next search run:", block_users=[rejecting_user])
         return True
 
+    # classify_album_state mutates the stall counter as a side effect, so it must
+    # be called exactly once per album per cycle. any_downloading tracks whether
+    # any album is still actively downloading (or in vanished-transfer grace) and
+    # still tracked after its handlers ran.
+    any_downloading = False
+    # Albums whose status couldn't be read this cycle (transient slskd error). They
+    # survive in grab_list but their real state is unknown this cycle, so they must
+    # not be recorded as "deferred" (not-yet-started) if the loop exits now.
+    read_failed_ids = set()
+    # Classified state per album (cleanly-read albums only) so the windowed grace
+    # handler can act on not_started without re-classifying.
+    state_by_id = {}
+    for album_id in list(grab_list.keys()):
+        if not soularr.slskd_download_status(grab_list[album_id]["files"]):
+            # Couldn't read every file's status. Either the transfers vanished from
+            # slskd (404 — fail the album after a grace period) or it's a transient
+            # read failure (defer this cycle). Don't fall through to classification.
+            # While an album sits in its vanished-transfer grace window, keep the
+            # loop alive so the grace can elapse and the album be failed this run.
+            read_failed_ids.add(album_id)
+            if handle_status_read_failure(album_id):
+                any_downloading = True
+            continue
+        # All statuses read cleanly — clear any pending vanished-transfer grace.
+        grab_list[album_id].pop("vanished_polls", None)
+        album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
+        state = soularr.classify_album_state(grab_list[album_id])
+        state_by_id[album_id] = state
+        if state == "not_started":
+            logger.debug(
+                f"Album not yet started, deferring: "
+                f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
+            )
+            continue
+        if state == "stalled":
+            # Block the peer(s) we were still waiting on — the ones whose transfers
+            # never finished — not any disk that already succeeded.
+            delete_album(
+                "Stalled (no transfer progress) for",
+                block_users=[
+                    f.get("username") for f in grab_list[album_id]["files"]
+                    if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
+                ],
+            )
+            continue
+        # state == "downloading": handle problems or completion normally
+        if problems is not None:
+            logger.debug(f"Download problems detected for album_id: {album_id}")
+            for file in problems:
+                logger.debug(f"Checking {file['filename']}")
+                match file["status"]["state"]:
+                    case ("Completed, Cancelled" | "Completed, Aborted"
+                          | "Completed, TimedOut" | "Completed, Errored"):
+                        if handle_failed_file(file, problems):
+                            break
+                    case "Completed, Rejected":
+                        if handle_rejected(file, problems):
+                            break
+        else:
+            if album_done:
+                album_data = grab_list[album_id]
+                album_data["album_id"] = album_id
+                logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
+                soularr._release_album_load(album_data)
+                del grab_list[album_id]
+                soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                t = threading.Thread(
+                    target=threaded_import,
+                    args=(album_data,),
+                    daemon=True
+                )
+                t.start()
+                import_threads.append(t)
+        # Deleted/imported albums are gone from grab_list by now; anything still
+        # tracked here was "downloading" and needs another cycle.
+        if album_id in grab_list:
+            any_downloading = True
+    return any_downloading, read_failed_ids, state_by_id
+
+
+def _join_import_threads(import_threads):
+    """
+    Join import workers before returning OR propagating an exception.
+    threaded_import runs record_album on daemon threads; a fatal error mid-monitor
+    must not let the caller's except-handler run stats_finish_run while a worker is
+    still writing (which would drop/under-count that album or race the run-row
+    finalize).
+    """
+    if import_threads:
+        logger.info(f"Waiting for {len(import_threads)} import(s) to finish...")
+        for t in import_threads:
+            t.join()
+        logger.info("All imports complete.")
+
+
+def _remove_completed_downloads(import_threads):
+    """Clear finished transfers from slskd once imports are done (best-effort)."""
+    logger.info("All downloads complete.")
+    if import_threads:
+        try:
+            soularr.slskd.transfers.remove_completed_downloads()
+            logger.info("Removed completed downloads from SLSKD.")
+        except Exception:
+            logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
+
+
+def monitor_downloads(grab_list, failed_grab):
+    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+    import_threads = []
+    failed_grab_lock = threading.Lock()
     poll_count = 0
     try:
         while True:
@@ -292,85 +439,11 @@ def monitor_downloads(grab_list, failed_grab):
             poll_count += 1
             if poll_count % 60 == 0:
                 soularr.trim_memory()
-            # Whether any album classified as "downloading" this cycle and is still
-            # being tracked after its handlers ran. classify_album_state mutates the
-            # stall counter as a side effect, so it must be called exactly once per
-            # album per cycle — re-classifying for the exit check would double-count
-            # stall polls (halving the effective stall window) and could detect a
-            # stall without running the cancellation path.
-            any_downloading = False
-            # Albums whose status couldn't be read this cycle (transient slskd error).
-            # They survive in grab_list but their real state is unknown this cycle, so
-            # they must not be recorded as "deferred" (which means not-yet-started) if
-            # the loop happens to exit now.
-            read_failed_ids = set()
-            for album_id in list(grab_list.keys()):
-                if not soularr.slskd_download_status(grab_list[album_id]["files"]):
-                    # Couldn't read every file's status. Either the transfers vanished
-                    # from slskd (404 — fail the album after a grace period) or it's a
-                    # transient read failure (defer this cycle). Don't fall through to
-                    # classification. While an album sits in its vanished-transfer
-                    # grace window, keep the loop alive so the grace can elapse and the
-                    # album be failed this run rather than carried to the next.
-                    read_failed_ids.add(album_id)
-                    if handle_status_read_failure(album_id):
-                        any_downloading = True
-                    continue
-                # All statuses read cleanly — clear any pending vanished-transfer grace.
-                grab_list[album_id].pop("vanished_polls", None)
-                album_done, problems = soularr.downloads_all_done(grab_list[album_id]["files"])
-                state = soularr.classify_album_state(grab_list[album_id])
-                if state == "not_started":
-                    logger.debug(
-                        f"Album not yet started, deferring: "
-                        f"{grab_list[album_id]['title']} - {grab_list[album_id]['artist']}"
-                    )
-                    continue
-                if state == "stalled":
-                    # Block the peer(s) we were still waiting on — the ones whose
-                    # transfers never finished — not any disk that already succeeded.
-                    delete_album(
-                        "Stalled (no transfer progress) for",
-                        block_users=[
-                            f.get("username") for f in grab_list[album_id]["files"]
-                            if not (f.get("status") and "Completed, Succeeded" in f["status"].get("state", ""))
-                        ],
-                    )
-                    continue
-                # state == "downloading": handle problems or completion normally
-                if problems is not None:
-                    logger.debug(f"Download problems detected for album_id: {album_id}")
-                    for file in problems:
-                        logger.debug(f"Checking {file['filename']}")
-                        match file["status"]["state"]:
-                            case ("Completed, Cancelled" | "Completed, Aborted"
-                                  | "Completed, TimedOut" | "Completed, Errored"):
-                                if handle_failed_file(file, problems):
-                                    break
-                            case "Completed, Rejected":
-                                if handle_rejected(file, problems):
-                                    break
-                else:
-                    if album_done:
-                        album_data = grab_list[album_id]
-                        album_data["album_id"] = album_id
-                        logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
-                        del grab_list[album_id]
-                        soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
-                        t = threading.Thread(
-                            target=threaded_import,
-                            args=(album_data,),
-                            daemon=True
-                        )
-                        t.start()
-                        import_threads.append(t)
-                # Deleted/imported albums are gone from grab_list by now; anything
-                # still tracked here was "downloading" and needs another cycle.
-                if album_id in grab_list:
-                    any_downloading = True
-            # Exit once no album is actively downloading.
-            # not_started albums that survived are persisted to grab_list.json
-            # below and will be resumed on the next run.
+            any_downloading, read_failed_ids, _state = soularr._poll_cycle(
+                grab_list, failed_grab, import_threads, failed_grab_lock
+            )
+            # Exit once no album is actively downloading. not_started albums that
+            # survived are persisted to grab_list.json and resumed on the next run.
             if not any_downloading:
                 if grab_list:
                     logger.info(
@@ -387,20 +460,127 @@ def monitor_downloads(grab_list, failed_grab):
                 break
             time.sleep(5)
     finally:
-        # Join import workers before returning OR propagating an exception.
-        # threaded_import runs record_album on daemon threads; a fatal error
-        # mid-monitor must not let the caller's except-handler run
-        # stats_finish_run while a worker is still writing (which would drop or
-        # under-count that album, or race the run-row finalize).
-        if import_threads:
-            logger.info(f"Waiting for {len(import_threads)} import(s) to finish...")
-            for t in import_threads:
-                t.join()
-            logger.info("All imports complete.")
-    logger.info("All downloads complete.")
-    if import_threads:
-        try:
-            soularr.slskd.transfers.remove_completed_downloads()
-            logger.info("Removed completed downloads from SLSKD.")
-        except Exception:
-            logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
+        _join_import_threads(import_threads)
+    _remove_completed_downloads(import_threads)
+
+
+def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_ids,
+                             albums_by_id, admit_retries_by_id, state_by_id):
+    """
+    Windowed-only reclaim of admitted albums that never start transferring. For
+    each album still classified not_started this cycle, bump its not_started_polls;
+    reset to 0 once it starts. Past not_started_grace_polls the album is holding a
+    window slot without making progress, so cancel it, release its reserved load,
+    drop it from grab_list, and either re-admit it (re-queued to the back of
+    backlog_pending with its retry count bumped) up to max_admit_retries, or —
+    retries exhausted — account it as a miss. The miss is treated like a no_match
+    (account_failed_album, added to no_match_ids): nothing ever transferred, so
+    there is no peer to block — the per-peer download path can't account for it.
+    """
+    for album_id in list(grab_list.keys()):
+        entry = grab_list[album_id]
+        if state_by_id.get(album_id) != "not_started":
+            # Started, stalled, completed, or unreadable this cycle — reset so the
+            # grace only ever counts *consecutive* not_started cycles.
+            if "not_started_polls" in entry:
+                entry["not_started_polls"] = 0
+            continue
+        entry["not_started_polls"] = entry.get("not_started_polls", 0) + 1
+        if entry["not_started_polls"] < soularr.not_started_grace_polls:
+            continue
+        # Grace exceeded: reclaim the slot.
+        soularr.cancel_and_delete(entry["files"])
+        soularr._release_album_load(entry)
+        retries = entry.get("admit_retries", 0)
+        # albums_by_id is the canonical Seekr record; in-flight-resumed albums
+        # aren't in it, so fall back to the record enqueue_plan stored on the entry.
+        album = albums_by_id.get(album_id) or entry.get("album")
+        del grab_list[album_id]
+        if album is None:
+            # No record to re-search or account (e.g. a resumed in-flight album with
+            # no stored record). Cancelled + dropped above; it stays wanted in Seekr
+            # and is re-searched on the next run.
+            logger.info(
+                f"Admitted album {album_id} never started and has no record to "
+                f"re-admit; dropped (stays wanted, re-searched next run)."
+            )
+            continue
+        if retries < soularr.max_admit_retries:
+            admit_retries_by_id[album_id] = retries + 1
+            backlog_pending.append(album)
+            logger.info(
+                f"Admitted album {album_id} never started after "
+                f"{soularr.not_started_grace_polls} poll(s); re-admitting "
+                f"(retry {retries + 1}/{soularr.max_admit_retries})."
+            )
+        else:
+            logger.info(
+                f"Admitted album {album_id} never started and exhausted "
+                f"{soularr.max_admit_retries} re-admit(s); accounting as a miss."
+            )
+            failed_grab.append(album)
+            no_match_ids.add(album_id)
+            soularr.account_failed_album(album)
+
+
+def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_search,
+                               no_match_ids, albums_by_id, shutdown_event=None):
+    """
+    Demand-driven windowed monitor. Keeps at most soularr.max_active_albums albums
+    admitted to slskd at once: each poll cycle tops up the window from
+    backlog_pending (searching+matching+enqueueing just-in-time so a peer is fresh),
+    polls all in-flight albums (shared _poll_cycle), then reclaims any admitted
+    album stuck not_started. Exits once backlog_pending and grab_list are both empty.
+
+    shutdown_event (Phase 3) stops admitting and breaks at the next poll boundary;
+    in Phase 1 it is always None. Returns the number of albums admitted this run.
+    """
+    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+    import_threads = []
+    failed_grab_lock = threading.Lock()
+    # Maps album_id -> retry count for albums reclaimed by the not-started grace and
+    # re-queued; _refill reads it so the re-admitted plan carries the bumped count.
+    admit_retries_by_id = {}
+    admitted_count = 0
+    poll_count = 0
+    try:
+        while True:
+            shutting_down = bool(shutdown_event and shutdown_event.is_set())
+            # --- TOP-UP (just-in-time, fresh) ---
+            if not shutting_down:
+                free = soularr.max_active_albums - len(grab_list)
+                if free > 0 and backlog_pending:
+                    batch = [backlog_pending.popleft()
+                             for _ in range(min(free, len(backlog_pending)))]
+                    admitted_count += soularr._refill(
+                        batch, grab_list, failed_grab, failed_search, no_match_ids,
+                        admit_retries_by_id,
+                    )
+                    # Persist after admitting so a crash before the next poll doesn't
+                    # leave enqueued transfers untracked in grab_list.json.
+                    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+            # --- POLL ---
+            _any_downloading, _read_failed_ids, state_by_id = soularr._poll_cycle(
+                grab_list, failed_grab, import_threads, failed_grab_lock
+            )
+            # --- NOT-STARTED GRACE (windowed only) ---
+            if not shutting_down:
+                soularr._apply_not_started_grace(
+                    grab_list, backlog_pending, failed_grab, no_match_ids,
+                    albums_by_id, admit_retries_by_id, state_by_id,
+                )
+            # --- EXIT ---
+            if shutting_down:
+                # Stop admitting; in-flight imports are joined in the finally below.
+                logger.info("Shutdown requested — windowed monitor stopping admission.")
+                break
+            if not backlog_pending and not grab_list:
+                break
+            poll_count += 1
+            if poll_count % 60 == 0:
+                soularr.trim_memory()
+            time.sleep(5)
+    finally:
+        _join_import_threads(import_threads)
+    _remove_completed_downloads(import_threads)
+    return admitted_count

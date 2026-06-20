@@ -37,6 +37,11 @@ _DEFAULT_GLOBALS = {
     "extensions_whitelist": ["txt", "jpg"],
     "minimum_match_ratio": 0.5,
     "max_albums_per_run": 0,
+    # Phase 1 windowed-download settings. Default off (max_active_albums 0) so the
+    # existing suite exercises the original batch path byte-for-byte.
+    "max_active_albums": 0,
+    "not_started_grace_polls": 60,
+    "max_admit_retries": 2,
     "remove_wanted_on_failure": True,
     "enable_search_denylist": False,
     "max_search_failures": 3,
