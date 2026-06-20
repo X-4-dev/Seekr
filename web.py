@@ -1818,9 +1818,10 @@ def _wanted_context(db) -> dict:
     """Group the wanted-missing albums by artist and tally the totals the
     Wanted view shows (per-artist counts come from each group's length)."""
     rows = db.get_all_wanted_missing(with_tracks=False)
-    # rows arrive ordered by artistName, so groupby cleanly buckets them —
-    # but the KEY is artistId, so two distinct artists that share a display
-    # name (possible despite the Discogs "(2)" suffix) stay separate groups.
+    # rows arrive ordered by artist add-date (FIFO) with each artist's rows
+    # contiguous, so groupby cleanly buckets them — but the KEY is artistId,
+    # so two distinct artists that share a display name (possible despite the
+    # Discogs "(2)" suffix) stay separate groups.
     groups = [
         (items[0]["artistName"], items)
         for _, grouped in groupby(rows, key=lambda a: a["artistId"])

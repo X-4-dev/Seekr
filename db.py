@@ -1300,7 +1300,10 @@ class Database:
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
                 GROUP BY ar.id
-                ORDER BY ar.name
+                -- FIFO: artists surface in the order they were first added,
+                -- so a newly added artist lands at the back of the queue
+                -- rather than jumping ahead by alphabetical name.
+                ORDER BY MIN(al.added_at) ASC, ar.id ASC
                 """,
             ).fetchall()
             return [dict(r) for r in rows]
@@ -1383,7 +1386,8 @@ class Database:
 
     def get_all_wanted_missing(self, with_tracks: bool = True) -> list[dict]:
         """Wanted-but-missing albums across the whole library, grouped-friendly
-        (ordered by artist, then year, then title).
+        (FIFO: artists ordered by when they were first added, then each
+        artist's albums by their own add date, year, title).
 
         ``with_tracks`` hydrates each album's ``media`` track listing — the JSON
         ``/wanted`` API relies on it. The web Wanted page loads tracks lazily
@@ -1394,15 +1398,21 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT al.id, al.title, al.year, al.release_type,
-                       ar.id AS artist_id, ar.name AS artist_name
+                       ar.id AS artist_id, ar.name AS artist_name,
+                       MIN(al.added_at) OVER (PARTITION BY al.artist_id)
+                           AS artist_added
                 FROM albums al
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
-                -- ar.id tiebreak keeps each artist's rows contiguous even
+                -- FIFO by add date: artists appear in the order they were
+                -- first added (artist_added), so a newly added artist lands
+                -- at the back of the queue instead of jumping ahead by name.
+                -- The ar.id tiebreak keeps each artist's rows contiguous even
                 -- when two artists share a display name, so the web view's
                 -- per-artist groupby (keyed on artistId) buckets cleanly.
-                ORDER BY ar.name ASC, ar.id ASC, al.year ASC, al.title ASC
+                ORDER BY artist_added ASC, ar.id ASC,
+                         al.added_at ASC, al.year ASC, al.title ASC
                 """,
             ).fetchall()
             if with_tracks:

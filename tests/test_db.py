@@ -10,7 +10,9 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import db as db_module
 import migrations
 from db import VALID_RELEASE_TYPES, Database
 from matching import normalize_title
@@ -677,6 +679,28 @@ class WantedAndHydrationTest(_DBFixture):
         self.assertEqual(
             {a["title"] for a in all_wanted}, {"Wanted One", "Plain"},
         )
+
+    def test_wanted_ordered_by_added_at_not_name(self):
+        # Artist A was added in setUp (earliest). Add an alphabetically-earlier
+        # artist *later* — it must still sort AFTER Artist A because the queue
+        # is FIFO by add date, not alphabetical.
+        late_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2",
+            name="AAA Latecomer", monitor_mode="all",
+        )
+        with patch.object(
+            db_module, "_now", return_value="2099-01-01T00:00:00+00:00",
+        ):
+            self.db.upsert_albums(late_id, [_album_record("Late Album", 1999)])
+
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.db.set_wanted_for_artist(late_id, True)
+
+        order = [a["artistName"] for a in self.db.get_all_wanted_missing()]
+        self.assertLess(order.index("Artist A"), order.index("AAA Latecomer"))
+
+        artists = [a["name"] for a in self.db.get_wanted_artists()]
+        self.assertEqual(artists, ["Artist A", "AAA Latecomer"])
 
     def test_get_wanted_artists_counts(self):
         self.db.set_wanted_for_artist(self.aid, True)
