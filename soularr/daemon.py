@@ -1,0 +1,150 @@
+"""
+Long-running daemon mode (Phase 3).
+
+Instead of the external `run.sh` loop launching a fresh `python -m soularr` every
+SCRIPT_INTERVAL, the daemon is one long-lived process that loads caches once and
+continuously streams the wanted list using the Phase 1 demand-driven window, with
+Phase 2 reconcile making restarts safe. It waits for slskd to be healthy before
+the first cycle (fixing the container startup race), and shuts down gracefully on
+SIGTERM/SIGINT — stopping admission, letting in-flight imports finish, and leaving
+downloads in slskd (they resume via reconcile on the next start).
+"""
+import signal
+import logging
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def _interruptible_sleep(seconds, event):
+    """Sleep up to `seconds`, waking immediately if `event` is set."""
+    if seconds and seconds > 0:
+        event.wait(timeout=seconds)
+
+
+def _install_signal_handlers():
+    """
+    Install SIGTERM/SIGINT handlers that request a graceful shutdown by setting
+    soularr.shutdown_event. signal.signal only works on the main thread, so a
+    failure to register (e.g. running off-thread under a test harness) is logged
+    and ignored rather than fatal.
+    """
+    def _handler(signum, _frame):
+        logger.info(f"Received signal {signum}; requesting graceful shutdown.")
+        soularr.shutdown_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handler)
+        except (ValueError, OSError):
+            logger.debug(f"Could not install handler for signal {sig}", exc_info=True)
+
+
+def wait_for_slskd_healthy(timeout):
+    """
+    Poll slskd until it answers, with capped exponential backoff, before the first
+    daemon cycle (and on reconnect). slskd needs ~20-30s to become healthy after a
+    container starts; without this the first cycle fails on the startup race.
+
+    timeout <= 0 waits forever. Returns True once slskd answers; False if it gives
+    up after `timeout`, or if shutdown is requested while waiting. The wait uses
+    shutdown_event.wait so a stop signal during startup is honoured promptly.
+    """
+    start = soularr.time.time()
+    delay = 1
+    attempt = 0
+    while True:
+        if soularr.shutdown_event.is_set():
+            return False
+        attempt += 1
+        try:
+            # A cheap call that proves the API is up. application.state() is the
+            # canonical health probe; fall back to a searches listing on older libs.
+            try:
+                soularr.slskd.application.state()
+            except AttributeError:
+                soularr.slskd.searches.get_all()
+            if attempt > 1:
+                logger.info("slskd is healthy; starting daemon cycles.")
+            return True
+        except Exception as ex:
+            elapsed = soularr.time.time() - start
+            if timeout and timeout > 0 and elapsed >= timeout:
+                logger.error(f"slskd did not become healthy within {timeout}s: {ex}")
+                return False
+            logger.info(f"Waiting for slskd to become healthy (attempt {attempt}): {ex}")
+            if soularr.shutdown_event.wait(timeout=delay):
+                return False
+            delay = min(delay * 2, 15)
+
+
+def run_daemon():
+    """
+    Long-running daemon loop. Loads caches once (done by cli.main before this is
+    called), waits for slskd to be healthy, then repeatedly:
+      reconcile the persisted in-flight list against slskd (Phase 2)
+      -> fetch wanted records
+      -> run one windowed stream-drain over the eligible set (Phase 1)
+      -> flush the folder cache periodically
+      -> sleep daemon_poll_interval (interruptibly)
+    until shutdown_event is set (SIGTERM/SIGINT). Each cycle is wrapped as its own
+    stats run row. Downloads are never cancelled on shutdown — they persist in
+    slskd + the journal and resume via reconcile on the next start. The folder
+    cache, lock release and stats close are handled by cli.main's outer finally.
+    """
+    soularr.shutdown_event.clear()
+    soularr._install_signal_handlers()
+    logger.info("Starting Soularr in daemon mode.")
+    if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
+        if soularr.shutdown_event.is_set():
+            logger.info("Shutdown requested during startup; exiting daemon.")
+        else:
+            logger.error("slskd never became healthy; exiting daemon.")
+        return
+
+    last_flush = soularr.time.time()
+    while not soularr.shutdown_event.is_set():
+        try:
+            # Clear the per-cycle failure record up front, then reconcile the
+            # persisted in-flight list against slskd before resuming it.
+            soularr.reset_failure_list()
+            in_flight = soularr.reconcile_in_flight(
+                soularr.load_grab_list(soularr.grab_list_file_path)
+            )
+            wanted = soularr.collect_wanted_records()
+            if len(wanted) > 0 or in_flight:
+                soularr.stats_start_run()
+                try:
+                    failed = soularr.run_grab_cycle(wanted, in_flight)
+                    soularr.report_final_results(failed)
+                    soularr.stats_finish_run(
+                        exit_status="shutdown" if soularr.shutdown_event.is_set() else "ok"
+                    )
+                except Exception:
+                    # One bad cycle must not kill the daemon — record it and keep
+                    # looping so a transient Seekr/slskd failure self-heals.
+                    soularr.stats_finish_run(exit_status="fatal")
+                    logger.exception("Error during daemon cycle; continuing.")
+            else:
+                logger.info("No wanted releases and nothing in flight; idling.")
+        except Exception:
+            logger.exception("Unexpected error in daemon loop; continuing.")
+
+        # Periodic folder-cache flush so a long-lived process persists the
+        # directory-listing work it accumulates between the start-up and shutdown
+        # flushes that cli.main performs.
+        now = soularr.time.time()
+        if soularr.cache_flush_interval and (now - last_flush) > soularr.cache_flush_interval:
+            soularr.save_folder_cache(
+                soularr.folder_cache_path, soularr.folder_cache,
+                max_folders=soularr.folder_cache_max_folders,
+            )
+            soularr.trim_memory()
+            last_flush = now
+
+        if soularr.shutdown_event.is_set():
+            break
+        soularr._interruptible_sleep(soularr.daemon_poll_interval, soularr.shutdown_event)
+
+    logger.info("Daemon loop exited.")

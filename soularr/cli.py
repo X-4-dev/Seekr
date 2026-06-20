@@ -213,14 +213,25 @@ def report_final_results(failed_count):
         logger.info(f"{failed_count}: releases failed to find a match in the search results and are still wanted.")
 
 
+def _env_truthy(value):
+    """True for the common truthy string forms of an environment variable."""
+    return str(value).strip().lower() in ("1", "true", "yes", "on") if value is not None else False
+
+
 def main():
     folder_cache_loaded = False
     lock_acquired = False
 
     args = soularr.parse_args()
     soularr.setup_file_paths(args)
+    # Daemon mode via --daemon or the DAEMON_MODE env (the Docker-friendly form).
+    daemon_mode = bool(getattr(args, "daemon", False)) or _env_truthy(os.environ.get("DAEMON_MODE"))
 
-    if not soularr.is_docker() and args.lock_file:
+    # Single-instance lock. The short-lived run-once path skips the lock under
+    # Docker because run.sh's foreground loop already guarantees one instance; the
+    # long-lived daemon, however, needs the guard even in a container, so acquire
+    # it for the daemon's whole lifetime regardless of is_docker.
+    if args.lock_file and (daemon_mode or not soularr.is_docker()):
         if not soularr.acquire_lock_file():
             logger.info("Soularr instance is already running.")
             sys.exit(1)
@@ -240,26 +251,31 @@ def main():
             soularr.stats_recorder = soularr.create_stats_recorder(soularr.stats_db_path)
 
         try:
-            # Clear last run's failure record up front: failures are now appended
-            # as they happen (search failures immediately, download failures at the
-            # end), covering both the in-flight resume and the new cycle in one
-            # invocation.
-            soularr.reset_failure_list()
-            # Albums still queued/downloading in slskd from a previous run. Loaded
-            # once here and threaded through the grab cycle so they are monitored
-            # alongside new downloads and excluded from the new search (preventing
-            # duplicate re-enqueues). There is no separate resume pass.
-            in_flight = soularr.reconcile_in_flight(
-                soularr.load_grab_list(soularr.grab_list_file_path)
-            )
-            wanted_records = soularr.collect_wanted_records()
-            if len(wanted_records) > 0 or in_flight:
-                soularr.stats_start_run()
-                failed_count = soularr.run_grab_cycle(wanted_records, in_flight)
-                soularr.report_final_results(failed_count)
-                soularr.stats_finish_run(exit_status="ok")
+            if daemon_mode:
+                # Long-lived process: it owns the per-cycle reset/reconcile/stats
+                # loop (run_daemon), so cli.main only does one-time setup here.
+                soularr.run_daemon()
             else:
-                logger.info("No releases wanted. Exiting...")
+                # Clear last run's failure record up front: failures are appended as
+                # they happen (search failures immediately, download failures at the
+                # end), covering both the in-flight resume and the new cycle in one
+                # invocation.
+                soularr.reset_failure_list()
+                # Albums still queued/downloading in slskd from a previous run,
+                # reconciled against slskd (Phase 2) before being threaded through
+                # the grab cycle so they are monitored alongside new downloads and
+                # excluded from the new search (preventing duplicate re-enqueues).
+                in_flight = soularr.reconcile_in_flight(
+                    soularr.load_grab_list(soularr.grab_list_file_path)
+                )
+                wanted_records = soularr.collect_wanted_records()
+                if len(wanted_records) > 0 or in_flight:
+                    soularr.stats_start_run()
+                    failed_count = soularr.run_grab_cycle(wanted_records, in_flight)
+                    soularr.report_final_results(failed_count)
+                    soularr.stats_finish_run(exit_status="ok")
+                else:
+                    logger.info("No releases wanted. Exiting...")
         except Exception:
             # finish_run is a no-op if start_run never ran (e.g. a failure before
             # the cycle began). Records the run as fatally aborted otherwise.

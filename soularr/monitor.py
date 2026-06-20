@@ -400,19 +400,36 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     return any_downloading, read_failed_ids, state_by_id
 
 
-def _join_import_threads(import_threads):
+def _join_import_threads(import_threads, timeout=None):
     """
     Join import workers before returning OR propagating an exception.
     threaded_import runs record_album on daemon threads; a fatal error mid-monitor
     must not let the caller's except-handler run stats_finish_run while a worker is
     still writing (which would drop/under-count that album or race the run-row
     finalize).
+
+    timeout (graceful-shutdown drain) bounds the TOTAL wait across all threads; any
+    still running when it elapses are left to finish in the background (they're
+    daemon threads, and their albums resume via reconcile next start). None = wait
+    for every import to finish (the normal end-of-run path).
     """
-    if import_threads:
-        logger.info(f"Waiting for {len(import_threads)} import(s) to finish...")
-        for t in import_threads:
+    if not import_threads:
+        return
+    logger.info(f"Waiting for {len(import_threads)} import(s) to finish...")
+    deadline = (soularr.time.time() + timeout) if timeout else None
+    for t in import_threads:
+        if deadline is not None:
+            remaining = deadline - soularr.time.time()
+            if remaining <= 0:
+                logger.warning(
+                    "Shutdown drain deadline reached; leaving remaining import(s) "
+                    "to finish in the background."
+                )
+                return
+            t.join(timeout=remaining)
+        else:
             t.join()
-        logger.info("All imports complete.")
+    logger.info("All imports complete.")
 
 
 def _remove_completed_downloads(import_threads):
@@ -532,9 +549,16 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     polls all in-flight albums (shared _poll_cycle), then reclaims any admitted
     album stuck not_started. Exits once backlog_pending and grab_list are both empty.
 
-    shutdown_event (Phase 3) stops admitting and breaks at the next poll boundary;
-    in Phase 1 it is always None. Returns the number of albums admitted this run.
+    shutdown_event (Phase 3) stops admitting and breaks at the next poll boundary,
+    after which in-flight imports are joined (bounded by shutdown_drain_seconds) and
+    the remaining downloads are left in slskd to resume via reconcile. When None it
+    falls back to the process-wide soularr.shutdown_event (set by the daemon's signal
+    handlers); in run-once mode that global is never set. Returns the number of
+    albums admitted this run.
     """
+    # Fall back to the process-wide shutdown signal so daemon SIGTERM/SIGINT is
+    # honoured without threading the event through every caller.
+    event = shutdown_event if shutdown_event is not None else soularr.shutdown_event
     soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
@@ -545,7 +569,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     poll_count = 0
     try:
         while True:
-            shutting_down = bool(shutdown_event and shutdown_event.is_set())
+            shutting_down = event.is_set()
             # --- TOP-UP (just-in-time, fresh) ---
             if not shutting_down:
                 free = soularr.max_active_albums - len(grab_list)
@@ -581,6 +605,10 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 soularr.trim_memory()
             time.sleep(5)
     finally:
-        _join_import_threads(import_threads)
+        # On graceful shutdown, bound the import join so a wedged import can't pin
+        # the process past shutdown_drain_seconds — daemon threads finish in the
+        # background and their albums resume via reconcile next start.
+        drain = soularr.shutdown_drain_seconds if event.is_set() else None
+        _join_import_threads(import_threads, timeout=drain)
     _remove_completed_downloads(import_threads)
     return admitted_count

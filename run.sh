@@ -1,9 +1,9 @@
 #!/bin/bash
 
-#This script is used when running the app through docker. It handles scheduling the script.
+#This script is the docker entrypoint. It starts the WebUI and then runs soularr
+#either as a long-lived daemon (DAEMON_MODE) or in the legacy run-once + sleep loop.
 
 #Default interval is 300 seconds (5 minutes) if not set
-
 INTERVAL=${SCRIPT_INTERVAL:-300}
 
 #Start the WebUI once in the background (log viewer + config editor on :8265).
@@ -15,10 +15,23 @@ if [ "${WEBUI_ENABLED:-true}" = "true" ]; then
     python -u -m soularr.webui "$@" &
 fi
 
+#DAEMON_MODE (Phase 3): run one long-lived process that loads caches once and
+#continuously streams the wanted list, waiting for slskd to be healthy at startup
+#and shutting down gracefully on container stop. tini -g forwards SIGTERM to the
+#process, which finishes in-flight imports and leaves downloads in slskd to resume
+#on the next start (rely on the container restart policy to bring it back up).
+#This replaces the external sleep loop, so there is no SCRIPT_INTERVAL relaunch.
+case "$(echo "${DAEMON_MODE:-false}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on)
+        #soularr is a package, launched as a module so its submodules resolve.
+        exec python -u -m soularr --daemon "$@"
+        ;;
+esac
+
+#Legacy run-once + sleep loop (cron-style): a fresh process every SCRIPT_INTERVAL.
 while true; do
     #Pass in the arguments given to the bash script over to the Python script.
     #Runs in the foreground, so only one instance can ever be active at a time.
-    #soularr is now a package, launched as a module so its submodules resolve.
     python -u -m soularr "$@"
 
     dt=$(date '+%d/%m/%Y %H:%M:%S');

@@ -76,6 +76,11 @@ _DEFAULT_GLOBALS = {
     "enable_stats": False,
     "stats_retention_runs": 0,
     "stats_recorder": None,
+    # Daemon (Phase 3) defaults.
+    "daemon_poll_interval": 300,
+    "slskd_startup_timeout": 300,
+    "cache_flush_interval": 900,
+    "shutdown_drain_seconds": 60,
 }
 
 
@@ -114,6 +119,10 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
     monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
+
+    # The shutdown signal is a persistent module-level Event; clear it so a daemon
+    # test that sets it can't leak a "shutting down" state into later tests.
+    soularr.shutdown_event.clear()
 
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)

@@ -125,6 +125,24 @@ stats_retention_runs = None
 # statistics are disabled or the stats DB couldn't be opened.
 stats_recorder = None
 
+# === Phase 3: daemon ===
+# Idle sleep (seconds) between daemon cycles when fully caught up.
+daemon_poll_interval = None
+# Seconds to wait for slskd to become healthy before the first cycle (and on
+# reconnect). 0 = wait forever. Eliminates the container startup race where the
+# first run fails because slskd needs ~20-30s to come up.
+slskd_startup_timeout = None
+# Seconds between periodic folder-cache flushes in the long-lived daemon process.
+cache_flush_interval = None
+# Max seconds to wait for in-flight imports to finish on graceful shutdown before
+# leaving them to complete in the background.
+shutdown_drain_seconds = None
+# Set by the daemon's SIGTERM/SIGINT handlers. A single module-level Event shared
+# across the process (the shared-namespace pattern): the windowed driver stops
+# admitting and the daemon loop exits once it is set. Never set in run-once mode,
+# so the run-once path is unaffected.
+shutdown_event = threading.Event()
+
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
@@ -208,6 +226,7 @@ from soularr.failures import *  # noqa: E402,F401,F403
 from soularr.monitor import *  # noqa: E402,F401,F403
 from soularr.config_loader import *  # noqa: E402,F401,F403
 from soularr.cli import *  # noqa: E402,F401,F403
+from soularr.daemon import *  # noqa: E402,F401,F403
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
@@ -231,4 +250,8 @@ from soularr.monitor import (  # noqa: E402,F401
     _poll_cycle,
     _release_album_load,
     _apply_not_started_grace,
+)
+from soularr.daemon import (  # noqa: E402,F401
+    _interruptible_sleep,
+    _install_signal_handlers,
 )

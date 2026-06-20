@@ -1,0 +1,290 @@
+"""Tests for Phase 3 daemon mode: signal handling, slskd health-wait, the cyclic
+loop, graceful shutdown, and the cli dispatch / lock-for-lifetime behaviour."""
+import configparser
+import signal
+import sys
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+
+
+class _FakeEvent:
+    """A shutdown_event stand-in whose wait() returns immediately (no real sleep)."""
+    def __init__(self):
+        self._set = False
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def clear(self):
+        self._set = False
+
+    def wait(self, timeout=None):
+        return self._set
+
+
+# --------------------------------------------------------------------------- #
+# _interruptible_sleep
+# --------------------------------------------------------------------------- #
+class TestInterruptibleSleep:
+    def test_returns_immediately_when_set(self, s):
+        ev = threading.Event()
+        ev.set()
+        s._interruptible_sleep(5, ev)  # would block 5s if it ignored the event
+
+    def test_zero_seconds_is_noop(self, s):
+        s._interruptible_sleep(0, threading.Event())
+
+
+# --------------------------------------------------------------------------- #
+# _install_signal_handlers
+# --------------------------------------------------------------------------- #
+class TestInstallSignalHandlers:
+    def test_registers_handlers_that_set_event(self, s, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(signal, "signal", lambda sig, handler: captured.__setitem__(sig, handler))
+        s.shutdown_event.clear()
+        s._install_signal_handlers()
+        assert signal.SIGTERM in captured and signal.SIGINT in captured
+        captured[signal.SIGTERM](signal.SIGTERM, None)
+        assert s.shutdown_event.is_set()
+
+    def test_registration_failure_is_swallowed(self, s, monkeypatch):
+        # signal.signal raises off the main thread; must not be fatal.
+        def boom(sig, handler):
+            raise ValueError("not main thread")
+        monkeypatch.setattr(signal, "signal", boom)
+        s._install_signal_handlers()  # no exception
+
+
+# --------------------------------------------------------------------------- #
+# wait_for_slskd_healthy
+# --------------------------------------------------------------------------- #
+class TestWaitForSlskdHealthy:
+    def test_retries_then_succeeds(self, s, monkeypatch):
+        monkeypatch.setattr(s, "shutdown_event", _FakeEvent())
+        slskd = MagicMock()
+        calls = {"n": 0}
+
+        def state():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise Exception("not up yet")
+            return {"ready": True}
+
+        slskd.application.state.side_effect = state
+        monkeypatch.setattr(s, "slskd", slskd)
+        assert s.wait_for_slskd_healthy(0) is True  # 0 = wait forever
+        assert calls["n"] == 3
+
+    def test_falls_back_to_searches_on_attributeerror(self, s, monkeypatch):
+        monkeypatch.setattr(s, "shutdown_event", _FakeEvent())
+        slskd = MagicMock()
+        slskd.application.state.side_effect = AttributeError("no state on old lib")
+        slskd.searches.get_all.return_value = []
+        monkeypatch.setattr(s, "slskd", slskd)
+        assert s.wait_for_slskd_healthy(0) is True
+        slskd.searches.get_all.assert_called_once()
+
+    def test_respects_timeout(self, s, monkeypatch):
+        monkeypatch.setattr(s, "shutdown_event", _FakeEvent())
+        slskd = MagicMock()
+        slskd.application.state.side_effect = Exception("down")
+        monkeypatch.setattr(s, "slskd", slskd)
+        # start=0, elapsed after attempt1=0 (<50), elapsed after attempt2=100 (>=50).
+        times = iter([0, 0, 100])
+        monkeypatch.setattr(s.time, "time", lambda: next(times, 1000))
+        assert s.wait_for_slskd_healthy(50) is False
+
+    def test_aborts_when_shutdown_requested(self, s, monkeypatch):
+        fe = _FakeEvent()
+        fe.set()
+        monkeypatch.setattr(s, "shutdown_event", fe)
+        assert s.wait_for_slskd_healthy(0) is False
+
+
+# --------------------------------------------------------------------------- #
+# run_daemon
+# --------------------------------------------------------------------------- #
+class TestRunDaemon:
+    @pytest.fixture
+    def _daemon_deps(self, s, monkeypatch):
+        """Patch out all the daemon's collaborators with sane no-ops."""
+        monkeypatch.setattr(s, "_install_signal_handlers", lambda: None)
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: True)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+        monkeypatch.setattr(s, "reconcile_in_flight", lambda loaded: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s, "report_final_results", lambda c: None)
+        monkeypatch.setattr(s, "stats_start_run", lambda: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda *a, **k: None)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s.shutdown_event.clear()
+
+    def test_runs_cycles_until_shutdown(self, s, monkeypatch, _daemon_deps):
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
+        finishes = []
+        monkeypatch.setattr(s, "stats_finish_run",
+                            lambda exit_status="ok": finishes.append(exit_status))
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: None)
+        cycles = {"n": 0}
+
+        def fake_cycle(wanted, in_flight):
+            cycles["n"] += 1
+            if cycles["n"] >= 3:
+                s.shutdown_event.set()  # request shutdown during the 3rd cycle
+            return 0
+
+        monkeypatch.setattr(s, "run_grab_cycle", fake_cycle)
+        s.run_daemon()
+        assert cycles["n"] == 3
+        # The cycle that observed the shutdown is finalized as "shutdown".
+        assert finishes == ["ok", "ok", "shutdown"]
+
+    def test_idle_cycle_skips_run_and_sleeps(self, s, monkeypatch, _daemon_deps):
+        # Nothing wanted and nothing in flight: no stats run, just sleep + recheck.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        started = []
+        monkeypatch.setattr(s, "stats_start_run", lambda: started.append(1))
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        sleeps = {"n": 0}
+
+        def fake_sleep(sec, ev):
+            sleeps["n"] += 1
+            s.shutdown_event.set()  # exit after one idle cycle
+
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+        s.run_daemon()
+        assert started == []      # no run started with nothing to do
+        assert sleeps["n"] == 1
+
+    def test_exits_without_looping_when_slskd_never_healthy(self, s, monkeypatch, _daemon_deps):
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
+        ran = []
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: ran.append(1) or [])
+        s.run_daemon()
+        assert ran == []  # never entered the cycle loop
+
+    def test_cycle_exception_does_not_kill_daemon(self, s, monkeypatch, _daemon_deps):
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
+        finishes = []
+        monkeypatch.setattr(s, "stats_finish_run",
+                            lambda exit_status="ok": finishes.append(exit_status))
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        calls = {"n": 0}
+
+        def boom(wanted, in_flight):
+            calls["n"] += 1
+            raise RuntimeError("transient slskd failure")
+
+        monkeypatch.setattr(s, "run_grab_cycle", boom)
+        s.run_daemon()  # must not raise
+        assert calls["n"] == 1
+        assert finishes == ["fatal"]  # cycle recorded fatal, daemon survived
+
+    def test_periodic_cache_flush(self, s, monkeypatch, _daemon_deps):
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        flushes = []
+        monkeypatch.setattr(s, "save_folder_cache",
+                            lambda p, c, max_folders=5000: flushes.append(1))
+        s.cache_flush_interval = 100
+        # last_flush = time() = 0; now = time() = 200 (> 100) -> flush.
+        times = iter([0, 200])
+        monkeypatch.setattr(s.time, "time", lambda: next(times, 1000))
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert flushes == [1]
+
+
+# --------------------------------------------------------------------------- #
+# windowed monitor honours the process-wide shutdown_event
+# --------------------------------------------------------------------------- #
+class TestWindowedGlobalShutdown:
+    def test_global_event_stops_admission(self, s, monkeypatch):
+        from collections import deque
+        s.max_active_albums = 2
+        s.shutdown_event.set()  # process-wide shutdown, no explicit param
+        refilled = []
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: refilled.append(1) or 0)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        albums = [{"id": i, "title": "T", "artistName": "A"} for i in range(3)]
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert refilled == []  # admission skipped via the global event
+
+
+# --------------------------------------------------------------------------- #
+# cli.main daemon dispatch + lock-for-lifetime
+# --------------------------------------------------------------------------- #
+class TestMainDaemonDispatch:
+    def _patch_setup(self, s, monkeypatch, tmp_path, lock):
+        def fake_setup(args):
+            s.lock_file_path = str(lock)
+            s.folder_cache_path = str(tmp_path / "fc.json")
+        monkeypatch.setattr(s, "setup_file_paths", fake_setup)
+        monkeypatch.setattr(s, "load_and_validate_config", lambda: configparser.ConfigParser())
+        monkeypatch.setattr(s, "setup_logging", lambda cfg: None)
+        monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
+
+    def test_daemon_flag_dispatches_to_run_daemon(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "--daemon"])
+        monkeypatch.delenv("DAEMON_MODE", raising=False)
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        self._patch_setup(s, monkeypatch, tmp_path, tmp_path / ".lock")
+        ran = []
+        monkeypatch.setattr(s, "run_daemon", lambda: ran.append(1))
+        once = []
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: once.append(1) or [])
+        s.main()
+        assert ran == [1]   # daemon path taken
+        assert once == []   # run-once path not taken
+
+    def test_daemon_mode_env_dispatches_to_run_daemon(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setenv("DAEMON_MODE", "true")
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        self._patch_setup(s, monkeypatch, tmp_path, tmp_path / ".lock")
+        ran = []
+        monkeypatch.setattr(s, "run_daemon", lambda: ran.append(1))
+        s.main()
+        assert ran == [1]
+
+    def test_daemon_acquires_lock_even_under_docker(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "--daemon"])
+        monkeypatch.delenv("DAEMON_MODE", raising=False)
+        monkeypatch.setattr(s, "is_docker", lambda: True)  # container
+        self._patch_setup(s, monkeypatch, tmp_path, tmp_path / ".lock")
+        acquired = []
+        monkeypatch.setattr(s, "acquire_lock_file", lambda: acquired.append(1) or True)
+        monkeypatch.setattr(s, "run_daemon", lambda: None)
+        s.main()
+        # Run-once under Docker skips the lock; the daemon must still acquire it.
+        assert acquired == [1]
+
+    def test_run_once_under_docker_still_skips_lock(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.delenv("DAEMON_MODE", raising=False)
+        monkeypatch.setattr(s, "is_docker", lambda: True)
+        self._patch_setup(s, monkeypatch, tmp_path, tmp_path / ".lock")
+        acquired = []
+        monkeypatch.setattr(s, "acquire_lock_file", lambda: acquired.append(1) or True)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+        monkeypatch.setattr(s, "reconcile_in_flight", lambda loaded: {})
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        ran = []
+        monkeypatch.setattr(s, "run_daemon", lambda: ran.append(1))
+        s.main()
+        assert acquired == []  # lock skipped under Docker for the run-once path
+        assert ran == []       # daemon not invoked

@@ -55,6 +55,16 @@ def parse_args():
         default=True,
         help="Disable lock file creation",
     )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        default=False,
+        help=(
+            "Run as a long-lived daemon: load caches once and continuously stream "
+            "the wanted list (instead of running once and exiting). Can also be "
+            "enabled via the DAEMON_MODE environment variable."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -264,6 +274,20 @@ def load_settings(cfg):
     # Keep only the most recent N runs (cascading their albums/transfers) to bound
     # the DB's growth. 0 (default) keeps everything.
     soularr.stats_retention_runs = cfg.getint("Statistics", "stats_retention_runs", fallback=0)
+
+    # === Daemon (Phase 3) ===
+    # Idle sleep between daemon cycles once fully caught up. Floored at 0. Default 300.
+    soularr.daemon_poll_interval = max(0, cfg.getint("Daemon", "daemon_poll_interval", fallback=300))
+    # Seconds to wait for slskd to become healthy at startup (and on reconnect)
+    # before the first cycle. 0 = wait forever. Floored at 0. Default 300.
+    soularr.slskd_startup_timeout = max(0, cfg.getint("Daemon", "slskd_startup_timeout", fallback=300))
+    # Seconds between periodic folder-cache flushes in the long-lived process.
+    # Floored at 0 (0 disables the periodic flush; the cache is still saved at
+    # startup and shutdown by cli.main). Default 900.
+    soularr.cache_flush_interval = max(0, cfg.getint("Daemon", "cache_flush_interval", fallback=900))
+    # Max seconds to wait for in-flight imports to finish on graceful shutdown
+    # before leaving them to complete in the background. Floored at 0. Default 60.
+    soularr.shutdown_drain_seconds = max(0, cfg.getint("Daemon", "shutdown_drain_seconds", fallback=60))
 
 
 def initialize_runtime_state(cfg):
