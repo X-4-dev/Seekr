@@ -1326,19 +1326,25 @@ def _import_artist_list(
         else min(len(addable), default_parallel_artists(db))
     )
 
-    def _want_all_unowned(artist_id: int, name: str, *, ensure_monitored: bool) -> None:
+    def _want_all_unowned(artist_id: int, name: str) -> None:
         """Land every unowned album of `artist_id` on the Wanted page.
 
         Mirrors the "Mark all wanted" UI action (web.mark_all_wanted): fetch any
         missing track listings, then flag the monitored, unowned albums as
-        wanted. For an artist that already existed we first flip it to
-        monitor-all (`ensure_monitored`), so its unowned albums become
-        monitored=1 — set_wanted_for_artist only touches monitored, unowned
-        rows. A freshly-added artist was already added under monitor-all, so it
-        skips that step.
+        wanted.
+
+        We unconditionally re-assert monitor-all first (set_monitor_mode), for
+        freshly-added artists as well as ones that already existed.
+        set_wanted_for_artist only touches monitored, unowned rows, so the
+        albums MUST be monitored=1 at this point. For an existing artist this
+        flips it from 'selected'/'none' back to 'all'. For a new artist it's a
+        cheap, idempotent re-affirm (it was added monitor-all) that closes a
+        gap: relying on the insert-time monitored flag left freshly-imported
+        artists silently off the Wanted page when that invariant didn't hold,
+        whereas existing artists — which always ran this step — landed fine.
+        Making both paths identical removes that divergence.
         """
-        if ensure_monitored:
-            db.set_monitor_mode(artist_id, "all")
+        db.set_monitor_mode(artist_id, "all")
         if db.artist_needs_track_sync(artist_id):
             try:
                 fetch_tracks_only_for_artist(sources, db, artist_id)
@@ -1367,14 +1373,11 @@ def _import_artist_list(
             except Exception:
                 log.exception("re-sync failed for %s", artist["name"])
         # A monitor-all import lands every artist's unowned albums on the Wanted
-        # page — both freshly-added artists and ones that already existed (the
-        # latter are re-monitored to 'all' so all their unowned albums qualify).
+        # page — both freshly-added artists and ones that already existed (both
+        # are re-monitored to 'all' so all their unowned albums qualify).
         # 'selected'/'none' leave the wanted choice to the user.
         if monitor_mode == "all":
-            _want_all_unowned(
-                result["artist_id"], artist["name"],
-                ensure_monitored=not is_new,
-            )
+            _want_all_unowned(result["artist_id"], artist["name"])
         return result
 
     with ThreadPoolExecutor(

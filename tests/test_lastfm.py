@@ -327,9 +327,10 @@ class ImportLastfmTagTest(unittest.TestCase):
             )
         # Both the new (7) and existing (9) artists were flagged wanted.
         self.assertEqual(sorted(db.wanted_calls), [(7, True), (9, True)])
-        # Only the existing artist is re-monitored; the new one was already
-        # added under monitor-all.
-        self.assertEqual(db.monitor_calls, [(9, "all")])
+        # Both are re-monitored to 'all' before the wanted flip — the new one
+        # too, so set_wanted_for_artist can never miss it on an album whose
+        # insert-time monitored flag didn't stick.
+        self.assertEqual(sorted(db.monitor_calls), [(7, "all"), (9, "all")])
 
     def test_monitor_selected_does_not_mark_wanted(self):
         # 'selected'/'none' leave the wanted choice to the user.
