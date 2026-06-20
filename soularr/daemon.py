@@ -79,6 +79,54 @@ def wait_for_slskd_healthy(timeout):
             delay = min(delay * 2, 15)
 
 
+def _continuous_mode_enabled():
+    """
+    True when the daemon should run as one continuous refreshing stream (Phase 4.2)
+    rather than discrete cycles: a refresh interval is configured AND the windowed
+    download path is active. Continuous refresh has no meaning for the batch path or
+    the deferred per-artist path, so it falls back to discrete cycles there.
+    """
+    return (
+        soularr.wanted_refresh_interval > 0
+        and (soularr.max_active_albums > 0 or soularr.max_admitted_albums > 0)
+        and not soularr.per_artist_search
+    )
+
+
+def _run_continuous():
+    """
+    Phase 4.2 continuous daemon stream: reconcile the persisted in-flight list and
+    fetch the wanted list once, then run a single long-lived windowed cycle whose
+    background refresher (started in grab_most_wanted_windowed) keeps the wanted list
+    current until shutdown. The stream is started even when nothing is initially
+    eligible, so the refresher can discover newly-wanted albums without a restart.
+
+    The folder cache is flushed by cli.main's shutdown finally; the discrete loop's
+    periodic cache_flush_interval flush does not apply to a single stream (a periodic
+    flush for long streams is left to Phase 4.5's cache management).
+    """
+    soularr.update_status(state="running", cycle=1)
+    try:
+        soularr.reset_failure_list()
+        in_flight = soularr.reconcile_in_flight(
+            soularr.load_grab_list(soularr.grab_list_file_path)
+        )
+        wanted = soularr.collect_wanted_records()
+        soularr.stats_start_run()
+        try:
+            failed = soularr.run_grab_cycle(wanted, in_flight, continuous=True)
+            soularr.report_final_results(failed)
+            outcome = "shutdown" if soularr.shutdown_event.is_set() else "ok"
+            soularr.stats_finish_run(exit_status=outcome)
+            soularr.update_status(last_cycle_outcome=outcome)
+        except Exception:
+            soularr.stats_finish_run(exit_status="fatal")
+            soularr.update_status(last_cycle_outcome="fatal")
+            logger.exception("Error during continuous stream; daemon will exit.")
+    except Exception:
+        logger.exception("Unexpected error setting up continuous stream.")
+
+
 def run_daemon():
     """
     Long-running daemon loop. Loads caches once (done by cli.main before this is
@@ -118,6 +166,17 @@ def run_daemon():
         soularr._status_enabled = False
         return
     soularr.update_status(state="running", slskd_healthy=True)
+
+    # Phase 4.2: continuous mode — one long-lived windowed stream with a background
+    # wanted-list refresher, instead of discrete cycles. Only when a refresh
+    # interval is set AND the windowed path is active (continuous refresh has no
+    # meaning for the batch path or the deferred per-artist path).
+    if soularr._continuous_mode_enabled():
+        soularr._run_continuous()
+        soularr.update_status(state="draining")
+        soularr._status_enabled = False
+        logger.info("Daemon loop exited.")
+        return
 
     last_flush = soularr.time.time()
     cycle = 0

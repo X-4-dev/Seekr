@@ -253,7 +253,7 @@ class TestRunGrabCycle:
         monkeypatch.setattr(s, "filter_list", lambda records, ids: None)
         captured = {}
         monkeypatch.setattr(s, "grab_most_wanted",
-                            lambda filtered, in_flight: captured.update(args=(filtered, in_flight)) or 0)
+                            lambda filtered, in_flight, continuous=False: captured.update(args=(filtered, in_flight)) or 0)
         assert s.run_grab_cycle([{"id": 1}], {1: {"x": 1}}) == 0
         assert captured["args"] == ([], {1: {"x": 1}})
 
@@ -261,7 +261,7 @@ class TestRunGrabCycle:
         monkeypatch.setattr(s, "filter_list", lambda records, ids: records)
         captured = {}
         monkeypatch.setattr(s, "grab_most_wanted",
-                            lambda filtered, in_flight: captured.update(in_flight=in_flight) or 3)
+                            lambda filtered, in_flight, continuous=False: captured.update(in_flight=in_flight) or 3)
         assert s.run_grab_cycle([{"id": 1}], {9: {"y": 1}}) == 3
         # In-flight entries are threaded through to grab_most_wanted for merging.
         assert captured["in_flight"] == {9: {"y": 1}}

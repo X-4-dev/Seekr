@@ -5,14 +5,13 @@ downloads, and the program entry point (main).
 import os
 import sys
 import logging
-from collections import deque
 
 import soularr
 
 logger = logging.getLogger("soularr")
 
 
-def grab_most_wanted(albums, in_flight=None):
+def grab_most_wanted(albums, in_flight=None, continuous=False):
     """
     This is the "main loop" that calls all the functions to do all the work.
     Basic flow per item is as follows:
@@ -54,7 +53,7 @@ def grab_most_wanted(albums, in_flight=None):
     # / transferring-target form). Opt-in; with both at the default of 0 this branch
     # is skipped and the original batch path runs.
     if (soularr.max_active_albums > 0 or soularr.max_admitted_albums > 0) and not soularr.per_artist_search:
-        return soularr.grab_most_wanted_windowed(albums, in_flight)
+        return soularr.grab_most_wanted_windowed(albums, in_flight, continuous=continuous)
     search_start = soularr.time.time()
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
     # At this point failed_grab holds only search-time "no match" albums: the
@@ -117,12 +116,13 @@ def grab_most_wanted(albums, in_flight=None):
     return len(failed_search) + len(failed_grab)
 
 
-def grab_most_wanted_windowed(albums, in_flight=None):
+def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
     """
     Demand-driven windowed variant of grab_most_wanted (Phase 1). Streams `albums`
-    through monitor_downloads_windowed, which keeps at most max_active_albums albums
-    admitted to slskd at once and searches+enqueues the next album just-in-time as a
-    slot frees, so a matched peer's free upload slot is still fresh at enqueue time.
+    through monitor_downloads_windowed, which keeps at most the resolved admit
+    ceiling of albums admitted to slskd at once and searches+enqueues the next album
+    just-in-time as a slot frees, so a matched peer's free upload slot is still fresh
+    at enqueue time.
 
     in_flight (previous-run downloads, already excluded from `albums` by
     run_grab_cycle's filter_list) seeds the grab list and occupies window slots
@@ -131,10 +131,16 @@ def grab_most_wanted_windowed(albums, in_flight=None):
     the instant they happened (handle_search_failure / _match_album / enqueue_plan),
     so only genuine monitor-time transfer failures (failed_grab − no_match_ids) feed
     the denylist/blocklist purge here.
+
+    continuous (Phase 4.2, daemon only): run as one long-lived stream and start a
+    background refresher thread that keeps the shared backlog current against Seekr
+    until shutdown — instead of draining `albums` once and returning. The refresher
+    only starts when wanted_refresh_interval > 0.
     """
     grab_list = dict(in_flight or {})
     albums_by_id = {album["id"]: album for album in albums}
-    backlog_pending = deque(albums)
+    # The thread-safe backlog is shared with the refresher in continuous mode.
+    backlog_pending = soularr.Backlog(albums)
     failed_search = []
     failed_grab = []
     no_match_ids = set()
@@ -147,12 +153,35 @@ def grab_most_wanted_windowed(albums, in_flight=None):
     logger.info(
         f"Demand-driven window: keeping up to {_ceiling} album(s) "
         f"admitted; {len(albums)} wanted to stream."
+        + (" (continuous; refreshing the wanted list mid-stream)" if continuous else "")
     )
     logger.info(f"Waiting for downloads... monitor at: {''.join([soularr.slskd_host_url, soularr.slskd_url_base, 'downloads'])}")
     monitor_start = soularr.time.time()
-    admitted = soularr.monitor_downloads_windowed(
-        grab_list, backlog_pending, failed_grab, failed_search, no_match_ids, albums_by_id
-    )
+    # Start the background wanted-list refresher (continuous daemon mode only). It
+    # shares backlog_pending / grab_list / no_match_ids / failed_grab with the
+    # driver and exits when shutdown_event is set; we join it (bounded) afterwards.
+    refresher = None
+    if continuous and soularr.wanted_refresh_interval > 0:
+        refresher = soularr.threading.Thread(
+            target=soularr._backlog_refresher,
+            args=(backlog_pending, grab_list, no_match_ids, failed_grab,
+                  soularr.shutdown_event, soularr.wanted_refresh_interval),
+            daemon=True,
+        )
+        refresher.start()
+        logger.info(
+            f"Started wanted-list refresher (every {soularr.wanted_refresh_interval}s)."
+        )
+    try:
+        admitted = soularr.monitor_downloads_windowed(
+            grab_list, backlog_pending, failed_grab, failed_search, no_match_ids,
+            albums_by_id, continuous=continuous,
+        )
+    finally:
+        # The refresher wakes on shutdown_event; bound the join so a refresh stuck in
+        # a slow get_records can't pin the process (it's a daemon thread regardless).
+        if refresher is not None:
+            refresher.join(timeout=soularr.shutdown_drain_seconds or 30)
     # Search and monitoring interleave in windowed mode, so a single monitor_seconds
     # (approximate) is recorded rather than the batch path's split search/monitor times.
     soularr.stats_set_run_fields(
@@ -181,7 +210,7 @@ def collect_wanted_records():
     return soularr.get_records()
 
 
-def run_grab_cycle(wanted_records, in_flight=None):
+def run_grab_cycle(wanted_records, in_flight=None, continuous=False):
     """
     Filter the wanted list then run the full search-download-import cycle.
 
@@ -189,6 +218,11 @@ def run_grab_cycle(wanted_records, in_flight=None):
     excluded from the search (so they're not re-enqueued) and the entries are
     merged back in for monitoring. When every wanted record is already in flight,
     filter_list returns None but there is still in-flight work to monitor.
+
+    continuous (Phase 4.2, daemon only): run as one long-lived windowed stream with
+    a background wanted-list refresher. The stream is started even when nothing is
+    initially eligible (filtered is None and nothing in flight), so the refresher
+    can discover newly-wanted albums without restarting the daemon.
     """
     in_flight = in_flight or {}
     in_flight_ids = set(in_flight.keys())
@@ -196,14 +230,15 @@ def run_grab_cycle(wanted_records, in_flight=None):
     filtered = soularr.filter_list(wanted_records, in_flight_ids)
     if filtered is None:
         soularr.stats_set_run_fields(filtered_count=0)
-        if in_flight:
-            # Nothing new to search, but previous-run downloads still need
-            # monitoring to completion.
-            return soularr.grab_most_wanted([], in_flight)
+        if in_flight or continuous:
+            # Nothing new to search, but either previous-run downloads still need
+            # monitoring, or (continuous) the refresher will discover new albums —
+            # so start the stream with an empty initial backlog rather than exiting.
+            return soularr.grab_most_wanted([], in_flight, continuous=continuous)
         logger.info("No releases wanted that aren't on the deny list and/or blacklisted")
         return 0
     soularr.stats_set_run_fields(filtered_count=len(filtered))
-    return soularr.grab_most_wanted(filtered, in_flight)
+    return soularr.grab_most_wanted(filtered, in_flight, continuous=continuous)
 
 
 def report_final_results(failed_count):

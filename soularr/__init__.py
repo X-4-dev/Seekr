@@ -142,6 +142,13 @@ daemon_poll_interval = None
 slskd_startup_timeout = None
 # Seconds between periodic folder-cache flushes in the long-lived daemon process.
 cache_flush_interval = None
+# === Phase 4.2: continuous mid-cycle Seekr refresh ===
+# Seconds between background re-fetches of the wanted list in daemon continuous
+# mode: a refresher thread merges newly-wanted albums into the live backlog and
+# drops un-wanted ones, so the daemon streams continuously instead of in discrete
+# cycles. 0 disables the refresher (daemon keeps Phase 3 discrete cycles). Only
+# active in daemon mode with windowing on; inert otherwise.
+wanted_refresh_interval = None
 # Max seconds to wait for in-flight imports to finish on graceful shutdown before
 # leaving them to complete in the background.
 shutdown_drain_seconds = None
@@ -236,6 +243,7 @@ from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
 from soularr.status import *  # noqa: E402,F401,F403
+from soularr.backlog import *  # noqa: E402,F401,F403
 from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403
 from soularr.matching import *  # noqa: E402,F401,F403
@@ -252,6 +260,7 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 # soularr._name (and the tests reference some directly), so re-export explicitly.
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
+from soularr.backlog import _backlog_refresher, _refresh_backlog_once  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album  # noqa: E402,F401
 from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401
@@ -276,4 +285,6 @@ from soularr.monitor import (  # noqa: E402,F401
 from soularr.daemon import (  # noqa: E402,F401
     _interruptible_sleep,
     _install_signal_handlers,
+    _continuous_mode_enabled,
+    _run_continuous,
 )

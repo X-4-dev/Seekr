@@ -368,7 +368,7 @@ class TestWindowedDispatch:
         s.per_artist_search = False
         captured = {}
         monkeypatch.setattr(s, "grab_most_wanted_windowed",
-                            lambda albums, in_flight=None: captured.update(a=albums, i=in_flight) or 0)
+                            lambda albums, in_flight=None, continuous=False: captured.update(a=albums, i=in_flight) or 0)
         s.grab_most_wanted([{"id": 1}], {2: {"x": 1}})
         assert captured["a"] == [{"id": 1}]
         assert captured["i"] == {2: {"x": 1}}
@@ -388,7 +388,7 @@ class TestWindowedDispatch:
         s.per_artist_search = False
         captured = {}
         monkeypatch.setattr(s, "grab_most_wanted_windowed",
-                            lambda albums, in_flight=None: captured.update(a=albums) or 0)
+                            lambda albums, in_flight=None, continuous=False: captured.update(a=albums) or 0)
         s.grab_most_wanted([{"id": 1}], None)
         assert captured["a"] == [{"id": 1}]
 
@@ -424,7 +424,7 @@ class TestGrabMostWantedWindowed:
 
         # Simulate the monitor: a no-match (id 1, already accounted) and a genuine
         # download failure (id 2) both end up in failed_grab; only id 1 is a no-match.
-        def fake_windowed(grab_list, backlog, failed_grab, failed_search, no_match_ids, abi, shutdown_event=None):
+        def fake_windowed(grab_list, backlog, failed_grab, failed_search, no_match_ids, abi, shutdown_event=None, continuous=False):
             failed_grab.append({"id": 1, "title": "n", "artistName": "A"})
             no_match_ids.add(1)
             failed_grab.append({"id": 2, "title": "d", "artistName": "A"})

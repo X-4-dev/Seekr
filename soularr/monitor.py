@@ -528,11 +528,11 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
         # albums_by_id is the canonical Seekr record; in-flight-resumed albums
         # aren't in it, so fall back to the record enqueue_plan stored on the entry.
         album = albums_by_id.get(album_id) or entry.get("album")
-        del grab_list[album_id]
         if album is None:
             # No record to re-search or account (e.g. a resumed in-flight album with
             # no stored record). Cancelled + dropped above; it stays wanted in Seekr
             # and is re-searched on the next run.
+            del grab_list[album_id]
             logger.info(
                 f"Admitted album {album_id} never started and has no record to "
                 f"re-admit; dropped (stays wanted, re-searched next run)."
@@ -540,20 +540,29 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             continue
         if retries < soularr.max_admit_retries:
             admit_retries_by_id[album_id] = retries + 1
+            # Re-admit BEFORE dropping from grab_list so the album is never absent
+            # from both grab_list and the backlog at once — otherwise a continuous-
+            # mode refresher snapshotting in that gap would see it as newly wanted
+            # and re-queue it, duplicating the download.
             backlog_pending.append(album)
+            del grab_list[album_id]
             logger.info(
                 f"Admitted album {album_id} never started after "
                 f"{soularr.not_started_grace_polls} poll(s); re-admitting "
                 f"(retry {retries + 1}/{soularr.max_admit_retries})."
             )
         else:
+            # Account BEFORE dropping from grab_list for the same reason: no_match_ids
+            # must cover the album before it leaves grab_list so the refresher's
+            # exclusion never has a gap.
+            no_match_ids.add(album_id)
+            failed_grab.append(album)
+            del grab_list[album_id]
+            soularr.account_failed_album(album)
             logger.info(
                 f"Admitted album {album_id} never started and exhausted "
                 f"{soularr.max_admit_retries} re-admit(s); accounting as a miss."
             )
-            failed_grab.append(album)
-            no_match_ids.add(album_id)
-            soularr.account_failed_album(album)
 
 
 def _resolve_window():
@@ -587,7 +596,8 @@ def _resolve_window():
 
 
 def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_search,
-                               no_match_ids, albums_by_id, shutdown_event=None):
+                               no_match_ids, albums_by_id, shutdown_event=None,
+                               continuous=False):
     """
     Demand-driven windowed monitor. Keeps at most the resolved admit ceiling
     (see _resolve_window) albums admitted to slskd at once: each poll cycle tops up
@@ -595,6 +605,17 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     backlog_pending (searching+matching+enqueueing just-in-time so a peer is fresh),
     polls all in-flight albums (shared _poll_cycle), then reclaims any admitted
     album stuck not_started. Exits once backlog_pending and grab_list are both empty.
+
+    continuous (Phase 4.2) keeps the driver alive when the backlog AND grab_list
+    momentarily drain, instead of exiting — so a background refresher thread can top
+    the backlog up mid-stream. In continuous mode the loop only exits on shutdown.
+    Default False reproduces Phase 1 (exit when fully drained).
+
+    backlog_pending may be a plain deque (single-threaded callers/tests) or a
+    thread-safe soularr.Backlog (the continuous daemon stream, shared with the
+    refresher). It is normalised to a Backlog here so the driver always uses the
+    atomic popleft_batch; a deque is wrapped, an existing Backlog is used as-is so
+    the refresher and driver share one instance.
 
     shutdown_event (Phase 3) stops admitting and breaks at the next poll boundary,
     after which in-flight imports are joined (bounded by shutdown_drain_seconds) and
@@ -606,6 +627,10 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # Fall back to the process-wide shutdown signal so daemon SIGTERM/SIGINT is
     # honoured without threading the event through every caller.
     event = shutdown_event if shutdown_event is not None else soularr.shutdown_event
+    # Normalise the backlog to a thread-safe Backlog (a deque is wrapped; an
+    # existing Backlog — shared with the refresher in continuous mode — is reused).
+    backlog = (backlog_pending if isinstance(backlog_pending, soularr.Backlog)
+               else soularr.Backlog(backlog_pending))
     soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
@@ -633,16 +658,26 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # idle albums doesn't waste the ceiling on stalled slots.
                 ceiling_room = max(0, ceiling - len(grab_list))
                 free = ceiling_room if transferring < target else 0
-                if free > 0 and backlog_pending:
-                    batch = [backlog_pending.popleft()
-                             for _ in range(min(free, len(backlog_pending)))]
-                    admitted_count += soularr._refill(
-                        batch, grab_list, failed_grab, failed_search, no_match_ids,
-                        admit_retries_by_id,
-                    )
-                    # Persist after admitting so a crash before the next poll doesn't
-                    # leave enqueued transfers untracked in grab_list.json.
-                    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                if free > 0:
+                    # popleft_batch pops up to `free` atomically, so a concurrent
+                    # refresher remove can't race a separate len()/popleft().
+                    batch = backlog.popleft_batch(free)
+                    if batch:
+                        try:
+                            admitted_count += soularr._refill(
+                                batch, grab_list, failed_grab, failed_search,
+                                no_match_ids, admit_retries_by_id,
+                            )
+                        finally:
+                            # Resolve the checked-out batch: by now each id is in
+                            # grab_list (queued) or no_match_ids/failed_grab
+                            # (accounted), so the refresher's other exclusion sources
+                            # cover it. Release in a finally so a _refill crash can't
+                            # strand ids as permanently checked out.
+                            backlog.release(album["id"] for album in batch)
+                        # Persist after admitting so a crash before the next poll
+                        # doesn't leave enqueued transfers untracked in grab_list.json.
+                        soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
             # --- POLL ---
             _any_downloading, _read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
@@ -662,12 +697,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # daemon mode). Reflects this cycle's admitted/transferring/pending.
             soularr.update_status(
                 state="running", admitted=len(grab_list), transferring=transferring,
-                pending=len(backlog_pending),
+                pending=len(backlog),
             )
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:
                 soularr._apply_not_started_grace(
-                    grab_list, backlog_pending, failed_grab, no_match_ids,
+                    grab_list, backlog, failed_grab, no_match_ids,
                     albums_by_id, admit_retries_by_id, state_by_id,
                 )
             # --- EXIT ---
@@ -685,10 +720,13 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # surface "draining" (with the residual counts) while it does.
                 soularr.update_status(
                     state="draining", admitted=len(grab_list),
-                    transferring=transferring, pending=len(backlog_pending),
+                    transferring=transferring, pending=len(backlog),
                 )
                 break
-            if not backlog_pending and not grab_list:
+            # Exit when fully drained — unless in continuous mode, where the
+            # refresher may still top the backlog up, so we keep polling until
+            # shutdown (idle cycles are cheap: a poll over an empty grab_list).
+            if not continuous and not backlog and not grab_list:
                 break
             poll_count += 1
             if poll_count % 60 == 0:

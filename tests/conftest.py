@@ -85,6 +85,9 @@ _DEFAULT_GLOBALS = {
     "slskd_startup_timeout": 300,
     "cache_flush_interval": 900,
     "shutdown_drain_seconds": 60,
+    # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
+    # the refresher only runs in daemon continuous mode, so it's inert in the suite.
+    "wanted_refresh_interval": 1800,
     # Phase 4.3 status reporting is off unless the daemon turns it on, so the
     # suite never emits status files.
     "_status_enabled": False,

@@ -305,6 +305,12 @@ def load_settings(cfg):
     # Max seconds to wait for in-flight imports to finish on graceful shutdown
     # before leaving them to complete in the background. Floored at 0. Default 60.
     soularr.shutdown_drain_seconds = max(0, cfg.getint("Daemon", "shutdown_drain_seconds", fallback=60))
+    # Phase 4.2: seconds between background re-fetches of the wanted list in daemon
+    # continuous mode. A refresher thread merges newly-wanted albums into the live
+    # backlog and drops un-wanted ones, turning the daemon into one continuous
+    # stream. 0 disables it (the daemon keeps Phase 3 discrete cycles). Floored at
+    # 0. Default 1800 (30 min). Only takes effect in daemon mode with windowing on.
+    soularr.wanted_refresh_interval = max(0, cfg.getint("Daemon", "wanted_refresh_interval", fallback=1800))
 
 
 def initialize_runtime_state(cfg):
