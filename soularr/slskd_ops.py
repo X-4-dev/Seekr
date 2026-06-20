@@ -445,6 +445,7 @@ def reconcile_in_flight(loaded):
     for album_id, entry in loaded.items():
         files = entry.get("files", []) or []
         present = []
+        absent_done = []
         missing_unfinished = False
         for file in files:
             key = (file.get("username"), file.get("id"))
@@ -458,9 +459,16 @@ def reconcile_in_flight(loaded):
                     isinstance(status, dict)
                     and status.get("state") == "Completed, Succeeded"
                 )
-                if not already_done:
+                if already_done:
+                    absent_done.append(file)
+                else:
                     missing_unfinished = True
-        if present and not missing_unfinished:
+        # Keep the album when nothing unfinished vanished AND it still has something
+        # to account for — either transfers slskd is still holding, or files that
+        # already finished on disk (slskd cleaned the transfer up, but the monitor
+        # will see the preserved success and import them). An album whose every
+        # file is gone-and-unfinished, or that has no files at all, can't complete.
+        if not missing_unfinished and (present or absent_done):
             reconciled[album_id] = entry
         else:
             # Can't complete this album: cancel any survivors, drop it, leave it

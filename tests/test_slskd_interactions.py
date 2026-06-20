@@ -567,3 +567,57 @@ class TestReconcileInFlight:
         }
         result = s.reconcile_in_flight(loaded)
         assert set(result.keys()) == {1, 3}
+
+    def test_all_files_succeeded_but_cleaned_up_is_kept_for_import(self, s, mock_slskd, monkeypatch):
+        # Every file finished before the crash and slskd has since cleaned up the
+        # transfers, so NONE are present in slskd — but they are on disk. The album
+        # must be KEPT so the monitor sees the preserved success and imports it,
+        # rather than being dropped and needlessly re-downloaded.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([
+            ("u", "a", "Completed, Succeeded"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+        assert cancelled == []  # kept albums are never cancelled
+
+    def test_album_with_no_files_is_dropped(self, s, mock_slskd, monkeypatch):
+        # A degenerate journal entry with an empty files list can never complete or
+        # be monitored; drop it (it stays wanted). Nothing to cancel.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: {"files": [], "title": "T", "artist": "A"}}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert cancelled == []
+
+    def test_present_and_absent_succeeded_mix_is_kept(self, s, mock_slskd):
+        # One file still downloading in slskd, one already finished and cleaned up.
+        # Nothing unfinished vanished -> keep.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        loaded = {1: self._album([
+            ("u", "a", "InProgress"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_int_keys_and_extra_window_fields_preserved(self, s, mock_slskd):
+        # Resume output must stay keyed by int album ids and preserve the Phase 1
+        # windowed extras (reserved_users, album, admit_retries) untouched, since
+        # run_grab_cycle re-seeds the window and re-monitors from this dict.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        entry = self._album(
+            [("u", "a", "InProgress")],
+            reserved_users=["u"],
+            album={"id": 7, "title": "T"},
+            admit_retries=2,
+        )
+        result = s.reconcile_in_flight({7: entry})
+        assert list(result.keys()) == [7]
+        assert all(isinstance(k, int) for k in result)
+        assert result[7] is entry  # same object, extras intact
