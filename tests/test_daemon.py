@@ -220,6 +220,64 @@ class TestWindowedGlobalShutdown:
         )
         assert refilled == []  # admission skipped via the global event
 
+    def test_shutdown_persists_grab_list(self, s, monkeypatch):
+        # On shutdown the windowed monitor must write the current in-flight grab_list
+        # to disk before breaking: _poll_cycle only saves when it deletes an album, so
+        # in-place state mutated this cycle (e.g. a requeued file's new transfer id)
+        # would otherwise never reach disk and reconcile could drop the album.
+        from collections import deque
+        s.max_active_albums = 2
+        s.shutdown_event.set()
+        saved = []
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: 0)
+        # No import threads spawned, so _remove_completed_downloads early-returns
+        # without touching slskd; no need to patch it.
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (True, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: saved.append(dict(g)))
+        grab_list = {7: {"title": "T", "artist": "A", "files": []}}
+        s.monitor_downloads_windowed(
+            grab_list, deque(), [], [], set(), {}
+        )
+        # The last save reflects the surviving in-flight album, not an empty dict.
+        assert saved and saved[-1] == {7: {"title": "T", "artist": "A", "files": []}}
+
+
+# --------------------------------------------------------------------------- #
+# bounded import drain on graceful shutdown
+# --------------------------------------------------------------------------- #
+class TestBoundedDrain:
+    def test_join_honours_timeout_deadline(self, s, monkeypatch):
+        # A wedged import must not pin shutdown past shutdown_drain_seconds: once the
+        # deadline elapses, _join_import_threads stops waiting and leaves the rest.
+        from soularr import monitor
+        joined = []
+
+        class _StuckThread:
+            def join(self, timeout=None):
+                joined.append(timeout)
+
+        # time advances past the 5s deadline between the two threads' joins.
+        times = iter([1000, 1000, 1007])
+        monkeypatch.setattr(s.time, "time", lambda: next(times, 9999))
+        threads = [_StuckThread(), _StuckThread()]
+        monitor._join_import_threads(threads, timeout=5)
+        # First thread joined with a positive remaining timeout; the second is
+        # abandoned (deadline already elapsed), so only one join happened.
+        assert len(joined) == 1 and joined[0] > 0
+
+    def test_join_without_timeout_waits_for_all(self, s):
+        from soularr import monitor
+        joined = []
+
+        class _QuickThread:
+            def join(self, timeout=None):
+                joined.append(timeout)
+
+        threads = [_QuickThread(), _QuickThread()]
+        monitor._join_import_threads(threads, timeout=None)
+        assert joined == [None, None]  # every import waited for unbounded
+
 
 # --------------------------------------------------------------------------- #
 # cli.main daemon dispatch + lock-for-lifetime

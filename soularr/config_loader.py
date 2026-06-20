@@ -276,8 +276,12 @@ def load_settings(cfg):
     soularr.stats_retention_runs = cfg.getint("Statistics", "stats_retention_runs", fallback=0)
 
     # === Daemon (Phase 3) ===
-    # Idle sleep between daemon cycles once fully caught up. Floored at 0. Default 300.
-    soularr.daemon_poll_interval = max(0, cfg.getint("Daemon", "daemon_poll_interval", fallback=300))
+    # Idle sleep between daemon cycles once fully caught up. Floored at 1 (not 0):
+    # a 0 interval would turn an idle daemon (nothing wanted, nothing in flight)
+    # into a tight loop hammering Seekr's get_records every iteration and pegging a
+    # CPU, since the interruptible sleep does not wait for a non-positive duration.
+    # Default 300.
+    soularr.daemon_poll_interval = max(1, cfg.getint("Daemon", "daemon_poll_interval", fallback=300))
     # Seconds to wait for slskd to become healthy at startup (and on reconnect)
     # before the first cycle. 0 = wait forever. Floored at 0. Default 300.
     soularr.slskd_startup_timeout = max(0, cfg.getint("Daemon", "slskd_startup_timeout", fallback=300))

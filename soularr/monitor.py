@@ -444,12 +444,24 @@ def _remove_completed_downloads(import_threads):
 
 
 def monitor_downloads(grab_list, failed_grab):
+    # Fall back to the process-wide shutdown signal (set by the daemon's signal
+    # handlers) so SIGTERM/SIGINT stops the batch poll loop at the next boundary
+    # too — not just the windowed driver. In run-once mode this global is never
+    # set, so the loop behaves exactly as before (Invariant A).
+    event = soularr.shutdown_event
     soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
     poll_count = 0
+    shutting_down = False
     try:
         while True:
+            # A graceful-shutdown request stops the poll loop without cancelling
+            # anything: the still-in-flight downloads stay in slskd, grab_list is
+            # persisted below, and they resume via reconcile on the next start.
+            if event.is_set():
+                shutting_down = True
+                logger.info("Shutdown requested — monitor stopping; downloads left in slskd.")
             # Heap freed by completed imports and status polling otherwise stays
             # resident for the rest of this (potentially hours-long) loop; trim it
             # back to the OS every ~5 minutes of polling.
@@ -459,9 +471,10 @@ def monitor_downloads(grab_list, failed_grab):
             any_downloading, read_failed_ids, _state = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
-            # Exit once no album is actively downloading. not_started albums that
-            # survived are persisted to grab_list.json and resumed on the next run.
-            if not any_downloading:
+            # Exit once no album is actively downloading, OR a shutdown was
+            # requested. not_started/still-queued albums that survived are persisted
+            # to grab_list.json and resumed on the next run.
+            if shutting_down or not any_downloading:
                 if grab_list:
                     logger.info(
                         f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
@@ -477,7 +490,10 @@ def monitor_downloads(grab_list, failed_grab):
                 break
             time.sleep(5)
     finally:
-        _join_import_threads(import_threads)
+        # On graceful shutdown, bound the import join so a wedged import can't pin
+        # the process past shutdown_drain_seconds; otherwise wait for every import.
+        drain = soularr.shutdown_drain_seconds if event.is_set() else None
+        _join_import_threads(import_threads, timeout=drain)
     _remove_completed_downloads(import_threads)
 
 
@@ -596,7 +612,14 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # --- EXIT ---
             if shutting_down:
                 # Stop admitting; in-flight imports are joined in the finally below.
+                # Persist the current grab_list before breaking: _poll_cycle only
+                # writes grab_list.json when it deletes an album, so in-place state
+                # mutated this cycle (a requeued file's new slskd transfer id, retry
+                # counters, vanished_polls) would otherwise not reach disk. Without
+                # this, reconcile on the next start indexes live transfers by a stale
+                # file id and can drop/re-download an album that was actually fine.
                 logger.info("Shutdown requested — windowed monitor stopping admission.")
+                soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
                 break
             if not backlog_pending and not grab_list:
                 break

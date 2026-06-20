@@ -139,6 +139,15 @@ class TestLoadSettings:
         s.load_settings(cfg)
         assert s.search_workers == 1
 
+    def test_daemon_poll_interval_floored_to_one(self, s, monkeypatch):
+        # A 0 poll interval would busy-loop an idle daemon (hammering Seekr every
+        # iteration since the interruptible sleep never waits for <= 0). Floor to 1.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Daemon"] = {"daemon_poll_interval": "0"}
+        s.load_settings(cfg)
+        assert s.daemon_poll_interval == 1
+
     def test_processed_dir_unset_is_none(self, s, monkeypatch):
         # Absent key -> None so the move-to-processed step stays a no-op (original
         # behaviour: finished albums remain in download_dir).
