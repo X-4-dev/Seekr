@@ -67,6 +67,14 @@ not_started_grace_polls = None
 # Times a reclaimed not-started album is re-searched/re-admitted within a run
 # before being accounted as a failure.
 max_admit_retries = None
+# === Phase 4.1: transferring-target + admit ceiling ===
+# Target number of albums actively transferring bytes; the windowed driver pauses
+# refill once this many are "downloading". 0 = unset.
+max_transferring_albums = None
+# Hard ceiling on admitted albums (downloading OR slskd-queued) — the anti-overwhelm
+# cap. 0 = unset. When > 0 it (with max_transferring_albums) supersedes
+# max_active_albums for the windowed driver; see monitor._resolve_window.
+max_admitted_albums = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
@@ -250,6 +258,7 @@ from soularr.monitor import (  # noqa: E402,F401
     _poll_cycle,
     _release_album_load,
     _apply_not_started_grace,
+    _resolve_window,
 )
 from soularr.daemon import (  # noqa: E402,F401
     _interruptible_sleep,

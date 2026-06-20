@@ -556,11 +556,42 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             soularr.account_failed_album(album)
 
 
+def _resolve_window():
+    """
+    Resolve the windowed-admission control numbers (Phase 4.1).
+
+    Returns (ceiling, target):
+      ceiling - hard cap on albums admitted to slskd at once (downloading OR
+                slskd-queued); the anti-overwhelm backstop.
+      target  - desired number of albums actively transferring bytes; the driver
+                pauses refill once this many are "downloading".
+    or None when windowing is off entirely (both ceilings 0).
+
+    Resolution:
+      - max_admitted_albums > 0: ceiling = max_admitted_albums; target =
+        max_transferring_albums if set else the ceiling (so an unset transferring
+        target just means "fill to the ceiling").
+      - else max_active_albums > 0: ceiling = target = max_active_albums. This is
+        the Phase 1 back-compat mapping: target == ceiling reproduces Phase 1
+        exactly because transferring <= admitted <= ceiling, so the transferring
+        constraint never binds tighter than the ceiling.
+      - else: None (off).
+    """
+    if soularr.max_admitted_albums > 0:
+        ceiling = soularr.max_admitted_albums
+        target = soularr.max_transferring_albums if soularr.max_transferring_albums > 0 else ceiling
+        return ceiling, target
+    if soularr.max_active_albums > 0:
+        return soularr.max_active_albums, soularr.max_active_albums
+    return None
+
+
 def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_search,
                                no_match_ids, albums_by_id, shutdown_event=None):
     """
-    Demand-driven windowed monitor. Keeps at most soularr.max_active_albums albums
-    admitted to slskd at once: each poll cycle tops up the window from
+    Demand-driven windowed monitor. Keeps at most the resolved admit ceiling
+    (see _resolve_window) albums admitted to slskd at once: each poll cycle tops up
+    the window from
     backlog_pending (searching+matching+enqueueing just-in-time so a peer is fresh),
     polls all in-flight albums (shared _poll_cycle), then reclaims any admitted
     album stuck not_started. Exits once backlog_pending and grab_list are both empty.
@@ -583,12 +614,25 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     admit_retries_by_id = {}
     admitted_count = 0
     poll_count = 0
+    # Phase 4.1: split the window into a transferring target + an admit ceiling.
+    # A lone max_active_albums maps to ceiling == target, reproducing Phase 1.
+    window = soularr._resolve_window()
+    ceiling, target = window if window is not None else (0, 0)
+    # Albums actively moving bytes, carried over from the most recent poll. The
+    # top-up runs before the poll, so it uses the previous cycle's count (a one-cycle
+    # lag — acceptable for a soft refill goal). Starts at 0 so the first cycle fills
+    # up to the ceiling, then self-corrects as polls report real transferring counts.
+    transferring = 0
     try:
         while True:
             shutting_down = event.is_set()
             # --- TOP-UP (just-in-time, fresh) ---
             if not shutting_down:
-                free = soularr.max_active_albums - len(grab_list)
+                # Admit up to the ceiling, but only while fewer than `target` albums
+                # are actively transferring — so a window full of slow, queued-but-
+                # idle albums doesn't waste the ceiling on stalled slots.
+                ceiling_room = max(0, ceiling - len(grab_list))
+                free = ceiling_room if transferring < target else 0
                 if free > 0 and backlog_pending:
                     batch = [backlog_pending.popleft()
                              for _ in range(min(free, len(backlog_pending)))]
@@ -602,6 +646,17 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # --- POLL ---
             _any_downloading, _read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
+            )
+            # Refresh the transferring count from this cycle's classifications for the
+            # next top-up. Only cleanly-read albums appear in state_by_id. An album
+            # that finished this cycle is classified "downloading" (no InProgress
+            # files left) yet is imported and removed from grab_list before _poll_cycle
+            # returns, so it lingers in state_by_id; exclude anything no longer in
+            # grab_list so a just-completed album doesn't inflate the transferring
+            # count and wrongly pause refill.
+            transferring = sum(
+                1 for aid, st in state_by_id.items()
+                if st == "downloading" and aid in grab_list
             )
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:

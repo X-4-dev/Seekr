@@ -199,6 +199,16 @@ def load_settings(cfg):
     # within a run before it is accounted as a failure (treated like a no-match,
     # since nothing ever transferred to block a peer over). Floored at 0. Default 2.
     soularr.max_admit_retries = max(0, cfg.getint("Download Settings", "max_admit_retries", fallback=2))
+    # Phase 4.1: split the single Phase 1 window into a transferring target + an
+    # admit ceiling. max_transferring_albums is the number of albums we want
+    # actively moving bytes (refill pauses once reached); max_admitted_albums is the
+    # hard cap on albums admitted to slskd at once (downloading OR queued), the
+    # anti-overwhelm backstop. Both floored at 0 and default 0 (= use the Phase 1
+    # max_active_albums mapping; see monitor._resolve_window). NOTE: a ceiling set
+    # too high re-introduces the "overwhelm" the window exists to prevent — roughly
+    # max_admitted_albums x avg album size is slskd's peak concurrent load.
+    soularr.max_transferring_albums = max(0, cfg.getint("Download Settings", "max_transferring_albums", fallback=0))
+    soularr.max_admitted_albums = max(0, cfg.getint("Download Settings", "max_admitted_albums", fallback=0))
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)

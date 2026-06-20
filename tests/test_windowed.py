@@ -106,6 +106,37 @@ class TestApplyNotStartedGrace:
 
 
 # --------------------------------------------------------------------------- #
+# _resolve_window (Phase 4.1)
+# --------------------------------------------------------------------------- #
+class TestResolveWindow:
+    def test_off_when_all_zero(self, s):
+        s.max_active_albums = 0
+        s.max_admitted_albums = 0
+        s.max_transferring_albums = 0
+        assert s._resolve_window() is None
+
+    def test_lone_max_active_maps_ceiling_eq_target(self, s):
+        # Phase 1 back-compat: a lone max_active_albums maps to ceiling == target,
+        # so the transferring constraint never binds tighter than the ceiling.
+        s.max_active_albums = 3
+        s.max_admitted_albums = 0
+        s.max_transferring_albums = 0
+        assert s._resolve_window() == (3, 3)
+
+    def test_admitted_takes_precedence_over_active(self, s):
+        s.max_active_albums = 9
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 2
+        assert s._resolve_window() == (4, 2)
+
+    def test_unset_transferring_target_fills_to_ceiling(self, s):
+        s.max_active_albums = 0
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 0
+        assert s._resolve_window() == (4, 4)
+
+
+# --------------------------------------------------------------------------- #
 # monitor_downloads_windowed
 # --------------------------------------------------------------------------- #
 class TestMonitorDownloadsWindowed:
@@ -191,6 +222,111 @@ class TestMonitorDownloadsWindowed:
         assert called["poll"] == 1
         assert called["refill"] == 0  # nothing in backlog to admit
 
+    def test_transferring_target_gates_admission(self, s, monkeypatch):
+        # Phase 4.1: with a ceiling of 4 and a transferring target of 2, admission
+        # fills to the ceiling first, pauses once >= 2 albums are downloading even
+        # though admitted < 4, then resumes when transferring drops and a slot frees
+        # — and never exceeds the ceiling.
+        import threading
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 2
+        albums = self._albums(10)
+        batches = []           # batch size admitted per cycle (only when refill runs)
+        peak = {"v": 0}
+
+        def fake_refill(batch, grab_list, fg, fs, nm, retries):
+            for a in batch:
+                grab_list[a["id"]] = {"files": [], "title": a["title"], "artist": "A"}
+            batches.append(len(batch))
+            peak["v"] = max(peak["v"], len(grab_list))
+            return len(batch)
+
+        ev = threading.Event()
+        # (completions_before_classify, downloading_count) per poll cycle.
+        script = iter([(0, 4), (0, 4), (3, 1)])
+
+        def fake_poll(grab_list, fg, it, lock):
+            try:
+                complete, n = next(script)
+            except StopIteration:
+                ev.set()  # stop after the scripted cycles
+                return (bool(grab_list), set(), {})
+            for aid in list(grab_list.keys())[:complete]:
+                del grab_list[aid]
+            ids = list(grab_list.keys())
+            state = {aid: ("downloading" if i < n else "not_started")
+                     for i, aid in enumerate(ids)}
+            return (bool(grab_list), set(), state)
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums},
+            shutdown_event=ev,
+        )
+        # Cycle 1 fills to the ceiling (4); cycles 2-3 admit nothing (4 >= target 2);
+        # once 3 complete and only 1 is transferring, admission resumes with 3 more.
+        assert batches == [4, 3]
+        assert peak["v"] == 4   # never exceeded the ceiling
+
+    def test_completed_album_not_counted_as_transferring(self, s, monkeypatch):
+        # Regression (Phase 4.1): a just-completed album is classified "downloading"
+        # by _poll_cycle (no InProgress files left) and recorded in state_by_id, but
+        # is imported and removed from grab_list before _poll_cycle returns — so it
+        # lingers in state_by_id with state "downloading". It must NOT inflate the
+        # transferring count, or refill would wrongly pause on phantom transfers.
+        # Here ceiling=4, target=2. Cycle 1 admits 4. In cycle 2 all 4 finish:
+        # state_by_id reports them all "downloading" but grab_list is emptied. If the
+        # phantoms were counted (4 >= 2) refill would stall and the run would deadlock
+        # on a non-empty backlog; correctly excluding them lets refill resume.
+        import threading
+        s.max_admitted_albums = 4
+        s.max_transferring_albums = 2
+        albums = self._albums(8)
+        batches = []
+
+        def fake_refill(batch, grab_list, fg, fs, nm, retries):
+            for a in batch:
+                grab_list[a["id"]] = {"files": [], "title": a["title"], "artist": "A"}
+            batches.append(len(batch))
+            return len(batch)
+
+        ev = threading.Event()
+        # (completions, downloading_count_reported_for_completed) per cycle. The
+        # completed ids are deleted from grab_list AFTER their state is recorded,
+        # faithfully reproducing _poll_cycle's classify-then-delete ordering.
+        script = iter([0, 4])
+
+        def fake_poll(grab_list, fg, it, lock):
+            try:
+                complete = next(script)
+            except StopIteration:
+                ev.set()
+                return (bool(grab_list), set(), {})
+            # Record EVERY current album as "downloading" first (mirrors a completed
+            # album classifying as "downloading"), then delete the completed ones.
+            state = {aid: "downloading" for aid in list(grab_list.keys())}
+            for aid in list(grab_list.keys())[:complete]:
+                del grab_list[aid]
+            return (bool(grab_list), set(), state)
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums},
+            shutdown_event=ev,
+        )
+        # Cycle 1 admits 4. Cycle 2: all 4 complete (state_by_id says "downloading"
+        # x4 but grab_list is now empty), so transferring resolves to 0 < target and
+        # the next top-up admits the remaining 4. Phantom counting would give [4].
+        assert batches == [4, 4]
+
     def test_shutdown_event_stops_admission(self, s, monkeypatch):
         import threading
         s.max_active_albums = 2
@@ -239,6 +375,28 @@ class TestWindowedDispatch:
 
     def test_batch_path_when_window_disabled(self, s, monkeypatch):
         s.max_active_albums = 0
+        windowed = []
+        self._patch_batch(s, monkeypatch, windowed)
+        s.grab_most_wanted([{"id": 1}], None)
+        assert windowed == []
+
+    def test_max_admitted_enables_windowed_path(self, s, monkeypatch):
+        # Phase 4.1: max_admitted_albums > 0 enables the windowed path on its own,
+        # even with max_active_albums left at 0.
+        s.max_active_albums = 0
+        s.max_admitted_albums = 4
+        s.per_artist_search = False
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted_windowed",
+                            lambda albums, in_flight=None: captured.update(a=albums) or 0)
+        s.grab_most_wanted([{"id": 1}], None)
+        assert captured["a"] == [{"id": 1}]
+
+    def test_per_artist_uses_batch_even_with_admitted_set(self, s, monkeypatch):
+        # The per-artist exclusion (Phase 4.7 deferred) applies to the 4.1 ceiling too.
+        s.max_active_albums = 0
+        s.max_admitted_albums = 4
+        s.per_artist_search = True
         windowed = []
         self._patch_batch(s, monkeypatch, windowed)
         s.grab_most_wanted([{"id": 1}], None)

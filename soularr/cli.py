@@ -49,9 +49,11 @@ def grab_most_wanted(albums, in_flight=None):
     # Phase 1 demand-driven window: when max_active_albums is set (and not the
     # per-artist path, which is deferred to Phase 4.7), stream the wanted list
     # keeping at most max_active_albums albums admitted, refilled just-in-time —
-    # instead of enqueueing every album up front and draining. Opt-in; with the
-    # default of 0 this branch is skipped and the original batch path runs.
-    if soularr.max_active_albums > 0 and not soularr.per_artist_search:
+    # instead of enqueueing every album up front and draining. Phase 4.1 also
+    # enables the windowed path when max_admitted_albums is set (the admit ceiling
+    # / transferring-target form). Opt-in; with both at the default of 0 this branch
+    # is skipped and the original batch path runs.
+    if (soularr.max_active_albums > 0 or soularr.max_admitted_albums > 0) and not soularr.per_artist_search:
         return soularr.grab_most_wanted_windowed(albums, in_flight)
     search_start = soularr.time.time()
     grab_list, failed_search, failed_grab = soularr.search_and_queue(albums)
@@ -138,8 +140,12 @@ def grab_most_wanted_windowed(albums, in_flight=None):
     no_match_ids = set()
     if in_flight:
         logger.info(f"Resuming {len(in_flight)} in-progress download(s) from previous run")
+    # Report the resolved admit ceiling (Phase 4.1) so the log reflects the active
+    # control number whether configured via max_active_albums or max_admitted_albums.
+    _window = soularr._resolve_window()
+    _ceiling = _window[0] if _window is not None else 0
     logger.info(
-        f"Demand-driven window: keeping up to {soularr.max_active_albums} album(s) "
+        f"Demand-driven window: keeping up to {_ceiling} album(s) "
         f"admitted; {len(albums)} wanted to stream."
     )
     logger.info(f"Waiting for downloads... monitor at: {''.join([soularr.slskd_host_url, soularr.slskd_url_base, 'downloads'])}")

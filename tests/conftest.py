@@ -42,6 +42,10 @@ _DEFAULT_GLOBALS = {
     "max_active_albums": 0,
     "not_started_grace_polls": 60,
     "max_admit_retries": 2,
+    # Phase 4.1 transferring-target + admit ceiling. Both 0 (= fall back to the
+    # Phase 1 max_active_albums mapping) so the existing suite is unaffected.
+    "max_transferring_albums": 0,
+    "max_admitted_albums": 0,
     "remove_wanted_on_failure": True,
     "enable_search_denylist": False,
     "max_search_failures": 3,
