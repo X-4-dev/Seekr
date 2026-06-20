@@ -876,7 +876,7 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
         if not ok and ft_plan["multi"]:
             ok, downloads, reserved = _enqueue_multi(album, ft_plan["multi"], allowed_filetype, match_info)
         if ok:
-            grab_list[album_id] = {
+            entry = {
                 "files": downloads,
                 "filetype": allowed_filetype,
                 "title": album["title"],
@@ -891,6 +891,12 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
                 "album": album,
                 "admit_retries": plan.get("admit_retries", 0),
             }
+            # Phase 4.4: this is the admit-worker write. With enqueue_workers > 1 it
+            # runs on a background pool thread concurrently with _poll_cycle's
+            # grab_list iteration/serialization, so the single insert is guarded by
+            # grab_list_lock (uncontended, hence behaviour-identical, when inline).
+            with soularr.grab_list_lock:
+                grab_list[album_id] = entry
             return True
     logger.info(f"All candidates exhausted for {artist_name} - {album_title}")
     failed_grab.append(album)
@@ -900,6 +906,70 @@ def enqueue_plan(plan, grab_list, failed_grab, *, record_no_match=True):
     return False
 
 
+def _admit_one(album, grab_list, failed_grab, admit_retries_by_id):
+    """
+    Admit a SINGLE album: search → match → enqueue, inserting it into grab_list on
+    success. Returns (outcome, album) where outcome is one of "queued",
+    "failed_search", "no_match", "download_fail", "failed_grab" (worker crash). The
+    outcome→accounting mapping is deliberately NOT done here — it is applied once,
+    single-threaded, by _record_admit_outcome — so this body is identical whether it
+    runs inline (_refill) or on the Phase 4.4 background admit pool.
+
+    grab_list mutation happens only inside enqueue_plan, guarded by grab_list_lock,
+    so this is safe to run on a background pool thread concurrently with the poll.
+    """
+    try:
+        if not soularr.search_for_album(album):
+            soularr.handle_search_failure(album)
+            return "failed_search", album
+        plan = soularr._match_album(album)
+        if plan is None:
+            return "no_match", album
+        plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
+        ok = soularr.enqueue_plan(plan, grab_list, failed_grab)
+        return ("queued" if ok else "download_fail"), album
+    except Exception:
+        logger.exception(
+            f"Worker crashed admitting {album['artistName']} - {album['title']}"
+        )
+        return "failed_grab", album
+    finally:
+        # search_cache[album_id] is only needed during match; drop it so a long
+        # windowed/daemon stream doesn't accumulate every album's results.
+        soularr.search_cache.pop(album["id"], None)
+
+
+def _record_admit_outcome(outcome, album, failed_grab, failed_search, no_match_ids):
+    """
+    Apply one admit outcome to the accounting lists and return 1 if the album was
+    queued, else 0. Called single-threaded (on the driver thread) for BOTH the
+    inline and pooled paths so accounting parity (Invariant C) is preserved
+    regardless of admit concurrency.
+
+      - failed_search: like the batch path, recorded in failed_search.
+      - no_match: _match_album already accounted it (denylist/Seekr); record it like
+        the batch path (failed_grab) and as a no_match so it isn't treated as a
+        per-peer download failure.
+      - download_fail: enqueue_plan already appended to failed_grab and accounted it;
+        only mark it a no_match here.
+      - failed_grab (worker crash): record + account as a miss.
+    """
+    if outcome == "queued":
+        return 1
+    if outcome == "failed_search":
+        failed_search.append(album)
+    elif outcome == "no_match":
+        failed_grab.append(album)
+        no_match_ids.add(album["id"])
+    elif outcome == "download_fail":
+        no_match_ids.add(album["id"])
+    else:  # failed_grab (worker crash)
+        failed_grab.append(album)
+        no_match_ids.add(album["id"])
+        soularr.account_failed_album(album)
+    return 0
+
+
 def _refill(batch, grab_list, failed_grab, failed_search, no_match_ids, admit_retries_by_id=None):
     """
     Just-in-time window refill: search → match → enqueue each album in `batch`,
@@ -907,39 +977,16 @@ def _refill(batch, grab_list, failed_grab, failed_search, no_match_ids, admit_re
     pipeline (one worker per album) so a peer is enqueued seconds after it is
     matched (freshness). Returns the number of albums newly admitted.
 
-    Accounting parity (§5.4 / §7.4):
-      - A search failure is accounted by handle_search_failure inside the worker
-        (restart-safe) and recorded in failed_search (like the batch path).
-      - A no-match (no candidates) is accounted by _match_album; a total
-        enqueue-failure is accounted by enqueue_plan (both append to failed_grab in
-        enqueue_plan's case). Such ids are added to no_match_ids so
-        grab_most_wanted_windowed's download_failed = failed_grab − no_match_ids
-        stays correct: they enqueued no peer, so the per-peer download path can't
-        account for them. Genuine transfer failures are appended to failed_grab
-        later by the monitor and are NOT in no_match_ids.
+    This is the INLINE admit path (enqueue_workers == 1): the search workers run the
+    batch to completion, then the outcomes are mapped on this (driver) thread. The
+    Phase 4.4 pooled path instead submits _admit_one tasks to a persistent pool and
+    drains them across poll cycles, but both reuse _admit_one / _record_admit_outcome
+    so accounting parity (§5.4 / §7.4) is identical.
     """
     admit_retries_by_id = admit_retries_by_id or {}
 
     def process(album):
-        try:
-            if not soularr.search_for_album(album):
-                soularr.handle_search_failure(album)
-                return "failed_search", album
-            plan = soularr._match_album(album)
-            if plan is None:
-                return "no_match", album
-            plan["admit_retries"] = admit_retries_by_id.get(album["id"], 0)
-            ok = soularr.enqueue_plan(plan, grab_list, failed_grab)
-            return ("queued" if ok else "download_fail"), album
-        except Exception:
-            logger.exception(
-                f"Worker crashed admitting {album['artistName']} - {album['title']}"
-            )
-            return "failed_grab", album
-        finally:
-            # search_cache[album_id] is only needed during match; drop it so a long
-            # windowed/daemon stream doesn't accumulate every album's results.
-            soularr.search_cache.pop(album["id"], None)
+        return soularr._admit_one(album, grab_list, failed_grab, admit_retries_by_id)
 
     workers = max(1, soularr.search_workers)
     if workers <= 1 or len(batch) <= 1:
@@ -953,23 +1000,9 @@ def _refill(batch, grab_list, failed_grab, failed_search, no_match_ids, admit_re
 
     queued = 0
     for outcome, album in outcomes:
-        if outcome == "queued":
-            queued += 1
-        elif outcome == "failed_search":
-            failed_search.append(album)
-        elif outcome == "no_match":
-            # _match_album already accounted it (denylist/Seekr); record it like the
-            # batch path (failed_grab) and as a no_match so it isn't treated as a
-            # per-peer download failure.
-            failed_grab.append(album)
-            no_match_ids.add(album["id"])
-        elif outcome == "download_fail":
-            # enqueue_plan already appended to failed_grab and accounted it.
-            no_match_ids.add(album["id"])
-        else:  # failed_grab (worker crash)
-            failed_grab.append(album)
-            no_match_ids.add(album["id"])
-            soularr.account_failed_album(album)
+        queued += soularr._record_admit_outcome(
+            outcome, album, failed_grab, failed_search, no_match_ids
+        )
     return queued
 
 

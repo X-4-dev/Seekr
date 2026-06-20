@@ -158,8 +158,8 @@ def _safe_set(fn):
     Best-effort snapshot of a container another thread may be mutating. Building a
     set from it iterates at the C level, and CPython raises RuntimeError if the
     size changes mid-iteration; retry briefly (the window is microseconds). Used by
-    the refresher to read grab_list keys / no_match_ids / failed_grab, which the
-    main poll thread mutates — a safe read side until Phase 4.4 adds grab_list_lock.
+    the refresher to read no_match_ids / failed_grab, which the main driver thread
+    mutates and which (unlike grab_list since Phase 4.4) have no dedicated lock.
     """
     for _ in range(1000):
         try:
@@ -185,7 +185,12 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     """
     wanted = soularr.collect_wanted_records()
     wanted_ids = {album["id"] for album in wanted}
-    in_flight_ids = _safe_set(lambda: set(grab_list))
+    # Phase 4.4: grab_list now has a real lock, so snapshot its keys under it instead
+    # of the _safe_set retry stopgap. no_match_ids / failed_grab still have no lock
+    # (mutated only on the single driver thread via _record_admit_outcome), so the
+    # best-effort _safe_set read is retained for them.
+    with soularr.grab_list_lock:
+        in_flight_ids = set(grab_list)
     accounted = _safe_set(lambda: set(no_match_ids)) | _safe_set(
         lambda: {album["id"] for album in list(failed_grab)}
     )

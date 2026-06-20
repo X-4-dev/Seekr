@@ -3,6 +3,7 @@ On-disk persistence: search denylist, rejected users, per-user rejection
 timestamps, the peer folder cache, and the grab list.
 """
 import os
+import copy
 import json
 import logging
 from datetime import datetime
@@ -458,6 +459,31 @@ def save_grab_list(file_path, grab_list):
         _atomic_write(file_path, lambda f: json.dump(grab_list, f, indent=2))
     except OSError as ex:
         logger.error(f"Error saving grab list: {ex}")
+
+
+def save_grab_list_locked(file_path, grab_list, lock=None):
+    """
+    Thread-safe grab_list save for the windowed/pooled path (Phase 4.4).
+
+    A background admit worker inserting into grab_list mid-``json.dump`` corrupts
+    the file (and ``json.dump`` iterating the dict while it grows raises
+    "dictionary changed size during iteration"). To serialize safely without
+    holding a lock across the disk write, take ``lock`` only long enough to make a
+    deep copy of grab_list (the values are nested dicts the poll mutates in place,
+    so a shallow copy is not enough), then write the snapshot outside the lock.
+    The admit insert (enqueue_plan) takes the same lock, so it is excluded for the
+    duration of the snapshot and never lands mid-copy.
+
+    lock defaults to soularr.grab_list_lock. In the inline (enqueue_workers == 1)
+    path the lock is uncontended, so this behaves exactly like save_grab_list.
+    """
+    if lock is None:
+        lock = soularr.grab_list_lock
+    with lock:
+        snapshot = copy.deepcopy(grab_list)
+    # Resolve through the package namespace so tests patching soularr.save_grab_list
+    # still intercept the windowed/pooled path's writes.
+    soularr.save_grab_list(file_path, snapshot)
 
 
 def load_grab_list(file_path):

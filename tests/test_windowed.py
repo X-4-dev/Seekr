@@ -1,6 +1,9 @@
 """Tests for the Phase 1 demand-driven download window: _release_album_load,
 the not-started grace, the windowed monitor driver, and the cli dispatch."""
+import threading
 from collections import deque
+
+import pytest
 
 
 # --------------------------------------------------------------------------- #
@@ -345,6 +348,218 @@ class TestMonitorDownloadsWindowed:
             {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}, shutdown_event=ev
         )
         assert refilled == []  # admission skipped while shutting down
+
+
+# --------------------------------------------------------------------------- #
+# _record_admit_outcome (Phase 4.4 shared accounting helper)
+# --------------------------------------------------------------------------- #
+class TestRecordAdmitOutcome:
+    def test_queued_returns_one_no_side_effects(self, s):
+        fg, fs, nm = [], [], set()
+        assert s._record_admit_outcome("queued", {"id": 1}, fg, fs, nm) == 1
+        assert fg == [] and fs == [] and nm == set()
+
+    def test_failed_search_recorded(self, s):
+        fg, fs, nm = [], [], set()
+        a = {"id": 1}
+        assert s._record_admit_outcome("failed_search", a, fg, fs, nm) == 0
+        assert fs == [a] and fg == [] and nm == set()
+
+    def test_no_match_records_failed_grab_and_no_match_id(self, s):
+        fg, fs, nm = [], [], set()
+        a = {"id": 7}
+        assert s._record_admit_outcome("no_match", a, fg, fs, nm) == 0
+        assert fg == [a] and nm == {7} and fs == []
+
+    def test_download_fail_only_marks_no_match_id(self, s):
+        # enqueue_plan already appended to failed_grab and accounted it.
+        fg, fs, nm = [], [], set()
+        assert s._record_admit_outcome("download_fail", {"id": 7}, fg, fs, nm) == 0
+        assert fg == [] and nm == {7}
+
+    def test_worker_crash_records_and_accounts(self, s, monkeypatch):
+        accounted = []
+        monkeypatch.setattr(s, "account_failed_album", lambda a: accounted.append(a["id"]))
+        fg, fs, nm = [], [], set()
+        a = {"id": 3}
+        assert s._record_admit_outcome("failed_grab", a, fg, fs, nm) == 0
+        assert fg == [a] and nm == {3} and accounted == [3]
+
+
+# --------------------------------------------------------------------------- #
+# save_grab_list_locked (Phase 4.4 snapshot-under-lock serialization)
+# --------------------------------------------------------------------------- #
+class TestSaveGrabListLocked:
+    def test_writes_an_independent_deepcopy(self, s, monkeypatch):
+        captured = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: captured.update(path=p, snap=g))
+        grab = {1: {"files": [{"id": "a"}], "title": "T"}}
+        s.save_grab_list_locked("/tmp/g.json", grab)
+        assert captured["path"] == "/tmp/g.json"
+        # Equal by value...
+        assert captured["snap"] == grab
+        # ...but a deep copy: mutating the original's nested dict must not change it.
+        grab[1]["files"][0]["id"] = "CHANGED"
+        assert captured["snap"][1]["files"][0]["id"] == "a"
+
+
+# --------------------------------------------------------------------------- #
+# Pooled enqueue (Phase 4.4): enqueue_workers > 1 runs admission on a background
+# pool that overlaps polling, bounded by the ceiling via pending_enqueues.
+# --------------------------------------------------------------------------- #
+class TestPooledEnqueue:
+    def _albums(self, n):
+        return [{"id": i, "title": f"T{i}", "artistName": "A",
+                 "media": [{"mediumNumber": 1, "tracks": []}]} for i in range(n)]
+
+    def test_workers_one_uses_inline_refill(self, s, monkeypatch):
+        # enqueue_workers == 1 => no pool; the inline _refill path runs.
+        s.max_active_albums = 2
+        s.enqueue_workers = 1
+        albums = self._albums(3)
+        refill_calls = {"n": 0}
+
+        def fake_refill(batch, grab_list, fg, fs, nm, retries):
+            refill_calls["n"] += 1
+            for a in batch:
+                grab_list[a["id"]] = {"files": []}
+            return len(batch)
+
+        def fake_poll(grab_list, fg, it, lock):
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        # _admit_one must NOT be used on the inline path.
+        monkeypatch.setattr(s, "_admit_one", lambda *a, **k: pytest.fail("inline path must not call _admit_one"))
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        admitted = s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert refill_calls["n"] >= 1
+        assert admitted == 3
+
+    def test_pooled_streams_every_album_and_accounts(self, s, monkeypatch):
+        # enqueue_workers > 1 => the pool drives admission via _admit_one; every
+        # album is streamed through and accounting (queued vs miss) is preserved.
+        s.max_admitted_albums = 3
+        s.max_transferring_albums = 3
+        s.enqueue_workers = 3
+        albums = self._albums(6)
+
+        def fake_admit_one(album, grab_list, failed_grab, retries):
+            aid = album["id"]
+            # ids 4,5 are misses; the rest are queued (insert under the lock, like
+            # the real enqueue_plan).
+            if aid >= 4:
+                return "no_match", album
+            with s.grab_list_lock:
+                grab_list[aid] = {"files": []}
+            return "queued", album
+
+        def fake_poll(grab_list, fg, it, lock):
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        monkeypatch.setattr(s, "_admit_one", fake_admit_one)
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: pytest.fail("pooled path must not call _refill"))
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        failed_grab, failed_search, no_match_ids = [], [], set()
+        admitted = s.monitor_downloads_windowed(
+            {}, deque(albums), failed_grab, failed_search, no_match_ids,
+            {a["id"]: a for a in albums},
+        )
+        assert admitted == 4                       # ids 0-3 queued
+        assert no_match_ids == {4, 5}              # ids 4,5 accounted as misses
+        assert {a["id"] for a in failed_grab} == {4, 5}
+
+    def test_pooled_window_never_exceeds_ceiling(self, s, monkeypatch):
+        # The ceiling counts in-flight admits (pending_enqueues), so the number of
+        # albums simultaneously admitted-or-being-admitted never exceeds it.
+        s.max_admitted_albums = 2
+        s.max_transferring_albums = 2
+        s.enqueue_workers = 4          # more workers than the ceiling
+        albums = self._albums(8)
+        peak = {"v": 0}
+        peak_lock = threading.Lock()
+        inflight = {"v": 0}
+
+        def fake_admit_one(album, grab_list, failed_grab, retries):
+            with peak_lock:
+                inflight["v"] += 1
+                peak["v"] = max(peak["v"], inflight["v"])
+            try:
+                with s.grab_list_lock:
+                    grab_list[album["id"]] = {"files": []}
+                return "queued", album
+            finally:
+                with peak_lock:
+                    inflight["v"] -= 1
+
+        def fake_poll(grab_list, fg, it, lock):
+            # Count admitted (in grab_list) toward the peak too.
+            with peak_lock:
+                peak["v"] = max(peak["v"], inflight["v"] + len(grab_list))
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        monkeypatch.setattr(s, "_admit_one", fake_admit_one)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        admitted = s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums},
+        )
+        assert admitted == 8
+        assert peak["v"] <= 2          # ceiling honoured counting in-flight admits
+
+    def test_pooled_admit_overlaps_polling(self, s, monkeypatch):
+        # A slow admit (blocked) does not stall the poll loop: the poll keeps cycling
+        # while the admit is in flight, proving admission runs off the poll thread.
+        s.max_admitted_albums = 2
+        s.max_transferring_albums = 2
+        s.enqueue_workers = 2
+        albums = self._albums(1)
+        admit_started = threading.Event()
+        release = threading.Event()
+        polls_during_admit = {"n": 0}
+
+        def fake_admit_one(album, grab_list, failed_grab, retries):
+            admit_started.set()
+            release.wait(timeout=10)
+            with s.grab_list_lock:
+                grab_list[album["id"]] = {"files": []}
+            return "queued", album
+
+        def fake_poll(grab_list, fg, it, lock):
+            if admit_started.is_set() and not release.is_set():
+                polls_during_admit["n"] += 1
+                if polls_during_admit["n"] >= 3:
+                    release.set()   # let the admit finish after a few polls
+            if grab_list:
+                del grab_list[next(iter(grab_list))]
+            return (bool(grab_list), set(), {})
+
+        monkeypatch.setattr(s, "_admit_one", fake_admit_one)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        admitted = s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums},
+        )
+        assert admitted == 1
+        assert polls_during_admit["n"] >= 1   # poll cycled while the admit was blocked
 
 
 # --------------------------------------------------------------------------- #

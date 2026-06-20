@@ -212,6 +212,12 @@ def load_settings(cfg):
     # max_admitted_albums x avg album size is slskd's peak concurrent load.
     soularr.max_transferring_albums = max(0, cfg.getint("Download Settings", "max_transferring_albums", fallback=0))
     soularr.max_admitted_albums = max(0, cfg.getint("Download Settings", "max_admitted_albums", fallback=0))
+    # Phase 4.4: background admit-pool size for the windowed driver. 1 (default) =
+    # the inline Phase 1 behaviour (no pool; _refill runs synchronously). >1 runs
+    # the slow search→match→enqueue admit on a persistent ThreadPoolExecutor of this
+    # size so admission overlaps the poll instead of stalling it. Clamped to >= 1 so
+    # a bad value can't disable admission entirely.
+    soularr.enqueue_workers = max(1, cfg.getint("Download Settings", "enqueue_workers", fallback=1))
     soularr.remove_wanted_on_failure = cfg.getboolean("Search Settings", "remove_wanted_on_failure", fallback=True)
     soularr.enable_search_denylist = cfg.getboolean("Search Settings", "enable_search_denylist", fallback=False)
     soularr.max_search_failures = cfg.getint("Search Settings", "max_search_failures", fallback=3)

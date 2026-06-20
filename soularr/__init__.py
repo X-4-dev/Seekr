@@ -75,6 +75,15 @@ max_transferring_albums = None
 # cap. 0 = unset. When > 0 it (with max_transferring_albums) supersedes
 # max_active_albums for the windowed driver; see monitor._resolve_window.
 max_admitted_albums = None
+# === Phase 4.4: pooled enqueue ===
+# Number of background admit workers for the windowed driver. 1 (default) = the
+# Phase 1 inline behaviour (no pool; _refill runs synchronously inside the
+# driver). >1 spins up a ThreadPoolExecutor of this size so the slow
+# search→match→enqueue admit runs ACROSS poll cycles instead of blocking the 5s
+# poll cadence. Background admit workers mutate grab_list concurrently with the
+# poll, so every grab_list iterate/serialize and the enqueue insert are guarded
+# by grab_list_lock.
+enqueue_workers = None
 remove_wanted_on_failure = None
 enable_search_denylist = None
 max_search_failures = None
@@ -215,6 +224,14 @@ download_blocklist = {}
 # held only around in-memory dict ops, never around slskd network calls.
 folder_cache_lock = threading.Lock()
 enqueue_lock = threading.Lock()
+# Phase 4.4: guards every read/iterate/serialize of the windowed grab_list and the
+# admit-worker insert (enqueue_plan) so a background admit pool (enqueue_workers > 1)
+# can mutate grab_list concurrently with _poll_cycle without corrupting the dict or
+# the grab_list.json serialization. Held ONLY around in-memory dict ops and the
+# deep-copy snapshot taken for serialization — NEVER around a slskd network call or
+# the on-disk write itself (see save_grab_list_locked). user_load stays under
+# enqueue_lock; this lock is independent of it.
+grab_list_lock = threading.Lock()
 # Guards the immediate search-failure handling (denylist read/increment/save,
 # failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
@@ -275,6 +292,8 @@ from soularr.search import (  # noqa: E402,F401
     _search_and_queue_per_artist,
     _match_album,
     _refill,
+    _admit_one,
+    _record_admit_outcome,
 )
 from soularr.monitor import (  # noqa: E402,F401
     _poll_cycle,

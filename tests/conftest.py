@@ -9,6 +9,7 @@ ever touches a real slskd/Seekr instance or actually waits.
 """
 import sys
 import os
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -46,6 +47,9 @@ _DEFAULT_GLOBALS = {
     # Phase 1 max_active_albums mapping) so the existing suite is unaffected.
     "max_transferring_albums": 0,
     "max_admitted_albums": 0,
+    # Phase 4.4 pooled enqueue. Default 1 = inline (no pool), so the existing
+    # windowed suite exercises the synchronous _refill path byte-for-byte.
+    "enqueue_workers": 1,
     "remove_wanted_on_failure": True,
     "enable_search_denylist": False,
     "max_search_failures": 3,
@@ -116,6 +120,9 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "user_rejections", {})
     monkeypatch.setattr(soularr, "download_blocklist", {})
     monkeypatch.setattr(soularr, "_last_search_time", 0.0)
+    # Phase 4.4: a fresh grab_list_lock per test so a pooled-enqueue test that holds
+    # it can never leak a held lock (or a deadlock) into a later test.
+    monkeypatch.setattr(soularr, "grab_list_lock", threading.Lock())
     # Phase 4.3 live status payload — fresh per test so accumulated fields can't leak.
     monkeypatch.setattr(soularr, "_status", {})
 

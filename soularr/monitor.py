@@ -6,6 +6,7 @@ import time
 import threading
 import logging
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, CancelledError
 
 import soularr
 
@@ -180,8 +181,12 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         })
         soularr.stats_record_grab(grab_list[album_id], "download_failed", album_id=album_id)
         soularr._release_album_load(grab_list[album_id])
+        # Phase 4.4: del + serialize while a background admit pool may be inserting
+        # into grab_list. The del is an atomic single-key op (safe vs. a concurrent
+        # insert of a different key under the GIL); save_grab_list_locked deep-copies
+        # under grab_list_lock so the serialization never races an insert.
         del grab_list[album_id]
-        soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
 
     def handle_failed_file(file, problems):
         """
@@ -332,7 +337,19 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     # Classified state per album (cleanly-read albums only) so the windowed grace
     # handler can act on not_started without re-classifying.
     state_by_id = {}
-    for album_id in list(grab_list.keys()):
+    # Phase 4.4: snapshot the keys under grab_list_lock so a background admit worker
+    # inserting a new entry can't raise "dictionary changed size during iteration"
+    # here. We then iterate the snapshot lock-free — the slow per-album work (status
+    # reads, requeues, the import launch) must NOT hold the lock. Admit workers only
+    # INSERT new keys (never touch existing entries), so reading grab_list[album_id]
+    # below is safe against them; the lock is needed only for the iteration/serialize.
+    with soularr.grab_list_lock:
+        album_ids = list(grab_list.keys())
+    for album_id in album_ids:
+        # An admitted album never disappears mid-cycle except by this thread, but
+        # guard defensively so a future concurrent remover can't trip an access.
+        if album_id not in grab_list:
+            continue
         if not soularr.slskd_download_status(grab_list[album_id]["files"]):
             # Couldn't read every file's status. Either the transfers vanished from
             # slskd (404 — fail the album after a grace period) or it's a transient
@@ -385,7 +402,7 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
                 soularr._release_album_load(album_data)
                 del grab_list[album_id]
-                soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 t = threading.Thread(
                     target=threaded_import,
                     args=(album_data,),
@@ -510,7 +527,14 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
     (account_failed_album, added to no_match_ids): nothing ever transferred, so
     there is no peer to block — the per-peer download path can't account for it.
     """
-    for album_id in list(grab_list.keys()):
+    # Phase 4.4: snapshot keys under grab_list_lock (a background admit worker may be
+    # inserting concurrently); the reclaim work below mutates only existing entries
+    # and deletes by key, which is safe against concurrent inserts of other keys.
+    with soularr.grab_list_lock:
+        album_ids = list(grab_list.keys())
+    for album_id in album_ids:
+        if album_id not in grab_list:
+            continue
         entry = grab_list[album_id]
         if state_by_id.get(album_id) != "not_started":
             # Started, stalled, completed, or unreadable this cycle — reset so the
@@ -631,7 +655,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # existing Backlog — shared with the refresher in continuous mode — is reused).
     backlog = (backlog_pending if isinstance(backlog_pending, soularr.Backlog)
                else soularr.Backlog(backlog_pending))
-    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+    soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
     # Maps album_id -> retry count for albums reclaimed by the not-started grace and
@@ -639,6 +663,58 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     admit_retries_by_id = {}
     admitted_count = 0
     poll_count = 0
+    # Phase 4.4: optional background admit pool. enqueue_workers == 1 keeps the
+    # literal Phase 1 inline path (no pool; _refill runs synchronously below). >1
+    # submits one admit task per album to a persistent ThreadPoolExecutor so the slow
+    # search→match→enqueue overlaps polling instead of stalling the 5s cadence.
+    # pending_enqueues counts admit tasks in flight — an album popped for admission but
+    # not yet inserted into grab_list nor accounted — so the ceiling check counts them
+    # and the window never over-admits while background enqueues are outstanding.
+    pooled = bool(soularr.enqueue_workers and soularr.enqueue_workers > 1)
+    admit_pool = ThreadPoolExecutor(max_workers=soularr.enqueue_workers) if pooled else None
+    admit_futures = []
+    pending_enqueues = [0]  # mutated only under grab_list_lock
+
+    def _admit_task(album):
+        try:
+            return soularr._admit_one(album, grab_list, failed_grab, admit_retries_by_id)
+        finally:
+            with soularr.grab_list_lock:
+                pending_enqueues[0] -= 1
+
+    def _drain_admit_futures(block=False):
+        # Apply accounting for finished admit tasks on THIS (driver) thread so the
+        # outcome→list mapping stays single-threaded (Invariant C). For each resolved
+        # future record its outcome and release its backlog checkout (the id is by now
+        # in grab_list or no_match_ids/failed_grab, so the refresher's other exclusion
+        # sources cover it). block=True waits for every outstanding task (shutdown/exit).
+        nonlocal admitted_count
+        if not admit_futures:
+            return
+        remaining = []
+        newly_admitted = False
+        for fut in admit_futures:
+            if not block and not fut.done():
+                remaining.append(fut)
+                continue
+            try:
+                outcome, album = fut.result()
+            except CancelledError:
+                # Cancelled at shutdown before it ran: the album was popped but never
+                # admitted, so it stays wanted in Seekr and is re-searched next start.
+                # Nothing to account or release — we're exiting.
+                continue
+            gained = soularr._record_admit_outcome(
+                outcome, album, failed_grab, failed_search, no_match_ids
+            )
+            admitted_count += gained
+            newly_admitted = newly_admitted or bool(gained)
+            backlog.release([album["id"]])
+        admit_futures[:] = remaining
+        if newly_admitted:
+            # Persist newly-admitted transfers so a crash before the next poll can't
+            # leave enqueued downloads untracked in grab_list.json.
+            soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
     # Phase 4.1: split the window into a transferring target + an admit ceiling.
     # A lone max_active_albums maps to ceiling == target, reproducing Phase 1.
     window = soularr._resolve_window()
@@ -651,18 +727,29 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     try:
         while True:
             shutting_down = event.is_set()
+            # Account for any pooled admit tasks that finished since last cycle before
+            # computing free slots, so a completed miss frees its window slot promptly.
+            _drain_admit_futures()
             # --- TOP-UP (just-in-time, fresh) ---
             if not shutting_down:
+                # Admitted = albums already in grab_list PLUS admit tasks in flight
+                # (popped, not yet inserted/accounted), read atomically under the lock
+                # so the ceiling never over-admits while background enqueues run.
+                with soularr.grab_list_lock:
+                    admitted = len(grab_list) + pending_enqueues[0]
                 # Admit up to the ceiling, but only while fewer than `target` albums
                 # are actively transferring — so a window full of slow, queued-but-
                 # idle albums doesn't waste the ceiling on stalled slots.
-                ceiling_room = max(0, ceiling - len(grab_list))
+                ceiling_room = max(0, ceiling - admitted)
                 free = ceiling_room if transferring < target else 0
                 if free > 0:
                     # popleft_batch pops up to `free` atomically, so a concurrent
                     # refresher remove can't race a separate len()/popleft().
                     batch = backlog.popleft_batch(free)
-                    if batch:
+                    if batch and admit_pool is None:
+                        # Inline (enqueue_workers == 1): the literal Phase 1 path —
+                        # _refill runs synchronously and the driver blocks on the whole
+                        # batch's enqueues before the next poll.
                         try:
                             admitted_count += soularr._refill(
                                 batch, grab_list, failed_grab, failed_search,
@@ -677,7 +764,17 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                             backlog.release(album["id"] for album in batch)
                         # Persist after admitting so a crash before the next poll
                         # doesn't leave enqueued transfers untracked in grab_list.json.
-                        soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+                    elif batch:
+                        # Pooled (enqueue_workers > 1): submit one admit task per album
+                        # and continue straight to the poll. pending_enqueues is bumped
+                        # under the lock BEFORE submit so the ceiling read above can
+                        # never observe the album as neither pending nor admitted. The
+                        # task accounts + releases via _drain_admit_futures next cycle.
+                        for album in batch:
+                            with soularr.grab_list_lock:
+                                pending_enqueues[0] += 1
+                            admit_futures.append(admit_pool.submit(_admit_task, album))
             # --- POLL ---
             _any_downloading, _read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
@@ -715,7 +812,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # this, reconcile on the next start indexes live transfers by a stale
                 # file id and can drop/re-download an album that was actually fine.
                 logger.info("Shutdown requested — windowed monitor stopping admission.")
-                soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 # Phase 4.3: the bounded import drain runs in the finally below;
                 # surface "draining" (with the residual counts) while it does.
                 soularr.update_status(
@@ -726,13 +823,25 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # Exit when fully drained — unless in continuous mode, where the
             # refresher may still top the backlog up, so we keep polling until
             # shutdown (idle cycles are cheap: a poll over an empty grab_list).
-            if not continuous and not backlog and not grab_list:
+            # admit_futures must be empty too (pooled path): an album mid-admission is
+            # in neither backlog nor grab_list yet, so exiting on those alone would
+            # abandon an in-flight admit.
+            if not continuous and not backlog and not grab_list and not admit_futures:
                 break
             poll_count += 1
             if poll_count % 60 == 0:
                 soularr.trim_memory()
             time.sleep(5)
     finally:
+        # Phase 4.4: stop the admit pool and account for any in-flight admits before
+        # joining imports. On graceful shutdown cancel admit tasks that haven't started
+        # (bounding the wait to the running ones, each capped by slskd_do_enqueue's own
+        # ~30s deadline); on a normal drain let every admit finish so no enqueued
+        # transfer is lost. Then record their outcomes (block) so grab_list.json
+        # reflects every admitted album.
+        if admit_pool is not None:
+            admit_pool.shutdown(wait=True, cancel_futures=event.is_set())
+            _drain_admit_futures(block=True)
         # On graceful shutdown, bound the import join so a wedged import can't pin
         # the process past shutdown_drain_seconds — daemon threads finish in the
         # background and their albums resume via reconcile next start.
