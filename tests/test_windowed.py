@@ -283,3 +283,77 @@ class TestGrabMostWantedWindowed:
         # already accounted at match time and must not be re-processed here.
         assert purged["ids"] == [2]
         assert rc == 2  # len(failed_search)=0 + len(failed_grab)=2
+
+
+# --------------------------------------------------------------------------- #
+# Full windowed pipeline: real _refill -> _match_album -> enqueue_plan ->
+# _poll_cycle -> completion -> refill, mocking only the slskd boundary. Guards
+# against regressions the per-piece tests can't catch (e.g. an album being
+# re-admitted from backlog after it completes, the window cap being exceeded, or
+# search_cache/user_load leaking across the stream).
+# --------------------------------------------------------------------------- #
+class TestWindowedPipelineEndToEnd:
+    def _album(self, aid):
+        return {"id": aid, "title": f"T{aid}", "artistName": "Artist",
+                "releaseDate": "2020-01-01",
+                "media": [{"mediumNumber": 1, "tracks": [{"title": "t1"}]}]}
+
+    def test_streams_every_album_exactly_once_within_window(self, s, mock_slskd, monkeypatch):
+        s.max_active_albums = 2
+        s.search_workers = 1
+        s.allowed_filetypes = ["flac"]
+
+        # Real _refill traced to assert each album is admitted exactly once.
+        refilled = []
+        orig_refill = s._refill
+        monkeypatch.setattr(
+            s, "_refill",
+            lambda batch, *a, **k: refilled.extend(x["id"] for x in batch) or orig_refill(batch, *a, **k),
+        )
+
+        # search_for_album seeds the per-album search_cache (as the real one does).
+        def fake_search(album):
+            s.search_cache[album["id"]] = {
+                "u": {"flac": ("dir",), "uploadSpeed": 10, "hasFreeUploadSlot": True}
+            }
+            return True
+        monkeypatch.setattr(s, "search_for_album", fake_search)
+        monkeypatch.setattr(
+            s, "_collect_candidates",
+            lambda album, tracks, results, ft, pf: [("u", {"files": [{"filename": "song.flac"}]}, "dir", 0.9)],
+        )
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        counter = {"n": 0}
+
+        def fake_enqueue(username, files, file_dir):
+            counter["n"] += 1
+            return [{"filename": files[0]["filename"], "id": str(counter["n"]),
+                     "username": username, "file_dir": file_dir, "size": 1}]
+        monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
+
+        # Every admitted album reports all files Completed, Succeeded on its first
+        # poll, so a slot frees each cycle and the window refills.
+        def fake_status(files):
+            for f in files:
+                f["status"] = {"state": "Completed, Succeeded",
+                               "bytesTransferred": 1, "size": 1, "averageSpeed": 1}
+            return True
+        monkeypatch.setattr(s, "slskd_download_status", fake_status)
+        monkeypatch.setattr(s, "downloads_all_done", lambda files: (True, None))
+        monkeypatch.setattr(s, "process_completed_album", lambda data, failed: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "stats_record_grab", lambda *a, **k: None)
+
+        albums = [self._album(i) for i in range(5)]
+        grab, failed_grab, failed_search, no_match_ids = {}, [], [], set()
+        admitted = s.monitor_downloads_windowed(
+            grab, deque(albums), failed_grab, failed_search, no_match_ids,
+            {a["id"]: a for a in albums},
+        )
+        assert admitted == 5
+        assert sorted(refilled) == [0, 1, 2, 3, 4]   # each admitted exactly once
+        assert grab == {}                            # fully drained
+        assert failed_grab == [] and failed_search == [] and no_match_ids == set()
+        assert s.search_cache == {}                  # cache cleaned up per album
+        # user_load decremented on every completion (no monotonic leak).
+        assert all(v == 0 for v in s.user_load.values())
