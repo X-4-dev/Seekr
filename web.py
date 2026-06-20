@@ -626,6 +626,7 @@ def add_artist(
     name: str = Form(...),
     thumb: str = Form(""),
     monitor_mode: str = Form("all"),
+    add_wanted: bool = Form(False),
     csrf: str = Form(""),
 ):
     """Start adding a Discogs-anchored artist in the background and return
@@ -646,6 +647,9 @@ def add_artist(
     # control, so pin it to the default rather than trust a posted value.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
+    # Marking the discography Wanted is a member capability; ignore a posted
+    # flag from a role that can't want (the downloader form never shows it).
+    add_wanted = add_wanted and _is_member(request)
 
     if not _add_lock.acquire(blocking=False):
         # An add is already running; show its status and keep polling.
@@ -667,6 +671,21 @@ def add_artist(
                 discogs_id=discogs_id,
                 monitor_mode=monitor_mode,
             )
+            # Drop the discography straight onto the Wanted list when asked —
+            # both for a fresh add ("ok") and for a re-submit of an artist
+            # that's already known ("exists"), so re-adding is the natural way
+            # to (re-)want someone. A fresh add just synced tracks, but an
+            # existing artist may never have had them fetched; mirror
+            # mark_all_wanted and fill them first so the Wanted view has them.
+            artist_id = result.get("artist_id")
+            if add_wanted and result.get("status") in ("ok", "exists") and artist_id:
+                if db.artist_needs_track_sync(artist_id):
+                    try:
+                        fetch_tracks_only_for_artist(sources, db, artist_id)
+                    except Exception:
+                        log.exception("track fetch failed for %s", name)
+                db.set_wanted_for_artist(artist_id, True)
+                result = {**result, "wanted": True}
             _add_state = {"name": name, "result": result, "error": None}
         except Exception:
             log.exception("add + initial sync failed for %s", name)

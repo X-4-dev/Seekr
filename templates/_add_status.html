@@ -10,11 +10,11 @@
       Safe to navigate away — the result will be waiting here.</p>
   {% elif result %}
     {% if result.status == 'exists' %}
-    <p class="add-result">{{ add_name }} is already in your library.
+    <p class="add-result">{{ add_name }} is already in your library{% if result.wanted %} — added to Wanted{% endif %}.
       <a href="/ui/artists/{{ result.artist_id }}">View artist →</a></p>
     {% else %}
     <p class="add-result"><span class="badge owned">Added</span>
-      {{ add_name }} — {{ result.albums_synced }} release{{ '' if result.albums_synced == 1 else 's' }} synced.
+      {{ add_name }} — {{ result.albums_synced }} release{{ '' if result.albums_synced == 1 else 's' }} synced{% if result.wanted %}, added to Wanted{% endif %}.
       <a href="/ui/artists/{{ result.artist_id }}">View artist →</a></p>
     {% endif %}
   {% endif %}

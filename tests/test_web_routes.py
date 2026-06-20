@@ -943,6 +943,35 @@ class AddArtistRouteTest(_RouteFixture):
         artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
         self.assertEqual(artist["monitor_mode"], "none")
 
+    # sync_artist normally fills the discography; this stand-in drops a single
+    # monitored, unowned release in so set_wanted_for_artist has something to
+    # flip, and returns a report shaped like the real one.
+    @staticmethod
+    def _fake_sync(sources, db, artist_id):
+        db.upsert_albums(artist_id, [{
+            "title": "Rec", "year": 2020, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        return SimpleNamespace(albums_synced=1, tracks_fetched=0)
+
+    def test_add_to_wanted_marks_discography(self):
+        with self._no_csrf(), patch("sync.sync_artist", side_effect=self._fake_sync):
+            self._post(add_wanted="1")
+        artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        wanted = self.db.get_wanted_artists()
+        self.assertTrue(any(w["id"] == artist["id"] for w in wanted))
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("added to Wanted", r.text)
+
+    def test_add_without_wanted_leaves_unwanted(self):
+        with self._no_csrf(), patch("sync.sync_artist", side_effect=self._fake_sync):
+            self._post()  # checkbox unchecked -> field absent
+        artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        wanted = self.db.get_wanted_artists()
+        self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
+
     def test_add_existing_links_to_record(self):
         aid = self._artist("Existing", discogs_id=5)
         with self._no_csrf(), patch("sync.sync_artist") as syn:
@@ -951,6 +980,28 @@ class AddArtistRouteTest(_RouteFixture):
         r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
         self.assertIn("already in your library", r.text)
         self.assertIn(f"/ui/artists/{aid}", r.text)
+
+    def test_readd_existing_with_wanted_remarks(self):
+        # Re-adding a known artist with the box ticked is the way to (re-)want
+        # them: no re-sync runs, but the discography lands on Wanted. The
+        # existing album has no tracks yet, so the track-fetch hook fires.
+        aid = self._artist("Existing", discogs_id=5)
+        self.db.upsert_albums(aid, [{
+            "title": "Rec", "year": 2020, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        with self._no_csrf(), patch("sync.sync_artist") as syn, \
+                patch.object(web, "fetch_tracks_only_for_artist") as fetch:
+            self._post(name="Existing", add_wanted="1")
+        syn.assert_not_called()  # already known -> no re-sync
+        fetch.assert_called_once()  # untracked album -> tracks fetched first
+        wanted = self.db.get_wanted_artists()
+        self.assertTrue(any(w["id"] == aid for w in wanted))
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("already in your library", r.text)
+        self.assertIn("added to Wanted", r.text)
 
     def test_poll_mid_run_returns_204(self):
         self.assertTrue(web._add_lock.acquire(blocking=False))

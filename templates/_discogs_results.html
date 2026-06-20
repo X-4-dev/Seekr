@@ -14,7 +14,7 @@
     {# The add runs in the background; the form swaps in the status panel
        above the results and rides the page's monitor-mode select along. #}
     <form hx-post="/ui/add" hx-target="#add-status" hx-swap="outerHTML"
-          hx-include="#add-monitor-mode">
+          hx-include="#add-monitor-mode, #add-wanted">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="discogs_id" value="{{ r.discogs_id }}">
       <input type="hidden" name="name" value="{{ r.name }}">

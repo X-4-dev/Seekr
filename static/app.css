@@ -550,6 +550,24 @@ select { cursor: pointer; }
   text-transform: uppercase;
   color: var(--muted);
 }
+/* The "Add to Wanted" checkbox rides the same flex-end row as the search box
+   and monitor picker; lay it out inline with a readable, normal-cased label
+   (mirrors .lastfm-form .field-check). */
+.add-controls .add-wanted {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.4rem 0 1rem;
+  padding-bottom: 0.6rem;
+  cursor: pointer;
+}
+.add-controls .add-wanted input { width: auto; margin: 0; }
+.add-controls .add-wanted span {
+  font-size: 0.95rem;
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--fg);
+}
 /* Transient add-status contents get breathing room without reserving
    height while the panel is empty (same approach as #artist-sync-status). */
 #add-status > * { margin: 0.2rem 0 1rem; }
