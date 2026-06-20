@@ -1890,6 +1890,27 @@ async def remove_wanted(request: Request):
     return _wanted_fragment(request, db)
 
 
+@router.post("/ui/wanted/reorder", include_in_schema=False)
+async def reorder_wanted(request: Request):
+    """Persist a manual Wanted-queue order. The page posts the full top-to-bottom
+    list of artist ids (`artist_ids`) after a drag; we re-rank the whole visible
+    set. Drag-and-drop already moved the DOM, and membership/counts are unchanged,
+    so there's nothing to re-render — return 204."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    # Same generous field cap as remove_wanted: one artist_ids field per wanted
+    # artist, bounded by the user's own list.
+    form = await request.form(max_fields=1_000_000)
+    ids = []
+    for raw in form.getlist("artist_ids"):
+        try:
+            ids.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    request.app.state.db.reorder_wanted_artists(ids)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 # ---------------------------------------------------------------------------
 # Full sync
 # ---------------------------------------------------------------------------

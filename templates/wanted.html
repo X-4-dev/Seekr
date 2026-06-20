@@ -6,6 +6,57 @@
 <div id="wanted-wrap">
   {% include "_wanted_list.html" %}
 </div>
+<script src="{{ static_url('sortable.min.js') }}"></script>
+<script>
+  // Drag-to-reorder the Wanted queue. The default order is by date added; once
+  // the user drags an artist group, the full visible order is posted to
+  // /ui/wanted/reorder and persisted as each artist's manual priority.
+  (function () {
+    function csrfToken() {
+      var raw = document.body.getAttribute("hx-headers");
+      if (!raw) return null;
+      try { return JSON.parse(raw)["X-CSRF-Token"] || null; }
+      catch (e) { return null; }
+    }
+
+    function persistOrder(container) {
+      var body = new URLSearchParams();
+      container.querySelectorAll("[data-artist-id]").forEach(function (el) {
+        body.append("artist_ids", el.getAttribute("data-artist-id"));
+      });
+      var headers = { "Content-Type": "application/x-www-form-urlencoded" };
+      var token = csrfToken();
+      if (token) headers["X-CSRF-Token"] = token;
+      fetch("/ui/wanted/reorder", { method: "POST", headers: headers, body: body })
+        .catch(function () {
+          var err = document.getElementById("hx-error");
+          if (err) { err.textContent = "Couldn't save the new order."; err.hidden = false; }
+        });
+    }
+
+    // Idempotent: the remove action swaps #wanted-wrap, replacing the container,
+    // so re-init on every swap. The dataset flag stops a double-bind on the
+    // same element.
+    function initSortable() {
+      if (typeof Sortable === "undefined") return;
+      var container = document.getElementById("wanted-groups");
+      if (!container || container.dataset.sortable === "1") return;
+      container.dataset.sortable = "1";
+      Sortable.create(container, {
+        handle: ".wanted-group__drag",
+        animation: 150,
+        ghostClass: "sortable-ghost",
+        chosenClass: "sortable-chosen",
+        onEnd: function () { persistOrder(container); },
+      });
+    }
+
+    initSortable();
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      if (e.target && e.target.id === "wanted-wrap") initSortable();
+    });
+  })();
+</script>
 {# Delegated so it keeps working after the form is swapped in by HTMX. #}
 <script>
   (function () {

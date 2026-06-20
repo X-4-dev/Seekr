@@ -18,9 +18,14 @@
     <a class="wanted-export" href="/ui/wanted.txt" download
        title="Download the wanted list as plain text">Export .txt</a>
   </div>
+  {# Drag a handle to reorder the queue; the new order is posted to
+     /ui/wanted/reorder and persisted as each artist's manual priority. #}
+  <div id="wanted-groups">
   {% for artist_name, albums in groups %}
-  <section class="wanted-group">
+  <section class="wanted-group" data-artist-id="{{ albums[0].artistId }}">
     <h2>
+      <span class="wanted-group__drag" aria-label="Drag to reorder"
+            title="Drag to reorder the queue">⠿</span>
       <label class="wanted-check wanted-group__check"
              title="Select all wanted releases for this artist">
         <input type="checkbox" class="select-all-group">
@@ -61,5 +66,6 @@
     </ul>
   </section>
   {% endfor %}
+  </div>
 </form>
 {% endif %}

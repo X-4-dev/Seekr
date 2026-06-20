@@ -646,6 +646,41 @@ class UiPostTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
 
+    def _two_wanted_artists(self):
+        first = self._artist("First", sid="10")
+        second = self._artist("Second", sid="20")
+        for aid in (first, second):
+            self.db.upsert_albums(aid, [{
+                "title": "Alb", "year": 2000, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": 1,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            }])
+            self.db.set_wanted_for_artist(aid, True)
+        return first, second
+
+    def test_reorder_wanted_sets_priority(self):
+        first, second = self._two_wanted_artists()
+        # Default (date) order: First leads.
+        self.assertEqual(
+            [a["id"] for a in self.db.get_wanted_artists()], [first, second],
+        )
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/wanted/reorder", headers=_HEADERS,
+                data={"artist_ids": [second, first]},
+            )
+        self.assertEqual(r.status_code, 204)
+        self.assertEqual(
+            [a["id"] for a in self.db.get_wanted_artists()], [second, first],
+        )
+
+    def test_reorder_wanted_403_without_csrf(self):
+        r = self.client.post(
+            "/ui/wanted/reorder", headers=_HEADERS, data={"artist_ids": [1]},
+        )
+        self.assertEqual(r.status_code, 403)
+
     def test_wanted_page_shows_counts(self):
         self._wanted_album("Aphex Twin")
         r = self.client.get("/ui/wanted", headers=_HEADERS)

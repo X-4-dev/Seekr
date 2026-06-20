@@ -702,6 +702,47 @@ class WantedAndHydrationTest(_DBFixture):
         artists = [a["name"] for a in self.db.get_wanted_artists()]
         self.assertEqual(artists, ["Artist A", "AAA Latecomer"])
 
+    def test_reorder_wanted_artists_overrides_date_order(self):
+        # Artist A (added first) leads by date. A second, later-added artist
+        # would normally fall behind it — until a manual reorder flips them.
+        late_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2",
+            name="Zed Latecomer", monitor_mode="all",
+        )
+        self.db.upsert_albums(late_id, [_album_record("Late Album", 1999)])
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.db.set_wanted_for_artist(late_id, True)
+
+        # Default: date order puts Artist A first.
+        names = [a["name"] for a in self.db.get_wanted_artists()]
+        self.assertEqual(names, ["Artist A", "Zed Latecomer"])
+
+        # Drag the latecomer to the top.
+        self.db.reorder_wanted_artists([late_id, self.aid])
+        names = [a["name"] for a in self.db.get_wanted_artists()]
+        self.assertEqual(names, ["Zed Latecomer", "Artist A"])
+        order = [a["artistName"] for a in self.db.get_all_wanted_missing()]
+        self.assertLess(
+            order.index("Zed Latecomer"), order.index("Artist A")
+        )
+
+    def test_reorder_leaves_new_artist_at_back(self):
+        # Manually rank Artist A, then add a brand-new wanted artist that was
+        # never part of the reorder. Its NULL priority must sort it behind the
+        # ranked one — i.e. at the back of the queue.
+        self.db.set_wanted_for_artist(self.aid, True)
+        self.db.reorder_wanted_artists([self.aid])
+
+        fresh_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="3",
+            name="Newcomer", monitor_mode="all",
+        )
+        self.db.upsert_albums(fresh_id, [_album_record("Fresh", 2020)])
+        self.db.set_wanted_for_artist(fresh_id, True)
+
+        names = [a["name"] for a in self.db.get_wanted_artists()]
+        self.assertEqual(names, ["Artist A", "Newcomer"])
+
     def test_get_wanted_artists_counts(self):
         self.db.set_wanted_for_artist(self.aid, True)
         artists = self.db.get_wanted_artists()

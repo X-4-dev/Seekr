@@ -1312,6 +1312,28 @@ a.genre-chip { text-decoration: none; }
   color: var(--fg-dim);
 }
 .wanted-group { margin-bottom: 1.5rem; }
+/* Drag handle: a quiet grip dotted glyph that warms on hover and shows the
+   grab/grabbing cursor. Only the handle initiates a drag (Sortable's
+   `handle:` option), so the heading's collapse toggle and checkboxes stay
+   clickable. */
+.wanted-group__drag {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  user-select: none;
+  transition: color 0.15s;
+}
+.wanted-group__drag:hover { color: var(--gold-2); }
+.wanted-group__drag:active { cursor: grabbing; }
+/* Sortable feedback: the placeholder gap (ghost) dims and the lifted row
+   (chosen) gets a subtle gold frame so the drop target reads clearly. */
+.wanted-group.sortable-ghost { opacity: 0.4; }
+.wanted-group.sortable-chosen {
+  background: var(--surface-2, rgba(255, 255, 255, 0.03));
+  outline: 1px solid var(--gold-2);
+  border-radius: 6px;
+}
 .wanted-group h2 {
   display: flex;
   align-items: center;

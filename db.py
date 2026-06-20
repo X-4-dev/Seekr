@@ -1289,21 +1289,35 @@ class Database:
                 (1 if wanted else 0, _now(), album_id),
             )
 
+    def reorder_wanted_artists(self, ordered_artist_ids: list[int]) -> None:
+        """Set the manual Wanted-queue order from a full, top-to-bottom list of
+        artist ids. Each artist gets ``priority`` = its 1-based position, so the
+        whole visible set becomes densely ranked. Artists not in the list keep
+        their existing priority; any artist later added to Wanted stays NULL and
+        therefore sorts behind these — i.e. at the back of the queue."""
+        with self._tx() as conn:
+            conn.executemany(
+                "UPDATE artists SET priority = ? WHERE id = ?",
+                [(pos, aid) for pos, aid in enumerate(ordered_artist_ids, 1)],
+            )
+
     def get_wanted_artists(self) -> list[dict]:
         with self._ro() as conn:
             rows = conn.execute(
                 """
-                SELECT ar.id, ar.name, ar.thumb,
+                SELECT ar.id, ar.name, ar.thumb, ar.priority,
                        COUNT(al.id) AS wanted_albums
                 FROM artists ar
                 JOIN albums al ON al.artist_id = ar.id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
                 GROUP BY ar.id
-                -- FIFO: artists surface in the order they were first added,
-                -- so a newly added artist lands at the back of the queue
-                -- rather than jumping ahead by alphabetical name.
-                ORDER BY MIN(al.added_at) ASC, ar.id ASC
+                -- Manually prioritized artists (priority NOT NULL) lead, in
+                -- rank order; the rest fall back to FIFO by add date, so a
+                -- newly added artist lands at the back of the queue rather
+                -- than jumping ahead by alphabetical name.
+                ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
+                         MIN(al.added_at) ASC, ar.id ASC
                 """,
             ).fetchall()
             return [dict(r) for r in rows]
@@ -1385,9 +1399,11 @@ class Database:
             return self._hydrate_albums_with_tracks(conn, rows)
 
     def get_all_wanted_missing(self, with_tracks: bool = True) -> list[dict]:
-        """Wanted-but-missing albums across the whole library, grouped-friendly
-        (FIFO: artists ordered by when they were first added, then each
-        artist's albums by their own add date, year, title).
+        """Wanted-but-missing albums across the whole library, grouped-friendly.
+
+        Artists are ordered by their manual queue ``priority`` when set, else
+        FIFO by when they were first added; each artist's albums follow by their
+        own add date, year, title.
 
         ``with_tracks`` hydrates each album's ``media`` track listing — the JSON
         ``/wanted`` API relies on it. The web Wanted page loads tracks lazily
@@ -1399,19 +1415,22 @@ class Database:
                 """
                 SELECT al.id, al.title, al.year, al.release_type,
                        ar.id AS artist_id, ar.name AS artist_name,
+                       ar.priority AS artist_priority,
                        MIN(al.added_at) OVER (PARTITION BY al.artist_id)
                            AS artist_added
                 FROM albums al
                 JOIN artists ar ON ar.id = al.artist_id
                 WHERE al.wanted = 1
                   AND al.monitored = 1 AND al.owned = 0
-                -- FIFO by add date: artists appear in the order they were
-                -- first added (artist_added), so a newly added artist lands
-                -- at the back of the queue instead of jumping ahead by name.
-                -- The ar.id tiebreak keeps each artist's rows contiguous even
-                -- when two artists share a display name, so the web view's
-                -- per-artist groupby (keyed on artistId) buckets cleanly.
-                ORDER BY artist_added ASC, ar.id ASC,
+                -- Manual priority (when set) leads, in rank order; otherwise
+                -- FIFO by add date so a newly added artist lands at the back
+                -- of the queue instead of jumping ahead by name. priority is
+                -- per-artist, so it keeps each artist's rows contiguous; the
+                -- ar.id tiebreak does the same when two artists share both a
+                -- display name and add date, so the web view's per-artist
+                -- groupby (keyed on artistId) buckets cleanly.
+                ORDER BY (ar.priority IS NULL) ASC, ar.priority ASC,
+                         artist_added ASC, ar.id ASC,
                          al.added_at ASC, al.year ASC, al.title ASC
                 """,
             ).fetchall()

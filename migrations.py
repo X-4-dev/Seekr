@@ -576,6 +576,22 @@ def _m013_download_log(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 014: manual Wanted-queue priority
+#
+# The Wanted queue defaults to date-added (FIFO) order. `priority` lets the user
+# override that by dragging artist groups into a manual order on /ui/wanted.
+# NULL means "automatic" (fall back to added_at); a non-NULL value is the manual
+# rank, lower = higher in the queue. So an all-NULL table is pure date order, and
+# an artist newly added to Wanted after a manual reorder stays NULL and therefore
+# sorts behind the ranked ones — i.e. lands at the back of the queue.
+# ---------------------------------------------------------------------------
+
+
+def _m014_artist_priority(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE artists ADD COLUMN priority INTEGER")
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -590,6 +606,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("011_artists_normalized_name", _m011_artists_normalized_name, False),
     ("012_users_name", _m012_users_name, False),
     ("013_download_log", _m013_download_log, False),
+    ("014_artist_priority", _m014_artist_priority, False),
 ]
 
 
