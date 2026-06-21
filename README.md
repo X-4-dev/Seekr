@@ -897,7 +897,87 @@ Two independent secrets, one per direction — **don't conflate them**:
 2. On seekr, set `SOULARR_URL = http://<soularr-tailscale-ip>:8265` and `SOULARR_API_KEY` to the same value as Soularr's `[WebUI] api_key`. `SOULARR_URL` is editable from the Settings page; `SOULARR_API_KEY` is env-only.
 3. Open **Admin → Downloader**. With only `SOULARR_URL` set you get live status (read-only); add `SOULARR_API_KEY` to enable the Run / Pause / Resume controls.
 
-For a step-by-step runbook to migrate an **already-running** Soularr (one that's been reading seekr's wanted list) onto this control path — including the ordering that keeps the data path from 403ing when you enable `SEEKR_API_KEY`, and rollback — see [`SOULARR_DEPLOYMENT.md`](SOULARR_DEPLOYMENT.md).
+The Soularr control surface ships on Soularr's `seekr-integration` branch (outbound `X-API-Key`, the daemon control primitives, and the WebUI control endpoints) — build or pull an image from that branch. An older build has no `[WebUI]` control endpoints and ignores `[Seekr] api_key`.
+
+**Daemon vs run-once.** Control works in both Soularr modes, but `DAEMON_MODE=true` is recommended: a long-lived daemon takes the low-latency `SIGUSR1` wake, so **Run now** starts a cycle within a second and pause/resume apply immediately. In run-once / cron mode (`DAEMON_MODE=false`) there's no persistent process to signal — `/api/run`, `/api/pause`, `/api/resume` write a `control.json` the next scheduled launch reads, so commands apply within one `SCRIPT_INTERVAL` and the panel often shows "No daemon" between runs. Functional, just not live.
+
+The relevant Soularr `config.ini` / environment:
+
+```ini
+[Seekr]
+host_url = http://<seekr-tailnet-ip>:8001
+api_key  = ${SEEKR_API_KEY}        ; must equal seekr's SEEKR_API_KEY
+
+[WebUI]
+api_key  = ${SOULARR_API_KEY}      ; the control secret seekr will send
+# With no key the mutating endpoints are disabled (403) — the safe default.
+# Only set true on a fully trusted network to allow keyless control:
+allow_unauthenticated_control = false
+```
+
+```yaml
+    environment:
+      - DAEMON_MODE=true          # recommended for live control
+      - WEBUI_ENABLED=true        # starts the WebUI / control API on :8265
+      - SOULARR_API_KEY=<control secret>   # resolves ${SOULARR_API_KEY} above
+    ports:
+      - "8265:8265"
+```
+
+`config.ini` precedence: a non-empty `[WebUI] api_key` wins; if blank, the `SOULARR_API_KEY` env var is the fallback. Using `api_key = ${SOULARR_API_KEY}` keeps the secret env-only.
+
+### Migrating an already-running Soularr
+
+If a Soularr instance is already reading seekr's wanted list and you're adding the control path, sequence the changes so the data path never 403s. The one hazard: the moment seekr enforces `SEEKR_API_KEY`, any Soularr call **without** a matching `X-API-Key` gets a 403 and the wanted pull silently returns empty. So set Soularr's outbound key *before* seekr starts requiring one. The control wiring is independent and goes on last.
+
+```
+1. Upgrade Soularr to the seekr-integration build      (no behavior change yet)
+2. Soularr: set [Seekr] api_key = <future SEEKR_API_KEY>   ── data path, send side
+3. Seekr:   set SEEKR_API_KEY = <same value>; restart      ── data path, enforce
+   └─ verify the wanted pull still works before continuing
+4. Soularr: enable + secure the WebUI control surface       ── control path, Soularr
+5. Seekr:   set SOULARR_URL + SOULARR_API_KEY; restart      ── control path, seekr
+   └─ verify from the Downloader panel
+```
+
+If you already enforce `SEEKR_API_KEY` and Soularr already sends it, steps 1–3 are a no-op — jump to step 4.
+
+### Verifying the control path
+
+From the seekr host, with an admin session or `X-API-Key`:
+
+```bash
+# Status read-through — mirrors Soularr's /api/status, annotated.
+curl -s http://localhost:8001/downloader/status
+#    reachable+live: {"configured":true,"reachable":true,"exists":true,
+#                     "state":"running","stale":false,"admitted":..,"pending":..}
+
+# Trigger a cycle (forwards X-API-Key to Soularr), then pause / resume.
+curl -s -X POST http://localhost:8001/downloader/run
+#    => {"ok": true, "command": "run", "signalled": true}
+curl -s -X POST http://localhost:8001/downloader/pause
+curl -s -X POST http://localhost:8001/downloader/resume
+```
+
+End-to-end loop sanity: mark an album wanted in seekr → Soularr downloads it and calls `DELETE /wanted` → a later `seekr scan` finds the files and marks it owned. The Downloader panel never marks anything owned itself.
+
+If a control call fails:
+
+| Symptom on seekr | Meaning | Fix |
+|---|---|---|
+| `502` / "Soularr rejected the API key" (upstream 401) | `SOULARR_API_KEY` ≠ Soularr's `[WebUI] api_key` | Make the two values match; restart the side you changed |
+| `502` / "Soularr has no control API key configured" (upstream 403) | Soularr has no key set and `allow_unauthenticated_control` is false | Set `[WebUI] api_key` / `SOULARR_API_KEY` on Soularr |
+| Panel shows **Unreachable** | `SOULARR_URL` wrong, WebUI not running, or ACL/port closed | Check `WEBUI_ENABLED`, the `:8265` mapping, and `curl` from the seekr host |
+| `400` / "downloader not configured" | `SOULARR_URL`/`SOULARR_API_KEY` unset on seekr | Set them (status needs only the URL; controls need both) |
+| Soularr logs show `403` on the wanted pull | `[Seekr] api_key` missing/wrong after seekr enforced `SEEKR_API_KEY` | Set `[Seekr] api_key` to match `SEEKR_API_KEY` (the step-2/3 hazard) |
+
+### Rolling back control
+
+The control wiring is additive and removable without touching the data path:
+
+- **Disable control from seekr only:** clear `SOULARR_API_KEY` (controls go status-only) or clear `SOULARR_URL` (panel disabled). No Soularr change needed.
+- **Close the control surface on Soularr:** set `WEBUI_ENABLED=false` (drops the `:8265` listener) or clear `[WebUI] api_key`/`SOULARR_API_KEY` (mutating endpoints return 403). The daemon keeps downloading the wanted list.
+- **Full revert:** redeploy the previous Soularr image. The data path is unaffected as long as `[Seekr] api_key` still matches `SEEKR_API_KEY` (or both are unset).
 
 ### What the panel shows
 
