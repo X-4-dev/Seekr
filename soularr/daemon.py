@@ -18,9 +18,25 @@ logger = logging.getLogger("soularr")
 
 
 def _interruptible_sleep(seconds, event):
-    """Sleep up to `seconds`, waking immediately if `event` is set."""
-    if seconds and seconds > 0:
-        event.wait(timeout=seconds)
+    """
+    Sleep up to `seconds`, waking immediately if `event` (the shutdown signal) is
+    set, OR if a run-now wake is requested (soularr.wake_event, set by SIGUSR1 or a
+    "run" control command). The wait is polled in <=1s slices so a wake_event set
+    while blocked is observed promptly even when the SIGUSR1 that set it did not
+    interrupt the underlying lock wait — a 1s worst-case latency for "run now",
+    with negligible idle cost. The portable control-file "run" (no signal) is
+    instead picked up at the top of the next cycle, within one poll interval.
+    """
+    if not seconds or seconds <= 0:
+        return
+    deadline = soularr.time.monotonic() + seconds
+    while True:
+        if event.is_set() or soularr.wake_event.is_set():
+            return
+        remaining = deadline - soularr.time.monotonic()
+        if remaining <= 0:
+            return
+        event.wait(timeout=min(remaining, 1.0))
 
 
 def _maintain_folder_cache():
@@ -67,6 +83,20 @@ def _install_signal_handlers():
             signal.signal(sig, _handler)
         except (ValueError, OSError):
             logger.debug(f"Could not install handler for signal {sig}", exc_info=True)
+
+    # Seekr integration Phase 2: SIGUSR1 = "run now" — collapse the idle poll sleep
+    # and start a cycle promptly. POSIX-only (the daemon runs in a Linux container);
+    # guarded with hasattr so importing on a non-POSIX platform doesn't crash, and
+    # the control-file poll remains the portable fallback when signals are absent.
+    if hasattr(signal, "SIGUSR1"):
+        def _wake_handler(signum, _frame):
+            logger.info(f"Received signal {signum}; waking daemon to run a cycle now.")
+            soularr.wake_event.set()
+
+        try:
+            signal.signal(signal.SIGUSR1, _wake_handler)
+        except (ValueError, OSError):
+            logger.debug("Could not install handler for SIGUSR1", exc_info=True)
 
 
 def wait_for_slskd_healthy(timeout):
@@ -134,7 +164,15 @@ def _run_continuous():
     Phase 4.2 backlog refresher also prunes + flushes the folder cache each wake
     (Phase 4.5) to keep a long stream's cached listings fresh and persisted.
     """
-    soularr.update_status(state="running", cycle=1)
+    # Seekr integration Phase 2: apply a control command persisted in control.json
+    # before the stream starts (e.g. start paused if the operator left a pause in
+    # effect). Live pause/resume/run commands arriving mid-stream are picked up by
+    # the windowed monitor's per-poll apply_control, since this single long cycle
+    # blocks here until shutdown.
+    soularr.apply_control()
+    soularr.update_status(
+        state="paused" if soularr.pause_event.is_set() else "running", cycle=1
+    )
     try:
         soularr.reset_failure_list()
         in_flight = soularr.reconcile_in_flight(
@@ -173,6 +211,13 @@ def run_daemon():
     cache, lock release and stats close are handled by cli.main's outer finally.
     """
     soularr.shutdown_event.clear()
+    # Seekr integration Phase 2: start from a clean control slate. Clear the run-now
+    # wake, and reset the applied-nonce so a command persisted in control.json from a
+    # previous run (e.g. a "pause" the operator left in effect) is re-applied on the
+    # first apply_control. pause_event itself is reasserted from the file rather than
+    # forced clear/set here.
+    soularr.wake_event.clear()
+    soularr._last_control_nonce = None
     soularr._install_signal_handlers()
     logger.info("Starting Soularr in daemon mode.")
     # Phase 4.3: turn on status reporting for this process so the windowed driver
@@ -213,7 +258,14 @@ def run_daemon():
     cycle = 0
     while not soularr.shutdown_event.is_set():
         cycle += 1
-        soularr.update_status(state="running", cycle=cycle)
+        # Seekr integration Phase 2: apply any pause/resume/run command queued in
+        # control.json since the last cycle, then consume a pending run-now wake —
+        # we are about to run a cycle, so the wake is satisfied and the next idle
+        # sleep starts fresh.
+        soularr.apply_control()
+        soularr.wake_event.clear()
+        paused = soularr.pause_event.is_set()
+        soularr.update_status(state="paused" if paused else "running", cycle=cycle)
         # Pick up any config.ini edits made since the last cycle (mtime watch), so a
         # long-lived daemon honours edits without a restart — as the old run-once
         # path did by relaunching each cycle.
@@ -244,7 +296,10 @@ def run_daemon():
                     logger.exception("Error during daemon cycle; continuing.")
             else:
                 logger.info("No wanted releases and nothing in flight; idling.")
-                soularr.update_status(state="idle", admitted=0, transferring=0, pending=0)
+                soularr.update_status(
+                    state="paused" if paused else "idle",
+                    admitted=0, transferring=0, pending=0,
+                )
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
 

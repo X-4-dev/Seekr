@@ -11,7 +11,7 @@ import argparse
 from waitress import serve
 
 from soularr.utils import is_docker
-from soularr.webui import create_app
+from soularr.webui import create_app, resolve_control_config
 
 
 def parse_args():
@@ -38,7 +38,13 @@ def parse_args():
 
 def main():
     args = parse_args()
-    app = create_app(config_dir=args.config_dir, var_dir=args.var_dir)
+    # Resolve the inbound control secret (and open opt-in) for the mutating control
+    # endpoints from config.ini [WebUI] / the SOULARR_API_KEY env var.
+    control_api_key, allow_open_control = resolve_control_config(args.config_dir)
+    app = create_app(
+        config_dir=args.config_dir, var_dir=args.var_dir,
+        control_api_key=control_api_key, allow_open_control=allow_open_control,
+    )
     serve(app, host=args.host, port=args.port, threads=16)
 
 

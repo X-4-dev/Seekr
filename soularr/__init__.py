@@ -44,6 +44,11 @@ slskd_download_dir = None
 processed_dir = None
 slskd_host_url = None
 seekr_host_url = None
+# Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
+# delete_from_wanted). None/empty = send no auth header (original behaviour). The
+# moment Seekr enforces an API key, an unset value here makes every wanted-list
+# call 403, so this protects the data path. See seekr._seekr_headers.
+seekr_api_key = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None
@@ -173,6 +178,27 @@ shutdown_drain_seconds = None
 # so the run-once path is unaffected.
 shutdown_event = threading.Event()
 
+# === Seekr integration Phase 2: daemon control primitives ===
+# Operator control over the long-lived daemon, driven by a small control.json
+# command file (and SIGUSR1) so an external process — the WebUI front door, which
+# Seekr drives — can pause/resume/run-now without sharing the daemon's memory.
+# pause_event set = admission of NEW albums is suspended; in-flight downloads run
+# to completion (mirrors how shutdown_event stops admission but lets transfers
+# finish). wake_event set = collapse the idle poll sleep and start a cycle now
+# (the "run now" trigger); set by SIGUSR1 or a "run" control command, consumed at
+# the top of each daemon cycle. Both are process-wide module-level Events, like
+# shutdown_event.
+pause_event = threading.Event()
+wake_event = threading.Event()
+# Path of the control command file (set in setup_file_paths as <var_dir>/control.json).
+control_file_path = None
+# Nonce of the most recently applied control command. Commands are edge-triggered
+# on this nonce so a command lingering in control.json is applied once, not on
+# every poll (critical for "run", which would otherwise re-collapse every sleep).
+# Touched only on the daemon main thread (loop top + the monitor poll loop), so no
+# lock is needed. Reset to None at daemon start so a persisted command re-applies.
+_last_control_nonce = None
+
 # mtime of config.ini at the last (re)read, used by the daemon's mtime-watch hot
 # reload (config_loader.maybe_reload_config). Seeded by load_and_validate_config on
 # the initial read; 0 means "not read yet". Never advanced in run-once mode.
@@ -271,6 +297,7 @@ from soularr.utils import *  # noqa: E402,F401,F403
 from soularr.slskd_client import *  # noqa: E402,F401,F403
 from soularr.persistence import *  # noqa: E402,F401,F403
 from soularr.status import *  # noqa: E402,F401,F403
+from soularr.control import *  # noqa: E402,F401,F403
 from soularr.backlog import *  # noqa: E402,F401,F403
 from soularr.stats import *  # noqa: E402,F401,F403
 from soularr.seekr import *  # noqa: E402,F401,F403

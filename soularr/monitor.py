@@ -822,6 +822,16 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     try:
         while True:
             shutting_down = event.is_set()
+            # Seekr integration Phase 2: pick up pause/resume/run from control.json
+            # each poll so a long-lived continuous stream (which blocks here until
+            # shutdown) and in-progress discrete cycles honour operator commands
+            # within one poll. Gated to daemon mode (_status_enabled) so a run-once
+            # invocation never reads a stale control file and pauses itself. SIGUSR1
+            # sets wake_event directly for the low-latency run-now path; this is the
+            # portable file fallback and the only path for pause/resume.
+            if soularr._status_enabled:
+                soularr.apply_control(soularr.control_file_path)
+            paused = soularr.pause_event.is_set()
             # Phase 4.1: split the window into a transferring target + an admit
             # ceiling (a lone max_active_albums maps to ceiling == target,
             # reproducing Phase 1). Re-resolved every poll so a daemon config reload
@@ -833,7 +843,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # computing free slots, so a completed miss frees its window slot promptly.
             _drain_admit_futures()
             # --- TOP-UP (just-in-time, fresh) ---
-            if not shutting_down:
+            # Skip admission while paused (as well as while shutting down): no new
+            # albums are admitted, but in-flight downloads below keep polling to
+            # completion — mirroring how shutdown_event stops admission yet lets
+            # transfers finish.
+            if not shutting_down and not paused:
                 # Admitted = albums already in grab_list PLUS admit tasks in flight
                 # (popped, not yet inserted/accounted), read atomically under the lock
                 # so the ceiling never over-admits while background enqueues run.
@@ -895,8 +909,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # Phase 4.3: publish the live window counts + heartbeat (a no-op outside
             # daemon mode). Reflects this cycle's admitted/transferring/pending.
             soularr.update_status(
-                state="running", admitted=len(grab_list), transferring=transferring,
-                pending=len(backlog),
+                state="paused" if paused else "running", admitted=len(grab_list),
+                transferring=transferring, pending=len(backlog),
             )
             # Completed albums clear their own transfers from slskd as they import
             # (threaded_import -> _remove_album_downloads), so a continuous stream no
@@ -942,7 +956,14 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 active = any(
                     e.get("import_state") != "importing" for e in grab_list.values()
                 )
-            if not continuous and not backlog and not active and not admit_futures:
+            # A non-empty backlog normally keeps a discrete cycle polling until it
+            # drains — but while paused the backlog is never admitted, so it must not
+            # wedge the cycle open. When paused, exit once in-flight work (active
+            # grab_list + pending admit futures) finishes; the un-admitted backlog
+            # stays wanted in Seekr and is re-fetched next cycle (and admitted once
+            # resumed). Continuous mode never exits on drain regardless.
+            backlog_blocks_exit = bool(backlog) and not paused
+            if not continuous and not backlog_blocks_exit and not active and not admit_futures:
                 break
             poll_count += 1
             if poll_count % 60 == 0:
