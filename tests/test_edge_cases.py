@@ -238,6 +238,43 @@ def test_monitor_remove_completed_failure_swallowed(s, mock_slskd, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# _drain_completed_downloads: continuous-mode periodic sweep as imports finish
+# --------------------------------------------------------------------------- #
+class _FakeThread:
+    def __init__(self, alive):
+        self._alive = alive
+
+    def is_alive(self):
+        return self._alive
+
+
+def test_drain_clears_only_when_new_imports_finish(s, mock_slskd):
+    threads = [_FakeThread(alive=False), _FakeThread(alive=True)]
+    # One finished import, none cleared yet -> sweep once and report count 1.
+    cleared = s._drain_completed_downloads(threads, 0)
+    assert cleared == 1
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
+    # No further completions -> no second slskd call, count unchanged.
+    cleared = s._drain_completed_downloads(threads, cleared)
+    assert cleared == 1
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
+    # The second import finishes -> sweep again.
+    threads[1]._alive = False
+    cleared = s._drain_completed_downloads(threads, cleared)
+    assert cleared == 2
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 2
+
+
+def test_drain_failure_keeps_count_for_retry(s, mock_slskd):
+    mock_slskd.transfers.remove_completed_downloads.side_effect = Exception("api down")
+    threads = [_FakeThread(alive=False)]
+    # Removal fails -> previous count kept so the next poll retries (no raise).
+    cleared = s._drain_completed_downloads(threads, 0)
+    assert cleared == 0
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
+
+
+# --------------------------------------------------------------------------- #
 # main: fatal error in the inner block exits non-zero so schedulers
 # (cron/systemd/healthchecks) see the failure
 # --------------------------------------------------------------------------- #

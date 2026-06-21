@@ -234,6 +234,14 @@ if (time.time() - start_time) > config.getint("Search Settings", "search_timeout
 
 ---
 
+### Bug: Completed downloads never cleared in continuous daemon mode
+
+**Problem:** The `remove_completed_downloads()` call sits *after* the windowed driver's poll loop. Once daemon mode became the default and the production config enabled continuous mode (Phase 4.2), that loop only breaks on shutdown — so completed transfers were only cleared from slskd when the daemon stopped, never during normal operation. The discrete/run-once paths (which drain and exit each cycle) were unaffected.
+
+**Fix:** Added `_drain_completed_downloads`, a continuous-mode sweep that runs each poll and clears finished transfers from slskd as imports complete. It only calls slskd when more imports have finished than were cleared last sweep (idle polls don't hit the API), and keeps its count on failure so the next poll retries. Safe to clear succeeded transfers under still-in-flight albums: a vanished `Completed, Succeeded` transfer is preserved by the status read and the resume reconcile.
+
+---
+
 ### Bug: Search deletion crash on missing search
 
 **Problem:** `slskd.searches.delete(search["id"])` had no error handling. If SLSKD had already cleared the search, an unhandled exception crashed the run.
