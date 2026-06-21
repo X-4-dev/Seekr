@@ -876,11 +876,11 @@ An album whose folder has since moved or vanished returns 404 — re-scan to fix
 
 ## Downloader (Soularr)
 
-seekr doesn't fetch audio itself — it produces the **wanted list** and lets an external downloader act on it. [Soularr](https://github.com/mrusse/soularr) is that downloader: it pulls `GET /wanted` from seekr, finds and downloads each album through slskd, and signals "done" by calling `DELETE /albums/{id}/wanted` to drop the album from the list. That data path predates this integration and runs **Soularr → seekr**.
+seekr doesn't fetch audio itself — it produces the **wanted list** and lets an external downloader act on it. [Soularr](https://github.com/X-4-dev/Seekr) is that downloader: it pulls `GET /wanted` from seekr, finds and downloads each album through slskd, and signals "done" by calling `DELETE /albums/{id}/wanted` to drop the album from the list. That data path predates this integration and runs **Soularr → seekr**.
 
 On top of it, seekr can act as the **control plane** for a Soularr instance: the admin **Downloader** panel (`/ui/downloader`) reads Soularr's status and triggers run / pause / resume over HTTP. This control path runs the reverse direction, **seekr → Soularr**. Soularr stays its own container — seekr never spawns, stops, or restarts it; lifecycle belongs to each host's container runtime.
 
-The intended topology is two containers on a [Tailscale](https://tailscale.com/) tailnet secured by ACLs: Soularr reaches seekr on `:8001` (data), seekr reaches Soularr's WebUI on `:8265` (control). The API keys below are defense-in-depth on top of the network boundary.
+The intended topology is two containers on a [Tailscale](https://headscale.com/) tailnet secured by ACLs: Soularr reaches seekr on `:8001` (data), seekr reaches Soularr's WebUI on `:8265` (control). The API keys below are defense-in-depth on top of the network boundary.
 
 **`owned` is never reported by Soularr.** Soularr only ever *removes* albums from the wanted list; it does not mark anything owned. Ownership is reconciled separately by `seekr scan` walking the music library (see [Importers](#importers) and [Downloading your albums](#downloading-your-albums)). So the end-to-end loop is: mark wanted → Soularr downloads it into the library and un-wants it → a later `seekr scan` finds the files and marks the album owned.
 
@@ -916,7 +916,7 @@ The control buttons are admin-only and CSRF-protected like every other state-cha
 
 ## Deployment & security
 
-seekr holds no copyrighted media (only metadata, unless you opt into [ZIP downloads](#downloading-your-albums)), but it does expose a control surface — adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
+Seekr exposes a control surface — [ZIP downloads](#downloading-your-albums)), adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
 
 ### 1. Terminate TLS in front of seekr
 
