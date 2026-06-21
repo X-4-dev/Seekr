@@ -37,11 +37,12 @@
         {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar</a>{% endif %}
         {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'settings', 'users', 'download-log'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log'] %}
         <details class="nav-admin">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
           <div class="nav-admin__menu">
             <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
+            <a href="/ui/downloader" class="{{ 'active' if nav_active == 'downloader' else '' }}">Downloader</a>
             <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
             <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>

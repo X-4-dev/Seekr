@@ -1,0 +1,63 @@
+{# Soularr status + control panel — swap target for the page-load probe, this
+   div's own 5s poll, and the run/pause/resume buttons. Liveness is the
+   heartbeat age, not the `state` field: a stale heartbeat renders as "Down"
+   (a crashed daemon leaves its last state frozen in the file). A flash, when
+   present, reports a just-issued command's outcome and clears on the next
+   poll. #}
+<div id="downloader-status" hx-get="/ui/partials/downloader-status"
+     hx-trigger="every 5s" hx-swap="outerHTML">
+  {% if flash %}
+  <div class="dl-flash {{ 'ok' if flash.ok else 'err' }}" role="status">{{ flash.message }}</div>
+  {% endif %}
+
+  <div class="dl-head">
+    <span class="badge {{ dl.badge_class }}">{{ dl.label }}</span>
+    {% if dl.reachable and dl.exists and dl.heartbeat_age_text %}
+      <span class="muted">heartbeat {{ dl.heartbeat_age_text }} ago{% if dl.stale %} — treated as down{% endif %}</span>
+    {% endif %}
+  </div>
+
+  {% if not dl.configured %}
+    <p class="muted">No downloader configured. Set <code>SOULARR_URL</code>
+      (and <code>SOULARR_API_KEY</code> for controls) on the
+      <a href="/ui/settings">Settings</a> page.</p>
+  {% elif not dl.reachable %}
+    <p class="muted">Couldn't reach Soularr: {{ dl.error }}. Check it's running
+      and that <code>SOULARR_URL</code> points at its WebUI.</p>
+  {% elif not dl.exists %}
+    <p class="muted">Soularr is reachable, but no daemon has reported status
+      yet — it may be in run-once / cron mode, or still starting up.</p>
+  {% else %}
+    <ul class="results dl-stats">
+      <li class="result"><span class="rname">Admitted</span><strong>{{ dl.admitted if dl.admitted is not none else '—' }}</strong></li>
+      <li class="result"><span class="rname">Transferring</span><strong>{{ dl.transferring if dl.transferring is not none else '—' }}</strong></li>
+      <li class="result"><span class="rname">Pending</span><strong>{{ dl.pending if dl.pending is not none else '—' }}</strong></li>
+    </ul>
+    {# Build the meta line from only the fields Soularr actually sent (any may
+       be absent on an early/edge payload), joining with &middot; so the line
+       never leads with a stray separator when the first field is missing. #}
+    {% set meta = [] %}
+    {% if dl.version %}{% set _ = meta.append('version ' ~ dl.version) %}{% endif %}
+    {% if dl.cycle is not none %}{% set _ = meta.append('cycle ' ~ dl.cycle) %}{% endif %}
+    {% if dl.slskd_healthy is not none %}{% set _ = meta.append('slskd ' ~ ('up' if dl.slskd_healthy else 'down')) %}{% endif %}
+    {% if dl.last_cycle_outcome %}{% set _ = meta.append('last cycle ' ~ dl.last_cycle_outcome) %}{% endif %}
+    {% if meta %}
+    <p class="muted dl-meta">{{ meta | join(' · ') }}</p>
+    {% endif %}
+  {% endif %}
+
+  {% if dl.configured %}
+  <div class="controls dl-controls">
+    {% if dl.can_command %}
+      {% if dl.paused %}
+      <button hx-post="/ui/downloader/resume" hx-target="#downloader-status" hx-swap="outerHTML">Resume</button>
+      {% else %}
+      <button hx-post="/ui/downloader/pause" hx-target="#downloader-status" hx-swap="outerHTML">Pause</button>
+      {% endif %}
+      <button class="ghost" hx-post="/ui/downloader/run" hx-target="#downloader-status" hx-swap="outerHTML">Run now</button>
+    {% else %}
+      <p class="muted">Set <code>SOULARR_API_KEY</code> to enable run / pause / resume.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>

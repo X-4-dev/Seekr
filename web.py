@@ -48,6 +48,7 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 import art_cache
+import downloader
 import settings as settings_catalog
 import webauth
 import zipstream
@@ -2084,6 +2085,162 @@ def sync_start(
                 lock.release()
         background_tasks.add_task(_run)
     return _sync_status_response(request)
+
+
+# ---------------------------------------------------------------------------
+# Downloader (Soularr) — status + control panel (admin-only)
+#
+# A human-facing front for the Phase 4 control proxy: this page polls
+# Soularr's status through downloader.py and offers run/pause/resume. The
+# middleware already bars non-admins from every /ui/downloader* path (they're
+# absent from the role allowlists); each handler re-checks _is_admin as
+# defense in depth, mirroring the users/settings pages. The mutating routes
+# are their own /ui/* endpoints (not the bare JSON /downloader/* API) so they
+# get the same CSRF protection as every other state-changing form here.
+#
+# Liveness is read from the heartbeat age, NOT the `state` field: a crashed
+# daemon leaves its last state frozen in the file, so a stale heartbeat is
+# rendered as "Down" overriding whatever `state` says.
+# ---------------------------------------------------------------------------
+
+_DOWNLOADER_ACTIONS = ("run", "pause", "resume")
+# State strings (lowercased) that read as a healthy, settled daemon — shown
+# green. Transitional states (starting/draining) get the gold "working" badge;
+# paused and anything unknown fall through to the neutral badge.
+_DOWNLOADER_HEALTHY_STATES = frozenset({"running", "idle"})
+
+
+def _downloader_age_text(seconds: Optional[float]) -> str:
+    """Compact 'time since last heartbeat' label: '7s', '4m', '2h', '1d'.
+    Empty for a missing age (no heartbeat — e.g. a never-run daemon)."""
+    if seconds is None:
+        return ""
+    s = int(seconds)
+    if s < 90:
+        return f"{s}s"
+    if s < 90 * 60:
+        return f"{s // 60}m"
+    if s < 36 * 3600:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def _downloader_view(result: dict, *, has_key: bool) -> dict:
+    """Shape a downloader.status() result into the flags the template renders.
+    Picks the human status label and badge colour from configured/reachable/
+    exists/stale/state, treating a stale heartbeat as Down regardless of the
+    (possibly frozen) `state`."""
+    configured = bool(result.get("configured"))
+    reachable = bool(result.get("reachable"))
+    exists = bool(result.get("exists"))
+    stale = bool(result.get("stale"))
+    # Liveness is the heartbeat, never `state`. A reachable daemon with no
+    # heartbeat at all (a malformed/early payload) is liveness-unknown — we
+    # must not trust a frozen `state` to call it healthy, same as for a stale
+    # one. annotate_status leaves heartbeat_age None in that case.
+    has_heartbeat = result.get("heartbeat_age") is not None
+    state = (result.get("state") or "").lower()
+
+    if not configured:
+        label, badge = "Not configured", ""
+    elif not reachable:
+        label, badge = "Unreachable", "err"
+    elif not exists:
+        label, badge = "No daemon", ""
+    elif stale:
+        label, badge = "Down", "err"
+    elif not has_heartbeat:
+        label, badge = "Unknown", ""
+    elif state in ("starting", "draining"):
+        label, badge = state.capitalize(), "running"
+    elif state in _DOWNLOADER_HEALTHY_STATES:
+        label, badge = state.capitalize(), "owned"
+    elif state:
+        label, badge = state.capitalize(), ""
+    else:
+        label, badge = "Unknown", ""
+
+    return {
+        "configured": configured,
+        "reachable": reachable,
+        "exists": exists,
+        "stale": stale,
+        "state": state,
+        "label": label,
+        "badge_class": badge,
+        # Offer Resume only for a live (heartbeat-confirmed), non-stale paused
+        # daemon; Pause otherwise.
+        "paused": (reachable and exists and not stale and has_heartbeat
+                   and state == "paused"),
+        "can_command": has_key,
+        "heartbeat_age_text": _downloader_age_text(result.get("heartbeat_age")),
+        "error": result.get("error"),
+        "admitted": result.get("admitted"),
+        "transferring": result.get("transferring"),
+        "pending": result.get("pending"),
+        "version": result.get("version"),
+        "cycle": result.get("cycle"),
+        "slskd_healthy": result.get("slskd_healthy"),
+        "last_cycle_outcome": result.get("last_cycle_outcome"),
+    }
+
+
+def _downloader_config(request: Request) -> tuple[Optional[str], Optional[str]]:
+    db = request.app.state.db
+    return (
+        settings_catalog.resolve_effective(db, "SOULARR_URL"),
+        settings_catalog.resolve_effective(db, "SOULARR_API_KEY"),
+    )
+
+
+def _downloader_status_response(request: Request, *, flash: Optional[dict] = None):
+    """Fetch Soularr's status and render the polling panel partial. Shared by
+    the page's load probe, its own poll, and the command routes (which add a
+    flash for the action's outcome)."""
+    base_url, api_key = _downloader_config(request)
+    view = _downloader_view(downloader.status(base_url), has_key=bool(api_key))
+    return templates.TemplateResponse(
+        request, "_downloader_status.html",
+        _ctx(request, dl=view, flash=flash),
+    )
+
+
+@router.get("/ui/downloader", include_in_schema=False)
+def downloader_page(request: Request):
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return templates.TemplateResponse(
+        request, "downloader.html", _ctx(request, nav_active="downloader"),
+    )
+
+
+@router.get("/ui/partials/downloader-status", include_in_schema=False)
+def partial_downloader_status(request: Request):
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _downloader_status_response(request)
+
+
+@router.post("/ui/downloader/{action}", include_in_schema=False)
+def downloader_control(request: Request, action: str):
+    """Forward run/pause/resume to Soularr and re-render the panel with the
+    outcome. CSRF-checked like every other mutating UI form."""
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if action not in _DOWNLOADER_ACTIONS:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, api_key = _downloader_config(request)
+    code, body = downloader.command(base_url, api_key, action)
+    if code == 200:
+        message = {"run": "Run requested.", "pause": "Pausing — admission of "
+                   "new albums suspended; in-flight downloads finish.",
+                   "resume": "Resumed admitting albums."}[action]
+        flash = {"ok": True, "message": message}
+    else:
+        flash = {"ok": False, "message": body.get("error") or "Command failed."}
+    return _downloader_status_response(request, flash=flash)
 
 
 # ---------------------------------------------------------------------------

@@ -276,6 +276,9 @@ class DownloaderAccessTest(unittest.TestCase):
             ("POST", "/downloader/run"),
             ("POST", "/downloader/pause"),
             ("POST", "/downloader/resume"),
+            ("GET", "/ui/downloader"),
+            ("GET", "/ui/partials/downloader-status"),
+            ("POST", "/ui/downloader/run"),
         ]
         for method, path in denied:
             with self.subTest(method=method, path=path):
@@ -293,6 +296,7 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/settings"), ("POST", "/ui/artists/1/sync"),
             ("DELETE", "/users/2"), ("POST", "/ui/albums/3/own"),
             ("GET", "/downloader/status"), ("POST", "/downloader/run"),
+            ("GET", "/ui/downloader"), ("POST", "/ui/downloader/run"),
         ]:
             with self.subTest(path=path):
                 self.assertTrue(can_access(ROLE_ADMIN, method, path))
@@ -336,6 +340,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("POST", "/ui/users/create"),
             ("GET", "/downloader/status"),
             ("POST", "/downloader/run"),
+            ("GET", "/ui/downloader"),
+            ("POST", "/ui/downloader/run"),
         ]
         for method, path in denied:
             with self.subTest(path=path):

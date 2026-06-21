@@ -821,6 +821,118 @@ class UiPostTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class DownloaderUiTest(_RouteFixture):
+    """The admin /ui/downloader panel: status read-through (heartbeat-driven
+    liveness) and the CSRF-guarded run/pause/resume controls. downloader.py's
+    HTTP is patched out — these cover the page wiring and view shaping, not
+    the network (that's test_downloader.py)."""
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    _LIVE = {
+        "configured": True, "reachable": True, "exists": True,
+        "state": "running", "heartbeat_age": 4.0, "stale": False,
+        "admitted": 3, "transferring": 2, "pending": 17, "version": "abc1234",
+    }
+
+    def test_page_renders_for_admin(self):
+        r = self.client.get("/ui/downloader", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Downloader", r.text)
+
+    def test_status_partial_renders_live_counts(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Running", r.text)
+        self.assertIn("17", r.text)         # pending count
+        self.assertIn("abc1234", r.text)    # version
+
+    def test_stale_heartbeat_renders_as_down(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        stale = {"configured": True, "reachable": True, "exists": True,
+                 "state": "running", "heartbeat_age": 5000.0, "stale": True}
+        with patch.object(web.downloader, "status", return_value=stale):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn("Down", r.text)
+        self.assertNotIn(">Running<", r.text)  # frozen state is overridden
+
+    def test_reachable_without_heartbeat_is_unknown_not_running(self):
+        # exists:true but no heartbeat at all -> liveness undefined; must not
+        # trust the frozen `state` and show it green/Running.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        no_hb = {"configured": True, "reachable": True, "exists": True,
+                 "state": "running", "heartbeat_age": None, "stale": False,
+                 "admitted": 0, "transferring": 0, "pending": 0}
+        with patch.object(web.downloader, "status", return_value=no_hb):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn("Unknown", r.text)
+        self.assertNotIn(">Running<", r.text)
+
+    def test_not_configured_message(self):
+        with patch.dict(os.environ, {"SOULARR_URL": ""}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Not configured", r.text)
+
+    def test_controls_hidden_without_api_key(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        reachable = dict(self._LIVE)
+        with patch.object(web.downloader, "status", return_value=reachable), \
+                patch.dict(os.environ, {"SOULARR_API_KEY": ""}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn("SOULARR_API_KEY", r.text)
+        self.assertNotIn("hx-post=\"/ui/downloader/run\"", r.text)
+
+    def test_run_forwards_and_flashes(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        called = {}
+
+        def fake_command(base_url, api_key, action, **kw):
+            called.update(base_url=base_url, api_key=api_key, action=action)
+            return 200, {"ok": True, "command": action, "signalled": True}
+
+        with self._no_csrf(), \
+                patch.object(web.downloader, "command", fake_command), \
+                patch.object(web.downloader, "status", return_value=dict(self._LIVE)), \
+                patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.post("/ui/downloader/run", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(called,
+                         {"base_url": "http://host:8265", "api_key": "k",
+                          "action": "run"})
+        self.assertIn("Run requested", r.text)
+
+    def test_command_error_flashes_message(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        unreachable = {"configured": True, "reachable": False, "error": "timed out"}
+        with self._no_csrf(), \
+                patch.object(web.downloader, "command",
+                             return_value=(502, {"ok": False,
+                                                 "error": "Soularr unreachable: timed out"})), \
+                patch.object(web.downloader, "status", return_value=unreachable):
+            r = self.client.post("/ui/downloader/pause", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Soularr unreachable", r.text)
+
+    def test_command_requires_csrf(self):
+        # Valid action but no CSRF token (helpers unpatched) -> 403.
+        r = self.client.post("/ui/downloader/run", headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+
+    def test_unknown_action_404(self):
+        with self._no_csrf():
+            r = self.client.post("/ui/downloader/explode", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class LastfmImportRouteTest(_RouteFixture):
     """POST /ui/lastfm runs the import as a background task (it can take
     minutes — far past browser timeouts) and parks the outcome in
