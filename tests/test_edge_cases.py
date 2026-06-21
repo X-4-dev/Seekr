@@ -238,39 +238,53 @@ def test_monitor_remove_completed_failure_swallowed(s, mock_slskd, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# _drain_completed_downloads: continuous-mode periodic sweep as imports finish
+# _remove_album_downloads: per-album transfer removal as imports finish
 # --------------------------------------------------------------------------- #
-class _FakeThread:
-    def __init__(self, alive):
-        self._alive = alive
-
-    def is_alive(self):
-        return self._alive
-
-
-def test_drain_clears_only_when_new_imports_finish(s, mock_slskd):
-    threads = [_FakeThread(alive=False), _FakeThread(alive=True)]
-    # One finished import, none cleared yet -> sweep once and report count 1.
-    cleared = s._drain_completed_downloads(threads, 0)
-    assert cleared == 1
-    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
-    # No further completions -> no second slskd call, count unchanged.
-    cleared = s._drain_completed_downloads(threads, cleared)
-    assert cleared == 1
-    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
-    # The second import finishes -> sweep again.
-    threads[1]._alive = False
-    cleared = s._drain_completed_downloads(threads, cleared)
-    assert cleared == 2
-    assert mock_slskd.transfers.remove_completed_downloads.call_count == 2
+def test_remove_album_downloads_scoped_to_album_files(s, mock_slskd):
+    # Removes ONLY this album's own transfers (by id), never a global sweep that
+    # would wipe the succeeded tracks of an album still downloading its rest.
+    files = [
+        {"username": "u1", "id": "1", "filename": "a.flac"},
+        {"username": "u2", "id": "2", "filename": "b.flac"},
+    ]
+    s._remove_album_downloads(files)
+    assert mock_slskd.transfers.cancel_download.call_count == 2
+    mock_slskd.transfers.cancel_download.assert_any_call(username="u1", id="1", remove=True)
+    mock_slskd.transfers.cancel_download.assert_any_call(username="u2", id="2", remove=True)
+    # The blunt global sweep must NOT be used here.
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
 
 
-def test_drain_failure_keeps_count_for_retry(s, mock_slskd):
-    mock_slskd.transfers.remove_completed_downloads.side_effect = Exception("api down")
-    threads = [_FakeThread(alive=False)]
-    # Removal fails -> previous count kept so the next poll retries (no raise).
-    cleared = s._drain_completed_downloads(threads, 0)
-    assert cleared == 0
+def test_remove_album_downloads_swallows_per_file_failure(s, mock_slskd):
+    # A failed removal of one transfer must not strand the others (or raise).
+    mock_slskd.transfers.cancel_download.side_effect = [Exception("api down"), True]
+    files = [
+        {"username": "u1", "id": "1", "filename": "a.flac"},
+        {"username": "u2", "id": "2", "filename": "b.flac"},
+    ]
+    s._remove_album_downloads(files)
+    assert mock_slskd.transfers.cancel_download.call_count == 2
+
+
+# --------------------------------------------------------------------------- #
+# _remove_completed_downloads: the global sweep guard against in-flight albums
+# --------------------------------------------------------------------------- #
+def test_remove_completed_downloads_skips_global_sweep_when_albums_in_flight(s, mock_slskd):
+    # An album still in grab_list (a deferred/not-started or still-downloading one)
+    # may already have succeeded tracks in slskd; the blunt global sweep would wipe
+    # them, so it must be skipped while anything remains in flight.
+    from soularr.monitor import _remove_completed_downloads
+    threads = [object()]  # import_threads non-empty (truthy is all that's read)
+    _remove_completed_downloads(threads, grab_list={1: {"title": "T"}})
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
+
+
+def test_remove_completed_downloads_runs_global_sweep_when_fully_drained(s, mock_slskd):
+    # No album left in flight: it's safe to mop up any leftover cancelled/errored
+    # transfers with the global sweep.
+    from soularr.monitor import _remove_completed_downloads
+    threads = [object()]
+    _remove_completed_downloads(threads, grab_list={})
     assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
 
 

@@ -242,6 +242,14 @@ if (time.time() - start_time) > config.getint("Search Settings", "search_timeout
 
 ---
 
+### Bug: Continuous-mode cleanup removed in-progress albums' finished tracks
+
+**Problem:** The previous fix (`_drain_completed_downloads`) and the end-of-loop cleanup both called slskd's **global** `remove_completed_downloads()`, which deletes *every* `Completed, Succeeded` transfer. An album still downloading some of its tracks often already has others finished, and a sweep triggered by an *unrelated* album's import (or by a daemon shutdown that left in-flight albums to resume) would wipe those finished tracks. If a track was cleared before soularr polled its success, the next poll saw an HTTP 404, marked it `status_missing`, and eventually failed the still-in-progress album — re-searching and re-downloading an album whose files were already on disk.
+
+**Fix:** Replaced the global sweep with `_remove_album_downloads`, which removes only the just-imported album's own transfers (by id, via `cancel_download(..., remove=True)`), called from the import thread as each album finishes. This clears completed transfers continuously in daemon mode without ever touching another album's downloads. `_drain_completed_downloads` was removed; the end-of-loop `remove_completed_downloads()` now runs only at a fully-drained exit (no albums still in flight), so a shutdown that leaves in-flight albums in slskd can't wipe their succeeded partial files.
+
+---
+
 ### Bug: Search deletion crash on missing search
 
 **Problem:** `slskd.searches.delete(search["id"])` had no error handling. If SLSKD had already cleared the search, an unhandled exception crashed the run.

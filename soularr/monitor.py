@@ -171,6 +171,11 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         if entry is not None:
             soularr._release_album_load(entry)
         soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+        # Clear this album's now-finished transfers from slskd, scoped to its own
+        # files so still-in-flight albums keep their succeeded tracks (a global
+        # remove_completed_downloads here would wipe those). Done after the import
+        # completes, so a crash leaves the album "importing" for recovery instead.
+        soularr._remove_album_downloads(album_data["files"])
 
     def block_failing_peers(usernames):
         """
@@ -491,10 +496,22 @@ def _join_import_threads(import_threads, timeout=None):
     logger.info("All imports complete.")
 
 
-def _remove_completed_downloads(import_threads):
-    """Clear finished transfers from slskd once imports are done (best-effort)."""
+def _remove_completed_downloads(import_threads, grab_list=None):
+    """
+    Best-effort bulk clear of finished transfers from slskd at a fully-drained exit.
+
+    Only runs the GLOBAL remove when no album is still in flight (grab_list empty or
+    not supplied). slskd's remove_completed_downloads deletes EVERY "Completed,
+    Succeeded" transfer, including individual finished tracks of albums that are
+    still downloading their remaining tracks — so it must never run mid-stream or on
+    a shutdown that left in-flight albums in slskd to resume (their succeeded partial
+    files would be wiped, and the next poll would 404 them and fail the album).
+    Succeeded transfers of fully-imported albums are already cleared per-album by
+    _remove_album_downloads as each import finishes; this just mops up any leftover
+    cancelled/errored transfers once everything has drained.
+    """
     logger.info("All downloads complete.")
-    if import_threads:
+    if import_threads and not grab_list:
         try:
             soularr.slskd.transfers.remove_completed_downloads()
             logger.info("Removed completed downloads from SLSKD.")
@@ -502,34 +519,31 @@ def _remove_completed_downloads(import_threads):
             logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
 
 
-def _drain_completed_downloads(import_threads, last_cleared):
+def _remove_album_downloads(files):
     """
-    Continuous-mode housekeeping: clear finished transfers from slskd *as* imports
-    complete, not only at stream shutdown.
+    Remove just one finished album's transfers from slskd, scoped to its own files.
 
-    In discrete/run-once mode the window drains and _remove_completed_downloads runs
-    at the end of every cycle. A continuous stream (Phase 4.2 daemon default) never
-    returns to that exit until shutdown, so completed transfers would otherwise pile
-    up in slskd for the daemon's entire life — the regression where daemon mode
-    stopped clearing them.
+    Called when an album finishes importing so its completed transfers don't pile up
+    in slskd for the daemon's whole life (the daemon-mode regression), WITHOUT the
+    collateral damage of the global remove_completed_downloads: an album that is
+    still downloading may already have some tracks "Completed, Succeeded" in slskd,
+    and a global sweep would delete those out from under it. Deleting only this
+    album's transfer ids leaves every other album's downloads untouched.
 
-    Only sweeps when more imports have finished than were cleared last time, so idle
-    polls don't hit slskd and a busy stream makes at most one bulk removal per album
-    completion. Returns the completed-import count to carry into the next poll; on a
-    removal failure the previous count is kept so the sweep retries next poll. Safe
-    to clear succeeded transfers out from under still-in-flight albums: a vanished
-    "Completed, Succeeded" transfer is preserved by the status read and reconcile.
+    Best-effort: each transfer is already terminal (the album fully downloaded before
+    import), so a failed removal just leaves a stale completed entry in slskd — never
+    a lost file. Errors are swallowed per file so one failure can't strand the rest.
     """
-    done = sum(1 for t in import_threads if not t.is_alive())
-    if done <= last_cleared:
-        return last_cleared
-    try:
-        soularr.slskd.transfers.remove_completed_downloads()
-        logger.info("Removed completed downloads from SLSKD.")
-    except Exception:
-        logger.warning("Failed to remove completed downloads from SLSKD.", exc_info=True)
-        return last_cleared
-    return done
+    for file in files:
+        try:
+            soularr.slskd.transfers.cancel_download(
+                username=file["username"], id=file["id"], remove=True
+            )
+        except Exception:
+            logger.debug(
+                f"Failed to remove completed transfer {file.get('filename')} "
+                f"from slskd.", exc_info=True
+            )
 
 
 def monitor_downloads(grab_list, failed_grab):
@@ -596,7 +610,7 @@ def monitor_downloads(grab_list, failed_grab):
         # the process past shutdown_drain_seconds; otherwise wait for every import.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads)
+    _remove_completed_downloads(import_threads, grab_list)
 
 
 def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_ids,
@@ -748,10 +762,6 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     admit_retries_by_id = {}
     admitted_count = 0
     poll_count = 0
-    # Continuous-mode bookkeeping: how many imports we've already swept finished
-    # transfers for, so completed downloads are cleared from slskd as albums import
-    # rather than only at stream shutdown (see _drain_completed_downloads).
-    completed_imports_cleared = 0
     # Phase 4.4: optional background admit pool. enqueue_workers == 1 keeps the
     # literal Phase 1 inline path (no pool; _refill runs synchronously below). >1
     # submits one admit task per album to a persistent ThreadPoolExecutor so the slow
@@ -888,13 +898,10 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 state="running", admitted=len(grab_list), transferring=transferring,
                 pending=len(backlog),
             )
-            # Continuous streams never reach the end-of-loop _remove_completed_downloads
-            # until shutdown, so sweep finished transfers from slskd as imports complete.
-            # Discrete/run-once drains still clear at the loop exit below, unchanged.
-            if continuous:
-                completed_imports_cleared = soularr._drain_completed_downloads(
-                    import_threads, completed_imports_cleared
-                )
+            # Completed albums clear their own transfers from slskd as they import
+            # (threaded_import -> _remove_album_downloads), so a continuous stream no
+            # longer needs a mid-loop bulk sweep — and never risks wiping the succeeded
+            # tracks of an album still downloading its remaining ones.
             # --- NOT-STARTED GRACE (windowed only) ---
             if not shutting_down:
                 soularr._apply_not_started_grace(
@@ -956,5 +963,5 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
         # background and their albums resume via reconcile next start.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads)
+    _remove_completed_downloads(import_threads, grab_list)
     return admitted_count
