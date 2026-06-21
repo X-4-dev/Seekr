@@ -372,34 +372,53 @@ class TestAcquireLockFile:
         lock = tmp_path / ".soularr.lock"
         s.lock_file_path = str(lock)
         assert s.acquire_lock_file() is True
+        # PID is still written, for diagnostics only.
         assert lock.read_text() == str(os.getpid())
 
-    def test_blocked_by_live_pid(self, s, tmp_path):
-        # This test process's own PID is guaranteed alive.
+    def test_blocked_by_live_holder(self, s, tmp_path):
+        # The lock is an OS advisory lock, not a PID comparison: it's "held" only
+        # while some live file handle holds it. Acquire it (fd A), then simulate a
+        # *second* instance that doesn't know about fd A by clearing the module
+        # handle without closing the still-open, still-locked fd. The second
+        # acquire must be refused by the kernel lock.
         lock = tmp_path / ".soularr.lock"
-        lock.write_text(str(os.getpid()))
         s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        s.utils._lock_fd = None  # forget the handle but leave fd A open + locked
         assert s.acquire_lock_file() is False
 
-    def test_stale_dead_pid_replaced(self, s, tmp_path):
-        import subprocess
-        # Spawn a short-lived process; once it has exited its PID is dead.
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
+    def test_stale_lock_reacquirable_after_holder_gone(self, s, tmp_path):
+        # Models the production crash: a container is hard-killed, leaving the
+        # lock FILE on the persisted volume. The kernel releases the advisory lock
+        # when the holder dies (closing its fd here stands in for that), so the
+        # next instance must acquire despite the leftover file (and its stale PID).
         lock = tmp_path / ".soularr.lock"
-        lock.write_text(str(proc.pid))
         s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        held = s.utils._lock_fd
+        os.close(held)            # holder "dies" -> kernel drops the lock
+        s.utils._lock_fd = None   # ...but the file (with the old PID) remains
+        assert lock.exists()
         assert s.acquire_lock_file() is True
         assert lock.read_text() == str(os.getpid())
 
-    def test_old_format_lock_treated_stale(self, s, tmp_path):
-        # Pre-PID versions wrote the literal string "locked"; a leftover lock
-        # in that format can't be checked for liveness, so it's replaced.
+    def test_old_format_lock_not_blocking(self, s, tmp_path):
+        # A leftover file with junk content (e.g. the pre-PID "locked" format) is
+        # not a held OS lock, so it must not block a fresh acquire.
         lock = tmp_path / ".soularr.lock"
         lock.write_text("locked")
         s.lock_file_path = str(lock)
         assert s.acquire_lock_file() is True
         assert lock.read_text() == str(os.getpid())
+
+    def test_release_unlocks_and_removes(self, s, tmp_path):
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        s.release_lock_file()
+        assert not lock.exists()
+        # Re-acquirable after release.
+        assert s.acquire_lock_file() is True
 
 
 # --------------------------------------------------------------------------- #
@@ -407,11 +426,13 @@ class TestAcquireLockFile:
 # --------------------------------------------------------------------------- #
 class TestMain:
     def test_already_running_exits(self, s, monkeypatch, tmp_path):
-        # Lock held by a live process (this test process) -> refuse to start.
+        # Lock already held by another live instance (acquire returns False)
+        # -> refuse to start, and leave the other instance's lock untouched.
         lock = tmp_path / ".soularr.lock"
-        lock.write_text(str(os.getpid()))
+        lock.write_text("other-instance")
         monkeypatch.setattr(sys, "argv", ["soularr.py"])
         monkeypatch.setattr(s, "is_docker", lambda: False)
+        monkeypatch.setattr(s, "acquire_lock_file", lambda: False)
 
         def fake_setup_file_paths(args):
             s.lock_file_path = str(lock)
@@ -422,7 +443,7 @@ class TestMain:
         assert exc.value.code == 1
         # The other instance's lock must be left in place.
         assert lock.exists()
-        assert lock.read_text() == str(os.getpid())
+        assert lock.read_text() == "other-instance"
 
     def test_happy_path_no_records(self, s, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", ["soularr.py"])

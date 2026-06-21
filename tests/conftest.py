@@ -151,7 +151,16 @@ def reset_state(monkeypatch, tmp_path):
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
 
+    # Single-instance lock is now an OS advisory lock held via a module-level fd
+    # (soularr.utils._lock_fd). Clear it before and after each test so a test that
+    # acquires the lock can never leak a held fd (or a "still locked" state) into
+    # the next test.
+    soularr.utils._lock_fd = None
+
     yield
+
+    if soularr.utils._lock_fd is not None:
+        soularr.release_lock_file()
 
 
 @pytest.fixture

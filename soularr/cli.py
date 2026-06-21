@@ -334,7 +334,8 @@ def main():
         soularr.stats_close()
         if folder_cache_loaded:
             soularr.save_folder_cache(soularr.folder_cache_path, soularr.folder_cache, max_folders=soularr.folder_cache_max_folders)
-        # Only remove a lock this process actually acquired — a --no-lock-file
-        # run must not delete the lock of a concurrently running instance.
-        if lock_acquired and os.path.exists(soularr.lock_file_path):
-            os.remove(soularr.lock_file_path)
+        # Release only a lock this process actually acquired (release_lock_file
+        # is itself a no-op when we don't hold it), so a --no-lock-file run never
+        # disturbs a concurrently running instance's lock.
+        if lock_acquired:
+            soularr.release_lock_file()

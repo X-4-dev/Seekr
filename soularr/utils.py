@@ -78,27 +78,98 @@ def _pid_running(pid):
     return True
 
 
+# Open fd of the lock we currently own, kept open for the whole process lifetime
+# so the kernel keeps the advisory lock held. None when we don't hold the lock.
+_lock_fd = None
+
+# Windows byte-range locks are mandatory (they block reads of the locked bytes),
+# so lock a single byte at a high offset that never holds data — the diagnostic
+# PID written at offset 0 then stays readable by other handles. The offset is
+# arbitrary but fixed so all instances contend on the same byte. (POSIX flock is
+# advisory and whole-file, so it ignores this.)
+_WIN_LOCK_OFFSET = 0x10000000
+
+
+def _try_lock_fd(fd):
+    """
+    Take a non-blocking exclusive OS advisory lock on ``fd`` (flock on POSIX,
+    msvcrt on Windows). Returns True if acquired, False if another open handle
+    already holds it. The lock is tied to the open file, so the kernel releases
+    it automatically when the holder dies — even on SIGKILL — which is exactly
+    what makes it safe against a hard-killed process leaving a stale lock.
+    """
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, _WIN_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
 def acquire_lock_file():
     """
-    Attempts to take the lock by writing this process's PID to the lock file.
-    Returns True on success. A lock file left behind by a crashed or killed
-    process (its PID no longer running) is treated as stale and replaced, so
-    a hard kill doesn't require manually deleting the lock. Unreadable
-    contents (e.g. the pre-PID "locked" format from older versions) are also
-    treated as stale.
+    Take the single-instance lock with an OS-level advisory lock held open for
+    the whole process lifetime. Returns True on success, False if another live
+    instance already holds it.
+
+    This deliberately does NOT rely on the PID written in the file to decide
+    whether the lock is held. A PID check is unreliable inside a container: PIDs
+    there are small and recycled, so a restarted daemon routinely reclaims the
+    dead instance's PID (or the always-running WebUI occupies it), making a
+    stale lock look "live". The daemon then mistakes itself for a second
+    instance and exits before logging is even configured — an instant,
+    log-less crash-loop. The kernel advisory lock sidesteps this entirely: it is
+    released automatically when the previous holder dies (including SIGKILL), so
+    a non-graceful container kill never leaves a lock that blocks the next start.
+    The PID is still written, but for human diagnostics only.
     """
-    if os.path.exists(soularr.lock_file_path):
-        try:
-            with open(soularr.lock_file_path, "r") as f:
-                pid = int(f.read().strip())
-        except (ValueError, IOError):
-            pid = None
-        if soularr._pid_running(pid):
-            return False
-        logger.info(f"Removing stale lock file (process {pid} is not running).")
-    with open(soularr.lock_file_path, "w") as f:
-        f.write(str(os.getpid()))
+    global _lock_fd
+    if _lock_fd is not None:
+        return True
+    fd = os.open(soularr.lock_file_path, os.O_RDWR | os.O_CREAT, 0o644)
+    if not _try_lock_fd(fd):
+        os.close(fd)
+        return False
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        os.fsync(fd)
+    except OSError:
+        # Writing the diagnostic PID is best-effort; we still hold the lock.
+        pass
+    _lock_fd = fd
     return True
+
+
+def release_lock_file():
+    """
+    Release a lock previously taken by ``acquire_lock_file`` and remove the lock
+    file. No-op if this process doesn't hold the lock, so it is safe to call
+    unconditionally on shutdown (and a ``--no-lock-file`` run won't touch a
+    concurrent instance's lock).
+    """
+    global _lock_fd
+    if _lock_fd is None:
+        return
+    try:
+        os.close(_lock_fd)
+    except OSError:
+        pass
+    _lock_fd = None
+    try:
+        if os.path.exists(soularr.lock_file_path):
+            os.remove(soularr.lock_file_path)
+    except OSError:
+        pass
 
 
 def resolve_log_path(filename=None):
