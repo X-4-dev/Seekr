@@ -11,12 +11,14 @@ it only on a trusted network.
 import os
 import json
 import time
+import hmac
+import signal
 import tempfile
 import configparser
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from soularr import stats
+from soularr import stats, control
 
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
@@ -26,6 +28,101 @@ STATS_DB_FILENAME = "stats.db"
 # Daemon status filename, kept in sync with soularr.config_loader.setup_file_paths
 # (var_dir/status.json).
 STATUS_FILENAME = "status.json"
+# Daemon control command file (Seekr integration Phase 2/3), kept in sync with
+# soularr.config_loader.setup_file_paths (var_dir/control.json). The WebUI writes
+# pause/resume/run commands here; the daemon reads them. See soularr/control.py.
+CONTROL_FILENAME = "control.json"
+# Single-instance lock file, kept in sync with setup_file_paths
+# (var_dir/.soularr.lock). Carries the daemon's pid (diagnostic) used for the
+# low-latency SIGUSR1 "run now" wake.
+LOCK_FILENAME = ".soularr.lock"
+
+
+def resolve_control_config(config_dir):
+    """
+    Resolve the inbound control secret and the open opt-in for the mutating control
+    API, in the WebUI's own process (it doesn't run soularr's config_loader).
+
+    Reads ``[WebUI] api_key`` / ``allow_unauthenticated_control`` from config.ini,
+    expanding env vars like soularr's EnvInterpolation, and falls back to the
+    ``SOULARR_API_KEY`` env var for the key (so the secret can be env-only). Returns
+    ``(api_key_or_None, allow_open_bool)``.
+    """
+    api_key = os.environ.get("SOULARR_API_KEY", "").strip() or None
+    allow_open = False
+    config_path = _get_config_path(config_dir)
+    if os.path.exists(config_path):
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read(config_path)
+            raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
+            if raw:
+                api_key = raw
+            allow_open = parser.getboolean(
+                "WebUI", "allow_unauthenticated_control", fallback=False
+            )
+        except (configparser.Error, ValueError):
+            pass
+    return api_key, allow_open
+
+
+def _pid_is_soularr(pid):
+    """
+    Confirm `pid` belongs to a live soularr process by inspecting /proc/<pid>/cmdline
+    (Linux, where the daemon runs). Returns True only if the command line clearly
+    identifies soularr; returns False on any doubt — a missing/unreadable cmdline, a
+    different process, or a platform without /proc.
+
+    This is the guard that makes signalling the lock-file pid safe. The pid in
+    .soularr.lock is written diagnostically and is NOT cleared when the daemon dies
+    in a container (the kernel advisory lock handles liveness, not the file), so the
+    file can carry a STALE pid. If the OS has recycled that pid for an unrelated
+    process, signalling it would deliver SIGUSR1 to a stranger — and SIGUSR1's
+    default disposition TERMINATES a process that doesn't handle it. Verifying the
+    target is actually soularr before signalling prevents killing a recycled-pid
+    bystander; when in doubt we skip the signal and let the authoritative control
+    file trigger the daemon on its next poll.
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            # cmdline is NUL-separated argv; decode loosely and match our module name.
+            cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
+    except OSError:
+        return False
+    return "soularr" in cmdline.lower()
+
+
+def _signal_daemon(var_dir):
+    """
+    Best-effort low-latency "run now" wake: send SIGUSR1 to the daemon pid recorded
+    in the lock file so it collapses its idle poll sleep immediately. Returns True
+    if a signal was delivered. The control-file command written alongside is the
+    authoritative, portable trigger — this is purely a latency optimisation — so
+    every failure path (no lock file, unreadable/stale pid, non-POSIX platform, dead
+    process, or a pid that isn't soularr) is swallowed and the daemon still picks the
+    command up within one poll.
+
+    POSIX-only (SIGUSR1); a no-op returning False elsewhere. Never signals our own
+    pid (the WebUI), which would be a same-process self-signal, not the daemon, and
+    never signals a pid that doesn't verifiably belong to a soularr process (see
+    _pid_is_soularr) — the lock file can hold a stale, recycled pid.
+    """
+    if not hasattr(signal, "SIGUSR1"):
+        return False
+    try:
+        with open(os.path.join(var_dir, LOCK_FILENAME)) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not _pid_is_soularr(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except OSError:
+        return False
 
 
 def _get_config_path(config_dir):
@@ -120,11 +217,56 @@ def _tail_log(log_path):
         f.close()
 
 
-def create_app(config_dir, var_dir):
-    """Build the Flask app bound to the given config/var directories."""
+def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=False):
+    """
+    Build the Flask app bound to the given config/var directories.
+
+    control_api_key / allow_open_control gate the MUTATING control endpoints
+    (/api/run, /api/pause, /api/resume) that Seekr drives. With a key set, those
+    requests must carry a matching ``X-API-Key`` header; with no key set they are
+    refused (403) unless allow_open_control opts in — so an unconfigured instance on
+    a shared network can't be triggered by anyone. The read-only endpoints
+    (/api/status, /api/stats, /api/config, log stream) stay open as before.
+    """
     app = Flask(__name__)
     app.config["CONFIG_DIR"] = config_dir
     app.config["VAR_DIR"] = var_dir
+
+    def _control_key_error():
+        """
+        Return a Flask (response, status) tuple if the request must be rejected for
+        the mutating control endpoints, else None to proceed. Uses a constant-time
+        comparison so the key can't be recovered by timing.
+        """
+        if control_api_key:
+            provided = request.headers.get("X-API-Key", "")
+            # Compare as UTF-8 bytes, not str: hmac.compare_digest raises TypeError
+            # on str operands containing non-ASCII characters, so an attacker (or a
+            # misconfigured client) sending a non-ASCII X-API-Key header would crash
+            # the comparison into a 500 instead of a clean 401. Encoding both sides
+            # keeps the comparison constant-time and total over any header value.
+            if not hmac.compare_digest(
+                provided.encode("utf-8"), control_api_key.encode("utf-8")
+            ):
+                return jsonify({"ok": False, "error": "invalid or missing API key"}), 401
+            return None
+        if allow_open_control:
+            return None
+        return jsonify({
+            "ok": False,
+            "error": "control API key not configured; mutating endpoints disabled",
+        }), 403
+
+    def _dispatch_control(command, signal_after=False):
+        """Auth, then write the command to control.json (and optionally wake the daemon)."""
+        rejection = _control_key_error()
+        if rejection is not None:
+            return rejection
+        control_path = os.path.join(app.config["VAR_DIR"], CONTROL_FILENAME)
+        if not control.write_control(control_path, command):
+            return jsonify({"ok": False, "error": "failed to write control command"}), 500
+        signalled = _signal_daemon(app.config["VAR_DIR"]) if signal_after else False
+        return jsonify({"ok": True, "command": command, "signalled": signalled})
 
     @app.route("/")
     def index():
@@ -204,5 +346,26 @@ def create_app(config_dir, var_dir):
             return jsonify({"exists": False})
         data["exists"] = True
         return jsonify(data)
+
+    # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
+    # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
+    # control.json (read by the daemon loop + windowed monitor). Auth-gated; the
+    # read-only /api/status above stays open for Seekr to poll.
+    @app.route("/api/run", methods=["POST"])
+    def run_now():
+        # "run now": write the command AND send SIGUSR1 to collapse the daemon's
+        # idle sleep for a prompt cycle (signal is best-effort; the file triggers it
+        # within one poll regardless).
+        return _dispatch_control("run", signal_after=True)
+
+    @app.route("/api/pause", methods=["POST"])
+    def pause():
+        # Suspend admission of new albums; in-flight downloads finish. Picked up at
+        # the next cycle top / windowed poll (no wake signal needed).
+        return _dispatch_control("pause")
+
+    @app.route("/api/resume", methods=["POST"])
+    def resume():
+        return _dispatch_control("resume")
 
     return app
