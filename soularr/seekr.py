@@ -10,6 +10,17 @@ import soularr
 logger = logging.getLogger("soularr")
 
 
+def _seekr_headers() -> dict:
+    """
+    Auth headers for outbound Seekr calls: {"X-API-Key": <key>} when
+    soularr.seekr_api_key is set, else an empty dict (no header) so an
+    unconfigured deploy keeps the original no-auth behaviour.
+    """
+    if soularr.seekr_api_key:
+        return {"X-API-Key": soularr.seekr_api_key}
+    return {}
+
+
 def delete_from_wanted(album_id):
     """
     Removes an album from Seekr's wanted list. Never raises — a Seekr
@@ -17,7 +28,7 @@ def delete_from_wanted(album_id):
     """
     url = soularr.seekr_host_url.rstrip("/") + f"/albums/{album_id}/wanted"
     try:
-        response = requests.delete(url, timeout=10)
+        response = requests.delete(url, headers=_seekr_headers(), timeout=10)
         response.raise_for_status()
         logger.info(f"Removed album {album_id} from Seekr wanted list")
         return True
@@ -34,7 +45,7 @@ def get_records() -> list:
     """
     url = soularr.seekr_host_url.rstrip("/") + "/wanted"
     try:
-        response = requests.get(url, timeout=30)
+        response = requests.get(url, headers=_seekr_headers(), timeout=30)
         response.raise_for_status()
         records = response.json()
     except requests.exceptions.RequestException as ex:

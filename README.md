@@ -427,6 +427,12 @@ api_key = your_lidarr_api_key
 host_url = http://localhost:8686
 download_dir = /path/to/lidarr/downloads
 
+# NEW: Optional outbound auth for the Seekr source ([Seekr] api_key in config.ini).
+# When your Seekr instance enforces SEEKR_API_KEY, set this so Soularr sends it as
+# the X-API-Key header on the wanted-list pull and the wanted DELETE; an unset
+# value makes every call 403. Leave unset when Seekr has no key.
+# api_key = your_seekr_api_key
+
 [Slskd]
 api_key = your_slskd_api_key
 host_url = http://localhost:5030

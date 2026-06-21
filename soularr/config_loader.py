@@ -139,6 +139,10 @@ def load_settings(cfg):
         logger.info("Processed dir not set; completed albums remain in the download dir")
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]
+    # Optional. Sent as X-API-Key on every outbound Seekr call. Empty/whitespace ->
+    # None so an unset key preserves the original no-auth behaviour. Required once
+    # Seekr enforces SEEKR_API_KEY, or every wanted-list call 403s.
+    soularr.seekr_api_key = cfg.get("Seekr", "api_key", fallback="").strip() or None
     # Minimum transfer speed (bytes/sec) a file must maintain between poll
     # cycles — measured from bytesTransferred deltas — to not count as stalled.
     # Default: 100 bytes/sec — anything slower counts as no progress.

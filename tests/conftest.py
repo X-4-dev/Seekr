@@ -27,6 +27,9 @@ _DEFAULT_GLOBALS = {
     "processed_dir": None,
     "slskd_host_url": "http://slskd:5030",
     "seekr_host_url": "http://seekr:8001",
+    # Phase 1 outbound auth. Default None = no X-API-Key header, matching the
+    # original no-auth behaviour; tests that exercise auth set it explicitly.
+    "seekr_api_key": None,
     "delete_searches": True,
     "stalled_speed_threshold": 100,
     "stalled_speed_polls": 12,

@@ -44,6 +44,11 @@ slskd_download_dir = None
 processed_dir = None
 slskd_host_url = None
 seekr_host_url = None
+# Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
+# delete_from_wanted). None/empty = send no auth header (original behaviour). The
+# moment Seekr enforces an API key, an unset value here makes every wanted-list
+# call 403, so this protects the data path. See seekr._seekr_headers.
+seekr_api_key = None
 delete_searches = None
 stalled_speed_threshold = None
 stalled_speed_polls = None

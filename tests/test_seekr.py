@@ -22,6 +22,35 @@ class TestDeleteFromWanted:
                             MagicMock(side_effect=requests.exceptions.ConnectionError("down")))
         assert s.delete_from_wanted(5) is False
 
+    def test_sends_api_key_header_when_set(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.seekr_api_key = "secret"
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        delete = MagicMock(return_value=resp)
+        monkeypatch.setattr(s.requests, "delete", delete)
+        s.delete_from_wanted(5)
+        assert delete.call_args.kwargs["headers"] == {"X-API-Key": "secret"}
+
+    def test_omits_api_key_header_when_unset(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.seekr_api_key = None
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        delete = MagicMock(return_value=resp)
+        monkeypatch.setattr(s.requests, "delete", delete)
+        s.delete_from_wanted(5)
+        assert delete.call_args.kwargs["headers"] == {}
+
+    def test_403_handled_like_any_request_exception(self, s, monkeypatch):
+        # A Seekr that enforces the key 403s a keyless call; it must be swallowed
+        # like any other RequestException (return False, never raise).
+        s.seekr_host_url = "http://seekr:8001"
+        resp = MagicMock()
+        resp.raise_for_status.side_effect = requests.exceptions.HTTPError("403 Forbidden")
+        monkeypatch.setattr(s.requests, "delete", MagicMock(return_value=resp))
+        assert s.delete_from_wanted(5) is False
+
     def test_http_error_returns_false(self, s, monkeypatch):
         s.seekr_host_url = "http://seekr:8001"
         resp = MagicMock()
@@ -71,4 +100,31 @@ class TestGetRecords:
         s.max_albums_per_run = 0
         monkeypatch.setattr(s.requests, "get",
                             MagicMock(return_value=self._resp({"not": "a list"})))
+        assert s.get_records() == []
+
+    def test_sends_api_key_header_when_set(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.max_albums_per_run = 0
+        s.seekr_api_key = "secret"
+        get = MagicMock(return_value=self._resp([]))
+        monkeypatch.setattr(s.requests, "get", get)
+        assert s.get_records() == []
+        assert get.call_args.kwargs["headers"] == {"X-API-Key": "secret"}
+
+    def test_omits_api_key_header_when_unset(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        s.max_albums_per_run = 0
+        s.seekr_api_key = None
+        get = MagicMock(return_value=self._resp([]))
+        monkeypatch.setattr(s.requests, "get", get)
+        assert s.get_records() == []
+        assert get.call_args.kwargs["headers"] == {}
+
+    def test_403_returns_empty_without_key(self, s, monkeypatch):
+        # Seekr enforcing SEEKR_API_KEY 403s a keyless pull; get_records must log
+        # and return [] like any other RequestException (no raise).
+        s.seekr_host_url = "http://seekr:8001"
+        resp = MagicMock()
+        resp.raise_for_status.side_effect = requests.exceptions.HTTPError("403 Forbidden")
+        monkeypatch.setattr(s.requests, "get", MagicMock(return_value=resp))
         assert s.get_records() == []
