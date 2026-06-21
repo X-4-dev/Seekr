@@ -7,6 +7,7 @@ services:
       - PUID=1000
       - PGID=1000
       - TZ=Etc/UTC
+      - DAEMON_MODE=true
       #Script interval in seconds
       - SCRIPT_INTERVAL=300
       #WebUI (log viewer + config editor). Set to false to disable.
