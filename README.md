@@ -897,6 +897,8 @@ Two independent secrets, one per direction — **don't conflate them**:
 2. On seekr, set `SOULARR_URL = http://<soularr-tailscale-ip>:8265` and `SOULARR_API_KEY` to the same value as Soularr's `[WebUI] api_key`. `SOULARR_URL` is editable from the Settings page; `SOULARR_API_KEY` is env-only.
 3. Open **Admin → Downloader**. With only `SOULARR_URL` set you get live status (read-only); add `SOULARR_API_KEY` to enable the Run / Pause / Resume controls.
 
+For a step-by-step runbook to migrate an **already-running** Soularr (one that's been reading seekr's wanted list) onto this control path — including the ordering that keeps the data path from 403ing when you enable `SEEKR_API_KEY`, and rollback — see [`SOULARR_DEPLOYMENT.md`](SOULARR_DEPLOYMENT.md).
+
 ### What the panel shows
 
 - **Liveness from the heartbeat, not the reported state.** A crashed daemon leaves its last `state` (e.g. `running`) frozen in its status file, so the panel keys off heartbeat *age* instead: a stale heartbeat renders as **Down** regardless of `state`. The threshold is generous (~15 min) because an idle daemon only heartbeats once per its poll interval (Soularr's default is 300s).
