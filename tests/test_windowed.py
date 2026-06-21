@@ -225,6 +225,31 @@ class TestMonitorDownloadsWindowed:
         assert called["poll"] == 1
         assert called["refill"] == 0  # nothing in backlog to admit
 
+    def test_residual_importing_album_does_not_wedge_exit(self, s, monkeypatch):
+        # Phase 4.8 regression: an orphaned album left marked "importing" (e.g. its
+        # startup recovery hit an unexpected exception) seeds grab_list but is SKIPPED
+        # by _poll_cycle and removed by no thread this run. The non-continuous windowed
+        # driver must still drain and exit — counting only non-importing albums as in
+        # flight — instead of polling forever waiting for grab_list to empty.
+        s.max_active_albums = 2
+        called = {"poll": 0}
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            # Mimic _poll_cycle: never touch the importing album (it's skipped).
+            called["poll"] += 1
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        grab = {7: {"import_state": "importing", "files": [], "title": "T", "artist": "A"}}
+        # Would hang forever before the fix (grab_list never empties).
+        admitted = s.monitor_downloads_windowed(grab, deque(), [], [], set(), {})
+        assert admitted == 0
+        assert called["poll"] == 1          # one poll, then exit
+        assert 7 in grab                    # left journaled for next-start recovery
+
     def test_transferring_target_gates_admission(self, s, monkeypatch):
         # Phase 4.1: with a ceiling of 4 and a transferring target of 2, admission
         # fills to the ceiling first, pauses once >= 2 albums are downloading even

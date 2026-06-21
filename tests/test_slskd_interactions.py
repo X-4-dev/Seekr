@@ -698,3 +698,16 @@ class TestReconcileInFlight:
         assert list(result.keys()) == [7]
         assert all(isinstance(k, int) for k in result)
         assert result[7] is entry  # same object, extras intact
+
+    def test_importing_album_kept_even_when_transfers_gone(self, s, mock_slskd, monkeypatch):
+        # Phase 4.8: an album whose import was interrupted (marked "importing") has
+        # completed transfers that may already be gone from slskd. It must survive
+        # reconcile so recover_pending_imports can re-drive it — not be dropped as
+        # "vanished" — and nothing must be cancelled.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        entry = self._album([("u", "a", "Completed, Succeeded")], import_state="importing")
+        result = s.reconcile_in_flight({1: entry})
+        assert 1 in result          # kept despite its transfer being absent
+        assert cancelled == []       # nothing cancelled

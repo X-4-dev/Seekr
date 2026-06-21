@@ -6,11 +6,18 @@ import os
 import copy
 import json
 import logging
+import threading
+import itertools
 from datetime import datetime
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Per-process monotonic counter making each _atomic_write's temp filename unique
+# even for concurrent writers in the SAME process. itertools.count().__next__ is
+# atomic under the GIL, so no lock is needed.
+_tmp_seq = itertools.count()
 
 
 def _atomic_write(file_path, write_fn):
@@ -32,11 +39,16 @@ def _atomic_write(file_path, write_fn):
     raise. It is created with a plain open() that fails fast if the directory is
     unwritable (unlike tempfile.mkstemp, which retries TMP_MAX times on Windows).
     The pid suffix keeps two Soularr instances sharing the same files from
-    colliding on the temp name; within one instance, writes to any given file
-    are already serialized (the denylist by search_failure_lock, the rest from a
-    single thread).
+    colliding on the temp name. Phase 4.8: grab_list is now saved concurrently
+    from multiple threads (import threads remove their album and re-save on
+    completion, alongside the driver's own saves), so the temp name also carries a
+    thread id + a per-process monotonic counter — otherwise two concurrent writers
+    would share one ``{file}.{pid}.tmp`` path, truncating each other mid-write and
+    leaving a corrupt/half-written file or losing a save to a failed os.replace.
+    The deepcopy snapshot is taken under grab_list_lock (save_grab_list_locked), so
+    each writer serializes the snapshot itself onto its own temp file.
     """
-    tmp_path = f"{file_path}.{os.getpid()}.tmp"
+    tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
     try:
         with open(tmp_path, "w") as f:
             write_fn(f)

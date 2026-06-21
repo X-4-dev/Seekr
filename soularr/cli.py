@@ -309,6 +309,10 @@ def main():
                 in_flight = soularr.reconcile_in_flight(
                     soularr.load_grab_list(soularr.grab_list_file_path)
                 )
+                # Re-drive any import interrupted by a prior crash/shutdown (Phase
+                # 4.8). Idempotent; on success the album leaves in_flight so it isn't
+                # also resumed as an in-flight download.
+                in_flight = soularr.recover_pending_imports(in_flight)
                 wanted_records = soularr.collect_wanted_records()
                 if len(wanted_records) > 0 or in_flight:
                     soularr.stats_start_run()

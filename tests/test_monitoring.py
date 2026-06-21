@@ -583,3 +583,92 @@ class TestMonitorDownloads:
         s.monitor_downloads(grab_list, failed)
         assert imported == [1]
         assert failed == []
+
+
+# --------------------------------------------------------------------------- #
+# Phase 4.8: crash-safe import journaling in _poll_cycle's completion path
+# --------------------------------------------------------------------------- #
+class TestImportJournaling:
+    def _completed_grab(self):
+        return {1: {
+            "title": "T", "artist": "A", "reserved_users": ["u"],
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "Completed, Succeeded",
+                                  "bytesTransferred": 10, "averageSpeed": 0}}],
+        }}
+
+    def test_marks_importing_and_persists_before_launch_then_removes(self, s, mock_slskd, monkeypatch):
+        import threading
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        grab_list = self._completed_grab()
+        s.user_load = {"u": 1}
+        saved_states = []
+        monkeypatch.setattr(s, "save_grab_list",
+                            lambda p, g: saved_states.append(g.get(1, {}).get("import_state")))
+        observed = {}
+        release = threading.Event()
+
+        def blocking_import(data, failed):
+            # While the import runs, the album is STILL in grab_list marked importing.
+            observed["state"] = grab_list.get(1, {}).get("import_state")
+            observed["present"] = 1 in grab_list
+            release.wait(5)
+
+        monkeypatch.setattr(s, "process_completed_album", blocking_import)
+        import_threads = []
+        s._poll_cycle(grab_list, [], import_threads, threading.Lock())
+        # The import thread is mid-flight: album journaled importing, not yet removed.
+        assert observed.get("state") == "importing"
+        assert observed.get("present") is True
+        # The importing mark was persisted BEFORE the import body ran.
+        assert "importing" in saved_states
+        release.set()
+        for t in import_threads:
+            t.join(5)
+        # After the import finishes: album removed, reservation released exactly once.
+        assert 1 not in grab_list
+        assert s.user_load["u"] == 0
+
+    def test_killed_import_leaves_album_importing(self, s, mock_slskd, monkeypatch):
+        # Simulate a shutdown-drain timeout abandoning the import thread mid-move: the
+        # album must remain in the persisted grab_list marked importing (recoverable).
+        import threading
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        grab_list = self._completed_grab()
+        persisted = {}
+        monkeypatch.setattr(s, "save_grab_list",
+                            lambda p, g: persisted.update(snapshot=dict(g)))
+        wedged = threading.Event()
+
+        def wedged_import(data, failed):
+            wedged.set()
+            threading.Event().wait(30)   # never returns within the test
+
+        monkeypatch.setattr(s, "process_completed_album", wedged_import)
+        import_threads = []
+        s._poll_cycle(grab_list, [], import_threads, threading.Lock())
+        assert wedged.wait(5)
+        # The import is abandoned (still running); the album is journaled importing in
+        # both the live and persisted grab_list, so reconcile+recovery can rescue it.
+        assert grab_list[1]["import_state"] == "importing"
+        assert persisted["snapshot"][1]["import_state"] == "importing"
+
+    def test_importing_album_skipped_on_subsequent_poll(self, s, mock_slskd, monkeypatch):
+        # An album already marked importing is owned by its import thread; a later
+        # poll must not re-read its status, re-classify, or re-launch the import.
+        import threading
+        grab_list = {1: {
+            "title": "T", "artist": "A", "import_state": "importing",
+            "files": [{"username": "u", "id": "1", "filename": "f", "file_dir": "d"}],
+        }}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda d, f: pytest.fail("import must not be re-launched"))
+        any_downloading, _read_failed, state_by_id = s._poll_cycle(
+            grab_list, [], [], threading.Lock())
+        mock_slskd.transfers.get_download.assert_not_called()
+        assert any_downloading is False
+        assert state_by_id == {}
+        assert 1 in grab_list  # still journaled, untouched

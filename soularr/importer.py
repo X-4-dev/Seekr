@@ -67,9 +67,19 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
             shutil.move(src_file, dst_file)
             moved_files_history.append((src_file, dst_file))
         except FileNotFoundError:
-            # Source file is missing even though the album was reported complete.
-            # Staging would produce a truncated album, so roll back and fail it for
-            # re-search rather than importing it short.
+            # Phase 4.8 idempotency: re-running an import that was interrupted
+            # mid-move (e.g. a shutdown-drain timeout killed the import thread), the
+            # source is gone because a prior attempt already moved THIS file into the
+            # staging folder. If it is already present at dst at the expected size,
+            # treat it as already-moved and continue rather than rolling back. It is
+            # deliberately NOT added to moved_files_history: a later rollback must not
+            # move a previously-staged file back to a source that no longer exists.
+            if os.path.isfile(dst_file) and os.path.getsize(dst_file) == file.get("size"):
+                logger.info(f"File already staged (resuming interrupted import): {dst_file}")
+                continue
+            # Source file is missing even though the album was reported complete and
+            # the destination isn't a valid already-staged copy. Staging would produce
+            # a truncated album, so roll back and fail it for re-search.
             logger.error(
                 f"Source file missing at import, cannot stage complete album: {src_file}. "
                 f"Rolling back and failing album for re-search."
@@ -195,3 +205,51 @@ def process_completed_album(album_data, failed_grab):
     # thread; the recorder serialises its own writes.
     soularr.stats_record_grab(album_data, "imported")
     soularr.delete_from_wanted(album_data["album_id"])
+
+
+def recover_pending_imports(loaded):
+    """
+    Re-drive imports interrupted before they finished (Phase 4.8).
+
+    The monitor marks an album import_state="importing" and persists it BEFORE
+    launching the import thread, and removes it from grab_list only once the import
+    finishes. So if the process was stopped while an import was mid-move (e.g. a
+    shutdown-drain deadline abandoned the daemon import thread), the album is still
+    in the persisted grab_list marked "importing" — not in slskd (its transfers
+    completed and were cleaned up) and not cleanly imported. Without recovery it
+    would be a half-moved album silently lost.
+
+    For each loaded entry marked "importing", re-run process_completed_album, which
+    is now idempotent (move_files_to_import_folder treats an already-staged file as
+    moved), so a partially-moved album completes instead of erroring. On normal
+    return — success OR a clean failure (rolled back + accounted) — the entry is
+    removed from `loaded` so it isn't also resumed as an in-flight download. Only an
+    unexpected crash leaves it marked "importing" for the next start to retry.
+
+    Called right beside reconcile_in_flight on every start (run-once and daemon).
+    Mutates and returns `loaded`.
+    """
+    if not loaded:
+        return loaded
+    pending = [aid for aid, entry in loaded.items()
+               if isinstance(entry, dict) and entry.get("import_state") == "importing"]
+    if not pending:
+        return loaded
+    logger.info(f"Recovering {len(pending)} interrupted import(s) from a previous run.")
+    for album_id in pending:
+        entry = loaded[album_id]
+        # album_id is needed by process_completed_album (delete_from_wanted / stats).
+        entry["album_id"] = album_id
+        thread_failed = []
+        try:
+            soularr.process_completed_album(entry, thread_failed)
+        except Exception:
+            logger.exception(
+                f"Failed to recover interrupted import for album {album_id}; "
+                f"leaving it marked importing to retry next start."
+            )
+            continue
+        # Terminal (staged or cleanly failed): drop it so the resume path doesn't
+        # also treat it as an in-flight download.
+        del loaded[album_id]
+    return loaded

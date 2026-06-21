@@ -140,14 +140,37 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         album per cycle).
     """
     def threaded_import(album_data):
-        # Only touches album_data (already removed from grab_list) and failed_grab.
-        # It must never read or serialize grab_list — that stays exclusively on the
-        # main thread so its nested dicts are never mutated mid-serialization.
+        # Phase 4.8: the album is still in grab_list (marked import_state="importing")
+        # when this thread starts — it is removed only once the import FINISHES, so a
+        # crash/shutdown mid-move leaves it journaled for recovery instead of lost.
+        # On a normal return (import success OR a clean rolled-back failure) we remove
+        # it here, under grab_list_lock (the contract changed from Phase 1, where the
+        # import thread never touched grab_list — this is why 4.8 needs 4.4's lock).
+        # An unexpected crash leaves it marked "importing" for recover_pending_imports.
         thread_failed = []
-        soularr.process_completed_album(album_data, thread_failed)
+        try:
+            soularr.process_completed_album(album_data, thread_failed)
+        except Exception:
+            logger.exception(
+                f"Import crashed for album {album_data.get('album_id')}; "
+                f"left marked importing for recovery next start."
+            )
+            if thread_failed:
+                with failed_grab_lock:
+                    failed_grab.extend(thread_failed)
+            return
         if thread_failed:
             with failed_grab_lock:
                 failed_grab.extend(thread_failed)
+        album_id = album_data.get("album_id")
+        with soularr.grab_list_lock:
+            entry = grab_list.pop(album_id, None)
+        # Release the album's user_load reservation exactly once, outside the lock
+        # (it takes enqueue_lock). A resumed/recovered album carries no reservation,
+        # so this is a no-op there.
+        if entry is not None:
+            soularr._release_album_load(entry)
+        soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
 
     def block_failing_peers(usernames):
         """
@@ -346,9 +369,18 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     with soularr.grab_list_lock:
         album_ids = list(grab_list.keys())
     for album_id in album_ids:
-        # An admitted album never disappears mid-cycle except by this thread, but
-        # guard defensively so a future concurrent remover can't trip an access.
+        # An admitted album never disappears mid-cycle except by this thread (or, in
+        # 4.8, its import thread on completion), so guard defensively so a concurrent
+        # remover can't trip an access.
         if album_id not in grab_list:
+            continue
+        # Phase 4.8: an album whose import is in flight (marked "importing") is owned
+        # by its import thread (which removes it on completion) or by startup
+        # recovery — don't re-poll/re-classify/re-import it. It keeps grab_list
+        # non-empty (so the windowed driver waits for the import) but is excluded from
+        # any_downloading and state_by_id so it neither hangs the loop nor counts as
+        # transferring.
+        if grab_list[album_id].get("import_state") == "importing":
             continue
         if not soularr.slskd_download_status(grab_list[album_id]["files"]):
             # Couldn't read every file's status. Either the transfers vanished from
@@ -400,8 +432,15 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 album_data = grab_list[album_id]
                 album_data["album_id"] = album_id
                 logger.info(f"Completed download of Album: {album_data['title']} Artist: {album_data['artist']}")
-                soularr._release_album_load(album_data)
-                del grab_list[album_id]
+                # Phase 4.8: journal the import as in-flight and PERSIST it BEFORE
+                # launching the import thread; the album is removed from grab_list
+                # only when the import finishes (in threaded_import). So a crash or a
+                # shutdown-drain timeout mid-move leaves the album in the persisted
+                # grab_list marked "importing" — reconcile keeps it and
+                # recover_pending_imports re-drives the idempotent import next start,
+                # instead of the album being silently lost (the orphan-album race).
+                album_data["import_state"] = "importing"
+                album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 t = threading.Thread(
                     target=threaded_import,
@@ -410,6 +449,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 )
                 t.start()
                 import_threads.append(t)
+                # Marked importing this cycle and skipped from here on; it doesn't
+                # count as "downloading".
+                continue
         # Deleted/imported albums are gone from grab_list by now; anything still
         # tracked here was "downloading" and needs another cycle.
         if album_id in grab_list:
@@ -466,7 +508,10 @@ def monitor_downloads(grab_list, failed_grab):
     # too — not just the windowed driver. In run-once mode this global is never
     # set, so the loop behaves exactly as before (Invariant A).
     event = soularr.shutdown_event
-    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+    # Phase 4.8: import threads now remove their album from grab_list on completion
+    # (deferred import journaling), so grab_list saves/iteration in this path must be
+    # lock-aware too — use the locked save and snapshot keys under the lock below.
+    soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
     import_threads = []
     failed_grab_lock = threading.Lock()
     poll_count = 0
@@ -492,18 +537,28 @@ def monitor_downloads(grab_list, failed_grab):
             # requested. not_started/still-queued albums that survived are persisted
             # to grab_list.json and resumed on the next run.
             if shutting_down or not any_downloading:
-                if grab_list:
+                # Snapshot under the lock: an import thread may concurrently remove a
+                # just-finished album (Phase 4.8).
+                with soularr.grab_list_lock:
+                    remaining_ids = list(grab_list.keys())
+                if remaining_ids:
                     logger.info(
-                        f"{len(grab_list)} album(s) deferred (queued but not yet started) — "
+                        f"{len(remaining_ids)} album(s) deferred (queued but not yet started) — "
                         "persisting for next run."
                     )
-                    for album_id in grab_list:
+                    for album_id in remaining_ids:
                         # Skip albums we couldn't read this cycle: "deferred" means
                         # not-yet-started, and we genuinely don't know their state.
                         if album_id in read_failed_ids:
                             continue
-                        soularr.stats_record_grab(grab_list[album_id], "deferred", album_id=album_id)
-                    soularr.save_grab_list(soularr.grab_list_file_path, grab_list)
+                        entry = grab_list.get(album_id)
+                        # Skip an album whose import is still in flight (4.8): it
+                        # finished downloading and is owned by its import thread, so
+                        # it's neither "deferred" nor ours to remove here.
+                        if entry is None or entry.get("import_state") == "importing":
+                            continue
+                        soularr.stats_record_grab(entry, "deferred", album_id=album_id)
+                    soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
                 break
             time.sleep(5)
     finally:
@@ -826,7 +881,17 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # admit_futures must be empty too (pooled path): an album mid-admission is
             # in neither backlog nor grab_list yet, so exiting on those alone would
             # abandon an in-flight admit.
-            if not continuous and not backlog and not grab_list and not admit_futures:
+            # Phase 4.8: count only NON-importing albums as "still in flight" for the
+            # exit. An importing album is either owned by a live import thread launched
+            # this run (joined in the finally below) or is an orphaned residual that
+            # survived startup recovery (no thread will ever remove it this run). Either
+            # way it must not keep the driver polling forever — without this exclusion a
+            # residual importing entry wedges a discrete (non-continuous) cycle for good.
+            with soularr.grab_list_lock:
+                active = any(
+                    e.get("import_state") != "importing" for e in grab_list.values()
+                )
+            if not continuous and not backlog and not active and not admit_futures:
                 break
             poll_count += 1
             if poll_count % 60 == 0:

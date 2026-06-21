@@ -479,6 +479,14 @@ def reconcile_in_flight(loaded):
     reconciled = {}
     dropped = 0
     for album_id, entry in loaded.items():
+        # Phase 4.8: an album whose import was interrupted (marked "importing") has
+        # completed transfers that are likely already gone from slskd, but it must
+        # survive reconcile so recover_pending_imports can re-drive it — otherwise it
+        # would be dropped here as "vanished" before recovery ever runs. Keep it
+        # without cancelling anything.
+        if isinstance(entry, dict) and entry.get("import_state") == "importing":
+            reconciled[album_id] = entry
+            continue
         files = entry.get("files", []) or []
         present = []
         absent_done = []

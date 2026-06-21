@@ -140,6 +140,8 @@ def _run_continuous():
         in_flight = soularr.reconcile_in_flight(
             soularr.load_grab_list(soularr.grab_list_file_path)
         )
+        # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
+        in_flight = soularr.recover_pending_imports(in_flight)
         wanted = soularr.collect_wanted_records()
         soularr.stats_start_run()
         try:
@@ -219,6 +221,8 @@ def run_daemon():
             in_flight = soularr.reconcile_in_flight(
                 soularr.load_grab_list(soularr.grab_list_file_path)
             )
+            # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
+            in_flight = soularr.recover_pending_imports(in_flight)
             wanted = soularr.collect_wanted_records()
             if len(wanted) > 0 or in_flight:
                 soularr.stats_start_run()

@@ -155,6 +155,81 @@ class TestMoveFiles:
         # First file rolled back to source.
         assert (src_dir / "a.flac").exists()
 
+    def test_idempotent_resume_skips_already_staged(self, s, tmp_path):
+        # Phase 4.8: re-running an import interrupted mid-move — one file already
+        # staged at dst (source gone), one still at source — completes without error
+        # or duplicating the staged file.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "b.flac").write_text("bbbb")   # still at source
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        # a.flac already staged from a prior interrupted attempt; its source is gone.
+        (import_folder / "a.flac").write_text("aaa")
+        files = [
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\a.flac", "size": 3},
+            {"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\b.flac", "size": 4},
+        ]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is True
+        assert failed_grab == []
+        # Already-staged file untouched (not re-moved or duplicated); the other moved.
+        assert (import_folder / "a.flac").read_text() == "aaa"
+        assert (import_folder / "b.flac").exists()
+        assert not (src_dir / "b.flac").exists()
+
+    def test_resume_dst_present_but_wrong_size_still_fails(self, s, tmp_path):
+        # A destination file at the WRONG size is not a valid already-staged copy, so
+        # a missing source still fails the album (no truncated/corrupt import).
+        s.slskd_download_dir = str(tmp_path)
+        (tmp_path / "SrcFolder").mkdir()
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        (import_folder / "a.flac").write_text("XX")   # size 2, expected 3
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\a.flac", "size": 3}]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+
+
+# --------------------------------------------------------------------------- #
+# recover_pending_imports (Phase 4.8)
+# --------------------------------------------------------------------------- #
+class TestRecoverPendingImports:
+    def test_redrives_importing_and_drops_on_success(self, s, monkeypatch):
+        called = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda entry, failed: called.append(entry["album_id"]))
+        loaded = {
+            1: {"import_state": "importing", "title": "T", "artist": "A", "files": []},
+            2: {"title": "other", "files": []},   # a normal in-flight download
+        }
+        result = s.recover_pending_imports(loaded)
+        assert called == [1]
+        assert 1 not in result          # recovered -> dropped from the resume set
+        assert 2 in result              # untouched in-flight download stays
+
+    def test_keeps_entry_when_recovery_crashes(self, s, monkeypatch):
+        def boom(entry, failed):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(s, "process_completed_album", boom)
+        loaded = {1: {"import_state": "importing", "files": []}}
+        result = s.recover_pending_imports(loaded)
+        assert 1 in result              # left marked importing to retry next start
+
+    def test_noop_without_importing_entries(self, s, monkeypatch):
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda e, f: pytest.fail("must not re-import a normal entry"))
+        loaded = {1: {"title": "T", "files": []}}
+        result = s.recover_pending_imports(loaded)
+        assert result == {1: {"title": "T", "files": []}}
+
+    def test_empty_is_noop(self, s):
+        assert s.recover_pending_imports({}) == {}
+
 
 # --------------------------------------------------------------------------- #
 # cleanup_source_dirs
