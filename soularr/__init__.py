@@ -173,6 +173,11 @@ shutdown_drain_seconds = None
 # so the run-once path is unaffected.
 shutdown_event = threading.Event()
 
+# mtime of config.ini at the last (re)read, used by the daemon's mtime-watch hot
+# reload (config_loader.maybe_reload_config). Seeded by load_and_validate_config on
+# the initial read; 0 means "not read yet". Never advanced in run-once mode.
+_config_mtime = 0
+
 # === Phase 4.3: daemon status reporting ===
 # Path of the observable status.json (set in setup_file_paths). The daemon writes
 # a heartbeat + live window counts here for the WebUI /api/status panel and an

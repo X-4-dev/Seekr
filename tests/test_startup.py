@@ -77,6 +77,86 @@ class TestLoadAndValidateConfig:
 
 
 # --------------------------------------------------------------------------- #
+# maybe_reload_config (daemon hot reload / mtime watch)
+# --------------------------------------------------------------------------- #
+class TestMaybeReloadConfig:
+    _MINIMAL = (
+        "[Slskd]\napi_key = k\ndownload_dir = /dl\nhost_url = http://slskd\n"
+        "[Seekr]\nhost_url = http://seekr\n"
+        "[Search Settings]\nminimum_filename_match_ratio = {ratio}\n"
+    )
+
+    def test_no_reload_when_mtime_unchanged(self, s, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(self._MINIMAL.format(ratio="0.5"))
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", os.path.getmtime(str(cfg_file)))
+        called = []
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1))
+        assert s.maybe_reload_config() is False
+        assert called == []   # file unchanged -> settings not re-applied
+
+    def test_reapplies_settings_when_mtime_advances(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(self._MINIMAL.format(ratio="0.9"))
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)   # force a perceived change
+        assert s.maybe_reload_config() is True
+        assert s.minimum_match_ratio == 0.9          # real load_settings ran
+        assert s._config_mtime == os.path.getmtime(str(cfg_file))
+
+    def test_parse_error_keeps_settings_and_mtime(self, s, monkeypatch, tmp_path):
+        # A half-written file missing a required section ([Slskd]): the required-key
+        # pre-flight rejects it before load_settings runs. The reload must be
+        # swallowed and _config_mtime left unadvanced so the next tick retries once
+        # the edit settles.
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text("[Seekr]\nhost_url = http://seekr\n")  # no [Slskd]
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)
+        s.minimum_match_ratio = 0.42
+        assert s.maybe_reload_config() is False
+        assert s.minimum_match_ratio == 0.42   # unchanged
+        assert s._config_mtime == 0            # not advanced -> retried next tick
+
+    def test_partial_write_does_not_half_apply_settings(self, s, monkeypatch, tmp_path):
+        # The dangerous partial write: [Slskd] is present with an early required key
+        # (api_key) but truncated before a later one (host_url). load_settings is NOT
+        # atomic — it reassigns globals top-to-bottom and would set slskd_api_key
+        # before raising on host_url, leaving the daemon running a mix of new + old
+        # values. The required-key pre-flight must reject the file before ANY global
+        # is touched, so settings are kept fully intact and the tick is retried.
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(
+            "[Slskd]\napi_key = NEWKEY\ndownload_dir = /dl\n"  # truncated: no host_url
+            "[Seekr]\nhost_url = http://seekr\n"
+        )
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)
+        s.slskd_api_key = "OLDKEY"
+        called = []
+        # If the pre-flight works, load_settings is never entered.
+        orig_load = s.load_settings
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1) or orig_load(cfg))
+        assert s.maybe_reload_config() is False
+        assert called == []                 # never reached load_settings
+        assert s.slskd_api_key == "OLDKEY"  # not half-applied
+        assert s._config_mtime == 0         # not advanced -> retried next tick
+
+    def test_missing_file_is_noop(self, s, monkeypatch, tmp_path):
+        # File momentarily absent (e.g. editor truncate+rename): getmtime raises
+        # OSError, which must be swallowed without advancing the mtime.
+        s.config_file_path = str(tmp_path / "does-not-exist.ini")
+        monkeypatch.setattr(s, "_config_mtime", 123)
+        called = []
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1))
+        assert s.maybe_reload_config() is False
+        assert called == []
+        assert s._config_mtime == 123
+
+
+# --------------------------------------------------------------------------- #
 # load_settings
 # --------------------------------------------------------------------------- #
 class TestLoadSettings:

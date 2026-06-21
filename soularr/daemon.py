@@ -214,6 +214,10 @@ def run_daemon():
     while not soularr.shutdown_event.is_set():
         cycle += 1
         soularr.update_status(state="running", cycle=cycle)
+        # Pick up any config.ini edits made since the last cycle (mtime watch), so a
+        # long-lived daemon honours edits without a restart — as the old run-once
+        # path did by relaunching each cycle.
+        soularr.maybe_reload_config()
         try:
             # Clear the per-cycle failure record up front, then reconcile the
             # persisted in-flight list against slskd before resuming it.

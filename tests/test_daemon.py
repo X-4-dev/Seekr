@@ -128,6 +128,9 @@ class TestRunDaemon:
         # git for the version). The dedicated status test overrides this.
         monkeypatch.setattr(s, "update_status", lambda **k: None)
         monkeypatch.setattr(s, "_resolve_version", lambda: "test")
+        # Hot-reload is checked at each cycle top; stub it out so the cycle tests
+        # aren't perturbed (the dedicated reload test overrides this).
+        monkeypatch.setattr(s, "maybe_reload_config", lambda: False)
         s.shutdown_event.clear()
 
     def test_runs_cycles_until_shutdown(self, s, monkeypatch, _daemon_deps):
@@ -149,6 +152,27 @@ class TestRunDaemon:
         assert cycles["n"] == 3
         # The cycle that observed the shutdown is finalized as "shutdown".
         assert finishes == ["ok", "ok", "shutdown"]
+
+    def test_reloads_config_each_cycle(self, s, monkeypatch, _daemon_deps):
+        # The discrete daemon loop must check for config.ini edits once per cycle so
+        # a long-lived daemon honours edits without a restart.
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: None)
+        reloads = {"n": 0}
+        monkeypatch.setattr(s, "maybe_reload_config",
+                            lambda: reloads.__setitem__("n", reloads["n"] + 1))
+        cycles = {"n": 0}
+
+        def fake_cycle(wanted, in_flight):
+            cycles["n"] += 1
+            if cycles["n"] >= 3:
+                s.shutdown_event.set()
+            return 0
+
+        monkeypatch.setattr(s, "run_grab_cycle", fake_cycle)
+        s.run_daemon()
+        assert reloads["n"] == cycles["n"] == 3  # one reload check per cycle
 
     def test_idle_cycle_skips_run_and_sleeps(self, s, monkeypatch, _daemon_deps):
         # Nothing wanted and nothing in flight: no stats run, just sleep + recheck.
@@ -282,6 +306,27 @@ class TestWindowedGlobalShutdown:
             {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
         )
         assert refilled == []  # admission skipped via the global event
+
+    def test_window_is_reresolved_each_poll(self, s, monkeypatch):
+        # The window (ceiling/target) is resolved at the top of every poll, not once
+        # before the loop, so a daemon config reload that changes the window sizes
+        # takes effect on the running continuous stream rather than only on restart.
+        from collections import deque
+        calls = {"n": 0}
+
+        def fake_resolve():
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                s.shutdown_event.set()  # break the loop after a couple of polls
+            return (2, 2)
+
+        monkeypatch.setattr(s, "_resolve_window", fake_resolve)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        s.monitor_downloads_windowed({}, deque(), [], [], set(), {}, continuous=True)
+        assert calls["n"] >= 2  # consulted on more than one poll
 
     def test_shutdown_persists_grab_list(self, s, monkeypatch):
         # On shutdown the windowed monitor must write the current in-flight grab_list

@@ -96,6 +96,12 @@ def load_and_validate_config():
     cfg = configparser.ConfigParser(interpolation=EnvInterpolation())
     if os.path.exists(soularr.config_file_path):
         cfg.read(soularr.config_file_path)
+        # Seed the mtime watched by the daemon's hot reload so a later
+        # maybe_reload_config only fires on an actual on-disk change.
+        try:
+            soularr._config_mtime = os.path.getmtime(soularr.config_file_path)
+        except OSError:
+            pass
         return cfg
     if soularr.is_docker():
         logger.error(
@@ -358,3 +364,67 @@ def initialize_runtime_state(cfg):
 def initialize_api_clients():
     """Configure the thread-local SLSKD client proxy with the connection settings."""
     soularr.slskd.configure(host=soularr.slskd_host_url, api_key=soularr.slskd_api_key, url_base=soularr.slskd_url_base)
+
+
+def maybe_reload_config():
+    """
+    Daemon-only: if config.ini's mtime advanced since the last read, re-read it and
+    re-apply load_settings so edits take effect without a restart. Restores the
+    old run-once behaviour (where each cycle was a fresh process that re-read the
+    file) for the long-lived daemon.
+
+    Safe against a half-written file: any read/parse error is logged and the stored
+    mtime is left unchanged so the next tick retries once the edit settles. Returns
+    True only when a reload was applied.
+
+    Note: settings baked into runtime objects at startup are NOT picked up here and
+    still need a restart — the slskd client (host/api_key/url_base, from
+    initialize_api_clients), the directory_fetch_semaphore (max_concurrent_fetches),
+    and logging (setup_logging). The window sizes ARE live because the monitor
+    re-resolves them each poll.
+    """
+    try:
+        mtime = os.path.getmtime(soularr.config_file_path)
+    except OSError:
+        # File momentarily absent (e.g. editor doing truncate+rename); retry next tick.
+        return False
+    if mtime == soularr._config_mtime:
+        return False
+    try:
+        cfg = configparser.ConfigParser(interpolation=EnvInterpolation())
+        if not cfg.read(soularr.config_file_path):
+            return False
+        # Pre-flight the keys load_settings hard-indexes so we never apply a
+        # PARTIAL config. load_settings reassigns ~50 globals one by one and is not
+        # atomic: a file truncated after [Slskd] api_key but before host_url would
+        # mutate the early globals, then raise KeyError on host_url, leaving the
+        # daemon running a mix of new + old values. Validating the required keys up
+        # front means a half-written file is rejected before any global is touched,
+        # so the current settings really are kept intact (and we retry next tick).
+        _required = (("Slskd", "api_key"), ("Slskd", "download_dir"),
+                     ("Slskd", "host_url"), ("Seekr", "host_url"))
+        for _section, _key in _required:
+            if not cfg.has_option(_section, _key):
+                logger.warning(
+                    "config.ini changed but is missing required key [%s] %s "
+                    "(likely a partial write); keeping current settings, will retry.",
+                    _section, _key,
+                )
+                return False
+        load_settings(cfg)  # refreshes soularr.* scalars/lists + soularr.config
+        # folder-cache sizing lives in initialize_runtime_state, not load_settings;
+        # refresh the two cheap ints here so _maintain_folder_cache and cache reads
+        # honour live edits too (the cache dict itself is left intact).
+        soularr.folder_cache_max_folders = cfg.getint("Slskd", "folder_cache_max_folders", fallback=5000)
+        soularr.folder_cache_ttl_hours = cfg.getint("Slskd", "folder_cache_ttl_hours", fallback=24)
+    except Exception:
+        # Backstop for the errors the required-key pre-flight above can't catch:
+        # a parse/interpolation failure in cfg.read, or a malformed value that makes
+        # getint/getfloat raise (e.g. a half-written numeric line). Leave the applied
+        # globals as-is (load_settings may have partially run) and, critically, leave
+        # _config_mtime unchanged so the next tick retries once the edit settles.
+        logger.warning("config.ini changed but could not be reloaded (will retry).", exc_info=True)
+        return False
+    soularr._config_mtime = mtime
+    logger.info("Reloaded config.ini after on-disk change.")
+    return True

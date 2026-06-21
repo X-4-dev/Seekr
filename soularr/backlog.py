@@ -235,3 +235,10 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
             soularr._maintain_folder_cache()
         except Exception:
             logger.exception("Folder-cache maintenance failed; will retry next interval.")
+        # The continuous stream has no discrete-loop reload point, so pick up
+        # config.ini edits here (mtime watch). Independently guarded so a reload
+        # failure can't abort the wanted-list refresh or cache maintenance.
+        try:
+            soularr.maybe_reload_config()
+        except Exception:
+            logger.exception("Config reload check failed; will retry next interval.")

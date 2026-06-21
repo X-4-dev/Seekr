@@ -770,10 +770,6 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # Persist newly-admitted transfers so a crash before the next poll can't
             # leave enqueued downloads untracked in grab_list.json.
             soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
-    # Phase 4.1: split the window into a transferring target + an admit ceiling.
-    # A lone max_active_albums maps to ceiling == target, reproducing Phase 1.
-    window = soularr._resolve_window()
-    ceiling, target = window if window is not None else (0, 0)
     # Albums actively moving bytes, carried over from the most recent poll. The
     # top-up runs before the poll, so it uses the previous cycle's count (a one-cycle
     # lag — acceptable for a soft refill goal). Starts at 0 so the first cycle fills
@@ -782,6 +778,13 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     try:
         while True:
             shutting_down = event.is_set()
+            # Phase 4.1: split the window into a transferring target + an admit
+            # ceiling (a lone max_active_albums maps to ceiling == target,
+            # reproducing Phase 1). Re-resolved every poll so a daemon config reload
+            # (maybe_reload_config) that changes the window sizes takes effect on the
+            # running continuous stream rather than only on a restart.
+            window = soularr._resolve_window()
+            ceiling, target = window if window is not None else (0, 0)
             # Account for any pooled admit tasks that finished since last cycle before
             # computing free slots, so a completed miss frees its window slot promptly.
             _drain_admit_futures()

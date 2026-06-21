@@ -175,6 +175,31 @@ class TestBacklogRefresher:
         s._backlog_refresher(s.Backlog([]), {}, set(), [], ev, 10)
         assert sleeps["n"] == 2
 
+    def test_checks_config_reload_each_wake(self, s, monkeypatch):
+        # The continuous stream has no discrete-loop reload point, so the refresher
+        # picks up config.ini edits each wake.
+        ev = threading.Event()
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, e: None)
+        monkeypatch.setattr(s, "_refresh_backlog_once", lambda *a: ev.set())
+        monkeypatch.setattr(s, "_maintain_folder_cache", lambda: None)
+        reloads = {"n": 0}
+        monkeypatch.setattr(s, "maybe_reload_config",
+                            lambda: reloads.__setitem__("n", reloads["n"] + 1))
+        s._backlog_refresher(s.Backlog([]), {}, set(), [], ev, 10)
+        assert reloads["n"] == 1
+
+    def test_swallows_config_reload_errors(self, s, monkeypatch):
+        # A reload failure must not abort the refresher loop.
+        ev = threading.Event()
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, e: None)
+        monkeypatch.setattr(s, "_refresh_backlog_once", lambda *a: ev.set())
+        monkeypatch.setattr(s, "_maintain_folder_cache", lambda: None)
+
+        def boom():
+            raise RuntimeError("reload blew up")
+        monkeypatch.setattr(s, "maybe_reload_config", boom)
+        s._backlog_refresher(s.Backlog([]), {}, set(), [], ev, 10)  # must not raise
+
 
 # --------------------------------------------------------------------------- #
 # _continuous_mode_enabled (daemon gate)
