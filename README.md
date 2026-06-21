@@ -24,6 +24,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [Importers](#importers)
 - [Artwork & biographies](#artwork--biographies)
 - [Downloading your albums](#downloading-your-albums)
+- [Downloader (Soularr)](#downloader-soularr)
 - [Deployment & security](#deployment--security)
 - [Troubleshooting](#troubleshooting)
 - [Data & backups](#data--backups)
@@ -104,6 +105,7 @@ Every page, control, and mutation outside a group's remit is hidden in the UI **
 | **Last.fm** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). |
 | **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
+| **Downloader** | `/ui/downloader` | *(admin only)* Status and control for a [Soularr](#downloader-soularr) downloader on the tailnet: live admitted/transferring/pending counts and a Run / Pause / Resume control. Liveness is read from Soularr's heartbeat (a stale one shows as **Down**), so a crashed daemon can't masquerade as running. |
 | **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
 | **Users** | `/ui/users` | *(admin only)* Manage accounts: create users, reset passwords, set the permission group (admin / user / downloader), and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
 
@@ -153,6 +155,8 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
 | `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
+| `SOULARR_URL` | No | Base URL of a [Soularr](#downloader-soularr) downloader's WebUI on the tailnet, e.g. `http://100.64.0.x:8265` (no trailing path). Enables the admin **Downloader** panel — reading Soularr's status and triggering run/pause/resume. Editable from the Settings page; blank (default) disables the panel. Status polling needs only this; the controls also need `SOULARR_API_KEY`. |
+| `SOULARR_API_KEY` | No | Shared secret seekr sends as `X-API-Key` when forwarding run/pause/resume to Soularr; must equal Soularr's `[WebUI] api_key`. **Independent of `SEEKR_API_KEY`** — that secures the reverse (Soularr → seekr data path); this secures seekr → Soularr (control path). Env-only and masked. Blank leaves the panel status-only. |
 
 Data is persisted to `./data/` via a Docker volume.
 
@@ -673,6 +677,31 @@ curl -X DELETE http://localhost:8000/users/2
 
 The last remaining admin is protected: demoting (`PUT …/role`) or deleting (`DELETE …`) it returns **409 Conflict**, so the instance can never be left without an administrator. These endpoints are gated by `SEEKR_API_KEY` — and unlike the rest of the JSON API they are **never open**: when no key is configured (where other endpoints fall back to an open API), anonymous calls to `/users` are refused, so an open data API can't be used to mint UI accounts. A logged-in admin session still reaches them. Also available as `seekr user list|add|passwd|role|remove`.
 
+### Downloader control
+
+Admin-only proxy to a [Soularr](#downloader-soularr) downloader's control API, configured via `SOULARR_URL` / `SOULARR_API_KEY`. These power the **Downloader** panel; like `/users` they are **never open** on a keyless API (admin session or `X-API-Key` only).
+
+```bash
+# Read Soularr's status (never 500s — an unconfigured/unreachable/run-once
+# downloader comes back as a structured result the UI can render).
+curl http://localhost:8000/downloader/status
+# reachable, live:  {"configured": true, "reachable": true, "exists": true,
+#                    "state": "running", "heartbeat_age": 4.1, "stale": false,
+#                    "admitted": 3, "transferring": 2, "pending": 17, ...}
+# not configured:   {"configured": false, "reachable": false, "error": "..."}
+# unreachable:      {"configured": true,  "reachable": false, "error": "timed out"}
+
+# Forward a control action to Soularr (X-API-Key: SOULARR_API_KEY is added
+# server-side). Run collapses the idle sleep; pause/resume gate admission of
+# new albums (in-flight downloads always finish).
+curl -X POST http://localhost:8000/downloader/run
+curl -X POST http://localhost:8000/downloader/pause
+curl -X POST http://localhost:8000/downloader/resume
+# => {"ok": true, "command": "run", "signalled": true}
+```
+
+If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit with a "not configured" message; a Soularr 401/403 (key mismatch / no key configured on Soularr) or an unreachable host map to a `502` with an admin-facing reason rather than a generic error. `owned` state is **not** affected by any of this — it is reconciled by `seekr scan`, never by Soularr.
+
 ---
 
 ## Importers
@@ -845,6 +874,44 @@ An album whose folder has since moved or vanished returns 404 — re-scan to fix
 
 ---
 
+## Downloader (Soularr)
+
+seekr doesn't fetch audio itself — it produces the **wanted list** and lets an external downloader act on it. [Soularr](https://github.com/mrusse/soularr) is that downloader: it pulls `GET /wanted` from seekr, finds and downloads each album through slskd, and signals "done" by calling `DELETE /albums/{id}/wanted` to drop the album from the list. That data path predates this integration and runs **Soularr → seekr**.
+
+On top of it, seekr can act as the **control plane** for a Soularr instance: the admin **Downloader** panel (`/ui/downloader`) reads Soularr's status and triggers run / pause / resume over HTTP. This control path runs the reverse direction, **seekr → Soularr**. Soularr stays its own container — seekr never spawns, stops, or restarts it; lifecycle belongs to each host's container runtime.
+
+The intended topology is two containers on a [Tailscale](https://tailscale.com/) tailnet secured by ACLs: Soularr reaches seekr on `:8001` (data), seekr reaches Soularr's WebUI on `:8265` (control). The API keys below are defense-in-depth on top of the network boundary.
+
+**`owned` is never reported by Soularr.** Soularr only ever *removes* albums from the wanted list; it does not mark anything owned. Ownership is reconciled separately by `seekr scan` walking the music library (see [Importers](#importers) and [Downloading your albums](#downloading-your-albums)). So the end-to-end loop is: mark wanted → Soularr downloads it into the library and un-wants it → a later `seekr scan` finds the files and marks the album owned.
+
+### Configuring it
+
+Two independent secrets, one per direction — **don't conflate them**:
+
+| Secret | Direction | In seekr | In Soularr |
+|---|---|---|---|
+| `SEEKR_API_KEY` | Soularr → seekr (data) | `SEEKR_API_KEY` env | `[Seekr] api_key`, sent as `X-API-Key` |
+| `SOULARR_API_KEY` | seekr → Soularr (control) | `SOULARR_API_KEY` env | `[WebUI] api_key` / `SOULARR_API_KEY` |
+
+1. On Soularr, enable its WebUI (listens on `:8265`) and set `[WebUI] api_key`. Point Soularr at seekr with `seekr_host_url` and `[Seekr] api_key = <SEEKR_API_KEY>`.
+2. On seekr, set `SOULARR_URL = http://<soularr-tailscale-ip>:8265` and `SOULARR_API_KEY` to the same value as Soularr's `[WebUI] api_key`. `SOULARR_URL` is editable from the Settings page; `SOULARR_API_KEY` is env-only.
+3. Open **Admin → Downloader**. With only `SOULARR_URL` set you get live status (read-only); add `SOULARR_API_KEY` to enable the Run / Pause / Resume controls.
+
+### What the panel shows
+
+- **Liveness from the heartbeat, not the reported state.** A crashed daemon leaves its last `state` (e.g. `running`) frozen in its status file, so the panel keys off heartbeat *age* instead: a stale heartbeat renders as **Down** regardless of `state`. The threshold is generous (~15 min) because an idle daemon only heartbeats once per its poll interval (Soularr's default is 300s).
+- **Counts**: `admitted` (albums handed to slskd, downloading or queued), `transferring` (actively moving bytes), and `pending` (wanted backlog awaiting admission), plus version, cycle, slskd health, and last-cycle outcome when Soularr sends them.
+- **Not-configured / unreachable / run-once** states each render a friendly message rather than a blank panel — Soularr may legitimately be down, or in run-once/cron mode with no daemon reporting.
+
+### What the controls do
+
+- **Run now** collapses Soularr's idle sleep and starts a cycle promptly.
+- **Pause** suspends admission of *new* albums; in-flight downloads finish and import normally (so after a pause you'll see `admitted`/`transferring` drain while `pending` holds). **Resume** re-enables admission.
+
+The control buttons are admin-only and CSRF-protected like every other state-changing form. Under the hood the panel calls a small admin-only JSON proxy (`GET /downloader/status`, `POST /downloader/{run,pause,resume}`) that forwards to Soularr with the `X-API-Key` header — see the [API reference](#downloader-control). The status read never fails the page: an unreachable or misconfigured downloader comes back as a structured result, not a 500.
+
+---
+
 ## Deployment & security
 
 seekr holds no copyrighted media (only metadata, unless you opt into [ZIP downloads](#downloading-your-albums)), but it does expose a control surface — adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
@@ -943,6 +1010,7 @@ There's no separate config to back up — settings live in environment variables
 ├── main.py               # FastAPI app: JSON API routes, auth middleware, lifespan
 ├── web.py                # Server-rendered web UI (HTMX + Jinja2): /ui, downloads, art, settings
 ├── webauth.py            # Pure request-gating decision (session vs API key); unit-tested
+├── downloader.py         # HTTP proxy shim to a Soularr downloader's control API (status + run/pause/resume)
 ├── settings.py           # Config catalog: env→DB-override resolution, validation, UI editability
 ├── sync.py               # Per-artist + bulk sync orchestration, source registry, meta fetch
 ├── db.py                 # SQLite data access layer (writes serialised via lock)
