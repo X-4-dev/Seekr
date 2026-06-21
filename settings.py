@@ -265,6 +265,30 @@ SECTIONS = (
         ),
     },
     {
+        "title": "Downloader / Soularr",
+        "vars": (
+            Setting(
+                "SOULARR_URL", KIND_URL, "downloader control disabled",
+                "Base URL of the Soularr WebUI on the tailnet, e.g. "
+                "http://100.64.0.x:8265 (no trailing path). Lets seekr read "
+                "Soularr's status and trigger run/pause/resume. Blank disables "
+                "the downloader panel.",
+                editable=True,
+                value_type="url",
+            ),
+            Setting(
+                "SOULARR_API_KEY", KIND_SECRET, "control commands disabled",
+                "Shared secret seekr sends as X-API-Key when forwarding "
+                "run/pause/resume to Soularr; must equal Soularr's "
+                "[WebUI] api_key / SOULARR_API_KEY. Independent of "
+                "SEEKR_API_KEY (which secures the reverse, data-path "
+                "direction). Status polling needs only SOULARR_URL; the "
+                "mutating controls need this too.",
+                sensitive=True,
+            ),
+        ),
+    },
+    {
         "title": "Outbound proxy",
         "vars": (
             Setting(

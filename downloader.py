@@ -1,0 +1,213 @@
+"""downloader.py - thin HTTP proxy to a Soularr downloader's control API.
+
+seekr is the control plane for a Soularr instance running on the tailnet
+(see the Soularr<->seekr integration contract). Soularr exposes an
+unauthenticated ``GET /api/status`` plus three key-gated ``POST`` controls
+(``/api/run|pause|resume``). This module is the small, network-only shim
+that the ``/downloader/*`` routes in main.py call: it shapes Soularr's
+responses into structured dicts the UI can render and *never raises* on a
+network fault — an unreachable or misconfigured downloader is a normal,
+displayable state, not a 500.
+
+Config resolution (SOULARR_URL / SOULARR_API_KEY) stays in main.py so this
+module has no DB/settings dependency and is unit-testable with a fake HTTP
+client. The two entry points are :func:`status` (read-through, always
+returns a dict) and :func:`command` (forwards a mutating action, returns an
+``(http_status, body)`` pair).
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+import requests
+
+# Connect/read timeout for the control calls. Short on purpose: these are
+# liveness/health checks and one-shot control pokes against a host on the
+# same tailnet, so a hung downloader must fail fast rather than stall the
+# admin page behind the source clients' more generous (10, 30) budget.
+_TIMEOUT = (3.05, 5)
+
+# The three mutating actions Soularr accepts. The route validates the path
+# segment against this set, so command() trusts its `action` argument.
+COMMANDS = ("run", "pause", "resume")
+
+# A daemon is "down" when its heartbeat is older than this. Generous by
+# design: a discrete-mode idle daemon only refreshes its heartbeat once per
+# daemon_poll_interval (Soularr's default is 300s, sites raise it), so a
+# tight threshold would false-alarm on a healthy-but-idle downloader. The
+# contract recommends max(120, 3x expected_poll); 900s (15 min) is the safe
+# fixed default it suggests when the threshold isn't made configurable.
+STALE_THRESHOLD_SECONDS = 900
+
+
+def _status_url(base_url: str) -> str:
+    return base_url.rstrip("/") + "/api/status"
+
+
+def _command_url(base_url: str, action: str) -> str:
+    return base_url.rstrip("/") + "/api/" + action
+
+
+def _describe(exc: Exception) -> str:
+    """A short, leak-free reason string for a failed request. Deliberately
+    avoids echoing the exception text, which can carry the full URL (and so
+    the downloader's tailnet address) into the admin UI / logs."""
+    if isinstance(exc, requests.Timeout):
+        return "timed out"
+    if isinstance(exc, requests.ConnectionError):
+        return "connection refused or host unreachable"
+    return "request failed"
+
+
+def _parse_json(resp) -> Optional[dict]:
+    """Soularr's JSON body as a dict, or None for a non-JSON / non-object
+    body. Soularr always answers JSON, but a misrouted URL could hit some
+    other server returning HTML — tolerate it rather than raising."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def annotate_status(payload: dict, now: float) -> dict:
+    """Add seekr-side fields to a Soularr status payload: ``configured`` and
+    ``reachable`` (both True here — we got a live answer), plus liveness
+    derived from the heartbeat rather than the (possibly frozen) ``state``.
+
+    ``heartbeat_age`` is seconds since the last heartbeat; ``stale`` is True
+    when that exceeds the threshold. Both are None when the payload carries
+    no numeric heartbeat (e.g. ``{"exists": false}`` for a run-once/never-run
+    daemon), where liveness is undefined and the UI keys off ``exists``."""
+    result = dict(payload)
+    result["configured"] = True
+    result["reachable"] = True
+    heartbeat = payload.get("heartbeat")
+    if isinstance(heartbeat, (int, float)) and not isinstance(heartbeat, bool):
+        age = max(0.0, now - float(heartbeat))
+        result["heartbeat_age"] = age
+        result["stale"] = age > STALE_THRESHOLD_SECONDS
+    else:
+        result["heartbeat_age"] = None
+        result["stale"] = None
+    return result
+
+
+def status(base_url: Optional[str], *, http=requests, now=time.time) -> dict:
+    """Read Soularr's ``GET /api/status`` and return a structured dict the UI
+    can always render. Never raises and never surfaces a 5xx: an unset URL,
+    an unreachable host, or a junk response all come back as
+    ``reachable: false`` with a human reason.
+
+    `http` is the requests-like client (injected in tests); `now` supplies
+    the clock for staleness so tests can pin it."""
+    if not base_url:
+        return {
+            "configured": False,
+            "reachable": False,
+            "error": "downloader not configured: set SOULARR_URL",
+        }
+    try:
+        resp = http.get(_status_url(base_url), timeout=_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"configured": True, "reachable": False, "error": _describe(exc)}
+    if resp.status_code != 200:
+        return {
+            "configured": True,
+            "reachable": False,
+            "error": f"Soularr returned HTTP {resp.status_code}",
+        }
+    payload = _parse_json(resp)
+    if payload is None:
+        return {
+            "configured": True,
+            "reachable": False,
+            "error": "Soularr returned a non-JSON status body",
+        }
+    return annotate_status(payload, now())
+
+
+def command(
+    base_url: Optional[str],
+    api_key: Optional[str],
+    action: str,
+    *,
+    http=requests,
+) -> tuple[int, dict]:
+    """Forward a mutating control action to Soularr and translate its outcome
+    into an ``(http_status, body)`` pair for the seekr route to return.
+
+    - Missing config short-circuits to 400 (don't call out half-configured).
+    - 200 -> 200 ``{ok: true, command, signalled?}``.
+    - 401/403/5xx and unreachable -> 502 with an admin-facing message that
+      points at the likely fix, never a bare 500.
+
+    `action` must be one of :data:`COMMANDS` (the route enforces this)."""
+    if action not in COMMANDS:
+        raise ValueError(f"unknown downloader command: {action!r}")
+    if not base_url:
+        return 400, {
+            "ok": False,
+            "configured": False,
+            "error": "downloader not configured: set SOULARR_URL",
+        }
+    if not api_key:
+        return 400, {
+            "ok": False,
+            "configured": False,
+            "error": (
+                "downloader control not configured: set SOULARR_API_KEY "
+                "(status polling works without it; run/pause/resume need it)"
+            ),
+        }
+    try:
+        resp = http.post(
+            _command_url(base_url, action),
+            headers={"X-API-Key": api_key},
+            timeout=_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        return 502, {
+            "ok": False,
+            "reachable": False,
+            "error": f"Soularr unreachable: {_describe(exc)}",
+        }
+    body = _parse_json(resp) or {}
+    if resp.status_code == 200:
+        out = {"ok": True, "command": action}
+        # `signalled` (run only) reports whether the low-latency SIGUSR1 wake
+        # reached the daemon; pass it through so the UI can show it, but the
+        # command is accepted on any 200 regardless of its value.
+        if "signalled" in body:
+            out["signalled"] = body["signalled"]
+        return 200, out
+    if resp.status_code == 401:
+        return 502, {
+            "ok": False,
+            "upstream_status": 401,
+            "error": (
+                "Soularr rejected the API key — check SOULARR_API_KEY matches "
+                "Soularr's [WebUI] api_key"
+            ),
+        }
+    if resp.status_code == 403:
+        return 502, {
+            "ok": False,
+            "upstream_status": 403,
+            "error": (
+                "Soularr has no control API key configured — its mutating "
+                "endpoints are disabled (set [WebUI] api_key on Soularr)"
+            ),
+        }
+    upstream_error = body.get("error") if isinstance(body, dict) else None
+    return 502, {
+        "ok": False,
+        "upstream_status": resp.status_code,
+        "error": (
+            f"Soularr error: {upstream_error}"
+            if upstream_error
+            else f"Soularr returned HTTP {resp.status_code}"
+        ),
+    }

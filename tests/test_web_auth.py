@@ -141,6 +141,34 @@ class OpenApiFallbackTest(unittest.TestCase):
         self.assertFalse(is_protected_api("/usersearch"))
         self.assertFalse(is_protected_api("/artists"))
 
+    def test_downloader_api_never_open(self):
+        # The control proxy forwards a secret and drives the downloader, so
+        # it is closed to anonymous callers even with no SEEKR_API_KEY set.
+        for path in ("/downloader/status", "/downloader/run",
+                     "/downloader/pause", "/downloader/resume"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    auth_outcome(path, authed=False, api_key="", provided_key=""),
+                    "deny",
+                )
+
+    def test_downloader_api_reachable_with_key_or_session(self):
+        self.assertEqual(
+            auth_outcome("/downloader/status", authed=False,
+                         api_key=_KEY, provided_key=_KEY),
+            "allow",
+        )
+        self.assertEqual(
+            auth_outcome("/downloader/run", authed=True,
+                         api_key="", provided_key=""),
+            "allow",
+        )
+
+    def test_is_protected_api_covers_downloader_not_lookalikes(self):
+        self.assertTrue(is_protected_api("/downloader"))
+        self.assertTrue(is_protected_api("/downloader/status"))
+        self.assertFalse(is_protected_api("/downloaders"))
+
 
 class HelperTest(unittest.TestCase):
     def test_key_ok(self):
@@ -244,6 +272,10 @@ class DownloaderAccessTest(unittest.TestCase):
             ("GET", "/ui/settings"),
             ("GET", "/ui/users"),
             ("POST", "/ui/users/create"),
+            ("GET", "/downloader/status"),
+            ("POST", "/downloader/run"),
+            ("POST", "/downloader/pause"),
+            ("POST", "/downloader/resume"),
         ]
         for method, path in denied:
             with self.subTest(method=method, path=path):
@@ -260,6 +292,7 @@ class CanAccessRoleTest(unittest.TestCase):
         for method, path in [
             ("GET", "/ui/settings"), ("POST", "/ui/artists/1/sync"),
             ("DELETE", "/users/2"), ("POST", "/ui/albums/3/own"),
+            ("GET", "/downloader/status"), ("POST", "/downloader/run"),
         ]:
             with self.subTest(path=path):
                 self.assertTrue(can_access(ROLE_ADMIN, method, path))
@@ -301,6 +334,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/settings"),
             ("GET", "/ui/users"),
             ("POST", "/ui/users/create"),
+            ("GET", "/downloader/status"),
+            ("POST", "/downloader/run"),
         ]
         for method, path in denied:
             with self.subTest(path=path):
