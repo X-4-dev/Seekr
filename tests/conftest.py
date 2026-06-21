@@ -146,10 +146,17 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
     monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
     monkeypatch.setattr(soularr, "status_file_path", str(tmp_path / "status.json"))
+    monkeypatch.setattr(soularr, "control_file_path", str(tmp_path / "control.json"))
 
     # The shutdown signal is a persistent module-level Event; clear it so a daemon
     # test that sets it can't leak a "shutting down" state into later tests.
     soularr.shutdown_event.clear()
+    # Seekr Phase 2 control primitives are persistent module-level Events + a nonce;
+    # reset them so a test that pauses / wakes / applies a command can't leak that
+    # state into later tests.
+    soularr.pause_event.clear()
+    soularr.wake_event.clear()
+    monkeypatch.setattr(soularr, "_last_control_nonce", None)
 
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)

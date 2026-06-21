@@ -86,6 +86,9 @@ def setup_file_paths(args):
     # Phase 4.3: observable daemon status (written only in daemon mode; read by the
     # WebUI /api/status panel and an optional Docker HEALTHCHECK).
     soularr.status_file_path = os.path.join(args.var_dir, "status.json")
+    # Seekr integration Phase 2: the daemon control command file (pause/resume/run),
+    # written by the WebUI front door and read by the daemon loop + windowed monitor.
+    soularr.control_file_path = os.path.join(args.var_dir, "control.json")
 
 
 def load_and_validate_config():

@@ -39,6 +39,13 @@ class TestInterruptibleSleep:
     def test_zero_seconds_is_noop(self, s):
         s._interruptible_sleep(0, threading.Event())
 
+    def test_wakes_on_wake_event(self, s):
+        # Seekr Phase 2: the daemon's idle wait also collapses on the run-now
+        # wake_event (set by SIGUSR1 or a "run" control command), not only shutdown.
+        ev = threading.Event()  # shutdown NOT set
+        s.wake_event.set()
+        s._interruptible_sleep(5, ev)  # would block 5s if it ignored wake_event
+
 
 # --------------------------------------------------------------------------- #
 # _install_signal_handlers
@@ -59,6 +66,19 @@ class TestInstallSignalHandlers:
             raise ValueError("not main thread")
         monkeypatch.setattr(signal, "signal", boom)
         s._install_signal_handlers()  # no exception
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"),
+                        reason="SIGUSR1 is POSIX-only (daemon runs in a Linux container)")
+    def test_sigusr1_handler_sets_wake_event(self, s, monkeypatch):
+        # Seekr Phase 2: SIGUSR1 = "run now"; its handler sets wake_event so the
+        # idle poll sleep collapses and a cycle starts promptly.
+        captured = {}
+        monkeypatch.setattr(signal, "signal", lambda sig, handler: captured.__setitem__(sig, handler))
+        s.wake_event.clear()
+        s._install_signal_handlers()
+        assert signal.SIGUSR1 in captured
+        captured[signal.SIGUSR1](signal.SIGUSR1, None)
+        assert s.wake_event.is_set()
 
 
 # --------------------------------------------------------------------------- #
@@ -287,6 +307,46 @@ class TestRunDaemon:
         s.run_daemon()
         assert s._status_enabled is False
 
+    def test_applies_pause_control_at_loop_top(self, s, monkeypatch, _daemon_deps):
+        # Seekr Phase 2: a pause command queued in control.json is applied at the top
+        # of the cycle and reflected as state="paused".
+        s.write_control(s.control_file_path, "pause", nonce=1)
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        states = []
+        monkeypatch.setattr(s, "update_status",
+                            lambda **k: states.append(k["state"]) if "state" in k else None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert s.pause_event.is_set()
+        assert "paused" in states
+
+    def test_corrupt_control_does_not_kill_daemon(self, s, monkeypatch, _daemon_deps):
+        # A half-written/corrupt control.json must be ignored, not crash the loop.
+        with open(s.control_file_path, "w") as f:
+            f.write("{ not json")
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()  # must not raise
+        assert not s.pause_event.is_set()
+
+    def test_consumes_wake_event_each_cycle(self, s, monkeypatch, _daemon_deps):
+        # A run-now wake is consumed at the loop top so it doesn't pre-collapse the
+        # NEXT idle sleep into a tight loop.
+        s.wake_event.set()
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        observed = {}
+
+        def fake_sleep(sec, ev):
+            observed["wake_set_at_sleep"] = s.wake_event.is_set()
+            s.shutdown_event.set()
+
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+        s.run_daemon()
+        assert observed["wake_set_at_sleep"] is False  # cleared before the sleep
+
 
 # --------------------------------------------------------------------------- #
 # windowed monitor honours the process-wide shutdown_event
@@ -349,6 +409,82 @@ class TestWindowedGlobalShutdown:
         )
         # The last save reflects the surviving in-flight album, not an empty dict.
         assert saved and saved[-1] == {7: {"title": "T", "artist": "A", "files": []}}
+
+
+# --------------------------------------------------------------------------- #
+# windowed monitor honours the Phase 2 pause primitive
+# --------------------------------------------------------------------------- #
+class TestWindowedPause:
+    def test_pause_skips_admission_but_polls_inflight(self, s, monkeypatch):
+        # While paused the windowed driver admits NO new albums (no _refill) yet keeps
+        # polling in-flight downloads to completion — mirroring shutdown's
+        # "stop admitting, let transfers finish" — and the discrete cycle still exits
+        # (a non-empty backlog must not wedge it open while paused).
+        from collections import deque
+        s.max_active_albums = 2
+        s.pause_event.set()
+        refilled = []
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: refilled.append(1) or 0)
+        polls = {"n": 0}
+
+        def fake_poll(g, fg, it, lock):
+            polls["n"] += 1
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        albums = [{"id": i, "title": "T", "artistName": "A"} for i in range(3)]
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert refilled == []      # admission skipped while paused
+        assert polls["n"] >= 1     # in-flight still polled before exit
+
+    def test_pause_via_control_file_in_daemon_context(self, s, monkeypatch):
+        # End-to-end through the control file: in daemon context (_status_enabled),
+        # the windowed monitor reads control.json each poll and pauses admission.
+        from collections import deque
+        s.max_active_albums = 2
+        s._status_enabled = True
+        s.write_control(s.control_file_path, "pause", nonce=1)
+        refilled = []
+        monkeypatch.setattr(s, "_refill", lambda *a, **k: refilled.append(1) or 0)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        albums = [{"id": i, "title": "T", "artistName": "A"} for i in range(3)]
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert s.pause_event.is_set()  # control file applied by the monitor
+        assert refilled == []          # admission skipped
+
+    def test_not_paused_still_admits(self, s, monkeypatch):
+        # Sanity: with pause clear the windowed driver admits normally (guards against
+        # the pause gate accidentally blocking the happy path).
+        from collections import deque
+        s.max_active_albums = 2
+        s.pause_event.clear()
+        refilled = []
+
+        def fake_refill(batch, *a, **k):
+            refilled.append(len(batch))
+            s.shutdown_event.set()  # stop after one admit
+            return 0
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", lambda g, fg, it, lock: (False, set(), {}))
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, g: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: None)
+        albums = [{"id": i, "title": "T", "artistName": "A"} for i in range(3)]
+        s.monitor_downloads_windowed(
+            {}, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert refilled and refilled[0] >= 1  # admitted while not paused
 
 
 # --------------------------------------------------------------------------- #
