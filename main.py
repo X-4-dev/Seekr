@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 
+import downloader
 import settings as settings_catalog
 from db import Database
 from matching import strip_disambiguation
@@ -1523,5 +1524,53 @@ def delete_user(user_id: int):
         raise HTTPException(409, "cannot delete the only admin")
     db.delete_user(user_id)
     return {"status": "ok", "username": user["username"]}
+
+
+# ---------------------------------------------------------------------------
+# Downloader (Soularr) control proxy
+#
+# seekr is the control plane for a Soularr downloader on the tailnet. These
+# routes proxy Soularr's WebUI control API (status read-through + run/pause/
+# resume) using SOULARR_URL / SOULARR_API_KEY resolved from settings. They're
+# short blocking HTTP calls — no BackgroundTasks/locks — and admin-only: the
+# /downloader prefix is in webauth's protected-API list (so the keyless open
+# API never reaches it) and absent from the downloader/user role allowlists
+# (so only an admin session or a valid X-API-Key passes). The status read is
+# never allowed to 5xx the polling UI; command failures map to a 502 with an
+# admin-facing reason. See downloader.py for the response shaping.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/downloader/status")
+def downloader_status():
+    """Proxy Soularr's GET /api/status. Always 200 with a structured dict —
+    an unconfigured/unreachable downloader is a renderable state, not a 500."""
+    base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
+    return downloader.status(base_url)
+
+
+def _downloader_command(action: str) -> JSONResponse:
+    base_url = settings_catalog.resolve_effective(db, "SOULARR_URL")
+    api_key = settings_catalog.resolve_effective(db, "SOULARR_API_KEY")
+    code, body = downloader.command(base_url, api_key, action)
+    return JSONResponse(status_code=code, content=body)
+
+
+@app.post("/downloader/run")
+def downloader_run():
+    """Ask Soularr to run a cycle now (collapse its idle sleep)."""
+    return _downloader_command("run")
+
+
+@app.post("/downloader/pause")
+def downloader_pause():
+    """Ask Soularr to suspend admitting new albums (in-flight downloads finish)."""
+    return _downloader_command("pause")
+
+
+@app.post("/downloader/resume")
+def downloader_resume():
+    """Ask Soularr to resume admitting new albums."""
+    return _downloader_command("resume")
 
 

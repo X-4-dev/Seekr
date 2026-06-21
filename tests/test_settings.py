@@ -42,7 +42,7 @@ class CatalogTest(unittest.TestCase):
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
-                "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS",
+                "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
             ]),
         )
 
@@ -238,6 +238,47 @@ class ValidateTest(unittest.TestCase):
     def test_non_editable_key_is_rejected(self):
         self._bad("DISCOGS_TOKEN", "tok")
         self._bad("NO_SUCH_KEY", "x")
+
+
+class SoularrSettingsTest(_SettingsFixture):
+    """The downloader-control settings: SOULARR_URL is an editable URL that
+    round-trips through the DB override; SOULARR_API_KEY is an env-only
+    secret that never consults the DB (so a smuggled row can't take effect)."""
+
+    def test_url_round_trips_db_override(self):
+        self.db.set_setting("config.SOULARR_URL", "http://100.64.0.5:8265")
+        self.assertEqual(
+            settings.resolve_effective(self.db, "SOULARR_URL"),
+            "http://100.64.0.5:8265",
+        )
+        value, source = settings.resolve(self.db, "SOULARR_URL")
+        self.assertEqual((value, source), ("http://100.64.0.5:8265", "custom"))
+
+    def test_url_validation(self):
+        self.assertEqual(
+            settings.validate("SOULARR_URL", "http://host:8265"),
+            "http://host:8265",
+        )
+        with self.assertRaises(ValueError):
+            settings.validate("SOULARR_URL", "not a url")
+        with self.assertRaises(ValueError):
+            settings.validate("SOULARR_URL", "ftp://host")
+
+    def test_url_unset_resolves_none(self):
+        with patch.dict(os.environ, {"SOULARR_URL": ""}):
+            self.assertIsNone(settings.resolve_effective(self.db, "SOULARR_URL"))
+
+    def test_api_key_is_sensitive_and_env_only(self):
+        s = settings.get("SOULARR_API_KEY")
+        self.assertTrue(s.sensitive)
+        self.assertFalse(s.editable)
+        # A smuggled DB row is ignored; only the env value resolves.
+        self.db.set_setting("config.SOULARR_API_KEY", "from-db")
+        with patch.dict(os.environ, {"SOULARR_API_KEY": "from-env"}):
+            self.assertEqual(
+                settings.resolve_effective(self.db, "SOULARR_API_KEY"),
+                "from-env",
+            )
 
 
 class RedactUrlTest(unittest.TestCase):

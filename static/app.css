@@ -1784,3 +1784,19 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   .env-value { max-width: 100%; text-align: left; }
   .env-edit { flex-wrap: wrap; }
 }
+
+/* Downloader (Soularr) status + control panel */
+.dl-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 1.2rem 0 0.8rem; }
+.dl-stats { max-width: 24rem; }
+.dl-meta { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.85rem; }
+.dl-controls { margin-top: 1.1rem; }
+.dl-flash {
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--green-deep);
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius-sm);
+  margin: 0.8rem 0;
+}
+.dl-flash.err { border-left-color: var(--coral); }

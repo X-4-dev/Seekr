@@ -302,7 +302,14 @@ def is_public(path: str) -> bool:
 # its historical stay-open-without-a-key behaviour. A logged-in admin session
 # still reaches these (the cookie authorises API calls) — only the anonymous
 # open-API fallback is excluded.
-_PROTECTED_API_PREFIXES = ("/users",)
+#
+# /downloader is here for the same reason: it forwards a secret (SOULARR_API_KEY)
+# and drives a downloader's run/pause/resume — a privileged control surface, not
+# the browse/want API. The role allowlist already denies non-admin *sessions*
+# (it's absent from every role list, so only admin reaches it); this additionally
+# keeps it closed to anonymous callers when SEEKR_API_KEY is unset, so the
+# control plane stays admin-or-key only in every auth configuration.
+_PROTECTED_API_PREFIXES = ("/users", "/downloader")
 
 
 def is_protected_api(path: str) -> bool:

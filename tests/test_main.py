@@ -9,6 +9,8 @@ keeping the suite dependency-free for CI.
 
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -637,6 +639,82 @@ class UsersApiTest(_MainFixture):
         uid = self._create(username="bob")["id"]
         self.assertEqual(main.delete_user(uid)["status"], "ok")
         self.assertIsNone(self.db.get_user(uid))
+
+
+class DownloaderRouteTest(_MainFixture):
+    """The /downloader/* routes resolve SOULARR_URL/SOULARR_API_KEY from
+    settings and delegate the HTTP to downloader.py. Here we verify the
+    config wiring and response wrapping; downloader.py's own shaping is
+    covered in test_downloader.py."""
+
+    def test_status_resolves_url_and_passes_through(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        captured = {}
+
+        def fake_status(base_url, **kw):
+            captured["base_url"] = base_url
+            return {"configured": True, "reachable": True, "state": "running"}
+
+        with patch.object(main.downloader, "status", fake_status):
+            result = main.downloader_status()
+        self.assertEqual(captured["base_url"], "http://host:8265")
+        self.assertEqual(result["state"], "running")
+
+    def test_status_unconfigured_is_structured_not_500(self):
+        with patch.dict(os.environ, {"SOULARR_URL": ""}, clear=False):
+            result = main.downloader_status()
+        self.assertFalse(result["configured"])
+        self.assertFalse(result["reachable"])
+
+    def test_command_forwards_action_url_and_key(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        captured = {}
+
+        def fake_command(base_url, api_key, action, **kw):
+            captured.update(base_url=base_url, api_key=api_key, action=action)
+            return 200, {"ok": True, "command": action, "signalled": True}
+
+        with patch.object(main.downloader, "command", fake_command), \
+                patch.dict(os.environ, {"SOULARR_API_KEY": "sekret"}, clear=False):
+            resp = main.downloader_run()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(captured,
+                         {"base_url": "http://host:8265",
+                          "api_key": "sekret", "action": "run"})
+        body = json.loads(resp.body)
+        self.assertTrue(body["ok"])
+
+    def test_command_maps_each_action(self):
+        seen = []
+
+        def fake_command(base_url, api_key, action, **kw):
+            seen.append(action)
+            return 200, {"ok": True, "command": action}
+
+        with patch.object(main.downloader, "command", fake_command):
+            main.downloader_run()
+            main.downloader_pause()
+            main.downloader_resume()
+        self.assertEqual(seen, ["run", "pause", "resume"])
+
+    def test_command_not_configured_returns_400(self):
+        with patch.dict(os.environ,
+                        {"SOULARR_URL": "", "SOULARR_API_KEY": ""}, clear=False):
+            resp = main.downloader_pause()
+        self.assertEqual(resp.status_code, 400)
+        body = json.loads(resp.body)
+        self.assertFalse(body["ok"])
+
+    def test_command_upstream_error_status_preserved(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+
+        def fake_command(base_url, api_key, action, **kw):
+            return 502, {"ok": False, "upstream_status": 401, "error": "x"}
+
+        with patch.object(main.downloader, "command", fake_command), \
+                patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            resp = main.downloader_run()
+        self.assertEqual(resp.status_code, 502)
 
 
 if __name__ == "__main__":

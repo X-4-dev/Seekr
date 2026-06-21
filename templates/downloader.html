@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Downloader — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Maintenance</p>
+<h1>Downloader</h1>
+<p class="lead">
+  Status and control for the Soularr downloader on the tailnet. Soularr pulls
+  the wanted list from seekr and fetches it; here you can watch its progress
+  and trigger a run, pause, or resume. Ownership is reconciled by
+  <code>seekr scan</code> walking the library — not reported back by Soularr.
+</p>
+{# Stable aria-live wrapper: the inner #downloader-status is swapped on every
+   poll, so the live region must sit outside it to announce transitions. #}
+<div aria-live="polite">
+  <div id="downloader-status" hx-get="/ui/partials/downloader-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
+{% endblock %}
