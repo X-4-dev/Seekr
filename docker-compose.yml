@@ -1,4 +1,3 @@
-version: "3"
 services:
   soularr:
     restart: unless-stopped
@@ -16,6 +15,7 @@ services:
     ports:
       #WebUI: browse to http://<host>:8265
       - "8265:8265"
+    stop_grace_period: 45s
     volumes:
       #"You can set /downloads to whatever you want but will then need to change the Slskd download dir in your config file"
       - /path/to/slskd/downloads:/downloads
