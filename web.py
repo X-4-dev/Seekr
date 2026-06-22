@@ -1236,8 +1236,10 @@ _PLAN_MAX = 64      # cap on concurrent plans before the oldest are evicted
 _download_plans_lock = threading.Lock()
 
 
-def _human_bytes(n: int) -> str:
+def _human_bytes(n) -> str:
     """Binary-prefixed size, one decimal past KB (e.g. '2.4 GB', '900 KB')."""
+    if n is None:
+        return "—"
     step = 1024.0
     size = float(n)
     for unit in ("bytes", "KB", "MB", "GB", "TB"):
