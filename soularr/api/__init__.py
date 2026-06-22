@@ -53,7 +53,11 @@ def resolve_control_config(config_dir):
         parser = configparser.ConfigParser(interpolation=None)
         try:
             parser.read(config_path)
+            # Accept [API] api_key (new name) or [WebUI] api_key (old name from the
+            # webui module this replaced) so existing configs don't silently lose auth.
             raw = os.path.expandvars(parser.get("API", "api_key", fallback="")).strip()
+            if not raw:
+                raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
             if raw:
                 api_key = raw
             allow_open = parser.getboolean(
