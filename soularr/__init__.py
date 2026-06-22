@@ -144,7 +144,7 @@ denylist_file_path = None
 download_blocklist_path = None
 search_blacklist = []
 title_blacklist = []
-# Optional SQLite statistics capture (WebUI stats page). enable_stats gates it
+# Optional SQLite statistics capture (served via /api/stats). enable_stats gates it
 # entirely; when off, stats_recorder stays None and every capture call is a no-op.
 enable_stats = None
 stats_db_path = None
@@ -180,7 +180,7 @@ shutdown_event = threading.Event()
 
 # === Seekr integration Phase 2: daemon control primitives ===
 # Operator control over the long-lived daemon, driven by a small control.json
-# command file (and SIGUSR1) so an external process — the WebUI front door, which
+# command file (and SIGUSR1) so an external process — the API server, which
 # Seekr drives — can pause/resume/run-now without sharing the daemon's memory.
 # pause_event set = admission of NEW albums is suspended; in-flight downloads run
 # to completion (mirrors how shutdown_event stops admission but lets transfers
@@ -206,7 +206,7 @@ _config_mtime = 0
 
 # === Phase 4.3: daemon status reporting ===
 # Path of the observable status.json (set in setup_file_paths). The daemon writes
-# a heartbeat + live window counts here for the WebUI /api/status panel and an
+# a heartbeat + live window counts here for the API server /api/status endpoint and an
 # optional Docker HEALTHCHECK.
 status_file_path = None
 # Gate: status writes are a no-op unless the daemon turns this on, so run-once

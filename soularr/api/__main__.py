@@ -1,9 +1,9 @@
 """
-Entry point for the Soularr WebUI: ``python -m soularr.webui``.
+Entry point for the Soularr API server: ``python -m soularr.api``.
 
 Mirrors soularr's own --config-dir/--var-dir conventions (defaulting to /data
 under Docker, else the working directory) and serves the Flask app with
-Waitress. Started in the background by run.sh when WEBUI_ENABLED is set.
+Waitress. Started in the background by run.sh when API_ENABLED is set.
 """
 import os
 import argparse
@@ -11,11 +11,11 @@ import argparse
 from waitress import serve
 
 from soularr.utils import is_docker
-from soularr.webui import create_app, resolve_control_config
+from soularr.api import create_app, resolve_control_config
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Soularr WebUI: log viewer and config editor.")
+    parser = argparse.ArgumentParser(description="Soularr API server: metrics and control for Seekr.")
     default_data_directory = "/data" if is_docker() else os.getcwd()
     parser.add_argument(
         "-c", "--config-dir",
@@ -39,7 +39,7 @@ def parse_args():
 def main():
     args = parse_args()
     # Resolve the inbound control secret (and open opt-in) for the mutating control
-    # endpoints from config.ini [WebUI] / the SOULARR_API_KEY env var.
+    # endpoints from config.ini [API] / the SOULARR_API_KEY env var.
     control_api_key, allow_open_control = resolve_control_config(args.config_dir)
     app = create_app(
         config_dir=args.config_dir, var_dir=args.var_dir,

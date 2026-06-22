@@ -1,22 +1,20 @@
 """
-Soularr WebUI: a small Flask application that lets you watch the live log and
-edit config.ini from a browser, without shelling into the container.
+Soularr API: a small Flask application that exposes metrics, logs, and daemon
+control to Seekr over HTTP.
 
 It is deliberately decoupled from the soularr runtime — it runs as its own
-process (``python -m soularr.webui``) alongside the scheduled run loop and only
-touches two files on disk: ``config.ini`` (read/write) and the persistent log
-file (read/tail). It does not trigger runs and has no authentication, so expose
-it only on a trusted network.
+process (``python -m soularr.api``) alongside the scheduled run loop and only
+reads files from disk (config.ini for log-path resolution, status.json, stats.db,
+and the log file itself). Expose it only on a trusted network/tailnet.
 """
 import os
 import json
 import time
 import hmac
 import signal
-import tempfile
 import configparser
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, request
 
 from soularr import stats, control
 
@@ -29,8 +27,8 @@ STATS_DB_FILENAME = "stats.db"
 # (var_dir/status.json).
 STATUS_FILENAME = "status.json"
 # Daemon control command file (Seekr integration Phase 2/3), kept in sync with
-# soularr.config_loader.setup_file_paths (var_dir/control.json). The WebUI writes
-# pause/resume/run commands here; the daemon reads them. See soularr/control.py.
+# soularr.config_loader.setup_file_paths (var_dir/control.json). The API server
+# writes pause/resume/run commands here; the daemon reads them. See soularr/control.py.
 CONTROL_FILENAME = "control.json"
 # Single-instance lock file, kept in sync with setup_file_paths
 # (var_dir/.soularr.lock). Carries the daemon's pid (diagnostic) used for the
@@ -41,9 +39,9 @@ LOCK_FILENAME = ".soularr.lock"
 def resolve_control_config(config_dir):
     """
     Resolve the inbound control secret and the open opt-in for the mutating control
-    API, in the WebUI's own process (it doesn't run soularr's config_loader).
+    API, in the API server's own process (it doesn't run soularr's config_loader).
 
-    Reads ``[WebUI] api_key`` / ``allow_unauthenticated_control`` from config.ini,
+    Reads ``[API] api_key`` / ``allow_unauthenticated_control`` from config.ini,
     expanding env vars like soularr's EnvInterpolation, and falls back to the
     ``SOULARR_API_KEY`` env var for the key (so the secret can be env-only). Returns
     ``(api_key_or_None, allow_open_bool)``.
@@ -55,11 +53,11 @@ def resolve_control_config(config_dir):
         parser = configparser.ConfigParser(interpolation=None)
         try:
             parser.read(config_path)
-            raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
+            raw = os.path.expandvars(parser.get("API", "api_key", fallback="")).strip()
             if raw:
                 api_key = raw
             allow_open = parser.getboolean(
-                "WebUI", "allow_unauthenticated_control", fallback=False
+                "API", "allow_unauthenticated_control", fallback=False
             )
         except (configparser.Error, ValueError):
             pass
@@ -103,8 +101,8 @@ def _signal_daemon(var_dir):
     command up within one poll.
 
     POSIX-only (SIGUSR1); a no-op returning False elsewhere. Never signals our own
-    pid (the WebUI), which would be a same-process self-signal, not the daemon, and
-    never signals a pid that doesn't verifiably belong to a soularr process (see
+    pid (the API server), which would be a same-process self-signal, not the daemon,
+    and never signals a pid that doesn't verifiably belong to a soularr process (see
     _pid_is_soularr) — the lock file can hold a stale, recycled pid.
     """
     if not hasattr(signal, "SIGUSR1"):
@@ -139,7 +137,7 @@ def _get_config_path(config_dir):
 def _resolve_log_path(config_dir, var_dir):
     """
     Resolve the log file the same way soularr.utils.resolve_log_path does, so the
-    viewer always tails the file the run actually writes: default
+    stream always tails the file the run actually writes: default
     ``<var_dir>/soularr.log``, overridden by an explicit [Logging] filename
     (absolute used as-is, relative resolved against var_dir).
     """
@@ -190,11 +188,11 @@ def _tail_log(log_path):
     try:
         # Replay everything written so far, then follow.
         for line in f:
-            yield f"data: {line.rstrip(chr(10))}\n\n"
+            yield f"data: {line.rstrip("\r\n")}\n\n"
         while True:
             line = f.readline()
             if line:
-                yield f"data: {line.rstrip(chr(10))}\n\n"
+                yield f"data: {line.rstrip("\r\n")}\n\n"
                 continue
             # No new data. Detect a RotatingFileHandler rollover: the active file
             # is renamed out (soularr.log -> soularr.log.1) and a fresh one created
@@ -207,7 +205,9 @@ def _tail_log(log_path):
                 st = os.stat(log_path)
                 rotated = (inode is not None and st.st_ino != inode) or st.st_size < f.tell()
             except OSError:
-                rotated = False
+                # File deleted (e.g. external log rotation with create mode): treat
+                # as rotated so we wait for the new file to appear and reopen it.
+                rotated = True
             if rotated:
                 f.close()
                 f, inode = _open_log(log_path)
@@ -226,9 +226,9 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     requests must carry a matching ``X-API-Key`` header; with no key set they are
     refused (403) unless allow_open_control opts in — so an unconfigured instance on
     a shared network can't be triggered by anyone. The read-only endpoints
-    (/api/status, /api/stats, /api/config, log stream) stay open as before.
+    (/api/status, /api/stats, log stream) stay open.
     """
-    app = Flask(__name__)
+    app = Flask(__name__, static_folder=None, template_folder=None)
     app.config["CONFIG_DIR"] = config_dir
     app.config["VAR_DIR"] = var_dir
 
@@ -268,47 +268,6 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         signalled = _signal_daemon(app.config["VAR_DIR"]) if signal_after else False
         return jsonify({"ok": True, "command": command, "signalled": signalled})
 
-    @app.route("/")
-    def index():
-        return render_template("index.html")
-
-    @app.route("/api/config", methods=["GET"])
-    def get_config():
-        path = _get_config_path(app.config["CONFIG_DIR"])
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
-            exists = True
-        else:
-            content = ""
-            exists = False
-        return jsonify({"content": content, "path": path, "exists": exists})
-
-    @app.route("/api/config", methods=["POST"])
-    def save_config():
-        data = request.get_json(silent=True) or {}
-        content = data.get("content")
-        if content is None:
-            return jsonify({"ok": False, "error": "no content"}), 400
-        path = _get_config_path(app.config["CONFIG_DIR"])
-        try:
-            # Atomic write: a concurrent run that starts mid-save reads either the
-            # old or the new file in full, never a half-written one.
-            target_dir = os.path.dirname(path) or "."
-            os.makedirs(target_dir, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(content)
-                os.replace(tmp, path)
-            except BaseException:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-                raise
-        except OSError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 500
-        return jsonify({"ok": True, "path": path})
-
     @app.route("/stream")
     def stream():
         log_path = _resolve_log_path(app.config["CONFIG_DIR"], app.config["VAR_DIR"])
@@ -322,20 +281,17 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     def get_stats():
         # The stats DB lives next to soularr's other state at var_dir/stats.db. It
         # may not exist (statistics disabled, or no run has finished yet);
-        # stats_overview tolerates that by reporting exists=False with empty
-        # sections, so the UI shows a friendly hint instead of a wall of zeros.
-        # It serves every panel from one connection rather than one per query.
+        # stats_overview tolerates that by reporting exists=False with empty sections.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
         return jsonify(stats.stats_overview(db_path))
 
     @app.route("/api/status")
     def get_status():
         # The daemon writes status.json next to soularr's other state at
-        # var_dir/status.json. It is absent when statistics... err, when no daemon
-        # has run (run-once mode never writes it), so report exists=False so the UI
-        # shows a friendly hint rather than erroring. A half-written/corrupt file
-        # (read mid-rewrite, though the writer replaces atomically) is treated the
-        # same as absent.
+        # var_dir/status.json. It is absent in run-once mode (which never writes it);
+        # report exists=False so callers can distinguish "no daemon" from a real error.
+        # A half-written/corrupt file (read mid-rewrite, though the writer replaces
+        # atomically) is treated the same as absent.
         path = os.path.join(app.config["VAR_DIR"], STATUS_FILENAME)
         if not os.path.exists(path):
             return jsonify({"exists": False})
@@ -350,7 +306,7 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
     # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
     # control.json (read by the daemon loop + windowed monitor). Auth-gated; the
-    # read-only /api/status above stays open for Seekr to poll.
+    # read-only endpoints above stay open for Seekr to poll.
     @app.route("/api/run", methods=["POST"])
     def run_now():
         # "run now": write the command AND send SIGUSR1 to collapse the daemon's

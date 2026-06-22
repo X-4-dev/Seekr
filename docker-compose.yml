@@ -10,11 +10,10 @@ services:
       - DAEMON_MODE=true
       #Script interval in seconds
       - SCRIPT_INTERVAL=300
-      #WebUI (log viewer + config editor). Set to false to disable.
-      - WEBUI_ENABLED=true
+      #API server (metrics + control for Seekr on :8265). Set to false to disable.
+      - API_ENABLED=true
     user: "1000:1000"
     ports:
-      #WebUI: browse to http://<host>:8265
       - "8265:8265"
     stop_grace_period: 60s
     volumes:

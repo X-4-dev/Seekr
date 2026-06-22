@@ -84,10 +84,10 @@ def setup_file_paths(args):
     soularr.grab_list_file_path = os.path.join(args.var_dir, "grab_list.json")
     soularr.stats_db_path = os.path.join(args.var_dir, "stats.db")
     # Phase 4.3: observable daemon status (written only in daemon mode; read by the
-    # WebUI /api/status panel and an optional Docker HEALTHCHECK).
+    # API server /api/status endpoint and an optional Docker HEALTHCHECK).
     soularr.status_file_path = os.path.join(args.var_dir, "status.json")
     # Seekr integration Phase 2: the daemon control command file (pause/resume/run),
-    # written by the WebUI front door and read by the daemon loop + windowed monitor.
+    # written by the API server and read by the daemon loop + windowed monitor.
     soularr.control_file_path = os.path.join(args.var_dir, "control.json")
 
 
@@ -299,7 +299,7 @@ def load_settings(cfg):
     raw_filetypes = cfg.get("Search Settings", "allowed_filetypes", fallback="flac,mp3")
     soularr.allowed_filetypes = [f.strip() for f in raw_filetypes.split(",") if f.strip()]
 
-    # Optional statistics capture for the WebUI stats page. Off by default so
+    # Optional statistics capture served via /api/stats. Off by default so
     # existing deployments gain no new file unless they opt in. The DB lives at
     # stats_db_path (var_dir/stats.db, set in setup_file_paths).
     soularr.enable_stats = cfg.getboolean("Statistics", "enable_stats", fallback=False)

@@ -2,8 +2,8 @@
 Daemon status reporting (Phase 4.3).
 
 The long-running daemon writes a small ``status.json`` describing what it is
-doing — a heartbeat plus the live download-window counts — so the WebUI's
-``/api/status`` panel (and an optional Docker HEALTHCHECK) can observe it without
+doing — a heartbeat plus the live download-window counts — so the API server's
+``/api/status`` endpoint (and an optional Docker HEALTHCHECK) can observe it without
 tailing the log. Like the rest of the package this is gated behind a flag
 (``soularr._status_enabled``, set only by the daemon) so run-once/batch runs and
 the test suite never emit a status file.
