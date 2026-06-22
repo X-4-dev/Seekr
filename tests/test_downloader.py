@@ -364,6 +364,31 @@ class LogStreamTest(unittest.TestCase):
         self._drain(downloader.log_stream("http://host:8265/", "k", http=http))
         self.assertEqual(http.calls[0][1], "http://host:8265/stream?tail=200")
 
+    def test_terminal_faults_emit_fatal_event(self):
+        """Every unrecoverable path must end with the `fatal` SSE frame so the
+        browser stops auto-reconnecting a dead endpoint. Without it, a down or
+        misconfigured Soularr produces a ~3s reconnect storm."""
+        cases = [
+            downloader.log_stream(None, "k"),
+            downloader.log_stream(_BASE, "k", http=_FakeHttp(_FakeResponse(401))),
+            downloader.log_stream(_BASE, "k", http=_FakeHttp(_FakeResponse(503))),
+            downloader.log_stream(
+                _BASE, "k", http=_FakeHttp(raise_exc=requests.ConnectionError("x"))
+            ),
+            downloader.log_stream(
+                _BASE, "k", http=_FakeHttp(raise_exc=requests.Timeout("x"))
+            ),
+        ]
+        for gen in cases:
+            self.assertIn(b"event: fatal", self._drain(gen))
+
+    def test_normal_stream_end_has_no_fatal_event(self):
+        """A clean end of the upstream stream (e.g. Soularr restart) must NOT
+        send `fatal` — EventSource should be allowed to reconnect on a blip."""
+        http = _FakeHttp(_FakeResponse(200, chunks=[b"data: hi\n\n"]))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertNotIn(b"event: fatal", chunks)
+
 
 if __name__ == "__main__":
     unittest.main()

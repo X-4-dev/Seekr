@@ -274,6 +274,21 @@ def stats(
     return {"configured": True, "reachable": True, "ok": True, **payload}
 
 
+#: SSE frame the client listens for to stop reconnecting. EventSource cannot
+#: be told to stop via HTTP status once a 200 stream is open (any clean close
+#: is treated as "reconnect"), so a terminal fault must be signalled in-band.
+#: Without this, a down/misconfigured Soularr produces a ~3s reconnect storm:
+#: connect → immediate fault → clean close → EventSource reconnects → repeat,
+#: hammering both Soularr and a server thread per attempt, forever.
+def _fatal(message: str) -> bytes:
+    # Two frames: a human-readable line for the log pane, then a `fatal` event
+    # the client handles by closing the EventSource.
+    return (
+        f"data: [{message}]\n\n"
+        "event: fatal\ndata: 1\n\n"
+    ).encode()
+
+
 def log_stream(
     base_url: Optional[str],
     api_key: Optional[str],
@@ -285,9 +300,14 @@ def log_stream(
     cleanly on any fault. Runs synchronously in a thread via StreamingResponse.
 
     Connects with ``?tail=200`` so Soularr replays only the last 200 lines
-    rather than the full log file, keeping the browser panel responsive."""
+    rather than the full log file, keeping the browser panel responsive.
+
+    On any unrecoverable condition (not configured, auth failure, non-200,
+    connection error, timeout) the generator emits a terminal ``event: fatal``
+    frame so the browser stops its automatic reconnect loop instead of
+    re-dialling a down/misconfigured Soularr every few seconds."""
     if not base_url:
-        yield b"data: [not configured: set SOULARR_URL]\n\n"
+        yield _fatal("not configured: set SOULARR_URL")
         return
     headers = {"Accept": "text/event-stream"}
     if api_key:
@@ -301,21 +321,20 @@ def log_stream(
             timeout=(_STREAM_CONNECT_TIMEOUT, None),
         )
         if resp.status_code == 401:
-            yield b"data: [API key required for log stream: set SOULARR_API_KEY]\n\n"
+            yield _fatal("API key required for log stream: set SOULARR_API_KEY")
             return
         if resp.status_code != 200:
-            msg = f"data: [Soularr stream returned HTTP {resp.status_code}]\n\n"
-            yield msg.encode()
+            yield _fatal(f"Soularr stream returned HTTP {resp.status_code}")
             return
         for chunk in resp.iter_content(chunk_size=None):
             if chunk:
                 yield chunk
     except requests.Timeout:
-        yield b"data: [stream: connection timed out]\n\n"
+        yield _fatal("stream: connection timed out")
     except requests.ConnectionError:
-        yield b"data: [stream: connection refused or host unreachable]\n\n"
+        yield _fatal("stream: connection refused or host unreachable")
     except Exception:
-        yield b"data: [stream: unexpected error]\n\n"
+        yield _fatal("stream: unexpected error")
     finally:
         if resp is not None:
             resp.close()

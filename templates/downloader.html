@@ -56,6 +56,9 @@
 
   function render() {
     renderPending = false;
+    // The <pre> lives in a static section (never an HTMX swap target), but
+    // guard anyway: if it were ever detached before the frame fires, skip.
+    if (!pre.isConnected) return;
     pre.textContent = lines.join("\n");
     pre.scrollTop = pre.scrollHeight;
   }
@@ -66,11 +69,18 @@
     requestAnimationFrame(render);
   }
 
-  function onMessage(text) {
-    if (!text || text === ": waiting for log file") return;
+  function pushLine(text) {
     lines.push(text);
     if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
     scheduleRender();
+  }
+
+  function onMessage(text) {
+    // EventSource strips SSE comment lines (": ...") itself and never
+    // delivers them here, so no comment filtering is needed. Drop only
+    // genuinely empty payloads.
+    if (!text) return;
+    pushLine(text);
   }
 
   function start() {
@@ -82,23 +92,30 @@
     es.onopen = function () {
       if (connected) {
         lines = [];
-        lines.push("——— reconnected ———");
-        scheduleRender();
+        pushLine("——— reconnected ———");
       }
       connected = true;
       stat.textContent = "Live";
     };
     es.onerror = function () {
+      // Transient blip: EventSource retries on its own. A terminal fault is
+      // delivered as an explicit `fatal` event (below), which calls stop().
       stat.textContent = "Reconnecting…";
     };
+    // Server signals an unrecoverable condition (Soularr down, auth failure,
+    // not configured). Stop here so EventSource doesn't reconnect-storm a
+    // dead endpoint every few seconds.
+    es.addEventListener("fatal", function () {
+      stop("Stopped — stream unavailable");
+    });
     es.onmessage = function (e) { onMessage(e.data); };
     btn.textContent = "Stop";
     btn.setAttribute("aria-expanded", "true");
   }
 
-  function stop() {
+  function stop(statusText) {
     if (es) { es.close(); es = null; }
-    stat.textContent = "Stopped";
+    stat.textContent = statusText || "Stopped";
     btn.textContent = "Start";
     btn.setAttribute("aria-expanded", "false");
   }
@@ -109,7 +126,9 @@
 
   // Clean up the SSE connection when the user navigates away, so the
   // proxied requests.get(stream=True) call in the server thread can exit.
+  // pagehide also covers the bfcache/mobile case beforeunload can miss.
   window.addEventListener("beforeunload", function () { if (es) es.close(); });
+  window.addEventListener("pagehide", function () { if (es) es.close(); });
 }());
 </script>
 {% endblock %}
