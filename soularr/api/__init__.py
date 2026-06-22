@@ -232,24 +232,36 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     app.config["CONFIG_DIR"] = config_dir
     app.config["VAR_DIR"] = var_dir
 
+    def _check_key(provided):
+        """
+        Constant-time API key comparison. Returns a Flask (response, status) rejection
+        tuple on mismatch, else None. Only called when control_api_key is set.
+        Compare as UTF-8 bytes: hmac.compare_digest raises TypeError on str operands
+        containing non-ASCII characters, so an attacker sending a non-ASCII X-API-Key
+        header would crash into a 500 instead of a clean 401.
+        """
+        if not hmac.compare_digest(
+            provided.encode("utf-8"), control_api_key.encode("utf-8")
+        ):
+            return jsonify({"ok": False, "error": "invalid or missing API key"}), 401
+        return None
+
+    def _read_key_error():
+        """
+        Auth guard for read-only endpoints (/api/stats, /stream): required when a key
+        is configured, open when no key is configured (no key = no secret to enforce).
+        """
+        if not control_api_key:
+            return None
+        return _check_key(request.headers.get("X-API-Key", ""))
+
     def _control_key_error():
         """
-        Return a Flask (response, status) tuple if the request must be rejected for
-        the mutating control endpoints, else None to proceed. Uses a constant-time
-        comparison so the key can't be recovered by timing.
+        Auth guard for mutating control endpoints: required when a key is configured;
+        when no key is configured, blocked by default unless allow_open_control opts in.
         """
         if control_api_key:
-            provided = request.headers.get("X-API-Key", "")
-            # Compare as UTF-8 bytes, not str: hmac.compare_digest raises TypeError
-            # on str operands containing non-ASCII characters, so an attacker (or a
-            # misconfigured client) sending a non-ASCII X-API-Key header would crash
-            # the comparison into a 500 instead of a clean 401. Encoding both sides
-            # keeps the comparison constant-time and total over any header value.
-            if not hmac.compare_digest(
-                provided.encode("utf-8"), control_api_key.encode("utf-8")
-            ):
-                return jsonify({"ok": False, "error": "invalid or missing API key"}), 401
-            return None
+            return _check_key(request.headers.get("X-API-Key", ""))
         if allow_open_control:
             return None
         return jsonify({
@@ -270,6 +282,9 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     @app.route("/stream")
     def stream():
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
         log_path = _resolve_log_path(app.config["CONFIG_DIR"], app.config["VAR_DIR"])
         return Response(
             _tail_log(log_path),
@@ -279,6 +294,9 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     @app.route("/api/stats")
     def get_stats():
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
         # The stats DB lives next to soularr's other state at var_dir/stats.db. It
         # may not exist (statistics disabled, or no run has finished yet);
         # stats_overview tolerates that by reporting exists=False with empty sections.

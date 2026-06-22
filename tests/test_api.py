@@ -196,7 +196,44 @@ class TestControlApi:
         assert self._control(data_dir)["command"] == "pause"
 
     def test_status_stays_open_without_key(self, keyed_client):
-        # The read-only status endpoint is never gated, even on a keyed app.
+        # /api/status is never gated, even on a keyed app — no key in request.
+        assert keyed_client.get("/api/status").status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# /api/stats and /stream auth gating
+# --------------------------------------------------------------------------- #
+class TestReadKeyGating:
+    """
+    /api/stats and /stream require X-API-Key when a key is configured.
+    /api/status is always open. No key configured = open for all read endpoints.
+    """
+
+    def test_stats_open_when_no_key_configured(self, client):
+        assert client.get("/api/stats").status_code == 200
+
+    def test_stats_requires_key_when_configured(self, keyed_client):
+        assert keyed_client.get("/api/stats").status_code == 401
+
+    def test_stats_wrong_key_rejected(self, keyed_client):
+        resp = keyed_client.get("/api/stats", headers={"X-API-Key": "nope"})
+        assert resp.status_code == 401
+
+    def test_stats_correct_key_allowed(self, keyed_client):
+        resp = keyed_client.get("/api/stats", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+
+    def test_stream_requires_key_when_configured(self, keyed_client):
+        assert keyed_client.get("/stream").status_code == 401
+
+    def test_stream_correct_key_allowed(self, keyed_client, data_dir):
+        # Provide a minimal log file so the SSE generator doesn't block.
+        (data_dir / "soularr.log").write_text("line1\n", encoding="utf-8")
+        resp = keyed_client.get("/stream", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+
+    def test_status_always_open_on_keyed_app(self, keyed_client):
+        # /api/status carries no sensitive data and is always unauthenticated.
         assert keyed_client.get("/api/status").status_code == 200
 
 
