@@ -1236,8 +1236,10 @@ _PLAN_MAX = 64      # cap on concurrent plans before the oldest are evicted
 _download_plans_lock = threading.Lock()
 
 
-def _human_bytes(n: int) -> str:
+def _human_bytes(n) -> str:
     """Binary-prefixed size, one decimal past KB (e.g. '2.4 GB', '900 KB')."""
+    if n is None:
+        return "—"
     step = 1024.0
     size = float(n)
     for unit in ("bytes", "KB", "MB", "GB", "TB"):
@@ -2241,6 +2243,36 @@ def downloader_control(request: Request, action: str):
     else:
         flash = {"ok": False, "message": body.get("error") or "Command failed."}
     return _downloader_status_response(request, flash=flash)
+
+
+@router.get("/ui/partials/downloader-stats", include_in_schema=False)
+def partial_downloader_stats(request: Request):
+    """Fetch Soularr's /api/stats and render the stats sections partial.
+    Loaded on page open and polled every 60s by the stats container."""
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, api_key = _downloader_config(request)
+    result = downloader.stats(base_url, api_key)
+    return templates.TemplateResponse(
+        request,
+        "_downloader_stats.html",
+        _ctx(request, stats=result, human_bytes=_human_bytes),
+    )
+
+
+@router.get("/ui/downloader/stream", include_in_schema=False)
+def downloader_stream(request: Request):
+    """Proxy Soularr's GET /stream SSE log tail to the browser. The generator
+    blocks a thread for the life of the connection — acceptable for an
+    admin-only debug panel with at most one or two concurrent viewers."""
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, api_key = _downloader_config(request)
+    return StreamingResponse(
+        downloader.log_stream(base_url, api_key),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 # ---------------------------------------------------------------------------

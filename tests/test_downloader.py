@@ -2,8 +2,9 @@
 
 Exercises the response shaping with a fake requests-like client: the status
 read-through (configured/reachable/staleness annotation, never-raises on a
-network fault) and the command forwarder (config short-circuit, X-API-Key
-header, and the 200/401/403/5xx/unreachable -> structured-result mapping).
+network fault), the command forwarder (config short-circuit, X-API-Key
+header, and the 200/401/403/5xx/unreachable -> structured-result mapping),
+the stats fetcher, and the SSE log-stream proxy generator.
 No network, matching the suite's offline convention.
 """
 
@@ -17,15 +18,23 @@ import downloader
 
 
 class _FakeResponse:
-    def __init__(self, status_code, body=None, *, raises_json=False):
+    def __init__(self, status_code, body=None, *, raises_json=False, chunks=None):
         self.status_code = status_code
         self._body = body
         self._raises_json = raises_json
+        self._chunks = chunks or []
+        self.closed = False
 
     def json(self):
         if self._raises_json:
             raise ValueError("no json")
         return self._body
+
+    def iter_content(self, chunk_size=None):
+        return iter(self._chunks)
+
+    def close(self):
+        self.closed = True
 
 
 class _FakeHttp:
@@ -37,8 +46,8 @@ class _FakeHttp:
         self._raise = raise_exc
         self.calls = []
 
-    def get(self, url, timeout=None):
-        self.calls.append(("GET", url, None, timeout))
+    def get(self, url, timeout=None, headers=None, stream=False):
+        self.calls.append(("GET", url, headers, timeout))
         if self._raise is not None:
             raise self._raise
         return self._response
@@ -202,6 +211,183 @@ class CommandTest(unittest.TestCase):
         self.assertFalse(body["reachable"])
         self.assertIn("unreachable", body["error"])
         self.assertNotIn(_BASE, body["error"])
+
+
+class StatsTest(unittest.TestCase):
+    def test_unconfigured_url_short_circuits(self):
+        http = _FakeHttp()
+        result = downloader.stats(None, "key", http=http)
+        self.assertFalse(result["configured"])
+        self.assertFalse(result["reachable"])
+        self.assertIn("SOULARR_URL", result["error"])
+        self.assertEqual(http.calls, [])
+
+    def test_sends_api_key_header(self):
+        payload = {"exists": True, "totals": {}, "runs": [], "quality": [],
+                   "peers": [], "failures": []}
+        http = _FakeHttp(_FakeResponse(200, payload))
+        downloader.stats(_BASE, "sekret", http=http)
+        _, _, headers, _ = http.calls[0]
+        self.assertEqual(headers, {"X-API-Key": "sekret"})
+
+    def test_no_api_key_sends_no_auth_header(self):
+        payload = {"exists": False, "totals": {}, "runs": [], "quality": [],
+                   "peers": [], "failures": []}
+        http = _FakeHttp(_FakeResponse(200, payload))
+        downloader.stats(_BASE, None, http=http)
+        _, _, headers, _ = http.calls[0]
+        self.assertNotIn("X-API-Key", headers or {})
+
+    def test_200_with_payload_returns_ok_true(self):
+        payload = {"exists": True, "totals": {"runs": 5, "imported": 42,
+                   "failed": 2, "bytes_downloaded": 1234},
+                   "runs": [], "quality": [], "peers": [], "failures": []}
+        http = _FakeHttp(_FakeResponse(200, payload))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["configured"])
+        self.assertTrue(result["reachable"])
+        self.assertTrue(result["exists"])
+        self.assertEqual(result["totals"]["runs"], 5)
+
+    def test_exists_false_passes_through(self):
+        payload = {"exists": False, "totals": {}, "runs": [], "quality": [],
+                   "peers": [], "failures": []}
+        http = _FakeHttp(_FakeResponse(200, payload))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["exists"])
+
+    def test_401_returns_auth_error(self):
+        http = _FakeHttp(_FakeResponse(401, {}))
+        result = downloader.stats(_BASE, "wrong", http=http)
+        self.assertTrue(result["auth_error"])
+        self.assertTrue(result["reachable"])
+        self.assertIn("SOULARR_API_KEY", result["error"])
+        self.assertNotIn("ok", result)
+
+    def test_non_200_returns_error(self):
+        http = _FakeHttp(_FakeResponse(503, {}))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertFalse(result.get("ok"))
+        self.assertIn("503", result["error"])
+
+    def test_non_json_body_returns_error(self):
+        http = _FakeHttp(_FakeResponse(200, raises_json=True))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertFalse(result.get("ok"))
+        self.assertIn("non-JSON", result["error"])
+
+    def test_connection_error_returns_unreachable(self):
+        http = _FakeHttp(raise_exc=requests.ConnectionError("nope"))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertFalse(result["reachable"])
+        self.assertNotIn(_BASE, result["error"])
+
+    def test_timeout_returns_unreachable(self):
+        http = _FakeHttp(raise_exc=requests.Timeout("slow"))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertFalse(result["reachable"])
+        self.assertEqual(result["error"], "timed out")
+
+    def test_hits_stats_url(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "totals": {},
+                         "runs": [], "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", http=http)
+        self.assertEqual(http.calls[0][1], "http://host:8265/api/stats")
+
+
+class LogStreamTest(unittest.TestCase):
+    def _drain(self, gen):
+        """Collect all chunks from the generator into a single bytes value."""
+        return b"".join(gen)
+
+    def test_unconfigured_url_yields_error_event(self):
+        chunks = self._drain(downloader.log_stream(None, "k"))
+        self.assertIn(b"not configured", chunks)
+
+    def test_401_yields_auth_error_event(self):
+        http = _FakeHttp(_FakeResponse(401))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertIn(b"API key required", chunks)
+
+    def test_non_200_yields_error_event(self):
+        http = _FakeHttp(_FakeResponse(404))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertIn(b"404", chunks)
+
+    def test_chunks_are_proxied(self):
+        data = [b"data: line1\n\n", b"data: line2\n\n"]
+        http = _FakeHttp(_FakeResponse(200, chunks=data))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertEqual(chunks, b"data: line1\n\ndata: line2\n\n")
+
+    def test_sends_api_key_header(self):
+        http = _FakeHttp(_FakeResponse(200, chunks=[]))
+        self._drain(downloader.log_stream(_BASE, "sekret", http=http))
+        _, _, headers, _ = http.calls[0]
+        self.assertEqual(headers.get("X-API-Key"), "sekret")
+
+    def test_no_api_key_omits_header(self):
+        http = _FakeHttp(_FakeResponse(200, chunks=[]))
+        self._drain(downloader.log_stream(_BASE, None, http=http))
+        _, _, headers, _ = http.calls[0]
+        self.assertNotIn("X-API-Key", headers)
+
+    def test_connection_error_yields_error_event(self):
+        http = _FakeHttp(raise_exc=requests.ConnectionError("nope"))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertIn(b"connection refused", chunks)
+
+    def test_timeout_yields_error_event(self):
+        http = _FakeHttp(raise_exc=requests.Timeout("slow"))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertIn(b"timed out", chunks)
+
+    def test_response_is_closed_on_normal_exit(self):
+        resp = _FakeResponse(200, chunks=[b"data: hi\n\n"])
+        http = _FakeHttp(resp)
+        self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertTrue(resp.closed)
+
+    def test_response_is_closed_on_generator_exit(self):
+        """GeneratorExit (client disconnect) must still trigger resp.close()."""
+        resp = _FakeResponse(200, chunks=[b"data: a\n\n", b"data: b\n\n"])
+        http = _FakeHttp(resp)
+        gen = downloader.log_stream(_BASE, "k", http=http)
+        next(gen)  # start + receive first chunk
+        gen.close()  # simulate client disconnect → GeneratorExit
+        self.assertTrue(resp.closed)
+
+    def test_hits_stream_url(self):
+        http = _FakeHttp(_FakeResponse(200, chunks=[]))
+        self._drain(downloader.log_stream("http://host:8265/", "k", http=http))
+        self.assertEqual(http.calls[0][1], "http://host:8265/stream?tail=200")
+
+    def test_terminal_faults_emit_fatal_event(self):
+        """Every unrecoverable path must end with the `fatal` SSE frame so the
+        browser stops auto-reconnecting a dead endpoint. Without it, a down or
+        misconfigured Soularr produces a ~3s reconnect storm."""
+        cases = [
+            downloader.log_stream(None, "k"),
+            downloader.log_stream(_BASE, "k", http=_FakeHttp(_FakeResponse(401))),
+            downloader.log_stream(_BASE, "k", http=_FakeHttp(_FakeResponse(503))),
+            downloader.log_stream(
+                _BASE, "k", http=_FakeHttp(raise_exc=requests.ConnectionError("x"))
+            ),
+            downloader.log_stream(
+                _BASE, "k", http=_FakeHttp(raise_exc=requests.Timeout("x"))
+            ),
+        ]
+        for gen in cases:
+            self.assertIn(b"event: fatal", self._drain(gen))
+
+    def test_normal_stream_end_has_no_fatal_event(self):
+        """A clean end of the upstream stream (e.g. Soularr restart) must NOT
+        send `fatal` — EventSource should be allowed to reconnect on a blip."""
+        http = _FakeHttp(_FakeResponse(200, chunks=[b"data: hi\n\n"]))
+        chunks = self._drain(downloader.log_stream(_BASE, "k", http=http))
+        self.assertNotIn(b"event: fatal", chunks)
 
 
 if __name__ == "__main__":
