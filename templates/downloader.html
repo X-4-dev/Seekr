@@ -53,17 +53,25 @@
   var es = null;
   var lines = [];
   var connected = false;
+  var renderPending = false;
 
   function render() {
+    renderPending = false;
     pre.textContent = lines.join("\n");
     pre.scrollTop = pre.scrollHeight;
+  }
+
+  function scheduleRender() {
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(render);
   }
 
   function onMessage(text) {
     if (!text || text === ": waiting for log file") return;
     lines.push(text);
     if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
-    render();
+    scheduleRender();
   }
 
   function start() {
@@ -76,7 +84,7 @@
       if (connected) {
         lines = [];
         lines.push("——— reconnected ———");
-        render();
+        scheduleRender();
       }
       connected = true;
       stat.textContent = "Live";
