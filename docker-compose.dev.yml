@@ -1,0 +1,62 @@
+services:
+  seekr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: seekr-dev
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      - XDG_CACHE_HOME=/data/cache
+      # Override SOULARR_URL so the downloader panel connects to the sibling container
+      # without needing to set it in .env for local dev.
+      - SOULARR_URL=http://soularr:8265
+    volumes:
+      - ./data:/data
+      # - /path/to/your/music:/music:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - soularr
+    networks:
+      - seekr-net
+
+  soularr:
+    build:
+      context: ./soularr
+      dockerfile: Dockerfile
+    container_name: soularr-dev
+    restart: unless-stopped
+    hostname: soularr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - DAEMON_MODE=true
+      - SCRIPT_INTERVAL=300
+      - API_ENABLED=true
+    user: "1000:1000"
+    ports:
+      - "8265:8265"
+    stop_grace_period: 60s
+    volumes:
+      - /path/to/slskd/downloads:/downloads
+      # - /path/to/processed:/processed
+      - ./soularr/data:/data
+    networks:
+      - seekr-net
+
+networks:
+  seekr-net:
+    driver: bridge

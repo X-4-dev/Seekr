@@ -20,6 +20,9 @@ build/
 *.db-shm
 data/
 
+# Soularr local dev data (soularr/.gitignore covers test-environment/)
+soularr/data/
+
 # Secrets / local config
 .env
 .env.local
