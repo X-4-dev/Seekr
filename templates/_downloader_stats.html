@@ -63,7 +63,7 @@
       </thead>
       <tbody>
         {% for r in stats.runs[:10] %}
-        {% set total_fail = r.failed_search_count + r.no_match_count + r.failed_download_count %}
+        {% set total_fail = (r.failed_search_count or 0) + (r.no_match_count or 0) + (r.failed_download_count or 0) %}
         <tr>
           <td class="muted">{{ r.started_at[:16]|replace("T", " ") }}</td>
           <td class="muted">
