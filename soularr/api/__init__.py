@@ -163,8 +163,8 @@ def _resolve_log_path(config_dir, var_dir):
 
 
 def _open_log(log_path):
-    """Open the log file and capture its inode for rotation detection."""
-    f = open(log_path, "r", encoding="utf-8", errors="replace")
+    """Open the log file in binary mode and capture its inode for rotation detection."""
+    f = open(log_path, "rb")
     try:
         inode = os.fstat(f.fileno()).st_ino
     except OSError:
@@ -172,27 +172,51 @@ def _open_log(log_path):
     return f, inode
 
 
-def _tail_log(log_path):
+def _tail_offset(f, n: int) -> int:
+    """Return the byte offset of the start of the last `n` lines in binary file f."""
+    f.seek(0, 2)
+    size = f.tell()
+    if size == 0:
+        return 0
+    remaining = size
+    needed = n + 1  # scan for the (n+1)-th \n from end; start is one byte after it
+    chunk = 4096
+    while remaining > 0:
+        read = min(chunk, remaining)
+        remaining -= read
+        f.seek(remaining)
+        buf = f.read(read)
+        count = buf.count(b"\n")
+        if count >= needed:
+            pos = len(buf)
+            for _ in range(needed):
+                pos = buf.rfind(b"\n", 0, pos)
+            return remaining + pos + 1
+        needed -= count
+    return 0
+
+
+def _tail_log(log_path, tail=None):
     """
     Generator yielding SSE 'data:' frames for each log line: replays the existing
-    file then follows appended lines. Survives the file not existing yet (run
-    hasn't started) and RotatingFileHandler rotations.
+    file then follows appended lines. When tail=N, only the last N lines are
+    replayed; when tail=None the full file is replayed. Survives the file not
+    existing yet (run hasn't started) and RotatingFileHandler rotations.
     """
-    # Wait for the file to appear (a fresh data dir won't have it until the first
-    # run logs something).
     while not os.path.exists(log_path):
         yield ": waiting for log file\n\n"  # SSE comment frame keeps the connection alive
         time.sleep(2)
 
     f, inode = _open_log(log_path)
     try:
-        # Replay everything written so far, then follow.
-        for line in f:
-            yield f"data: {line.rstrip("\r\n")}\n\n"
+        if tail is not None:
+            f.seek(_tail_offset(f, tail))
+        for raw_line in f:
+            yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
         while True:
-            line = f.readline()
-            if line:
-                yield f"data: {line.rstrip("\r\n")}\n\n"
+            raw_line = f.readline()
+            if raw_line:
+                yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
                 continue
             # No new data. Detect a RotatingFileHandler rollover: the active file
             # is renamed out (soularr.log -> soularr.log.1) and a fresh one created
@@ -285,9 +309,19 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         rejection = _read_key_error()
         if rejection is not None:
             return rejection
+        tail_raw = request.args.get("tail")
+        if tail_raw is not None:
+            try:
+                tail = int(tail_raw)
+            except ValueError:
+                return jsonify({"ok": False, "error": "tail must be a positive integer"}), 400
+            if tail <= 0:
+                return jsonify({"ok": False, "error": "tail must be a positive integer"}), 400
+        else:
+            tail = None
         log_path = _resolve_log_path(app.config["CONFIG_DIR"], app.config["VAR_DIR"])
         return Response(
-            _tail_log(log_path),
+            _tail_log(log_path, tail=tail),
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

@@ -238,6 +238,125 @@ class TestReadKeyGating:
 
 
 # --------------------------------------------------------------------------- #
+# _tail_offset
+# --------------------------------------------------------------------------- #
+class TestTailOffset:
+    def test_empty_file_returns_zero(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 5) == 0
+
+    def test_fewer_lines_than_n_returns_start(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 10) == 0
+
+    def test_exactly_n_lines_returns_start(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 3) == 0
+
+    def test_last_n_lines_offset(self, tmp_path):
+        log = tmp_path / "test.log"
+        lines = [f"line{i}" for i in range(20)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        with open(str(log), "rb") as f:
+            offset = api._tail_offset(f, 5)
+        with open(str(log), "rb") as f:
+            f.seek(offset)
+            content = f.read().decode()
+        assert content == "line15\nline16\nline17\nline18\nline19\n"
+
+
+# --------------------------------------------------------------------------- #
+# _tail_log generator (direct, bypasses HTTP layer to avoid streaming deadlock)
+# --------------------------------------------------------------------------- #
+class _TailDone(Exception):
+    pass
+
+
+def _raise_tail_done(_n):
+    raise _TailDone()
+
+
+class TestTailLog:
+    def test_tail_replays_last_n_lines(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        lines = [f"line{i}" for i in range(20)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=5)
+        collected = [next(gen) for _ in range(5)]
+        gen.close()
+
+        assert collected == [f"data: line{i}\n\n" for i in range(15, 20)]
+
+    def test_tail_larger_than_file_returns_all(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=5)
+        collected = []
+        try:
+            for line in gen:
+                collected.append(line)
+        except _TailDone:
+            pass
+
+        assert collected == ["data: line1\n\n", "data: line2\n\n", "data: line3\n\n"]
+
+    def test_no_tail_replays_all_lines(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        lines = [f"line{i}" for i in range(5)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=None)
+        collected = []
+        try:
+            for line in gen:
+                collected.append(line)
+        except _TailDone:
+            pass
+
+        assert len(collected) == 5
+        assert collected[0] == "data: line0\n\n"
+        assert collected[-1] == "data: line4\n\n"
+
+
+# --------------------------------------------------------------------------- #
+# /stream ?tail= validation (HTTP layer)
+# --------------------------------------------------------------------------- #
+class TestStreamTailValidation:
+    def test_tail_zero_rejected(self, client):
+        resp = client.get("/stream?tail=0")
+        assert resp.status_code == 400
+
+    def test_tail_negative_rejected(self, client):
+        resp = client.get("/stream?tail=-1")
+        assert resp.status_code == 400
+
+    def test_tail_non_integer_rejected(self, client):
+        resp = client.get("/stream?tail=abc")
+        assert resp.status_code == 400
+
+    def test_tail_valid_returns_200(self, client, data_dir):
+        (data_dir / "soularr.log").write_bytes(b"line1\n")
+        resp = client.get("/stream?tail=5")
+        assert resp.status_code == 200
+
+    def test_no_tail_returns_200(self, client, data_dir):
+        (data_dir / "soularr.log").write_bytes(b"line1\n")
+        resp = client.get("/stream")
+        assert resp.status_code == 200
+
+
+# --------------------------------------------------------------------------- #
 # _signal_daemon
 # --------------------------------------------------------------------------- #
 class TestSignalDaemon:
