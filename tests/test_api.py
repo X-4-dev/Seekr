@@ -330,6 +330,29 @@ class TestTailLog:
 
 
 # --------------------------------------------------------------------------- #
+# _open_log  (must not crash when the file is momentarily absent)
+# --------------------------------------------------------------------------- #
+class TestOpenLog:
+    def test_waits_for_file_to_reappear_instead_of_crashing(self, tmp_path, monkeypatch):
+        # External rotation can delete the active log file before the writer
+        # recreates it. _open_log must wait for it to come back, not raise
+        # FileNotFoundError (which would kill the live /stream generator).
+        log = tmp_path / "soularr.log"  # does not exist yet
+
+        def _create_on_sleep(_seconds):
+            # Simulate the writer recreating the file during the retry wait.
+            log.write_bytes(b"reopened\n")
+
+        monkeypatch.setattr(api.time, "sleep", _create_on_sleep)
+
+        f, inode = api._open_log(str(log))
+        try:
+            assert f.read() == b"reopened\n"
+        finally:
+            f.close()
+
+
+# --------------------------------------------------------------------------- #
 # /stream ?tail= validation (HTTP layer)
 # --------------------------------------------------------------------------- #
 class TestStreamTailValidation:

@@ -163,13 +163,30 @@ def _resolve_log_path(config_dir, var_dir):
 
 
 def _open_log(log_path):
-    """Open the log file in binary mode and capture its inode for rotation detection."""
-    f = open(log_path, "rb")
-    try:
-        inode = os.fstat(f.fileno()).st_ino
-    except OSError:
-        inode = None
-    return f, inode
+    """
+    Open the log file in binary mode and capture its inode for rotation detection.
+
+    Tolerates the file being momentarily absent (e.g. between an external rotation
+    deleting the active file and the writer recreating it): waits for it to reappear
+    rather than letting a FileNotFoundError escape and kill the stream generator.
+    """
+    while True:
+        if not os.path.exists(log_path):
+            time.sleep(0.5)
+            continue
+        try:
+            f = open(log_path, "rb")
+        except OSError:
+            # Lost the race (deleted again between the existence check and the open),
+            # or transiently unreadable. Wait and retry rather than letting the
+            # exception escape and kill the stream generator.
+            time.sleep(0.5)
+            continue
+        try:
+            inode = os.fstat(f.fileno()).st_ino
+        except OSError:
+            inode = None
+        return f, inode
 
 
 def _tail_offset(f, n: int) -> int:

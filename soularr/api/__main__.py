@@ -30,8 +30,12 @@ def parse_args():
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: %(default)s)")
     parser.add_argument("--port", default=8265, type=int, help="Listen port (default: %(default)s)")
     # soularr is launched with the same args (run.sh forwards "$@"); accept and
-    # ignore the flags that only apply to the main process.
+    # ignore the flags that only apply to the main process so a shared "$@" (e.g.
+    # an operator adding --daemon / --no-lock-file via the container command) can't
+    # crash the API server on an "unrecognized arguments" argparse error.
     parser.add_argument("--no-lock-file", action="store_false", dest="lock_file", default=True,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--daemon", action="store_true", default=False,
                         help=argparse.SUPPRESS)
     return parser.parse_args()
 
