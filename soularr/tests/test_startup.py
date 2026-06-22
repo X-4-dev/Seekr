@@ -1,0 +1,495 @@
+"""Tests for argument parsing, config loading, settings loading and the entry point."""
+import configparser
+import os
+import sys
+from unittest.mock import MagicMock
+
+import pytest
+
+
+# --------------------------------------------------------------------------- #
+# parse_args
+# --------------------------------------------------------------------------- #
+class TestParseArgs:
+    def test_defaults(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        args = s.parse_args()
+        assert args.lock_file is True
+        assert args.config_dir == os.getcwd()
+
+    def test_no_lock_file_flag(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "--no-lock-file"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        args = s.parse_args()
+        assert args.lock_file is False
+
+    def test_config_dir_arg(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "-c", "/custom/dir"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        args = s.parse_args()
+        assert args.config_dir == "/custom/dir"
+
+    def test_docker_default_data_dir(self, s, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setattr(s, "is_docker", lambda: True)
+        args = s.parse_args()
+        assert args.config_dir == "/data"
+
+
+# --------------------------------------------------------------------------- #
+# setup_file_paths
+# --------------------------------------------------------------------------- #
+class TestSetupFilePaths:
+    def test_sets_all_paths(self, s):
+        args = MagicMock(var_dir="/var", config_dir="/cfg")
+        s.setup_file_paths(args)
+        assert s.lock_file_path == os.path.join("/var", ".soularr.lock")
+        assert s.config_file_path == os.path.join("/cfg", "config.ini")
+        assert s.log_file_path == os.path.join("/var", "soularr.log")
+        assert s.failure_file_path == os.path.join("/var", "failure_list.txt")
+        assert s.denylist_file_path == os.path.join("/var", "search_denylist.json")
+        assert s.rejected_users_path == os.path.join("/var", "rejected_users.txt")
+        assert s.rejections_path == os.path.join("/var", "rejections.json")
+        assert s.folder_cache_path == os.path.join("/var", "folder_cache.json")
+        assert s.grab_list_file_path == os.path.join("/var", "grab_list.json")
+        assert s.status_file_path == os.path.join("/var", "status.json")
+
+
+# --------------------------------------------------------------------------- #
+# load_and_validate_config
+# --------------------------------------------------------------------------- #
+class TestLoadAndValidateConfig:
+    def test_loads_existing(self, s, tmp_path):
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text("[Slskd]\napi_key = abc\n")
+        s.config_file_path = str(cfg_file)
+        cfg = s.load_and_validate_config()
+        assert cfg["Slskd"]["api_key"] == "abc"
+
+    def test_missing_config_exits_nonzero(self, s, tmp_path, monkeypatch):
+        s.config_file_path = str(tmp_path / "nope.ini")
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        with pytest.raises(SystemExit) as exc:
+            s.load_and_validate_config()
+        # Non-zero so schedulers see the failure.
+        assert exc.value.code == 1
+
+
+# --------------------------------------------------------------------------- #
+# maybe_reload_config (daemon hot reload / mtime watch)
+# --------------------------------------------------------------------------- #
+class TestMaybeReloadConfig:
+    _MINIMAL = (
+        "[Slskd]\napi_key = k\ndownload_dir = /dl\nhost_url = http://slskd\n"
+        "[Seekr]\nhost_url = http://seekr\n"
+        "[Search Settings]\nminimum_filename_match_ratio = {ratio}\n"
+    )
+
+    def test_no_reload_when_mtime_unchanged(self, s, monkeypatch, tmp_path):
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(self._MINIMAL.format(ratio="0.5"))
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", os.path.getmtime(str(cfg_file)))
+        called = []
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1))
+        assert s.maybe_reload_config() is False
+        assert called == []   # file unchanged -> settings not re-applied
+
+    def test_reapplies_settings_when_mtime_advances(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(self._MINIMAL.format(ratio="0.9"))
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)   # force a perceived change
+        assert s.maybe_reload_config() is True
+        assert s.minimum_match_ratio == 0.9          # real load_settings ran
+        assert s._config_mtime == os.path.getmtime(str(cfg_file))
+
+    def test_parse_error_keeps_settings_and_mtime(self, s, monkeypatch, tmp_path):
+        # A half-written file missing a required section ([Slskd]): the required-key
+        # pre-flight rejects it before load_settings runs. The reload must be
+        # swallowed and _config_mtime left unadvanced so the next tick retries once
+        # the edit settles.
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text("[Seekr]\nhost_url = http://seekr\n")  # no [Slskd]
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)
+        s.minimum_match_ratio = 0.42
+        assert s.maybe_reload_config() is False
+        assert s.minimum_match_ratio == 0.42   # unchanged
+        assert s._config_mtime == 0            # not advanced -> retried next tick
+
+    def test_partial_write_does_not_half_apply_settings(self, s, monkeypatch, tmp_path):
+        # The dangerous partial write: [Slskd] is present with an early required key
+        # (api_key) but truncated before a later one (host_url). load_settings is NOT
+        # atomic — it reassigns globals top-to-bottom and would set slskd_api_key
+        # before raising on host_url, leaving the daemon running a mix of new + old
+        # values. The required-key pre-flight must reject the file before ANY global
+        # is touched, so settings are kept fully intact and the tick is retried.
+        cfg_file = tmp_path / "config.ini"
+        cfg_file.write_text(
+            "[Slskd]\napi_key = NEWKEY\ndownload_dir = /dl\n"  # truncated: no host_url
+            "[Seekr]\nhost_url = http://seekr\n"
+        )
+        s.config_file_path = str(cfg_file)
+        monkeypatch.setattr(s, "_config_mtime", 0)
+        s.slskd_api_key = "OLDKEY"
+        called = []
+        # If the pre-flight works, load_settings is never entered.
+        orig_load = s.load_settings
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1) or orig_load(cfg))
+        assert s.maybe_reload_config() is False
+        assert called == []                 # never reached load_settings
+        assert s.slskd_api_key == "OLDKEY"  # not half-applied
+        assert s._config_mtime == 0         # not advanced -> retried next tick
+
+    def test_missing_file_is_noop(self, s, monkeypatch, tmp_path):
+        # File momentarily absent (e.g. editor truncate+rename): getmtime raises
+        # OSError, which must be swallowed without advancing the mtime.
+        s.config_file_path = str(tmp_path / "does-not-exist.ini")
+        monkeypatch.setattr(s, "_config_mtime", 123)
+        called = []
+        monkeypatch.setattr(s, "load_settings", lambda cfg: called.append(1))
+        assert s.maybe_reload_config() is False
+        assert called == []
+        assert s._config_mtime == 123
+
+
+# --------------------------------------------------------------------------- #
+# load_settings
+# --------------------------------------------------------------------------- #
+class TestLoadSettings:
+    def _full_config(self):
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg["Slskd"] = {
+            "api_key": "key", "download_dir": "/dl", "host_url": "http://slskd",
+            "url_base": "/", "delete_searches": "False",
+            "stalled_speed_threshold": "200", "stalled_speed_polls": "5",
+        }
+        cfg["Seekr"] = {"host_url": "http://seekr"}
+        cfg["Search Settings"] = {
+            "ignored_users": "alice,bob,",
+            "max_user_rejections": "5",
+            "rejection_decay_hours": "72",
+            "search_blacklist": "deluxe, remastered",
+            "title_blacklist": "Live, Bootleg",
+            "minimum_filename_match_ratio": "0.7",
+            "max_albums_per_run": "10",
+            "remove_wanted_on_failure": "False",
+            "enable_search_denylist": "True",
+            "max_search_failures": "4",
+            "search_workers": "3",
+            "allowed_filetypes": "flac, mp3 320",
+        }
+        cfg["Download Settings"] = {
+            "download_filtering": "True",
+            "use_extension_whitelist": "True",
+            "extensions_whitelist": "lrc, nfo",
+        }
+        return cfg
+
+    def test_loads_all_settings(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        s.load_settings(self._full_config())
+        assert s.slskd_api_key == "key"
+        assert s.delete_searches is False
+        assert s.stalled_speed_threshold == 200
+        assert s.max_user_rejections == 5
+        assert s.rejection_decay_hours == 72
+        assert s.search_blacklist == ["deluxe", "remastered"]
+        assert s.title_blacklist == ["live", "bootleg"]  # lowercased
+        assert s.minimum_match_ratio == 0.7
+        assert s.max_albums_per_run == 10
+        assert s.enable_search_denylist is True
+        assert s.search_workers == 3
+        assert s.allowed_filetypes == ["flac", "mp3 320"]
+        assert s.download_filtering is True
+        assert s.extensions_whitelist == ["lrc", "nfo"]
+
+    def test_ignored_users_dedup_with_persisted(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: ["charlie", "alice"])
+        s.load_settings(self._full_config())
+        assert set(s.ignored_users) == {"alice", "bob", "charlie"}
+        assert "" not in s.ignored_users
+
+    def test_search_workers_clamped_to_one(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Search Settings"]["search_workers"] = "0"
+        s.load_settings(cfg)
+        assert s.search_workers == 1
+
+    def test_daemon_poll_interval_floored_to_one(self, s, monkeypatch):
+        # A 0 poll interval would busy-loop an idle daemon (hammering Seekr every
+        # iteration since the interruptible sleep never waits for <= 0). Floor to 1.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Daemon"] = {"daemon_poll_interval": "0"}
+        s.load_settings(cfg)
+        assert s.daemon_poll_interval == 1
+
+    def test_processed_dir_unset_is_none(self, s, monkeypatch):
+        # Absent key -> None so the move-to-processed step stays a no-op (original
+        # behaviour: finished albums remain in download_dir).
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        s.load_settings(self._full_config())
+        assert s.processed_dir is None
+
+    def test_processed_dir_loaded_when_set(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "  /processed  "  # whitespace is stripped
+        s.load_settings(cfg)
+        assert s.processed_dir == "/processed"
+
+    def test_processed_dir_blank_is_none(self, s, monkeypatch):
+        # An empty/whitespace value is treated the same as unset.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "   "
+        s.load_settings(cfg)
+        assert s.processed_dir is None
+
+
+# --------------------------------------------------------------------------- #
+# initialize_runtime_state / initialize_api_clients
+# --------------------------------------------------------------------------- #
+class TestInitialize:
+    def test_runtime_state_reset(self, s, monkeypatch):
+        s.search_cache = {"stale": 1}
+        s.broken_user = ["x"]
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {"u": {}})
+        cfg = configparser.ConfigParser()
+        cfg["Slskd"] = {"folder_cache_ttl_hours": "12"}
+        s.initialize_runtime_state(cfg)
+        assert s.search_cache == {}
+        assert s.broken_user == []
+        assert s.folder_cache == {"u": {}}
+
+    def test_runtime_state_loads_persisted_rejections(self, s, monkeypatch):
+        from tests.test_persistence import _ts
+        s.rejection_decay_hours = 168
+        s.save_rejections(s.rejections_path, {"baduser": [_ts(hours_ago=1), _ts(hours_ago=2)]})
+        monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {})
+        cfg = configparser.ConfigParser()
+        cfg["Slskd"] = {"folder_cache_ttl_hours": "12"}
+        s.initialize_runtime_state(cfg)
+        # Tally is loaded (not reset to {}) so it accumulates across runs.
+        assert len(s.user_rejections["baduser"]) == 2
+
+    def test_api_clients_configured(self, s, mock_slskd):
+        s.slskd_host_url = "http://h"
+        s.slskd_api_key = "k"
+        s.slskd_url_base = "/"
+        s.initialize_api_clients()
+        mock_slskd.configure.assert_called_once_with(host="http://h", api_key="k", url_base="/")
+
+
+# --------------------------------------------------------------------------- #
+# In-flight resume (merged into the single grab cycle, no separate resume pass)
+# --------------------------------------------------------------------------- #
+class TestInFlightResume:
+    def test_filter_list_excludes_in_flight_ids(self, s):
+        # Albums already in flight from a previous run must be dropped so the new
+        # search cycle never re-enqueues them (the duplicate-download source).
+        s.enable_search_denylist = False
+        s.title_blacklist = []
+        albums = [
+            {"id": 1, "title": "A", "artistName": "X"},
+            {"id": 2, "title": "B", "artistName": "Y"},
+        ]
+        out = s.filter_list(albums, {1})
+        assert [a["id"] for a in out] == [2]
+
+    def test_grab_most_wanted_merges_in_flight(self, s, monkeypatch):
+        # In-flight entries are merged into the grab list handed to the monitor,
+        # so they're monitored alongside the freshly-queued albums.
+        captured = {}
+        monkeypatch.setattr(s, "search_and_queue", lambda albums: ({2: {"new": True}}, [], []))
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        monkeypatch.setattr(s, "log_grab_summary", lambda g, f: None)
+        monkeypatch.setattr(s, "monitor_downloads",
+                            lambda grab, failed: captured.update(grab=dict(grab)))
+        monkeypatch.setattr(s, "deduplicate_failed_grab", lambda f: f)
+        monkeypatch.setattr(s, "log_failures", lambda fs, fg: None)
+        s.enable_search_denylist = False
+        s.remove_wanted_on_failure = False
+        s.grab_most_wanted([{"id": 2}], {1: {"old": True}})
+        assert captured["grab"] == {2: {"new": True}, 1: {"old": True}}
+
+
+# --------------------------------------------------------------------------- #
+# run_grab_cycle / report_final_results / collect_wanted_records
+# --------------------------------------------------------------------------- #
+class TestRunGrabCycle:
+    def test_filtered_none_no_in_flight_returns_zero(self, s, monkeypatch):
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: None)
+        assert s.run_grab_cycle([{"id": 1}]) == 0
+
+    def test_filtered_none_with_in_flight_still_monitors(self, s, monkeypatch):
+        # Every wanted record is already in flight: nothing new to search, but the
+        # in-flight downloads still need monitoring to completion.
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: None)
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted",
+                            lambda filtered, in_flight, continuous=False: captured.update(args=(filtered, in_flight)) or 0)
+        assert s.run_grab_cycle([{"id": 1}], {1: {"x": 1}}) == 0
+        assert captured["args"] == ([], {1: {"x": 1}})
+
+    def test_runs_grab_most_wanted(self, s, monkeypatch):
+        monkeypatch.setattr(s, "filter_list", lambda records, ids: records)
+        captured = {}
+        monkeypatch.setattr(s, "grab_most_wanted",
+                            lambda filtered, in_flight, continuous=False: captured.update(in_flight=in_flight) or 3)
+        assert s.run_grab_cycle([{"id": 1}], {9: {"y": 1}}) == 3
+        # In-flight entries are threaded through to grab_most_wanted for merging.
+        assert captured["in_flight"] == {9: {"y": 1}}
+
+    def test_collect_wanted_records(self, s, monkeypatch):
+        monkeypatch.setattr(s, "get_records", lambda: [{"id": 1}])
+        assert s.collect_wanted_records() == [{"id": 1}]
+
+
+class TestReportFinalResults:
+    def test_zero_failures(self, s):
+        s.report_final_results(0)  # smoke
+
+    def test_failures_with_removal(self, s):
+        s.remove_wanted_on_failure = True
+        s.report_final_results(5)
+
+    def test_failures_without_removal(self, s):
+        s.remove_wanted_on_failure = False
+        s.report_final_results(5)
+
+
+# --------------------------------------------------------------------------- #
+# lock file acquisition
+# --------------------------------------------------------------------------- #
+class TestAcquireLockFile:
+    def test_acquires_when_absent(self, s, tmp_path):
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        # PID is still written, for diagnostics only.
+        assert lock.read_text() == str(os.getpid())
+
+    def test_blocked_by_live_holder(self, s, tmp_path):
+        # The lock is an OS advisory lock, not a PID comparison: it's "held" only
+        # while some live file handle holds it. Acquire it (fd A), then simulate a
+        # *second* instance that doesn't know about fd A by clearing the module
+        # handle without closing the still-open, still-locked fd. The second
+        # acquire must be refused by the kernel lock.
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        s.utils._lock_fd = None  # forget the handle but leave fd A open + locked
+        assert s.acquire_lock_file() is False
+
+    def test_stale_lock_reacquirable_after_holder_gone(self, s, tmp_path):
+        # Models the production crash: a container is hard-killed, leaving the
+        # lock FILE on the persisted volume. The kernel releases the advisory lock
+        # when the holder dies (closing its fd here stands in for that), so the
+        # next instance must acquire despite the leftover file (and its stale PID).
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        held = s.utils._lock_fd
+        os.close(held)            # holder "dies" -> kernel drops the lock
+        s.utils._lock_fd = None   # ...but the file (with the old PID) remains
+        assert lock.exists()
+        assert s.acquire_lock_file() is True
+        assert lock.read_text() == str(os.getpid())
+
+    def test_old_format_lock_not_blocking(self, s, tmp_path):
+        # A leftover file with junk content (e.g. the pre-PID "locked" format) is
+        # not a held OS lock, so it must not block a fresh acquire.
+        lock = tmp_path / ".soularr.lock"
+        lock.write_text("locked")
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        assert lock.read_text() == str(os.getpid())
+
+    def test_release_unlocks_and_removes(self, s, tmp_path):
+        lock = tmp_path / ".soularr.lock"
+        s.lock_file_path = str(lock)
+        assert s.acquire_lock_file() is True
+        s.release_lock_file()
+        assert not lock.exists()
+        # Re-acquirable after release.
+        assert s.acquire_lock_file() is True
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+class TestMain:
+    def test_already_running_exits(self, s, monkeypatch, tmp_path):
+        # Lock already held by another live instance (acquire returns False)
+        # -> refuse to start, and leave the other instance's lock untouched.
+        lock = tmp_path / ".soularr.lock"
+        lock.write_text("other-instance")
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        monkeypatch.setattr(s, "acquire_lock_file", lambda: False)
+
+        def fake_setup_file_paths(args):
+            s.lock_file_path = str(lock)
+
+        monkeypatch.setattr(s, "setup_file_paths", fake_setup_file_paths)
+        with pytest.raises(SystemExit) as exc:
+            s.main()
+        assert exc.value.code == 1
+        # The other instance's lock must be left in place.
+        assert lock.exists()
+        assert lock.read_text() == "other-instance"
+
+    def test_happy_path_no_records(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+        lock = tmp_path / ".soularr.lock"
+
+        def fake_setup_file_paths(args):
+            s.lock_file_path = str(lock)
+            s.folder_cache_path = str(tmp_path / "fc.json")
+
+        monkeypatch.setattr(s, "setup_file_paths", fake_setup_file_paths)
+        monkeypatch.setattr(s, "load_and_validate_config", lambda: configparser.ConfigParser())
+        monkeypatch.setattr(s, "setup_logging", lambda cfg: None)
+        monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
+        s.main()
+        # Lock file cleaned up on exit.
+        assert not lock.exists()
+
+    # (Fatal-error exit code is covered by test_edge_cases.test_main_fatal_error_exits_nonzero.)
+
+    def test_runs_cycle_when_records_present(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "argv", ["soularr.py", "--no-lock-file"])
+        monkeypatch.setattr(s, "is_docker", lambda: False)
+
+        def fake_setup_file_paths(args):
+            s.folder_cache_path = str(tmp_path / "fc.json")
+            s.lock_file_path = str(tmp_path / ".lock")
+
+        monkeypatch.setattr(s, "setup_file_paths", fake_setup_file_paths)
+        monkeypatch.setattr(s, "load_and_validate_config", lambda: configparser.ConfigParser())
+        monkeypatch.setattr(s, "setup_logging", lambda cfg: None)
+        monkeypatch.setattr(s, "load_settings", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_runtime_state", lambda cfg: None)
+        monkeypatch.setattr(s, "initialize_api_clients", lambda: None)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+        monkeypatch.setattr(s, "load_grab_list", lambda p: {})
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [{"id": 1}])
+        ran = []
+        monkeypatch.setattr(s, "run_grab_cycle", lambda recs, in_flight: ran.append(recs) or 0)
+        monkeypatch.setattr(s, "report_final_results", lambda c: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: None)
+        s.main()
+        assert ran == [[{"id": 1}]]

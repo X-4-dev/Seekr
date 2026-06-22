@@ -1,0 +1,187 @@
+"""
+Shared pytest fixtures for the Soularr test suite.
+
+soularr.py is a flat module that keeps most of its configuration in module-level
+globals which its functions read directly. To test those functions in isolation
+we (a) import the module once, (b) reset every mutable global to a known default
+before each test, and (c) patch out the network client and time.sleep so nothing
+ever touches a real slskd/Seekr instance or actually waits.
+"""
+import sys
+import os
+import threading
+from unittest.mock import MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import soularr  # noqa: E402
+
+
+# Sensible default values applied to soularr's config globals before each test.
+# Individual tests override whatever they care about via the `s` fixture object.
+_DEFAULT_GLOBALS = {
+    "slskd_api_key": "test-key",
+    "slskd_download_dir": "/downloads",
+    "processed_dir": None,
+    "slskd_host_url": "http://slskd:5030",
+    "seekr_host_url": "http://seekr:8001",
+    # Phase 1 outbound auth. Default None = no X-API-Key header, matching the
+    # original no-auth behaviour; tests that exercise auth set it explicitly.
+    "seekr_api_key": None,
+    "delete_searches": True,
+    "stalled_speed_threshold": 100,
+    "stalled_speed_polls": 12,
+    "vanished_transfer_polls": 6,
+    "slskd_url_base": "/",
+    "ignored_users": [],
+    "download_filtering": False,
+    "use_extension_whitelist": False,
+    "extensions_whitelist": ["txt", "jpg"],
+    "minimum_match_ratio": 0.5,
+    "max_albums_per_run": 0,
+    # Phase 1 windowed-download settings. Default off (max_active_albums 0) so the
+    # existing suite exercises the original batch path byte-for-byte.
+    "max_active_albums": 0,
+    "not_started_grace_polls": 60,
+    "max_admit_retries": 2,
+    # Phase 4.1 transferring-target + admit ceiling. Both 0 (= fall back to the
+    # Phase 1 max_active_albums mapping) so the existing suite is unaffected.
+    "max_transferring_albums": 0,
+    "max_admitted_albums": 0,
+    # Phase 4.4 pooled enqueue. Default 1 = inline (no pool), so the existing
+    # windowed suite exercises the synchronous _refill path byte-for-byte.
+    "enqueue_workers": 1,
+    "remove_wanted_on_failure": True,
+    "enable_search_denylist": False,
+    "max_search_failures": 3,
+    "denylist_decay_hours": 0,
+    "enable_download_blocklist": False,
+    "download_block_decay_hours": 0,
+    "max_download_failures": 0,
+    # Threshold of 1 = block on the first failure, matching the pre-threshold
+    # behaviour most blocklist tests assert. Tests exercising the new per-peer
+    # threshold override this explicitly.
+    "max_peer_download_failures": 1,
+    "search_workers": 1,
+    "search_min_interval": 0.0,
+    # Tests default to no fetch retries (keeps call-count assertions simple) and a
+    # threshold of 1 (one fetch failure marks the peer broken, matching the
+    # pre-resilience behaviour most fetch tests assert). Tests exercising the new
+    # retry/threshold behaviour override these explicitly.
+    "folder_fetch_retries": 0,
+    "broken_user_threshold": 1,
+    # Tests default to sequential candidate gathering; the directory-fetch
+    # semaphore is left None (nullcontext) since tests don't build it. Tests
+    # exercising parallel gathering override folder_fetch_workers explicitly.
+    "folder_fetch_workers": 1,
+    "max_concurrent_fetches": 8,
+    # Phase 4.5 folder-cache TTL. 24h matches the prior inline fallback, so the
+    # read-time expiry only fires for entries older than a day — never in the
+    # suite's short runs (Invariant A).
+    "folder_cache_ttl_hours": 24,
+    "max_user_rejections": 3,
+    "rejection_decay_hours": 168,
+    "allowed_filetypes": ["flac", "mp3"],
+    "search_blacklist": [],
+    "title_blacklist": [],
+    "slskd_version_supported": True,
+    "per_artist_search": None,
+    "enable_stats": False,
+    "stats_retention_runs": 0,
+    "stats_recorder": None,
+    # Daemon (Phase 3) defaults.
+    "daemon_poll_interval": 300,
+    "slskd_startup_timeout": 300,
+    "cache_flush_interval": 900,
+    "shutdown_drain_seconds": 60,
+    # Phase 4.2 continuous-refresh interval. Default 1800 mirrors production, but
+    # the refresher only runs in daemon continuous mode, so it's inert in the suite.
+    "wanted_refresh_interval": 1800,
+    # Phase 4.3 status reporting is off unless the daemon turns it on, so the
+    # suite never emits status files.
+    "_status_enabled": False,
+}
+
+
+@pytest.fixture(autouse=True)
+def reset_state(monkeypatch, tmp_path):
+    """
+    Reset all mutable soularr globals before every test and point file-path
+    globals at a per-test temp directory. Also stubs time.sleep to a no-op so
+    polling loops run instantly.
+    """
+    for name, value in _DEFAULT_GLOBALS.items():
+        # Use copies for mutable containers so tests can't leak into each other.
+        monkeypatch.setattr(soularr, name, list(value) if isinstance(value, list) else value)
+
+    # Runtime caches.
+    monkeypatch.setattr(soularr, "search_cache", {})
+    monkeypatch.setattr(soularr, "folder_cache", {})
+    monkeypatch.setattr(soularr, "failed_folders", set())
+    monkeypatch.setattr(soularr, "inflight_fetches", {})
+    monkeypatch.setattr(soularr, "broken_user", [])
+    monkeypatch.setattr(soularr, "user_fetch_failures", {})
+    monkeypatch.setattr(soularr, "user_load", {})
+    monkeypatch.setattr(soularr, "user_rejections", {})
+    monkeypatch.setattr(soularr, "download_blocklist", {})
+    monkeypatch.setattr(soularr, "_last_search_time", 0.0)
+    # Phase 4.4: a fresh grab_list_lock per test so a pooled-enqueue test that holds
+    # it can never leak a held lock (or a deadlock) into a later test.
+    monkeypatch.setattr(soularr, "grab_list_lock", threading.Lock())
+    # Phase 4.3 live status payload — fresh per test so accumulated fields can't leak.
+    monkeypatch.setattr(soularr, "_status", {})
+
+    # File paths -> temp dir.
+    monkeypatch.setattr(soularr, "lock_file_path", str(tmp_path / ".soularr.lock"))
+    monkeypatch.setattr(soularr, "config_file_path", str(tmp_path / "config.ini"))
+    monkeypatch.setattr(soularr, "log_file_path", str(tmp_path / "soularr.log"))
+    monkeypatch.setattr(soularr, "failure_file_path", str(tmp_path / "failure_list.txt"))
+    monkeypatch.setattr(soularr, "denylist_file_path", str(tmp_path / "search_denylist.json"))
+    monkeypatch.setattr(soularr, "download_blocklist_path", str(tmp_path / "download_blocklist.json"))
+    monkeypatch.setattr(soularr, "rejected_users_path", str(tmp_path / "rejected_users.txt"))
+    monkeypatch.setattr(soularr, "rejections_path", str(tmp_path / "rejections.json"))
+    monkeypatch.setattr(soularr, "folder_cache_path", str(tmp_path / "folder_cache.json"))
+    monkeypatch.setattr(soularr, "grab_list_file_path", str(tmp_path / "grab_list.json"))
+    monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
+    monkeypatch.setattr(soularr, "status_file_path", str(tmp_path / "status.json"))
+    monkeypatch.setattr(soularr, "control_file_path", str(tmp_path / "control.json"))
+
+    # The shutdown signal is a persistent module-level Event; clear it so a daemon
+    # test that sets it can't leak a "shutting down" state into later tests.
+    soularr.shutdown_event.clear()
+    # Seekr Phase 2 control primitives are persistent module-level Events + a nonce;
+    # reset them so a test that pauses / wakes / applies a command can't leak that
+    # state into later tests.
+    soularr.pause_event.clear()
+    soularr.wake_event.clear()
+    monkeypatch.setattr(soularr, "_last_control_nonce", None)
+
+    # Never actually sleep.
+    monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
+
+    # Single-instance lock is now an OS advisory lock held via a module-level fd
+    # (soularr.utils._lock_fd). Clear it before and after each test so a test that
+    # acquires the lock can never leak a held fd (or a "still locked" state) into
+    # the next test.
+    soularr.utils._lock_fd = None
+
+    yield
+
+    if soularr.utils._lock_fd is not None:
+        soularr.release_lock_file()
+
+
+@pytest.fixture
+def s():
+    """Convenience handle to the soularr module under test."""
+    return soularr
+
+
+@pytest.fixture
+def mock_slskd(monkeypatch):
+    """Replace the global slskd proxy with a MagicMock and return it."""
+    m = MagicMock()
+    monkeypatch.setattr(soularr, "slskd", m)
+    return m

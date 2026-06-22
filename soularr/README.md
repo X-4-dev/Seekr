@@ -1,0 +1,449 @@
+# Soularr
+
+Soularr downloads music automatically: it reads the wanted-album list from [Seekr](https://github.com/mrusse/seekr), searches [Soulseek](https://www.slskd.net) for each album via SLSKD, enqueues the best match, monitors the download, and removes completed albums from Seekr's wanted list. It runs either as a one-shot process on a schedule or as a long-lived daemon.
+
+This is a fork of [mrusse/soularr](https://github.com/mrusse/soularr) with substantial bug fixes and new features. See [Changelog.md](Changelog.md) for the full history.
+
+---
+
+## How it works
+
+```
+Seekr  ──(wanted list)──►  Soularr  ──(search)──►  SLSKD / Soulseek
+                               │                          │
+                               │◄──(download progress)───┘
+                               │
+                               ├── stages + tags completed albums
+                               ├── moves to processed_dir (optional)
+                               └── removes album from Seekr wanted list
+```
+
+Each cycle:
+
+1. **Fetch** — pull the current wanted list from Seekr.
+2. **Search** — for each album, run a Soulseek search via SLSKD and find matching peer directories. Select the best peer (lowest load, free upload slot, highest speed).
+3. **Enqueue** — send the download to SLSKD.
+4. **Monitor** — poll every 5 seconds. Classify each album as `not_started`, `downloading`, or `stalled`. Cancel and re-queue stalled albums; defer queued-but-not-started albums to the next run.
+5. **Import** — move completed files to a staging folder, write audio tags, then optionally relocate the finished album to `processed_dir`.
+6. **Clean up** — remove the album from Seekr's wanted list; record failures.
+
+---
+
+## Quick start (Docker)
+
+**1. Create `config.ini`** in the directory you'll mount at `/data`:
+
+```ini
+[Seekr]
+host_url = http://seekr:5000
+
+[Slskd]
+api_key = your_slskd_api_key
+host_url = http://slskd:5030
+download_dir = /downloads
+```
+
+**2. Edit `docker-compose.yml`** — replace the volume host paths:
+
+```yaml
+services:
+  soularr:
+    restart: unless-stopped
+    container_name: soularr
+    hostname: soularr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - DAEMON_MODE=true
+      - SCRIPT_INTERVAL=300    # only used when DAEMON_MODE is false
+      - API_ENABLED=true
+    user: "1000:1000"
+    ports:
+      - "8265:8265"
+    stop_grace_period: 60s
+    volumes:
+      - /path/to/slskd/downloads:/downloads
+      - /path/to/config/dir:/data
+      # Optional: only needed when processed_dir is set in config.ini
+      # - /path/to/processed:/processed
+    image: registry.example/soularr:latest
+```
+
+**3. Start:**
+
+```sh
+docker compose up -d
+```
+
+**4.** The API server is available at `http://host:8265` for Seekr (metrics, log stream, and daemon controls).
+
+---
+
+## Running without Docker
+
+Requires Python 3.11+.
+
+```sh
+pip install -r requirements.txt
+python -m soularr --config-dir /path/to/config --var-dir /path/to/data
+```
+
+Run as a daemon:
+
+```sh
+python -m soularr --daemon --config-dir /path/to/config --var-dir /path/to/data
+```
+
+Run the API server alongside the daemon (separate terminal or process):
+
+```sh
+python -m soularr.api --config-dir /path/to/config --var-dir /path/to/data
+```
+
+---
+
+## CLI flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-c`, `--config-dir` | cwd (`/data` in Docker) | Directory containing `config.ini`. |
+| `-v`, `--var-dir` | cwd (`/data` in Docker) | Directory for runtime files (`grab_list.json`, `soularr.log`, etc.). |
+| `--daemon` | off | Run as a long-lived daemon instead of once-and-exit. |
+| `--no-lock-file` | off | Disable the single-instance lock (not needed in Docker daemon mode). |
+
+---
+
+## Environment variables
+
+These are read by `run.sh` (Docker entrypoint) and are fixed at container start — they cannot be changed without a restart.
+
+| Variable | Default | Description |
+|---|---|---|
+| `DAEMON_MODE` | `false` | Set to `true` (or `1`/`yes`/`on`) to run as a long-lived daemon. Recommended for Docker. Overrides the `--daemon` flag. |
+| `API_ENABLED` | `true` | Set to `false` to disable the API server process. |
+| `SCRIPT_INTERVAL` | `300` | Seconds between cycles in run-once mode (ignored when `DAEMON_MODE=true`). |
+| `SOULARR_API_KEY` | — | API server control key. Alternative to `[API] api_key` in `config.ini`. |
+| `PUID` / `PGID` | — | User/group IDs for file ownership inside the container (set via `user:` in compose). |
+
+---
+
+## Config Reference
+
+Complete `config.ini`. Optional keys are commented out with their defaults shown.
+
+```ini
+[Seekr]
+host_url = http://localhost:5000
+# Optional. Sent as X-API-Key on every outbound Seekr call. Required when
+# your Seekr instance enforces SEEKR_API_KEY; leave unset when it does not.
+# api_key = your_seekr_api_key
+
+[Slskd]
+api_key = your_slskd_api_key
+host_url = http://localhost:5030
+download_dir = /path/to/slskd/downloads
+url_base = /
+delete_searches = true
+
+# Optional. After an album is fully downloaded, validated, and tagged, move
+# its folder out of download_dir into this directory. A downstream importer
+# watching processed_dir will only ever see complete albums. Unset/empty =
+# leave finished albums in download_dir. Created automatically; may be on a
+# different volume (falls back to copy + delete). Docker: add a volume mount.
+# processed_dir = /processed
+
+# Stall detection: an album is cancelled when all InProgress files have
+# transferred below stalled_speed_threshold bytes/sec — measured as the
+# delta in bytesTransferred between poll cycles — for stalled_speed_polls
+# consecutive 5-second poll cycles (~60 s by default).
+stalled_speed_threshold = 100
+stalled_speed_polls = 12
+
+# Consecutive poll cycles an album's transfers must be missing from slskd
+# (HTTP 404 — removed manually or lost in a slskd restart) before the album
+# is failed and re-queued for re-search. Default 6 (~30 s).
+vanished_transfer_polls = 6
+
+# Peer directory listings are cached to folder_cache.json. Entries older
+# than folder_cache_ttl_hours are discarded on load; entries beyond
+# folder_cache_max_folders (oldest first) are evicted to cap memory and
+# disk. 0 = unlimited.
+folder_cache_ttl_hours = 24
+folder_cache_max_folders = 5000
+
+# Retry transient (non-HTTP) directory fetch errors before giving up on a
+# folder. folder_fetch_retries = 2 means up to 3 total attempts. A peer is
+# only sidelined entirely (all its folders skipped for the run) after
+# failing broken_user_threshold distinct folders; 0 disables sidelining.
+folder_fetch_retries = 2
+broken_user_threshold = 3
+
+# Concurrency for gathering directory listings within a single album.
+# folder_fetch_workers fans per-peer browse calls across a thread pool so
+# a slow peer doesn't stall the album. max_concurrent_fetches is a global
+# ceiling across all album workers to avoid overwhelming slskd.
+folder_fetch_workers = 4
+max_concurrent_fetches = 8
+
+[Search Settings]
+# When album_prepend_artist is true, the SLSKD search query is
+# "Artist Title" instead of just "Title".
+minimum_filename_match_ratio = 0.50
+album_prepend_artist = false
+
+# search_timeout: how long (ms) slskd waits for Soulseek search responses.
+# maximum_peer_queue: skip peers whose upload queue is longer than this.
+# minimum_peer_upload_speed: skip peers slower than this (bytes/sec).
+search_timeout = 5000
+maximum_peer_queue = 50
+minimum_peer_upload_speed = 0
+
+# Maximum records to process per run (0 = unlimited; Seekr returns all
+# wanted albums in a single response, so this truncates locally).
+max_albums_per_run = 0
+
+# Comma-separated words stripped from SLSKD search queries.
+# title_blacklist skips albums whose title contains any listed word.
+search_blacklist =
+title_blacklist =
+
+# Comma-separated SLSKD usernames to never download from.
+ignored_users =
+
+# Block a user after max_user_rejections rejected downloads. A rejection
+# ages out after rejection_decay_hours hours. Blocked users are written to
+# rejected_users.txt and persist across runs.
+max_user_rejections = 3
+rejection_decay_hours = 168
+
+# remove_wanted_on_failure: remove an album from Seekr's wanted list after
+# repeated failures (see max_search_failures / max_download_failures).
+# enable_search_denylist: track per-album search-failure counts; skip an
+# album once it hits max_search_failures until it ages out after
+# denylist_decay_hours (0 = never expire). With the denylist off, failed
+# albums are handled only by remove_wanted_on_failure.
+remove_wanted_on_failure = true
+enable_search_denylist = false
+max_search_failures = 3
+denylist_decay_hours = 720
+
+# Track per-(album, peer) transfer failures separately from search failures.
+# A peer is blocked for an album after max_peer_download_failures failed
+# transfers and stays blocked until download_block_decay_hours expires; the
+# album stays wanted and is retried from a different peer next run.
+# max_download_failures is an album-level backstop: remove the album from
+# wanted once it has failed from that many distinct blocked peers
+# (0 = rely on decay only). Disabled: download failures feed the search
+# denylist instead (legacy behaviour).
+enable_download_blocklist = true
+download_block_decay_hours = 720
+max_peer_download_failures = 3
+max_download_failures = 5
+
+# search_workers: albums searched concurrently. 1 = sequential (default).
+# 2–3 is the practical sweet spot — SLSKD runs ~2 searches at once, so
+# higher values queue behind that limit. search_min_interval sets a
+# minimum gap between consecutive search-creation calls across all workers
+# to avoid 429 rate-limit errors (0 = off; try 0.5 if you see 429s).
+search_workers = 1
+search_min_interval = 0
+
+# per_artist_search: one broad search per artist (shared across that
+# artist's albums) instead of one search per album, with per-album fallback
+# for any miss. Only fires for artists with at least artist_search_min_albums
+# wanted albums; smaller groups use the per-album path directly.
+# broad_search_concurrency caps simultaneous broad searches (default 2
+# matches SLSKD's typical concurrent-search limit).
+# artist_search_file_limit is the main memory driver: size it against RAM.
+per_artist_search = false
+artist_search_min_albums = 3
+broad_search_concurrency = 2
+artist_search_response_limit = 250
+artist_search_file_limit = 50000
+artist_search_timeout = 60000
+artist_search_min_response_file_count = 1
+
+# Comma-separated file types. Supports quality attributes.
+# Example: flac, mp3, mp3 320, flac 24/96
+allowed_filetypes = flac,mp3
+
+[Download Settings]
+# When download_filtering = true, files not matching the allowed audio type
+# (or extension whitelist) are stripped before enqueueing. Because SLSKD
+# queues at directory level, Soularr also cancels any extra files SLSKD
+# adds after enqueue that were not in the requested list.
+download_filtering = false
+use_extension_whitelist = false
+# Only used when use_extension_whitelist = true. 'nfo' is intentionally not
+# in the default — it is the file type most commonly unwanted.
+extensions_whitelist = txt,jpg
+
+# Download window: limits albums admitted to slskd at once (downloading +
+# queued). 0 (default) = enqueue everything and drain (batch behaviour).
+# max_active_albums > 0: keep exactly that many albums in slskd at once.
+# Phase 4.1 split: max_transferring_albums targets active transfers;
+# max_admitted_albums is the hard admit ceiling. Set one pair, not both.
+max_active_albums = 0
+max_transferring_albums = 0
+max_admitted_albums = 0
+
+# not_started_grace_polls: consecutive 5-second poll cycles an admitted
+# album may stay queued (no bytes) before being reclaimed and re-searched.
+# Default 60 (~5 min).
+# max_admit_retries: how many times a not-started album is re-searched in
+# a run before being counted as a failure. Default 2.
+# enqueue_workers: background threads for search→match→enqueue in
+# daemon/windowed mode. 1 = synchronous inline (default).
+not_started_grace_polls = 60
+max_admit_retries = 2
+enqueue_workers = 1
+
+[Logging]
+# Optional. Defaults to INFO with the format shown. Soularr always writes
+# to both console and a rotating log file (soularr.log in var_dir, ~5 MB,
+# 3 backups). filename overrides the log file path; relative paths resolve
+# against var_dir.
+level = INFO
+format = [%(levelname)s|%(module)s|L%(lineno)d] %(asctime)s: %(message)s
+datefmt = %Y-%m-%dT%H:%M:%S%z
+# filename = /path/to/soularr.log
+# filemode = a
+
+[Statistics]
+# SQLite capture of per-run/per-album/per-transfer stats served to Seekr
+# via /api/stats. Off by default. stats.db is written to var_dir.
+enable_stats = false
+# Keep only the most recent N runs (0 = keep everything).
+stats_retention_runs = 0
+
+[Daemon]
+# Idle seconds between cycles in daemon mode once the wanted list is
+# exhausted. Floored at 1. Default 300.
+daemon_poll_interval = 300
+# Seconds to wait for slskd to become healthy at startup before the first
+# cycle. 0 = wait forever. Default 300.
+slskd_startup_timeout = 300
+# Seconds between periodic folder-cache flushes to disk in the long-lived
+# process. 0 disables periodic flushing (cache is still flushed at
+# shutdown). Default 900.
+cache_flush_interval = 900
+# Seconds to wait for in-flight imports to finish on graceful shutdown
+# before leaving them in the background. Default 60.
+shutdown_drain_seconds = 60
+# Seconds between background re-fetches of the Seekr wanted list in
+# continuous daemon mode. 0 disables. Only active with windowing on
+# (max_active_albums or max_admitted_albums > 0). Default 1800.
+wanted_refresh_interval = 1800
+
+[API]
+# X-API-Key required to call the mutating control endpoints (pause,
+# resume, run-now). Can also be set via the SOULARR_API_KEY env var.
+# api_key = your_api_key
+# Set true to allow control requests without authentication. Only use on
+# a fully trusted network.
+# allow_unauthenticated_control = false
+```
+
+---
+
+## Daemon Mode
+
+Run with `--daemon` (or set `DAEMON_MODE=true`) for a long-lived process:
+
+```sh
+python -m soularr --daemon
+```
+
+In Docker this is the recommended mode. Set `DAEMON_MODE=true` in the container environment; `run.sh` will exec the daemon instead of the sleep loop. `tini -g` forwards `SIGTERM` for a graceful shutdown — in-flight imports are joined and remaining downloads stay in SLSKD to resume at the next start.
+
+**Discrete cycles (default):** Soularr fetches all wanted albums, searches and enqueues them, monitors downloads to completion, then sleeps for `daemon_poll_interval` seconds before repeating.
+
+**Continuous/windowed mode (optional):** Set `max_active_albums` (or the split `max_transferring_albums` + `max_admitted_albums`) to a positive value. Soularr then admits albums incrementally — keeping the window full as slots free — and runs one continuous monitor loop. With `wanted_refresh_interval > 0`, a background thread re-fetches the Seekr wanted list and merges new albums into the live backlog as they become wanted.
+
+**Hot reload:** The daemon re-reads `config.ini` whenever it detects a change on disk. Settings that are **not** hot-reloaded and require a container restart: SLSKD connection parameters (`host_url`, `api_key`, `url_base`), `max_concurrent_fetches`, and logging.
+
+**Docker health check:** When running with `DAEMON_MODE=true`, the Dockerfile includes a commented-out `HEALTHCHECK` that marks the container unhealthy if the daemon heartbeat in `status.json` goes stale. Uncomment it and set the staleness threshold to ~2× your `daemon_poll_interval`:
+
+```dockerfile
+HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
+  CMD python -c "import json,time,sys; d=json.load(open('/data/status.json')); sys.exit(0 if time.time()-d.get('heartbeat',0) < 600 else 1)"
+```
+
+---
+
+## API Server
+
+A lightweight HTTP API for Seekr to consume metrics and drive daemon control. Served on **port 8265**, enabled by default in Docker (`API_ENABLED=true`). To disable: set `API_ENABLED=false`.
+
+Launch directly (outside Docker):
+
+```sh
+python -m soularr.api --config-dir /data --var-dir /data
+```
+
+**Endpoints:**
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
+| `GET` | `/api/stats` | open | Stats DB overview (requires `enable_stats = true`) |
+| `GET` | `/stream` | open | Live SSE tail of `soularr.log` |
+| `POST` | `/api/run` | key | Trigger an immediate cycle |
+| `POST` | `/api/pause` | key | Suspend admission of new albums |
+| `POST` | `/api/resume` | key | Resume admission |
+
+**Authentication:** Read-only endpoints are open. Mutating endpoints require an `X-API-Key` header matching `[API] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the API server only on a trusted network or tailnet.
+
+---
+
+## Reloading Configuration
+
+**Run-once mode:** Each `SCRIPT_INTERVAL` cycle spawns a fresh `python -m soularr` process that reads `config.ini` from disk on startup. Config changes take effect on the next cycle automatically.
+
+**Daemon mode:** `config.ini` is hot-reloaded whenever its mtime changes. A write that happens mid-cycle is picked up at the start of the next cycle. Settings that are **not** hot-reloaded (require a restart): SLSKD connection parameters (`host_url`, `api_key`, `url_base`), `max_concurrent_fetches`, and logging.
+
+In either mode, `SCRIPT_INTERVAL` and any `${VAR}` interpolations inside `config.ini` are fixed at container start — they come from the container's environment, which is frozen until restart. If you need a value to be tunable without a restart, set it as a literal in `config.ini` rather than via an environment variable.
+
+---
+
+## Runtime Files
+
+All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
+
+| File | Purpose |
+|---|---|
+| `grab_list.json` | In-progress downloads. Persisted every poll cycle and resumed on restart. |
+| `folder_cache.json` | Cached peer directory listings. Entries expire per `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
+| `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
+| `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` / `rejection_decay_hours`. Entries age out automatically. |
+| `search_denylist.json` | Albums with too many search failures. Only consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. |
+| `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |
+| `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Reset at the start of each process invocation. |
+| `.soularr.lock` | Prevents concurrent runs. Stores the owning PID; a lock left by a crashed process is detected as stale and replaced automatically. Not used in Docker daemon mode. |
+| `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the API server via `/stream`. |
+| `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
+| `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
+| `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
+
+---
+
+## Troubleshooting
+
+### An album keeps being re-searched and re-downloaded every run
+
+The download blocklist blocks a peer for an album only after `max_peer_download_failures` failed transfers (default 3), and the album-level give-up backstop (`max_download_failures`) only triggers once downloads have failed from that many *distinct blocked peers*. If an album has only one seeder and that peer keeps failing, the distinct-peer threshold is never reached, so the album is re-searched and re-attempted every cycle until the block ages out after `download_block_decay_hours` (default 30 days). This is intentional — wasted work rather than data loss. To stop the retries sooner, lower `download_block_decay_hours`, or set `enable_download_blocklist = false` to fall back to the legacy search-denylist behaviour.
+
+If you set `download_block_decay_hours = 0` (never expire), `download_blocklist.json` grows with every distinct album+peer failure and is never pruned by success. Keep decay enabled unless you have a specific reason not to.
+
+### The first cycle always fails when starting fresh
+
+SLSKD needs time to start up and become reachable (~20–30 s in Docker). In daemon mode, `slskd_startup_timeout` (default 300 s) tells Soularr to wait for SLSKD to become healthy before starting the first cycle. In run-once mode, if the container scheduling brings Soularr up before SLSKD is ready, the first cycle will fail; the next cycle will succeed once SLSKD is healthy.
+
+### Downloads are being enqueued but nothing transfers
+
+Check that `download_dir` in `config.ini` matches the path SLSKD writes to inside the container, and that the same host path is mounted into the Soularr container at the same location. Soularr reads completed files from `download_dir` directly to stage them for import — a path mismatch means it can never find them.
+
+### Config changes aren't being picked up
+
+In daemon mode, a hot reload fires when `config.ini`'s mtime changes. If you're editing the file via an external editor, make sure the editor saves in-place rather than truncate+recreate (which may leave a briefly-empty file that the reload rejects). Check the log for a `Reloaded config.ini after on-disk change.` line to confirm the reload landed.

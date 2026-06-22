@@ -1,0 +1,42 @@
+#!/bin/bash
+
+#This script is the docker entrypoint. It starts the API server and then runs soularr
+#either as a long-lived daemon (DAEMON_MODE) or in the legacy run-once + sleep loop.
+
+#Default interval is 300 seconds (5 minutes) if not set
+INTERVAL=${SCRIPT_INTERVAL:-300}
+
+#Start the API server once in the background (metrics + control for Seekr on :8265).
+#It is a separate long-lived process that outlives each per-cycle soularr run.
+#Disable by setting API_ENABLED=false. tini -g forwards signals to the whole
+#process group, so this is reaped on container stop. "$@" forwards the same
+#--config-dir/--var-dir the main process gets.
+case "$(echo "${API_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on)
+        python -u -m soularr.api "$@" &
+        ;;
+esac
+
+#DAEMON_MODE (Phase 3): run one long-lived process that loads caches once and
+#continuously streams the wanted list, waiting for slskd to be healthy at startup
+#and shutting down gracefully on container stop. tini -g forwards SIGTERM to the
+#process, which finishes in-flight imports and leaves downloads in slskd to resume
+#on the next start (rely on the container restart policy to bring it back up).
+#This replaces the external sleep loop, so there is no SCRIPT_INTERVAL relaunch.
+case "$(echo "${DAEMON_MODE:-false}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on)
+        #soularr is a package, launched as a module so its submodules resolve.
+        exec python -u -m soularr --daemon "$@"
+        ;;
+esac
+
+#Legacy run-once + sleep loop (cron-style): a fresh process every SCRIPT_INTERVAL.
+while true; do
+    #Pass in the arguments given to the bash script over to the Python script.
+    #Runs in the foreground, so only one instance can ever be active at a time.
+    python -u -m soularr "$@"
+
+    dt=$(date '+%d/%m/%Y %H:%M:%S');
+    echo "$dt - Waiting for $INTERVAL seconds before checking again..."
+    sleep $INTERVAL
+done

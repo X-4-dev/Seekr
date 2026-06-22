@@ -1,0 +1,255 @@
+"""
+Import & post-download processing: staging completed albums into the import
+folder, tagging audio files, and rolling back on failure.
+"""
+import os
+import shutil
+import logging
+
+import music_tag
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def _failed_entry_from_album_data(album_data):
+    """Build a minimal failed_grab-shaped dict (id/title/artistName) from in-flight album_data."""
+    return {
+        "id": album_data["album_id"],
+        "title": album_data["title"],
+        "artistName": album_data["artist"],
+    }
+
+
+def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab):
+    """
+    Moves all album files into the staging import folder.
+    Returns (rm_dirs, success). On failure, rolls back all moved files and cleans up.
+
+    Completeness is enforced: every tracked file must end up in the staging folder.
+    A missing source file, a move error, or any expected file not present after the
+    moves rolls the whole album back and fails it (so it returns to the wanted list
+    and is re-searched) rather than staging the album truncated. The album was only
+    handed here after every file reached "Completed, Succeeded", so a file missing
+    now is an anomaly, not the normal case.
+    """
+    rm_dirs = []
+    moved_files_history = []
+
+    def _rollback():
+        # Undo every move performed so far, drop the (now-empty) staging folder,
+        # and record the album as failed. Shared by all failure exits below so a
+        # partially-staged album never lingers half-moved.
+        for src, dst in reversed(moved_files_history):
+            try:
+                shutil.move(dst, src)
+            except Exception:
+                logger.exception(f"Critical failure during rollback: could not move {dst} back to {src}")
+        try:
+            os.rmdir(import_folder_fullpath)
+        except OSError:
+            logger.warning(f"Could not remove staging directory {import_folder_fullpath}")
+        failed_grab.append(soularr._failed_entry_from_album_data(album_data))
+
+    for file in album_data["files"]:
+        file_folder = file["file_dir"].split("\\")[-1]
+        filename = file["filename"].split("\\")[-1]
+        src_folder = os.path.join(soularr.slskd_download_dir, file_folder)
+        if src_folder not in rm_dirs:
+            rm_dirs.append(src_folder)
+        src_file = os.path.join(src_folder, filename)
+        if "disk_no" in file and "disk_count" in file and file["disk_count"] > 1:
+            filename = f"Disk {file['disk_no']} - {filename}"
+        dst_file = os.path.join(import_folder_fullpath, filename)
+        file["import_path"] = dst_file
+        try:
+            shutil.move(src_file, dst_file)
+            moved_files_history.append((src_file, dst_file))
+        except FileNotFoundError:
+            # Phase 4.8 idempotency: re-running an import that was interrupted
+            # mid-move (e.g. a shutdown-drain timeout killed the import thread), the
+            # source is gone because a prior attempt already moved THIS file into the
+            # staging folder. If it is already present at dst at the expected size,
+            # treat it as already-moved and continue rather than rolling back. It is
+            # deliberately NOT added to moved_files_history: a later rollback must not
+            # move a previously-staged file back to a source that no longer exists.
+            if os.path.isfile(dst_file) and os.path.getsize(dst_file) == file.get("size"):
+                logger.info(f"File already staged (resuming interrupted import): {dst_file}")
+                continue
+            # Source file is missing even though the album was reported complete and
+            # the destination isn't a valid already-staged copy. Staging would produce
+            # a truncated album, so roll back and fail it for re-search.
+            logger.error(
+                f"Source file missing at import, cannot stage complete album: {src_file}. "
+                f"Rolling back and failing album for re-search."
+            )
+            _rollback()
+            return rm_dirs, False
+        except Exception:
+            logger.exception(f"Failed to move: {file['filename']} to staging folder. Rolling back...")
+            _rollback()
+            return rm_dirs, False
+    # Completeness check: every tracked file must now be present in the staging
+    # folder. Guards against a file vanishing between its move and this point (e.g.
+    # an external tool sweeping the folder) or otherwise not landing where expected,
+    # so an album is never staged for import with files missing.
+    missing = [file["import_path"] for file in album_data["files"]
+               if not os.path.isfile(file["import_path"])]
+    if missing:
+        logger.error(
+            f"Completeness check failed for {album_data['artist']} - {album_data['title']}: "
+            f"{len(missing)} of {len(album_data['files'])} expected file(s) missing from "
+            f"staging folder ({', '.join(os.path.basename(m) for m in missing)}). "
+            f"Rolling back and failing album for re-search."
+        )
+        _rollback()
+        return rm_dirs, False
+    return rm_dirs, True
+
+
+def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
+    """Removes source directories after a successful file move, skipping non-empty ones."""
+    for rm_dir in rm_dirs:
+        if not rm_dir == import_folder_fullpath:
+            try:
+                os.rmdir(rm_dir)
+            except OSError:
+                logger.warning(f"Skipping removal of {rm_dir} because it's not empty.")
+
+
+def move_album_to_processed(album_data, import_folder_fullpath):
+    """
+    Relocate a fully staged+tagged album folder from the download directory into
+    soularr.processed_dir (flat: processed_dir/<same folder name>). Returns the
+    final folder path. Best-effort: the album is already complete and tagged, so
+    a relocation failure logs and leaves the folder in place (returns the original
+    path) rather than failing the album.
+    """
+    if not soularr.processed_dir:
+        return import_folder_fullpath
+    folder_name = os.path.basename(os.path.normpath(import_folder_fullpath))
+    dst = os.path.join(soularr.processed_dir, folder_name)
+    try:
+        os.makedirs(soularr.processed_dir, exist_ok=True)
+        # shutil.move into an existing dir would nest the source inside it; replace
+        # a stale prior copy of the same album so the result is the canonical one.
+        if os.path.exists(dst):
+            logger.warning(f"Replacing existing processed album folder: {dst}")
+            shutil.rmtree(dst)
+        shutil.move(import_folder_fullpath, dst)
+        return dst
+    except Exception:
+        logger.exception(
+            f"Could not move staged album to processed dir ({import_folder_fullpath} "
+            f"-> {dst}); leaving it in the download directory."
+        )
+        return import_folder_fullpath
+
+
+def write_audio_tags(album_data):
+    """Writes album-level metadata tags to all audio files in the import folder."""
+    audio_extension = album_data["filetype"].split(" ")[0]
+    for file in album_data["files"]:
+        if not file["import_path"].lower().endswith(f".{audio_extension}"):
+            logger.debug(f"Skipping tag writing for non-audio file: {file['import_path']}")
+            continue
+        try:
+            song = music_tag.load_file(file["import_path"])
+            if "disk_no" in file:
+                song["discnumber"] = file["disk_no"]
+                song["totaldiscs"] = file["disk_count"]
+            song["albumartist"] = album_data["artist"]
+            song["album"] = album_data["title"]
+            song.save()
+        except Exception:
+            logger.exception(f"Error writing tags for: {file['import_path']}")
+
+
+def process_completed_album(album_data, failed_grab):
+    release_type = album_data.get("release_type", "Album")
+    folder_name = album_data["artist"] + " - " + album_data["title"]
+    # Year may be blank when the source record had no releaseDate — skip the
+    # empty "()" segment in that case.
+    if album_data["year"]:
+        folder_name += " (" + album_data["year"] + ")"
+    if release_type and release_type != "Album":
+        folder_name += f" [{release_type}]"
+    import_folder_name = soularr.sanitize_folder_name(folder_name)
+    import_folder_fullpath = os.path.join(soularr.slskd_download_dir, import_folder_name)
+    album_data["import_folder"] = import_folder_fullpath
+    os.makedirs(import_folder_fullpath, exist_ok=True)
+    rm_dirs, move_ok = soularr.move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
+    if not move_ok:
+        # Downloaded fully but couldn't be staged (missing source file / failed
+        # move). It's rolled back into failed_grab and re-searched next run, so
+        # record it as a download failure rather than leaving it absent from stats.
+        soularr.stats_record_grab(album_data, "download_failed")
+        return
+    soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
+    soularr.write_audio_tags(album_data)
+    # Final step: relocate the complete, tagged folder out of the download dir into
+    # the processed dir (no-op when processed_dir is unset). Tagging happened above
+    # while the album was still in the download dir; we move the whole folder once.
+    final_folder = soularr.move_album_to_processed(album_data, import_folder_fullpath)
+    if final_folder != import_folder_fullpath:
+        album_data["import_folder"] = final_folder
+        for file in album_data["files"]:
+            file["import_path"] = os.path.join(final_folder, os.path.basename(file["import_path"]))
+    logger.info(
+        f"Staged for import: {album_data['artist']} - {album_data['title']} "
+        f"({release_type}) at {final_folder}"
+    )
+    # Successful album: record the final per-file transfer stats (bytes/speed/state
+    # are still attached from the last status poll). Runs on an import worker
+    # thread; the recorder serialises its own writes.
+    soularr.stats_record_grab(album_data, "imported")
+    soularr.delete_from_wanted(album_data["album_id"])
+
+
+def recover_pending_imports(loaded):
+    """
+    Re-drive imports interrupted before they finished (Phase 4.8).
+
+    The monitor marks an album import_state="importing" and persists it BEFORE
+    launching the import thread, and removes it from grab_list only once the import
+    finishes. So if the process was stopped while an import was mid-move (e.g. a
+    shutdown-drain deadline abandoned the daemon import thread), the album is still
+    in the persisted grab_list marked "importing" — not in slskd (its transfers
+    completed and were cleaned up) and not cleanly imported. Without recovery it
+    would be a half-moved album silently lost.
+
+    For each loaded entry marked "importing", re-run process_completed_album, which
+    is now idempotent (move_files_to_import_folder treats an already-staged file as
+    moved), so a partially-moved album completes instead of erroring. On normal
+    return — success OR a clean failure (rolled back + accounted) — the entry is
+    removed from `loaded` so it isn't also resumed as an in-flight download. Only an
+    unexpected crash leaves it marked "importing" for the next start to retry.
+
+    Called right beside reconcile_in_flight on every start (run-once and daemon).
+    Mutates and returns `loaded`.
+    """
+    if not loaded:
+        return loaded
+    pending = [aid for aid, entry in loaded.items()
+               if isinstance(entry, dict) and entry.get("import_state") == "importing"]
+    if not pending:
+        return loaded
+    logger.info(f"Recovering {len(pending)} interrupted import(s) from a previous run.")
+    for album_id in pending:
+        entry = loaded[album_id]
+        # album_id is needed by process_completed_album (delete_from_wanted / stats).
+        entry["album_id"] = album_id
+        thread_failed = []
+        try:
+            soularr.process_completed_album(entry, thread_failed)
+        except Exception:
+            logger.exception(
+                f"Failed to recover interrupted import for album {album_id}; "
+                f"leaving it marked importing to retry next start."
+            )
+            continue
+        # Terminal (staged or cleanly failed): drop it so the resume path doesn't
+        # also treat it as an in-flight download.
+        del loaded[album_id]
+    return loaded

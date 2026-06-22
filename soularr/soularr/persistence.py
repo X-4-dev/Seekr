@@ -1,0 +1,538 @@
+"""
+On-disk persistence: search denylist, rejected users, per-user rejection
+timestamps, the peer folder cache, and the grab list.
+"""
+import os
+import copy
+import json
+import logging
+import threading
+import itertools
+from datetime import datetime
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+# Per-process monotonic counter making each _atomic_write's temp filename unique
+# even for concurrent writers in the SAME process. itertools.count().__next__ is
+# atomic under the GIL, so no lock is needed.
+_tmp_seq = itertools.count()
+
+
+def _atomic_write(file_path, write_fn):
+    """
+    Write file_path atomically: write to a sibling temp file, flush + fsync it,
+    then os.replace it onto the target. A reader (and the next run) therefore
+    always sees either the previous complete file or the new complete file,
+    never a half-written one.
+
+    These files are rewritten frequently — the grab list on every monitor poll —
+    and the process can be stopped at any moment (scheduler, container restart,
+    OOM). A plain open("w") + json.dump truncates the file before rewriting it,
+    so an interruption mid-write leaves corrupt JSON; the loaders then silently
+    reset that file to empty, losing in-flight download / denylist / rejection
+    state. os.replace closes that window.
+
+    The temp file is a sibling of the target (same directory), so the replace
+    stays on one filesystem — a cross-device rename is not atomic and would
+    raise. It is created with a plain open() that fails fast if the directory is
+    unwritable (unlike tempfile.mkstemp, which retries TMP_MAX times on Windows).
+    The pid suffix keeps two Soularr instances sharing the same files from
+    colliding on the temp name. Phase 4.8: grab_list is now saved concurrently
+    from multiple threads (import threads remove their album and re-save on
+    completion, alongside the driver's own saves), so the temp name also carries a
+    thread id + a per-process monotonic counter — otherwise two concurrent writers
+    would share one ``{file}.{pid}.tmp`` path, truncating each other mid-write and
+    leaving a corrupt/half-written file or losing a save to a failed os.replace.
+    The deepcopy snapshot is taken under grab_list_lock (save_grab_list_locked), so
+    each writer serializes the snapshot itself onto its own temp file.
+    """
+    tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
+    try:
+        with open(tmp_path, "w") as f:
+            write_fn(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        # Don't leave the temp file behind if writing or replacing failed.
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+DENYLIST_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_expired_denylist(denylist, decay_hours):
+    """
+    Returns only the denylist entries whose most recent failure (last_attempt)
+    falls within the decay window (now - decay_hours). decay_hours <= 0 disables
+    decay and keeps every entry.
+
+    This lets an album that was denylisted long ago become eligible for searching
+    again after a quiet period, instead of being blocked forever until a
+    successful grab clears it — a denylisted album is never searched, so without
+    decay it could never earn that clearing success. An entry with a missing or
+    malformed last_attempt is kept (we can't prove it's stale).
+    """
+    if not denylist:
+        return {}
+    if decay_hours is None or decay_hours <= 0:
+        return denylist
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = {}
+    expired = 0
+    for album_key, entry in denylist.items():
+        last_attempt = entry.get("last_attempt") if isinstance(entry, dict) else None
+        try:
+            when = datetime.strptime(last_attempt, DENYLIST_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            # Unparseable/absent timestamp: keep it rather than guess it's stale.
+            kept[album_key] = entry
+            continue
+        if when >= cutoff:
+            kept[album_key] = entry
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Search denylist: aged out {expired} album(s) not retried within {decay_hours}h")
+    return kept
+
+
+def load_search_denylist(file_path, decay_hours=0):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as file:
+            denylist = json.load(file)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
+        return {}
+    return soularr.prune_expired_denylist(denylist, decay_hours)
+
+
+def save_search_denylist(file_path, denylist):
+    try:
+        _atomic_write(file_path, lambda file: json.dump(denylist, file, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving search denylist: {ex}")
+
+
+def is_search_denylisted(denylist, album_id, max_failures):
+    album_key = str(album_id)
+    if album_key in denylist:
+        return denylist[album_key]["failures"] >= max_failures
+    return False
+
+
+def update_search_denylist(denylist, album_id, success):
+    album_key = str(album_id)
+    current_datetime = datetime.now()
+    current_datetime_str = current_datetime.strftime(DENYLIST_TS_FORMAT)
+    if success:
+        if album_key in denylist:
+            logger.info("Removing album from denylist: %s", denylist[album_key]["album_id"])
+            del denylist[album_key]
+    else:
+        if album_key in denylist:
+            denylist[album_key]["failures"] += 1
+            denylist[album_key]["last_attempt"] = current_datetime_str
+            logger.info(f"Incremented denylist failures for album {album_key} (now {denylist[album_key]['failures']})")
+        else:
+            logger.info(f"Adding album to denylist: {album_key}")
+            denylist[album_key] = {
+                "failures": 1,
+                "last_attempt": current_datetime_str,
+                "album_id": album_id,
+            }
+
+
+DOWNLOAD_BLOCK_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _download_block_key(album_id, username):
+    # album_id is always an int (no '|'), so the key is unique per (album, user)
+    # pair. We never split it back apart — album_id and username are also stored
+    # in the value — so a '|' inside a username is harmless.
+    return f"{album_id}|{username}"
+
+
+def prune_expired_download_blocks(blocklist, decay_hours):
+    """
+    Returns only the album+peer blocks whose blocked_at falls within the decay
+    window (now - decay_hours). decay_hours <= 0 disables decay and keeps every
+    block. An entry with a missing or unparseable blocked_at is kept.
+
+    A block records that downloading a specific album from a specific peer failed,
+    so that peer is skipped for that album on subsequent runs — without giving up
+    on the album itself (other peers are still tried, and the album stays wanted).
+    Decay lets a peer that had a transient problem become eligible for that album
+    again later. Mirrors prune_expired_denylist.
+    """
+    if not blocklist:
+        return {}
+    if decay_hours is None or decay_hours <= 0:
+        return blocklist
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = {}
+    expired = 0
+    for key, entry in blocklist.items():
+        blocked_at = entry.get("blocked_at") if isinstance(entry, dict) else None
+        try:
+            when = datetime.strptime(blocked_at, DOWNLOAD_BLOCK_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            # Unparseable/absent timestamp: keep it rather than guess it's stale.
+            kept[key] = entry
+            continue
+        if when >= cutoff:
+            kept[key] = entry
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Download blocklist: aged out {expired} album+peer block(s) past the decay window")
+    return kept
+
+
+def load_download_blocklist(file_path, decay_hours=0):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as file:
+            blocklist = json.load(file)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
+        return {}
+    return soularr.prune_expired_download_blocks(blocklist, decay_hours)
+
+
+def save_download_blocklist(file_path, blocklist):
+    try:
+        _atomic_write(file_path, lambda file: json.dump(blocklist, file, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving download blocklist: {ex}")
+
+
+def is_album_user_blocked(blocklist, album_id, username, threshold=1):
+    """
+    True when album_id from username has accumulated at least `threshold` failed
+    transfers within the decay window — i.e. the peer should be skipped for this
+    album. A peer below the threshold has failed before but is still retried, so a
+    single transient failure (a brief peer/slskd blip) no longer locks it out for
+    the whole decay window.
+
+    Entries written before per-peer counting existed have no "failures" key; they
+    are treated as a single failure, so on upgrade an old block stops blocking once
+    threshold > 1 (it gets a fresh chance) and keeps blocking under threshold 1.
+    """
+    entry = blocklist.get(_download_block_key(album_id, username))
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("failures", 1) >= threshold
+
+
+def count_blocked_peers(blocklist, album_id, threshold=1):
+    """
+    Number of distinct peers currently blocked for album_id — counting only peers
+    that have reached `threshold` failures (i.e. are genuinely skipped during
+    search), not peers that have merely failed once and are still being retried.
+    Because expired blocks are pruned on load, this is the count of distinct
+    blocked peers within the decay window — the signal the album-level download
+    give-up threshold (max_download_failures) checks.
+    """
+    return sum(
+        1 for entry in blocklist.values()
+        if isinstance(entry, dict)
+        and entry.get("album_id") == album_id
+        and entry.get("failures", 1) >= threshold
+    )
+
+
+def block_album_user(blocklist, album_id, username, threshold=1):
+    """
+    Records a failed transfer of album_id from username, incrementing that
+    album+peer pair's failure counter and (re)starting the decay window. The peer
+    is only skipped for the album once the counter reaches max_peer_download_failures
+    (see is_album_user_blocked) — one failed transfer is no longer enough, so a
+    transient blip doesn't lock out an otherwise-good peer. `threshold` is used only
+    for the log message. Mutates blocklist.
+    """
+    key = _download_block_key(album_id, username)
+    now = datetime.now().strftime(DOWNLOAD_BLOCK_TS_FORMAT)
+    if key in blocklist:
+        failures = blocklist[key].get("failures", 1) + 1
+        blocklist[key]["failures"] = failures
+        blocklist[key]["blocked_at"] = now
+    else:
+        failures = 1
+        blocklist[key] = {
+            "album_id": album_id, "username": username,
+            "failures": failures, "blocked_at": now,
+        }
+    if failures >= threshold:
+        logger.info(
+            f"Blocking downloads of album {album_id} from peer {username} "
+            f"(transfer failed, {failures}/{threshold})"
+        )
+    else:
+        logger.info(
+            f"Recorded download failure {failures}/{threshold} for album {album_id} "
+            f"from peer {username} (still eligible for retry)"
+        )
+
+
+def load_rejected_users(file_path):
+    if not os.path.exists(file_path):
+        return []
+    try:
+        with open(file_path, "r") as f:
+            return [line.strip() for line in f if line.strip()]
+    except IOError as ex:
+        logger.warning(f"Error loading rejected users: {ex}")
+        return []
+
+
+def save_rejected_users(file_path, users):
+    def _write(f):
+        for user in users:
+            f.write(f"{user}\n")
+    try:
+        _atomic_write(file_path, _write)
+    except OSError as ex:
+        logger.error(f"Error saving rejected users: {ex}")
+
+
+REJECTION_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_old_rejections(timestamps, decay_hours):
+    """
+    Returns only the rejection timestamps that fall within the decay window
+    (now - decay_hours). decay_hours <= 0 disables decay and keeps everything.
+    Malformed timestamps are dropped.
+    """
+    if not timestamps:
+        return []
+    if decay_hours is None or decay_hours <= 0:
+        # Decay disabled: keep every well-formed timestamp.
+        kept = []
+        for ts in timestamps:
+            if isinstance(ts, str):
+                kept.append(ts)
+        return kept
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = []
+    for ts in timestamps:
+        try:
+            when = datetime.strptime(ts, REJECTION_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            continue
+        if when >= cutoff:
+            kept.append(ts)
+    return kept
+
+
+def load_rejections(file_path, decay_hours):
+    """
+    Loads the persisted per-user rejection timestamps so a user's tally
+    accumulates across runs rather than resetting each invocation, while old
+    rejections outside the decay window age out. Returns {} on a missing/corrupt
+    file. Each value is a list of ISO timestamps; an int value from the older
+    countonly format is accepted and treated as that many rejections "now".
+    """
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("Rejections file had unexpected shape; starting with no rejections.")
+        return {}
+    rejections = {}
+    expired = 0
+    for user, value in data.items():
+        # Backward compatibility with the earlier count-only format.
+        if isinstance(value, int):
+            now = datetime.now().strftime(REJECTION_TS_FORMAT)
+            value = [now] * value
+        if not isinstance(value, list):
+            logger.warning(f"Ignoring malformed rejection entry for user {user!r}: {value!r}")
+            continue
+        kept = soularr.prune_old_rejections(value, decay_hours)
+        if kept:
+            rejections[user] = kept
+        elif value:
+            expired += 1
+    if expired:
+        logger.info(f"Rejections: aged out all entries for {expired} user(s) outside the decay window")
+    return rejections
+
+
+def save_rejections(file_path, rejections):
+    try:
+        _atomic_write(file_path, lambda f: json.dump(rejections, f, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving rejections: {ex}")
+
+
+def cap_folder_cache(cache, max_folders):
+    """
+    Evicts the oldest folder entries (by cached_at) until the cache holds at
+    most max_folders entries across all users. Bounds the cache's memory and
+    on-disk size regardless of TTL or how many albums are processed per run.
+    0 (or less) = unlimited. Mutates and returns the cache.
+    """
+    if max_folders <= 0:
+        return cache
+    total = sum(len(folders) for folders in cache.values())
+    if total <= max_folders:
+        return cache
+    all_entries = [
+        (data.get("cached_at", 0), username, folder)
+        for username, folders in cache.items()
+        for folder, data in folders.items()
+    ]
+    all_entries.sort()
+    for _, username, folder in all_entries[: total - max_folders]:
+        del cache[username][folder]
+        if not cache[username]:
+            del cache[username]
+    logger.info(
+        f"Folder cache: evicted {total - max_folders} oldest folder entr(ies) "
+        f"to stay under the {max_folders} entry cap"
+    )
+    return cache
+
+
+def prune_folder_cache(cache, ttl_hours):
+    """
+    Return a new folder cache with every entry older than ttl_hours (by cached_at)
+    dropped. ttl_hours <= 0 disables pruning and returns the cache unchanged (keep
+    forever) — matching the read-time TTL semantics in
+    slskd_ops.get_or_fetch_directory. Shared by load_folder_cache and the daemon's
+    periodic prune (Phase 4.5) so a long-lived process expires stale peer-directory
+    listings mid-run, not only at the next load.
+
+    A user left with no fresh folders is dropped entirely; a user with some stale
+    and some fresh folders keeps only the fresh ones.
+
+    DELIBERATE DIVERGENCE: an entry with a missing/None cached_at is treated as
+    age-unknown and DROPPED here. This bulk-maintenance sweep treats unknown age as
+    stale (preserving the original load-time behaviour where a missing cached_at
+    read as 0 = expired), whereas the per-lookup read-time check KEEPS an undated
+    cache hit (a single lookup shouldn't force a redundant re-fetch). After Phase
+    4.5 every fetched/saved entry carries cached_at, so the undated case is purely
+    defensive on both sides.
+    """
+    if ttl_hours is None or ttl_hours <= 0:
+        return cache
+    cutoff = datetime.now().timestamp() - (ttl_hours * 3600)
+    cleaned = {}
+    expired = 0
+    for username, folders in cache.items():
+        valid_folders = {
+            folder: data for folder, data in folders.items()
+            if data.get("cached_at", 0) >= cutoff
+        }
+        if valid_folders:
+            cleaned[username] = valid_folders
+        else:
+            expired += 1
+    if expired:
+        logger.info(f"Folder cache: expired {expired} user entr(ies) older than {ttl_hours}h")
+    return cleaned
+
+
+def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
+    """
+    Loads the persisted folder cache from disk, discarding any entries
+    older than ttl_hours to prevent stale peer directory data building up.
+    """
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            raw = json.load(f)
+    except (json.JSONDecodeError, IOError) as ex:
+        logger.warning(f"Error loading folder cache: {ex}. Starting with empty cache.")
+        return {}
+    cleaned = soularr.prune_folder_cache(raw, ttl_hours)
+    cleaned = soularr.cap_folder_cache(cleaned, max_folders)
+    logger.info(f"Loaded folder cache with {len(cleaned)} user entr(ies)")
+    return cleaned
+
+
+def save_folder_cache(file_path, cache, max_folders=5000):
+    """
+    Saves the folder cache to disk, injecting a cached_at timestamp into each
+    entry that doesn't have one yet so TTL can be enforced on the next load.
+    Entries loaded from a previous run keep their original timestamp —
+    re-stamping them here would reset the TTL on every save, so entries on a
+    regularly-scheduled instance would never expire.
+    """
+    try:
+        stamped = {}
+        now = datetime.now().timestamp()
+        for username, folders in cache.items():
+            stamped[username] = {}
+            for folder, data in folders.items():
+                entry = dict(data)
+                entry.setdefault("cached_at", now)
+                stamped[username][folder] = entry
+        stamped = soularr.cap_folder_cache(stamped, max_folders)
+        _atomic_write(file_path, lambda f: json.dump(stamped, f, indent=2))
+        logger.info(f"Saved folder cache with {len(stamped)} user entr(ies)")
+    except OSError as ex:
+        logger.error(f"Error saving folder cache: {ex}")
+
+
+def save_grab_list(file_path, grab_list):
+    try:
+        _atomic_write(file_path, lambda f: json.dump(grab_list, f, indent=2))
+    except OSError as ex:
+        logger.error(f"Error saving grab list: {ex}")
+
+
+def save_grab_list_locked(file_path, grab_list, lock=None):
+    """
+    Thread-safe grab_list save for the windowed/pooled path (Phase 4.4).
+
+    A background admit worker inserting into grab_list mid-``json.dump`` corrupts
+    the file (and ``json.dump`` iterating the dict while it grows raises
+    "dictionary changed size during iteration"). To serialize safely without
+    holding a lock across the disk write, take ``lock`` only long enough to make a
+    deep copy of grab_list (the values are nested dicts the poll mutates in place,
+    so a shallow copy is not enough), then write the snapshot outside the lock.
+    The admit insert (enqueue_plan) takes the same lock, so it is excluded for the
+    duration of the snapshot and never lands mid-copy.
+
+    lock defaults to soularr.grab_list_lock. In the inline (enqueue_workers == 1)
+    path the lock is uncontended, so this behaves exactly like save_grab_list.
+    """
+    if lock is None:
+        lock = soularr.grab_list_lock
+    with lock:
+        snapshot = copy.deepcopy(grab_list)
+    # Resolve through the package namespace so tests patching soularr.save_grab_list
+    # still intercept the windowed/pooled path's writes.
+    soularr.save_grab_list(file_path, snapshot)
+
+
+def load_grab_list(file_path):
+    if not os.path.exists(file_path):
+        return {}
+    try:
+        with open(file_path, "r") as f:
+            raw = json.load(f)
+        # JSON keys are always strings; coerce album IDs back to int to match
+        # what the Lidarr API and the rest of the code expect
+        return {int(k): v for k, v in raw.items()}
+    except (json.JSONDecodeError, IOError, ValueError) as ex:
+        logger.warning(f"Error loading grab list: {ex}. Starting with empty grab list.")
+        return {}

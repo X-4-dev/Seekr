@@ -1,0 +1,505 @@
+
+# Soularr — Full Changelog
+
+This document covers every difference between the [original Soularr script](https://github.com/mrusse/soularr) and the current version. Changes are split into two groups: those that were already present in the base version before further work began, and those introduced during the subsequent improvement session. See [README.md](README.md) for the current config reference and runtime file list.
+
+---
+
+## Part 1 — Pre-existing changes (original → base version)
+
+These changes were already in place before the improvement session began.
+
+---
+
+### Threaded imports
+
+**Original:** `process_completed_album` was called synchronously inside the monitoring loop. While an album was being imported, all other downloads were frozen — nothing could complete, retry, or time out.
+
+**Changed:** Imports run in daemon threads via `threading.Thread`. The monitoring loop continues polling all other in-progress downloads while an import is happening. `threading.Lock` guards shared state (`failed_grab`, `grab_list.json`) against concurrent writes.
+
+---
+
+### Download candidate load balancing
+
+**Original:** `try_enqueue` iterated users in arbitrary order and picked the first one whose directory matched. All downloads from a single run could stack onto the same peer.
+
+**Changed:** All matching candidates are collected before any enqueue is attempted. They are sorted by current load (number of albums already being downloaded from that user), with `hasFreeUploadSlot` and `uploadSpeed` (from search results, no extra API calls) as tiebreakers. The least-loaded, fastest user with a free slot is tried first. The same sorting is applied to per-disk candidates in `try_multi_enqueue`.
+
+Sort priority:
+1. Lowest current `user_load`
+2. `hasFreeUploadSlot = true` first
+3. Highest `uploadSpeed`
+4. Alphabetical username (stable tiebreaker)
+
+---
+
+### Persist and resume in-progress downloads across restarts
+
+**Original:** If Soularr was stopped while downloads were in progress, all state was lost. On the next run, albums were re-searched from scratch.
+
+**Changed:** The grab list is written to `grab_list.json` after every state change. On startup, if `grab_list.json` exists, those downloads are resumed via `monitor_downloads` before the new search cycle begins. Completed or failed albums from the resume are handled normally. The file is removed once the resume is complete.
+
+---
+
+### Persist folder cache across runs
+
+**Original:** The in-memory `folder_cache` (peer directory listings fetched from SLSKD) was discarded on every exit. On the next run, every directory had to be re-fetched from peers over the network.
+
+**Changed:** The folder cache is saved to `folder_cache.json` on exit and loaded on startup. Entries older than `folder_cache_ttl_hours` are expired on load to prevent stale data accumulating. This significantly reduces Soulseek network traffic across consecutive runs.
+
+---
+
+### Persist and auto-reload rejected users
+
+**Original:** `ignored_users` was populated only from `config.ini`. Users auto-added to the block list during a run were forgotten on the next run.
+
+**Changed:** Auto-blocked users are written to `rejected_users.txt` immediately when blocked. On startup, the file is loaded and merged with `ignored_users` from config. Previously rejected users are therefore blocked permanently across runs without requiring manual config edits.
+
+---
+
+### Albums unmonitored in Lidarr on search and download failure
+
+**Original:** `search_and_queue` did not unmonitor albums in Lidarr when a search returned no results or when no matching download could be found. Failed albums would be re-queued on every subsequent Soularr run indefinitely.
+
+**Changed:** Albums are unmonitored in Lidarr immediately when either condition occurs:
+- The SLSKD search returned no results
+- A search returned results but no acceptable match was found across all releases
+
+---
+
+### Denylist fully wired into end-of-run handling
+
+**Original:** The search denylist update at the end of `grab_most_wanted` was present but commented out. Failure counts were never incremented and successful albums were never cleared from the denylist.
+
+**Changed:** After each run, failure counts are incremented for all failed albums and cleared for successful ones. `failure_list.txt` is written and all failed albums are unmonitored in Lidarr when `remove_wanted_on_failure = true`.
+
+---
+
+### Denylisted albums are unmonitored in Lidarr
+
+**Original:** `filter_list` logged denylisted albums as skipped but took no other action. Denylisted albums would reappear in wanted records on every run.
+
+**Changed:** When `enable_search_denylist = true`, albums that have reached `max_search_failures` are unmonitored in Lidarr when filtered out, so they stop appearing in wanted records entirely.
+
+---
+
+### User rejection tracking
+
+**Original:** The rejection handler retried rejected files against the same user indefinitely (up to `file_count * 1.2` retries per album). There was no per-user rejection counter and no mechanism to block users that consistently rejected downloads.
+
+**Changed:** A per-user `user_rejection_count` is tracked across albums within a run. When a user's rejection count reaches `max_user_rejections`, they are added to `ignored_users` and persisted to `rejected_users.txt`.
+
+---
+
+### `move_failed_import` uses absolute paths
+
+**Original:** Used `failed_imports_dir = "failed_imports"` (relative to current working directory). This was fragile and could write to an arbitrary directory depending on where the script was invoked from.
+
+**Changed:** Uses `os.path.join(slskd_download_dir, "failed_imports")` for an absolute, predictable path.
+
+---
+
+### `cancel_and_delete` and `process_completed_album` use absolute paths
+
+**Original:** Both called `os.chdir(slskd_download_dir)` then operated on relative paths. Relying on `os.chdir` in a long-running process is fragile.
+
+**Changed:** All paths use `os.path.join` with `slskd_download_dir` as the base. `os.chdir` removed from both functions.
+
+---
+
+### Bug: Search timeout compared ms against seconds
+
+**Original:**
+```python
+if (time.time() - start_time) > config.getint("Search Settings", "search_timeout", fallback=5000):
+```
+`time.time()` returns seconds elapsed. `search_timeout` is in milliseconds (default 5000). This comparison means the timeout only fired after 5000 seconds (~83 minutes), not 5 seconds.
+
+**Fixed:**
+```python
+if (time.time() - start_time) > config.getint("Search Settings", "search_timeout", fallback=5000) / 1000:
+```
+
+---
+
+### Bug: `setup_logging` crashed on unrecognised config keys
+
+**Original:** Passed the entire `config["Logging"]` `SectionProxy` object directly to `logging.basicConfig(**log_config)`. Any unrecognised key in the `[Logging]` section raised a `TypeError`.
+
+**Fixed:** Only the valid keys (`level`, `format`, `datefmt`, `filename`, `filemode`) are extracted before passing to `basicConfig`.
+
+---
+
+### `choose_release` fallback not logged
+
+**Original:** When no preferred release matched the configured criteria, the fallback selection was silent with no indication in the logs of what was chosen or why.
+
+**Changed:** The fallback release is logged with its ID and track count.
+
+---
+
+### Verbose noise reduced: cache hits logged at DEBUG
+
+**Original:** Cache hits in `check_for_match` and the per-user caching loop in `search_for_album` were logged at `INFO`, producing a line per user per folder per album in normal operation.
+
+**Changed:** Both are logged at `DEBUG`, hidden at the default `INFO` level.
+
+---
+
+### Unused code removed
+
+- `import operator` — imported but never used
+- `from slskd_api.apis import users` — imported but never used; the users API is accessed via `slskd.users`
+- `lidarr_disable_sync` / `[Lidarr] disable_sync` config key — read and stored but never acted on anywhere in the script
+- `lidarr_artist_name` in `album_match` — assigned but never referenced
+
+---
+
+## Part 2 — Improvement session changes
+
+---
+
+### Bug: PyarrResourceNotFound crash on album lookup
+
+**Problem:** Multiple places called `lidarr.get_album(album_id)` with no error handling. If an album had been deleted from Lidarr since it was queued, `pyarr` raised `PyarrResourceNotFound` and crashed the entire script. The most common trigger was the startup resume path with a stale `grab_list.json` referencing albums since removed from Lidarr.
+
+**Fix:** All `lidarr.get_album()` calls wrapped in try/except. On failure a warning is logged and execution continues. Affected locations: `delete_album`, `handle_rejected`, `move_files_to_import_folder`, `trigger_lidarr_import`.
+
+---
+
+### Bug: IndexError in release format check
+
+**Problem:** `choose_release` accessed `release["format"][1]` to detect multi-disc releases. If Lidarr returned a single-character format string, this raised an `IndexError`.
+
+**Fix:** `len(release["format"]) > 1` checked before accessing index 1.
+
+---
+
+### Bug: ZeroDivisionError on empty album
+
+**Problem:** `album_match` calculated an average match ratio by dividing by `len(counted)`. If Lidarr returned an album with zero tracks, `0 == 0 → True` passed the guard condition and then divided by zero.
+
+**Fix:** `len(counted) > 0` guard added before the division.
+
+---
+
+### Bug: Infinite loop in Lidarr import command polling
+
+**Problem:** `trigger_lidarr_import` polled the Lidarr command in a `while True` loop with no timeout. A stuck command would hang the script indefinitely.
+
+**Fix:** 300-second ceiling applied. Network errors during polling are caught and retried. Early return on timeout with an error log.
+
+---
+
+### Bug: Unhandled exception in directory cleanup
+
+**Problem:** `cancel_and_delete` called `shutil.rmtree` with no error handling. A permissions error would raise an unhandled exception, aborting cleanup for all remaining files.
+
+**Fix:** Wrapped in try/except with a warning log.
+
+---
+
+### Bug: `handle_cancelled_or_aborted` caused an infinite loop
+
+**Problem:** When a non-audio file (e.g. `album.nfo`) was cancelled by a peer, the handler logged "skipping" but did not remove the file from the tracking list. On every subsequent 5-second poll the cancelled file reappeared as a problem, looping indefinitely.
+
+**Fix:** The cancelled file is removed from `grab_list[album_id]["files"]`. The album is only deleted if every tracked file was cancelled.
+
+---
+
+### Bug: `handle_cancelled_or_aborted` implicit variable capture
+
+**Problem:** Unlike the other two problem handlers, this function read `file` implicitly from the enclosing loop scope rather than taking it as a parameter. A future refactor could silently use a stale value.
+
+**Fix:** `file` added as an explicit parameter, consistent with the other handlers.
+
+---
+
+### Bug: User rejection blocking never triggered
+
+**Problem:** Three compounding bugs:
+1. Rejected files were re-enqueued to the **same user that just rejected them**.
+2. `user_rejection_count` was only incremented after exhausting the per-album retry limit, not on each rejection.
+3. The block threshold required `max_user_rejections` worth of exhausted retry loops.
+
+**Fix:** `handle_rejected` rewritten. On any single rejection: count incremented immediately, user blocked and persisted if threshold reached, album deleted for re-search next run. Retry-to-same-user loop removed entirely.
+
+---
+
+### Bug: Completed downloads not removed from SLSKD
+
+**Problem:** The script called `slskd.transfers.remove_download(username, id)` per file. This method does not exist, raising `AttributeError`. The failure was logged at `DEBUG` level, making it invisible.
+
+**Fix:** Replaced with a single `slskd.transfers.remove_completed_downloads()` call (the correct API method) after all import threads finish. Failures logged at `WARNING`.
+
+---
+
+### Bug: Completed downloads never cleared in continuous daemon mode
+
+**Problem:** The `remove_completed_downloads()` call sits after the windowed driver's poll loop. Once daemon mode became the default and continuous mode was enabled, that loop only breaks on shutdown — so completed transfers were only cleared from slskd when the daemon stopped, never during normal operation.
+
+**Fix:** Added `_drain_completed_downloads`, a continuous-mode sweep that runs each poll and clears finished transfers from slskd as imports complete. It only calls slskd when more imports have finished than were cleared last sweep (idle polls don't hit the API), and keeps its count on failure so the next poll retries.
+
+---
+
+### Bug: Continuous-mode cleanup removed in-progress albums' finished tracks
+
+**Problem:** The previous fix (`_drain_completed_downloads`) and the end-of-loop cleanup both called slskd's global `remove_completed_downloads()`, which deletes every `Completed, Succeeded` transfer. An album still downloading some of its tracks often already has others finished; a sweep triggered by an unrelated album's import would wipe those finished tracks. If a track was cleared before soularr polled its success, the next poll saw an HTTP 404, marked it `status_missing`, and eventually failed the still-in-progress album.
+
+**Fix:** Replaced the global sweep with `_remove_album_downloads`, which removes only the just-imported album's own transfers (by id, via `cancel_download(..., remove=True)`), called from the import thread as each album finishes. `_drain_completed_downloads` was removed; the end-of-loop `remove_completed_downloads()` now runs only at a fully-drained exit so a shutdown that leaves in-flight albums in slskd can't wipe their succeeded partial files.
+
+---
+
+### Bug: Search deletion crash on missing search
+
+**Problem:** `slskd.searches.delete(search["id"])` had no error handling. If SLSKD had already cleared the search, an unhandled exception crashed the run.
+
+**Fix:** Wrapped in try/except with a warning log.
+
+---
+
+### Bug: Download filter silently doing nothing due to whitespace
+
+**Problem:** Config values like `flac, mp3` were split on commas without stripping whitespace, producing entries like `" mp3"`. Extension comparisons never matched, so the entire filter silently passed everything through.
+
+**Fix:** All comma-separated config values stripped of whitespace on load.
+
+---
+
+### Bug: Download filter bypassed by SLSKD directory-level queueing
+
+**Problem:** `download_filter` removed unwanted files before calling `slskd.transfers.enqueue()`. However, SLSKD queues at directory level — it enqueues the entire directory regardless of which specific files were listed. Non-audio files still appeared in the queue.
+
+**Fix:** After enqueue, the actual queue is fetched and any file not in the originally requested list is immediately cancelled. The pre-filter is retained to minimise what is requested.
+
+---
+
+### Bug: Empty download list treated as success
+
+**Problem:** If filtering removed all files, `slskd_do_enqueue` returned `[]`. The caller checked `if downloads is not None`, which `[]` passes. An album with no files was added to the grab list, immediately marked complete, and an empty folder was imported.
+
+**Fix:** Check changed to `if downloads is not None and len(downloads) > 0`.
+
+---
+
+### Bug: `extensions_whitelist` default included `nfo`
+
+**Problem:** Default was `"txt,nfo,jpg"`. Anyone using `use_extension_whitelist = true` without an explicit whitelist would be whitelisting the most commonly unwanted file type.
+
+**Fix:** Default changed to `"txt,jpg"`.
+
+---
+
+### Behaviour: Unmonitoring happens before Lidarr import
+
+**Original:** Albums were unmonitored in Lidarr after the import scan completed. A failed or partial scan could cause Lidarr to re-queue the album.
+
+**Changed:** Albums are unmonitored immediately before the `DownloadedAlbumsScan` command is issued. Failed imports are moved to `failed_imports/` for manual recovery. The album remains unmonitored regardless of scan outcome.
+
+---
+
+### Behaviour: Queued-but-not-started albums deferred rather than timed out
+
+**Original:** The monitoring loop waited until every album either completed or hit the `stalled_timeout` clock. SLSKD commonly queues downloads for hours, so Soularr would sit idle for the full timeout period per queued album.
+
+**Changed:** Albums are classified each poll cycle into `not_started`, `downloading`, or `stalled`. `not_started` albums are skipped for the current session, left in `grab_list.json`, and resumed on the next run. The loop exits as soon as no `downloading` albums remain, immediately returning to searching.
+
+---
+
+### Behaviour: Stall detection replaced with speed-based monitoring
+
+**Original:** A `stalled_timeout` clock cancelled any album that had not completed within the timeout period, regardless of whether it was progressing.
+
+**Changed:** Stall detection measures per-file transfer speed as the delta in `bytesTransferred` between poll cycles — not SLSKD's `averageSpeed`, which is a lifetime average and stays high after a download freezes. An album is only cancelled when all `InProgress` files have transferred below `stalled_speed_threshold` bytes/sec for `stalled_speed_polls` consecutive poll cycles (~60 seconds by default). A slow but progressing download is left alone. The stall counter persists in `grab_list.json` across restarts.
+
+**Removed config keys:** `stalled_timeout`, `remote_queue_timeout`
+
+**New config keys:** `stalled_speed_threshold`, `stalled_speed_polls`
+
+---
+
+### Behaviour: Resource fork files always filtered
+
+Synology NAS and macOS peers expose hidden resource fork files alongside every real file (`music.flac@SynoResource`, `@eaDir/`, `._filename`). These appeared in queues, were rejected, and caused monitoring loops.
+
+The following patterns are stripped unconditionally before any other filtering, regardless of the `download_filtering` setting:
+
+- `@SynoResource` — Synology NAS resource forks
+- `@eaDir` — Synology extended attribute directories
+- `._` prefix — macOS resource forks
+
+---
+
+### Performance: Parallel album processing
+
+**Original:** `search_and_queue` processed wanted albums strictly one at a time — search, wait, match, enqueue, then move to the next. Each album's search is almost entirely I/O waiting, so large wanted lists spent most of their wall-clock time idle.
+
+**Changed:** Album processing can run across a pool of worker threads controlled by `search_workers` (default `1` = original sequential behaviour). With `search_workers > 1`, a `ThreadPoolExecutor` runs the full search → match → enqueue pipeline per album concurrently, so downloads start as soon as an album matches rather than after every search finishes.
+
+Supporting thread-safety work: per-thread SLSKD client (`_SlskdClientProxy` backed by `threading.local()`); locks around shared state (`folder_cache_lock`, `enqueue_lock`, `search_failure_lock`); load-balancing reservation pattern (a candidate user's `user_load` is incremented while holding `enqueue_lock` before enqueue is attempted).
+
+**New config key:** `search_workers`
+
+---
+
+### Bug: Parallel searches not waiting for SLSKD completion
+
+**Original (under the new parallel path):** A search is now considered complete only when its state contains `Completed`. `Queued`, `Requested`, and `InProgress` all mean "keep polling." The per-search timeout is only counted down once the search is actually `InProgress`; while it sits `Queued` the deadline is deferred, with a separate hard-deadline as a last-resort guard against a permanently stuck search.
+
+---
+
+### Bug: Enqueued downloads not surfacing under concurrency
+
+**Original:** After enqueueing, `slskd_do_enqueue` waited a single fixed `time.sleep(5)` then read `get_downloads`. Under parallel load SLSKD is slower to surface newly enqueued transfers, so the read often happened before the files appeared.
+
+**Changed:** The fixed sleep is replaced with a polling loop that re-checks `get_downloads` every couple of seconds (up to a deadline) until the enqueued files appear, tolerating transient read failures.
+
+---
+
+### Behaviour: Failed searches removed from Seekr immediately
+
+**Original:** Albums that failed to find a search match were collected and only acted on at the very end of `grab_most_wanted` — after the full download-monitoring phase had finished. If Soularr was stopped before that point, the unfindable albums remained in Seekr's wanted list and were re-searched from scratch on the next run.
+
+**Changed:** Search failures are accounted for the instant they occur inside `search_and_queue`, via `handle_search_failure`. It increments the album's denylist failure count and removes it from Seekr's wanted list right away — but only once it has reached `max_search_failures` (or whenever `enable_search_denylist` is off), so retry semantics are unchanged. Guarded by `search_failure_lock` so concurrent workers can't corrupt the denylist JSON or interleave failure-list writes.
+
+`failure_list.txt` writes are now **append** rather than overwrite. The file is reset once per process run by `reset_failure_list()` (called in `main()` before the in-flight grab list is loaded), so it reflects all failures from the whole invocation. A run that produces no failures leaves the file empty rather than retaining the previous run's contents.
+
+---
+
+### Bug: Albums imported truncated when a single track was cancelled/aborted
+
+**Problem:** `handle_cancelled_or_aborted` removed a single `Completed, Cancelled` / `Completed, Aborted` file from tracking and let the album's remaining files finish. The album then satisfied `downloads_all_done`, was imported as a shorter album, and removed from the wanted list — permanently truncated.
+
+**Fix:** Cancelled/aborted files now go through the same recovery path as timeouts/errors (`handle_failed_file`): the file is retried with back-off, and if it can't be recovered the whole album is failed so it returns to the wanted list and is re-searched next run. A file is never dropped on its own — an album is only imported when every tracked track succeeded.
+
+---
+
+### Bug: Albums with vanished slskd transfers carried forever
+
+**Problem:** If an album's transfers disappeared from slskd mid-download — removed manually in the slskd UI, or lost when slskd restarted — `monitor_downloads` skipped the album every poll cycle. It never classified as downloading, never completed, and was persisted to `grab_list.json` indefinitely, excluded from re-search.
+
+**Fix:** `slskd_download_status` now distinguishes an HTTP 404 (transfer genuinely gone) from a transient read failure, flagging missing files with `status_missing` — but a file that already reached `Completed, Succeeded` is preserved. The monitor's `handle_status_read_failure` fails an album whose transfers stay missing for `vanished_transfer_polls` consecutive cycles (default 6, ~30s), returning it to the wanted list for re-search. Transient failures (slskd briefly unreachable) only defer the album.
+
+**New config key:** `vanished_transfer_polls`
+
+---
+
+### Bug: In-flight albums re-downloaded, producing duplicates
+
+**Problem:** Deferred (`not_started`) albums were persisted to `grab_list.json`, but `resume_in_progress_downloads` ran `monitor_downloads` then unconditionally deleted `grab_list.json` — erasing the just-saved deferrals. The album was still queued inside slskd and still on the Seekr wanted list; the new search cycle's `filter_list` did not exclude in-flight albums, so it re-searched and re-enqueued them, downloading a second copy.
+
+**Fix:** The separate resume pass is removed. `main()` loads the persisted grab list once as the in-flight set and threads it through `run_grab_cycle`. In-flight album IDs are excluded from `filter_list` (never re-searched/re-enqueued), and the in-flight entries are merged back into the grab list for `monitor_downloads` to drive to completion in the same pass as the new downloads.
+
+---
+
+### Behaviour: Search denylist entries decay over time
+
+**Problem:** Once an album reached `max_search_failures` it was denylisted permanently. The only thing that clears a denylist entry is a successful grab — which can never happen for an album that is never searched. A one-time bad patch could blackhole an album forever. The entry recorded a `last_attempt` timestamp but nothing ever read it.
+
+**Changed:** Denylist entries now age out. `denylist_decay_hours` (default 720 = 30 days, `0` disables) defines how long an album stays denylisted after its most recent failed attempt. A once-denylisted album becomes eligible for searching again after a quiet period; if it succeeds it's cleared, and if it fails again it starts climbing back toward the threshold.
+
+**New config key:** `denylist_decay_hours`
+
+---
+
+### Bug: Download blocklist locked out good peers after a single failure
+
+**Problem:** The per-peer download blocklist blocked an album+peer pair on the first failed transfer, for the full `download_block_decay_hours` window, and never cleared the block on a later success. A download failure is frequently transient (the slskd startup race, a peer briefly offline), so one such failure permanently sidelined an otherwise-good peer. Over many cron cycles `download_blocklist.json` accumulated blocks until every peer for an album was excluded, so downloads silently stopped.
+
+**Fix:** Each `(album, peer)` pair now keeps a `failures` counter. A peer is only skipped during candidate selection once it reaches `max_peer_download_failures` failed transfers (new key, default 3), mirroring how `max_search_failures` gates the search denylist. A single transient failure no longer locks a peer out.
+
+**New config key:** `max_peer_download_failures`
+
+---
+
+### Behaviour: Download failures blocked per-peer instead of per-album
+
+**Problem:** A failed download (timed out, errored, cancelled/aborted, stalled, vanished, or rejected) was handled the same way as a failed search: it incremented the album-level search denylist and, with `remove_wanted_on_failure`, dropped the album from the wanted list. A download failure is almost always a problem with the peer, not the album — penalising the album meant a single bad peer could denylist or unmonitor an album that other peers had readily available.
+
+**Changed:** Download failures are now tracked per (album, peer) pair in `download_blocklist.json`, decoupled from the search denylist. On failure, the specific peer is blocked for that album; the album stays wanted and is retried from a different peer next run. Blocks age out after `download_block_decay_hours`. Gated by `enable_download_blocklist` (default on); with it off, the legacy behaviour is preserved exactly.
+
+**Album-level give-up backstop:** `max_download_failures` (default 5) removes an album from the wanted list once it has failed downloads from that many distinct peers within the decay window. Counting distinct peers means an album with a single repeatedly-failing peer never crosses the threshold and is left to block decay instead. `0` disables the backstop.
+
+**New config keys:** `enable_download_blocklist`, `download_block_decay_hours`, `max_download_failures`
+
+---
+
+### Bug: One transient directory fetch failure discarded a whole peer's results
+
+**Problem:** `_fetch_directory` made a single peer-directory call with no retry. Any non-HTTP error added the entire peer to `broken_user`, after which `check_for_match` returned immediately for it and `get_or_fetch_directory` returned `"broken"` for every other folder of that peer for the rest of the run. Under search volume this compounded: more load → more fetch timeouts → more peers sidelined → albums reported "no valid match" even though a manual search found the files.
+
+**Changed:** Transient (non-HTTP) fetch errors are retried up to `folder_fetch_retries` times (default 2, up to 3 attempts) with a short capped back-off. When retries are exhausted only that folder is skipped; the peer is sidelined only after failing `broken_user_threshold` distinct folders in the run (default 3, `0` disables sidelining). A successful fetch clears the peer's accumulated failure tally.
+
+**New config keys:** `folder_fetch_retries`, `broken_user_threshold`
+
+---
+
+### Performance: Parallel directory gathering within an album
+
+**Problem:** Even with `search_workers > 1`, concurrency was only ever per-album. Within a single album, `try_enqueue` / `try_multi_enqueue` checked candidate peers strictly one at a time, and each check made a blocking slskd directory browse call. A single slow peer stalled matching for the entire album.
+
+**Changed:** Per-peer candidate gathering in both enqueue paths now fans out via a shared `_collect_candidates` helper across a bounded pool (`folder_fetch_workers`, default 4). A process-wide semaphore (`max_concurrent_fetches`, default 8) caps the total number of simultaneous directory fetches across all album workers. The semaphore is held only around the network call, never during the retry back-off.
+
+**New config keys:** `folder_fetch_workers`, `max_concurrent_fetches`
+
+---
+
+### Refactor: `main()` split into focused functions
+
+The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).
+
+---
+
+### Refactor: `process_completed_album` split into stages
+
+Split into `move_files_to_import_folder` (with rollback on failure), `cleanup_source_dirs`, `write_audio_tags`, and `trigger_lidarr_import` (with timeout and network error handling).
+
+---
+
+### Refactor: `grab_most_wanted` bookkeeping extracted
+
+`log_grab_summary`, `deduplicate_failed_grab`, `log_failures`, `update_denylist_from_results`, `write_failure_list`, `unmonitor_all_failed_in_lidarr`.
+
+---
+
+### Refactor: `monitor_downloads` problem handlers extracted
+
+The inline `match` cases extracted as named inner functions with docstrings: `handle_cancelled_or_aborted(file, problems)`, `handle_timed_out_or_errored(file, problems)`, `handle_rejected(file, problems)`.
+
+---
+
+### Refactor: Section headers added throughout
+
+The file is divided into labelled sections: Matching & Filtering, Release Selection, SLSKD Interactions, Search & Enqueue, Import & Post-Download Processing, Download Monitoring, Lidarr Queue & Records, Persistence, Utilities, Startup, Entry Point.
+
+---
+
+### Performance: Folder cache memory footprint bounded
+
+**Problem:** `folder_cache` stored complete SLSKD directory listings — every field of every file a peer shares — held in memory for the whole run and persisted to `folder_cache.json`. On instances processing many albums per run the file grew to hundreds of MB, which expanded to well over 1 GB of resident memory when loaded.
+
+**Changed:**
+- Directory listings are slimmed before caching (`slim_directory`): only the fields the matching/enqueue pipeline reads are kept (`filename`, `size`, `bitRate`, `sampleRate`, `bitDepth`).
+- The cache is capped at `folder_cache_max_folders` total folder entries (default 5000, 0 = unlimited), evicting oldest-first by `cached_at`, enforced on both load and save.
+- `trim_memory()` (glibc `malloc_trim`, no-op elsewhere) returns freed heap to the OS after the cache load, after the search phase, and periodically during the download-monitoring loop.
+- The Docker image sets `MALLOC_ARENA_MAX=2` to limit per-thread glibc arena growth.
+
+---
+
+### Refactor: `soularr.py` split into a package
+
+**Problem:** The program had grown to a single ~2,900-line `soularr.py`.
+
+**Changed:** `soularr.py` is now the `soularr/` package, with each former section in its own module — `slskd_client`, `utils`, `matching`, `slskd_ops`, `search`, `importer`, `monitor`, `failures`, `seekr`, `persistence`, `config_loader`, and `cli` — plus `__init__.py` (the shared namespace) and `__main__.py` (the `python -m soularr` entry point). The split is purely organisational — no behaviour, config key, or CLI flag changed.
+
+- **Docker:** `Dockerfile` copies the `soularr/` package and `run.sh` launches the program with `python -u -m soularr`. Rebuild the image to pick up the package layout.
+
+---
+
+### Behaviour: Completed albums moved to a processed directory
+
+**Problem:** After download, validation, and tagging, the album folder was left in `slskd_download_dir` alongside raw/in-flight downloads. There was no clear signal of which albums had been fully processed.
+
+**Changed:** New optional `processed_dir` config key (`[Slskd]`). When set, the final import step relocates the complete, tagged album folder out of `slskd_download_dir` into `processed_dir`. A same-volume move is atomic; a different volume falls back to copy+delete. The move is best-effort: failure logs and leaves the album in the download dir rather than failing an already-complete album. When `processed_dir` is unset, behaviour is identical to before.
+
+- **Docker:** add a volume for the processed dir (e.g. `- /path/to/processed:/processed`) whose container path matches `processed_dir`.

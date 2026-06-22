@@ -1,0 +1,349 @@
+#!/usr/bin/env python
+"""
+Soularr package.
+
+soularr.py was split into focused submodules (matching, search, monitor, ...) for
+readability, but the program still uses a single shared namespace: this package.
+All configuration and mutable runtime state lives here as module-level globals,
+and every submodule references shared state and cross-module functions as
+`soularr.<name>` (resolved at call time). That keeps the existing test suite —
+which reads/patches `soularr.<name>` — working unchanged after the split.
+
+`__init__` therefore: (1) imports the shared third-party modules so `soularr.time`,
+`soularr.requests`, etc. exist for patching; (2) declares every global; then
+(3) re-exports each submodule's public API (plus the private `_`-prefixed names
+that other modules call as `soularr._name`).
+"""
+import logging
+import threading
+
+# Shared third-party/stdlib modules are exposed as attributes of this package so
+# the rest of the code (and the tests) can reference/patch soularr.time.sleep,
+# soularr.requests.get, soularr.music_tag.load_file, soularr.slskd_api.SlskdClient.
+import time  # noqa: F401
+import requests  # noqa: F401
+import music_tag  # noqa: F401
+import slskd_api  # noqa: F401
+
+from soularr.slskd_client import _SlskdClientProxy
+
+# === API Clients & Logging ===
+# Thread-local proxy: each thread gets its own SlskdClient/Session so parallel
+# search and match workers don't share a non-thread-safe requests.Session.
+slskd = _SlskdClientProxy()
+config = None
+logger = logging.getLogger("soularr")
+
+# === Configuration Constants ===
+slskd_api_key = None
+slskd_download_dir = None
+# Optional. When set, a fully downloaded, validated, and tagged album folder is
+# moved out of slskd_download_dir into this directory as the final import step,
+# so it's clear which albums have been completely processed. None = leave the
+# finished album in slskd_download_dir (original behaviour).
+processed_dir = None
+slskd_host_url = None
+seekr_host_url = None
+# Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
+# delete_from_wanted). None/empty = send no auth header (original behaviour). The
+# moment Seekr enforces an API key, an unset value here makes every wanted-list
+# call 403, so this protects the data path. See seekr._seekr_headers.
+seekr_api_key = None
+delete_searches = None
+stalled_speed_threshold = None
+stalled_speed_polls = None
+vanished_transfer_polls = None
+slskd_url_base = None
+ignored_users = []
+download_filtering = None
+use_extension_whitelist = None
+extensions_whitelist = []
+minimum_match_ratio = None
+max_albums_per_run = None
+# === Phase 1: demand-driven download window ===
+# Max albums admitted to slskd at once (downloading OR slskd-queued). 0 =
+# unlimited (the original enqueue-all-then-drain batch behaviour). When > 0 the
+# windowed driver keeps at most this many albums in flight, refilling just-in-time
+# as slots free so a peer is searched moments before it is enqueued (freshness).
+max_active_albums = None
+# Consecutive not_started poll cycles before an admitted-but-never-transferring
+# album is reclaimed (cancelled, re-searched) so it can't stall window refill.
+not_started_grace_polls = None
+# Times a reclaimed not-started album is re-searched/re-admitted within a run
+# before being accounted as a failure.
+max_admit_retries = None
+# === Phase 4.1: transferring-target + admit ceiling ===
+# Target number of albums actively transferring bytes; the windowed driver pauses
+# refill once this many are "downloading". 0 = unset.
+max_transferring_albums = None
+# Hard ceiling on admitted albums (downloading OR slskd-queued) — the anti-overwhelm
+# cap. 0 = unset. When > 0 it (with max_transferring_albums) supersedes
+# max_active_albums for the windowed driver; see monitor._resolve_window.
+max_admitted_albums = None
+# === Phase 4.4: pooled enqueue ===
+# Number of background admit workers for the windowed driver. 1 (default) = the
+# Phase 1 inline behaviour (no pool; _refill runs synchronously inside the
+# driver). >1 spins up a ThreadPoolExecutor of this size so the slow
+# search→match→enqueue admit runs ACROSS poll cycles instead of blocking the 5s
+# poll cadence. Background admit workers mutate grab_list concurrently with the
+# poll, so every grab_list iterate/serialize and the enqueue insert are guarded
+# by grab_list_lock.
+enqueue_workers = None
+remove_wanted_on_failure = None
+enable_search_denylist = None
+max_search_failures = None
+denylist_decay_hours = None
+enable_download_blocklist = None
+download_block_decay_hours = None
+max_download_failures = None
+max_peer_download_failures = None
+search_workers = None
+search_min_interval = None
+per_artist_search = None
+broad_search_concurrency = None
+artist_search_min_albums = None
+artist_search_response_limit = None
+artist_search_file_limit = None
+artist_search_timeout = None
+artist_search_min_response_file_count = None
+folder_cache_max_folders = 5000
+# Phase 4.5: max age (hours) a cached peer-directory listing is served before it is
+# treated as stale. Enforced at load, on every cache READ (get_or_fetch_directory),
+# and by a periodic prune in the long-lived daemon — so a peer that reorganises or
+# removes a folder mid-run isn't matched against an out-of-date listing forever.
+# <= 0 disables expiry (keep cached listings forever). Default 24.
+folder_cache_ttl_hours = 24
+# Resilience knobs for peer directory fetches (see slskd_ops._fetch_directory).
+# folder_fetch_retries: extra attempts on a transient (non-HTTP) fetch error
+# before giving up on a folder. broken_user_threshold: how many distinct folders
+# a peer must fail this run before the whole peer is sidelined (broken_user);
+# below it only the failing folder is skipped so the peer's other folders — which
+# may hold the valid match — still get a chance.
+folder_fetch_retries = None
+broken_user_threshold = None
+# Concurrency for gathering peer directory listings within a single album. Each
+# candidate peer's directory fetch is a blocking slskd "browse" call;
+# folder_fetch_workers fans them out so a slow peer doesn't stall the album.
+# max_concurrent_fetches is a global ceiling on simultaneous browse calls across
+# ALL album workers (search_workers x folder_fetch_workers), so parallelism can't
+# overwhelm slskd. Enforced by directory_fetch_semaphore (built in
+# initialize_runtime_state from max_concurrent_fetches).
+folder_fetch_workers = None
+max_concurrent_fetches = None
+directory_fetch_semaphore = None
+max_user_rejections = None
+rejection_decay_hours = None
+allowed_filetypes = []
+lock_file_path = None
+config_file_path = None
+# Path of the always-on persistent log file (default <var_dir>/soularr.log).
+# Set in setup_file_paths; an explicit [Logging] filename can override it.
+log_file_path = None
+failure_file_path = None
+denylist_file_path = None
+download_blocklist_path = None
+search_blacklist = []
+title_blacklist = []
+# Optional SQLite statistics capture (served via /api/stats). enable_stats gates it
+# entirely; when off, stats_recorder stays None and every capture call is a no-op.
+enable_stats = None
+stats_db_path = None
+stats_retention_runs = None
+# Set in cli.main once config is loaded: a stats.StatsRecorder, or None when
+# statistics are disabled or the stats DB couldn't be opened.
+stats_recorder = None
+
+# === Phase 3: daemon ===
+# Idle sleep (seconds) between daemon cycles when fully caught up.
+daemon_poll_interval = None
+# Seconds to wait for slskd to become healthy before the first cycle (and on
+# reconnect). 0 = wait forever. Eliminates the container startup race where the
+# first run fails because slskd needs ~20-30s to come up.
+slskd_startup_timeout = None
+# Seconds between periodic folder-cache flushes in the long-lived daemon process.
+cache_flush_interval = None
+# === Phase 4.2: continuous mid-cycle Seekr refresh ===
+# Seconds between background re-fetches of the wanted list in daemon continuous
+# mode: a refresher thread merges newly-wanted albums into the live backlog and
+# drops un-wanted ones, so the daemon streams continuously instead of in discrete
+# cycles. 0 disables the refresher (daemon keeps Phase 3 discrete cycles). Only
+# active in daemon mode with windowing on; inert otherwise.
+wanted_refresh_interval = None
+# Max seconds to wait for in-flight imports to finish on graceful shutdown before
+# leaving them to complete in the background.
+shutdown_drain_seconds = None
+# Set by the daemon's SIGTERM/SIGINT handlers. A single module-level Event shared
+# across the process (the shared-namespace pattern): the windowed driver stops
+# admitting and the daemon loop exits once it is set. Never set in run-once mode,
+# so the run-once path is unaffected.
+shutdown_event = threading.Event()
+
+# === Seekr integration Phase 2: daemon control primitives ===
+# Operator control over the long-lived daemon, driven by a small control.json
+# command file (and SIGUSR1) so an external process — the API server, which
+# Seekr drives — can pause/resume/run-now without sharing the daemon's memory.
+# pause_event set = admission of NEW albums is suspended; in-flight downloads run
+# to completion (mirrors how shutdown_event stops admission but lets transfers
+# finish). wake_event set = collapse the idle poll sleep and start a cycle now
+# (the "run now" trigger); set by SIGUSR1 or a "run" control command, consumed at
+# the top of each daemon cycle. Both are process-wide module-level Events, like
+# shutdown_event.
+pause_event = threading.Event()
+wake_event = threading.Event()
+# Path of the control command file (set in setup_file_paths as <var_dir>/control.json).
+control_file_path = None
+# Nonce of the most recently applied control command. Commands are edge-triggered
+# on this nonce so a command lingering in control.json is applied once, not on
+# every poll (critical for "run", which would otherwise re-collapse every sleep).
+# Touched only on the daemon main thread (loop top + the monitor poll loop), so no
+# lock is needed. Reset to None at daemon start so a persisted command re-applies.
+_last_control_nonce = None
+
+# mtime of config.ini at the last (re)read, used by the daemon's mtime-watch hot
+# reload (config_loader.maybe_reload_config). Seeded by load_and_validate_config on
+# the initial read; 0 means "not read yet". Never advanced in run-once mode.
+_config_mtime = 0
+
+# === Phase 4.3: daemon status reporting ===
+# Path of the observable status.json (set in setup_file_paths). The daemon writes
+# a heartbeat + live window counts here for the API server /api/status endpoint and an
+# optional Docker HEALTHCHECK.
+status_file_path = None
+# Gate: status writes are a no-op unless the daemon turns this on, so run-once
+# batch runs and the test suite never emit a status file (see status.update_status).
+_status_enabled = False
+# The live status payload, merged + rewritten by status.update_status each update.
+_status = {}
+
+# === Runtime State & Caches ===
+search_cache = {}
+folder_cache = {}
+# Negative cache of (username, file_dir) pairs whose directory fetch returned an
+# HTTP 500 from slskd. A 500 is a peer-side path-parsing failure (e.g. malformed
+# paths like @@ysjlc\...), not a connectivity issue, and reliably recurs for the
+# same folder. Without remembering it, every album that lists the same peer dir
+# re-fetches and re-500s, spinning the same folder endlessly. Kept in memory for
+# the run only (not persisted) and guarded by folder_cache_lock.
+failed_folders = set()
+# Single-flight registry: (username, file_dir) -> threading.Event for a fetch
+# currently in progress. When search_workers > 1, many album workers list the
+# same popular peer and would each fire an identical (and heavy) directory fetch
+# before any of them populates folder_cache. The first thread to want a folder
+# registers an Event here and does the network fetch; the others wait on it and
+# then read the cached result instead of issuing a duplicate request. Guarded by
+# folder_cache_lock.
+inflight_fetches = {}
+broken_user = []
+# Maps username -> count of distinct folders whose directory fetch failed (after
+# retries) this run. A peer is only added to broken_user once this reaches
+# broken_user_threshold, so a single transient timeout no longer discards all of
+# a peer's folders. Reset each run and on the peer's first successful fetch.
+# Guarded by folder_cache_lock.
+user_fetch_failures = {}
+user_load = {}
+# Maps username -> list of ISO timestamps, one per rejected download. Persisted
+# across runs and pruned to a sliding decay window so old rejections age out and
+# only the recent count is compared against max_user_rejections.
+user_rejections = {}
+# Maps "album_id|username" -> {album_id, username, blocked_at}. A temporary block
+# on downloading a specific album from a specific peer, recorded on the first
+# failed transfer and aged out after download_block_decay_hours. Loaded once at
+# startup (pruned), consulted during enqueue candidate selection to skip a peer
+# that already failed for that album, and rewritten when a new block is recorded
+# during monitoring. Unlike the search denylist this never gives up on the album
+# itself — only on the bad peer, until the block decays.
+download_blocklist = {}
+# Locks guarding shared mutable state when the search/match phases run in
+# parallel (search_workers > 1). folder_cache_lock guards folder_cache,
+# failed_folders, inflight_fetches and broken_user; enqueue_lock guards the
+# user_load candidate selection + load
+# reservation so concurrent albums don't all pile onto the same peer. Both are
+# held only around in-memory dict ops, never around slskd network calls.
+folder_cache_lock = threading.Lock()
+enqueue_lock = threading.Lock()
+# Phase 4.4: guards every read/iterate/serialize of the windowed grab_list and the
+# admit-worker insert (enqueue_plan) so a background admit pool (enqueue_workers > 1)
+# can mutate grab_list concurrently with _poll_cycle without corrupting the dict or
+# the grab_list.json serialization. Held ONLY around in-memory dict ops and the
+# deep-copy snapshot taken for serialization — NEVER around a slskd network call or
+# the on-disk write itself (see save_grab_list_locked). user_load stays under
+# enqueue_lock; this lock is independent of it.
+grab_list_lock = threading.Lock()
+# Guards the immediate search-failure handling (denylist read/increment/save,
+# failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
+# workers don't corrupt the denylist file or interleave failure-list writes.
+search_failure_lock = threading.Lock()
+# Paces slskd search-creation calls. slskd (or a proxy in front of it)
+# rate-limits the search endpoint, and parallel waves can burst several
+# search_text calls at once. search_throttle_lock + _last_search_time enforce a
+# configurable minimum gap (search_min_interval seconds) between consecutive
+# search creations across all worker threads, proactively avoiding 429s rather
+# than only reacting to them with backoff. _last_search_time is a monotonic
+# timestamp, so it is never compared against wall-clock time.
+search_throttle_lock = threading.Lock()
+_last_search_time = 0.0
+rejected_users_path = None
+rejections_path = None
+folder_cache_path = None
+grab_list_file_path = None
+# Memoized result of the slskd version check. The slskd version cannot change
+# during a single run, so we only query it once instead of on every folder fetch.
+slskd_version_supported = None
+
+
+# === Submodule re-exports ===
+# Public API onto the package namespace so soularr.<func> resolves everywhere.
+from soularr.utils import *  # noqa: E402,F401,F403
+from soularr.slskd_client import *  # noqa: E402,F401,F403
+from soularr.persistence import *  # noqa: E402,F401,F403
+from soularr.status import *  # noqa: E402,F401,F403
+from soularr.control import *  # noqa: E402,F401,F403
+from soularr.backlog import *  # noqa: E402,F401,F403
+from soularr.stats import *  # noqa: E402,F401,F403
+from soularr.seekr import *  # noqa: E402,F401,F403
+from soularr.matching import *  # noqa: E402,F401,F403
+from soularr.slskd_ops import *  # noqa: E402,F401,F403
+from soularr.importer import *  # noqa: E402,F401,F403
+from soularr.search import *  # noqa: E402,F401,F403
+from soularr.failures import *  # noqa: E402,F401,F403
+from soularr.monitor import *  # noqa: E402,F401,F403
+from soularr.config_loader import *  # noqa: E402,F401,F403
+from soularr.cli import *  # noqa: E402,F401,F403
+from soularr.daemon import *  # noqa: E402,F401,F403
+
+# `from x import *` skips underscore names, but several modules call these as
+# soularr._name (and the tests reference some directly), so re-export explicitly.
+from soularr.utils import _pid_running  # noqa: E402,F401
+from soularr.status import _resolve_version  # noqa: E402,F401
+from soularr.backlog import _backlog_refresher, _refresh_backlog_once  # noqa: E402,F401
+from soularr.matching import _match_ratio  # noqa: E402,F401
+from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
+from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401
+from soularr.search import (  # noqa: E402,F401
+    _throttle_search,
+    _search_text_with_retry,
+    _run_search,
+    _index_responses,
+    _build_search_query,
+    _release_reservations,
+    _collect_candidates,
+    _search_and_queue_per_artist,
+    _match_album,
+    _refill,
+    _admit_one,
+    _record_admit_outcome,
+)
+from soularr.monitor import (  # noqa: E402,F401
+    _poll_cycle,
+    _release_album_load,
+    _apply_not_started_grace,
+    _resolve_window,
+    _remove_album_downloads,
+)
+from soularr.daemon import (  # noqa: E402,F401
+    _interruptible_sleep,
+    _install_signal_handlers,
+    _continuous_mode_enabled,
+    _run_continuous,
+    _maintain_folder_cache,
+)

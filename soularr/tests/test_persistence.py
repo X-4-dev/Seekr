@@ -1,0 +1,562 @@
+"""Tests for the on-disk persistence helpers: denylist, rejected users, folder cache, grab list."""
+import json
+import time
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock
+
+import pytest
+
+
+def _ts(hours_ago=0):
+    """An ISO rejection timestamp `hours_ago` hours in the past."""
+    return (datetime.now() - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+# --------------------------------------------------------------------------- #
+# search denylist (load/save/is/update)
+# --------------------------------------------------------------------------- #
+class TestSearchDenylist:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_search_denylist(str(tmp_path / "nope.json")) == {}
+
+    def test_save_then_load_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        data = {"1": {"failures": 2, "last_attempt": "t", "album_id": 1}}
+        s.save_search_denylist(path, data)
+        assert s.load_search_denylist(path) == data
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "dl.json"
+        path.write_text("{not valid json")
+        assert s.load_search_denylist(str(path)) == {}
+
+    def test_is_denylisted_true_at_threshold(self, s):
+        denylist = {"5": {"failures": 3, "album_id": 5}}
+        assert s.is_search_denylisted(denylist, 5, 3) is True
+
+    def test_is_denylisted_false_below_threshold(self, s):
+        denylist = {"5": {"failures": 2, "album_id": 5}}
+        assert s.is_search_denylisted(denylist, 5, 3) is False
+
+    def test_is_denylisted_absent(self, s):
+        assert s.is_search_denylisted({}, 5, 3) is False
+
+    def test_update_adds_new_failure(self, s):
+        denylist = {}
+        s.update_search_denylist(denylist, 7, success=False)
+        assert denylist["7"]["failures"] == 1
+        assert denylist["7"]["album_id"] == 7
+
+    def test_update_increments_existing(self, s):
+        denylist = {"7": {"failures": 1, "last_attempt": "old", "album_id": 7}}
+        s.update_search_denylist(denylist, 7, success=False)
+        assert denylist["7"]["failures"] == 2
+
+    def test_update_success_removes_entry(self, s):
+        denylist = {"7": {"failures": 2, "last_attempt": "old", "album_id": 7}}
+        s.update_search_denylist(denylist, 7, success=True)
+        assert "7" not in denylist
+
+    def test_update_success_noop_when_absent(self, s):
+        denylist = {}
+        s.update_search_denylist(denylist, 7, success=True)
+        assert denylist == {}
+
+    # --- time-based decay -------------------------------------------------- #
+    def test_prune_disabled_keeps_everything(self, s):
+        denylist = {"1": {"failures": 3, "last_attempt": _ts(hours_ago=10_000), "album_id": 1}}
+        assert s.prune_expired_denylist(denylist, 0) == denylist
+        assert s.prune_expired_denylist(denylist, -5) == denylist
+
+    def test_prune_drops_entries_past_window(self, s):
+        denylist = {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=200), "album_id": 1},  # stale
+            "2": {"failures": 3, "last_attempt": _ts(hours_ago=10), "album_id": 2},   # fresh
+        }
+        kept = s.prune_expired_denylist(denylist, 100)
+        assert "1" not in kept
+        assert "2" in kept
+
+    def test_prune_keeps_entry_with_bad_or_missing_timestamp(self, s):
+        denylist = {
+            "1": {"failures": 3, "album_id": 1},                              # no last_attempt
+            "2": {"failures": 3, "last_attempt": "garbage", "album_id": 2},   # unparseable
+        }
+        assert s.prune_expired_denylist(denylist, 100) == denylist
+
+    def test_load_applies_decay_and_resave_persists_it(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        s.save_search_denylist(path, {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=800), "album_id": 1},
+            "2": {"failures": 3, "last_attempt": _ts(hours_ago=1), "album_id": 2},
+        })
+        loaded = s.load_search_denylist(path, decay_hours=720)
+        assert set(loaded) == {"2"}
+        # The aged-out entry stays gone once the decayed view is written back.
+        s.save_search_denylist(path, loaded)
+        assert set(s.load_search_denylist(path, decay_hours=0)) == {"2"}
+
+    def test_load_default_decay_is_disabled(self, s, tmp_path):
+        path = str(tmp_path / "dl.json")
+        s.save_search_denylist(path, {
+            "1": {"failures": 3, "last_attempt": _ts(hours_ago=10_000), "album_id": 1},
+        })
+        # No decay_hours arg => decay off => ancient entry retained.
+        assert set(s.load_search_denylist(path)) == {"1"}
+
+
+# --------------------------------------------------------------------------- #
+# download blocklist (album+peer temporary blocks)
+# --------------------------------------------------------------------------- #
+class TestDownloadBlocklist:
+    def test_block_adds_entry(self, s):
+        bl = {}
+        s.block_album_user(bl, 42, "peer1")
+        assert s.is_album_user_blocked(bl, 42, "peer1") is True
+        assert bl["42|peer1"]["album_id"] == 42
+        assert bl["42|peer1"]["username"] == "peer1"
+        assert "blocked_at" in bl["42|peer1"]
+
+    def test_block_is_scoped_to_album_and_user(self, s):
+        bl = {}
+        s.block_album_user(bl, 42, "peer1")
+        assert s.is_album_user_blocked(bl, 42, "peer2") is False  # other peer
+        assert s.is_album_user_blocked(bl, 99, "peer1") is False  # other album
+
+    def test_block_refreshes_timestamp(self, s):
+        bl = {"42|peer1": {"album_id": 42, "username": "peer1", "blocked_at": _ts(hours_ago=100)}}
+        old = bl["42|peer1"]["blocked_at"]
+        s.block_album_user(bl, 42, "peer1")
+        assert bl["42|peer1"]["blocked_at"] != old
+        assert len(bl) == 1  # refreshed, not duplicated
+
+    def test_roundtrip_save_load(self, s, tmp_path):
+        path = str(tmp_path / "bl.json")
+        bl = {"42|peer1": {"album_id": 42, "username": "peer1", "blocked_at": _ts(hours_ago=1)}}
+        s.save_download_blocklist(path, bl)
+        assert s.load_download_blocklist(path) == bl
+
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_download_blocklist(str(tmp_path / "nope.json")) == {}
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "bl.json"
+        path.write_text("{not json")
+        assert s.load_download_blocklist(str(path)) == {}
+
+    def test_prune_disabled_keeps_everything(self, s):
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=10_000)}}
+        assert s.prune_expired_download_blocks(bl, 0) == bl
+
+    def test_prune_drops_entries_past_window(self, s):
+        bl = {
+            "1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=800)},  # stale
+            "2|u": {"album_id": 2, "username": "u", "blocked_at": _ts(hours_ago=1)},    # fresh
+        }
+        kept = s.prune_expired_download_blocks(bl, 720)
+        assert set(kept) == {"2|u"}
+
+    def test_prune_keeps_bad_timestamp(self, s):
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": "garbage"}}
+        assert s.prune_expired_download_blocks(bl, 720) == bl
+
+    def test_load_applies_decay(self, s, tmp_path):
+        path = str(tmp_path / "bl.json")
+        s.save_download_blocklist(path, {
+            "1|u": {"album_id": 1, "username": "u", "blocked_at": _ts(hours_ago=800)},
+            "2|u": {"album_id": 2, "username": "u", "blocked_at": _ts(hours_ago=1)},
+        })
+        assert set(s.load_download_blocklist(path, decay_hours=720)) == {"2|u"}
+
+    def test_save_ioerror_swallowed(self, s, monkeypatch):
+        monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+        s.save_download_blocklist("/whatever", {})  # must not raise
+
+    def test_count_blocked_peers(self, s):
+        bl = {
+            "1|a": {"album_id": 1, "username": "a", "blocked_at": "x"},
+            "1|b": {"album_id": 1, "username": "b", "blocked_at": "x"},
+            "2|a": {"album_id": 2, "username": "a", "blocked_at": "x"},
+        }
+        assert s.count_blocked_peers(bl, 1) == 2
+        assert s.count_blocked_peers(bl, 2) == 1
+        assert s.count_blocked_peers(bl, 3) == 0
+
+    def test_count_blocked_peers_survives_save_load(self, s, tmp_path):
+        # album_id stays an int across the JSON round-trip, so the count still matches.
+        path = str(tmp_path / "bl.json")
+        bl = {}
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "b")
+        s.save_download_blocklist(path, bl)
+        loaded = s.load_download_blocklist(path)
+        assert s.count_blocked_peers(loaded, 1) == 2
+
+    # --- per-peer failure threshold -------------------------------------- #
+    def test_failures_increment_on_repeat(self, s):
+        bl = {}
+        s.block_album_user(bl, 1, "u")
+        assert bl["1|u"]["failures"] == 1
+        s.block_album_user(bl, 1, "u")
+        s.block_album_user(bl, 1, "u")
+        assert bl["1|u"]["failures"] == 3
+        assert len(bl) == 1  # same entry, not duplicated
+
+    def test_not_blocked_below_threshold(self, s):
+        bl = {}
+        s.block_album_user(bl, 1, "u", threshold=3)
+        # 1 of 3 failures -> still eligible for retry
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False
+        s.block_album_user(bl, 1, "u", threshold=3)
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False  # 2 of 3
+        s.block_album_user(bl, 1, "u", threshold=3)
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is True   # 3 of 3
+
+    def test_count_blocked_peers_respects_threshold(self, s):
+        bl = {}
+        # peer a reaches 2 failures, peer b only 1
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "a")
+        s.block_album_user(bl, 1, "b")
+        assert s.count_blocked_peers(bl, 1, threshold=2) == 1  # only "a" is blocked
+        assert s.count_blocked_peers(bl, 1, threshold=1) == 2  # both have failed
+
+    def test_legacy_entry_without_failures_count(self, s):
+        # Entries written before per-peer counting have no "failures" key: treated as
+        # a single failure, so they relax under threshold > 1 (fresh chance on upgrade)
+        # but still block under threshold 1.
+        bl = {"1|u": {"album_id": 1, "username": "u", "blocked_at": "x"}}
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=3) is False
+        assert s.is_album_user_blocked(bl, 1, "u", threshold=1) is True
+        assert s.count_blocked_peers(bl, 1, threshold=3) == 0
+        assert s.count_blocked_peers(bl, 1, threshold=1) == 1
+
+
+# --------------------------------------------------------------------------- #
+# atomic writes: an interrupted save must not corrupt the existing file
+# --------------------------------------------------------------------------- #
+class TestAtomicWrite:
+    def test_interrupted_save_preserves_existing_file(self, s, tmp_path, monkeypatch):
+        path = str(tmp_path / "grab.json")
+        # An existing, complete file from a previous run.
+        s.save_grab_list(path, {1: {"title": "Old"}})
+        assert s.load_grab_list(path) == {1: {"title": "Old"}}
+        # Simulate the process dying mid-write: json.dump raises after the temp
+        # file is opened but before os.replace runs.
+        monkeypatch.setattr(json, "dump", MagicMock(side_effect=IOError("crash")))
+        s.save_grab_list(path, {2: {"title": "New"}})  # swallowed, not raised
+        # The original file must be intact (never truncated), and no leftover
+        # temp file should remain in the directory.
+        assert s.load_grab_list(path) == {1: {"title": "Old"}}
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    def test_save_replaces_atomically(self, s, tmp_path):
+        # No temp file should survive a normal successful save either.
+        path = str(tmp_path / "grab.json")
+        s.save_grab_list(path, {1: {"title": "A"}})
+        s.save_grab_list(path, {2: {"title": "B"}})
+        assert s.load_grab_list(path) == {2: {"title": "B"}}
+        assert list(tmp_path.glob("*.tmp")) == []
+
+
+# --------------------------------------------------------------------------- #
+# rejected users
+# --------------------------------------------------------------------------- #
+class TestRejectedUsers:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_rejected_users(str(tmp_path / "none.txt")) == []
+
+    def test_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "ru.txt")
+        s.save_rejected_users(path, ["alice", "bob"])
+        assert s.load_rejected_users(path) == ["alice", "bob"]
+
+    def test_load_skips_blank_lines(self, s, tmp_path):
+        path = tmp_path / "ru.txt"
+        path.write_text("alice\n\n  \nbob\n")
+        assert s.load_rejected_users(str(path)) == ["alice", "bob"]
+
+
+# --------------------------------------------------------------------------- #
+# prune_old_rejections (decay window)
+# --------------------------------------------------------------------------- #
+class TestPruneOldRejections:
+    def test_keeps_recent_drops_old(self, s):
+        stamps = [_ts(hours_ago=1), _ts(hours_ago=200)]
+        kept = s.prune_old_rejections(stamps, decay_hours=168)
+        assert len(kept) == 1
+
+    def test_decay_disabled_keeps_all(self, s):
+        stamps = [_ts(hours_ago=1), _ts(hours_ago=10000)]
+        assert len(s.prune_old_rejections(stamps, decay_hours=0)) == 2
+
+    def test_none_decay_keeps_all(self, s):
+        stamps = [_ts(hours_ago=10000)]
+        assert s.prune_old_rejections(stamps, decay_hours=None) == stamps
+
+    def test_malformed_timestamps_dropped(self, s):
+        stamps = [_ts(hours_ago=1), "not-a-timestamp", 12345]
+        kept = s.prune_old_rejections(stamps, decay_hours=168)
+        assert len(kept) == 1
+
+    def test_empty(self, s):
+        assert s.prune_old_rejections([], decay_hours=168) == []
+
+
+# --------------------------------------------------------------------------- #
+# rejections (persisted across runs, with decay)
+# --------------------------------------------------------------------------- #
+class TestRejections:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_rejections(str(tmp_path / "none.json"), 168) == {}
+
+    def test_roundtrip(self, s, tmp_path):
+        path = str(tmp_path / "rj.json")
+        data = {"alice": [_ts(1), _ts(2)], "bob": [_ts(1)]}
+        s.save_rejections(path, data)
+        assert s.load_rejections(path, 168) == data
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text("not json")
+        assert s.load_rejections(str(path), 168) == {}
+
+    def test_non_dict_payload_returns_empty(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps([1, 2, 3]))
+        assert s.load_rejections(str(path), 168) == {}
+
+    def test_old_entries_pruned_on_load(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({
+            "fresh": [_ts(hours_ago=1)],
+            "stale": [_ts(hours_ago=500), _ts(hours_ago=600)],
+        }))
+        loaded = s.load_rejections(str(path), 168)
+        assert "fresh" in loaded
+        # All of stale's timestamps aged out -> user dropped entirely.
+        assert "stale" not in loaded
+
+    def test_partial_prune_keeps_recent(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": [_ts(hours_ago=1), _ts(hours_ago=500)]}))
+        loaded = s.load_rejections(str(path), 168)
+        assert len(loaded["u"]) == 1
+
+    def test_decay_disabled_keeps_old(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        stamp = _ts(hours_ago=10000)
+        path.write_text(json.dumps({"u": [stamp]}))
+        loaded = s.load_rejections(str(path), 0)
+        assert loaded == {"u": [stamp]}
+
+    def test_malformed_entry_dropped(self, s, tmp_path):
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": "notalist", "v": [_ts(1)]}))
+        loaded = s.load_rejections(str(path), 168)
+        assert "u" not in loaded
+        assert "v" in loaded
+
+    def test_backward_compat_int_count(self, s, tmp_path):
+        # Older count-only format: int is treated as that many recent rejections.
+        path = tmp_path / "rj.json"
+        path.write_text(json.dumps({"u": 2}))
+        loaded = s.load_rejections(str(path), 168)
+        assert len(loaded["u"]) == 2
+
+    def test_save_ioerror_swallowed(self, s, monkeypatch):
+        from unittest.mock import MagicMock
+        monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("no disk")))
+        s.save_rejections("/whatever", {"a": [_ts(1)]})
+
+
+# --------------------------------------------------------------------------- #
+# folder cache (TTL aware)
+# --------------------------------------------------------------------------- #
+class TestFolderCache:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_folder_cache(str(tmp_path / "fc.json")) == {}
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        path.write_text("garbage")
+        assert s.load_folder_cache(str(path)) == {}
+
+    def test_save_injects_cached_at(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        cache = {"user": {"dir": {"files": []}}}
+        s.save_folder_cache(str(path), cache)
+        saved = json.loads(path.read_text())
+        assert "cached_at" in saved["user"]["dir"]
+
+    # --- prune_folder_cache (Phase 4.5) ---
+    def test_prune_drops_expired_keeps_fresh(self, s):
+        now = time.time()
+        cache = {"u": {
+            "old": {"files": [], "cached_at": now - 48 * 3600},
+            "new": {"files": [], "cached_at": now},
+        }}
+        pruned = s.prune_folder_cache(cache, 24)
+        assert "new" in pruned["u"]
+        assert "old" not in pruned["u"]
+
+    def test_prune_drops_user_with_only_expired(self, s):
+        now = time.time()
+        cache = {"u": {"old": {"files": [], "cached_at": now - 48 * 3600}}}
+        assert s.prune_folder_cache(cache, 24) == {}
+
+    def test_prune_drops_undated_entries(self, s):
+        # Bulk maintenance treats an undated entry as stale (matches load-time
+        # behaviour); diverges deliberately from the read-time check which keeps it.
+        cache = {"u": {"undated": {"files": []}}}
+        assert s.prune_folder_cache(cache, 24) == {}
+
+    def test_prune_ttl_zero_keeps_everything(self, s):
+        cache = {"u": {"undated": {"files": []},
+                       "old": {"files": [], "cached_at": time.time() - 99 * 3600}}}
+        assert s.prune_folder_cache(cache, 0) is cache
+
+    def test_load_ttl_zero_keeps_everything(self, s, tmp_path):
+        # ttl_hours <= 0 disables expiry at load too (keep forever).
+        path = tmp_path / "fc.json"
+        old = time.time() - 99 * 3600
+        path.write_text(json.dumps({"u": {"d": {"files": [], "cached_at": old}}}))
+        loaded = s.load_folder_cache(str(path), ttl_hours=0)
+        assert "d" in loaded["u"]
+
+    def test_fresh_entries_survive_load(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        cache = {"user": {"dir": {"files": [{"filename": "a.flac"}]}}}
+        s.save_folder_cache(str(path), cache)
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert "user" in loaded
+        assert loaded["user"]["dir"]["files"] == [{"filename": "a.flac"}]
+
+    def test_resave_preserves_original_cached_at(self, s, tmp_path):
+        # Regression: save_folder_cache used to re-stamp every entry with the
+        # current time on every save. Since the cache is saved at the end of
+        # each run, a regularly-scheduled instance refreshed all timestamps
+        # each run and the TTL never expired anything.
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        cache = {"user": {"dir": {"files": [], "cached_at": old}}}
+        s.save_folder_cache(str(path), cache)
+        saved = json.loads(path.read_text())
+        assert saved["user"]["dir"]["cached_at"] == old
+        # And the stale entry is dropped on the next load.
+        assert s.load_folder_cache(str(path), ttl_hours=24) == {}
+
+    def test_expired_entries_dropped(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        raw = {"user": {"dir": {"files": [], "cached_at": old}}}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert loaded == {}
+
+    def test_partial_expiry_keeps_fresh_folder(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        old = time.time() - (48 * 3600)
+        fresh = time.time()
+        raw = {"user": {
+            "olddir": {"files": [], "cached_at": old},
+            "newdir": {"files": [], "cached_at": fresh},
+        }}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert "newdir" in loaded["user"]
+        assert "olddir" not in loaded["user"]
+
+    def test_cap_evicts_oldest_first(self, s):
+        now = time.time()
+        cache = {
+            "u1": {
+                "oldest": {"files": [], "cached_at": now - 300},
+                "newest": {"files": [], "cached_at": now},
+            },
+            "u2": {"middle": {"files": [], "cached_at": now - 100}},
+        }
+        s.cap_folder_cache(cache, 2)
+        assert "oldest" not in cache.get("u1", {})
+        assert "newest" in cache["u1"]
+        assert "middle" in cache["u2"]
+
+    def test_cap_removes_emptied_user(self, s):
+        now = time.time()
+        cache = {
+            "u1": {"old": {"files": [], "cached_at": now - 300}},
+            "u2": {"new": {"files": [], "cached_at": now}},
+        }
+        s.cap_folder_cache(cache, 1)
+        assert "u1" not in cache
+        assert "new" in cache["u2"]
+
+    def test_cap_zero_is_unlimited(self, s):
+        now = time.time()
+        cache = {"u": {f"d{i}": {"files": [], "cached_at": now} for i in range(10)}}
+        s.cap_folder_cache(cache, 0)
+        assert len(cache["u"]) == 10
+
+    def test_save_applies_cap(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        now = time.time()
+        cache = {"u": {
+            "old": {"files": [], "cached_at": now - 300},
+            "new": {"files": [], "cached_at": now},
+        }}
+        s.save_folder_cache(str(path), cache, max_folders=1)
+        saved = json.loads(path.read_text())
+        assert "old" not in saved.get("u", {})
+        assert "new" in saved["u"]
+
+    def test_load_applies_cap(self, s, tmp_path):
+        path = tmp_path / "fc.json"
+        now = time.time()
+        raw = {"u": {
+            "old": {"files": [], "cached_at": now - 300},
+            "new": {"files": [], "cached_at": now},
+        }}
+        path.write_text(json.dumps(raw))
+        loaded = s.load_folder_cache(str(path), ttl_hours=24, max_folders=1)
+        assert "old" not in loaded.get("u", {})
+        assert "new" in loaded["u"]
+
+    def test_save_cap_keeps_unstamped_entries_as_newest(self, s, tmp_path):
+        # Entries added this run have no cached_at until save stamps them with
+        # "now" — capping must evict previously-persisted older entries first.
+        path = tmp_path / "fc.json"
+        cache = {"u": {
+            "persisted": {"files": [], "cached_at": time.time() - 300},
+            "fresh": {"files": []},
+        }}
+        s.save_folder_cache(str(path), cache, max_folders=1)
+        saved = json.loads(path.read_text())
+        assert "fresh" in saved["u"]
+        assert "persisted" not in saved.get("u", {})
+
+
+# --------------------------------------------------------------------------- #
+# grab list
+# --------------------------------------------------------------------------- #
+class TestGrabList:
+    def test_load_missing_returns_empty(self, s, tmp_path):
+        assert s.load_grab_list(str(tmp_path / "gl.json")) == {}
+
+    def test_roundtrip_coerces_keys_to_int(self, s, tmp_path):
+        path = str(tmp_path / "gl.json")
+        grab = {123: {"title": "T", "artist": "A", "files": []}}
+        s.save_grab_list(path, grab)
+        loaded = s.load_grab_list(path)
+        assert list(loaded.keys()) == [123]
+        assert isinstance(list(loaded.keys())[0], int)
+
+    def test_load_corrupt_returns_empty(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text("nope")
+        assert s.load_grab_list(str(path)) == {}
+
+    def test_load_noninteger_keys_returns_empty(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"notanint": {}}))
+        # int() conversion raises ValueError -> caught -> empty
+        assert s.load_grab_list(str(path)) == {}

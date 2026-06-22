@@ -1,0 +1,713 @@
+"""Tests for slskd interaction helpers."""
+import os
+import threading
+
+import pytest
+import requests
+
+
+# --------------------------------------------------------------------------- #
+# downloads_all_done
+# --------------------------------------------------------------------------- #
+class TestDownloadsAllDone:
+    def _f(self, state, **extra):
+        return {"status": {"state": state, **extra}, "filename": "f"}
+
+    def test_all_completed(self, s):
+        downloads = [self._f("Completed, Succeeded"), self._f("Completed, Succeeded")]
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is True
+        assert errors is None
+
+    def test_one_not_done(self, s):
+        downloads = [self._f("Completed, Succeeded"), self._f("InProgress")]
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is False
+        assert errors is None
+
+    def test_errors_collected(self, s):
+        downloads = [self._f("Completed, Succeeded"), self._f("Completed, Errored")]
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is False
+        assert errors is not None and len(errors) == 1
+
+    @pytest.mark.parametrize("bad", [
+        "Completed, Cancelled", "Completed, TimedOut",
+        "Completed, Errored", "Completed, Rejected", "Completed, Aborted",
+    ])
+    def test_each_error_state_flagged(self, s, bad):
+        all_done, errors = s.downloads_all_done([self._f(bad)])
+        assert errors is not None and len(errors) == 1
+
+    def test_queued_remotely_not_done_not_error(self, s):
+        downloads = [self._f("Queued, Remotely"), self._f("Queued, Remotely")]
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is False
+        assert errors is None
+
+    def test_none_status_skipped(self, s):
+        downloads = [{"status": None, "filename": "f"}]
+        all_done, errors = s.downloads_all_done(downloads)
+        # None status doesn't flip all_done off in the loop body
+        assert all_done is True
+
+
+# --------------------------------------------------------------------------- #
+# slskd_download_status
+# --------------------------------------------------------------------------- #
+class TestSlskdDownloadStatus:
+    def test_populates_status(self, s, mock_slskd):
+        mock_slskd.transfers.get_download.return_value = {"state": "InProgress"}
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is True
+        assert downloads[0]["status"] == {"state": "InProgress"}
+
+    def test_error_sets_status_none_and_returns_false(self, s, mock_slskd):
+        mock_slskd.transfers.get_download.side_effect = Exception("boom")
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        # A generic (non-404) error is transient: it must NOT be flagged missing.
+        assert "status_missing" not in downloads[0]
+
+    def _http_404(self):
+        resp = requests.models.Response()
+        resp.status_code = 404
+        return requests.exceptions.HTTPError(response=resp)
+
+    def test_404_flags_status_missing(self, s, mock_slskd):
+        # A vanished transfer (slskd 404) is flagged so the monitor can fail the
+        # album for re-search instead of skipping it forever.
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert downloads[0]["status_missing"] is True
+
+    def test_404_via_jsondecodeerror_flags_status_missing(self, s, mock_slskd):
+        # Production path: slskd_api's get_download calls response.json() without
+        # raise_for_status(), so a real 404 with an empty body surfaces as a
+        # requests.JSONDecodeError whose .response is None — the status code is
+        # lost on the exception. Detection must fall back to probing the endpoint
+        # for the real HTTP status, otherwise the vanished-transfer feature never
+        # triggers in production and the album is carried forever.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        probe_resp = requests.models.Response()
+        probe_resp.status_code = 404
+        mock_slskd.transfers.session.get.return_value = probe_resp
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert downloads[0]["status_missing"] is True
+
+    def test_jsondecodeerror_non_404_probe_is_transient(self, s, mock_slskd):
+        # If the probe comes back non-404 (e.g. slskd returned a 5xx or a transient
+        # blip), the read is transient and must NOT be flagged missing.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        probe_resp = requests.models.Response()
+        probe_resp.status_code = 503
+        mock_slskd.transfers.session.get.return_value = probe_resp
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert "status_missing" not in downloads[0]
+
+    def test_failed_probe_treated_as_transient(self, s, mock_slskd):
+        # If the existence probe itself raises (slskd unreachable), we cannot prove
+        # the transfer is gone, so treat it as transient rather than failing the album.
+        mock_slskd.transfers.get_download.side_effect = \
+            requests.exceptions.JSONDecodeError("Expecting value", "", 0)
+        mock_slskd.transfers.session.get.side_effect = ConnectionError("down")
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is False
+        assert "status_missing" not in downloads[0]
+
+    def test_404_on_completed_file_preserves_success(self, s, mock_slskd):
+        # slskd cleaning up a finished transfer must NOT be treated as vanished:
+        # the file is on disk, so its success is preserved and the album can still
+        # be considered complete.
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        prev = {"state": "Completed, Succeeded", "bytesTransferred": 10}
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status": prev}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is True
+        assert downloads[0]["status"] == prev
+        assert "status_missing" not in downloads[0]
+
+    def test_recovered_read_clears_missing_flag(self, s, mock_slskd):
+        # A transfer that reappears clears the stale missing flag.
+        mock_slskd.transfers.get_download.return_value = {"state": "InProgress"}
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status_missing": True}]
+        ok = s.slskd_download_status(downloads)
+        assert ok is True
+        assert "status_missing" not in downloads[0]
+
+
+# --------------------------------------------------------------------------- #
+# cancel_and_delete
+# --------------------------------------------------------------------------- #
+class TestCancelAndDelete:
+    def test_cancels_and_removes_file_and_empty_dir(self, s, mock_slskd, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        album_dir = tmp_path / "AlbumFolder"
+        album_dir.mkdir()
+        f = album_dir / "song.flac"
+        f.write_text("data")
+        files = [{
+            "username": "u", "id": "1",
+            "filename": "remote\\path\\song.flac",
+            "file_dir": "remote\\path\\AlbumFolder",
+        }]
+        s.cancel_and_delete(files)
+        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="1")
+        assert not f.exists()
+        # Empty source dir removed.
+        assert not album_dir.exists()
+
+    def test_keeps_nonempty_dir(self, s, mock_slskd, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        album_dir = tmp_path / "AlbumFolder"
+        album_dir.mkdir()
+        (album_dir / "song.flac").write_text("data")
+        (album_dir / "other.flac").write_text("keep")  # co-located album file
+        files = [{
+            "username": "u", "id": "1",
+            "filename": "remote\\AlbumFolder\\song.flac",
+            "file_dir": "remote\\AlbumFolder",
+        }]
+        s.cancel_and_delete(files)
+        assert album_dir.exists()
+        assert (album_dir / "other.flac").exists()
+
+    def test_cancel_failure_is_swallowed(self, s, mock_slskd, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        mock_slskd.transfers.cancel_download.side_effect = Exception("net")
+        files = [{
+            "username": "u", "id": "1",
+            "filename": "remote\\AlbumFolder\\song.flac",
+            "file_dir": "remote\\AlbumFolder",
+        }]
+        # Should not raise even though cancel fails and file doesn't exist.
+        s.cancel_and_delete(files)
+
+
+# --------------------------------------------------------------------------- #
+# check_for_match
+# --------------------------------------------------------------------------- #
+class TestCheckForMatch:
+    def test_broken_user_short_circuits(self, s, mock_slskd):
+        s.broken_user = ["baduser"]
+        found, directory, file_dir = s.check_for_match(
+            [{"title": "t"}], "flac", ["dir"], "baduser", "Album"
+        )
+        assert found is False
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_successful_match_caches_directory(self, s, mock_slskd):
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        s.slskd_version_supported = True
+        directory_payload = {"files": [
+            {"filename": "Track One.flac"},
+            {"filename": "Track Two.flac"},
+        ]}
+        mock_slskd.users.directory.return_value = [directory_payload]
+        tracks = [{"title": "Track One"}, {"title": "Track Two"}]
+        found, directory, file_dir = s.check_for_match(
+            tracks, "flac", ["remote\\dir"], "gooduser", "Album"
+        )
+        assert found is True
+        assert file_dir == "remote\\dir"
+        # Cached for the user/dir.
+        assert "gooduser" in s.folder_cache
+
+    def test_fetched_directory_is_slimmed_before_caching(self, s, mock_slskd):
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        s.slskd_version_supported = True
+        directory_payload = {
+            "name": "remote\\dir",
+            "fileCount": 1,
+            "files": [{
+                "filename": "Track One.flac",
+                "size": 999,
+                "code": 1,
+                "extension": ".flac",
+                "isLocked": False,
+            }],
+        }
+        mock_slskd.users.directory.return_value = [directory_payload]
+        found, directory, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["remote\\dir"], "gooduser", "Album"
+        )
+        assert found is True
+        cached = s.folder_cache["gooduser"]["remote\\dir"]
+        # Phase 4.5 stamps cached_at on the in-memory entry alongside the slim fields.
+        assert set(cached.keys()) == {"name", "files", "cached_at"}
+        assert cached["files"] == [{"filename": "Track One.flac", "size": 999}]
+        # The directory handed back for matching/enqueue is the slimmed one.
+        assert directory is cached
+
+    def test_uses_cache_when_present(self, s, mock_slskd):
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        cached = {"files": [{"filename": "Track One.flac"}]}
+        s.folder_cache = {"u": {"d": cached}}
+        found, directory, file_dir = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is True
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_http_error_skips_folder(self, s, mock_slskd):
+        resp = requests.Response()
+        resp.status_code = 500
+        err = requests.exceptions.HTTPError(response=resp)
+        mock_slskd.users.directory.side_effect = err
+        found, _, _ = s.check_for_match(
+            [{"title": "t"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is False
+        # HTTP error does NOT mark the user broken.
+        assert "u" not in s.broken_user
+
+    def test_http_error_negative_cached_no_refetch(self, s, mock_slskd):
+        # A 500 must be remembered so the same (user, folder) isn't re-fetched
+        # by a later album, which previously spun the folder endlessly.
+        resp = requests.Response()
+        resp.status_code = 500
+        err = requests.exceptions.HTTPError(response=resp)
+        mock_slskd.users.directory.side_effect = err
+        first, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert first is False
+        assert ("u", "d") in s.failed_folders
+        assert mock_slskd.users.directory.call_count == 1
+        # Second pass over the same folder must skip the network entirely.
+        second, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert second is False
+        assert mock_slskd.users.directory.call_count == 1
+
+    def test_concurrent_match_fetches_folder_once(self, s, mock_slskd):
+        # When multiple workers match the same peer/folder at once they must
+        # coalesce onto a single network fetch instead of each issuing their own
+        # (the cause of the "3 hits per folder" duplicate fetching).
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        s.slskd_version_supported = True
+        payload = {"files": [{"filename": "Track One.flac"}]}
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_directory(username, directory):
+            # Hold the fetch open so every thread is guaranteed to be waiting on
+            # the same in-flight fetch before it completes.
+            started.set()
+            release.wait(5)
+            return [payload]
+
+        mock_slskd.users.directory.side_effect = slow_directory
+
+        results = []
+
+        def worker():
+            results.append(
+                s.check_for_match([{"title": "Track One"}], "flac", ["d"], "u", "Album")
+            )
+
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        started.wait(5)
+        release.set()
+        for t in threads:
+            t.join(5)
+
+        assert all(found for found, _, _ in results)
+        # The folder was fetched exactly once despite three concurrent matchers.
+        assert mock_slskd.users.directory.call_count == 1
+
+    def test_generic_error_marks_user_broken(self, s, mock_slskd):
+        # broken_user_threshold defaults to 1 in tests, so a single generic fetch
+        # failure sidelines the peer (the pre-resilience behaviour).
+        mock_slskd.users.directory.side_effect = Exception("boom")
+        found, _, _ = s.check_for_match(
+            [{"title": "t"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is False
+        assert "u" in s.broken_user
+
+    def test_transient_error_retried_then_succeeds(self, s, mock_slskd):
+        # A transient fetch error is retried up to folder_fetch_retries times; a
+        # later attempt that succeeds yields a normal match and does not sideline
+        # the peer.
+        s.folder_fetch_retries = 2
+        s.broken_user_threshold = 1
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.side_effect = [
+            Exception("boom"),
+            Exception("boom again"),
+            [{"files": [{"filename": "Track One.flac"}]}],
+        ]
+        found, _, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is True
+        assert mock_slskd.users.directory.call_count == 3
+        assert "u" not in s.broken_user
+        assert ("u", "d") not in s.failed_folders
+
+    def test_single_folder_failure_below_threshold_skips_only_folder(self, s, mock_slskd):
+        # With a threshold above 1, one failed folder must NOT sideline the whole
+        # peer — only that folder is negative-cached so the peer's other folders
+        # still get a chance.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        mock_slskd.users.directory.side_effect = Exception("boom")
+        found, _, _ = s.check_for_match([{"title": "t"}], "flac", ["d"], "u", "Album")
+        assert found is False
+        assert "u" not in s.broken_user
+        assert ("u", "d") in s.failed_folders
+        assert s.user_fetch_failures.get("u") == 1
+
+    def test_peer_sidelined_after_threshold_folders(self, s, mock_slskd):
+        # Once a peer has failed broken_user_threshold distinct folders it is
+        # sidelined for the rest of the run.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        mock_slskd.users.directory.side_effect = Exception("boom")
+        s.check_for_match([{"title": "t"}], "flac", ["d1"], "u", "Album")
+        assert "u" not in s.broken_user
+        s.check_for_match([{"title": "t"}], "flac", ["d2"], "u", "Album")
+        assert "u" in s.broken_user
+
+    def test_success_resets_failure_tally(self, s, mock_slskd):
+        # A successful fetch clears the peer's accumulated failure count so old
+        # transient blips don't eventually sideline a healthy peer.
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 3
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.side_effect = [
+            Exception("boom"),
+            [{"files": [{"filename": "Track One.flac"}]}],
+        ]
+        s.check_for_match([{"title": "t"}], "flac", ["d1"], "u", "Album")
+        assert s.user_fetch_failures.get("u") == 1
+        found, _, _ = s.check_for_match([{"title": "Track One"}], "flac", ["d2"], "u", "Album")
+        assert found is True
+        assert "u" not in s.user_fetch_failures
+
+    def test_count_mismatch_no_match(self, s, mock_slskd):
+        s.allowed_filetypes = ["flac"]
+        # Directory has 1 track but we want 2 -> count mismatch -> no match
+        mock_slskd.users.directory.return_value = [{"files": [{"filename": "a.flac"}]}]
+        found, _, _ = s.check_for_match(
+            [{"title": "a"}, {"title": "b"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is False
+
+    def test_old_slskd_version_no_index(self, s, mock_slskd):
+        # When version unsupported, directory() result is used directly (no [0]).
+        s.slskd_version_supported = False
+        s.minimum_match_ratio = 0.5
+        s.allowed_filetypes = ["flac"]
+        mock_slskd.users.directory.return_value = {"files": [{"filename": "Track One.flac"}]}
+        found, _, _ = s.check_for_match(
+            [{"title": "Track One"}], "flac", ["d"], "u", "Album"
+        )
+        assert found is True
+
+
+# --------------------------------------------------------------------------- #
+# Folder-cache TTL on read (Phase 4.5)
+# --------------------------------------------------------------------------- #
+class TestFolderCacheTTL:
+    def _payload(self):
+        return {"name": "d", "files": [{"filename": "Track One.flac"}]}
+
+    def test_fetch_stamps_cached_at(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        monkeypatch.setattr(s.time, "time", lambda: 1000.0)
+        mock_slskd.users.directory.return_value = [self._payload()]
+        status, directory = s._fetch_directory("u", "d")
+        assert status == "ok"
+        assert directory["cached_at"] == 1000.0
+        assert s.folder_cache["u"]["d"]["cached_at"] == 1000.0
+
+    def test_cache_entry_expired_helper(self, s, monkeypatch):
+        s.folder_cache_ttl_hours = 24
+        monkeypatch.setattr(s.time, "time", lambda: 1_000_000.0)
+        assert s._cache_entry_expired({"cached_at": 1_000_000.0 - 25 * 3600}) is True
+        assert s._cache_entry_expired({"cached_at": 1_000_000.0 - 1 * 3600}) is False
+        # Undated entries are kept (not expired) by the read-time check.
+        assert s._cache_entry_expired({"files": []}) is False
+        # ttl <= 0 disables expiry.
+        s.folder_cache_ttl_hours = 0
+        assert s._cache_entry_expired({"cached_at": 0}) is False
+
+    def test_fresh_cache_hit_served_without_fetch(self, s, mock_slskd):
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": __import__("time").time()}}}
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_expired_cache_hit_refetched(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        s.folder_cache_ttl_hours = 24
+        now = 2_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        # Stale entry older than 24h.
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 25 * 3600}}}
+        mock_slskd.users.directory.return_value = [self._payload()]
+        status, directory = s.get_or_fetch_directory("u", "d")
+        # Re-fetched (status "ok", not "cached") and re-stamped fresh.
+        assert status == "ok"
+        assert mock_slskd.users.directory.call_count == 1
+        assert s.folder_cache["u"]["d"]["cached_at"] == now
+
+    def test_expired_only_folder_removes_empty_user(self, s, mock_slskd, monkeypatch):
+        s.slskd_version_supported = True
+        s.folder_cache_ttl_hours = 24
+        now = 3_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 99 * 3600}}}
+        mock_slskd.users.directory.return_value = [self._payload()]
+        s.get_or_fetch_directory("u", "d")
+        # The user dict wasn't left dangling empty between drop and re-fetch insert.
+        assert s.folder_cache["u"]["d"]["cached_at"] == now
+
+    def test_ttl_zero_keeps_stale_cache_hit(self, s, mock_slskd, monkeypatch):
+        s.folder_cache_ttl_hours = 0
+        now = 4_000_000.0
+        monkeypatch.setattr(s.time, "time", lambda: now)
+        s.folder_cache = {"u": {"d": {"name": "d", "files": [], "cached_at": now - 9999 * 3600}}}
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_undated_cache_hit_kept(self, s, mock_slskd):
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache = {"u": {"d": {"name": "d", "files": []}}}  # no cached_at
+        status, directory = s.get_or_fetch_directory("u", "d")
+        assert status == "cached"
+        mock_slskd.users.directory.assert_not_called()
+
+
+# --------------------------------------------------------------------------- #
+# slskd_do_enqueue
+# --------------------------------------------------------------------------- #
+class TestSlskdDoEnqueue:
+    def test_successful_enqueue_tracks_requested_files(self, s, mock_slskd):
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = {
+            "directories": [{
+                "directory": "remote\\dir",
+                "files": [
+                    {"filename": "remote\\dir\\song.flac", "id": "id1", "size": 100},
+                ],
+            }]
+        }
+        files = [{"filename": "remote\\dir\\song.flac", "size": 100}]
+        result = s.slskd_do_enqueue("u", files, "remote\\dir")
+        assert result is not None
+        assert result[0]["id"] == "id1"
+        assert result[0]["username"] == "u"
+
+    def test_enqueue_returns_none_on_failure(self, s, mock_slskd):
+        mock_slskd.transfers.enqueue.return_value = False
+        result = s.slskd_do_enqueue("u", [{"filename": "f", "size": 1}], "dir")
+        assert result is None
+
+    def test_enqueue_exception_returns_none(self, s, mock_slskd):
+        mock_slskd.transfers.enqueue.side_effect = Exception("boom")
+        result = s.slskd_do_enqueue("u", [{"filename": "f", "size": 1}], "dir")
+        assert result is None
+
+    def test_cancels_unrequested_files(self, s, mock_slskd):
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = {
+            "directories": [{
+                "directory": "dir",
+                "files": [
+                    {"filename": "dir\\song.flac", "id": "wanted", "size": 100},
+                    {"filename": "dir\\cover.jpg", "id": "unwanted", "size": 5},
+                ],
+            }]
+        }
+        files = [{"filename": "dir\\song.flac", "size": 100}]
+        result = s.slskd_do_enqueue("u", files, "dir")
+        assert len(result) == 1
+        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="unwanted")
+
+    def test_timeout_when_files_never_appear(self, s, mock_slskd, monkeypatch):
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = {"directories": []}
+        # Make time advance past the deadline quickly.
+        times = iter([1000, 1000, 2000, 2000, 3000, 3000])
+        monkeypatch.setattr(s.time, "time", lambda: next(times, 9999))
+        result = s.slskd_do_enqueue("u", [{"filename": "dir\\f.flac", "size": 1}], "dir")
+        assert result is None
+
+
+# --------------------------------------------------------------------------- #
+# reconcile_in_flight — Phase 2 slskd-reconciled resume
+# --------------------------------------------------------------------------- #
+class TestReconcileInFlight:
+    def _live(self, *files):
+        """Build a get_all_downloads() payload from (username, file_id) pairs."""
+        by_user = {}
+        for username, file_id in files:
+            by_user.setdefault(username, []).append({"id": file_id, "state": "InProgress"})
+        return [
+            {"username": username, "directories": [{"directory": "d", "files": fs}]}
+            for username, fs in by_user.items()
+        ]
+
+    def _album(self, file_specs, **extra):
+        # file_specs: list of (username, id, status_state-or-None)
+        files = []
+        for username, file_id, state in file_specs:
+            f = {"username": username, "id": file_id, "file_dir": "d",
+                 "filename": f"d\\{file_id}.flac"}
+            if state is not None:
+                f["status"] = {"state": state}
+            files.append(f)
+        return {"files": files, "title": "T", "artist": "A", **extra}
+
+    def test_empty_returns_empty_without_query(self, s, mock_slskd):
+        assert s.reconcile_in_flight({}) == {}
+        mock_slskd.transfers.get_all_downloads.assert_not_called()
+
+    def test_album_with_all_files_present_is_kept(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"), ("u", "b"))
+        loaded = {1: self._album([("u", "a", "InProgress"), ("u", "b", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_album_with_missing_unfinished_file_dropped_and_survivors_cancelled(self, s, mock_slskd, monkeypatch):
+        # File "a" still in slskd, file "b" gone and not finished -> album dropped,
+        # and the surviving file "a" is cancelled so it doesn't linger.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([("u", "a", "InProgress"), ("u", "b", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert len(cancelled) == 1
+        assert [f["id"] for f in cancelled[0]] == ["a"]  # only the survivor
+
+    def test_completed_succeeded_file_absent_does_not_drop(self, s, mock_slskd):
+        # File "a" still present; file "b" gone but already a success (on disk) ->
+        # not counted as a vanished-unfinished file, so the album is kept.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        loaded = {1: self._album([
+            ("u", "a", "InProgress"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_album_with_no_present_files_dropped(self, s, mock_slskd, monkeypatch):
+        # Nothing of the album remains in slskd -> dropped, nothing to cancel.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([("u", "a", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert cancelled == []  # no survivors to cancel
+
+    def test_query_failure_trusts_loaded_unchanged(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.side_effect = Exception("slskd down")
+        loaded = {1: self._album([("u", "a", "InProgress")])}
+        result = s.reconcile_in_flight(loaded)
+        # Conservative: never lose in-flight state over a transient query failure.
+        assert result == loaded
+
+    def test_mixed_albums_kept_and_dropped(self, s, mock_slskd, monkeypatch):
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"), ("u", "b"))
+        loaded = {
+            1: self._album([("u", "a", "InProgress")]),          # present -> kept
+            2: self._album([("u", "gone", "InProgress")]),       # missing -> dropped
+            3: self._album([("u", "b", "InProgress")]),          # present -> kept
+        }
+        result = s.reconcile_in_flight(loaded)
+        assert set(result.keys()) == {1, 3}
+
+    def test_all_files_succeeded_but_cleaned_up_is_kept_for_import(self, s, mock_slskd, monkeypatch):
+        # Every file finished before the crash and slskd has since cleaned up the
+        # transfers, so NONE are present in slskd — but they are on disk. The album
+        # must be KEPT so the monitor sees the preserved success and imports it,
+        # rather than being dropped and needlessly re-downloaded.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: self._album([
+            ("u", "a", "Completed, Succeeded"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+        assert cancelled == []  # kept albums are never cancelled
+
+    def test_album_with_no_files_is_dropped(self, s, mock_slskd, monkeypatch):
+        # A degenerate journal entry with an empty files list can never complete or
+        # be monitored; drop it (it stays wanted). Nothing to cancel.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        loaded = {1: {"files": [], "title": "T", "artist": "A"}}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 not in result
+        assert cancelled == []
+
+    def test_present_and_absent_succeeded_mix_is_kept(self, s, mock_slskd):
+        # One file still downloading in slskd, one already finished and cleaned up.
+        # Nothing unfinished vanished -> keep.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        loaded = {1: self._album([
+            ("u", "a", "InProgress"),
+            ("u", "b", "Completed, Succeeded"),
+        ])}
+        result = s.reconcile_in_flight(loaded)
+        assert 1 in result
+
+    def test_int_keys_and_extra_window_fields_preserved(self, s, mock_slskd):
+        # Resume output must stay keyed by int album ids and preserve the Phase 1
+        # windowed extras (reserved_users, album, admit_retries) untouched, since
+        # run_grab_cycle re-seeds the window and re-monitors from this dict.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("u", "a"))
+        entry = self._album(
+            [("u", "a", "InProgress")],
+            reserved_users=["u"],
+            album={"id": 7, "title": "T"},
+            admit_retries=2,
+        )
+        result = s.reconcile_in_flight({7: entry})
+        assert list(result.keys()) == [7]
+        assert all(isinstance(k, int) for k in result)
+        assert result[7] is entry  # same object, extras intact
+
+    def test_importing_album_kept_even_when_transfers_gone(self, s, mock_slskd, monkeypatch):
+        # Phase 4.8: an album whose import was interrupted (marked "importing") has
+        # completed transfers that may already be gone from slskd. It must survive
+        # reconcile so recover_pending_imports can re-drive it — not be dropped as
+        # "vanished" — and nothing must be cancelled.
+        mock_slskd.transfers.get_all_downloads.return_value = self._live(("other", "z"))
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        entry = self._album([("u", "a", "Completed, Succeeded")], import_state="importing")
+        result = s.reconcile_in_flight({1: entry})
+        assert 1 in result          # kept despite its transfer being absent
+        assert cancelled == []       # nothing cancelled

@@ -1,0 +1,238 @@
+"""Tests for filename sanitization, resource-fork detection and download/blacklist filtering."""
+import pytest
+
+
+# --------------------------------------------------------------------------- #
+# sanitize_folder_name
+# --------------------------------------------------------------------------- #
+class TestSanitizeFolderName:
+    @pytest.mark.parametrize("raw,expected", [
+        ("Artist - Album", "Artist - Album"),
+        ('Album: The "Best"', "Album The Best"),
+        ("A/B\\C", "ABC"),
+        ("name<>:?*|", "name"),
+        ("  padded  ", "padded"),
+    ])
+    def test_sanitize(self, s, raw, expected):
+        assert s.sanitize_folder_name(raw) == expected
+
+
+# --------------------------------------------------------------------------- #
+# is_resource_fork
+# --------------------------------------------------------------------------- #
+class TestIsResourceFork:
+    @pytest.mark.parametrize("name", [
+        "path\\._hidden.flac",
+        "path\\@eaDir",
+        "path\\@SynoResource",
+        "._song.flac",
+    ])
+    def test_detects_forks(self, s, name):
+        assert s.is_resource_fork(name) is True
+
+    @pytest.mark.parametrize("name", [
+        "path\\song.flac",
+        "normal.mp3",
+        "album\\01 - track.flac",
+    ])
+    def test_allows_normal_files(self, s, name):
+        assert s.is_resource_fork(name) is False
+
+
+# --------------------------------------------------------------------------- #
+# download_filter
+# --------------------------------------------------------------------------- #
+class TestDownloadFilter:
+    def test_strips_resource_forks_even_when_filtering_off(self, s):
+        s.download_filtering = False
+        directory = {"files": [
+            {"filename": "song.flac"},
+            {"filename": "._song.flac"},
+        ]}
+        result = s.download_filter("flac", directory)
+        names = [f["filename"] for f in result["files"]]
+        assert "._song.flac" not in names
+        assert "song.flac" in names
+
+    def test_filtering_off_keeps_other_files(self, s):
+        s.download_filtering = False
+        directory = {"files": [{"filename": "song.flac"}, {"filename": "cover.jpg"}]}
+        result = s.download_filter("flac", directory)
+        assert len(result["files"]) == 2
+
+    def test_filtering_on_removes_non_audio(self, s):
+        s.download_filtering = True
+        s.use_extension_whitelist = False
+        directory = {"files": [
+            {"filename": "song.flac"},
+            {"filename": "cover.jpg"},
+            {"filename": "playlist.m3u"},
+        ]}
+        result = s.download_filter("flac", directory)
+        names = [f["filename"] for f in result["files"]]
+        assert names == ["song.flac"]
+
+    def test_filtering_on_with_whitelist_keeps_extra_extensions(self, s):
+        s.download_filtering = True
+        s.use_extension_whitelist = True
+        s.extensions_whitelist = ["txt", "jpg"]
+        directory = {"files": [
+            {"filename": "song.flac"},
+            {"filename": "cover.jpg"},
+            {"filename": "notes.txt"},
+            {"filename": "playlist.m3u"},
+        ]}
+        result = s.download_filter("flac", directory)
+        names = sorted(f["filename"] for f in result["files"])
+        assert names == ["cover.jpg", "notes.txt", "song.flac"]
+
+    def test_filetype_attribute_token_split(self, s):
+        s.download_filtering = True
+        directory = {"files": [{"filename": "song.flac"}, {"filename": "x.mp3"}]}
+        result = s.download_filter("flac 24/192", directory)
+        assert [f["filename"] for f in result["files"]] == ["song.flac"]
+
+    def test_case_insensitive_extension(self, s):
+        s.download_filtering = True
+        directory = {"files": [{"filename": "song.FLAC"}]}
+        result = s.download_filter("flac", directory)
+        assert len(result["files"]) == 1
+
+    def test_no_unwanted_returns_directory_unchanged(self, s):
+        s.download_filtering = True
+        directory = {"files": [{"filename": "a.flac"}, {"filename": "b.flac"}]}
+        result = s.download_filter("flac", directory)
+        assert len(result["files"]) == 2
+
+    def test_input_directory_not_mutated(self, s):
+        # The input may be the folder_cache's own directory object; filtering
+        # must return a copy rather than mutate it.
+        s.download_filtering = True
+        s.use_extension_whitelist = False
+        directory = {"files": [{"filename": "song.flac"}, {"filename": "cover.jpg"}]}
+        original_files = list(directory["files"])
+        result = s.download_filter("flac", directory)
+        assert directory["files"] == original_files
+        assert [f["filename"] for f in result["files"]] == ["song.flac"]
+
+
+# --------------------------------------------------------------------------- #
+# slim_directory
+# --------------------------------------------------------------------------- #
+class TestSlimDirectory:
+    def test_drops_unused_fields(self, s):
+        directory = {
+            "name": "remote\\dir",
+            "fileCount": 2,
+            "locked": False,
+            "files": [{
+                "filename": "song.flac",
+                "size": 1234,
+                "bitRate": 1411,
+                "sampleRate": 44100,
+                "bitDepth": 16,
+                "code": 1,
+                "extension": ".flac",
+                "isLocked": False,
+                "length": 240,
+            }],
+        }
+        slimmed = s.slim_directory(directory)
+        assert set(slimmed.keys()) == {"name", "files"}
+        assert slimmed["files"] == [{
+            "filename": "song.flac",
+            "size": 1234,
+            "bitRate": 1411,
+            "sampleRate": 44100,
+            "bitDepth": 16,
+        }]
+
+    def test_missing_optional_fields_skipped(self, s):
+        directory = {"files": [{"filename": "a.flac", "size": 1}]}
+        slimmed = s.slim_directory(directory)
+        assert slimmed["name"] == ""
+        assert slimmed["files"] == [{"filename": "a.flac", "size": 1}]
+
+    def test_input_not_mutated(self, s):
+        directory = {"name": "d", "files": [{"filename": "a.flac", "junk": 1}]}
+        s.slim_directory(directory)
+        assert directory["files"][0]["junk"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# is_blacklisted
+# --------------------------------------------------------------------------- #
+class TestIsBlacklisted:
+    def test_match(self, s):
+        s.title_blacklist = ["live", "remix"]
+        assert s.is_blacklisted("Greatest Hits Live") is True
+
+    def test_case_insensitive(self, s):
+        s.title_blacklist = ["live"]
+        assert s.is_blacklisted("GREATEST LIVE SET") is True
+
+    def test_no_match(self, s):
+        s.title_blacklist = ["live"]
+        assert s.is_blacklisted("Studio Album") is False
+
+    def test_empty_blacklist(self, s):
+        s.title_blacklist = []
+        assert s.is_blacklisted("Anything") is False
+
+
+# --------------------------------------------------------------------------- #
+# filter_list
+# --------------------------------------------------------------------------- #
+class TestFilterList:
+    def _album(self, aid, title="Title", artist="Artist"):
+        return {"id": aid, "title": title, "artistName": artist}
+
+    def test_returns_all_when_nothing_filtered(self, s):
+        s.enable_search_denylist = False
+        s.title_blacklist = []
+        albums = [self._album(1), self._album(2)]
+        result = s.filter_list(albums)
+        assert len(result) == 2
+
+    def test_removes_blacklisted_titles(self, s):
+        s.enable_search_denylist = False
+        s.title_blacklist = ["live"]
+        albums = [self._album(1, "Studio"), self._album(2, "Live At Wembley")]
+        result = s.filter_list(albums)
+        assert [a["id"] for a in result] == [1]
+
+    def test_returns_none_when_all_filtered(self, s):
+        s.enable_search_denylist = False
+        s.title_blacklist = ["live"]
+        albums = [self._album(1, "Live One"), self._album(2, "Live Two")]
+        assert s.filter_list(albums) is None
+
+    def test_denylist_skips_exhausted_albums(self, s, tmp_path):
+        s.enable_search_denylist = True
+        s.max_search_failures = 3
+        # Album 1 has hit max failures -> denylisted; album 2 hasn't.
+        denylist = {"1": {"failures": 3, "last_attempt": "x", "album_id": 1}}
+        s.save_search_denylist(s.denylist_file_path, denylist)
+        albums = [self._album(1), self._album(2)]
+        result = s.filter_list(albums)
+        assert [a["id"] for a in result] == [2]
+
+    def test_decayed_denylist_entry_is_searched_again(self, s):
+        from datetime import datetime, timedelta
+        s.enable_search_denylist = True
+        s.max_search_failures = 3
+        s.denylist_decay_hours = 720
+        stale = (datetime.now() - timedelta(hours=800)).strftime("%Y-%m-%dT%H:%M:%S")
+        # Exhausted but last attempted well outside the decay window -> eligible.
+        s.save_search_denylist(s.denylist_file_path,
+                               {"1": {"failures": 3, "last_attempt": stale, "album_id": 1}})
+        result = s.filter_list([self._album(1)])
+        assert [a["id"] for a in result] == [1]
+
+    def test_does_not_mutate_input(self, s):
+        s.enable_search_denylist = False
+        s.title_blacklist = []
+        albums = [self._album(1)]
+        s.filter_list(albums)
+        # filter_list deep-copies; original list intact
+        assert albums == [self._album(1)]
