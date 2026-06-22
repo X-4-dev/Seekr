@@ -1,0 +1,172 @@
+{# Soularr statistics sections — swap target for the page-load probe and its
+   60s auto-poll. Renders nothing when the downloader isn't configured (the
+   status panel already covers that state), and a single error section when
+   stats can't be fetched or auth is missing. #}
+<div id="downloader-stats" hx-get="/ui/partials/downloader-stats"
+     hx-trigger="every 60s" hx-swap="outerHTML">
+{% if not stats.configured %}
+  {# Downloader not configured — status panel already says so, stay silent. #}
+{% elif not stats.reachable %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Statistics</h2></header>
+    <p class="muted">Can't fetch stats: {{ stats.error }}</p>
+  </section>
+{% elif stats.auth_error %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Statistics</h2></header>
+    <p class="muted">{{ stats.error }} to view stats and log stream.</p>
+  </section>
+{% elif not stats.ok %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Statistics</h2></header>
+    <p class="muted">{{ stats.error or 'Stats unavailable.' }}</p>
+  </section>
+{% elif not stats.exists %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Statistics</h2></header>
+    <p class="muted">No statistics recorded yet — stats are written after the
+      first completed run. Confirm <code>enable_stats = true</code> is set
+      in Soularr's config.</p>
+  </section>
+{% else %}
+  {# ── Overview totals ── #}
+  {% set t = stats.totals %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head">
+      <h2>Overview</h2>
+    </header>
+    <ul class="results dl-stats dl-stats--overview">
+      <li class="result"><span class="rname">Runs</span><strong>{{ t.runs }}</strong></li>
+      <li class="result"><span class="rname">Imported</span><strong>{{ t.imported }}</strong></li>
+      <li class="result"><span class="rname">Failed albums</span><strong>{{ t.failed }}</strong></li>
+      <li class="result"><span class="rname">Downloaded</span><strong>{{ human_bytes(t.bytes_downloaded) }}</strong></li>
+    </ul>
+  </section>
+
+  {# ── Recent runs ── #}
+  {% if stats.runs %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Recent runs</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Started</th>
+          <th>Duration</th>
+          <th>Wanted</th>
+          <th>Searched</th>
+          <th>Imported</th>
+          <th>Failed</th>
+          <th>Data</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in stats.runs[:10] %}
+        {% set total_fail = r.failed_search_count + r.no_match_count + r.failed_download_count %}
+        <tr>
+          <td class="muted">{{ r.started_at[:16]|replace("T", " ") }}</td>
+          <td class="muted">
+            {% if r.duration_seconds is not none %}
+              {{ "%dm %02ds"|format((r.duration_seconds // 60)|int, (r.duration_seconds % 60)|int) }}
+            {% else %}—{% endif %}
+          </td>
+          <td>{{ r.wanted_count }}</td>
+          <td>{{ r.searched_count }}</td>
+          <td><strong>{{ r.imported_count }}</strong></td>
+          <td>
+            {% if total_fail %}<span class="danger">{{ total_fail }}</span>
+            {% else %}0{% endif %}
+          </td>
+          <td>{{ human_bytes(r.bytes_downloaded) }}</td>
+          <td class="{{ 'danger' if r.exit_status == 'fatal' else '' }}">{{ r.exit_status }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {# ── Format breakdown ── #}
+  {% if stats.quality %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Format breakdown</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr><th>Format</th><th>Albums</th><th>Data</th></tr></thead>
+      <tbody>
+        {% for q in stats.quality %}
+        <tr>
+          <td><strong>{{ q.filetype }}</strong></td>
+          <td>{{ q.albums }}</td>
+          <td>{{ human_bytes(q.bytes) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {# ── Top peers ── #}
+  {% if stats.peers %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Top peers</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Username</th>
+          <th>Files</th>
+          <th>Data</th>
+          <th>Avg speed</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in stats.peers %}
+        <tr>
+          <td>{{ p.username }}</td>
+          <td>{{ p.files }}</td>
+          <td>{{ human_bytes(p.bytes) }}</td>
+          <td class="muted">
+            {% if p.avg_speed %}{{ human_bytes(p.avg_speed) }}/s{% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {# ── Recent failures ── #}
+  {% if stats.failures %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Recent failures</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Artist</th>
+          <th>Title</th>
+          <th>Outcome</th>
+          <th>When</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in stats.failures[:15] %}
+        <tr>
+          <td>{{ f.artist }}</td>
+          <td>{{ f.title }}</td>
+          <td class="muted">{{ f.outcome|replace("_", " ") }}</td>
+          <td class="muted">{{ f.recorded_at[:16]|replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+{% endif %}
+</div>

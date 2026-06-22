@@ -3,17 +3,17 @@
 seekr is the control plane for a Soularr instance running on the tailnet
 (see the Soularr<->seekr integration contract). Soularr exposes an
 unauthenticated ``GET /api/status`` plus three key-gated ``POST`` controls
-(``/api/run|pause|resume``). This module is the small, network-only shim
-that the ``/downloader/*`` routes in main.py call: it shapes Soularr's
+(``/api/run|pause|resume``), a ``GET /api/stats`` for historical statistics,
+and a ``GET /stream`` SSE log tail. This module is the small, network-only
+shim that the routes in main.py and web.py call: it shapes Soularr's
 responses into structured dicts the UI can render and *never raises* on a
 network fault — an unreachable or misconfigured downloader is a normal,
 displayable state, not a 500.
 
-Config resolution (SOULARR_URL / SOULARR_API_KEY) stays in main.py so this
-module has no DB/settings dependency and is unit-testable with a fake HTTP
-client. The two entry points are :func:`status` (read-through, always
-returns a dict) and :func:`command` (forwards a mutating action, returns an
-``(http_status, body)`` pair).
+Config resolution (SOULARR_URL / SOULARR_API_KEY) stays in main.py/web.py
+so this module has no DB/settings dependency and is unit-testable with a
+fake HTTP client. Entry points: :func:`status`, :func:`command`,
+:func:`stats`, :func:`log_stream`.
 """
 
 from __future__ import annotations
@@ -48,6 +48,14 @@ def _status_url(base_url: str) -> str:
 
 def _command_url(base_url: str, action: str) -> str:
     return base_url.rstrip("/") + "/api/" + action
+
+
+def _stats_url(base_url: str) -> str:
+    return base_url.rstrip("/") + "/api/stats"
+
+
+def _stream_url(base_url: str) -> str:
+    return base_url.rstrip("/") + "/stream"
 
 
 def _describe(exc: Exception) -> str:
@@ -211,3 +219,103 @@ def command(
             else f"Soularr returned HTTP {resp.status_code}"
         ),
     }
+
+
+# Stats and log-stream timeouts are more generous than the control timeouts:
+# stats triggers a DB query on Soularr's side, and the stream has no read
+# timeout by design (it's an indefinite SSE tail).
+_STATS_TIMEOUT = (3.05, 10)
+_STREAM_CONNECT_TIMEOUT = 5
+
+
+def stats(
+    base_url: Optional[str],
+    api_key: Optional[str],
+    *,
+    http=requests,
+) -> dict:
+    """Fetch Soularr's ``GET /api/stats``. Returns a structured dict — never
+    raises. The key is forwarded when present; without it the request is open
+    if Soularr has no key configured, or returns 401 if it does."""
+    if not base_url:
+        return {
+            "configured": False,
+            "reachable": False,
+            "error": "downloader not configured: set SOULARR_URL",
+        }
+    headers = {}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    try:
+        resp = http.get(_stats_url(base_url), headers=headers, timeout=_STATS_TIMEOUT)
+    except requests.RequestException as exc:
+        return {"configured": True, "reachable": False, "error": _describe(exc)}
+    if resp.status_code == 401:
+        return {
+            "configured": True,
+            "reachable": True,
+            "auth_error": True,
+            "error": "Stats require the API key — set SOULARR_API_KEY",
+        }
+    if resp.status_code != 200:
+        return {
+            "configured": True,
+            "reachable": True,
+            "error": f"Soularr stats returned HTTP {resp.status_code}",
+        }
+    payload = _parse_json(resp)
+    if payload is None:
+        return {
+            "configured": True,
+            "reachable": True,
+            "error": "Soularr returned a non-JSON stats body",
+        }
+    return {"configured": True, "reachable": True, "ok": True, **payload}
+
+
+def log_stream(
+    base_url: Optional[str],
+    api_key: Optional[str],
+    *,
+    http=requests,
+):
+    """Generator that proxies Soularr's ``GET /stream`` SSE endpoint. Yields
+    raw bytes chunks. Never raises — yields a terminal error event and returns
+    cleanly on any fault. Runs synchronously in a thread via StreamingResponse.
+
+    The SSE stream replays the full log file from the beginning, then follows
+    live appended lines. The browser client is responsible for keeping only the
+    last N lines of the replay in its display buffer."""
+    if not base_url:
+        yield b"data: [not configured: set SOULARR_URL]\n\n"
+        return
+    headers = {"Accept": "text/event-stream"}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    resp = None
+    try:
+        resp = http.get(
+            _stream_url(base_url),
+            headers=headers,
+            stream=True,
+            timeout=(_STREAM_CONNECT_TIMEOUT, None),
+        )
+        if resp.status_code == 401:
+            yield b"data: [API key required for log stream: set SOULARR_API_KEY]\n\n"
+            return
+        if resp.status_code != 200:
+            msg = f"data: [Soularr stream returned HTTP {resp.status_code}]\n\n"
+            yield msg.encode()
+            return
+        for chunk in resp.iter_content(chunk_size=None):
+            if chunk:
+                yield chunk
+    except requests.Timeout:
+        yield b"data: [stream: connection timed out]\n\n"
+    except requests.ConnectionError:
+        yield b"data: [stream: connection refused or host unreachable]\n\n"
+    except Exception:
+        yield b"data: [stream: unexpected error]\n\n"
+    finally:
+        if resp is not None:
+            resp.close()

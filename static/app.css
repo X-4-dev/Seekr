@@ -1788,6 +1788,7 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 /* Downloader (Soularr) status + control panel */
 .dl-head { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin: 1.2rem 0 0.8rem; }
 .dl-stats { max-width: 24rem; }
+.dl-stats--overview { grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); max-width: none; }
 .dl-meta { margin-top: 0.5rem; font-family: var(--mono); font-size: 0.85rem; }
 .dl-controls { margin-top: 1.1rem; }
 .dl-flash {
@@ -1800,3 +1801,33 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   margin: 0.8rem 0;
 }
 .dl-flash.err { border-left-color: var(--coral); }
+
+/* Downloader live log section */
+.dl-log-section .env-section__head { align-items: center; }
+.dl-log-desc { margin: 0.15rem 0 0.75rem; font-size: 0.9rem; }
+.dl-log-status { font-family: var(--mono); font-size: 0.75rem; letter-spacing: 0.04em; }
+.dl-log-toggle {
+  background: transparent;
+  color: var(--fg-dim);
+  border: 1px solid var(--line);
+  box-shadow: none;
+  font-size: 0.82rem;
+  padding: 0.3rem 0.75rem;
+}
+.dl-log-toggle:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+.dl-log-output {
+  display: block;
+  margin-top: 0.9rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--bg);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--fg-dim);
+  overflow-y: auto;
+  max-height: 22rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
