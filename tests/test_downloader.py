@@ -362,7 +362,7 @@ class LogStreamTest(unittest.TestCase):
     def test_hits_stream_url(self):
         http = _FakeHttp(_FakeResponse(200, chunks=[]))
         self._drain(downloader.log_stream("http://host:8265/", "k", http=http))
-        self.assertEqual(http.calls[0][1], "http://host:8265/stream")
+        self.assertEqual(http.calls[0][1], "http://host:8265/stream?tail=200")
 
 
 if __name__ == "__main__":

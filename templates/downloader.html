@@ -23,19 +23,18 @@
 <div id="downloader-stats" hx-get="/ui/partials/downloader-stats"
      hx-trigger="load" hx-swap="outerHTML"></div>
 
-{# Live log: SSE stream proxied from Soularr's /stream endpoint. The log
-   replays from the beginning of the current file on every connect, so the
-   panel buffers all lines but only displays the last MAX_LINES — the display
-   settles at the recent tail regardless of how much history replays first.
-   Reconnects clear the buffer to avoid mixing stale replay with new content. #}
+{# Live log: SSE stream proxied from Soularr's /stream?tail=MAX_LINES endpoint.
+   Soularr replays only the last MAX_LINES lines on connect, then follows live
+   appended lines. Reconnects clear the buffer to avoid mixing stale replay
+   with new content. #}
 <section class="env-section dl-log-section" style="--i: 6">
   <header class="env-section__head">
     <h2>Live log</h2>
     <span class="dl-log-status muted"></span>
   </header>
   <p class="muted dl-log-desc">
-    Real-time Soularr log stream. Replays the current log file from the
-    beginning, then follows live — the last 200 lines are kept in view.
+    Real-time Soularr log stream. Shows the last 200 log lines, then follows
+    live.
   </p>
   <button class="ghost dl-log-toggle" data-log-url="/ui/downloader/stream"
           aria-expanded="false">Start</button>

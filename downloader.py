@@ -54,8 +54,9 @@ def _stats_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/api/stats"
 
 
-def _stream_url(base_url: str) -> str:
-    return base_url.rstrip("/") + "/stream"
+def _stream_url(base_url: str, tail: Optional[int] = None) -> str:
+    url = base_url.rstrip("/") + "/stream"
+    return f"{url}?tail={tail}" if tail is not None else url
 
 
 def _describe(exc: Exception) -> str:
@@ -283,9 +284,8 @@ def log_stream(
     raw bytes chunks. Never raises — yields a terminal error event and returns
     cleanly on any fault. Runs synchronously in a thread via StreamingResponse.
 
-    The SSE stream replays the full log file from the beginning, then follows
-    live appended lines. The browser client is responsible for keeping only the
-    last N lines of the replay in its display buffer."""
+    Connects with ``?tail=200`` so Soularr replays only the last 200 lines
+    rather than the full log file, keeping the browser panel responsive."""
     if not base_url:
         yield b"data: [not configured: set SOULARR_URL]\n\n"
         return
@@ -295,7 +295,7 @@ def log_stream(
     resp = None
     try:
         resp = http.get(
-            _stream_url(base_url),
+            _stream_url(base_url, tail=200),
             headers=headers,
             stream=True,
             timeout=(_STREAM_CONNECT_TIMEOUT, None),
