@@ -1,22 +1,20 @@
 """
-Soularr WebUI: a small Flask application that lets you watch the live log and
-edit config.ini from a browser, without shelling into the container.
+Soularr API: a small Flask application that exposes metrics, logs, and daemon
+control to Seekr over HTTP.
 
 It is deliberately decoupled from the soularr runtime — it runs as its own
-process (``python -m soularr.webui``) alongside the scheduled run loop and only
-touches two files on disk: ``config.ini`` (read/write) and the persistent log
-file (read/tail). It does not trigger runs and has no authentication, so expose
-it only on a trusted network.
+process (``python -m soularr.api``) alongside the scheduled run loop and only
+reads files from disk (config.ini for log-path resolution, status.json, stats.db,
+and the log file itself). Expose it only on a trusted network/tailnet.
 """
 import os
 import json
 import time
 import hmac
 import signal
-import tempfile
 import configparser
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, request
 
 from soularr import stats, control
 
@@ -29,8 +27,8 @@ STATS_DB_FILENAME = "stats.db"
 # (var_dir/status.json).
 STATUS_FILENAME = "status.json"
 # Daemon control command file (Seekr integration Phase 2/3), kept in sync with
-# soularr.config_loader.setup_file_paths (var_dir/control.json). The WebUI writes
-# pause/resume/run commands here; the daemon reads them. See soularr/control.py.
+# soularr.config_loader.setup_file_paths (var_dir/control.json). The API server
+# writes pause/resume/run commands here; the daemon reads them. See soularr/control.py.
 CONTROL_FILENAME = "control.json"
 # Single-instance lock file, kept in sync with setup_file_paths
 # (var_dir/.soularr.lock). Carries the daemon's pid (diagnostic) used for the
@@ -41,9 +39,9 @@ LOCK_FILENAME = ".soularr.lock"
 def resolve_control_config(config_dir):
     """
     Resolve the inbound control secret and the open opt-in for the mutating control
-    API, in the WebUI's own process (it doesn't run soularr's config_loader).
+    API, in the API server's own process (it doesn't run soularr's config_loader).
 
-    Reads ``[WebUI] api_key`` / ``allow_unauthenticated_control`` from config.ini,
+    Reads ``[API] api_key`` / ``allow_unauthenticated_control`` from config.ini,
     expanding env vars like soularr's EnvInterpolation, and falls back to the
     ``SOULARR_API_KEY`` env var for the key (so the secret can be env-only). Returns
     ``(api_key_or_None, allow_open_bool)``.
@@ -55,11 +53,15 @@ def resolve_control_config(config_dir):
         parser = configparser.ConfigParser(interpolation=None)
         try:
             parser.read(config_path)
-            raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
+            # Accept [API] api_key (new name) or [WebUI] api_key (old name from the
+            # webui module this replaced) so existing configs don't silently lose auth.
+            raw = os.path.expandvars(parser.get("API", "api_key", fallback="")).strip()
+            if not raw:
+                raw = os.path.expandvars(parser.get("WebUI", "api_key", fallback="")).strip()
             if raw:
                 api_key = raw
             allow_open = parser.getboolean(
-                "WebUI", "allow_unauthenticated_control", fallback=False
+                "API", "allow_unauthenticated_control", fallback=False
             )
         except (configparser.Error, ValueError):
             pass
@@ -103,8 +105,8 @@ def _signal_daemon(var_dir):
     command up within one poll.
 
     POSIX-only (SIGUSR1); a no-op returning False elsewhere. Never signals our own
-    pid (the WebUI), which would be a same-process self-signal, not the daemon, and
-    never signals a pid that doesn't verifiably belong to a soularr process (see
+    pid (the API server), which would be a same-process self-signal, not the daemon,
+    and never signals a pid that doesn't verifiably belong to a soularr process (see
     _pid_is_soularr) — the lock file can hold a stale, recycled pid.
     """
     if not hasattr(signal, "SIGUSR1"):
@@ -139,7 +141,7 @@ def _get_config_path(config_dir):
 def _resolve_log_path(config_dir, var_dir):
     """
     Resolve the log file the same way soularr.utils.resolve_log_path does, so the
-    viewer always tails the file the run actually writes: default
+    stream always tails the file the run actually writes: default
     ``<var_dir>/soularr.log``, overridden by an explicit [Logging] filename
     (absolute used as-is, relative resolved against var_dir).
     """
@@ -165,36 +167,77 @@ def _resolve_log_path(config_dir, var_dir):
 
 
 def _open_log(log_path):
-    """Open the log file and capture its inode for rotation detection."""
-    f = open(log_path, "r", encoding="utf-8", errors="replace")
-    try:
-        inode = os.fstat(f.fileno()).st_ino
-    except OSError:
-        inode = None
-    return f, inode
+    """
+    Open the log file in binary mode and capture its inode for rotation detection.
+
+    Tolerates the file being momentarily absent (e.g. between an external rotation
+    deleting the active file and the writer recreating it): waits for it to reappear
+    rather than letting a FileNotFoundError escape and kill the stream generator.
+    """
+    while True:
+        if not os.path.exists(log_path):
+            time.sleep(0.5)
+            continue
+        try:
+            f = open(log_path, "rb")
+        except OSError:
+            # Lost the race (deleted again between the existence check and the open),
+            # or transiently unreadable. Wait and retry rather than letting the
+            # exception escape and kill the stream generator.
+            time.sleep(0.5)
+            continue
+        try:
+            inode = os.fstat(f.fileno()).st_ino
+        except OSError:
+            inode = None
+        return f, inode
 
 
-def _tail_log(log_path):
+def _tail_offset(f, n: int) -> int:
+    """Return the byte offset of the start of the last `n` lines in binary file f."""
+    f.seek(0, 2)
+    size = f.tell()
+    if size == 0:
+        return 0
+    remaining = size
+    needed = n + 1  # scan for the (n+1)-th \n from end; start is one byte after it
+    chunk = 4096
+    while remaining > 0:
+        read = min(chunk, remaining)
+        remaining -= read
+        f.seek(remaining)
+        buf = f.read(read)
+        count = buf.count(b"\n")
+        if count >= needed:
+            pos = len(buf)
+            for _ in range(needed):
+                pos = buf.rfind(b"\n", 0, pos)
+            return remaining + pos + 1
+        needed -= count
+    return 0
+
+
+def _tail_log(log_path, tail=None):
     """
     Generator yielding SSE 'data:' frames for each log line: replays the existing
-    file then follows appended lines. Survives the file not existing yet (run
-    hasn't started) and RotatingFileHandler rotations.
+    file then follows appended lines. When tail=N, only the last N lines are
+    replayed; when tail=None the full file is replayed. Survives the file not
+    existing yet (run hasn't started) and RotatingFileHandler rotations.
     """
-    # Wait for the file to appear (a fresh data dir won't have it until the first
-    # run logs something).
     while not os.path.exists(log_path):
         yield ": waiting for log file\n\n"  # SSE comment frame keeps the connection alive
         time.sleep(2)
 
     f, inode = _open_log(log_path)
     try:
-        # Replay everything written so far, then follow.
-        for line in f:
-            yield f"data: {line.rstrip(chr(10))}\n\n"
+        if tail is not None:
+            f.seek(_tail_offset(f, tail))
+        for raw_line in f:
+            yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
         while True:
-            line = f.readline()
-            if line:
-                yield f"data: {line.rstrip(chr(10))}\n\n"
+            raw_line = f.readline()
+            if raw_line:
+                yield f"data: {raw_line.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))}\n\n"
                 continue
             # No new data. Detect a RotatingFileHandler rollover: the active file
             # is renamed out (soularr.log -> soularr.log.1) and a fresh one created
@@ -207,7 +250,9 @@ def _tail_log(log_path):
                 st = os.stat(log_path)
                 rotated = (inode is not None and st.st_ino != inode) or st.st_size < f.tell()
             except OSError:
-                rotated = False
+                # File deleted (e.g. external log rotation with create mode): treat
+                # as rotated so we wait for the new file to appear and reopen it.
+                rotated = True
             if rotated:
                 f.close()
                 f, inode = _open_log(log_path)
@@ -226,30 +271,42 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     requests must carry a matching ``X-API-Key`` header; with no key set they are
     refused (403) unless allow_open_control opts in — so an unconfigured instance on
     a shared network can't be triggered by anyone. The read-only endpoints
-    (/api/status, /api/stats, /api/config, log stream) stay open as before.
+    (/api/status, /api/stats, log stream) stay open.
     """
-    app = Flask(__name__)
+    app = Flask(__name__, static_folder=None, template_folder=None)
     app.config["CONFIG_DIR"] = config_dir
     app.config["VAR_DIR"] = var_dir
 
+    def _check_key(provided):
+        """
+        Constant-time API key comparison. Returns a Flask (response, status) rejection
+        tuple on mismatch, else None. Only called when control_api_key is set.
+        Compare as UTF-8 bytes: hmac.compare_digest raises TypeError on str operands
+        containing non-ASCII characters, so an attacker sending a non-ASCII X-API-Key
+        header would crash into a 500 instead of a clean 401.
+        """
+        if not hmac.compare_digest(
+            provided.encode("utf-8"), control_api_key.encode("utf-8")
+        ):
+            return jsonify({"ok": False, "error": "invalid or missing API key"}), 401
+        return None
+
+    def _read_key_error():
+        """
+        Auth guard for read-only endpoints (/api/stats, /stream): required when a key
+        is configured, open when no key is configured (no key = no secret to enforce).
+        """
+        if not control_api_key:
+            return None
+        return _check_key(request.headers.get("X-API-Key", ""))
+
     def _control_key_error():
         """
-        Return a Flask (response, status) tuple if the request must be rejected for
-        the mutating control endpoints, else None to proceed. Uses a constant-time
-        comparison so the key can't be recovered by timing.
+        Auth guard for mutating control endpoints: required when a key is configured;
+        when no key is configured, blocked by default unless allow_open_control opts in.
         """
         if control_api_key:
-            provided = request.headers.get("X-API-Key", "")
-            # Compare as UTF-8 bytes, not str: hmac.compare_digest raises TypeError
-            # on str operands containing non-ASCII characters, so an attacker (or a
-            # misconfigured client) sending a non-ASCII X-API-Key header would crash
-            # the comparison into a 500 instead of a clean 401. Encoding both sides
-            # keeps the comparison constant-time and total over any header value.
-            if not hmac.compare_digest(
-                provided.encode("utf-8"), control_api_key.encode("utf-8")
-            ):
-                return jsonify({"ok": False, "error": "invalid or missing API key"}), 401
-            return None
+            return _check_key(request.headers.get("X-API-Key", ""))
         if allow_open_control:
             return None
         return jsonify({
@@ -268,74 +325,46 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         signalled = _signal_daemon(app.config["VAR_DIR"]) if signal_after else False
         return jsonify({"ok": True, "command": command, "signalled": signalled})
 
-    @app.route("/")
-    def index():
-        return render_template("index.html")
-
-    @app.route("/api/config", methods=["GET"])
-    def get_config():
-        path = _get_config_path(app.config["CONFIG_DIR"])
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read()
-            exists = True
-        else:
-            content = ""
-            exists = False
-        return jsonify({"content": content, "path": path, "exists": exists})
-
-    @app.route("/api/config", methods=["POST"])
-    def save_config():
-        data = request.get_json(silent=True) or {}
-        content = data.get("content")
-        if content is None:
-            return jsonify({"ok": False, "error": "no content"}), 400
-        path = _get_config_path(app.config["CONFIG_DIR"])
-        try:
-            # Atomic write: a concurrent run that starts mid-save reads either the
-            # old or the new file in full, never a half-written one.
-            target_dir = os.path.dirname(path) or "."
-            os.makedirs(target_dir, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=target_dir, suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(content)
-                os.replace(tmp, path)
-            except BaseException:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-                raise
-        except OSError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 500
-        return jsonify({"ok": True, "path": path})
-
     @app.route("/stream")
     def stream():
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
+        tail_raw = request.args.get("tail")
+        if tail_raw is not None:
+            try:
+                tail = int(tail_raw)
+            except ValueError:
+                return jsonify({"ok": False, "error": "tail must be a positive integer"}), 400
+            if tail <= 0:
+                return jsonify({"ok": False, "error": "tail must be a positive integer"}), 400
+        else:
+            tail = None
         log_path = _resolve_log_path(app.config["CONFIG_DIR"], app.config["VAR_DIR"])
         return Response(
-            _tail_log(log_path),
+            _tail_log(log_path, tail=tail),
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @app.route("/api/stats")
     def get_stats():
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
         # The stats DB lives next to soularr's other state at var_dir/stats.db. It
         # may not exist (statistics disabled, or no run has finished yet);
-        # stats_overview tolerates that by reporting exists=False with empty
-        # sections, so the UI shows a friendly hint instead of a wall of zeros.
-        # It serves every panel from one connection rather than one per query.
+        # stats_overview tolerates that by reporting exists=False with empty sections.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
         return jsonify(stats.stats_overview(db_path))
 
     @app.route("/api/status")
     def get_status():
         # The daemon writes status.json next to soularr's other state at
-        # var_dir/status.json. It is absent when statistics... err, when no daemon
-        # has run (run-once mode never writes it), so report exists=False so the UI
-        # shows a friendly hint rather than erroring. A half-written/corrupt file
-        # (read mid-rewrite, though the writer replaces atomically) is treated the
-        # same as absent.
+        # var_dir/status.json. It is absent in run-once mode (which never writes it);
+        # report exists=False so callers can distinguish "no daemon" from a real error.
+        # A half-written/corrupt file (read mid-rewrite, though the writer replaces
+        # atomically) is treated the same as absent.
         path = os.path.join(app.config["VAR_DIR"], STATUS_FILENAME)
         if not os.path.exists(path):
             return jsonify({"exists": False})
@@ -350,7 +379,7 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
     # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
     # control.json (read by the daemon loop + windowed monitor). Auth-gated; the
-    # read-only /api/status above stays open for Seekr to poll.
+    # read-only endpoints above stay open for Seekr to poll.
     @app.route("/api/run", methods=["POST"])
     def run_now():
         # "run now": write the command AND send SIGUSR1 to collapse the daemon's

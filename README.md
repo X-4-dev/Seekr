@@ -57,7 +57,7 @@ services:
       - TZ=Etc/UTC
       - DAEMON_MODE=true
       - SCRIPT_INTERVAL=300    # only used when DAEMON_MODE is false
-      - WEBUI_ENABLED=true
+      - API_ENABLED=true
     user: "1000:1000"
     ports:
       - "8265:8265"
@@ -76,7 +76,7 @@ services:
 docker compose up -d
 ```
 
-**4. Browse to `http://host:8265`** for the WebUI — live log, config editor, and daemon controls.
+**4.** The API server is available at `http://host:8265` for Seekr (metrics, log stream, and daemon controls).
 
 ---
 
@@ -95,10 +95,10 @@ Run as a daemon:
 python -m soularr --daemon --config-dir /path/to/config --var-dir /path/to/data
 ```
 
-Run the WebUI alongside the daemon (separate terminal or process):
+Run the API server alongside the daemon (separate terminal or process):
 
 ```sh
-python -m soularr.webui --config-dir /path/to/config --var-dir /path/to/data
+python -m soularr.api --config-dir /path/to/config --var-dir /path/to/data
 ```
 
 ---
@@ -121,9 +121,9 @@ These are read by `run.sh` (Docker entrypoint) and are fixed at container start 
 | Variable | Default | Description |
 |---|---|---|
 | `DAEMON_MODE` | `false` | Set to `true` (or `1`/`yes`/`on`) to run as a long-lived daemon. Recommended for Docker. Overrides the `--daemon` flag. |
-| `WEBUI_ENABLED` | `true` | Set to `false` to disable the WebUI process. |
+| `API_ENABLED` | `true` | Set to `false` to disable the API server process. |
 | `SCRIPT_INTERVAL` | `300` | Seconds between cycles in run-once mode (ignored when `DAEMON_MODE=true`). |
-| `SOULARR_API_KEY` | — | WebUI control API key. Alternative to `[WebUI] api_key` in `config.ini`. |
+| `SOULARR_API_KEY` | — | API server control key. Alternative to `[API] api_key` in `config.ini`. |
 | `PUID` / `PGID` | — | User/group IDs for file ownership inside the container (set via `user:` in compose). |
 
 ---
@@ -311,8 +311,8 @@ datefmt = %Y-%m-%dT%H:%M:%S%z
 # filemode = a
 
 [Statistics]
-# SQLite capture of per-run/per-album/per-transfer stats for the WebUI
-# stats page. Off by default. stats.db is written to var_dir.
+# SQLite capture of per-run/per-album/per-transfer stats served to Seekr
+# via /api/stats. Off by default. stats.db is written to var_dir.
 enable_stats = false
 # Keep only the most recent N runs (0 = keep everything).
 stats_retention_runs = 0
@@ -336,10 +336,10 @@ shutdown_drain_seconds = 60
 # (max_active_albums or max_admitted_albums > 0). Default 1800.
 wanted_refresh_interval = 1800
 
-[WebUI]
+[API]
 # X-API-Key required to call the mutating control endpoints (pause,
 # resume, run-now). Can also be set via the SOULARR_API_KEY env var.
-# api_key = your_webui_api_key
+# api_key = your_api_key
 # Set true to allow control requests without authentication. Only use on
 # a fully trusted network.
 # allow_unauthenticated_control = false
@@ -372,24 +372,28 @@ HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
 
 ---
 
-## WebUI
+## API Server
 
-A web interface for watching the live log, editing `config.ini`, viewing download statistics, and controlling the daemon — without shelling into the container. It is served on **port 8265** and is **enabled by default** in Docker (`WEBUI_ENABLED=true`). To disable: set `WEBUI_ENABLED=false`.
+A lightweight HTTP API for Seekr to consume metrics and drive daemon control. Served on **port 8265**, enabled by default in Docker (`API_ENABLED=true`). To disable: set `API_ENABLED=false`.
 
 Launch directly (outside Docker):
 
 ```sh
-python -m soularr.webui --config-dir /data --var-dir /data
+python -m soularr.api --config-dir /data --var-dir /data
 ```
 
-**What it provides:**
+**Endpoints:**
 
-- **Logs** — live tail of `soularr.log` over Server-Sent Events, with severity colour-coding and an auto-scroll toggle
-- **Settings** — load and save `config.ini` in the browser (atomic writes; changes are picked up on the next cycle or hot-reloaded by the daemon)
-- **Stats** — per-run and per-album download statistics (requires `enable_stats = true` in `config.ini`)
-- **Status / control** — live daemon heartbeat and window counts; pause, resume, and run-now controls
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
+| `GET` | `/api/stats` | open | Stats DB overview (requires `enable_stats = true`) |
+| `GET` | `/stream` | open | Live SSE tail of `soularr.log` |
+| `POST` | `/api/run` | key | Trigger an immediate cycle |
+| `POST` | `/api/pause` | key | Suspend admission of new albums |
+| `POST` | `/api/resume` | key | Resume admission |
 
-**Authentication:** The log viewer and settings editor have no authentication. The control endpoints (pause/resume/run-now) require an `X-API-Key` header matching `[WebUI] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the WebUI only on a trusted network or behind an authenticating reverse proxy.
+**Authentication:** Read-only endpoints are open. Mutating endpoints require an `X-API-Key` header matching `[API] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the API server only on a trusted network or tailnet.
 
 ---
 
@@ -417,10 +421,10 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |
 | `failure_list.txt` | Albums that failed in the most recent run. Written when `remove_wanted_on_failure = true`. Reset at the start of each process invocation. |
 | `.soularr.lock` | Prevents concurrent runs. Stores the owning PID; a lock left by a crashed process is detected as stale and replaced automatically. Not used in Docker daemon mode. |
-| `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the WebUI log viewer. |
-| `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. |
-| `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the WebUI status panel and the optional Docker health check. |
-| `control.json` | Daemon control commands (pause/resume/run-now). Written by the WebUI; read by the daemon at the top of each cycle and each poll. |
+| `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the API server via `/stream`. |
+| `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
+| `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
+| `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
 
 ---
 
@@ -442,4 +446,4 @@ Check that `download_dir` in `config.ini` matches the path SLSKD writes to insid
 
 ### Config changes aren't being picked up
 
-In daemon mode, a hot reload fires when `config.ini`'s mtime changes. If you're editing the file via the WebUI, the save is atomic (write to a temp file then rename), so the mtime advances only once the save is complete. If you're editing via an external editor, make sure the editor saves in-place rather than truncate+recreate (which may leave a briefly-empty file that the reload rejects). Check the log for a `Reloaded config.ini after on-disk change.` line to confirm the reload landed.
+In daemon mode, a hot reload fires when `config.ini`'s mtime changes. If you're editing the file via an external editor, make sure the editor saves in-place rather than truncate+recreate (which may leave a briefly-empty file that the reload rejects). Check the log for a `Reloaded config.ini after on-disk change.` line to confirm the reload landed.

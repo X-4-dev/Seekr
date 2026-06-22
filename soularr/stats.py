@@ -1,5 +1,5 @@
 """
-Optional SQLite statistics capture for the WebUI's statistics page.
+Optional SQLite statistics capture served to Seekr via /api/stats.
 
 Records three grains of data per Soularr run:
   - runs:      one summary row per cycle (timings + counts).
@@ -16,7 +16,7 @@ debug level — a broken/locked/unwritable stats DB must not cost a single downl
 Concurrency: completed-album imports run on worker threads
 (monitor.threaded_import), so record_album is called off the main thread. A single
 connection (check_same_thread=False) is shared and every write is serialised by a
-lock. WAL journal mode lets the separate WebUI process read while a run writes.
+lock. WAL journal mode lets the separate API server process read while a run writes.
 """
 import os
 import sqlite3
@@ -352,7 +352,7 @@ def stats_record_grab(album_data, outcome, album_id=None):
 
 
 # --------------------------------------------------------------------------- #
-# Read API for the WebUI statistics page. Works from a separate process and
+# Read API for /api/stats. Works from a separate process and
 # tolerates a missing/empty DB by returning empties. Each read accepts either a
 # DB path (opens a short-lived connection for that one query) or an already-open
 # connection, so the endpoint can serve every panel from a single connection via
@@ -443,7 +443,7 @@ def stats_recent_failures(db, limit=50):
 
 def stats_overview(path, runs_limit=25, peers_limit=15, failures_limit=25):
     """
-    Read everything the WebUI stats page needs over a single short-lived
+    Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
     shape the /api/stats endpoint serves, including "exists". Tolerates a
     missing/unopenable DB by reporting exists=False with empty sections.

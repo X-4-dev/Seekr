@@ -2,10 +2,10 @@
 Daemon control file (Seekr integration Phase 2).
 
 The long-running daemon exposes pause / resume / run-now over a small
-``control.json`` command file, written by the WebUI front door (a separate
+``control.json`` command file, written by the API server (a separate
 process — see Phase 3) and read by the daemon at the top of each cycle and each
-windowed poll. This is the cross-process IPC channel: the WebUI cannot touch the
-daemon's in-memory ``pause_event`` / ``wake_event`` directly, so it drops a
+windowed poll. This is the cross-process IPC channel: the API server cannot touch
+the daemon's in-memory ``pause_event`` / ``wake_event`` directly, so it drops a
 command file (and, for low-latency "run now", also sends ``SIGUSR1``).
 
 The writer mirrors ``status.write_status``'s tmp-file + ``os.replace`` scheme so a
@@ -68,7 +68,7 @@ def read_control(path):
     """
     Read the control file at `path`, returning the parsed dict or None. Tolerates a
     missing, unreadable, or half-written/corrupt file (returns None) like
-    webui.get_status, so a reader never crashes on a torn write. A payload that
+    api.get_status, so a reader never crashes on a torn write. A payload that
     isn't a dict carrying a "command" — or that lacks a non-null "nonce" — is
     rejected (None).
 

@@ -1,19 +1,21 @@
 #!/bin/bash
 
-#This script is the docker entrypoint. It starts the WebUI and then runs soularr
+#This script is the docker entrypoint. It starts the API server and then runs soularr
 #either as a long-lived daemon (DAEMON_MODE) or in the legacy run-once + sleep loop.
 
 #Default interval is 300 seconds (5 minutes) if not set
 INTERVAL=${SCRIPT_INTERVAL:-300}
 
-#Start the WebUI once in the background (log viewer + config editor on :8265).
+#Start the API server once in the background (metrics + control for Seekr on :8265).
 #It is a separate long-lived process that outlives each per-cycle soularr run.
-#Disable by setting WEBUI_ENABLED=false. tini -g forwards signals to the whole
+#Disable by setting API_ENABLED=false. tini -g forwards signals to the whole
 #process group, so this is reaped on container stop. "$@" forwards the same
 #--config-dir/--var-dir the main process gets.
-if [ "${WEBUI_ENABLED:-true}" = "true" ]; then
-    python -u -m soularr.webui "$@" &
-fi
+case "$(echo "${API_ENABLED:-true}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on)
+        python -u -m soularr.api "$@" &
+        ;;
+esac
 
 #DAEMON_MODE (Phase 3): run one long-lived process that loads caches once and
 #continuously streams the wanted list, waiting for slskd to be healthy at startup

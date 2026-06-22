@@ -123,7 +123,7 @@ def acquire_lock_file():
     This deliberately does NOT rely on the PID written in the file to decide
     whether the lock is held. A PID check is unreliable inside a container: PIDs
     there are small and recycled, so a restarted daemon routinely reclaims the
-    dead instance's PID (or the always-running WebUI occupies it), making a
+    dead instance's PID (or the always-running API server occupies it), making a
     stale lock look "live". The daemon then mistakes itself for a second
     instance and exits before logging is even configured — an instant,
     log-less crash-loop. The kernel advisory lock sidesteps this entirely: it is
@@ -179,7 +179,7 @@ def resolve_log_path(filename=None):
     An explicit [Logging] filename overrides it: an absolute path is used as-is,
     a relative path is resolved against the var dir so it lands alongside the
     other runtime files (and inside the mounted /data dir under Docker). The
-    WebUI log viewer resolves the path the same way so writer and reader always
+    The API server's /stream endpoint resolves the path the same way so writer and reader always
     agree.
     """
     default_path = soularr.log_file_path or "soularr.log"
@@ -194,9 +194,9 @@ def resolve_log_path(filename=None):
 def setup_logging(config):
     """
     Configure the root logger with a console handler plus an always-on rotating
-    file handler. The file is written regardless of whether the WebUI is enabled
+    file handler. The file is written regardless of whether the API server is enabled
     so a persistent soularr.log always exists for after-the-fact inspection and
-    for the WebUI log viewer to tail.
+    for the API server to tail via /stream.
 
     Honours the optional [Logging] section (level / format / datefmt) and, for
     the file, an optional `filename` (see resolve_log_path) and `filemode`

@@ -16,8 +16,8 @@ COPY run.sh ./
 RUN sed -i 's/\r$//' run.sh \
     && chmod +x run.sh
 
-# WebUI (log viewer + config editor). Served by soularr.webui when WEBUI_ENABLED
-# is true (the default); templates/static ship inside the soularr/ package above.
+# API server (metrics + control for Seekr). Served by soularr.api when API_ENABLED
+# is true (the default).
 EXPOSE 8265
 
 ENV PYTHONUNBUFFERED=1

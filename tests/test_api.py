@@ -1,15 +1,15 @@
 """
-Tests for the Soularr WebUI Flask app: config read/write and log-path resolution.
+Tests for the Soularr API Flask app: log-path resolution and Seekr endpoints.
 
-The WebUI is a standalone process, so these exercise it directly via the Flask
-test client rather than through the soularr runtime globals.
+The API server is a standalone process, so these exercise it directly via the
+Flask test client rather than through the soularr runtime globals.
 """
 import os
 import json
 
 import pytest
 
-from soularr import webui
+from soularr import api
 
 
 @pytest.fixture
@@ -22,23 +22,23 @@ def data_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(data_dir):
-    app = webui.create_app(config_dir=str(data_dir), var_dir=str(data_dir))
+    app = api.create_app(config_dir=str(data_dir), var_dir=str(data_dir))
     return app.test_client()
 
 
 @pytest.fixture
 def keyed_client(data_dir):
     # An app whose mutating control endpoints require X-API-Key: "secret".
-    app = webui.create_app(config_dir=str(data_dir), var_dir=str(data_dir),
-                           control_api_key="secret")
+    app = api.create_app(config_dir=str(data_dir), var_dir=str(data_dir),
+                         control_api_key="secret")
     return app.test_client()
 
 
 @pytest.fixture
 def open_client(data_dir):
     # No key, but explicitly opted into open control (trusted-network mode).
-    app = webui.create_app(config_dir=str(data_dir), var_dir=str(data_dir),
-                           allow_open_control=True)
+    app = api.create_app(config_dir=str(data_dir), var_dir=str(data_dir),
+                         allow_open_control=True)
     return app.test_client()
 
 
@@ -49,10 +49,10 @@ class TestGetConfigPath:
     def test_prefers_config_dir(self, data_dir):
         cfg = data_dir / "config.ini"
         cfg.write_text("x", encoding="utf-8")
-        assert webui._get_config_path(str(data_dir)) == str(cfg)
+        assert api._get_config_path(str(data_dir)) == str(cfg)
 
     def test_returns_candidate_when_missing(self, data_dir):
-        assert webui._get_config_path(str(data_dir)) == str(data_dir / "config.ini")
+        assert api._get_config_path(str(data_dir)) == str(data_dir / "config.ini")
 
 
 # --------------------------------------------------------------------------- #
@@ -60,66 +60,29 @@ class TestGetConfigPath:
 # --------------------------------------------------------------------------- #
 class TestResolveLogPath:
     def test_default_when_no_config(self, data_dir):
-        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "soularr.log")
+        assert api._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "soularr.log")
 
     def test_default_when_no_logging_filename(self, data_dir):
         (data_dir / "config.ini").write_text("[Seekr]\nhost_url = http://x\n", encoding="utf-8")
-        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "soularr.log")
+        assert api._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "soularr.log")
 
     def test_honours_absolute_filename(self, data_dir, tmp_path):
         # Use a platform-absolute path so this holds on both POSIX and Windows.
         abs_target = str(tmp_path / "elsewhere" / "x.log")
         assert os.path.isabs(abs_target)
         (data_dir / "config.ini").write_text(f"[Logging]\nfilename = {abs_target}\n", encoding="utf-8")
-        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == abs_target
+        assert api._resolve_log_path(str(data_dir), str(data_dir)) == abs_target
 
     def test_relative_filename_resolved_against_var_dir(self, data_dir):
         (data_dir / "config.ini").write_text("[Logging]\nfilename = custom.log\n", encoding="utf-8")
-        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "custom.log")
+        assert api._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "custom.log")
 
     def test_expands_env_vars_like_soularr(self, data_dir, monkeypatch):
-        # soularr's EnvInterpolation expands ${VAR} in config values; the viewer
+        # soularr's EnvInterpolation expands ${VAR} in config values; the stream
         # must resolve to the same path or it tails a file that's never written.
         monkeypatch.setenv("SOULARR_TEST_LOG", "envlog.log")
         (data_dir / "config.ini").write_text("[Logging]\nfilename = ${SOULARR_TEST_LOG}\n", encoding="utf-8")
-        assert webui._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "envlog.log")
-
-
-# --------------------------------------------------------------------------- #
-# /api/config
-# --------------------------------------------------------------------------- #
-class TestConfigApi:
-    def test_get_missing_config(self, client):
-        data = client.get("/api/config").get_json()
-        assert data["exists"] is False
-        assert data["content"] == ""
-
-    def test_get_existing_config(self, client, data_dir):
-        (data_dir / "config.ini").write_text("[Seekr]\nhost_url = http://x\n", encoding="utf-8")
-        data = client.get("/api/config").get_json()
-        assert data["exists"] is True
-        assert "host_url" in data["content"]
-
-    def test_post_writes_config(self, client, data_dir):
-        body = "[Seekr]\nhost_url = http://y\n"
-        resp = client.post("/api/config", json={"content": body})
-        assert resp.get_json()["ok"] is True
-        assert (data_dir / "config.ini").read_text(encoding="utf-8") == body
-
-    def test_post_round_trips(self, client):
-        body = "[Search Settings]\nsearch_workers = 3\n"
-        client.post("/api/config", json={"content": body})
-        assert client.get("/api/config").get_json()["content"] == body
-
-    def test_post_rejects_missing_content(self, client):
-        resp = client.post("/api/config", json={})
-        assert resp.status_code == 400
-        assert resp.get_json()["ok"] is False
-
-    def test_post_leaves_no_temp_files(self, client, data_dir):
-        client.post("/api/config", json={"content": "[Seekr]\n"})
-        leftover = [p.name for p in data_dir.iterdir() if p.suffix == ".tmp"]
-        assert leftover == []
+        assert api._resolve_log_path(str(data_dir), str(data_dir)) == os.path.join(str(data_dir), "envlog.log")
 
 
 # --------------------------------------------------------------------------- #
@@ -153,25 +116,25 @@ class TestStatusApi:
 class TestResolveControlConfig:
     def test_defaults_to_no_key_no_open(self, data_dir, monkeypatch):
         monkeypatch.delenv("SOULARR_API_KEY", raising=False)
-        assert webui.resolve_control_config(str(data_dir)) == (None, False)
+        assert api.resolve_control_config(str(data_dir)) == (None, False)
 
     def test_reads_config_key_and_flag(self, data_dir, monkeypatch):
         monkeypatch.delenv("SOULARR_API_KEY", raising=False)
         (data_dir / "config.ini").write_text(
-            "[WebUI]\napi_key = topsecret\nallow_unauthenticated_control = true\n",
+            "[API]\napi_key = topsecret\nallow_unauthenticated_control = true\n",
             encoding="utf-8",
         )
-        assert webui.resolve_control_config(str(data_dir)) == ("topsecret", True)
+        assert api.resolve_control_config(str(data_dir)) == ("topsecret", True)
 
     def test_env_fallback_when_config_blank(self, data_dir, monkeypatch):
         monkeypatch.setenv("SOULARR_API_KEY", "fromenv")
-        assert webui.resolve_control_config(str(data_dir)) == ("fromenv", False)
+        assert api.resolve_control_config(str(data_dir)) == ("fromenv", False)
 
     def test_config_expands_env_vars(self, data_dir, monkeypatch):
         monkeypatch.setenv("SOULARR_API_KEY", "expanded")
         (data_dir / "config.ini").write_text(
-            "[WebUI]\napi_key = ${SOULARR_API_KEY}\n", encoding="utf-8")
-        assert webui.resolve_control_config(str(data_dir)) == ("expanded", False)
+            "[API]\napi_key = ${SOULARR_API_KEY}\n", encoding="utf-8")
+        assert api.resolve_control_config(str(data_dir)) == ("expanded", False)
 
 
 # --------------------------------------------------------------------------- #
@@ -233,8 +196,187 @@ class TestControlApi:
         assert self._control(data_dir)["command"] == "pause"
 
     def test_status_stays_open_without_key(self, keyed_client):
-        # The read-only status endpoint is never gated, even on a keyed app.
+        # /api/status is never gated, even on a keyed app — no key in request.
         assert keyed_client.get("/api/status").status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# /api/stats and /stream auth gating
+# --------------------------------------------------------------------------- #
+class TestReadKeyGating:
+    """
+    /api/stats and /stream require X-API-Key when a key is configured.
+    /api/status is always open. No key configured = open for all read endpoints.
+    """
+
+    def test_stats_open_when_no_key_configured(self, client):
+        assert client.get("/api/stats").status_code == 200
+
+    def test_stats_requires_key_when_configured(self, keyed_client):
+        assert keyed_client.get("/api/stats").status_code == 401
+
+    def test_stats_wrong_key_rejected(self, keyed_client):
+        resp = keyed_client.get("/api/stats", headers={"X-API-Key": "nope"})
+        assert resp.status_code == 401
+
+    def test_stats_correct_key_allowed(self, keyed_client):
+        resp = keyed_client.get("/api/stats", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+
+    def test_stream_requires_key_when_configured(self, keyed_client):
+        assert keyed_client.get("/stream").status_code == 401
+
+    def test_stream_correct_key_allowed(self, keyed_client, data_dir):
+        # Provide a minimal log file so the SSE generator doesn't block.
+        (data_dir / "soularr.log").write_text("line1\n", encoding="utf-8")
+        resp = keyed_client.get("/stream", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+
+    def test_status_always_open_on_keyed_app(self, keyed_client):
+        # /api/status carries no sensitive data and is always unauthenticated.
+        assert keyed_client.get("/api/status").status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# _tail_offset
+# --------------------------------------------------------------------------- #
+class TestTailOffset:
+    def test_empty_file_returns_zero(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 5) == 0
+
+    def test_fewer_lines_than_n_returns_start(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 10) == 0
+
+    def test_exactly_n_lines_returns_start(self, tmp_path):
+        log = tmp_path / "test.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        with open(str(log), "rb") as f:
+            assert api._tail_offset(f, 3) == 0
+
+    def test_last_n_lines_offset(self, tmp_path):
+        log = tmp_path / "test.log"
+        lines = [f"line{i}" for i in range(20)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        with open(str(log), "rb") as f:
+            offset = api._tail_offset(f, 5)
+        with open(str(log), "rb") as f:
+            f.seek(offset)
+            content = f.read().decode()
+        assert content == "line15\nline16\nline17\nline18\nline19\n"
+
+
+# --------------------------------------------------------------------------- #
+# _tail_log generator (direct, bypasses HTTP layer to avoid streaming deadlock)
+# --------------------------------------------------------------------------- #
+class _TailDone(Exception):
+    pass
+
+
+def _raise_tail_done(_n):
+    raise _TailDone()
+
+
+class TestTailLog:
+    def test_tail_replays_last_n_lines(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        lines = [f"line{i}" for i in range(20)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=5)
+        collected = [next(gen) for _ in range(5)]
+        gen.close()
+
+        assert collected == [f"data: line{i}\n\n" for i in range(15, 20)]
+
+    def test_tail_larger_than_file_returns_all(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        log.write_bytes(b"line1\nline2\nline3\n")
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=5)
+        collected = []
+        try:
+            for line in gen:
+                collected.append(line)
+        except _TailDone:
+            pass
+
+        assert collected == ["data: line1\n\n", "data: line2\n\n", "data: line3\n\n"]
+
+    def test_no_tail_replays_all_lines(self, tmp_path, monkeypatch):
+        log = tmp_path / "soularr.log"
+        lines = [f"line{i}" for i in range(5)]
+        log.write_bytes(("\n".join(lines) + "\n").encode())
+        monkeypatch.setattr(api.time, "sleep", _raise_tail_done)
+
+        gen = api._tail_log(str(log), tail=None)
+        collected = []
+        try:
+            for line in gen:
+                collected.append(line)
+        except _TailDone:
+            pass
+
+        assert len(collected) == 5
+        assert collected[0] == "data: line0\n\n"
+        assert collected[-1] == "data: line4\n\n"
+
+
+# --------------------------------------------------------------------------- #
+# _open_log  (must not crash when the file is momentarily absent)
+# --------------------------------------------------------------------------- #
+class TestOpenLog:
+    def test_waits_for_file_to_reappear_instead_of_crashing(self, tmp_path, monkeypatch):
+        # External rotation can delete the active log file before the writer
+        # recreates it. _open_log must wait for it to come back, not raise
+        # FileNotFoundError (which would kill the live /stream generator).
+        log = tmp_path / "soularr.log"  # does not exist yet
+
+        def _create_on_sleep(_seconds):
+            # Simulate the writer recreating the file during the retry wait.
+            log.write_bytes(b"reopened\n")
+
+        monkeypatch.setattr(api.time, "sleep", _create_on_sleep)
+
+        f, inode = api._open_log(str(log))
+        try:
+            assert f.read() == b"reopened\n"
+        finally:
+            f.close()
+
+
+# --------------------------------------------------------------------------- #
+# /stream ?tail= validation (HTTP layer)
+# --------------------------------------------------------------------------- #
+class TestStreamTailValidation:
+    def test_tail_zero_rejected(self, client):
+        resp = client.get("/stream?tail=0")
+        assert resp.status_code == 400
+
+    def test_tail_negative_rejected(self, client):
+        resp = client.get("/stream?tail=-1")
+        assert resp.status_code == 400
+
+    def test_tail_non_integer_rejected(self, client):
+        resp = client.get("/stream?tail=abc")
+        assert resp.status_code == 400
+
+    def test_tail_valid_returns_200(self, client, data_dir):
+        (data_dir / "soularr.log").write_bytes(b"line1\n")
+        resp = client.get("/stream?tail=5")
+        assert resp.status_code == 200
+
+    def test_no_tail_returns_200(self, client, data_dir):
+        (data_dir / "soularr.log").write_bytes(b"line1\n")
+        resp = client.get("/stream")
+        assert resp.status_code == 200
 
 
 # --------------------------------------------------------------------------- #
@@ -242,7 +384,7 @@ class TestControlApi:
 # --------------------------------------------------------------------------- #
 class TestSignalDaemon:
     def test_no_lock_file_returns_false(self, data_dir):
-        assert webui._signal_daemon(str(data_dir)) is False
+        assert api._signal_daemon(str(data_dir)) is False
 
     @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGUSR1"),
                         reason="SIGUSR1 is POSIX-only")
@@ -251,18 +393,18 @@ class TestSignalDaemon:
         (data_dir / ".soularr.lock").write_text("4242", encoding="utf-8")
         # The recorded pid must verify as a soularr process before we signal it;
         # 4242 isn't a real process here, so stub the identity check.
-        monkeypatch.setattr(webui, "_pid_is_soularr", lambda pid: True)
+        monkeypatch.setattr(api, "_pid_is_soularr", lambda pid: True)
         sent = {}
         monkeypatch.setattr(os, "kill", lambda pid, sig: sent.update(pid=pid, sig=sig))
-        assert webui._signal_daemon(str(data_dir)) is True
+        assert api._signal_daemon(str(data_dir)) is True
         assert sent == {"pid": 4242, "sig": _signal.SIGUSR1}
 
     @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGUSR1"),
                         reason="SIGUSR1 is POSIX-only")
     def test_never_signals_own_pid(self, data_dir):
-        # A stale lock file carrying the WebUI's own pid must not self-signal.
+        # A stale lock file carrying the API server's own pid must not self-signal.
         (data_dir / ".soularr.lock").write_text(str(os.getpid()), encoding="utf-8")
-        assert webui._signal_daemon(str(data_dir)) is False
+        assert api._signal_daemon(str(data_dir)) is False
 
     @pytest.mark.skipif(not hasattr(__import__("signal"), "SIGUSR1"),
                         reason="SIGUSR1 is POSIX-only")
@@ -271,18 +413,8 @@ class TestSignalDaemon:
         # SIGUSR1 would terminate an unrelated bystander. The control file is the
         # authoritative trigger, so skipping the signal is safe.
         (data_dir / ".soularr.lock").write_text("4242", encoding="utf-8")
-        monkeypatch.setattr(webui, "_pid_is_soularr", lambda pid: False)
+        monkeypatch.setattr(api, "_pid_is_soularr", lambda pid: False)
         killed = []
         monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
-        assert webui._signal_daemon(str(data_dir)) is False
+        assert api._signal_daemon(str(data_dir)) is False
         assert killed == []  # never reached os.kill
-
-
-# --------------------------------------------------------------------------- #
-# /
-# --------------------------------------------------------------------------- #
-class TestIndex:
-    def test_renders(self, client):
-        resp = client.get("/")
-        assert resp.status_code == 200
-        assert b"Soularr" in resp.data
