@@ -396,8 +396,9 @@ def stats_recent_runs(db, limit=50):
     #     is stored as local time via datetime.now()).
     #   imported_count / bytes_downloaded — aggregated from the albums table since
     #     those columns are only written to runs at finish_run time.
-    # set_run_fields now writes wanted_count / searched_count immediately, so those
-    # columns are readable without a fallback.
+    # set_run_fields writes wanted_count immediately; searched_count is written at
+    # end-of-stream in windowed mode, so a live COUNT(*) from albums is used as a
+    # fallback for in-progress runs.
     return _read_rows(
         db,
         "SELECT r.id, r.started_at, r.finished_at, "
@@ -405,7 +406,10 @@ def stats_recent_runs(db, limit=50):
         "    CAST((julianday('now', 'localtime') - julianday(r.started_at)) * 86400 AS INTEGER)"
         ") AS duration_seconds, "
         "r.wanted_count, r.filtered_count, r.in_flight_count, "
-        "r.searched_count, r.queued_count, "
+        "COALESCE(r.searched_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id)"
+        ") AS searched_count, "
+        "r.queued_count, "
         "COALESCE(r.imported_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS imported_count, "
