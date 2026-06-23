@@ -245,6 +245,26 @@ class TestReadApi:
         assert {p["username"] for p in ov["peers"]} == {"u1", "u2"}
         assert len(ov["failures"]) == 1
 
+    def test_totals_and_recent_runs_reflect_in_progress_run(self, s):
+        # During a run (before finish_run), imported count and bytes must be
+        # readable from the albums table so the UI reflects live progress.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_wanted(_wanted(2), "search_failed")
+        # finish_run NOT called — simulating a still-in-progress run.
+
+        totals = s.stats_totals(s.stats_db_path)
+        assert totals["imported"] == 1
+        assert totals["bytes_downloaded"] == 300
+        assert totals["failed"] == 1
+
+        runs = s.stats_recent_runs(s.stats_db_path)
+        assert len(runs) == 1
+        assert runs[0]["imported_count"] == 1
+        assert runs[0]["bytes_downloaded"] == 300
+        assert runs[0]["exit_status"] is None  # not yet committed
+
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
         assert ov == {"exists": False, "totals": {}, "runs": [],

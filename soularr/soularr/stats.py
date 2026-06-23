@@ -381,25 +381,45 @@ def _read_rows(db, query, params=()):
 
 
 def stats_recent_runs(db, limit=50):
-    return _read_rows(db, "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+    # COALESCE imported_count and bytes_downloaded from the albums table so the
+    # current in-progress run (where finish_run hasn't committed yet) shows live
+    # counts rather than NULL.
+    return _read_rows(
+        db,
+        "SELECT r.id, r.started_at, r.finished_at, r.duration_seconds, "
+        "r.wanted_count, r.filtered_count, r.in_flight_count, "
+        "r.searched_count, r.queued_count, "
+        "COALESCE(r.imported_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
+        ") AS imported_count, "
+        "r.failed_search_count, r.no_match_count, r.failed_download_count, r.deferred_count, "
+        "COALESCE(r.bytes_downloaded, "
+        "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
+        ") AS bytes_downloaded, "
+        "r.search_seconds, r.monitor_seconds, r.exit_status "
+        "FROM runs r ORDER BY r.id DESC LIMIT ?",
+        (limit,),
+    )
 
 
 def stats_totals(db):
-    # imported / bytes are summed from the per-run columns: imports are terminal
-    # (an imported album leaves the wanted list, so it can't recur). "failed",
-    # though, must be a distinct-album count — a failed album returns to the wanted
-    # list and is retried every run, so SUM(per-run failure counts) would re-count
-    # the same album each cycle and balloon the lifetime figure. COUNT(DISTINCT
-    # album_id) over the failure rows reports unique albums that have failed.
+    # "imported" and "bytes_downloaded" are read directly from the albums table
+    # (like "failed") so the current in-progress run is reflected before
+    # finish_run commits the summary columns to the runs table.
+    # "failed" must be a distinct-album count — a failed album returns to the
+    # wanted list and is retried every run, so counting from runs.failed_*_count
+    # would re-count the same album each cycle and balloon the lifetime figure.
+    # Imported albums leave the wanted list after the first success and can't
+    # recur, so a simple COUNT(*) on albums is safe and accurate.
     rows = _read_rows(
         db,
         "SELECT "
         "(SELECT COUNT(*) FROM runs) AS runs, "
-        "(SELECT COALESCE(SUM(imported_count), 0) FROM runs) AS imported, "
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'imported') AS imported, "
         "(SELECT COUNT(DISTINCT album_id) FROM albums "
         " WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
         " AND album_id IS NOT NULL) AS failed, "
-        "(SELECT COALESCE(SUM(bytes_downloaded), 0) FROM runs) AS bytes_downloaded",
+        "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported') AS bytes_downloaded",
     )
     return rows[0] if rows else {}
 
