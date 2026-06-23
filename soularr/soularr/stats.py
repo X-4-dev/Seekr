@@ -122,6 +122,15 @@ class StatsRecorder:
     def set_run_fields(self, **fields):
         with self._lock:
             self._run_fields.update(fields)
+            # Write immediately so the in-progress run row is readable before
+            # finish_run. finish_run still writes these as a safety net.
+            if self._run_id is not None and fields:
+                cols = ", ".join(f"{k} = ?" for k in fields)
+                self._conn.execute(
+                    f"UPDATE runs SET {cols} WHERE id = ?",
+                    (*fields.values(), self._run_id),
+                )
+                self._conn.commit()
 
     def record_album(self, *, outcome, album_id, artist, title, year="",
                      release_type="", filetype="", files=None,
@@ -381,18 +390,37 @@ def _read_rows(db, query, params=()):
 
 
 def stats_recent_runs(db, limit=50):
-    # COALESCE imported_count and bytes_downloaded from the albums table so the
-    # current in-progress run (where finish_run hasn't committed yet) shows live
-    # counts rather than NULL.
+    # For in-progress runs (finished_at IS NULL), derive live values:
+    #   duration_seconds — elapsed seconds from started_at using localtime so
+    #     the comparison is correct regardless of the host's UTC offset (started_at
+    #     is stored as local time via datetime.now()).
+    #   imported_count / bytes_downloaded — aggregated from the albums table since
+    #     those columns are only written to runs at finish_run time.
+    # set_run_fields now writes wanted_count / searched_count immediately, so those
+    # columns are readable without a fallback.
     return _read_rows(
         db,
-        "SELECT r.id, r.started_at, r.finished_at, r.duration_seconds, "
+        "SELECT r.id, r.started_at, r.finished_at, "
+        "COALESCE(r.duration_seconds, "
+        "    CAST((julianday('now', 'localtime') - julianday(r.started_at)) * 86400 AS INTEGER)"
+        ") AS duration_seconds, "
         "r.wanted_count, r.filtered_count, r.in_flight_count, "
         "r.searched_count, r.queued_count, "
         "COALESCE(r.imported_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS imported_count, "
-        "r.failed_search_count, r.no_match_count, r.failed_download_count, r.deferred_count, "
+        "COALESCE(r.failed_search_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'search_failed')"
+        ") AS failed_search_count, "
+        "COALESCE(r.no_match_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'no_match')"
+        ") AS no_match_count, "
+        "COALESCE(r.failed_download_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'download_failed')"
+        ") AS failed_download_count, "
+        "COALESCE(r.deferred_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'deferred')"
+        ") AS deferred_count, "
         "COALESCE(r.bytes_downloaded, "
         "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS bytes_downloaded, "

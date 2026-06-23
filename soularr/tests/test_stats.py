@@ -267,10 +267,12 @@ class TestReadApi:
         assert len(ov["failures"]) == 1
 
     def test_totals_and_recent_runs_reflect_in_progress_run(self, s):
-        # During a run (before finish_run), imported count and bytes must be
-        # readable from the albums table so the UI reflects live progress.
+        # During a run (before finish_run), all live-derivable fields must be
+        # readable: imported/bytes from albums, wanted/searched from the
+        # immediate set_run_fields DB write, duration from julianday arithmetic.
         _recorder(s)
         s.stats_start_run()
+        s.stats_set_run_fields(wanted_count=10, searched_count=8)
         s.stats_record_grab(_imported_album(1), "imported")
         s.stats_record_wanted(_wanted(2), "search_failed")
         # finish_run NOT called — simulating a still-in-progress run.
@@ -282,9 +284,16 @@ class TestReadApi:
 
         runs = s.stats_recent_runs(s.stats_db_path)
         assert len(runs) == 1
-        assert runs[0]["imported_count"] == 1
-        assert runs[0]["bytes_downloaded"] == 300
-        assert runs[0]["exit_status"] is None  # not yet committed
+        row = runs[0]
+        assert row["imported_count"] == 1
+        assert row["bytes_downloaded"] == 300
+        assert row["wanted_count"] == 10
+        assert row["searched_count"] == 8
+        assert row["failed_search_count"] == 1
+        assert row["no_match_count"] == 0
+        assert row["failed_download_count"] == 0
+        assert row["duration_seconds"] is not None and row["duration_seconds"] >= 0
+        assert row["exit_status"] is None  # not yet committed
 
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
