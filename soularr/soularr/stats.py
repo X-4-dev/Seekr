@@ -451,6 +451,16 @@ def stats_top_peers(db, limit=20):
     )
 
 
+def stats_recent_imports(db, limit=25):
+    return _read_rows(
+        db,
+        "SELECT artist, title, year, filetype, bytes, file_count, recorded_at "
+        "FROM albums WHERE outcome = 'imported' "
+        "ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+
+
 def stats_recent_failures(db, limit=50):
     return _read_rows(
         db,
@@ -461,7 +471,7 @@ def stats_recent_failures(db, limit=50):
     )
 
 
-def stats_overview(path, runs_limit=25, peers_limit=15, failures_limit=25):
+def stats_overview(path, runs_limit=25, peers_limit=15, imports_limit=25, failures_limit=25):
     """
     Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
@@ -469,7 +479,7 @@ def stats_overview(path, runs_limit=25, peers_limit=15, failures_limit=25):
     missing/unopenable DB by reporting exists=False with empty sections.
     """
     empty = {"exists": False, "totals": {}, "runs": [],
-             "quality": [], "peers": [], "failures": []}
+             "quality": [], "peers": [], "imports": [], "failures": []}
     if not path or not os.path.exists(path):
         return empty
     try:
@@ -485,6 +495,7 @@ def stats_overview(path, runs_limit=25, peers_limit=15, failures_limit=25):
             "runs": stats_recent_runs(conn, limit=runs_limit),
             "quality": stats_quality_breakdown(conn),
             "peers": stats_top_peers(conn, limit=peers_limit),
+            "imports": stats_recent_imports(conn, limit=imports_limit),
             "failures": stats_recent_failures(conn, limit=failures_limit),
         }
     finally:

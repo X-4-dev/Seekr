@@ -88,6 +88,39 @@
   </section>
   {% endif %}
 
+  {# ── Recently imported ── #}
+  {% if stats.imports %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Recently imported</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Artist</th>
+          <th>Title</th>
+          <th>Year</th>
+          <th>Format</th>
+          <th>Size</th>
+          <th>When</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for i in stats.imports %}
+        <tr>
+          <td>{{ i.artist }}</td>
+          <td>{{ i.title }}</td>
+          <td class="muted">{{ i.year or '—' }}</td>
+          <td class="muted">{{ i.filetype or '—' }}</td>
+          <td class="muted">{{ human_bytes(i.bytes) if i.bytes else '—' }}</td>
+          <td class="muted">{{ i.recorded_at[:16]|replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
   {# ── Format breakdown ── #}
   {% if stats.quality %}
   <section class="env-section" style="animation:none">

@@ -228,6 +228,25 @@ class TestReadApi:
         assert s.stats_quality_breakdown(missing) == []
         assert s.stats_recent_failures(missing) == []
 
+    def test_recent_imports(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "download_failed")
+        s.stats_finish_run()
+        s.stats_close()
+
+        imports = s.stats_recent_imports(s.stats_db_path)
+        assert len(imports) == 1
+        row = imports[0]
+        assert row["artist"] == "Artist"
+        assert row["title"] == "Title"
+        assert row["year"] == "2020"
+        assert row["filetype"] == "flac"
+        assert row["bytes"] == 300
+        assert row["file_count"] == 2
+        assert row["recorded_at"]
+
     def test_overview_serves_all_panels(self, s):
         _recorder(s)
         s.stats_start_run()
@@ -243,6 +262,8 @@ class TestReadApi:
         assert len(ov["runs"]) == 1
         assert ov["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
         assert {p["username"] for p in ov["peers"]} == {"u1", "u2"}
+        assert len(ov["imports"]) == 1
+        assert ov["imports"][0]["artist"] == "Artist"
         assert len(ov["failures"]) == 1
 
     def test_totals_and_recent_runs_reflect_in_progress_run(self, s):
@@ -268,7 +289,7 @@ class TestReadApi:
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
         assert ov == {"exists": False, "totals": {}, "runs": [],
-                      "quality": [], "peers": [], "failures": []}
+                      "quality": [], "peers": [], "imports": [], "failures": []}
 
 
 class TestSafety:
