@@ -71,15 +71,18 @@
               {{ "%dm %02ds"|format((r.duration_seconds // 60)|int, (r.duration_seconds % 60)|int) }}
             {% else %}—{% endif %}
           </td>
-          <td>{{ r.wanted_count }}</td>
-          <td>{{ r.searched_count }}</td>
-          <td><strong>{{ r.imported_count }}</strong></td>
+          <td>{{ r.wanted_count if r.wanted_count is not none else '—' }}</td>
+          <td>{{ r.searched_count if r.searched_count is not none else '—' }}</td>
+          <td><strong>{{ r.imported_count if r.imported_count is not none else '—' }}</strong></td>
           <td>
             {% if total_fail %}<span class="danger">{{ total_fail }}</span>
             {% else %}0{% endif %}
           </td>
           <td>{{ human_bytes(r.bytes_downloaded) }}</td>
-          <td class="{{ 'danger' if r.exit_status == 'fatal' else '' }}">{{ r.exit_status }}</td>
+          {# In-progress runs (finished_at IS NULL) have no exit_status yet — show
+             "running" rather than a bare "None". #}
+          <td class="{{ 'danger' if r.exit_status == 'fatal' else 'muted' if not r.exit_status else '' }}">
+            {{ r.exit_status if r.exit_status else 'running' if r.finished_at is none else '—' }}</td>
         </tr>
         {% endfor %}
       </tbody>
