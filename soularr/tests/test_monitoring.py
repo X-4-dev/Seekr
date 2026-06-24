@@ -520,6 +520,116 @@ class TestMonitorDownloads:
         assert "baduser" not in s.ignored_users
         assert len(s.load_rejections(s.rejections_path, 168)["baduser"]) == 1
 
+    def test_rejection_deferred_while_inprogress_file_present(self, s, mock_slskd, monkeypatch):
+        # Regression: when one file is "Completed, Rejected" and another is still
+        # InProgress, handle_rejected() must NOT immediately cancel the whole album.
+        # The rejection count must be recorded (user-blocking runs), but the album
+        # stays alive so the InProgress transfer can complete or fail on its own.
+        import threading
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("InProgress", 5, 100),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 100}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        any_downloading, _rf, _st = s._poll_cycle(grab_list, [], [], threading.Lock())
+        # Album must still be monitored — the InProgress track must not be cancelled.
+        assert cancelled == [], "cancel_and_delete must not fire while a file is InProgress"
+        assert 1 in grab_list, "album must stay in grab_list while a track is still downloading"
+        assert any_downloading is True
+        # Rejection was noted for user-blocking purposes.
+        assert len(s.user_rejections.get("u", [])) == 1
+        # The rejected file is marked so subsequent polls don't re-count the rejection.
+        rejected_file = next(f for f in grab_list[1]["files"] if f["filename"] == "fb")
+        assert rejected_file.get("rejection_noted") is True
+
+    def test_rejection_deferred_then_fires_once_all_terminal(self, s, mock_slskd, monkeypatch):
+        # After a rejection is deferred (InProgress file was present), the album must
+        # be deleted on the next poll where all files have reached terminal states.
+        # The user-blocking count must NOT be incremented again on the second cycle.
+        import threading
+        s.max_user_rejections = 5
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+
+        # First poll: file a is InProgress, file b is Rejected → defer deletion.
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("InProgress", 5, 100),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 100}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        s._poll_cycle(grab_list, [], [], threading.Lock())
+        assert cancelled == []
+        assert 1 in grab_list
+        assert len(s.user_rejections.get("u", [])) == 1  # counted once
+
+        # Second poll: file a now completed, file b still Rejected → delete now.
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 100, 0),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        failed = []
+        s._poll_cycle(grab_list, failed, [], threading.Lock())
+        assert cancelled, "cancel_and_delete must fire once all files are terminal"
+        assert 1 not in grab_list
+        assert len(failed) == 1
+        # Rejection count must not be double-incremented (still 1, not 2).
+        assert len(s.user_rejections.get("u", [])) == 1
+
+    def test_immediate_rejection_with_no_inprogress_files(self, s, mock_slskd, monkeypatch):
+        # When no files are InProgress/Queued at the time of rejection (all are in
+        # terminal states), the album must be deleted immediately — the deferral
+        # path must not apply to the all-terminal case.
+        s.max_user_rejections = 1
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        failed = []
+        s.monitor_downloads(grab_list, failed)
+        # All files terminal (Succeeded + Rejected) → immediate album deletion.
+        assert cancelled, "cancel_and_delete must fire when all files are terminal"
+        assert 1 not in grab_list
+        assert len(failed) == 1
+        assert "u" in s.ignored_users
+
     def test_status_fetch_failure_skips_album(self, s, mock_slskd, monkeypatch):
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         # get_download raises -> slskd_download_status returns False -> album skipped,

@@ -335,36 +335,67 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
 
     def handle_rejected(file, problems):
         """
-        On any rejection, immediately increments the rejecting user's rejection count
-        and blocks them if the threshold is reached. Then deletes the album so it will
-        be re-searched on the next run and a different user can be tried.
-        Returns True always — a rejection always ends monitoring of this album.
+        On any rejection, increments the rejecting user's rejection count and
+        blocks them if the threshold is reached. Then deletes the album so it
+        will be re-searched on the next run and a different user can be tried.
+
+        If other files in the album are still InProgress or Queued at the time
+        of the rejection, the album deletion is deferred: those transfers are
+        allowed to complete or fail on their own rather than being cancelled
+        mid-download. The user-blocking logic runs only on the first detection
+        (tracked via rejection_noted on the grab_list file entry). Once all
+        files have reached terminal states, the album is cleaned up.
+
+        Returns True if the album was deleted; False if deletion was deferred.
         """
         rejecting_user = file["username"]
-        # Drop rejections that have aged out of the decay window, then record this
-        # one. The effective tally is the number of recent timestamps.
-        recent = soularr.prune_old_rejections(soularr.user_rejections.get(rejecting_user, []), soularr.rejection_decay_hours)
-        recent.append(datetime.now().strftime(soularr.REJECTION_TS_FORMAT))
-        soularr.user_rejections[rejecting_user] = recent
-        rejection_count = len(recent)
-        # Persist immediately so the tally survives across runs (and a mid-run
-        # crash) rather than only living in memory for this invocation.
-        soularr.save_rejections(soularr.rejections_path, soularr.user_rejections)
-        logger.info(
-            f"User {rejecting_user} rejected a download "
-            f"({rejection_count}/{soularr.max_user_rejections}): {file['filename']}"
+        # Find this file's grab_list entry so we can track whether the
+        # rejection has already been noted (counted) on a previous cycle.
+        download_file = next(
+            (f for f in grab_list[album_id]["files"] if f["filename"] == file["filename"]),
+            None
         )
-        if rejection_count >= soularr.max_user_rejections:
-            if rejecting_user not in soularr.ignored_users:
-                soularr.ignored_users.append(rejecting_user)
-                soularr.save_rejected_users(
-                    soularr.rejected_users_path,
-                    soularr.load_rejected_users(soularr.rejected_users_path) + [rejecting_user]
-                )
-                logger.warning(
-                    f"User {rejecting_user} has been auto-added to ignored_users "
-                    f"after {rejection_count} rejected download(s)"
-                )
+        already_noted = download_file is not None and download_file.get("rejection_noted")
+        if not already_noted:
+            # First detection: record the rejection count and apply user blocking.
+            # Drop rejections that have aged out of the decay window, then record
+            # this one. The effective tally is the number of recent timestamps.
+            recent = soularr.prune_old_rejections(soularr.user_rejections.get(rejecting_user, []), soularr.rejection_decay_hours)
+            recent.append(datetime.now().strftime(soularr.REJECTION_TS_FORMAT))
+            soularr.user_rejections[rejecting_user] = recent
+            rejection_count = len(recent)
+            # Persist immediately so the tally survives across runs (and a mid-run
+            # crash) rather than only living in memory for this invocation.
+            soularr.save_rejections(soularr.rejections_path, soularr.user_rejections)
+            logger.info(
+                f"User {rejecting_user} rejected a download "
+                f"({rejection_count}/{soularr.max_user_rejections}): {file['filename']}"
+            )
+            if rejection_count >= soularr.max_user_rejections:
+                if rejecting_user not in soularr.ignored_users:
+                    soularr.ignored_users.append(rejecting_user)
+                    soularr.save_rejected_users(
+                        soularr.rejected_users_path,
+                        soularr.load_rejected_users(soularr.rejected_users_path) + [rejecting_user]
+                    )
+                    logger.warning(
+                        f"User {rejecting_user} has been auto-added to ignored_users "
+                        f"after {rejection_count} rejected download(s)"
+                    )
+        # Check whether any file is still actively transferring. If so, defer
+        # the album deletion so in-flight tracks can complete or fail on their
+        # own instead of being cancelled mid-download.
+        still_active = any(
+            f.get("status") and any(
+                kw in f["status"].get("state", "")
+                for kw in ("InProgress", "Queued")
+            )
+            for f in grab_list[album_id]["files"]
+        )
+        if still_active:
+            if download_file is not None:
+                download_file["rejection_noted"] = True
+            return False
         delete_album("Rejected download, re-queuing for next search run:", block_users=[rejecting_user])
         return True
 
