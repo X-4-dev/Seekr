@@ -150,6 +150,7 @@ import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, TypeVar
 from urllib.parse import urlencode
@@ -202,9 +203,30 @@ def _setup_logging(verbose: bool = False) -> None:
 
 _PUNCT_RE = re.compile(r"[^\w\s]")
 _WHITESPACE_RE = re.compile(r"\s+")
+_DIGIT_RUN_RE = re.compile(r"\d+")
 YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 
 YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
+
+# Tier 6 (fuzzy) thresholds — see find_matching_album. Kept in sync with
+# matching.py.
+FUZZY_RATIO = 0.85
+MIN_FUZZY_LEN = 8
+
+# Roman numerals i–xii mapped to Arabic digits, applied symmetrically in
+# fuzzy matching so "Step I" ↔ "Step 1".
+_ROMAN_MAP = {
+    "i": "1", "ii": "2", "iii": "3", "iv": "4",
+    "v": "5", "vi": "6", "vii": "7", "viii": "8",
+    "ix": "9", "x": "10", "xi": "11", "xii": "12",
+}
+
+# Words taggers/Discogs add or omit inconsistently around part numbers.
+# Titles differing only in these tokens are treated as the same release.
+_NOISE_TOKENS = frozenset({
+    "part", "pt", "vol", "volume", "chapter",
+    "act", "side", "disc", "disk", "ep", "lp",
+})
 
 # Ligatures and special characters that NFKD doesn't decompose. These need
 # explicit folding so e.g. "Mötley Crüe" ↔ "Motley Crue" and
@@ -239,6 +261,44 @@ def normalize_title(value: str) -> str:
 _T = TypeVar("_T", bound=dict)
 
 
+# NOTE: _fold_roman, _noise_token_equivalent, _digit_multiset and
+# find_matching_album below are a verbatim port of matching.py. The `seekr`
+# CLI ships standalone on the host (not in the server image), so it can't
+# import matching.py — keep the two copies in sync when either changes.
+def _fold_roman(norm: str) -> str:
+    """Replace standalone roman numeral tokens with Arabic equivalents.
+    Applied to already-normalized strings; symmetric, so the DB is untouched."""
+    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+
+
+def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
+    """True if the two token lists are the same title modulo noise tokens one
+    side added/omitted (e.g. "sunshine part 3" vs "sunshine 3"). Order is
+    preserved and a noise token only matches against absence, never against a
+    different token — so "Live EP" vs "Live LP" is correctly rejected."""
+    if len(a_tokens) < len(b_tokens):
+        shorter, longer = a_tokens, b_tokens
+    else:
+        shorter, longer = b_tokens, a_tokens
+    if len(shorter) == len(longer):
+        return False
+    i = 0
+    for tok in longer:
+        if i < len(shorter) and shorter[i] == tok:
+            i += 1
+        elif tok in _NOISE_TOKENS:
+            continue
+        else:
+            return False
+    return i == len(shorter)
+
+
+def _digit_multiset(value: str) -> list[str]:
+    """Sorted list of maximal digit runs in ``value``. The fuzzy tier uses it
+    to refuse matches whose numbers differ ("vol 2" vs "vol 3")."""
+    return sorted(_DIGIT_RUN_RE.findall(value))
+
+
 def find_matching_album(
     local_title: str,
     local_year: Optional[int],
@@ -252,6 +312,16 @@ def find_matching_album(
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
       3. Substring match (shortest title wins — most specific)
+      4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
+         "Sunshine Part 3" ↔ "Sunshine 3")
+      5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
+      6. Fuzzy: high character-similarity for typos/spelling drift
+         ("Farewell Andromedia" ↔ "Farewell Andromeda"). Guarded by a digit
+         multiset check (so "Vol 1" never matches "Vol 2") and a minimum
+         length, and only consulted when no earlier tier matched.
+
+    Ties within each tier are broken by earliest year, then by title length;
+    the fuzzy tier additionally prefers the highest similarity ratio.
 
     A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
     is unmatchable: an empty needle is a substring of everything, so it would
@@ -261,6 +331,8 @@ def find_matching_album(
     local_norm = normalize_title(local_title)
     if not local_norm:
         return None
+
+    candidates = list(candidates)  # materialise for multi-pass
 
     exact_year: list[_T] = []
     exact_title: list[_T] = []
@@ -289,10 +361,79 @@ def find_matching_album(
 
     if exact_year:
         return min(exact_year, key=lambda c: (c.get(year_key) or 9999))
+
     if exact_title:
         return min(exact_title, key=lambda c: (c.get(year_key) or 9999))
+
     if substring:
         return min(substring, key=lambda c: len(c.get(title_key, "")))
+
+    # Tier 4: roman numeral folding + noise-token tolerance.
+    roman_local = _fold_roman(local_norm)
+    local_tokens = roman_local.split()
+    tier4: list[_T] = []
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        roman_remote = _fold_roman(normalize_title(title))
+        if not roman_remote:
+            continue
+        if roman_local == roman_remote:
+            tier4.append(candidate)
+        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+            tier4.append(candidate)
+
+    if tier4:
+        return min(
+            tier4,
+            key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+        )
+
+    # Tier 5: space-fold match ("FunZone" vs "Fun Zone").
+    local_nospace = local_norm.replace(" ", "")
+    tier5: list[_T] = []
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        if normalize_title(title).replace(" ", "") == local_nospace:
+            tier5.append(candidate)
+
+    if tier5:
+        return min(
+            tier5,
+            key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+        )
+
+    # Tier 6: fuzzy — typos/spelling drift, guarded by a digit-run match and a
+    # minimum length so numbered siblings and short titles never collapse.
+    local_digits = _digit_multiset(roman_local)
+    best_ratio = 0.0
+    best: Optional[_T] = None
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        roman_remote = _fold_roman(normalize_title(title))
+        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+            continue
+        if _digit_multiset(roman_remote) != local_digits:
+            continue
+        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        if ratio < FUZZY_RATIO:
+            continue
+        key = (ratio, -(candidate.get(year_key) or 9999),
+               -len(candidate.get(title_key, "")))
+        if best is None or key > (
+            best_ratio, -(best.get(year_key) or 9999),
+            -len(best.get(title_key, "")),
+        ):
+            best_ratio, best = ratio, candidate
+
+    if best is not None:
+        return best
+
     return None
 
 

@@ -195,6 +195,61 @@ class FindMatchingAlbumTest(unittest.TestCase):
         candidates = [{"title": "Funzone", "year": 1988}]
         self.assertIsNone(find_matching_album("Fun Zone Extra", 1988, candidates))
 
+    # --- Tier 6: fuzzy (typo / spelling drift) ---
+
+    def test_fuzzy_typo_extra_letter(self):
+        # Local folder has a typo ("Andromedia"); the real release is
+        # "Andromeda". A single-character drift on a long title is a fuzzy
+        # match — no exact/substring/space-fold tier catches it.
+        candidates = [{"title": "Farewell Andromeda", "year": 1973}]
+        m = find_matching_album("Farewell Andromedia", None, candidates)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"], "Farewell Andromeda")
+
+    def test_fuzzy_picks_closest_ratio(self):
+        # Among several fuzzy candidates the highest similarity wins.
+        candidates = [
+            {"title": "Farewell Andromeda", "year": 1973},
+            {"title": "Farewell Andromedaaa", "year": 1999},
+        ]
+        m = find_matching_album("Farewell Andromedia", None, candidates)
+        self.assertEqual(m["title"], "Farewell Andromeda")
+
+    def test_fuzzy_digit_guard_rejects_numbered_siblings(self):
+        # Textually near-identical but the digit runs differ → never a match.
+        # "Greatest Hits Volume 1" vs "Greatest Hits Volume 2".
+        self.assertIsNone(find_matching_album(
+            "Greatest Hits Volume 1", None,
+            [{"title": "Greatest Hits Volume 2", "year": 2002}],
+        ))
+
+    def test_fuzzy_digit_guard_after_roman_fold(self):
+        # Roman numerals fold to digits BEFORE the guard runs. Without folding,
+        # "Concerto IV" and "Concerto VI" carry no digits and are highly
+        # similar (a two-char swap), so the fuzzy tier would match them. After
+        # folding they become "concerto 4" vs "concerto 6" — distinct digit
+        # runs — and are correctly rejected.
+        self.assertIsNone(find_matching_album(
+            "Concerto IV", None,
+            [{"title": "Concerto VI", "year": 1990}],
+        ))
+
+    def test_fuzzy_min_length_excludes_short_titles(self):
+        # Short titles where one edit swings the ratio too far stay exact-only:
+        # "Fear" must not fuzzy-match "Year".
+        self.assertIsNone(
+            find_matching_album("Fear", None, [{"title": "Year", "year": 1980}])
+        )
+
+    def test_fuzzy_low_similarity_rejected(self):
+        # A shared distinctive token but otherwise different titles
+        # ("2007 Xmas Mix" vs "Justice XMAS Mix") is below threshold AND fails
+        # the digit guard — deliberately left unmatched to avoid false hits.
+        self.assertIsNone(find_matching_album(
+            "2007 Xmas Mix", None,
+            [{"title": "Justice XMAS Mix", "year": 2007}],
+        ))
+
 
 class YearDirRegexTest(unittest.TestCase):
     def test_with_year(self):

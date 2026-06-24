@@ -12,12 +12,22 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import Iterable, Optional, TypeVar
 
 _PUNCT_RE = re.compile(r"[^\w\s]")
 _WHITESPACE_RE = re.compile(r"\s+")
 _GENRE_SEP_RE = re.compile(r"[-/_]+")
+_DIGIT_RUN_RE = re.compile(r"\d+")
 YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
+
+# Tier 6 (fuzzy) thresholds. A character-similarity ratio this high on a
+# title at least this long is, within a single artist's discography, almost
+# always a typo/spelling variant of the same release ("Farewell Andromedia"
+# vs "Farewell Andromeda"). The digit guard (see _digit_multiset) keeps it
+# from collapsing numbered siblings like "Vol 1" vs "Vol 2".
+FUZZY_RATIO = 0.85
+MIN_FUZZY_LEN = 8
 
 # Roman numerals i–xii mapped to Arabic digits. Applied symmetrically to
 # both local and remote titles in fuzzy matching so "Step I" ↔ "Step 1".
@@ -112,6 +122,15 @@ def _fold_roman(norm: str) -> str:
     return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
 
 
+def _digit_multiset(value: str) -> list[str]:
+    """Sorted list of maximal digit runs in ``value`` (a multiset as a sorted
+    list). Used by the fuzzy tier to refuse matches whose numbers differ:
+    "vol 2" and "vol 3" are textually near-identical but carry distinct digit
+    runs, so they must never fuzzy-match. Applied after roman folding, so
+    "step ii" ("step 2") and "step iii" ("step 3") are caught too."""
+    return sorted(_DIGIT_RUN_RE.findall(value))
+
+
 def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
     """True if ``a_tokens`` and ``b_tokens`` are the same title modulo
     noise tokens that one side *added or omitted* (e.g. "sunshine part 3"
@@ -197,8 +216,13 @@ def find_matching_album(
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
          "Sunshine Part 3" ↔ "Sunshine 3")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
+      6. Fuzzy: high character-similarity for typos/spelling drift
+         ("Farewell Andromedia" ↔ "Farewell Andromeda"). Guarded by a digit
+         multiset check (so "Vol 1" never matches "Vol 2") and a minimum
+         length, and only consulted when no earlier tier matched.
 
-    Ties within each tier are broken by earliest year, then by title length.
+    Ties within each tier are broken by earliest year, then by title length;
+    the fuzzy tier additionally prefers the highest similarity ratio.
 
     A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
     is unmatchable: an empty needle is a substring of everything, so it would
@@ -285,5 +309,39 @@ def find_matching_album(
             tier5,
             key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
         )
+
+    # Tier 6: fuzzy. Typos and spelling drift ("Farewell Andromedia" vs
+    # "Farewell Andromeda") survive every exact tier above. Accept a candidate
+    # only when its roman-folded title is highly similar to the local one AND
+    # carries the same digit runs — the digit guard is what stops numbered
+    # siblings ("Vol 1"/"Vol 2", "Step II"/"Step III") from collapsing. Short
+    # titles are excluded: there one edit swings the ratio too far to trust.
+    local_digits = _digit_multiset(roman_local)
+    best_ratio = 0.0
+    best: Optional[T] = None
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        roman_remote = _fold_roman(normalize_title(title))
+        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+            continue
+        if _digit_multiset(roman_remote) != local_digits:
+            continue
+        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        if ratio < FUZZY_RATIO:
+            continue
+        # Prefer the closest match; break ties by earliest year then shortest
+        # title, mirroring the deterministic ordering of the tiers above.
+        key = (ratio, -(candidate.get(year_key) or 9999),
+               -len(candidate.get(title_key, "")))
+        if best is None or key > (
+            best_ratio, -(best.get(year_key) or 9999),
+            -len(best.get(title_key, "")),
+        ):
+            best_ratio, best = ratio, candidate
+
+    if best is not None:
+        return best
 
     return None
