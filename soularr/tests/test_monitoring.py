@@ -411,7 +411,10 @@ class TestMonitorDownloads:
         assert 1 not in grab_list
         assert len(failed) == 1
 
-    def test_errored_requeue_failure_deletes_album(self, s, mock_slskd, monkeypatch):
+    def test_errored_requeue_failure_uses_retry_budget(self, s, mock_slskd, monkeypatch):
+        # A failed re-enqueue (e.g. slskd 30s timeout under load) must consume
+        # one retry slot rather than immediately deleting the album. The album
+        # should only be deleted once all max_file_retries slots are spent.
         clock = {"t": 1000.0}
 
         def fake_time():
@@ -421,10 +424,9 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s.time, "time", fake_time)
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
-        # Requeue itself fails -> album deleted once the back-off elapses and the
-        # requeue is attempted. Two files so the partial-failure (requeue) branch
-        # is reached rather than the all-files-failed shortcut.
-        monkeypatch.setattr(s, "slskd_do_enqueue", lambda username, files, file_dir: None)
+        requeue_calls = []
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: requeue_calls.append(1) or None)
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
             "a": ("Completed, Succeeded", 10, 0),
             "b": ("Completed, TimedOut", 5, 0),
@@ -440,8 +442,10 @@ class TestMonitorDownloads:
         }}
         failed = []
         s.monitor_downloads(grab_list, failed)
+        # Album eventually deleted — but only after the full retry budget is spent.
         assert 1 not in grab_list
         assert len(failed) == 1
+        assert len(requeue_calls) == s.max_file_retries
 
     def _reject_grab_list(self):
         return {1: {

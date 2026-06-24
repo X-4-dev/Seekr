@@ -551,17 +551,20 @@ def downloads_all_done(downloads):
     all_done = True
     error_list = []
     for file in downloads:
-        if file["status"] is not None:
-            if not file["status"]["state"] == "Completed, Succeeded":
-                all_done = False
-            if file["status"]["state"] in [
-                "Completed, Cancelled",
-                "Completed, TimedOut",
-                "Completed, Errored",
-                "Completed, Rejected",
-                "Completed, Aborted",
-            ]:
-                error_list.append(file)
+        if file["status"] is None:
+            # Status couldn't be read — not done, not a reportable error state.
+            all_done = False
+            continue
+        if not file["status"]["state"] == "Completed, Succeeded":
+            all_done = False
+        if file["status"]["state"] in [
+            "Completed, Cancelled",
+            "Completed, TimedOut",
+            "Completed, Errored",
+            "Completed, Rejected",
+            "Completed, Aborted",
+        ]:
+            error_list.append(file)
     if not len(error_list) > 0:
         error_list = None
     return all_done, error_list

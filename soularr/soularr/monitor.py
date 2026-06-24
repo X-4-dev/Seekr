@@ -262,8 +262,20 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                     download_file["id"] = requeue[0]["id"]
                     _ = soularr.slskd_download_status(grab_list[album_id]["files"])
                 else:
-                    delete_album("Failed grab of", block_users=[file["username"]])
-                    return True
+                    # Re-enqueue failed (e.g. slskd timed out surfacing the new
+                    # transfer). Treat this as one spent retry rather than giving
+                    # up immediately — a transient slskd timeout under load is not
+                    # the same as a peer permanently failing to deliver the file.
+                    if attempt >= max_retries:
+                        delete_album("Failed grab of", block_users=[file["username"]])
+                        return True
+                    delay = base_delay * (2 ** attempt)
+                    download_file["retry_after"] = now + delay
+                    download_file["retry"] = attempt + 1
+                    logger.warning(
+                        f"Re-enqueue failed (attempt {attempt + 1}/{max_retries}), "
+                        f"retrying in {delay:.0f}s: {file['filename']}"
+                    )
                 return False
             # First detection of this error (no retry_after). Give up if retries
             # are exhausted; otherwise schedule the next attempt.

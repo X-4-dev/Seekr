@@ -45,11 +45,19 @@ class TestDownloadsAllDone:
         assert all_done is False
         assert errors is None
 
-    def test_none_status_skipped(self, s):
+    def test_none_status_not_done(self, s):
+        # A file whose status couldn't be read must not be counted as complete.
         downloads = [{"status": None, "filename": "f"}]
         all_done, errors = s.downloads_all_done(downloads)
-        # None status doesn't flip all_done off in the loop body
-        assert all_done is True
+        assert all_done is False
+        assert errors is None
+
+    def test_none_status_with_other_succeeded_not_done(self, s):
+        # Even if all other files succeeded, a None-status file keeps all_done False.
+        downloads = [self._f("Completed, Succeeded"), {"status": None, "filename": "f2"}]
+        all_done, errors = s.downloads_all_done(downloads)
+        assert all_done is False
+        assert errors is None
 
 
 # --------------------------------------------------------------------------- #
