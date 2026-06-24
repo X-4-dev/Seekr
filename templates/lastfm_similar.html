@@ -4,8 +4,9 @@
 <p class="eyebrow">Last.fm similar</p>
 <h1>Import similar artists</h1>
 <p class="lead">Enter an artist (e.g. <em>Radiohead</em>) and seekr adds the artists
-  Last.fm considers similar — anchored on their MusicBrainz id and synced across
-  every source. Artists Last.fm has no MusicBrainz id for are skipped.</p>
+  Last.fm considers similar, synced across every source. Artists with a MusicBrainz
+  id are anchored there; others are resolved by name across MusicBrainz, Deezer, and
+  Discogs — only artists not found on any source are skipped.</p>
 
 <form class="lastfm-form" hx-post="/ui/lastfm-similar" hx-target="#lastfm-similar-result"
       hx-swap="outerHTML" hx-indicator="#lastfm-similar-busy">

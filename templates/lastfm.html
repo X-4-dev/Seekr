@@ -4,8 +4,9 @@
 <p class="eyebrow">Last.fm tag</p>
 <h1>Import by tag</h1>
 <p class="lead">Enter a Last.fm tag (e.g. <em>shoegaze</em>, <em>post-rock</em>) and seekr
-  adds the tag's top artists — anchored on their MusicBrainz id and synced across
-  every source. Artists Last.fm has no MusicBrainz id for are skipped.</p>
+  adds the tag's top artists, synced across every source. Artists with a MusicBrainz
+  id are anchored there; others are resolved by name across MusicBrainz, Deezer, and
+  Discogs — only artists not found on any source are skipped.</p>
 
 <form class="lastfm-form" hx-post="/ui/lastfm" hx-target="#lastfm-result"
       hx-swap="outerHTML" hx-indicator="#lastfm-busy">
