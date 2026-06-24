@@ -64,6 +64,11 @@ _DEFAULT_GLOBALS = {
     # behaviour most blocklist tests assert. Tests exercising the new per-peer
     # threshold override this explicitly.
     "max_peer_download_failures": 1,
+    # Per-file retry cap + back-off base. Defaults mirror production (5 retries,
+    # 30s base) so failed-file recovery tests that don't override them exercise
+    # the original behaviour. Tests with custom clocks rely on these being set.
+    "max_file_retries": 5,
+    "file_retry_base_delay": 30,
     "search_workers": 1,
     "search_min_interval": 0.0,
     # Tests default to no fetch retries (keeps call-count assertions simple) and a

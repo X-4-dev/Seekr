@@ -97,6 +97,15 @@ enable_download_blocklist = None
 download_block_decay_hours = None
 max_download_failures = None
 max_peer_download_failures = None
+# Per-file retry cap within a single download session. A failed file (Cancelled,
+# Aborted, TimedOut, Errored) is requeued to the same peer up to this many times
+# before the whole album is failed. 0 disables file-level retries entirely.
+# Default 5 (the original hardcoded value).
+max_file_retries = None
+# Initial back-off delay (seconds) before the first file retry. Each subsequent
+# retry doubles this: delay * 2^(attempt-1). Default 30s (the original flat
+# value), giving 30 / 60 / 120 / 240 / 480s for five retries.
+file_retry_base_delay = None
 search_workers = None
 search_min_interval = None
 per_artist_search = None

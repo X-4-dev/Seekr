@@ -167,7 +167,7 @@ class TestCancelAndDelete:
             "file_dir": "remote\\path\\AlbumFolder",
         }]
         s.cancel_and_delete(files)
-        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="1")
+        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="1", remove=True)
         assert not f.exists()
         # Empty source dir removed.
         assert not album_dir.exists()
@@ -547,7 +547,7 @@ class TestSlskdDoEnqueue:
         files = [{"filename": "dir\\song.flac", "size": 100}]
         result = s.slskd_do_enqueue("u", files, "dir")
         assert len(result) == 1
-        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="unwanted")
+        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="unwanted", remove=True)
 
     def test_timeout_when_files_never_appear(self, s, mock_slskd, monkeypatch):
         mock_slskd.transfers.enqueue.return_value = True

@@ -220,61 +220,64 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         """
         Recovery path for a single file that ended in a non-terminal-success
         state — TimedOut, Errored, Cancelled or Aborted. Retries the file up to
-        5 times before giving up; if it can't be recovered the *whole* album is
-        failed (delete_album) so it returns to the wanted list and is re-searched
-        next run. Crucially, the file is never dropped from tracking on its own:
-        a partially-successful album must never be imported truncated.
+        max_file_retries times before giving up; if it can't be recovered the
+        *whole* album is failed (delete_album) so it returns to the wanted list
+        and is re-searched next run. Crucially, the file is never dropped from
+        tracking on its own: a partially-successful album must never be imported
+        truncated.
 
         Cancelled/Aborted are treated identically to TimedOut/Errored. A peer (or
         slskd) killing one transfer mid-album is transient — often the peer went
         offline — so it deserves the same retry, and on permanent failure the
         album fails as a unit rather than importing short.
 
-        Uses a non-blocking 30s back-off: on first detection the file is given a
-        "retry_after" timestamp and we return immediately so the monitor loop
-        keeps polling every other album. The actual requeue happens on a later
-        poll cycle once the back-off has elapsed.
+        Uses a non-blocking exponential back-off: on first detection the file is
+        given a "retry_after" timestamp (file_retry_base_delay * 2^attempt seconds
+        from now) and we return immediately so the monitor loop keeps polling every
+        other album. The actual requeue happens on a later poll cycle once the
+        back-off has elapsed.
         Returns True if the album was deleted and the outer loop should break.
         """
         if len(problems) == len(grab_list[album_id]["files"]):
             delete_album("Failed grab of", block_users=[p["username"] for p in problems])
             return True
+        max_retries = soularr.max_file_retries
+        base_delay = soularr.file_retry_base_delay
         for download_file in grab_list[album_id]["files"]:
-            if file["filename"] == download_file["filename"]:
-                now = time.time()
-                # First time we see this error: schedule a delayed requeue
-                # instead of blocking the whole loop with a sleep.
-                if "retry_after" not in download_file:
-                    download_file["retry_after"] = now + 30
-                    logger.info(f"Download error, scheduling requeue in 30s: {file['filename']}")
-                    return False
+            if file["filename"] != download_file["filename"]:
+                continue
+            now = time.time()
+            attempt = download_file.get("retry", 0)
+            if "retry_after" in download_file:
                 # Back-off not elapsed yet — leave it for a future poll cycle.
                 if now < download_file["retry_after"]:
                     return False
-                # Back-off elapsed: perform the requeue now.
+                # Back-off elapsed: perform the requeue.
                 del download_file["retry_after"]
-                if "retry" not in download_file:
-                    download_file["retry"] = 0
-                download_file["retry"] += 1
-                if download_file["retry"] < 5:
-                    size = file["size"]
-                    data_dict = [{"filename": file["filename"], "size": size}]
-                    logger.info(
-                        f"Download error (attempt {download_file['retry']}/5). Requeue file: {file['filename']}")
-                    requeue = soularr.slskd_do_enqueue(
-                        file["username"],
-                        data_dict,
-                        file["file_dir"],
-                    )
-                    if requeue is not None:
-                        download_file["id"] = requeue[0]["id"]
-                        _ = soularr.slskd_download_status(grab_list[album_id]["files"])
-                    else:
-                        delete_album("Failed grab of", block_users=[file["username"]])
-                        return True
+                size = file["size"]
+                data_dict = [{"filename": file["filename"], "size": size}]
+                logger.info(f"Requeueing file (attempt {attempt}/{max_retries}): {file['filename']}")
+                requeue = soularr.slskd_do_enqueue(file["username"], data_dict, file["file_dir"])
+                if requeue is not None:
+                    download_file["id"] = requeue[0]["id"]
+                    _ = soularr.slskd_download_status(grab_list[album_id]["files"])
                 else:
                     delete_album("Failed grab of", block_users=[file["username"]])
                     return True
+                return False
+            # First detection of this error (no retry_after). Give up if retries
+            # are exhausted; otherwise schedule the next attempt.
+            if attempt >= max_retries:
+                delete_album("Failed grab of", block_users=[file["username"]])
+                return True
+            delay = base_delay * (2 ** attempt)
+            download_file["retry_after"] = now + delay
+            download_file["retry"] = attempt + 1
+            logger.info(
+                f"Download error (attempt {attempt + 1}/{max_retries}), "
+                f"scheduling requeue in {delay:.0f}s: {file['filename']}"
+            )
+            return False
         return False
 
     def handle_status_read_failure(album_id):

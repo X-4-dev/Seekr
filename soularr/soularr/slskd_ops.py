@@ -21,7 +21,7 @@ def cancel_and_delete(files):
     affected_dirs = set()
     for file in files:
         try:
-            soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"])
+            soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
         except Exception:
             logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
         delete_dir = file["file_dir"].split("\\")[-1]
@@ -350,10 +350,14 @@ def slskd_do_enqueue(username, files, file_dir):
                 "size": slskd_file["size"],
             })
         else:
-            # SLSKD queued this file but we didn't request it — cancel it
+            # SLSKD queued this file but we didn't request it — cancel it.
+            # remove=True so it's also dropped from slskd's Downloads page: we
+            # never track these files (no id is stored), so this is the only
+            # opportunity to clean them up; otherwise they'd linger as orphaned
+            # "Cancelled" rows forever.
             logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
             try:
-                soularr.slskd.transfers.cancel_download(username=username, id=slskd_file["id"])
+                soularr.slskd.transfers.cancel_download(username=username, id=slskd_file["id"], remove=True)
             except Exception:
                 logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
     return downloads

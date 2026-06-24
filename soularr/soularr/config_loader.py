@@ -264,6 +264,16 @@ def load_settings(cfg):
     # from the wanted list. Clamp to >= 1 so a bad value can't disable blocking
     # entirely. Default 3.
     soularr.max_peer_download_failures = max(1, cfg.getint("Search Settings", "max_peer_download_failures", fallback=3))
+    # Per-file retry cap within a single download session. A failed file
+    # (Cancelled, Aborted, TimedOut, Errored) is requeued to the same peer up to
+    # this many times before the whole album is failed. 0 disables file-level
+    # retries entirely. Floored at 0. Default 5 (the original hardcoded value).
+    soularr.max_file_retries = max(0, cfg.getint("Search Settings", "max_file_retries", fallback=5))
+    # Initial back-off delay (seconds) before the first file retry. Each
+    # subsequent retry doubles this value: delay * 2^(attempt-1). Floored at 1
+    # so a zero/negative config can't produce instant retries. Default 30s (the
+    # original flat delay), giving 30 / 60 / 120 / 240 / 480s for five retries.
+    soularr.file_retry_base_delay = max(1, cfg.getint("Search Settings", "file_retry_base_delay", fallback=30))
     # Number of album searches to run concurrently. 1 = original sequential behavior.
     # Clamp to >= 1 so a bad/zero/negative config value can't disable searching.
     soularr.search_workers = max(1, cfg.getint("Search Settings", "search_workers", fallback=1))
