@@ -3312,7 +3312,7 @@ def cmd_lastfm_tag_import(args: list[str]) -> None:
           f"{result.get('requested', 0)} artists returned")
     print(f"  added:           {result.get('added', 0)}")
     print(f"  already present: {result.get('already_existing', 0)}")
-    print(f"  no MusicBrainz id (skipped): {result.get('no_mbid', 0)}")
+    print(f"  not found on any source (skipped): {result.get('no_mbid', 0)}")
     failed = result.get("failed", 0)
     if failed:
         print(f"  failed:          {failed}")
@@ -3366,7 +3366,7 @@ def cmd_lastfm_similar_import(args: list[str]) -> None:
           f"{result.get('requested', 0)} artists returned")
     print(f"  added:           {result.get('added', 0)}")
     print(f"  already present: {result.get('already_existing', 0)}")
-    print(f"  no MusicBrainz id (skipped): {result.get('no_mbid', 0)}")
+    print(f"  not found on any source (skipped): {result.get('no_mbid', 0)}")
     failed = result.get("failed", 0)
     if failed:
         print(f"  failed:          {failed}")

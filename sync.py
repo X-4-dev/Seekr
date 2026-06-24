@@ -1217,9 +1217,11 @@ def import_lastfm_tag(
 ) -> dict:
     """Import the top `count` artists of a Last.fm tag.
 
-    Fetches the tag's top artists, then adds (and initial-syncs) each one that
-    carries a MusicBrainz id, anchored on MusicBrainz. Artists without an mbid
-    are skipped and tallied — Last.fm leaves the field empty for many of them.
+    Fetches the tag's top artists, then adds (and initial-syncs) each one.
+    Artists carrying a MusicBrainz id are anchored on MusicBrainz; those
+    without one (Last.fm leaves the field empty for many) are resolved by name
+    against MusicBrainz, Deezer, then Discogs. Only artists no source can
+    resolve are skipped and tallied.
 
     See ``_import_artist_list`` for the shared add/sync mechanics and the
     summary shape (the seed label here is ``tag``).
@@ -1247,9 +1249,10 @@ def import_lastfm_similar(
     """Import the top `count` artists Last.fm considers similar to `seed_artist`.
 
     Fetches the seed artist's similar artists, then adds (and initial-syncs)
-    each one that carries a MusicBrainz id, anchored on MusicBrainz. Artists
-    without an mbid are skipped and tallied — Last.fm leaves the field empty for
-    many of them.
+    each one. Artists carrying a MusicBrainz id are anchored on MusicBrainz;
+    those without one (Last.fm leaves the field empty for many) are resolved by
+    name against MusicBrainz, Deezer, then Discogs. Only artists no source can
+    resolve are skipped and tallied.
 
     See ``_import_artist_list`` for the shared add/sync mechanics and the
     summary shape (the seed label here is ``seed_artist``).
@@ -1275,13 +1278,16 @@ def _import_artist_list(
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
-    """Add (and initial-sync) each Last.fm-discovered artist that has an mbid.
+    """Add (and initial-sync) each Last.fm-discovered artist.
 
     Shared by `import_lastfm_tag` and `import_lastfm_similar`: the only thing
     that differs between them is how `artists` was produced and how the seed is
     labelled in the summary (`seed_key`/`seed_value`, e.g. ``tag``/``"shoegaze"``
-    or ``seed_artist``/``"Radiohead"``). Each artist is added anchored on its
-    MusicBrainz id; ones without an mbid are skipped and tallied. Per-artist
+    or ``seed_artist``/``"Radiohead"``). An artist carrying a Last.fm-supplied
+    MusicBrainz id is anchored on MusicBrainz directly; one without is resolved
+    by name against MusicBrainz, then Deezer, then Discogs (in that order) and
+    anchored on the first source that matches. Only artists that no source can
+    resolve land in the ``no_mbid`` bucket (skipped and tallied). Per-artist
     syncs run on a bounded thread pool (same worker model as sync_all_artists),
     so a rotating proxy's lanes are exercised.
 
@@ -1313,11 +1319,7 @@ def _import_artist_list(
         "no_mbid_names": [],
     }
 
-    addable = [a for a in artists if a.get("mbid")]
-    summary["no_mbid_names"] = sorted(
-        a["name"] for a in artists if not a.get("mbid")
-    )
-    summary["no_mbid"] = len(summary["no_mbid_names"])
+    addable = artists
     if not addable:
         return summary
 
@@ -1353,14 +1355,67 @@ def _import_artist_list(
         db.set_wanted_for_artist(artist_id, True)
 
     def _do(artist: dict) -> dict:
-        result = add_and_sync_artist(
-            sources, db,
-            source="musicbrainz",
-            source_artist_id=artist["mbid"],
-            name=artist["name"],
-            mb_id=artist["mbid"],
-            monitor_mode=monitor_mode,
-        )
+        if artist.get("mbid"):
+            result = add_and_sync_artist(
+                sources, db,
+                source="musicbrainz",
+                source_artist_id=artist["mbid"],
+                name=artist["name"],
+                mb_id=artist["mbid"],
+                monitor_mode=monitor_mode,
+            )
+        else:
+            # LastFM didn't supply an MBID — try name-based resolution across
+            # all three sources before giving up. MB first (most authoritative),
+            # then Deezer (widest catalog), then Discogs (exact-match-only so
+            # safest but narrowest). Each resolve_artist logs a warning when it
+            # falls back to a best-effort pick, keeping mismatches auditable.
+            resolve_name = strip_disambiguation(artist["name"])
+            mb_id = deezer_id = discogs_id = None
+            try:
+                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
+            except Exception:
+                log.exception("MB resolve_artist failed for %s", resolve_name)
+            if mb_id:
+                result = add_and_sync_artist(
+                    sources, db,
+                    source="musicbrainz",
+                    source_artist_id=mb_id,
+                    name=artist["name"],
+                    mb_id=mb_id,
+                    monitor_mode=monitor_mode,
+                )
+            else:
+                try:
+                    deezer_id = sources.deezer.resolve_artist(resolve_name)
+                except Exception:
+                    log.exception("Deezer resolve_artist failed for %s", resolve_name)
+                if deezer_id:
+                    result = add_and_sync_artist(
+                        sources, db,
+                        source="deezer",
+                        source_artist_id=str(deezer_id),
+                        name=artist["name"],
+                        deezer_id=deezer_id,
+                        monitor_mode=monitor_mode,
+                    )
+                else:
+                    try:
+                        discogs_id = sources.discogs.resolve_artist(resolve_name)
+                    except Exception:
+                        log.exception("Discogs resolve_artist failed for %s", resolve_name)
+                    if discogs_id:
+                        result = add_and_sync_artist(
+                            sources, db,
+                            source="discogs",
+                            source_artist_id=str(discogs_id),
+                            name=artist["name"],
+                            discogs_id=discogs_id,
+                            monitor_mode=monitor_mode,
+                        )
+                    else:
+                        return {"status": "unresolved"}
+
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -1393,7 +1448,10 @@ def _import_artist_list(
                 summary["errors"].append(f"{artist['name']}: {exc}")
                 log.exception("Last.fm import failed for %s", artist["name"])
                 continue
-            if result["status"] == "ok":
+            if result["status"] == "unresolved":
+                summary["no_mbid"] += 1
+                summary["no_mbid_names"].append(artist["name"])
+            elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])
             else:  # "exists"
@@ -1403,6 +1461,7 @@ def _import_artist_list(
     # Futures complete out of order; present each bucket alphabetically.
     summary["added_names"].sort()
     summary["already_existing_names"].sort()
+    summary["no_mbid_names"].sort()
     return summary
 
 

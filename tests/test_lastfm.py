@@ -202,6 +202,15 @@ class _FakeLastfm:
         return self._artists
 
 
+class _FakeResolver:
+    """Stub for musicbrainz/deezer/discogs that returns a fixed value."""
+    def __init__(self, return_value=None):
+        self._rv = return_value
+
+    def resolve_artist(self, name):
+        return self._rv
+
+
 class _FakeDb:
     """Minimal db stand-in for the importer's wanted-marking path.
 
@@ -231,10 +240,19 @@ class _FakeDb:
 
 
 class ImportLastfmTagTest(unittest.TestCase):
-    def _sources(self, artists):
-        return SimpleNamespace(lastfm=_FakeLastfm(artists))
+    def _sources(self, artists, *, mb_rv=None, dz_rv=None, dc_rv=None):
+        """Build a sources stub. mb_rv/dz_rv/dc_rv set the return value of each
+        source's resolve_artist for tests that exercise the no-MBID fallback."""
+        return SimpleNamespace(
+            lastfm=_FakeLastfm(artists),
+            musicbrainz=_FakeResolver(mb_rv),
+            deezer=_FakeResolver(dz_rv),
+            discogs=_FakeResolver(dc_rv),
+        )
 
-    def test_skips_artists_without_mbid(self):
+    def test_no_mbid_falls_through_to_no_mbid_bucket_when_all_resolvers_fail(self):
+        # An artist without a LastFM-supplied MBID is tried against all three
+        # source resolvers; if all return None it lands in no_mbid, never added.
         artists = [
             {"name": "Has", "mbid": "uuid-1"},
             {"name": "Missing", "mbid": None},
@@ -246,6 +264,7 @@ class ImportLastfmTagTest(unittest.TestCase):
             return {"status": "ok", "existed_by": None, "artist_id": 1,
                     "albums_synced": 0, "tracks_fetched": 0}
 
+        # All resolvers return None (default _FakeResolver behaviour).
         with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
             summary = sync.import_lastfm_tag(
                 self._sources(artists), _FakeDb(), "shoegaze", 25,
@@ -256,12 +275,88 @@ class ImportLastfmTagTest(unittest.TestCase):
         # Names accompany the counts so the UI can list each bucket.
         self.assertEqual(summary["added_names"], ["Has"])
         self.assertEqual(summary["no_mbid_names"], ["Missing"])
-        # Only the artist with an mbid was added, anchored on MusicBrainz.
+        # Only the artist with an MBID was added, anchored on MusicBrainz.
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["source"], "musicbrainz")
         self.assertEqual(calls[0]["source_artist_id"], "uuid-1")
         self.assertEqual(calls[0]["mb_id"], "uuid-1")
         self.assertEqual(calls[0]["monitor_mode"], "all")  # default
+
+    def test_no_mbid_resolved_via_mb_name(self):
+        # When MB name-resolution succeeds the artist is added anchored on MB.
+        artists = [{"name": "NoId", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 5,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, mb_rv="mb-uuid-99"),
+                _FakeDb(), "post-rock", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["source"], "musicbrainz")
+        self.assertEqual(calls[0]["source_artist_id"], "mb-uuid-99")
+        self.assertEqual(calls[0]["mb_id"], "mb-uuid-99")
+
+    def test_no_mbid_resolved_via_deezer(self):
+        # When MB returns None but Deezer resolves, artist anchors on Deezer.
+        artists = [{"name": "NoId", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 6,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, mb_rv=None, dz_rv=42),
+                _FakeDb(), "ambient", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["source"], "deezer")
+        self.assertEqual(calls[0]["source_artist_id"], "42")
+        self.assertEqual(calls[0]["deezer_id"], 42)
+
+    def test_no_mbid_resolved_via_discogs(self):
+        # MB and Deezer return None; Discogs exact-match resolves the artist.
+        artists = [{"name": "NoId", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 3, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, mb_rv=None, dz_rv=None, dc_rv=99),
+                _FakeDb(), "drone", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["source"], "discogs")
+        self.assertEqual(calls[0]["source_artist_id"], "99")
+        self.assertEqual(calls[0]["discogs_id"], 99)
+
+    def test_empty_artist_list_returns_early(self):
+        # An empty list exits before the thread pool is constructed.
+        with patch.object(sync, "add_and_sync_artist") as add_mock:
+            summary = sync.import_lastfm_tag(
+                self._sources([]), _FakeDb(), "x", 25,
+            )
+        add_mock.assert_not_called()
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(summary["added"], 0)
 
     def test_tallies_existing_and_failed(self):
         artists = [
@@ -293,7 +388,9 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(len(summary["errors"]), 1)
         self.assertIn("Boom", summary["errors"][0])
 
-    def test_no_addable_artists_returns_early(self):
+    def test_all_unresolvable_artists_end_in_no_mbid_bucket(self):
+        # When no artist can be resolved by any source, add_and_sync_artist is
+        # never called and every artist lands in the no_mbid bucket.
         artists = [{"name": "A", "mbid": None}, {"name": "B", "mbid": None}]
         with patch.object(sync, "add_and_sync_artist") as add_mock:
             summary = sync.import_lastfm_tag(
@@ -301,6 +398,7 @@ class ImportLastfmTagTest(unittest.TestCase):
             )
         add_mock.assert_not_called()
         self.assertEqual(summary["no_mbid"], 2)
+        self.assertEqual(summary["no_mbid_names"], ["A", "B"])
         self.assertEqual(summary["added"], 0)
 
     def test_monitor_all_marks_new_and_existing_artists_wanted(self):
@@ -397,11 +495,17 @@ class ImportLastfmTagTest(unittest.TestCase):
 
 class ImportLastfmSimilarTest(unittest.TestCase):
     """import_lastfm_similar shares _import_artist_list with the tag importer,
-    so these confirm the seed-label difference plus the shared mbid-filter,
-    wanted-marking, and resync behavior through the similar entry point."""
+    so these confirm the seed-label difference plus the shared resolution
+    fallback, wanted-marking, and resync behavior through the similar entry
+    point. Full resolution-chain coverage lives in ImportLastfmTagTest."""
 
-    def _sources(self, artists):
-        return SimpleNamespace(lastfm=_FakeLastfm(artists))
+    def _sources(self, artists, *, mb_rv=None, dz_rv=None, dc_rv=None):
+        return SimpleNamespace(
+            lastfm=_FakeLastfm(artists),
+            musicbrainz=_FakeResolver(mb_rv),
+            deezer=_FakeResolver(dz_rv),
+            discogs=_FakeResolver(dc_rv),
+        )
 
     def test_summary_uses_seed_artist_label(self):
         artists = [{"name": "Has", "mbid": "uuid-1"}]
@@ -420,7 +524,9 @@ class ImportLastfmSimilarTest(unittest.TestCase):
         self.assertEqual(summary["requested"], 1)
         self.assertEqual(summary["added"], 1)
 
-    def test_skips_artists_without_mbid(self):
+    def test_no_mbid_falls_through_to_no_mbid_bucket_when_all_resolvers_fail(self):
+        # Confirms the shared resolution-fallback path through the similar
+        # entry point: unresolvable artists end up in no_mbid, not added.
         artists = [
             {"name": "Has", "mbid": "uuid-1"},
             {"name": "Missing", "mbid": None},
@@ -474,7 +580,7 @@ class ImportLastfmSimilarTest(unittest.TestCase):
         self.assertEqual(summary["already_existing_names"], ["Old"])
         self.assertIn("Boom", summary["errors"][0])
 
-    def test_no_addable_artists_returns_early(self):
+    def test_all_unresolvable_artists_end_in_no_mbid_bucket(self):
         artists = [{"name": "A", "mbid": None}, {"name": "B", "mbid": None}]
         with patch.object(sync, "add_and_sync_artist") as add_mock:
             summary = sync.import_lastfm_similar(
