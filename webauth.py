@@ -248,7 +248,7 @@ _USER_EXTRA_ALLOW = [
     _compile("POST", r"/ui/artists/{id}/wanted"),     # Want all missing
     _compile("POST", r"/ui/albums/{id}/wanted"),      # Mark an album wanted
     _compile("GET", r"/ui/add"),                      # Add page
-    _compile("GET", r"/ui/partials/discogs-search"),  # Add: Discogs search
+    _compile("GET", r"/ui/partials/artist-search"),   # Add: artist search
     _compile("POST", r"/ui/add"),                     # Add: submit
     _compile("GET", r"/ui/partials/add-status"),      # Add: status poll
     _compile("GET", r"/ui/lastfm"),                   # Last.fm page

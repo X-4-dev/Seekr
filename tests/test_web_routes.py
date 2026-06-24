@@ -53,6 +53,9 @@ class _FakeResolver:
     def resolve_artist(self, name):
         return None
 
+    def search_artists(self, query):
+        return []
+
 
 class _FakeSources:
     def __init__(self):
@@ -281,9 +284,58 @@ class UiGetPageTest(_RouteFixture):
 
     def test_add_page_and_search_partial(self):
         self.assertEqual(self.client.get("/ui/add", headers=_HEADERS).status_code, 200)
-        r = self.client.get("/ui/partials/discogs-search?q=x", headers=_HEADERS)
+        r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Result", r.text)  # from _FakeDiscogs
+
+    def test_search_partial_falls_back_to_musicbrainz_when_discogs_empty(self):
+        # Discogs returns nothing -> cascade to MusicBrainz, which carries a
+        # source badge ("MusicBrainz", not the title-filter's "Musicbrainz").
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]), \
+             patch.object(
+                 sources.musicbrainz, "search_artists",
+                 return_value=[{
+                     "source": "musicbrainz", "source_artist_id": "uuid-1",
+                     "name": "MB Artist", "thumb": None,
+                 }],
+             ):
+            r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("MB Artist", r.text)
+        self.assertIn("MusicBrainz", r.text)
+        self.assertNotIn("Musicbrainz", r.text)
+
+    def test_search_partial_falls_back_to_deezer_when_others_empty(self):
+        sources = main.app.state.sources
+        with patch.object(sources.discogs, "search_artists", return_value=[]), \
+             patch.object(sources.musicbrainz, "search_artists", return_value=[]), \
+             patch.object(
+                 sources.deezer, "search_artists",
+                 return_value=[{
+                     "source": "deezer", "source_artist_id": "99",
+                     "name": "DZ Artist", "thumb": None,
+                 }],
+             ):
+            r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
+        self.assertIn("DZ Artist", r.text)
+        self.assertIn("Deezer", r.text)
+
+    def test_search_partial_discogs_error_falls_through(self):
+        # A Discogs exception must not abort the cascade; MB still gets a shot.
+        sources = main.app.state.sources
+        with patch.object(
+                 sources.discogs, "search_artists", side_effect=RuntimeError("boom")), \
+             patch.object(
+                 sources.musicbrainz, "search_artists",
+                 return_value=[{
+                     "source": "musicbrainz", "source_artist_id": "uuid-2",
+                     "name": "Recovered", "thumb": None,
+                 }],
+             ):
+            r = self.client.get("/ui/partials/artist-search?q=x", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Recovered", r.text)
 
     def test_artist_detail_and_albums_fragment(self):
         aid = self._artist("Detail", thumb="http://cdn.example/artist.jpg")
@@ -1033,7 +1085,7 @@ class AddArtistRouteTest(_RouteFixture):
         )
 
     def _post(self, **data):
-        base = {"discogs_id": "5", "name": "New", "csrf": "x"}
+        base = {"source": "discogs", "source_artist_id": "5", "name": "New", "csrf": "x"}
         base.update(data)
         return self.client.post("/ui/add", headers=_HEADERS, data=base)
 
@@ -1145,6 +1197,43 @@ class AddArtistRouteTest(_RouteFixture):
         self.assertIsNone(self.db.find_artist_by_any_cross_ref(discogs_id=5))
         r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
         self.assertIn("failed", r.text)
+
+    def test_add_musicbrainz_source(self):
+        # A MUUID anchors on MB; source_artist_id stays a string and no int()
+        # coercion happens. add_and_sync_artist is patched so no real sync runs.
+        with self._no_csrf(), patch.object(web, "add_and_sync_artist") as add:
+            add.return_value = {
+                "status": "ok", "existed_by": None, "artist_id": 1,
+                "albums_synced": 0, "tracks_fetched": 0,
+            }
+            r = self._post(source="musicbrainz", source_artist_id="abc-123")
+        self.assertEqual(r.status_code, 200)
+        _, kwargs = add.call_args
+        self.assertEqual(kwargs["source"], "musicbrainz")
+        self.assertEqual(kwargs["source_artist_id"], "abc-123")
+        self.assertEqual(kwargs["mb_id"], "abc-123")
+        self.assertIsNone(kwargs["discogs_id"])
+        self.assertIsNone(kwargs["deezer_id"])
+        self.assertFalse(web._add_lock.locked())
+
+    def test_add_non_numeric_id_for_integer_source_does_not_leak_lock(self):
+        # A non-numeric id for an integer-keyed source (discogs/deezer) must be
+        # rejected at the HTTP boundary with the friendly panel, never a 500,
+        # and crucially must not leave _add_lock held (which would wedge every
+        # future add). add_and_sync_artist must never be reached.
+        with self._no_csrf(), patch.object(web, "add_and_sync_artist") as add:
+            r = self._post(source="discogs", source_artist_id="not-a-number")
+        self.assertEqual(r.status_code, 200)
+        add.assert_not_called()
+        self.assertFalse(web._add_lock.locked())
+        self.assertIn("Invalid artist selection", r.text)
+
+    def test_add_unknown_source_rejected(self):
+        with self._no_csrf(), patch.object(web, "add_and_sync_artist") as add:
+            r = self._post(source="bandcamp", source_artist_id="5")
+        add.assert_not_called()
+        self.assertFalse(web._add_lock.locked())
+        self.assertIn("Invalid artist selection", r.text)
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

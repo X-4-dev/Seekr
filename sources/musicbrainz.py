@@ -167,6 +167,36 @@ class MusicBrainzClient(BaseClient):
         )
         return best.get("id")
 
+    def search_artists(self, query: str, limit: int = 10) -> list[dict]:
+        """Search for artists by name and return up to `limit` candidates.
+
+        Results are sorted by MB score descending. Thumbnails are not
+        available from the MB search API, so `thumb` is always None.
+        """
+        data = self.get(
+            "/artist",
+            params={"query": f'artist:"{query}"', "limit": limit},
+        ) or {}
+
+        artists = data.get("artists") or []
+
+        def _score(a: dict) -> int:
+            try:
+                return int(a.get("score") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        return [
+            {
+                "source": "musicbrainz",
+                "source_artist_id": a["id"],
+                "name": a.get("name", ""),
+                "thumb": None,
+            }
+            for a in sorted(artists, key=_score, reverse=True)
+            if a.get("id")
+        ]
+
     # ------------------------------------------------------------------
     # Release group listing
     # ------------------------------------------------------------------

@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Add artist — seekr{% endblock %}
 {% block content %}
-<p class="eyebrow">Discogs search</p>
+<p class="eyebrow">Artist search</p>
 <h1>Add artist</h1>
-<p class="lead">Search Discogs by name, then add the match — seekr cross-resolves
-  MusicBrainz and Deezer and pulls the full discography.</p>
+<p class="lead">Search by name — tries Discogs, MusicBrainz, and Deezer in order.
+  seekr cross-resolves all three sources and pulls the full discography.</p>
 <div class="add-controls">
-  <input class="search" type="search" name="q" placeholder="Search Discogs…"
+  <input class="search" type="search" name="q" placeholder="Search by name…"
          autocomplete="off" autofocus
-         hx-get="/ui/partials/discogs-search"
+         hx-get="/ui/partials/artist-search"
          hx-trigger="input changed delay:300ms, search"
          hx-target="#search-results">
   {% if can_monitor %}

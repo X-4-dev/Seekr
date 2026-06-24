@@ -133,6 +133,34 @@ class DeezerClient(BaseClient):
         )
         return best.get("id")
 
+    def search_artists(self, query: str, limit: int = 10) -> list[dict]:
+        """Search for artists by name and return up to `limit` candidates.
+
+        Results are sorted by nb_album descending — same catalog-size bias as
+        resolve_artist — so the canonical artist page ranks above thin tribute
+        or karaoke duplicates that share the same display name.
+        """
+        data = self.get(
+            "/search/artist",
+            params={"q": query, "limit": limit},
+        ) or {}
+
+        results = data.get("data") or []
+
+        def _catalog_size(r: dict) -> tuple[int, int]:
+            return (r.get("nb_album") or 0, r.get("nb_fan") or 0)
+
+        return [
+            {
+                "source": "deezer",
+                "source_artist_id": str(r["id"]),
+                "name": r.get("name", ""),
+                "thumb": r.get("picture_small"),
+            }
+            for r in sorted(results, key=_catalog_size, reverse=True)
+            if r.get("id")
+        ]
+
     def get_artist_meta(self, deezer_artist_id: int) -> Optional[RemoteArtistMeta]:
         """Fetch an artist's picture URLs. Deezer is the best free artist-
         image source (Last.fm dropped real images from its API), but carries

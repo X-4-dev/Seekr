@@ -307,7 +307,7 @@ class CanAccessRoleTest(unittest.TestCase):
             ("POST", "/ui/albums/9/wanted"),      # mark album wanted
             ("GET", "/ui/add"),
             ("POST", "/ui/add"),
-            ("GET", "/ui/partials/discogs-search"),
+            ("GET", "/ui/partials/artist-search"),
             ("GET", "/ui/partials/add-status"),
             ("GET", "/ui/lastfm"),
             ("POST", "/ui/lastfm"),

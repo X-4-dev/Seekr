@@ -575,17 +575,32 @@ def add_page(request: Request):
     )
 
 
-@router.get("/ui/partials/discogs-search", include_in_schema=False)
-def partial_discogs_search(request: Request, q: str = ""):
+@router.get("/ui/partials/artist-search", include_in_schema=False)
+def partial_artist_search(request: Request, q: str = ""):
     results = None
     if q.strip():
+        sources = request.app.state.sources
         try:
-            results = request.app.state.sources.discogs.search_artists(q.strip())
+            raw = sources.discogs.search_artists(q.strip())
+            results = [
+                {**r, "source": "discogs", "source_artist_id": str(r["discogs_id"])}
+                for r in raw
+            ]
         except Exception:
             log.exception("Discogs search failed for %r", q)
             results = []
+        if not results:
+            try:
+                results = sources.musicbrainz.search_artists(q.strip())
+            except Exception:
+                log.exception("MusicBrainz search failed for %r", q)
+        if not results:
+            try:
+                results = sources.deezer.search_artists(q.strip())
+            except Exception:
+                log.exception("Deezer search failed for %r", q)
     return templates.TemplateResponse(
-        request, "_discogs_results.html", _ctx(request, results=results)
+        request, "_artist_results.html", _ctx(request, results=results)
     )
 
 
@@ -623,21 +638,22 @@ def _add_status_response(request: Request, *, error: Optional[str] = None) -> Re
 def add_artist(
     request: Request,
     background_tasks: BackgroundTasks,
-    discogs_id: int = Form(...),
+    source: str = Form("discogs"),
+    source_artist_id: str = Form(...),
     name: str = Form(...),
     thumb: str = Form(""),
     monitor_mode: str = Form("all"),
     add_wanted: bool = Form(False),
     csrf: str = Form(""),
 ):
-    """Start adding a Discogs-anchored artist in the background and return
+    """Start adding an artist (from any source) in the background and return
     the polling status panel.
 
     add_and_sync_artist owns the whole pipeline — dedup by cross-ref,
-    MB/Deezer name resolution (with the Discogs "(2)" suffix stripped),
-    add, initial sync, and rollback on sync failure. This handler parks
-    its outcome in _add_state for the status partial: "exists" renders as
-    a link to the known record, "ok" as the added artist's summary.
+    cross-ref resolution for the other two sources by name, add, initial
+    sync, and rollback on sync failure. This handler parks its outcome in
+    _add_state for the status partial: "exists" renders as a link to the
+    known record, "ok" as the added artist's summary.
     """
     global _add_state
     if not _csrf_value_ok(request, csrf):
@@ -652,6 +668,32 @@ def add_artist(
     # flag from a role that can't want (the downloader form never shows it).
     add_wanted = add_wanted and _is_member(request)
 
+    # Validate the posted source/id at the HTTP boundary, before taking the
+    # lock. source/source_artist_id are free-text hidden form fields, so a
+    # malformed value (unknown source, or a non-numeric id for the integer
+    # sources) must surface as the friendly status panel — not a 500 — and
+    # must not leak _add_lock, which would wedge every future add.
+    source = source.strip()
+    source_artist_id = source_artist_id.strip()
+    if source not in ("discogs", "musicbrainz", "deezer") or not source_artist_id:
+        return _add_status_response(
+            request, error="Invalid artist selection — reload and try again.",
+        )
+    # Derive typed cross-ref IDs from whichever source anchors this add.
+    # The other two are left None so add_and_sync_artist resolves them by name.
+    try:
+        discogs_id: Optional[int] = (
+            int(source_artist_id) if source == "discogs" else None
+        )
+        mb_id: Optional[str] = source_artist_id if source == "musicbrainz" else None
+        deezer_id: Optional[int] = (
+            int(source_artist_id) if source == "deezer" else None
+        )
+    except ValueError:
+        return _add_status_response(
+            request, error="Invalid artist selection — reload and try again.",
+        )
+
     if not _add_lock.acquire(blocking=False):
         # An add is already running; show its status and keep polling.
         return _add_status_response(request)
@@ -665,11 +707,13 @@ def add_artist(
         try:
             result = add_and_sync_artist(
                 sources, db,
-                source="discogs",
-                source_artist_id=str(discogs_id),
+                source=source,
+                source_artist_id=source_artist_id,
                 name=name,
                 thumb=thumb or None,
                 discogs_id=discogs_id,
+                mb_id=mb_id,
+                deezer_id=deezer_id,
                 monitor_mode=monitor_mode,
             )
             # Drop the discography straight onto the Wanted list when asked —
