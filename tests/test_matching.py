@@ -163,6 +163,25 @@ class FindMatchingAlbumTest(unittest.TestCase):
         candidates = [{"title": "Live Vol 2", "year": 2000}]
         self.assertIsNone(find_matching_album("Live Vol 1", 2000, candidates))
 
+    def test_substituted_noise_tokens_do_not_match(self):
+        # A noise token may be ADDED/OMITTED on one side, but never SUBSTITUTED
+        # for a different noise token. "Live EP" and "Live LP" are distinct
+        # formats and must not collapse together just because both differing
+        # tokens happen to be in the noise set.
+        self.assertIsNone(
+            find_matching_album("Live EP", 2000, [{"title": "Live LP", "year": 2000}])
+        )
+        self.assertIsNone(
+            find_matching_album("Songs Vol", 2000, [{"title": "Songs Side", "year": 2000}])
+        )
+
+    def test_noise_drop_preserves_token_order(self):
+        # Dropping a noise token must still respect order — "A Part B" vs "B A"
+        # (reordered) is not a noise-only deletion and must not match.
+        self.assertIsNone(
+            find_matching_album("A Part B", 2000, [{"title": "B A", "year": 2000}])
+        )
+
     # --- Tier 5: space-fold match ---
 
     def test_space_fold_funzone(self):

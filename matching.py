@@ -112,6 +112,42 @@ def _fold_roman(norm: str) -> str:
     return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
 
 
+def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
+    """True if ``a_tokens`` and ``b_tokens`` are the same title modulo
+    noise tokens that one side *added or omitted* (e.g. "sunshine part 3"
+    vs "sunshine 3").
+
+    A noise token may match against *absence* on the other side, but never
+    against a *different* token. This is the "shorter is the longer with
+    only-noise tokens deleted" (order-preserving subsequence) relation, which
+    correctly rejects substitutions like "Live EP" vs "Live LP" and
+    "Songs Vol" vs "Songs Side" — both sides carry a token in the same slot
+    and the tokens differ, so neither is a noise-only deletion of the other.
+
+    Order is preserved (unlike a set comparison), so "Love Hate" and
+    "Hate Love" do not match here.
+    """
+    if len(a_tokens) < len(b_tokens):
+        shorter, longer = a_tokens, b_tokens
+    else:
+        shorter, longer = b_tokens, a_tokens
+    # Require at least one token to differ in count via a dropped noise token;
+    # an exact sequence match is already handled by the caller.
+    if len(shorter) == len(longer):
+        return False
+    i = 0
+    for tok in longer:
+        if i < len(shorter) and shorter[i] == tok:
+            i += 1
+        elif tok in _NOISE_TOKENS:
+            # Extra token on the longer side, and it's noise — skip it.
+            continue
+        else:
+            # Extra non-noise token, or a mismatch that isn't a noise drop.
+            return False
+    return i == len(shorter)
+
+
 def normalize_genre(value: str) -> str:
     """
     Canonical normalization for genre dedup.
@@ -213,6 +249,7 @@ def find_matching_album(
     # "Step I" ↔ "Step 1" (roman) and "Sunshine Part 3" ↔ "Sunshine 3"
     # (noise token "part" dropped on one side) both land here.
     roman_local = _fold_roman(local_norm)
+    local_tokens = roman_local.split()
     tier4: list[T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
@@ -223,12 +260,8 @@ def find_matching_album(
             continue
         if roman_local == roman_remote:
             tier4.append(candidate)
-        else:
-            diff = set(roman_local.split()).symmetric_difference(
-                set(roman_remote.split())
-            )
-            if diff and diff.issubset(_NOISE_TOKENS):
-                tier4.append(candidate)
+        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+            tier4.append(candidate)
 
     if tier4:
         return min(

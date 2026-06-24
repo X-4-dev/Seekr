@@ -630,6 +630,40 @@ class TestMonitorDownloads:
         assert len(failed) == 1
         assert "u" in s.ignored_users
 
+    def test_rejection_not_deferred_for_merely_queued_sibling(self, s, mock_slskd, monkeypatch):
+        # Regression: a Rejected file alongside a sibling that is only *Queued*
+        # (never started transferring) must NOT defer the album deletion. Only an
+        # InProgress file (bytes actually moving) protects the album. Deferring on
+        # a queued sibling would hang the album forever if that peer never starts:
+        # the stall detector only measures InProgress files, so a permanently-
+        # queued sibling is never reclassified, imported, or re-searched.
+        import threading
+        s.max_user_rejections = 5
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        cancelled = []
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Queued, Remotely", 0, 0),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "Queued, Remotely", "bytesTransferred": 0, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        failed = []
+        s._poll_cycle(grab_list, failed, [], threading.Lock())
+        # A merely-queued sibling must not keep the album alive — it deletes now
+        # and re-searches, rather than hanging forever.
+        assert cancelled, "cancel_and_delete must fire — a queued sibling must not defer"
+        assert 1 not in grab_list
+        assert len(failed) == 1
+
     def test_status_fetch_failure_skips_album(self, s, mock_slskd, monkeypatch):
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         # get_download raises -> slskd_download_status returns False -> album skipped,

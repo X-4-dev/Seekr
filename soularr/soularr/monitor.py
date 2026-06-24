@@ -385,11 +385,18 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # Check whether any file is still actively transferring. If so, defer
         # the album deletion so in-flight tracks can complete or fail on their
         # own instead of being cancelled mid-download.
+        #
+        # Only an InProgress file (one that has actually begun moving bytes)
+        # protects the album from deletion. A merely Queued/Requested/
+        # Initializing sibling has transferred nothing, so cancelling it loses
+        # no real progress — and, more importantly, deferring on it would hang
+        # the album forever if that peer never starts: the stall detector only
+        # measures InProgress files, so a permanently-queued sibling alongside
+        # a rejection is never reclassified, never imported, and never
+        # re-searched. Bounding the deferral to InProgress avoids that trap
+        # while still preserving an in-flight download.
         still_active = any(
-            f.get("status") and any(
-                kw in f["status"].get("state", "")
-                for kw in ("InProgress", "Queued")
-            )
+            f.get("status") and "InProgress" in (f["status"].get("state") or "")
             for f in grab_list[album_id]["files"]
         )
         if still_active:
