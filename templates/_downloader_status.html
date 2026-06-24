@@ -4,8 +4,10 @@
    (a crashed daemon leaves its last state frozen in the file). A flash, when
    present, reports a just-issued command's outcome and clears on the next
    poll. #}
-<div id="downloader-status" hx-get="/ui/partials/downloader-status"
+<div id="downloader-status" class="env-section dl-status-section"
+     hx-get="/ui/partials/downloader-status"
      hx-trigger="every 5s" hx-swap="outerHTML">
+  <header class="env-section__head"><h2>Status</h2></header>
   {% if flash %}
   <div class="dl-flash {{ 'ok' if flash.ok else 'err' }}" role="status">{{ flash.message }}</div>
   {% endif %}

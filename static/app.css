@@ -1600,6 +1600,7 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   .albums td.actions { justify-content: flex-start; }
   .synced-tag { margin-left: 0; }
   .stats { columns: 1; }
+  .dl-section-pair { grid-template-columns: 1fr; }
 }
 
 /* ---------- Touch targets (coarse pointers) ---------- */
@@ -1801,6 +1802,22 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   margin: 0.8rem 0;
 }
 .dl-flash.err { border-left-color: var(--coral); }
+
+/* Status card: suppress the large top margin on .dl-head since the card
+   padding already provides spacing */
+.env-section .dl-head { margin-top: 0; }
+
+/* Tighter top margin for the status card — it follows <p class="lead"> */
+.dl-status-section { margin-top: 0.5rem; }
+
+/* Two-column layout for small paired stats sections */
+.dl-section-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 1rem;
+  align-items: start;
+}
+.dl-section-pair > .env-section { margin-top: 1.3rem; }
 
 /* Downloader live log section */
 .dl-log-section .env-section__head { align-items: center; }
