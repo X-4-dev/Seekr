@@ -93,18 +93,36 @@ class ListAlbumsTest(unittest.TestCase):
         self.assertEqual(album.year, 1999)
         self.assertEqual(album.source_album_id, "555")
 
-    def test_skips_non_master_and_non_main(self):
+    def test_skips_non_main_role(self):
+        # Standalone releases (type="release") with role=Main ARE now included;
+        # only non-Main roles are skipped.
         result = self._list([{
             "releases": [
                 _master(1, "Keep — master/Main"),
-                {"id": 2, "title": "Release not master", "type": "release",
+                {"id": 2, "title": "Standalone single", "type": "release",
                  "role": "Main"},
                 {"id": 3, "title": "Appearance", "type": "master",
                  "role": "Appearance"},
             ],
             "pagination": {"pages": 1},
         }])
-        self.assertEqual([m for _, m in result], [1])
+        # master_ids: 1 for the master, None for the standalone release
+        self.assertEqual([m for _, m in result], [1, None])
+        self.assertEqual(result[1][0].title, "Standalone single")
+
+    def test_standalone_release_has_none_master_id(self):
+        result = self._list([{
+            "releases": [
+                {"id": 99, "title": "Old Single", "type": "release",
+                 "role": "Main", "year": 1975, "formats": []},
+            ],
+            "pagination": {"pages": 1},
+        }])
+        self.assertEqual(len(result), 1)
+        album, master_id = result[0]
+        self.assertIsNone(master_id)
+        self.assertEqual(album.title, "Old Single")
+        self.assertEqual(album.source_album_id, "99")
 
     def test_bad_year_clamped_to_none(self):
         result = self._list([{

@@ -134,6 +134,48 @@ class FindMatchingAlbumTest(unittest.TestCase):
         m = find_matching_album("Café Tacuba", 1992, candidates)
         self.assertIsNotNone(m)
 
+    # --- Tier 4: roman numeral folding + noise-token tolerance ---
+
+    def test_roman_numeral_step_i_vs_1(self):
+        # "Infections of a Different Kind (Step I)" vs "...(Step 1)"
+        candidates = [
+            {"title": "Infections of a Different Kind (Step 1)", "year": 2018}
+        ]
+        m = find_matching_album(
+            "Infections of a Different Kind (Step I)", 2018, candidates
+        )
+        self.assertIsNotNone(m)
+
+    def test_noise_token_part_dropped(self):
+        # "Sunshine Part 3" (local) vs "Sunshine 3" (Discogs)
+        candidates = [{"title": "Sunshine 3", "year": 2017}]
+        m = find_matching_album("Sunshine Part 3", 2017, candidates)
+        self.assertIsNotNone(m)
+
+    def test_noise_token_part_on_remote(self):
+        # reverse: local omits "Part", remote includes it
+        candidates = [{"title": "Sunshine Part 3", "year": 2017}]
+        m = find_matching_album("Sunshine 3", 2017, candidates)
+        self.assertIsNotNone(m)
+
+    def test_different_number_tokens_do_not_match(self):
+        # "Vol 1" vs "Vol 2" must NOT match — differ on a non-noise token
+        candidates = [{"title": "Live Vol 2", "year": 2000}]
+        self.assertIsNone(find_matching_album("Live Vol 1", 2000, candidates))
+
+    # --- Tier 5: space-fold match ---
+
+    def test_space_fold_funzone(self):
+        # "Balboa Fun Zone" (local) vs "Balboa FunZone" (Discogs)
+        candidates = [{"title": "Balboa FunZone", "year": 1988}]
+        m = find_matching_album("Balboa Fun Zone", 1988, candidates)
+        self.assertIsNotNone(m)
+
+    def test_space_fold_does_not_match_different_chars(self):
+        # Space-fold must not match titles that differ in actual characters
+        candidates = [{"title": "Funzone", "year": 1988}]
+        self.assertIsNone(find_matching_album("Fun Zone Extra", 1988, candidates))
+
 
 class YearDirRegexTest(unittest.TestCase):
     def test_with_year(self):

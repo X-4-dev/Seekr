@@ -234,18 +234,22 @@ class DiscogsClient(BaseClient):
             return "Demo"
         return "Album"
 
-    def list_albums(self, artist_id: int) -> Iterator[tuple[RemoteAlbum, int]]:
+    def list_albums(self, artist_id: int) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
-        Yield (album, master_id) tuples for an artist's master releases.
+        Yield (album, master_id) tuples for an artist's releases.
 
         master_id is returned separately because it's needed later for
         track fetching but isn't part of the canonical RemoteAlbum shape.
+        master_id is None for standalone releases (Discogs type="release"):
+        these are real releases with no master page, usually older singles.
+        Track fetching is skipped for them; they are still stored so the
+        scanner can match local folders against them.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
         truncate the discography and let sync_artist stamp synced_at. A
-        legitimate 200-OK with no master releases yields nothing without
-        raising. (Mirrors MusicBrainz.list_albums.)
+        legitimate 200-OK with no releases yields nothing without raising.
+        (Mirrors MusicBrainz.list_albums.)
         """
         page = 1
         while True:
@@ -267,10 +271,11 @@ class DiscogsClient(BaseClient):
             for item in data.get("releases", []):
                 if item.get("role") not in (None, "Main"):
                     continue
-                if item.get("type") != "master":
+                item_type = item.get("type")
+                if item_type not in ("master", "release"):
                     continue
 
-                master_id = item.get("id")
+                item_id = item.get("id")
                 year = item.get("year") or None
                 if year is not None and not (1900 <= year <= 2100):
                     year = None
@@ -281,9 +286,9 @@ class DiscogsClient(BaseClient):
                         year=year,
                         release_type=self._classify_release(item),
                         thumb=item.get("thumb"),
-                        source_album_id=str(master_id) if master_id else None,
+                        source_album_id=str(item_id) if item_id else None,
                     ),
-                    master_id,
+                    item_id if item_type == "master" else None,
                 )
 
             pagination = data.get("pagination") or {}

@@ -19,6 +19,21 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _GENRE_SEP_RE = re.compile(r"[-/_]+")
 YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 
+# Roman numerals i–xii mapped to Arabic digits. Applied symmetrically to
+# both local and remote titles in fuzzy matching so "Step I" ↔ "Step 1".
+_ROMAN_MAP = {
+    "i": "1", "ii": "2", "iii": "3", "iv": "4",
+    "v": "5", "vi": "6", "vii": "7", "viii": "8",
+    "ix": "9", "x": "10", "xi": "11", "xii": "12",
+}
+
+# Words that taggers and Discogs add/omit inconsistently around part numbers.
+# Titles differing only in these tokens are treated as the same release.
+_NOISE_TOKENS = frozenset({
+    "part", "pt", "vol", "volume", "chapter",
+    "act", "side", "disc", "disk", "ep", "lp",
+})
+
 # Discogs disambiguates same-named artists with a trailing numeric suffix in
 # parentheses ("Dubstar (2)"). We keep that suffix in the DB so the library
 # can tell the two artists apart, but strip it when serving the name to API
@@ -89,6 +104,14 @@ def strip_disambiguation(name: str) -> str:
     return _DISAMBIG_SUFFIX_RE.sub("", name)
 
 
+def _fold_roman(norm: str) -> str:
+    """Replace standalone roman numeral tokens with Arabic equivalents.
+
+    Applied to already-normalized (casefolded, punct-stripped) strings.
+    Symmetrically maps both sides, so the DB never needs to change."""
+    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+
+
 def normalize_genre(value: str) -> str:
     """
     Canonical normalization for genre dedup.
@@ -135,6 +158,9 @@ def find_matching_album(
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
       3. Substring match (shortest title wins — most specific)
+      4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
+         "Sunshine Part 3" ↔ "Sunshine 3")
+      5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
 
     Ties within each tier are broken by earliest year, then by title length.
 
@@ -146,6 +172,8 @@ def find_matching_album(
     local_norm = normalize_title(local_title)
     if not local_norm:
         return None
+
+    candidates = list(candidates)  # materialise for multi-pass
 
     exact_year: list[T] = []
     exact_title: list[T] = []
@@ -180,5 +208,49 @@ def find_matching_album(
 
     if substring:
         return min(substring, key=lambda c: len(c.get(title_key, "")))
+
+    # Tier 4: roman numeral folding + noise-token tolerance.
+    # "Step I" ↔ "Step 1" (roman) and "Sunshine Part 3" ↔ "Sunshine 3"
+    # (noise token "part" dropped on one side) both land here.
+    roman_local = _fold_roman(local_norm)
+    tier4: list[T] = []
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        roman_remote = _fold_roman(normalize_title(title))
+        if not roman_remote:
+            continue
+        if roman_local == roman_remote:
+            tier4.append(candidate)
+        else:
+            diff = set(roman_local.split()).symmetric_difference(
+                set(roman_remote.split())
+            )
+            if diff and diff.issubset(_NOISE_TOKENS):
+                tier4.append(candidate)
+
+    if tier4:
+        return min(
+            tier4,
+            key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+        )
+
+    # Tier 5: space-fold match — titles identical modulo whitespace placement
+    # (e.g. "FunZone" vs "Fun Zone") collapse to the same string here.
+    local_nospace = local_norm.replace(" ", "")
+    tier5: list[T] = []
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        if normalize_title(title).replace(" ", "") == local_nospace:
+            tier5.append(candidate)
+
+    if tier5:
+        return min(
+            tier5,
+            key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+        )
 
     return None
