@@ -437,6 +437,126 @@ def find_matching_album(
     return None
 
 
+class NoMatchDiagnosis(NamedTuple):
+    """Why find_matching_album returned None, for the scan's --diagnose mode.
+
+    `reason` is a stable category slug (also used as the suffix of a summary
+    stat key); `detail` is a human-readable sentence; `closest`/`ratio` name
+    the nearest candidate by raw character similarity (`closest` is None when
+    the artist had no usable candidates). The slugs partition every no-match
+    into one actionable bucket so recurring root causes are countable."""
+    reason: str
+    detail: str
+    closest: Optional[str]
+    ratio: float
+
+
+# Similarity floor for calling a rejected candidate a "near miss" rather than
+# an unrelated title. A closest candidate landing in [NEAR_MISS_RATIO,
+# FUZZY_RATIO) is similar enough that it's probably the same release with title
+# drift the matcher couldn't bridge — worth a human look (threshold tuning, a
+# stray edition suffix, etc.).
+NEAR_MISS_RATIO = 0.60
+
+
+# NOTE: CLI-only diagnostic — there is no matching.py counterpart, so unlike
+# find_matching_album above this has nothing to keep in sync with the server.
+def _classify_no_match(
+    local_title: str,
+    local_year: Optional[int],
+    candidates: list[_T],
+    title_key: str = "title",
+    year_key: str = "year",
+) -> NoMatchDiagnosis:
+    """Attribute a single no-match to its most actionable cause.
+
+    Run only *after* find_matching_album has already returned None for the
+    same inputs, so every matcher tier is known to have failed. This re-walks
+    the candidates to find the nearest title by raw character similarity —
+    deliberately ignoring the matcher's digit/length guards — so it can report
+    not just "no match" but *which* guard or gap was responsible.
+    """
+    local_norm = normalize_title(local_title)
+    if not local_norm:
+        return NoMatchDiagnosis(
+            "unmatchable-title",
+            f"title {local_title!r} normalizes to nothing "
+            "(pure punctuation/symbols); rename the folder to real text",
+            None, 0.0,
+        )
+
+    if not candidates:
+        return NoMatchDiagnosis(
+            "empty-discography",
+            "the resolved artist row has no albums — wrong artist resolved, "
+            "or the discography is empty/failed to load upstream",
+            None, 0.0,
+        )
+
+    roman_local = _fold_roman(local_norm)
+    local_digits = _digit_multiset(roman_local)
+
+    # Nearest candidate by raw similarity, with no guards applied, so we can
+    # explain *why* a near-identical title was still rejected.
+    best: Optional[_T] = None
+    best_ratio = -1.0
+    best_digits_match = False
+    for candidate in candidates:
+        title = candidate.get(title_key)
+        if not title:
+            continue
+        roman_remote = _fold_roman(normalize_title(title))
+        if not roman_remote:
+            continue
+        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best = candidate
+            best_digits_match = _digit_multiset(roman_remote) == local_digits
+
+    if best is None:
+        return NoMatchDiagnosis(
+            "empty-discography",
+            "every candidate album has an empty/unnormalizable title",
+            None, 0.0,
+        )
+
+    closest = best.get(title_key)
+    # A candidate at/above FUZZY_RATIO that still didn't match can only have
+    # been blocked by the fuzzy tier's two guards: the digit-multiset check or
+    # the minimum-length check (an exact/substring hit would have matched in an
+    # earlier tier and we'd never be here).
+    if best_ratio >= FUZZY_RATIO and not best_digits_match:
+        return NoMatchDiagnosis(
+            "digit-mismatch",
+            "closest title is near-identical but its numbers differ "
+            "(numbered/dated sibling); rejected on purpose to avoid "
+            "collapsing 'Vol 1' into 'Vol 2'",
+            closest, best_ratio,
+        )
+    if best_ratio >= FUZZY_RATIO:
+        return NoMatchDiagnosis(
+            "too-short-for-fuzzy",
+            f"closest title is highly similar but the local title is under "
+            f"{MIN_FUZZY_LEN} normalized chars, so the fuzzy tier was skipped",
+            closest, best_ratio,
+        )
+    if best_ratio >= NEAR_MISS_RATIO:
+        return NoMatchDiagnosis(
+            "near-miss",
+            f"closest title is similar but below the {FUZZY_RATIO:.2f} fuzzy "
+            "threshold; likely the same release with title drift the matcher "
+            "couldn't bridge",
+            closest, best_ratio,
+        )
+    return NoMatchDiagnosis(
+        "not-in-discography",
+        "no similar title in the artist's discography — the album is likely "
+        "missing upstream, or the folder resolved to the wrong artist",
+        closest, best_ratio,
+    )
+
+
 def artist_lookup_key(name: str) -> str:
     """Normalize an artist name for use as a dict key.
 
@@ -1540,8 +1660,30 @@ def _scan_mark_owned_for_dir(
                 break
 
         if not matched:
-            log.warning("no match: %s — %s", artist_name, title)
             _bump(ctx, "albums_not_matched")
+            if ctx.diagnose:
+                # Pool every resolved artist_id's candidates so a near-miss
+                # under one collaborator of a split folder isn't mis-reported
+                # as an empty discography. Each aid we reached has an entry
+                # (a failed fetch leaves []), so .get is just belt-and-braces.
+                pooled = [
+                    cand for aid in artist_ids
+                    for cand in albums_by_artist.get(aid, [])
+                ]
+                diag = _classify_no_match(title, year, pooled)
+                _bump(ctx, f"no_match__{diag.reason}")
+                _record_no_match_diag(ctx, artist_name, title, year, diag)
+                if diag.closest:
+                    log.warning(
+                        "no match: %s — %s [%s] closest=%r (ratio %.2f)",
+                        artist_name, title, diag.reason,
+                        diag.closest, diag.ratio,
+                    )
+                else:
+                    log.warning("no match: %s — %s [%s]",
+                                artist_name, title, diag.reason)
+            else:
+                log.warning("no match: %s — %s", artist_name, title)
             continue
 
         sample = _first_audio_file(album_dir)
@@ -1845,7 +1987,7 @@ def _scan_one_artist_dir(
 def _run_scan(
     music_root: Path, *, dry_run: bool,
     add_artists: bool = True, monitor_mode: str = "all",
-    incremental: bool = False, workers: int = 1,
+    incremental: bool = False, workers: int = 1, diagnose: bool = False,
 ) -> int:
     c = client()
 
@@ -1885,7 +2027,7 @@ def _run_scan(
         monitored_lock=threading.Lock(), stats=stats,
         stats_lock=threading.Lock(), unmatched=[],
         unmatched_lock=threading.Lock(),
-        music_root=music_root,
+        music_root=music_root, diagnose=diagnose,
     )
 
     # Import mutagen unconditionally now: even with --no-add-artists (no
@@ -1950,7 +2092,42 @@ def _run_scan(
     print("=" * 60)
     for k, v in sorted(stats.items()):
         print(f"{k.replace('_', ' ').title():35} {v}")
+
+    if diagnose and ctx.no_match_diags:
+        _print_no_match_breakdown(ctx.no_match_diags)
     return 0
+
+
+def _print_no_match_breakdown(
+    diags: list[tuple[str, str, Optional[int], NoMatchDiagnosis]],
+) -> None:
+    """Render the --diagnose no-match report: a per-reason tally with a
+    one-line explanation of each bucket, then the full per-album list grouped
+    by reason (closest candidate + similarity ratio where known)."""
+    from collections import Counter
+
+    counts = Counter(d.reason for _, _, _, d in diags)
+    # One representative detail sentence per reason for the legend.
+    detail_by_reason = {d.reason: d.detail for _, _, _, d in diags}
+
+    print("\n" + "=" * 60)
+    print(f"NO-MATCH DIAGNOSIS ({len(diags)} album(s))")
+    print("=" * 60)
+    for reason, n in counts.most_common():
+        print(f"  {reason:22} {n:5}  — {detail_by_reason[reason]}")
+
+    print("-" * 60)
+    # Group the detail lines by reason (most common first) so related causes
+    # read together when scanning the list by eye.
+    order = {reason: i for i, (reason, _) in enumerate(counts.most_common())}
+    for artist, title, year, diag in sorted(
+        diags, key=lambda r: (order[r[3].reason], r[0].lower(), r[1].lower())
+    ):
+        suffix = f" ({year})" if year else ""
+        line = f"[{diag.reason}] {artist} — {title}{suffix}"
+        if diag.closest:
+            line += f"  → closest: {diag.closest!r} (ratio {diag.ratio:.2f})"
+        print(line)
 
 
 def cmd_scan(args: list[str]) -> None:
@@ -1986,6 +2163,15 @@ def cmd_scan(args: list[str]) -> None:
              f"{DEFAULT_IMPORT_WORKERS} (clamped to 1-{MAX_IMPORT_WORKERS}); "
              "mirrors import-collection so the same env var scales both.",
     )
+    p.add_argument(
+        "--diagnose", action="store_true",
+        help="for every album that matches no monitored row, classify the "
+             "cause (unmatchable title, empty discography, digit mismatch, "
+             "near-miss below the fuzzy threshold, or simply absent), log the "
+             "nearest candidate, and print a per-cause breakdown at the end so "
+             "recurring root causes are easy to spot. Adds a similarity pass "
+             "per no-match, so it's opt-in.",
+    )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
 
@@ -2008,7 +2194,7 @@ def cmd_scan(args: list[str]) -> None:
     sys.exit(_run_scan(
         root, dry_run=ns.dry_run,
         add_artists=ns.add_artists, monitor_mode=ns.monitor_mode,
-        incremental=ns.incremental, workers=workers,
+        incremental=ns.incremental, workers=workers, diagnose=ns.diagnose,
     ))
 
 
@@ -2582,11 +2768,29 @@ class _CollectionCtx:
     # Same idea for POST /albums/own (the scan's per-artist bulk own): flipped
     # on the first 404/405 so later artists skip straight to per-album posts.
     own_bulk_unsupported: bool = False
+    # --diagnose: when set, the scan classifies every "no match" with
+    # _classify_no_match, logs the cause + nearest candidate, and accumulates
+    # the per-album diagnoses below for the end-of-run breakdown.
+    diagnose: bool = False
+    # (artist, title, year, NoMatchDiagnosis) for each unmatched album, only
+    # populated under --diagnose. Its own lock: worker threads append to it.
+    no_match_diags: list[tuple[str, str, Optional[int], NoMatchDiagnosis]] = (
+        field(default_factory=list)
+    )
+    no_match_diags_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:
     with ctx.stats_lock:
         ctx.stats[key] = ctx.stats.get(key, 0) + n
+
+
+def _record_no_match_diag(
+    ctx, artist: str, title: str, year: Optional[int],
+    diag: NoMatchDiagnosis,
+) -> None:
+    with ctx.no_match_diags_lock:
+        ctx.no_match_diags.append((artist, title, year, diag))
 
 
 def _record_unmatched_album(ctx, artist: str, title: str, year: Optional[int]) -> None:

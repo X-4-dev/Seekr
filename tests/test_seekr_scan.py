@@ -76,6 +76,53 @@ class FindMatchingAlbumTest(unittest.TestCase):
         )
 
 
+class ClassifyNoMatchTest(unittest.TestCase):
+    """_classify_no_match attributes a failed match (the scan's --diagnose
+    mode) to one actionable bucket. Each case is a title pair the matcher is
+    known to reject; we assert the bucket and the nearest-candidate report."""
+
+    def test_unmatchable_title(self):
+        diag = cli._classify_no_match("!!!", None, [{"title": "Dummy"}])
+        self.assertEqual(diag.reason, "unmatchable-title")
+        self.assertIsNone(diag.closest)
+
+    def test_empty_discography(self):
+        diag = cli._classify_no_match("Whatever", 2000, [])
+        self.assertEqual(diag.reason, "empty-discography")
+        self.assertIsNone(diag.closest)
+
+    def test_digit_mismatch(self):
+        # Near-identical title rejected only because the numbers differ.
+        diag = cli._classify_no_match(
+            "Greatest Hits Vol 2", None, [{"title": "Greatest Hits Vol 3"}],
+        )
+        self.assertEqual(diag.reason, "digit-mismatch")
+        self.assertEqual(diag.closest, "Greatest Hits Vol 3")
+        self.assertGreaterEqual(diag.ratio, cli.FUZZY_RATIO)
+
+    def test_too_short_for_fuzzy(self):
+        # High similarity but under MIN_FUZZY_LEN, so the fuzzy tier never ran.
+        diag = cli._classify_no_match("abcdefg", None, [{"title": "abcdefx"}])
+        self.assertEqual(diag.reason, "too-short-for-fuzzy")
+        self.assertGreaterEqual(diag.ratio, cli.FUZZY_RATIO)
+
+    def test_near_miss_below_fuzzy_threshold(self):
+        diag = cli._classify_no_match(
+            "Wish You Were Here Tonight", None,
+            [{"title": "Wish I Was There Tonight"}],
+        )
+        self.assertEqual(diag.reason, "near-miss")
+        self.assertTrue(cli.NEAR_MISS_RATIO <= diag.ratio < cli.FUZZY_RATIO)
+
+    def test_not_in_discography(self):
+        diag = cli._classify_no_match(
+            "Completely Unrelated Album", None,
+            [{"title": "Nothing Alike At All"}],
+        )
+        self.assertEqual(diag.reason, "not-in-discography")
+        self.assertLess(diag.ratio, cli.NEAR_MISS_RATIO)
+
+
 class ArtistLookupKeyTest(unittest.TestCase):
     def test_nfc_casefold(self):
         self.assertEqual(cli.artist_lookup_key("  Björk "), cli.artist_lookup_key("björk"))
@@ -478,6 +525,45 @@ class IncrementalScanTest(unittest.TestCase):
         with self.state_file.open() as f:
             saved = json.load(f)
         self.assertEqual(saved["albums"], {})
+
+    def test_diagnose_prints_no_match_breakdown(self):
+        import contextlib
+        import io
+
+        # Folder the DB has no comparable row for -> --diagnose classifies it
+        # and prints the per-cause breakdown. "Nonesuch" has no similar title
+        # in the discography, so it lands in "not-in-discography".
+        _music_tree(self.root, {"Portishead": ["Nonesuch (1999)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        out = io.StringIO()
+        with patch.object(cli, "client", return_value=fake), \
+                contextlib.redirect_stdout(out):
+            rc = cli._run_scan(self.root, dry_run=False, diagnose=True)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("NO-MATCH DIAGNOSIS", text)
+        self.assertIn("not-in-discography", text)
+        self.assertIn("Nonesuch", text)
+
+    def test_no_diagnose_omits_breakdown(self):
+        import contextlib
+        import io
+
+        _music_tree(self.root, {"Portishead": ["Nonesuch (1999)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        out = io.StringIO()
+        with patch.object(cli, "client", return_value=fake), \
+                contextlib.redirect_stdout(out):
+            cli._run_scan(self.root, dry_run=False)
+        self.assertNotIn("NO-MATCH DIAGNOSIS", out.getvalue())
 
     def test_failed_path_backfill_retried_next_run(self):
         import json
