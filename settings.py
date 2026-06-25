@@ -134,6 +134,16 @@ SECTIONS = (
                 editable=True, restart_required=True,
                 default="seekr/2.0 ( seekr@example.com )",
             ),
+            Setting(
+                "SEEKR_DEDUPE_ALBUMS", KIND_PLAIN, "on",
+                "After a track sync, merge albums that are the same release "
+                "spelled differently across sources (e.g. \"Splitting The "
+                "Atom\" vs \"Splitting The Atom EP\") when their tracklists are "
+                "identical. Off leaves such duplicates as separate rows.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
         ),
     },
     {

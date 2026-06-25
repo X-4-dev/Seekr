@@ -211,6 +211,7 @@ class SyncReport:
     artist_name: str
     albums_synced: int = 0
     tracks_fetched: int = 0
+    albums_deduped: int = 0
     errors: list[str] = dataclasses.field(default_factory=list)
 
 
@@ -230,6 +231,7 @@ def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict
         "artists": len(reports),
         "albums": sum(r.albums_synced for r in reports),
         "tracks": sum(r.tracks_fetched for r in reports),
+        "deduped": sum(r.albums_deduped for r in reports),
         "errors": [f"{r.artist_name}: {e}" for r in reports for e in r.errors],
         "duration_text": duration_text,
         "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -497,7 +499,12 @@ def fetch_tracks_only_for_artist(
             log.exception("deezer catalog build failed for %s", artist["name"])
             deezer_catalog = None
 
-    return _fetch_tracks_for_artist(sources, db, artist, missing, deezer_catalog)
+    fetched = _fetch_tracks_for_artist(
+        sources, db, artist, missing, deezer_catalog,
+    )
+    # Newly landed tracks may expose same-release duplicates to collapse.
+    _dedupe_artist_safe(db, artist_id)
+    return fetched
 
 
 # ---------------------------------------------------------------------------
@@ -624,6 +631,31 @@ def _fetch_artist_meta(sources: SourceRegistry, db: Database, artist: Mapping) -
         bio_source=bio_from,
         touch_synced=need_images,
     )
+
+
+def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
+    """Collapse any same-release duplicate albums this sync's freshly fetched
+    tracks just made detectable. Returns the number of rows removed.
+
+    Gated by SEEKR_DEDUPE_ALBUMS (default on) and best-effort: a dedup failure
+    must never block the synced_at stamp, so it logs and returns 0. Cheap when
+    there's nothing to do — one tracks read per artist (see db.dedupe_artist).
+    """
+    if not settings.resolve_typed(db, "SEEKR_DEDUPE_ALBUMS"):
+        return 0
+    try:
+        plans = db.dedupe_artist(artist_id)
+    except Exception:
+        log.exception("album dedup failed for artist %d", artist_id)
+        return 0
+    removed = sum(len(p["victims"]) for p in plans)
+    for p in plans:
+        log.info(
+            "dedupe: merged %s into %r (artist %d)",
+            [v["title"] for v in p["victims"]],
+            p["survivor"]["title"], artist_id,
+        )
+    return removed
 
 
 def _warm_art_for_artist(db: Database, artist_id: int) -> None:
@@ -764,6 +796,10 @@ def sync_artist(
         # of --skip-synced-within will pick this artist up.
         if db.artist_needs_track_sync(artist_id):
             fully_complete = False
+        # Now that tracks have landed, collapse any same-release duplicates
+        # the new tracklists exposed (e.g. a Deezer "...EP" vs a MusicBrainz
+        # plain title with an identical tracklist).
+        report.albums_deduped = _dedupe_artist_safe(db, artist_id)
 
     # ----- Artwork cache warming -----
     # After the album upserts so new covers are included. Best-effort like

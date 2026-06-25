@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 
+import dedupe
 import migrations
 import settings as settings_catalog
 from matching import normalize_genre, normalize_title
@@ -915,6 +916,7 @@ class Database:
             return
 
         rows = []
+        aliased: list[tuple] = []
         now = _now()
 
         with self._ro() as conn:
@@ -922,6 +924,16 @@ class Database:
                 "SELECT monitor_mode FROM artists WHERE id = ?",
                 (artist_id,),
             ).fetchone()
+            # Title variants already merged away for this artist redirect onto
+            # their canonical album instead of re-inserting a duplicate row.
+            alias_map = {
+                r["normalized_title"]: r["album_id"]
+                for r in conn.execute(
+                    "SELECT normalized_title, album_id FROM album_aliases "
+                    "WHERE artist_id = ?",
+                    (artist_id,),
+                ).fetchall()
+            }
         monitor_mode = mode_row["monitor_mode"] if mode_row else "all"
         default_monitored = 1 if monitor_mode == "all" else 0
 
@@ -941,10 +953,25 @@ class Database:
                 else:
                     year = y if 1900 <= y <= 2100 else None
 
+            norm = normalize_title(rec["title"])
+            canonical_id = alias_map.get(norm)
+            if canonical_id is not None:
+                # Known duplicate title: don't create a second row. Just fold
+                # this source's cross-ref id into the canonical album so its
+                # track sync can use it; the canonical title/metadata stand.
+                aliased.append((
+                    rec.get("discogs_master_id"),
+                    rec.get("mb_release_group_id"),
+                    rec.get("deezer_album_id"),
+                    now,
+                    canonical_id,
+                ))
+                continue
+
             rows.append((
                 artist_id,
                 rec["title"],
-                normalize_title(rec["title"]),
+                norm,
                 year,
                 rec.get("thumb"),
                 rec["release_type"],
@@ -958,12 +985,28 @@ class Database:
                 rec.get("deezer_album_id"),
             ))
 
-        if not rows:
+        if not rows and not aliased:
             return
 
         with self._tx() as conn:
-            conn.executemany(
-                """
+            if aliased:
+                conn.executemany(
+                    """
+                    UPDATE albums SET
+                        discogs_master_id =
+                            COALESCE(discogs_master_id, ?),
+                        mb_release_group_id =
+                            COALESCE(mb_release_group_id, ?),
+                        deezer_album_id =
+                            COALESCE(deezer_album_id, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    aliased,
+                )
+            if rows:
+                conn.executemany(
+                    """
                 INSERT INTO albums (
                     artist_id,
                     title, normalized_title,
@@ -1012,9 +1055,9 @@ class Database:
                     deezer_album_id =
                         COALESCE(excluded.deezer_album_id, albums.deezer_album_id),
                     updated_at = excluded.updated_at
-                """,
-                rows,
-            )
+                    """,
+                    rows,
+                )
         # New rows move the masthead's album tally (conflict-updates never
         # touch `owned`, but they don't change the count either — only the
         # insert arm matters, and telling them apart costs more than the
@@ -1967,3 +2010,197 @@ class Database:
                 f"UPDATE albums SET {column} = ?, updated_at = ? WHERE id = ?",
                 (value, _now(), album_id),
             )
+
+    # ------------------------------------------------------------------
+    # Cross-source album dedup
+    #
+    # Two sources can spell the same release differently ("Splitting The
+    # Atom" vs "Splitting The Atom EP"), so the (artist_id, normalized_title)
+    # key lets both land as rows. Once their tracklists prove identical (see
+    # dedupe.py for the merge rule), the rows are collapsed into one and each
+    # merged-away title is recorded in album_aliases so a future sync's upsert
+    # redirects it instead of re-creating the duplicate.
+    # ------------------------------------------------------------------
+
+    def dedupe_artist(
+        self, artist_id: int, *, dry_run: bool = False,
+    ) -> list[dict]:
+        """Find and (unless dry_run) merge same-release duplicate albums for
+        one artist.
+
+        Only albums whose tracks are synced participate — the merge rule
+        compares tracklists. Returns one plan dict per duplicate cluster:
+        ``{"survivor": <album dict>, "victims": [<album dict>, ...],
+        "tracks": <int>}``. With ``dry_run`` the DB is untouched and the plans
+        are purely advisory (what the cleanup script prints for review).
+
+        Safe to call after every track sync: when no cluster is found it does a
+        single tracks read and returns ``[]``.
+        """
+        with self._ro() as conn:
+            album_rows = conn.execute(
+                """
+                SELECT * FROM albums
+                WHERE artist_id = ? AND tracks_synced_at IS NOT NULL
+                """,
+                (artist_id,),
+            ).fetchall()
+            if len(album_rows) < 2:
+                return []
+            albums = {r["id"]: dict(r) for r in album_rows}
+            for a in albums.values():
+                a["tracks"] = []
+            placeholders = ",".join("?" * len(albums))
+            for t in conn.execute(
+                f"""
+                SELECT album_id, medium_number, position, title
+                FROM tracks WHERE album_id IN ({placeholders})
+                """,
+                list(albums),
+            ).fetchall():
+                albums[t["album_id"]]["tracks"].append(dict(t))
+
+        groups = dedupe.find_duplicate_groups(list(albums.values()))
+        if not groups:
+            return []
+
+        plans: list[dict] = []
+        for group in groups:
+            if dedupe.owned_conflict(group):
+                log.info(
+                    "dedupe: artist %d has %d owned copies of the same "
+                    "release on different paths; leaving for manual review: %s",
+                    artist_id, sum(1 for a in group if a.get("owned")),
+                    [a["title"] for a in group],
+                )
+                continue
+            survivor = dedupe.choose_survivor(group)
+            victims = [a for a in group if a["id"] != survivor["id"]]
+            plans.append({
+                "survivor": survivor,
+                "victims": victims,
+                "tracks": len(survivor.get("tracks") or ()),
+            })
+
+        if not plans or dry_run:
+            return plans
+
+        now = _now()
+        with self._tx() as conn:
+            for plan in plans:
+                self._merge_album_group(
+                    conn, artist_id, plan["survivor"], plan["victims"], now,
+                )
+            self._refresh_artist_genres_for(conn, artist_id)
+        self._stats_cache = None
+        return plans
+
+    def _merge_album_group(
+        self,
+        conn: sqlite3.Connection,
+        artist_id: int,
+        survivor: dict,
+        victims: list[dict],
+        now: str,
+    ) -> None:
+        """Collapse `victims` into `survivor` inside the caller's transaction.
+
+        The survivor keeps its title (it's the canonical one a future sync's
+        alias redirect points at), but absorbs the best of the cluster: the
+        highest-priority source label, any owned/monitored/wanted flag, filled
+        gaps in year/thumb, and every source cross-ref id and genre. Each
+        victim's normalized title is recorded as an alias before the victim is
+        deleted (its tracks and genre links cascade away)."""
+        members = [survivor, *victims]
+
+        # Best source = lowest source_priority number; ties keep the survivor.
+        best = min(
+            members,
+            key=lambda a: (a.get("source_priority", 1_000_000),
+                           0 if a is survivor else 1),
+        )
+        # MusicBrainz owns the richest release-type vocabulary, so its label
+        # wins regardless of priority — mirrors upsert_albums.
+        mb = next((a for a in members if a.get("source") == "musicbrainz"), None)
+        release_type = (mb or best)["release_type"]
+
+        def first(field):
+            for a in (survivor, *victims):
+                v = a.get(field)
+                if v not in (None, "", 0):
+                    return v
+            return survivor.get(field)
+
+        conn.execute(
+            """
+            UPDATE albums SET
+                source              = ?,
+                source_priority     = ?,
+                release_type        = ?,
+                year                = ?,
+                thumb               = ?,
+                owned               = ?,
+                monitored           = ?,
+                wanted              = ?,
+                monitor_override    = ?,
+                discogs_master_id   = ?,
+                mb_release_group_id = ?,
+                deezer_album_id     = ?,
+                updated_at          = ?
+            WHERE id = ?
+            """,
+            (
+                best["source"],
+                min(a.get("source_priority", 1_000_000) for a in members),
+                release_type,
+                survivor.get("year") if survivor.get("year") is not None
+                else first("year"),
+                survivor.get("thumb") or first("thumb"),
+                1 if any(a.get("owned") for a in members) else 0,
+                1 if any(a.get("monitored") for a in members) else 0,
+                1 if any(a.get("wanted") for a in members) else 0,
+                1 if any(a.get("monitor_override") for a in members) else 0,
+                first("discogs_master_id"),
+                first("mb_release_group_id"),
+                first("deezer_album_id"),
+                now,
+                survivor["id"],
+            ),
+        )
+
+        victim_ids = [v["id"] for v in victims]
+        placeholders = ",".join("?" * len(victim_ids))
+
+        # Union the victims' genres onto the survivor before they cascade away.
+        conn.execute(
+            f"""
+            INSERT OR IGNORE INTO album_genres (album_id, genre_id)
+            SELECT ?, genre_id FROM album_genres
+            WHERE album_id IN ({placeholders})
+            """,
+            [survivor["id"], *victim_ids],
+        )
+
+        # Remember every merged-away title so the next upsert redirects it, and
+        # re-home any aliases that already pointed at a victim.
+        conn.executemany(
+            """
+            INSERT INTO album_aliases
+                (artist_id, normalized_title, album_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(artist_id, normalized_title)
+                DO UPDATE SET album_id = excluded.album_id,
+                              created_at = excluded.created_at
+            """,
+            [(artist_id, v["normalized_title"], survivor["id"], now)
+             for v in victims],
+        )
+        conn.execute(
+            f"UPDATE album_aliases SET album_id = ? "
+            f"WHERE album_id IN ({placeholders})",
+            [survivor["id"], *victim_ids],
+        )
+
+        conn.execute(
+            f"DELETE FROM albums WHERE id IN ({placeholders})", victim_ids,
+        )

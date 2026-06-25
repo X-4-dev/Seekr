@@ -592,6 +592,44 @@ def _m014_artist_priority(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE artists ADD COLUMN priority INTEGER")
 
 
+# ---------------------------------------------------------------------------
+# Migration 015: album title aliases (cross-source dedup memory)
+#
+# When two sources spell the same release differently ("Splitting The Atom" vs
+# "Splitting The Atom EP"), the (artist_id, normalized_title) UNIQUE key lets
+# both land as separate rows; the dedup pass merges them once their tracklists
+# prove identical. This table remembers each merged-away variant so the *next*
+# sync's upsert redirects it onto the canonical row instead of re-creating it
+# (and re-fetching its tracks through the rate-limited proxy).
+#
+#   (artist_id, normalized_title) -> album_id  (the surviving canonical album)
+#
+# The PK mirrors the albums UNIQUE key so an upsert can resolve a variant title
+# with a single keyed lookup. Both FKs cascade: dropping an artist or the
+# canonical album clears its aliases, so a re-added album can't be shadowed by
+# a stale redirect.
+# ---------------------------------------------------------------------------
+
+
+def _m015_album_aliases(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_aliases (
+            artist_id        INTEGER NOT NULL
+                REFERENCES artists(id) ON DELETE CASCADE,
+            normalized_title TEXT    NOT NULL,
+            album_id         INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            created_at       TEXT    NOT NULL,
+            PRIMARY KEY (artist_id, normalized_title)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_aliases_album
+            ON album_aliases(album_id);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -607,6 +645,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("012_users_name", _m012_users_name, False),
     ("013_download_log", _m013_download_log, False),
     ("014_artist_priority", _m014_artist_priority, False),
+    ("015_album_aliases", _m015_album_aliases, False),
 ]
 
 
