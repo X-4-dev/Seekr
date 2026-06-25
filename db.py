@@ -2092,6 +2092,10 @@ class Database:
                     conn, artist_id, plan["survivor"], plan["victims"], now,
                 )
             self._refresh_artist_genres_for(conn, artist_id)
+        # Victims were deleted (their album_genres links cascaded away) and the
+        # survivor absorbed their genres, so the per-genre artist tally and the
+        # album count both moved — mirror remove_artist and drop both caches.
+        self._genre_cache = None
         self._stats_cache = None
         return plans
 
