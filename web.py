@@ -248,6 +248,7 @@ def _caps(request: Request) -> dict:
         "can_add": member,
         "can_lastfm": member,
         "can_wanted": member,
+        "can_imports": member,
         "show_all_albums": member,
         # admin only
         "can_own": admin,
@@ -2300,6 +2301,34 @@ def partial_downloader_stats(request: Request):
     return templates.TemplateResponse(
         request,
         "_downloader_stats.html",
+        _ctx(request, stats=result, human_bytes=_human_bytes),
+    )
+
+
+# Import activity (Recently imported + Recent failures) — split off the
+# admin-only Downloader page so the "user" group can see it too. Gated on
+# membership (admin + user), not _is_admin: the stats are read-only library
+# outcomes, and the SOULARR_API_KEY used to fetch them stays server-side.
+@router.get("/ui/imports", include_in_schema=False)
+def imports_page(request: Request):
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return templates.TemplateResponse(
+        request, "imports.html", _ctx(request, nav_active="imports"),
+    )
+
+
+@router.get("/ui/partials/import-activity", include_in_schema=False)
+def partial_import_activity(request: Request):
+    """Render the Recently imported + Recent failures sections. Loaded on
+    page open and polled every 60s by the activity container."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, api_key = _downloader_config(request)
+    result = downloader.stats(base_url, api_key)
+    return templates.TemplateResponse(
+        request,
+        "_import_activity.html",
         _ctx(request, stats=result, human_bytes=_human_bytes),
     )
 

@@ -91,38 +91,8 @@
   </section>
   {% endif %}
 
-  {# ── Recently imported ── #}
-  {% if stats.imports %}
-  <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recently imported</h2></header>
-    <div class="table-scroll">
-    <table class="albums">
-      <thead>
-        <tr>
-          <th>Artist</th>
-          <th>Title</th>
-          <th>Year</th>
-          <th>Format</th>
-          <th>Size</th>
-          <th>When</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for i in stats.imports %}
-        <tr>
-          <td>{{ i.artist }}</td>
-          <td>{{ i.title }}</td>
-          <td class="muted">{{ i.year or '—' }}</td>
-          <td class="muted">{{ i.filetype or '—' }}</td>
-          <td class="muted">{{ human_bytes(i.bytes) if i.bytes else '—' }}</td>
-          <td class="muted">{{ i.recorded_at[:16]|replace("T", " ") }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    </div>
-  </section>
-  {% endif %}
+  {# Recently imported + Recent failures live on the member-facing /ui/imports
+     page now (templates/_import_activity.html), not here. #}
 
   {# ── Format breakdown + Top peers (side by side) ── #}
   {% if stats.quality or stats.peers %}
@@ -177,35 +147,6 @@
   </section>
   {% endif %}
   </div>
-  {% endif %}
-
-  {# ── Recent failures ── #}
-  {% if stats.failures %}
-  <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recent failures</h2></header>
-    <div class="table-scroll">
-    <table class="albums">
-      <thead>
-        <tr>
-          <th>Artist</th>
-          <th>Title</th>
-          <th>Outcome</th>
-          <th>When</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for f in stats.failures[:15] %}
-        <tr>
-          <td>{{ f.artist }}</td>
-          <td>{{ f.title }}</td>
-          <td class="muted">{{ f.outcome|replace("_", " ") }}</td>
-          <td class="muted">{{ f.recorded_at[:16]|replace("T", " ") }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    </div>
-  </section>
   {% endif %}
 {% endif %}
 </div>

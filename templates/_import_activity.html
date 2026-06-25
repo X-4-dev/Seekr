@@ -1,0 +1,107 @@
+{# Import activity — Recently imported + Recent failures, split off the
+   admin-only Downloader page so the "user" group can see it too. Swap target
+   for the page-load probe and its 60s auto-poll. Mirrors the availability
+   guards in _downloader_stats.html: renders nothing when the downloader isn't
+   configured, and a single error/empty section otherwise. #}
+<div id="import-activity" hx-get="/ui/partials/import-activity"
+     hx-trigger="every 60s" hx-swap="outerHTML">
+{% if not stats.configured %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">The Soularr downloader isn't configured, so there's no
+      import activity to show yet.</p>
+  </section>
+{% elif not stats.reachable %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">Can't fetch import activity: {{ stats.error }}</p>
+  </section>
+{% elif stats.auth_error %}
+  {# The underlying stats.error is admin-oriented (it names SOULARR_API_KEY, an
+     env var a plain user can't set). Show a neutral message here instead. #}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">Import activity is temporarily unavailable.</p>
+  </section>
+{% elif not stats.ok %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">{{ stats.error or 'Import activity unavailable.' }}</p>
+  </section>
+{% elif not stats.exists %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">No import activity recorded yet — stats are written after
+      the first completed run.</p>
+  </section>
+{% else %}
+  {# ── Recently imported ── #}
+  {% if stats.imports %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Recently imported</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Artist</th>
+          <th>Title</th>
+          <th>Year</th>
+          <th>Format</th>
+          <th>Size</th>
+          <th>When</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for i in stats.imports %}
+        <tr>
+          <td>{{ i.artist }}</td>
+          <td>{{ i.title }}</td>
+          <td class="muted">{{ i.year or '—' }}</td>
+          <td class="muted">{{ i.filetype or '—' }}</td>
+          <td class="muted">{{ human_bytes(i.bytes) if i.bytes else '—' }}</td>
+          <td class="muted">{{ i.recorded_at[:16]|replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {# ── Recent failures ── #}
+  {% if stats.failures %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Recent failures</h2></header>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Artist</th>
+          <th>Title</th>
+          <th>Outcome</th>
+          <th>When</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for f in stats.failures[:15] %}
+        <tr>
+          <td>{{ f.artist }}</td>
+          <td>{{ f.title }}</td>
+          <td class="muted">{{ f.outcome|replace("_", " ") }}</td>
+          <td class="muted">{{ f.recorded_at[:16]|replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if not stats.imports and not stats.failures %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Import activity</h2></header>
+    <p class="muted">No imports or failures recorded yet.</p>
+  </section>
+  {% endif %}
+{% endif %}
+</div>

@@ -241,7 +241,7 @@ _DOWNLOADER_ALLOW = [
 
 # The "user" group is a superset of the downloader: it additionally sees all
 # albums (owned + missing), can mark albums/artists wanted, and may use the
-# Add, Last.fm, and Wanted pages. It still can NOT own, un-want from the artist
+# Add, Last.fm, Wanted, and Imports pages. It still can NOT own, un-want from the artist
 # page, change monitoring, sync, or reach Settings/Users — those paths are
 # simply absent from the allowlist (default-deny).
 _USER_EXTRA_ALLOW = [
@@ -260,6 +260,8 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/wanted"),                   # Wanted page
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export
     _compile("POST", r"/ui/wanted/remove"),           # Remove from wanted list
+    _compile("GET", r"/ui/imports"),                  # Import activity page
+    _compile("GET", r"/ui/partials/import-activity"), # Import activity: poll
 ]
 _USER_ALLOW = _DOWNLOADER_ALLOW + _USER_EXTRA_ALLOW
 

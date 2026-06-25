@@ -2140,7 +2140,7 @@ class RoleAccessTest(_RouteFixture):
     def test_downloader_blocked_from_admin_page_redirects(self):
         self._login("dl", "dlpass1234")
         for path in ("/ui/settings", "/ui/add", "/ui/sync", "/ui/users",
-                     "/ui/download-log"):
+                     "/ui/download-log", "/ui/imports"):
             with self.subTest(path=path):
                 r = self.client.get(path, follow_redirects=False)
                 self.assertEqual(r.status_code, 303)
@@ -2258,9 +2258,29 @@ class UsersGroupAccessTest(_RouteFixture):
         self.assertNotIn(">un-own<", r.text)
 
     def test_can_reach_member_pages(self):
-        for path in ("/ui/add", "/ui/lastfm", "/ui/wanted"):
+        for path in ("/ui/add", "/ui/lastfm", "/ui/wanted", "/ui/imports"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(path).status_code, 200)
+
+    def test_can_view_import_activity_partial(self):
+        # The activity poll target fetches Soularr stats server-side and renders
+        # the moved Recently-imported / Recent-failures sections.
+        stats = {
+            "configured": True, "reachable": True, "ok": True, "exists": True,
+            "imports": [{"artist": "Pink Floyd", "title": "Animals",
+                         "year": 1977, "filetype": "flac", "bytes": 1024,
+                         "recorded_at": "2026-06-25T12:00:00"}],
+            "failures": [{"artist": "Genesis", "title": "Foxtrot",
+                          "outcome": "no_match",
+                          "recorded_at": "2026-06-25T11:00:00"}],
+        }
+        with patch.object(web.downloader, "stats", return_value=stats):
+            r = self.client.get("/ui/partials/import-activity")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Recently imported", r.text)
+        self.assertIn("Recent failures", r.text)
+        self.assertIn("Animals", r.text)
+        self.assertIn("Foxtrot", r.text)
 
     def test_add_page_hides_monitor_control(self):
         self.assertNotIn('name="monitor_mode"', self.client.get("/ui/add").text)

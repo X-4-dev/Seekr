@@ -318,6 +318,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/wanted"),
             ("GET", "/ui/wanted.txt"),
             ("POST", "/ui/wanted/remove"),
+            ("GET", "/ui/imports"),
+            ("GET", "/ui/partials/import-activity"),
             # plus everything a downloader can do
             ("GET", "/ui/artists/7"),
             ("GET", "/ui/albums/9/download"),
@@ -353,6 +355,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("POST", "/ui/albums/9/wanted"),
             ("GET", "/ui/add"),
             ("GET", "/ui/wanted"),
+            ("GET", "/ui/imports"),
+            ("GET", "/ui/partials/import-activity"),
         ]:
             with self.subTest(path=path):
                 self.assertFalse(can_access(ROLE_DOWNLOADER, method, path))

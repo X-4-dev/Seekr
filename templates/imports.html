@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Imports — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Library</p>
+<h1>Imports</h1>
+<p class="lead">
+  Recently imported albums and recent download failures from the Soularr
+  downloader. Updated automatically every minute.
+</p>
+
+{# Load on page open, then auto-refresh every 60s. The partial carries the
+   hx-trigger="every 60s" on the replacement div so the poll continues after
+   the first swap. #}
+<div id="import-activity" hx-get="/ui/partials/import-activity"
+     hx-trigger="load" hx-swap="outerHTML"></div>
+{% endblock %}
