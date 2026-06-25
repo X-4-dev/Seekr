@@ -562,11 +562,32 @@ class ResolveAlbumTagIdTest(unittest.TestCase):
         self.assertIsNone(r)
         self.assertEqual(ctx.stats.get("album_tag_resolve_discogs_standalone"), 1)
 
-    def test_title_mismatch_declines(self):
+    def test_single_namespace_resolves_despite_title_mismatch(self):
+        # The id resolves only on Deezer (discogs 404) — unambiguous, so it's
+        # accepted even though the source title differs from the folder title.
+        # This is what lets variant-title releases match by id.
+        r, _ = self._resolve(
+            "12345", "Wanted Title",
+            deezer={"id": 12345, "title": "Different (Deluxe)"},
+            discogs=None,
+        )
+        self.assertEqual(r, {"deezer_album_id": 12345})
+
+    def test_both_namespaces_title_breaks_tie(self):
+        # The integer is valid in both spaces; the matching title picks Discogs.
+        r, _ = self._resolve(
+            "12345", "The Record",
+            deezer={"id": 12345, "title": "Something Else"},
+            discogs={"id": 12345, "title": "The Record", "master_id": 555},
+        )
+        self.assertEqual(r, {"discogs_master_id": 555})
+
+    def test_both_namespaces_neither_title_matches_declines(self):
+        # Valid in both spaces, neither title matches → genuinely ambiguous.
         r, ctx = self._resolve(
             "12345", "Wanted Title",
-            deezer={"id": 12345, "title": "Different"},
-            discogs=None,
+            deezer={"id": 12345, "title": "Deezer Title"},
+            discogs={"id": 12345, "title": "Discogs Title", "master_id": 555},
         )
         self.assertIsNone(r)
         self.assertEqual(ctx.stats.get("album_tag_resolve_title_mismatch"), 1)

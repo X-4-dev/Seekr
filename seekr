@@ -3277,10 +3277,13 @@ def _resolve_album_tag_id(
       {"deezer_album_id": <int>}
     or None if the tag couldn't be resolved.
 
-    Mirrors _resolve_tag_id for artists: UUIDs hit MB; numerics probe
-    both Discogs (release -> master) and Deezer (album -> album) and
-    disambiguate by comparing the API-returned title against the album
-    directory's title.
+    Mirrors _resolve_tag_id for artists: UUIDs hit MB; numerics probe both
+    Discogs (release -> master) and Deezer (album -> album). When the id
+    resolves in only ONE namespace it's unambiguous and accepted as-is — no
+    title check, so a release stored under a different title than the folder
+    still resolves. The album-title comparison is used ONLY to break the tie
+    when the integer is a valid id in BOTH namespaces (a coincidence); if even
+    that can't disambiguate (neither title matches) it declines.
     """
     cls = _classify_id(tag_id)
     if cls == "musicbrainz":
@@ -3301,34 +3304,43 @@ def _resolve_album_tag_id(
         deezer_body = fetch_deezer_album(ctx.client, n)
         discogs_body = fetch_discogs_release(ctx.client, n)
 
-        deezer_ok = (
-            not request_failed(deezer_body) and deezer_body is not None
-            and _name_matches(deezer_body.get("title", ""), album_title)
-        )
-        discogs_ok = (
-            not request_failed(discogs_body) and discogs_body is not None
-            and _name_matches(discogs_body.get("title", ""), album_title)
-        )
+        deezer_hit = not request_failed(deezer_body) and deezer_body is not None
+        discogs_hit = not request_failed(discogs_body) and discogs_body is not None
 
-        if discogs_ok and not deezer_ok:
+        def _discogs_key() -> Optional[dict]:
             master_id = discogs_body.get("master_id")
             if not master_id:
-                # Standalone Discogs release — seekr only stores masters,
-                # so there's nothing to compare against. Title match may
-                # still rescue it.
+                # Standalone Discogs release — seekr only stores masters, so
+                # there's nothing to match against.
                 _bump(ctx, "album_tag_resolve_discogs_standalone")
                 return None
             return {"discogs_master_id": int(master_id)}
-        if deezer_ok and not discogs_ok:
-            return {"deezer_album_id": int(deezer_body["id"])}
-        if discogs_ok and deezer_ok:
-            log.warning(
-                "album tag id %s matches on both Discogs and Deezer for %r; "
-                "preferring Discogs", tag_id, album_title,
-            )
-            master_id = discogs_body.get("master_id")
-            if master_id:
-                return {"discogs_master_id": int(master_id)}
+
+        if deezer_hit and discogs_hit:
+            # The integer is a valid id in BOTH the Deezer and Discogs spaces
+            # (a coincidence — beets used only one). The title is the only
+            # signal for which; without a title match we can't pick safely.
+            deezer_t = _name_matches(deezer_body.get("title", ""), album_title)
+            discogs_t = _name_matches(discogs_body.get("title", ""), album_title)
+            if discogs_t and not deezer_t:
+                return _discogs_key()
+            if deezer_t and not discogs_t:
+                return {"deezer_album_id": int(deezer_body["id"])}
+            if deezer_t and discogs_t:
+                log.warning(
+                    "album tag id %s matches on both Discogs and Deezer for "
+                    "%r; preferring Discogs", tag_id, album_title,
+                )
+                return _discogs_key() or {"deezer_album_id": int(deezer_body["id"])}
+            # Both exist, neither title matches — genuinely ambiguous; fall
+            # through to the title-mismatch tail.
+        elif discogs_hit:
+            # The id resolves in exactly one namespace, so it's unambiguous —
+            # accept it WITHOUT a title check. This is what lets a release
+            # stored under a different title than the folder still resolve by id
+            # (e.g. a Discogs master title vs the folder's release title).
+            return _discogs_key()
+        elif deezer_hit:
             return {"deezer_album_id": int(deezer_body["id"])}
 
         if request_failed(deezer_body) or request_failed(discogs_body):
