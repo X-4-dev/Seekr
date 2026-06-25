@@ -1,0 +1,474 @@
+"""
+diagnose_resolution.py — enumerate collection folders the scan resolves to the
+WRONG artist (or can't match at all).
+
+Background
+----------
+`seekr scan` binds a whole artist folder to a *single* monitored artist row by
+folder NAME (seekr.py: `monitored_by_name.get(artist_lookup_key(name))`), then
+matches each album subfolder against only that row's synced discography. When two
+real-world artists share a name (the Discogs "(2)"/"(29)" disambiguation case),
+the folder can latch onto the wrong row — so an album that is genuinely owned
+under the *correct* row reads back as "not-in-discography", and an artist whose
+only monitored row is a same-named impostor never matches at all.
+
+This script reproduces that folder→artist binding offline against the live DB +
+the on-disk library, lists every album folder the scan would fail to match, and
+classifies WHY. It changes nothing.
+
+Ground truth comes from beets tags. The collection is beets-managed with a
+predictable layout (mirrors `seekr import-collection`):
+
+    <root>/<Artist Name>/<Album Title> (<YYYY>)/<files>.mp3
+
+Folder names carry no Discogs disambiguation, but the files carry the
+authoritative `TXXX:MusicBrainz Album Artist Id`. So the *folder name* says which
+row the scan binds to, while the *tag* says which row is actually correct — and
+disagreement between them is exactly the bug.
+
+Classifications
+---------------
+  MISROUTED_ARTIST    Folder name binds to row X, but the album's tagged artist
+                      is a different monitored row Y (duplicate / ambiguous
+                      artist rows). The album is reachable — under the wrong row.
+                      Fix: merge/rebind the duplicate artist rows.
+  MISSING_ARTIST      The album's tagged artist isn't monitored at all; the
+                      same-named row the folder binds to is a *different* real
+                      artist. Fix: monitor the correct (disambiguated) artist.
+  BOUND_OK_NO_MATCH   The folder binds to the correct artist (name == tag
+                      identity), but the release still isn't in that artist's
+                      synced discography. Not a resolution bug — a discography
+                      gap (Discogs/MB sync didn't include it, or a matcher miss).
+  UNMONITORED         Folder isn't monitored by name and its tags map to no DB
+                      row. The scan would try to ADD it via Discogs name search
+                      (which can't reach a disambiguated artist) — Mode-A risk.
+  AMBIGUOUS_BINDING   The folder name matches more than one DB artist row; the
+                      scan keeps only one (load-order dependent).
+  NEEDS_TAGS          No-match and no usable tag identity (e.g. non-MP3 files or
+                      mutagen unavailable) — can't classify automatically.
+
+Usage
+-----
+    python -m diagnostics.diagnose_resolution /music
+    python -m diagnostics.diagnose_resolution /music --no-tags   # skip tag reads
+    python -m diagnostics.diagnose_resolution /music --only MISSING_ARTIST
+    python -m diagnostics.diagnose_resolution            # uses $SEEKR_MUSIC_ROOT
+
+DB path resolves like the other diagnostics: $SEEKR_DB_PATH, else ./seekr.db (in
+Docker that's /data/seekr.db inside the container). The library root is the
+positional arg, falling back to $SEEKR_MUSIC_ROOT.
+
+Caveat: the matcher is imported from matching.py (the server's shared copy). The
+`seekr` host CLI hand-copies it, so in the rare event the two have drifted, a
+borderline fuzzy match could differ — exact/substring tiers (which cover every
+case here) are unaffected.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sqlite3
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Optional
+
+# This script lives in diagnostics/ but imports seekr's top-level modules.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from matching import find_matching_album, normalize_title, YEAR_DIR_RE
+
+# --- constants mirrored from the `seekr` CLI (kept verbatim) ----------------
+MUSIC_EXTENSIONS = {
+    ".mp3", ".flac", ".m4a", ".ogg", ".opus",
+    ".wav", ".aiff", ".wv", ".ape",
+}
+_ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
+_TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def artist_lookup_key(name: str) -> str:
+    """Normalize an artist name for dict-key use — identical to the `seekr`
+    CLI's helper (NFC + casefold + strip), so the binding we compute matches
+    what the scan computes."""
+    import unicodedata
+    return unicodedata.normalize("NFC", name).casefold().strip()
+
+
+def _classify_id(value: str) -> str:
+    v = value.strip()
+    if not v:
+        return "unknown"
+    if _UUID_RE.match(v):
+        return "musicbrainz"
+    if v.isdigit():
+        return "numeric"
+    return "unknown"
+
+
+def _split_multi_value(raw: str) -> list[str]:
+    if not raw:
+        return []
+    if ";" in raw:
+        parts = [p.strip() for p in raw.split(";")]
+    elif "/" in raw and not _UUID_RE.match(raw.strip()):
+        parts = [p.strip() for p in raw.split("/")]
+    else:
+        parts = [raw.strip()]
+    return [p for p in parts if p]
+
+
+# --- tag reading (optional mutagen) -----------------------------------------
+try:
+    from mutagen.id3 import ID3
+    from mutagen.id3 import ID3NoHeaderError
+    _HAVE_MUTAGEN = True
+except Exception:  # pragma: no cover - depends on env
+    ID3 = None
+    ID3NoHeaderError = Exception
+    _HAVE_MUTAGEN = False
+
+
+def _read_artist_ids_from_file(path: Path) -> list[str]:
+    """MB Album Artist Id (preferred) or Artist Id from an MP3 — mirrors the
+    `seekr` CLI. Non-MP3 / unreadable / no-mutagen all yield []."""
+    if not _HAVE_MUTAGEN:
+        return []
+    try:
+        tags = ID3(str(path))
+    except Exception:
+        return []
+    album_artist: list[str] = []
+    track_artist: list[str] = []
+    for frame in tags.getall("TXXX"):
+        desc = (frame.desc or "").strip().lower()
+        if desc == _ALBUM_ARTIST_ID_DESC:
+            try:
+                album_artist = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+        elif desc == _TRACK_ARTIST_ID_DESC and not track_artist:
+            try:
+                track_artist = _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                pass
+    return album_artist or track_artist
+
+
+def _first_audio_file(album_dir: Path) -> Optional[Path]:
+    try:
+        candidates = sorted(
+            p for p in album_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in MUSIC_EXTENSIONS
+        )
+        return candidates[0] if candidates else None
+    except (PermissionError, OSError):
+        return None
+
+
+def _contains_audio(album_dir: Path) -> bool:
+    return _first_audio_file(album_dir) is not None
+
+
+def _folder_tag_ids(album_dirs: list[Path]) -> list[str]:
+    """Artist-ID tags from the first taggable album dir — mirrors the scan's
+    `_read_artist_dir_tag_ids` (folder-level, first hit wins)."""
+    for album_dir in album_dirs:
+        sample = _first_audio_file(album_dir)
+        if sample is None:
+            continue
+        ids = _read_artist_ids_from_file(sample)
+        if ids:
+            return ids
+    return []
+
+
+# --- DB access --------------------------------------------------------------
+class _DB:
+    """Read-only views of the live DB, mirroring the caches the scan builds
+    from GET /artists (by_name / by_mb / by_discogs / by_deezer) plus lazy
+    per-artist discography lookups."""
+
+    def __init__(self, path: str):
+        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.conn.row_factory = sqlite3.Row
+        self.by_name: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        self.by_mb: dict[str, sqlite3.Row] = {}
+        self.by_discogs: dict[int, sqlite3.Row] = {}
+        self.by_deezer: dict[int, sqlite3.Row] = {}
+        self.artist: dict[int, sqlite3.Row] = {}
+        self._albums_cache: dict[int, list[dict]] = {}
+        self._load_artists()
+
+    def _load_artists(self) -> None:
+        rows = self.conn.execute(
+            "SELECT id, name, mb_id, discogs_id, deezer_id FROM artists"
+        ).fetchall()
+        for r in rows:
+            self.artist[r["id"]] = r
+            self.by_name[artist_lookup_key(r["name"])].append(r)
+            if r["mb_id"]:
+                self.by_mb[r["mb_id"]] = r
+            if r["discogs_id"] is not None:
+                self.by_discogs[int(r["discogs_id"])] = r
+            if r["deezer_id"] is not None:
+                self.by_deezer[int(r["deezer_id"])] = r
+
+    def albums(self, artist_id: int) -> list[dict]:
+        cached = self._albums_cache.get(artist_id)
+        if cached is None:
+            cached = [
+                {"title": r["title"], "year": r["year"], "owned": r["owned"]}
+                for r in self.conn.execute(
+                    "SELECT title, year, owned FROM albums WHERE artist_id=?",
+                    (artist_id,),
+                )
+            ]
+            self._albums_cache[artist_id] = cached
+        return cached
+
+    def rows_for_tag_ids(self, tag_ids: list[str]) -> list[sqlite3.Row]:
+        """Map raw artist-id tags to monitored DB rows, the way the scan's
+        tag-resolution cache would (MB UUID → by_mb; numeric → discogs/deezer)."""
+        out: list[sqlite3.Row] = []
+        seen: set[int] = set()
+        for tid in tag_ids:
+            cls = _classify_id(tid)
+            rec = None
+            if cls == "musicbrainz":
+                rec = self.by_mb.get(tid)
+            elif cls == "numeric":
+                n = int(tid)
+                rec = self.by_discogs.get(n) or self.by_deezer.get(n)
+            if rec is not None and rec["id"] not in seen:
+                seen.add(rec["id"])
+                out.append(rec)
+        return out
+
+
+def _resolve_db_path() -> str:
+    path = os.environ.get("SEEKR_DB_PATH", "seekr.db")
+    if not os.path.exists(path):
+        print(f"error: DB not found at {path}", file=sys.stderr)
+        print(
+            "hint: set SEEKR_DB_PATH to your seekr.db "
+            "(in Docker usually /data/seekr.db inside the container)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return path
+
+
+def _resolve_root(arg: Optional[str]) -> Path:
+    root = arg or os.environ.get("SEEKR_MUSIC_ROOT")
+    if not root:
+        print("error: no library root given (pass a path or set "
+              "$SEEKR_MUSIC_ROOT)", file=sys.stderr)
+        sys.exit(2)
+    p = Path(root)
+    if not p.is_dir():
+        print(f"error: library root is not a directory: {p}", file=sys.stderr)
+        sys.exit(2)
+    return p
+
+
+# --- per-folder analysis ----------------------------------------------------
+class Finding:
+    __slots__ = ("artist_folder", "album", "kind", "detail")
+
+    def __init__(self, artist_folder: str, album: str, kind: str, detail: str):
+        self.artist_folder = artist_folder
+        self.album = album
+        self.kind = kind
+        self.detail = detail
+
+
+def _matches_any(db: _DB, title: str, year: Optional[int],
+                 artist_ids: list[int]) -> bool:
+    for aid in artist_ids:
+        if find_matching_album(title, year, db.albums(aid)):
+            return True
+    return False
+
+
+def _classify(db: _DB, artist_folder: str, title: str, year: Optional[int],
+              bound_ids: list[int], tag_rows: list[sqlite3.Row],
+              read_tags: bool) -> tuple[str, str]:
+    """Return (kind, detail) for an album that did NOT match under bound_ids."""
+    bound_set = set(bound_ids)
+    bound_desc = ", ".join(
+        f"[{aid}] {db.artist[aid]['name']!r}" for aid in bound_ids
+    ) or "(none)"
+
+    if not bound_ids:
+        # No name binding and no tag-mapped row.
+        if read_tags:
+            return ("UNMONITORED",
+                    "folder name not monitored and its artist tags map to no "
+                    "DB row — scan would add via Discogs name search")
+        return ("UNMONITORED",
+                "folder name not monitored (run with tags to confirm)")
+
+    if read_tags and tag_rows:
+        # The tags name the authoritative artist. Is the bound row that artist?
+        tag_ids = [r["id"] for r in tag_rows]
+        if not bound_set.intersection(tag_ids):
+            # Folder bound to the wrong row; the real artist is a different row.
+            # Does the album actually live under the tagged artist?
+            reachable = _matches_any(db, title, year, tag_ids)
+            tag_desc = ", ".join(
+                f"[{r['id']}] {r['name']!r}" for r in tag_rows
+            )
+            where = "(present)" if reachable else "(also absent there)"
+            return ("MISROUTED_ARTIST",
+                    f"bound to {bound_desc} but tagged artist is {tag_desc} "
+                    f"{where}")
+        # Bound row IS the tagged artist — resolution is correct.
+        return ("BOUND_OK_NO_MATCH",
+                f"bound to correct artist {bound_desc} but the release is not "
+                f"in its synced discography (sync gap / matcher miss)")
+
+    if read_tags and not tag_rows:
+        # Tags exist on disk but none map to a monitored row → the correct
+        # artist simply isn't in Seekr.
+        return ("MISSING_ARTIST",
+                f"tagged artist is not monitored; folder binds to a same-named "
+                f"row {bound_desc} that is a different artist")
+
+    # --no-tags fallback: classify with no tag identity available.
+    return ("NEEDS_TAGS",
+            f"no match under bound {bound_desc}; re-run with tags to "
+            f"distinguish missing vs misrouted")
+
+
+def analyze(db: _DB, root: Path, read_tags: bool,
+            progress: bool) -> list[Finding]:
+    findings: list[Finding] = []
+    artist_dirs = sorted(
+        d for d in root.iterdir()
+        if d.is_dir() and not d.name.startswith(".")
+    )
+    total = len(artist_dirs)
+    for i, artist_dir in enumerate(artist_dirs, 1):
+        if progress and i % 200 == 0:
+            print(f"... {i}/{total} artist folders", file=sys.stderr)
+
+        artist_folder = artist_dir.name.strip()
+        try:
+            album_dirs = sorted(
+                d for d in artist_dir.iterdir()
+                if d.is_dir() and not d.name.startswith(".") and _contains_audio(d)
+            )
+        except (PermissionError, OSError):
+            continue
+        if not album_dirs:
+            continue
+
+        # Reproduce the scan's folder→artist binding (seekr.py:_scan_one_artist_dir).
+        key = artist_lookup_key(artist_folder)
+        name_rows = db.by_name.get(key, [])
+        ambiguous = len(name_rows) > 1
+        tag_ids = _folder_tag_ids(album_dirs) if read_tags else []
+        tag_rows = db.rows_for_tag_ids(tag_ids) if tag_ids else []
+
+        if name_rows:
+            bound_ids = [r["id"] for r in name_rows]
+        else:
+            # No name hit: scan falls back to tag resolution (and would add).
+            bound_ids = [r["id"] for r in tag_rows]
+
+        for album_dir in album_dirs:
+            raw = album_dir.name.strip()
+            m = YEAR_DIR_RE.match(raw)
+            if m:
+                title, year = m.group(1).strip(), int(m.group(2))
+            else:
+                title, year = raw, None
+
+            if bound_ids and _matches_any(db, title, year, bound_ids):
+                continue  # scan would match this — not affected
+
+            kind, detail = _classify(
+                db, artist_folder, title, year, bound_ids, tag_rows, read_tags,
+            )
+            if ambiguous and kind != "UNMONITORED":
+                detail = (f"AMBIGUOUS name binding ({len(name_rows)} rows share "
+                          f"this name); " + detail)
+            findings.append(Finding(artist_folder, raw, kind, detail))
+
+    return findings
+
+
+# --- reporting --------------------------------------------------------------
+_ORDER = [
+    "MISROUTED_ARTIST", "MISSING_ARTIST", "BOUND_OK_NO_MATCH",
+    "UNMONITORED", "NEEDS_TAGS",
+]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Enumerate collection folders the scan resolves to the "
+                    "wrong artist (or can't match). Read-only.",
+    )
+    ap.add_argument("root", nargs="?", default=None,
+                    help="library root (default: $SEEKR_MUSIC_ROOT)")
+    ap.add_argument("--no-tags", action="store_true",
+                    help="skip reading MB artist-id tags (faster, less precise)")
+    ap.add_argument("--only", action="append", default=None, metavar="KIND",
+                    help=f"show only these classifications "
+                         f"(repeatable): {', '.join(_ORDER)}")
+    ap.add_argument("--quiet", action="store_true",
+                    help="print only the summary counts, not each folder")
+    args = ap.parse_args()
+
+    root = _resolve_root(args.root)
+    db = _DB(_resolve_db_path())
+    read_tags = not args.no_tags
+    if read_tags and not _HAVE_MUTAGEN:
+        print("warning: mutagen not installed — running in --no-tags mode "
+              "(install mutagen for precise misrouted-vs-missing classification)",
+              file=sys.stderr)
+        read_tags = False
+
+    findings = analyze(db, root, read_tags, progress=not args.quiet)
+
+    only = set(args.only) if args.only else None
+    by_kind: dict[str, list[Finding]] = defaultdict(list)
+    for f in findings:
+        by_kind[f.kind].append(f)
+
+    if not args.quiet:
+        for kind in _ORDER + sorted(k for k in by_kind if k not in _ORDER):
+            if only and kind not in only:
+                continue
+            group = by_kind.get(kind, [])
+            if not group:
+                continue
+            print(f"\n=== {kind} ({len(group)}) ===")
+            for f in sorted(group, key=lambda x: (x.artist_folder, x.album)):
+                print(f"  {f.artist_folder} / {f.album}")
+                print(f"      {f.detail}")
+
+    print("\n--- summary ---")
+    total = 0
+    for kind in _ORDER + sorted(k for k in by_kind if k not in _ORDER):
+        n = len(by_kind.get(kind, []))
+        if n:
+            print(f"  {kind:<18} {n}")
+            total += n
+    print(f"  {'TOTAL':<18} {total}")
+    if not read_tags:
+        print("\n(ran without tag identity; NEEDS_TAGS entries can be split into "
+              "MISROUTED_ARTIST vs MISSING_ARTIST by installing mutagen and "
+              "re-running without --no-tags)")
+
+
+if __name__ == "__main__":
+    main()
