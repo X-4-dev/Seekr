@@ -247,6 +247,30 @@ class RunScanTest(unittest.TestCase):
              {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])
 
+    def test_marks_owned_by_release_group_id_when_title_differs(self):
+        # The folder title ("No Answer") differs from the synced canonical
+        # title ("The Electric Light Orchestra"), but the MB release-group-id
+        # tag matches — so the scan must still mark it owned (id-first match,
+        # mirroring import-collection). Without the id match, title-only
+        # matching would miss it.
+        _music_tree(self.root, {"Electric Light Orchestra": ["No Answer (1971)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Electric Light Orchestra"}],
+            albums_by_id={1: [{"id": 10, "title": "The Electric Light Orchestra",
+                               "year": 1971, "owned": 0,
+                               "mb_release_group_id": "rg-elo-debut"}]},
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=(["rg-elo-debut"], [])):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.post_payloads, [
+            ("/albums/own",
+             {"items": [{"album_id": 10,
+                         "path": "Electric Light Orchestra/No Answer (1971)"}]}),
+        ])
+
     def test_bulk_own_falls_back_to_per_album_on_404(self):
         # An old server without POST /albums/own (404) makes the scan replay
         # the batch as per-album /albums/{id}/own posts.

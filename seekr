@@ -1719,7 +1719,28 @@ def _scan_mark_owned_for_dir(
             title = raw
             year = None
 
+        # Read album-level ID tags up front so the scan can match by album id
+        # (MB release-group / Discogs / Deezer) *before* title — mirroring
+        # import-collection's _match_album_by_tag_ids. This is what lets a
+        # release stored under a different title than the folder (regional /
+        # edition / reissue / alternate titles, e.g. "No Answer" vs "The
+        # Electric Light Orchestra") still match. The same sample is reused for
+        # genres after a match. Needs mutagen; without it the id lists stay
+        # empty and matching falls back to title-only, exactly as before.
+        sample = _first_audio_file(album_dir)
+        rg_ids: list[str] = []
+        tag_album_ids: list[str] = []
+        if sample is not None and ID3 is not None:
+            rg_ids, tag_album_ids = _read_album_ids_from_file(
+                sample, ID3, ID3NoHeaderError,
+            )
+        album_meta = AlbumMeta(
+            title=title, year=year, path=str(album_dir),
+            mb_release_group_ids=rg_ids, tag_album_ids=tag_album_ids,
+        )
+
         matched = None
+        matched_via_tag = False
         for aid in artist_ids:
             if aid not in albums_by_artist:
                 resp = c.get(f"/artists/{aid}/albums")
@@ -1730,7 +1751,10 @@ def _scan_mark_owned_for_dir(
                     albums_by_artist[aid] = []
                     continue
                 albums_by_artist[aid] = resp or []
-            matched = find_matching_album(title, year, albums_by_artist[aid])
+            matched = _match_album_by_tag_ids(ctx, album_meta, albums_by_artist[aid])
+            matched_via_tag = matched is not None
+            if matched is None:
+                matched = find_matching_album(title, year, albums_by_artist[aid])
             if matched:
                 break
 
@@ -1761,7 +1785,9 @@ def _scan_mark_owned_for_dir(
                 log.warning("no match: %s — %s", artist_name, title)
             continue
 
-        sample = _first_audio_file(album_dir)
+        _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
+              else "albums_matched_via_title")
+
         if sample is not None:
             _set_album_genres(
                 ctx, matched["id"], matched["title"],

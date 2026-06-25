@@ -87,6 +87,7 @@ MUSIC_EXTENSIONS = {
 }
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
+_ALBUM_RELEASE_GROUP_ID_DESC = "musicbrainz release group id"
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -172,6 +173,28 @@ def _read_artist_ids_from_file(path: Path) -> list[str]:
     return album_artist or track_artist
 
 
+def _read_release_group_ids_from_file(path: Path) -> list[str]:
+    """MB Release Group Id tag(s) from an MP3 — the album-level id beets writes
+    for MB-sourced imports, which maps 1:1 to seekr's mb_release_group_id. Lets
+    the diagnostic match a release stored under a different title than the folder
+    (regional/edition/alternate titles), mirroring the scan's id-first match.
+    Offline-only: the beets-unified Discogs/Deezer album-id field needs a server
+    round-trip to resolve, so it's not used here."""
+    if not _HAVE_MUTAGEN:
+        return []
+    try:
+        tags = ID3(str(path))
+    except Exception:
+        return []
+    for frame in tags.getall("TXXX"):
+        if (frame.desc or "").strip().lower() == _ALBUM_RELEASE_GROUP_ID_DESC:
+            try:
+                return _split_multi_value(";".join(str(t) for t in frame.text))
+            except Exception:
+                return []
+    return []
+
+
 def _first_audio_file(album_dir: Path) -> Optional[Path]:
     try:
         candidates = sorted(
@@ -235,9 +258,11 @@ class _DB:
         cached = self._albums_cache.get(artist_id)
         if cached is None:
             cached = [
-                {"title": r["title"], "year": r["year"], "owned": r["owned"]}
+                {"title": r["title"], "year": r["year"], "owned": r["owned"],
+                 "mb_release_group_id": r["mb_release_group_id"]}
                 for r in self.conn.execute(
-                    "SELECT title, year, owned FROM albums WHERE artist_id=?",
+                    "SELECT title, year, owned, mb_release_group_id "
+                    "FROM albums WHERE artist_id=?",
                     (artist_id,),
                 )
             ]
@@ -301,9 +326,18 @@ class Finding:
 
 
 def _matches_any(db: _DB, title: str, year: Optional[int],
-                 artist_ids: list[int]) -> bool:
+                 artist_ids: list[int], rg_ids: Optional[list[str]] = None) -> bool:
+    """True if the album matches any of the artists' discographies. Mirrors the
+    scan: an MB release-group-id match (title-independent) is tried first, then
+    title/year matching — so a release stored under a different title than the
+    folder still matches."""
+    rg_set = set(rg_ids) if rg_ids else None
     for aid in artist_ids:
-        if find_matching_album(title, year, db.albums(aid)):
+        cands = db.albums(aid)
+        if rg_set and any((a.get("mb_release_group_id") in rg_set)
+                          for a in cands):
+            return True
+        if find_matching_album(title, year, cands):
             return True
     return False
 
@@ -406,7 +440,14 @@ def analyze(db: _DB, root: Path, read_tags: bool,
             else:
                 title, year = raw, None
 
-            if bound_ids and _matches_any(db, title, year, bound_ids):
+            # Album-level MB release-group-id tag (id-first match, like the scan).
+            rg_ids = []
+            if read_tags:
+                sample = _first_audio_file(album_dir)
+                if sample is not None:
+                    rg_ids = _read_release_group_ids_from_file(sample)
+
+            if bound_ids and _matches_any(db, title, year, bound_ids, rg_ids):
                 continue  # scan would match this — not affected
 
             kind, detail = _classify(
