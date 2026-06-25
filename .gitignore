@@ -38,3 +38,4 @@ htmlcov/
 .DS_Store
 *.swp
 *.swo
+.docs/
