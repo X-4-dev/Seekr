@@ -501,6 +501,7 @@ def _classify_no_match(
     best: Optional[_T] = None
     best_ratio = -1.0
     best_digits_match = False
+    best_remote_len = 0
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
@@ -513,6 +514,7 @@ def _classify_no_match(
             best_ratio = ratio
             best = candidate
             best_digits_match = _digit_multiset(roman_remote) == local_digits
+            best_remote_len = len(roman_remote)
 
     if best is None:
         return NoMatchDiagnosis(
@@ -523,22 +525,33 @@ def _classify_no_match(
 
     closest = best.get(title_key)
     # A candidate at/above FUZZY_RATIO that still didn't match can only have
-    # been blocked by the fuzzy tier's two guards: the digit-multiset check or
-    # the minimum-length check (an exact/substring hit would have matched in an
-    # earlier tier and we'd never be here).
+    # been blocked by the fuzzy tier's two guards: the minimum-length check or
+    # the digit-multiset check (an exact/substring hit would have matched in an
+    # earlier tier and we'd never be here). The matcher applies the length
+    # guard first and it gates the tier entirely, so attribute to length before
+    # digits when both would fire — fixing the digits wouldn't help while a
+    # title is still too short.
+    local_too_short = len(roman_local) < MIN_FUZZY_LEN
+    remote_too_short = best_remote_len < MIN_FUZZY_LEN
+    if best_ratio >= FUZZY_RATIO and (local_too_short or remote_too_short):
+        if local_too_short and remote_too_short:
+            which = "both titles are"
+        elif local_too_short:
+            which = "the local title is"
+        else:
+            which = "the closest candidate is"
+        return NoMatchDiagnosis(
+            "too-short-for-fuzzy",
+            f"closest title is highly similar but {which} under "
+            f"{MIN_FUZZY_LEN} normalized chars, so the fuzzy tier was skipped",
+            closest, best_ratio,
+        )
     if best_ratio >= FUZZY_RATIO and not best_digits_match:
         return NoMatchDiagnosis(
             "digit-mismatch",
             "closest title is near-identical but its numbers differ "
             "(numbered/dated sibling); rejected on purpose to avoid "
             "collapsing 'Vol 1' into 'Vol 2'",
-            closest, best_ratio,
-        )
-    if best_ratio >= FUZZY_RATIO:
-        return NoMatchDiagnosis(
-            "too-short-for-fuzzy",
-            f"closest title is highly similar but the local title is under "
-            f"{MIN_FUZZY_LEN} normalized chars, so the fuzzy tier was skipped",
             closest, best_ratio,
         )
     if best_ratio >= NEAR_MISS_RATIO:

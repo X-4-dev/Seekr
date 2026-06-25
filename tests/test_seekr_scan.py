@@ -105,6 +105,29 @@ class ClassifyNoMatchTest(unittest.TestCase):
         diag = cli._classify_no_match("abcdefg", None, [{"title": "abcdefx"}])
         self.assertEqual(diag.reason, "too-short-for-fuzzy")
         self.assertGreaterEqual(diag.ratio, cli.FUZZY_RATIO)
+        self.assertIn("both titles are", diag.detail)
+
+    def test_too_short_for_fuzzy_only_candidate_short(self):
+        # Local title is long enough (>= MIN_FUZZY_LEN) but the nearest
+        # candidate is under it, so the matcher's length guard still skipped
+        # the fuzzy tier. The detail must blame the candidate, not the local
+        # title (which is the right length). "nortwes" is not a substring of
+        # "northwest", so no earlier tier catches it.
+        diag = cli._classify_no_match("northwest", None, [{"title": "nortwes"}])
+        self.assertEqual(diag.reason, "too-short-for-fuzzy")
+        self.assertGreaterEqual(diag.ratio, cli.FUZZY_RATIO)
+        self.assertIn("closest candidate", diag.detail)
+
+    def test_too_short_takes_precedence_over_digit_mismatch(self):
+        # When a candidate is both too short *and* has differing digits, the
+        # length guard fires first in the matcher and gates the whole tier, so
+        # the diagnosis must attribute to length — fixing the digits alone
+        # would not let it match. "demos 7"/"demos 8" are highly similar
+        # (ratio >= FUZZY_RATIO), differ only in their digit, and both fall
+        # under MIN_FUZZY_LEN.
+        diag = cli._classify_no_match("demos 7", None, [{"title": "demos 8"}])
+        self.assertGreaterEqual(diag.ratio, cli.FUZZY_RATIO)
+        self.assertEqual(diag.reason, "too-short-for-fuzzy")
 
     def test_near_miss_below_fuzzy_threshold(self):
         diag = cli._classify_no_match(
