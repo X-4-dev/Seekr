@@ -271,6 +271,22 @@ class RunScanTest(unittest.TestCase):
                          "path": "Electric Light Orchestra/No Answer (1971)"}]}),
         ])
 
+    def test_compilation_album_skipped_by_tcmp_flag(self):
+        # A compilation album (TCMP=1) under a non-bucket folder (e.g. a
+        # composer-list folder resolved to one composer) must be skipped, not
+        # owned under that artist — even though its title would match.
+        _music_tree(self.root, {"Antonio Vivaldi": ["Rainy Day Classical (2025)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Antonio Vivaldi"}],
+            albums_by_id={1: [{"id": 10, "title": "Rainy Day Classical",
+                               "year": 2025, "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_read_is_compilation", return_value=True):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.post_payloads, [])  # skipped, not owned
+
     def test_bulk_own_falls_back_to_per_album_on_404(self):
         # An old server without POST /albums/own (404) makes the scan replay
         # the batch as per-album /albums/{id}/own posts.

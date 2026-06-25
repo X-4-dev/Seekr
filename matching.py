@@ -74,22 +74,25 @@ def normalize_title(value: str) -> str:
     Canonical normalization for matching.
 
     Pipeline: ligature folding -> NFKD decompose -> strip combining marks
-    (accent folding) -> casefold -> strip underscores and punctuation ->
-    collapse whitespace.
+    (accent folding) -> casefold -> '&' to 'and' -> strip underscores and
+    punctuation -> collapse whitespace.
 
     "Café Tacuba" and "Cafe Tacuba" both normalize to "cafe tacuba".
     "Ágætis byrjun" and "Agaetis byrjun" both normalize to "agaetis byrjun".
+    "Alpha & Omega" and "Alpha and Omega" both normalize to "alpha and omega".
 
-    Underscores are stripped (not converted to spaces) because filesystem
-    samitization replaces illegal characters like ':', '/', '>', '<', '*'
-    with '_' — characters that the original normalizer strips with no
-    replacement. So "4_00 AM" (filename) and "4:00 AM" (canonical title)
-    both need to collapse to "400 am" for matching.
+    '&' becomes 'and' (not stripped) so the two spellings of the same title
+    match — the same fold normalize_genre applies. Underscores are stripped
+    (not converted to spaces) because filesystem sanitization replaces illegal
+    characters like ':', '/', '>', '<', '*' with '_' — characters that the
+    original normalizer strips with no replacement. So "4_00 AM" (filename) and
+    "4:00 AM" (canonical title) both need to collapse to "400 am" for matching.
     """
     value = value.translate(_LIGATURE_MAP)
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     value = value.casefold()
+    value = value.replace("&", " and ")
     # Strip underscores BEFORE punctuation so they vanish rather than
     # leaving a stray space behind. `\w` matches underscore so the
     # punctuation regex below wouldn't catch them.

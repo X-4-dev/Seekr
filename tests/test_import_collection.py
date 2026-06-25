@@ -107,6 +107,23 @@ class SearchArtistTest(unittest.TestCase):
         self.assertTrue(cli.request_failed(cli.search_artist(client, "X")))
 
 
+class ProcessCollectionCompilationTest(unittest.TestCase):
+    def test_compilation_album_is_skipped(self):
+        # A TCMP-flagged compilation album under a composer-list folder must be
+        # skipped: no resolution/own attempt, and the skip stat is bumped.
+        client = _FakeClient()
+        ctx = _ctx(client)
+        albums = {"Rainy Day Classical": cli.AlbumMeta(
+            title="Rainy Day Classical", year=2025, path="/x",
+            is_compilation=True,
+        )}
+        cli._process_collection_artist(
+            ctx, "Antonio Vivaldi, Johann Sebastian Bach", albums,
+        )
+        self.assertEqual(client.posts, [])
+        self.assertEqual(ctx.stats.get("albums_skipped_compilation_tag"), 1)
+
+
 class FetchSourceArtistTest(unittest.TestCase):
     def test_200_returns_body(self):
         client = _FakeClient(get_map={"/sources/discogs/artists/5": {"id": 5, "name": "B"}})

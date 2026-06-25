@@ -195,6 +195,26 @@ def _read_release_group_ids_from_file(path: Path) -> list[str]:
     return []
 
 
+def _read_is_compilation(path: Path) -> bool:
+    """True if the file carries the iTunes compilation flag (ID3 TCMP == "1"),
+    which beets sets for various-artists releases. Mirrors the scan/importer so
+    multi-artist compilation folders (e.g. composer-list folders) aren't
+    reported as single-artist gaps."""
+    if not _HAVE_MUTAGEN:
+        return False
+    try:
+        tags = ID3(str(path))
+    except Exception:
+        return False
+    for frame in tags.getall("TCMP"):
+        try:
+            if any(str(t).strip() == "1" for t in frame.text):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _first_audio_file(album_dir: Path) -> Optional[Path]:
     try:
         candidates = sorted(
@@ -445,6 +465,8 @@ def analyze(db: _DB, root: Path, read_tags: bool,
             if read_tags:
                 sample = _first_audio_file(album_dir)
                 if sample is not None:
+                    if _read_is_compilation(sample):
+                        continue  # VA/compilation album — scan skips it too
                     rg_ids = _read_release_group_ids_from_file(sample)
 
             if bound_ids and _matches_any(db, title, year, bound_ids, rg_ids):

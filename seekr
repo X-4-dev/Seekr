@@ -247,11 +247,13 @@ _LIGATURE_MAP = str.maketrans({
 def normalize_title(value: str) -> str:
     """Canonical normalization for matching. See matching.py for the full
     rationale; in brief: ligature fold -> NFKD -> strip combining marks ->
-    casefold -> drop underscores then other punctuation -> collapse ws."""
+    casefold -> '&' to 'and' -> drop underscores then other punctuation ->
+    collapse ws."""
     value = value.translate(_LIGATURE_MAP)
     value = unicodedata.normalize("NFKD", value)
     value = "".join(ch for ch in value if not unicodedata.combining(ch))
     value = value.casefold()
+    value = value.replace("&", " and ")
     value = value.replace("_", "")
     value = _PUNCT_RE.sub("", value)
     value = _WHITESPACE_RE.sub(" ", value).strip()
@@ -1728,6 +1730,14 @@ def _scan_mark_owned_for_dir(
         # genres after a match. Needs mutagen; without it the id lists stay
         # empty and matching falls back to title-only, exactly as before.
         sample = _first_audio_file(album_dir)
+        if sample is not None and ID3 is not None and _read_is_compilation(
+            sample, ID3, ID3NoHeaderError,
+        ):
+            # Various-artists / compilation album (e.g. a composer-list folder):
+            # not a single artist's release, so skip rather than force-fit it
+            # under whichever contributor the folder resolved to.
+            _bump(ctx, "albums_skipped_compilation_tag")
+            continue
         rg_ids: list[str] = []
         tag_album_ids: list[str] = []
         if sample is not None and ID3 is not None:
@@ -2485,6 +2495,28 @@ def _read_album_ids_from_file(
     return rg_ids, album_ids
 
 
+def _read_is_compilation(path: Path, ID3, ID3NoHeaderError) -> bool:
+    """True if the file carries the iTunes "Part of a compilation" flag
+    (ID3 TCMP == "1"), which beets sets for various-artists / compilation
+    releases. Lets importers skip multi-artist compilation folders that aren't
+    named like a VA bucket (e.g. a folder named for a list of composers) and so
+    would otherwise be force-fit under a single contributing artist. Missing
+    mutagen / unreadable file / no flag all return False."""
+    if ID3 is None:
+        return False
+    try:
+        tags = ID3(str(path))
+    except (ID3NoHeaderError, Exception):
+        return False
+    for frame in tags.getall("TCMP"):
+        try:
+            if any(str(t).strip() == "1" for t in frame.text):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _read_genres_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
     """Extract album genre(s) from an MP3's ID3v2 genre frame (TCON), which
     is where beets writes the genre. Only handles MP3; other formats / a
@@ -2576,6 +2608,9 @@ class AlbumMeta:
     # Album genre(s) read from the file's ID3 genre frame (TCON). Sent to
     # the server's POST /albums/{id}/genres for the matched album row.
     genres: list[str] = field(default_factory=list)
+    # iTunes "Part of a compilation" flag (ID3 TCMP). Various-artists albums
+    # aren't a single artist's release; the importer skips them.
+    is_compilation: bool = False
 
 
 @dataclass(slots=True)
@@ -2645,11 +2680,13 @@ def _parse_collection(
                     sample, ID3, ID3NoHeaderError,
                 )
                 genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError)
+                is_comp = _read_is_compilation(sample, ID3, ID3NoHeaderError)
             else:
                 artist_ids = []
                 rg_ids = []
                 tag_album_ids = []
                 genres = []
+                is_comp = False
 
             existing = collection[artist_name].get(title)
             cand = AlbumMeta(
@@ -2658,6 +2695,7 @@ def _parse_collection(
                 mb_release_group_ids=rg_ids,
                 tag_album_ids=tag_album_ids,
                 genres=genres,
+                is_compilation=is_comp,
             )
             if existing is None or (existing.year is None and year is not None):
                 collection[artist_name][title] = cand
@@ -3448,6 +3486,12 @@ def _process_collection_artist(
     albums_by_artist: dict[int, list[dict]] = {}
 
     for album in albums.values():
+        if album.is_compilation:
+            # Various-artists / compilation release: not a single artist's, so
+            # skip rather than force-fit under a contributor (and avoid a
+            # per-track "could not resolve" warning + unmatched record).
+            _bump(ctx, "albums_skipped_compilation_tag")
+            continue
         artist_ids = _resolve_or_add_for_album(ctx, artist_name, album)
         if not artist_ids:
             log.warning("could not resolve any artist for %s — %s",
@@ -3587,6 +3631,7 @@ def _run_import_collection(
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,
                 "albums_skipped_various_artists": 0,
+                "albums_skipped_compilation_tag": 0,
                 "albums_skipped_compilation_name": 0,
                 "albums_marked_owned": 0,
                 "albums_already_owned": 0,

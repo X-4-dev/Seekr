@@ -65,6 +65,17 @@ class NormalizeTitleTest(unittest.TestCase):
         self.assertEqual(normalize_title("Hello, World!"), "hello world")
         self.assertEqual(normalize_title("OK Computer"), "ok computer")
 
+    def test_ampersand_folds_to_and(self):
+        # "&" becomes "and" so the two spellings of a title match.
+        self.assertEqual(normalize_title("Alpha & Omega"), "alpha and omega")
+        self.assertEqual(normalize_title("Alpha and Omega"), "alpha and omega")
+        self.assertEqual(normalize_title("Drum & Bass"), "drum and bass")
+        self.assertEqual(
+            find_matching_album("Alpha and Omega", 1996,
+                                [{"title": "Alpha & Omega", "year": 1996}])["title"],
+            "Alpha & Omega",
+        )
+
     def test_whitespace_collapse(self):
         self.assertEqual(normalize_title("foo   bar"), "foo bar")
         self.assertEqual(
