@@ -112,6 +112,29 @@ _SKIP_FOLDER_KEYS = frozenset(
     )
 )
 
+# Separators that join multiple artists in a collaboration folder name — mirror
+# of seekr's _COLLAB_SEP_RE.
+_COLLAB_SEP_RE = re.compile(
+    r"\s*[,;&×]\s*"
+    r"|\s+(?:feat|ft|featuring|vs)\.?\s+",
+    re.IGNORECASE,
+)
+
+
+def _name_matches_credit(api_name: str, dir_name: str) -> bool:
+    """True if api_name equals the folder name, or — for a collaboration folder
+    that parses into several credited artists — any one component. Mirror of
+    seekr's _name_matches_credit, used to reject numeric tag-id collisions
+    (a Discogs/Deezer id that maps to an unrelated artist not in the credit)."""
+    if not api_name or not dir_name:
+        return False
+    if artist_lookup_key(api_name) == artist_lookup_key(dir_name):
+        return True
+    parts = [p for p in _COLLAB_SEP_RE.split(dir_name) if p.strip()]
+    if len(parts) <= 1:
+        return False
+    return any(artist_lookup_key(api_name) == artist_lookup_key(p) for p in parts)
+
 
 def _classify_id(value: str) -> str:
     v = value.strip()
@@ -289,9 +312,13 @@ class _DB:
             self._albums_cache[artist_id] = cached
         return cached
 
-    def rows_for_tag_ids(self, tag_ids: list[str]) -> list[sqlite3.Row]:
+    def rows_for_tag_ids(self, tag_ids: list[str],
+                         credit: str) -> list[sqlite3.Row]:
         """Map raw artist-id tags to monitored DB rows, the way the scan's
-        tag-resolution cache would (MB UUID → by_mb; numeric → discogs/deezer)."""
+        tag-resolution does. MB UUIDs are globally unique so a hit is taken as-is;
+        numeric (Discogs/Deezer) ids are name-validated against the folder credit
+        because the two id spaces overlap and a bare numeric routinely collides
+        with an unrelated artist (mirrors the scan's _cache_hit_for_tag_id fix)."""
         out: list[sqlite3.Row] = []
         seen: set[int] = set()
         for tid in tag_ids:
@@ -301,7 +328,10 @@ class _DB:
                 rec = self.by_mb.get(tid)
             elif cls == "numeric":
                 n = int(tid)
-                rec = self.by_discogs.get(n) or self.by_deezer.get(n)
+                for cand in (self.by_discogs.get(n), self.by_deezer.get(n)):
+                    if cand is not None and _name_matches_credit(cand["name"], credit):
+                        rec = cand
+                        break
             if rec is not None and rec["id"] not in seen:
                 seen.add(rec["id"])
                 out.append(rec)
@@ -364,19 +394,26 @@ def _matches_any(db: _DB, title: str, year: Optional[int],
 
 def _classify(db: _DB, artist_folder: str, title: str, year: Optional[int],
               bound_ids: list[int], tag_rows: list[sqlite3.Row],
-              read_tags: bool) -> tuple[str, str]:
-    """Return (kind, detail) for an album that did NOT match under bound_ids."""
+              read_tags: bool, bound_via: Optional[str]) -> tuple[str, str]:
+    """Return (kind, detail) for an album that did NOT match under bound_ids.
+
+    bound_via is how the folder→artist binding was derived: "name" (folder name
+    matched a monitored row — unambiguous), "tag" (no name hit, resolved via the
+    album-artist id tag — name-validated, but report it as tag-bound), or None."""
     bound_set = set(bound_ids)
-    bound_desc = ", ".join(
+    via = {"name": " (bound by name)", "tag": " (resolved via tag)"}.get(
+        bound_via, "")
+    bound_desc = (", ".join(
         f"[{aid}] {db.artist[aid]['name']!r}" for aid in bound_ids
-    ) or "(none)"
+    ) + via) if bound_ids else "(none)"
 
     if not bound_ids:
-        # No name binding and no tag-mapped row.
+        # No name binding and no (name-validated) tag-mapped row.
         if read_tags:
             return ("UNMONITORED",
                     "folder name not monitored and its artist tags map to no "
-                    "DB row — scan would add via Discogs name search")
+                    "DB row (numeric id collisions are rejected) — scan would "
+                    "add via Discogs name search")
         return ("UNMONITORED",
                 "folder name not monitored (run with tags to confirm)")
 
@@ -395,9 +432,14 @@ def _classify(db: _DB, artist_folder: str, title: str, year: Optional[int],
                     f"bound to {bound_desc} but tagged artist is {tag_desc} "
                     f"{where}")
         # Bound row IS the tagged artist — resolution is correct.
+        if bound_via == "name":
+            return ("BOUND_OK_NO_MATCH",
+                    f"bound to correct artist {bound_desc} but the release is "
+                    f"not in its synced discography (sync gap / matcher miss)")
         return ("BOUND_OK_NO_MATCH",
-                f"bound to correct artist {bound_desc} but the release is not "
-                f"in its synced discography (sync gap / matcher miss)")
+                f"resolved by tag to {bound_desc}; release not in its synced "
+                f"discography (sync gap, or a numeric-id collision the "
+                f"name-check happened to pass)")
 
     if read_tags and not tag_rows:
         # Tags exist on disk but none map to a monitored row → the correct
@@ -444,13 +486,19 @@ def analyze(db: _DB, root: Path, read_tags: bool,
         name_rows = db.by_name.get(key, [])
         ambiguous = len(name_rows) > 1
         tag_ids = _folder_tag_ids(album_dirs) if read_tags else []
-        tag_rows = db.rows_for_tag_ids(tag_ids) if tag_ids else []
+        tag_rows = (db.rows_for_tag_ids(tag_ids, artist_folder)
+                    if tag_ids else [])
 
         if name_rows:
             bound_ids = [r["id"] for r in name_rows]
-        else:
+            bound_via: Optional[str] = "name"
+        elif tag_rows:
             # No name hit: scan falls back to tag resolution (and would add).
             bound_ids = [r["id"] for r in tag_rows]
+            bound_via = "tag"
+        else:
+            bound_ids = []
+            bound_via = None
 
         for album_dir in album_dirs:
             raw = album_dir.name.strip()
@@ -474,6 +522,7 @@ def analyze(db: _DB, root: Path, read_tags: bool,
 
             kind, detail = _classify(
                 db, artist_folder, title, year, bound_ids, tag_rows, read_tags,
+                bound_via,
             )
             if ambiguous and kind != "UNMONITORED":
                 detail = (f"AMBIGUOUS name binding ({len(name_rows)} rows share "
