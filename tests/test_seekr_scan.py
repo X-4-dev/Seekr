@@ -11,6 +11,7 @@ import importlib.util
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -73,6 +74,18 @@ class FindMatchingAlbumTest(unittest.TestCase):
     def test_empty_normalized_candidate_skipped(self):
         self.assertIsNone(
             cli.find_matching_album("Loud", None, [{"title": "!!!", "year": 2000}]),
+        )
+
+    def test_symbol_only_title_exact_match(self):
+        # Symbol titles ("÷") normalize to "" but must match by symbol key.
+        cands = [{"title": "+", "year": 2011}, {"title": "÷", "year": 2017}]
+        self.assertEqual(
+            cli.find_matching_album("÷", 2017, cands)["title"], "÷",
+        )
+
+    def test_symbol_title_no_false_match(self):
+        self.assertIsNone(
+            cli.find_matching_album("+", None, [{"title": "OK Computer", "year": 1997}]),
         )
 
 
@@ -625,6 +638,123 @@ class CmdScanValidationTest(unittest.TestCase):
         with patch.object(sys, "stderr"):
             with self.assertRaises(SystemExit):
                 cli.cmd_scan(["/no/such/path/really/seekr-test"])
+
+
+class CacheHitForTagIdTest(unittest.TestCase):
+    """_cache_hit_for_tag_id must reject numeric Discogs/Deezer id collisions
+    (a numeric tag for one artist that equals a *different* artist's id in the
+    other namespace) by name-validating the hit, while leaving globally-unique
+    MB UUID hits unconditional."""
+
+    def _ctx(self, *, mb=None, discogs=None, deezer=None):
+        return types.SimpleNamespace(
+            monitored_by_mb=mb or {},
+            monitored_by_discogs=discogs or {},
+            monitored_by_deezer=deezer or {},
+        )
+
+    def test_mb_uuid_hit_is_unconditional(self):
+        uuid = "974781ac-0f7d-4922-a537-ac1f611ea247"
+        rec = cli.ArtistRecord(artist_id=1, name="Savage", mb_id=uuid)
+        ctx = self._ctx(mb={uuid: rec})
+        # A UUID can't collide, so the name need not match the folder.
+        self.assertIs(
+            cli._cache_hit_for_tag_id(ctx, uuid, "Totally Different"), rec)
+
+    def test_numeric_hit_when_name_matches(self):
+        rec = cli.ArtistRecord(artist_id=2, name="Vini Vici", discogs_id=5119)
+        ctx = self._ctx(discogs={5119: rec})
+        self.assertIs(
+            cli._cache_hit_for_tag_id(ctx, "5119", "Vini Vici"), rec)
+
+    def test_numeric_collision_is_rejected(self):
+        # 5119 is McCoy Tyner's Deezer id; the folder is an Armin collab whose
+        # numeric tag happens to equal it. Must NOT bind to McCoy Tyner.
+        rec = cli.ArtistRecord(artist_id=3, name="McCoy Tyner", deezer_id=5119)
+        ctx = self._ctx(deezer={5119: rec})
+        self.assertIsNone(cli._cache_hit_for_tag_id(
+            ctx, "5119", "Armin van Buuren, Vini Vici, Alok"))
+
+    def test_numeric_prefers_name_matching_namespace(self):
+        # Same integer: wrong artist in Discogs, right one in Deezer.
+        wrong = cli.ArtistRecord(artist_id=4, name="McCoy Tyner", discogs_id=42)
+        right = cli.ArtistRecord(artist_id=5, name="Vini Vici", deezer_id=42)
+        ctx = self._ctx(discogs={42: wrong}, deezer={42: right})
+        self.assertIs(cli._cache_hit_for_tag_id(
+            ctx, "42", "Armin van Buuren, Vini Vici"), right)
+
+    def test_numeric_matches_collab_component(self):
+        # Folder names the whole credit; a single-component match should hit.
+        rec = cli.ArtistRecord(artist_id=6, name="Vini Vici", discogs_id=7)
+        ctx = self._ctx(discogs={7: rec})
+        self.assertIs(cli._cache_hit_for_tag_id(
+            ctx, "7", "Armin van Buuren, Vini Vici, Alok"), rec)
+
+    def test_no_hit_returns_none(self):
+        ctx = self._ctx()
+        self.assertIsNone(cli._cache_hit_for_tag_id(ctx, "999", "Whoever"))
+
+
+class IsSkippableCollectionDirTest(unittest.TestCase):
+    def test_known_buckets_are_skipped(self):
+        for name in ("Various Artists", "VA", "Various", "Compilations",
+                     "compilation", "#Compilations", "Non-Album",
+                     "Verschillende artiesten", "  Compilations  "):
+            self.assertTrue(cli._is_skippable_collection_dir(name), name)
+
+    def test_real_artists_are_not_skipped(self):
+        # Names that merely resemble a bucket must NOT be skipped.
+        for name in ("Portishead", "Various Cruelties", "Compiler", "Non",
+                     "Non-Album Hero"):
+            self.assertFalse(cli._is_skippable_collection_dir(name), name)
+
+
+class ScanSkipsCompilationTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_compilation_folder_skipped_before_binding(self):
+        # A "Compilations" bucket folder must be skipped entirely, even though
+        # a same-named artist row is monitored and its album would match —
+        # otherwise every compilation reads back as not-in-discography.
+        _music_tree(self.root, {"Compilations": ["Now Dance 2001 (2001)"]})
+        fake = _FakeClient(
+            artists=[{"id": 2, "name": "Compilations"}],
+            albums_by_id={2: [
+                {"id": 20, "title": "Now Dance 2001", "year": 2001, "owned": 0},
+            ]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        # Skipped before binding: no own write attempted for the bucket album.
+        self.assertEqual(fake.post_payloads, [])
+
+    def test_real_artist_alongside_compilation_still_matches(self):
+        # The skip must not disturb a normal artist scanned in the same run.
+        _music_tree(self.root, {
+            "Compilations": ["Now Dance 2001 (2001)"],
+            "Portishead": ["Dummy (1994)"],
+        })
+        fake = _FakeClient(
+            artists=[{"id": 2, "name": "Compilations"},
+                     {"id": 1, "name": "Portishead"}],
+            albums_by_id={
+                2: [{"id": 20, "title": "Now Dance 2001", "year": 2001, "owned": 0}],
+                1: [{"id": 10, "title": "Dummy", "year": 1994, "owned": 0}],
+            },
+        )
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.post_payloads, [
+            ("/albums/own",
+             {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
+        ])
 
 
 if __name__ == "__main__":

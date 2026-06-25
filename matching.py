@@ -99,6 +99,25 @@ def normalize_title(value: str) -> str:
     return value
 
 
+def _symbol_key(value: str) -> str:
+    """Symbol-preserving key for titles that ``normalize_title`` empties out.
+
+    ``normalize_title`` strips all punctuation, so symbol-only titles ("+",
+    "÷", "( )", "✝") collapse to "" and are invisible to every tier of the
+    matcher (an empty needle would substring-match anything, which is why such
+    titles are otherwise refused). For those titles we still want an *exact*
+    symbol match — "÷" ↔ "÷", "( )" ↔ "()". This folds case, accents and
+    ligatures and removes whitespace but keeps the symbols, giving a key that
+    matches by equality (never substring), so it carries no empty-needle risk.
+    """
+    value = value.translate(_LIGATURE_MAP)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = value.casefold()
+    value = _WHITESPACE_RE.sub("", value)
+    return value
+
+
 def strip_disambiguation(name: str) -> str:
     """Remove a Discogs-style numeric disambiguation suffix from an artist
     name, e.g. "Dubstar (2)" -> "Dubstar". Names without such a suffix are
@@ -224,16 +243,32 @@ def find_matching_album(
     Ties within each tier are broken by earliest year, then by title length;
     the fuzzy tier additionally prefers the highest similarity ratio.
 
-    A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
-    is unmatchable: an empty needle is a substring of everything, so it would
-    "match" an arbitrary candidate. Such local titles return None, and such
-    candidates are skipped.
+    A title that normalizes to nothing because it is *all symbols* (e.g. "+",
+    "÷", "( )", "✝") can't go through the tiers above (an empty needle would
+    substring-match anything). It instead gets an exact symbol-key match
+    (``_symbol_key``), so Ed Sheeran's "÷" matches "÷" but never an arbitrary
+    candidate. A title that is empty even by that key returns None, and
+    candidates whose title normalizes to nothing are skipped by the main tiers.
     """
     local_norm = normalize_title(local_title)
-    if not local_norm:
-        return None
-
     candidates = list(candidates)  # materialise for multi-pass
+
+    if not local_norm:
+        # Symbol-only title: fall back to an exact symbol-key match. Equality,
+        # not containment, so there's no empty-needle hazard.
+        local_sym = _symbol_key(local_title)
+        if not local_sym:
+            return None
+        sym_matches = [
+            c for c in candidates
+            if (t := c.get(title_key)) and _symbol_key(t) == local_sym
+        ]
+        if sym_matches:
+            return min(
+                sym_matches,
+                key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+            )
+        return None
 
     exact_year: list[T] = []
     exact_title: list[T] = []

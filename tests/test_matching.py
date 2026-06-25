@@ -129,6 +129,31 @@ class FindMatchingAlbumTest(unittest.TestCase):
         candidates = [{"title": "!!!", "year": 2000}]
         self.assertIsNone(find_matching_album("Loud", None, candidates))
 
+    # --- symbol-only titles (normalize to "" but match by symbol key) ---
+
+    def test_symbol_only_title_exact_match(self):
+        # Ed Sheeran's "÷": both sides normalize to "" but must still match.
+        candidates = [{"title": "+", "year": 2011}, {"title": "÷", "year": 2017}]
+        m = find_matching_album("÷", 2017, candidates)
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"], "÷")
+
+    def test_symbol_title_whitespace_folded(self):
+        # Sigur Rós "( )" vs "()" — symbol key drops whitespace.
+        candidates = [{"title": "()", "year": 2002}]
+        m = find_matching_album("( )", 2002, candidates)
+        self.assertIsNotNone(m)
+
+    def test_symbol_title_no_false_match(self):
+        # A symbol title must not match a word title (keys differ, no substring).
+        candidates = [{"title": "OK Computer", "year": 1997}]
+        self.assertIsNone(find_matching_album("+", None, candidates))
+
+    def test_distinct_symbol_titles_do_not_match(self):
+        # "+" must not match "÷" — exact symbol-key equality only.
+        candidates = [{"title": "÷", "year": 2017}]
+        self.assertIsNone(find_matching_album("+", 2011, candidates))
+
     def test_accent_insensitive_match(self):
         candidates = [{"title": "Cafe Tacuba", "year": 1992}]
         m = find_matching_album("Café Tacuba", 1992, candidates)

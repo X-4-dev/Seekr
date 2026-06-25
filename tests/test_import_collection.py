@@ -75,12 +75,28 @@ class SearchArtistTest(unittest.TestCase):
     def test_no_results_returns_none(self):
         self.assertIsNone(self._search("Nobody", []))
 
-    def test_prefers_suffix_free_exact(self):
-        r = self._search("Nirvana", [
+    def test_ambiguous_same_name_returns_none(self):
+        # "Nirvana" + "Nirvana (2)" both match modulo the disambiguation
+        # suffix — a bare folder name can't choose, so refuse to guess rather
+        # than silently monitoring the wrong artist.
+        self.assertIsNone(self._search("Nirvana", [
             {"name": "Nirvana (2)", "discogs_id": 2},
             {"name": "Nirvana", "discogs_id": 1},
+        ]))
+
+    def test_single_exact_match_resolves(self):
+        # Unambiguous: one same-named artist (other results don't match).
+        r = self._search("Portishead", [
+            {"name": "Portishead", "discogs_id": 1},
+            {"name": "Portishead Tribute", "discogs_id": 2},
         ])
         self.assertEqual(r["discogs_id"], 1)
+
+    def test_lone_disambiguated_artist_is_findable(self):
+        # Only a suffixed entry comes back: ignoring the suffix makes it match
+        # the bare query, so it resolves instead of falling through.
+        r = self._search("Dubstar", [{"name": "Dubstar (2)", "discogs_id": 5}])
+        self.assertEqual(r["discogs_id"], 5)
 
     def test_falls_back_to_first_when_no_exact(self):
         r = self._search("X", [{"name": "Totally Other", "discogs_id": 9}])

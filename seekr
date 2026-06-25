@@ -261,10 +261,23 @@ def normalize_title(value: str) -> str:
 _T = TypeVar("_T", bound=dict)
 
 
-# NOTE: _fold_roman, _noise_token_equivalent, _digit_multiset and
+# NOTE: _symbol_key, _fold_roman, _noise_token_equivalent, _digit_multiset and
 # find_matching_album below are a verbatim port of matching.py. The `seekr`
 # CLI ships standalone on the host (not in the server image), so it can't
 # import matching.py — keep the two copies in sync when either changes.
+def _symbol_key(value: str) -> str:
+    """Symbol-preserving key for titles that normalize_title empties out
+    (e.g. "+", "÷", "( )", "✝"). Folds case/accents/ligatures and drops
+    whitespace but keeps symbols, so matching is by equality (no empty-needle
+    substring hazard). See matching.py for the full rationale."""
+    value = value.translate(_LIGATURE_MAP)
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if not unicodedata.combining(ch))
+    value = value.casefold()
+    value = _WHITESPACE_RE.sub("", value)
+    return value
+
+
 def _fold_roman(norm: str) -> str:
     """Replace standalone roman numeral tokens with Arabic equivalents.
     Applied to already-normalized strings; symmetric, so the DB is untouched."""
@@ -323,16 +336,30 @@ def find_matching_album(
     Ties within each tier are broken by earliest year, then by title length;
     the fuzzy tier additionally prefers the highest similarity ratio.
 
-    A title that normalizes to nothing (pure punctuation/symbols, e.g. "!!!")
-    is unmatchable: an empty needle is a substring of everything, so it would
-    "match" an arbitrary candidate. Such local titles return None, and such
-    candidates are skipped.
+    A title that normalizes to nothing because it is *all symbols* (e.g. "+",
+    "÷", "( )", "✝") gets an exact symbol-key match (_symbol_key) instead of
+    the tiers above, so Ed Sheeran's "÷" matches "÷" but never an arbitrary
+    candidate. A title empty even by that key returns None, and candidates that
+    normalize to nothing are skipped by the main tiers.
     """
     local_norm = normalize_title(local_title)
-    if not local_norm:
-        return None
-
     candidates = list(candidates)  # materialise for multi-pass
+
+    if not local_norm:
+        # Symbol-only title: exact symbol-key match (equality, not substring).
+        local_sym = _symbol_key(local_title)
+        if not local_sym:
+            return None
+        sym_matches = [
+            c for c in candidates
+            if (t := c.get(title_key)) and _symbol_key(t) == local_sym
+        ]
+        if sym_matches:
+            return min(
+                sym_matches,
+                key=lambda c: (c.get(year_key) or 9999, len(c.get(title_key, ""))),
+            )
+        return None
 
     exact_year: list[_T] = []
     exact_title: list[_T] = []
@@ -870,12 +897,37 @@ def get_monitored_artists_by_cross_ref(
     return by_discogs, by_mb, by_deezer
 
 
-def search_artist(c: SeekrClient, name: str) -> Any:
-    """Discogs artist search via the seekr API with disambiguation.
+_DISAMBIG_SUFFIX_RE = re.compile(r"\s*\(\d+\)\s*$")
 
-    Prefers exact normalized-title hits; if the local name has no
-    parenthesized suffix, prefers Discogs results that also have none
-    (avoids "Nirvana" matching the "Nirvana (2)" disambiguation entry).
+
+def _strip_disambiguation(name: str) -> str:
+    """Drop a Discogs numeric disambiguation suffix ("Dubstar (2)" -> "Dubstar").
+    Mirrors matching.strip_disambiguation; kept local because the host CLI
+    can't import matching.py."""
+    return _DISAMBIG_SUFFIX_RE.sub("", name) if name else name
+
+
+def search_artist(c: SeekrClient, name: str) -> Any:
+    """Discogs artist search via the seekr API.
+
+    Returns a single confident match, None, or a _RequestFailed.
+
+    Discogs distinguishes same-named artists with a numeric suffix ("Savage"
+    vs "Savage (2)"), but a beets collection folder carries no such suffix —
+    so a bare folder name genuinely cannot say *which* "Savage" it is. The old
+    behaviour silently preferred the suffix-free entry (always artist #1),
+    which monitors the wrong artist whenever the user's album belongs to a
+    disambiguated one — every track then reads back as not-in-discography, and
+    the wrong artist's whole catalogue floods the wanted list (Mode A, see
+    docs/artist-resolution-and-conflation.md).
+
+    So matching now ignores the disambiguation suffix on *both* sides (making
+    a disambiguated artist findable at all), and when more than one same-named
+    artist results we refuse to guess: log the candidates and return None, so
+    the artist is surfaced for manual monitoring rather than silently mis-added.
+    A single unambiguous match still resolves; a name with no exact match still
+    falls back to the top-ranked result. (Tagged folders never reach here —
+    MB/Discogs/Deezer id tags resolve directly and unambiguously upstream.)
     """
     results = c.get("/artists/search", q=name)
     if request_failed(results):
@@ -883,16 +935,26 @@ def search_artist(c: SeekrClient, name: str) -> Any:
     if not results:
         return None
 
-    target = normalize_title(name)
-    local_has_suffix = "(" in name
+    target = normalize_title(_strip_disambiguation(name))
+    exact = [
+        r for r in results
+        if r.get("name")
+        and normalize_title(_strip_disambiguation(r["name"])) == target
+    ]
 
-    exact = [r for r in results
-             if r.get("name") and normalize_title(r["name"]) == target]
+    if len(exact) > 1:
+        candidates = ", ".join(
+            f"{r.get('name')!r} (discogs_id={r.get('discogs_id')})" for r in exact
+        )
+        log.warning(
+            "ambiguous artist search for %r: %d same-named Discogs artists "
+            "(%s). A bare folder name can't disambiguate — skipping. Monitor "
+            "the correct one by hand (or re-tag the folder so its source id "
+            "resolves it directly).",
+            name, len(exact), candidates,
+        )
+        return None
     if exact:
-        if not local_has_suffix:
-            no_suffix = [r for r in exact if "(" not in (r.get("name") or "")]
-            if no_suffix:
-                return no_suffix[0]
         return exact[0]
     return results[0]
 
@@ -1933,6 +1995,15 @@ def _scan_one_artist_dir(
     The returned dict is merged by the caller (no shared new_state to lock)."""
     contributions: dict[str, list] = {}
     artist_name = artist_dir.name.strip()
+
+    # Compilation / various-artists / non-album bucket folders are not a single
+    # artist. Skip the whole folder before name-binding — otherwise it latches
+    # onto a same-named monitored row (e.g. a stray "Compilations" artist) and
+    # every album reads back as not-in-discography.
+    if _is_skippable_collection_dir(artist_name):
+        _bump(ctx, "artists_skipped_compilation")
+        return contributions
+
     try:
         album_dirs = sorted(
             d for d in artist_dir.iterdir()
@@ -2231,13 +2302,18 @@ _UUID_RE = re.compile(
 # attached albums.
 _VA_MB_UUIDS = {"89ad4ac3-39f7-470e-963a-56509c546377"}
 
-# Folder names that denote a compilation / various-artists bucket rather than a
-# real artist. The _VA_MB_UUIDS set above skips these when they carry the VA
-# *tag*; this set is the by-name equivalent for the Discogs name-search
-# fallback. Without it, an untagged (or VA-tagged) folder like "Compilations"
-# burns one rate-limited search per album and at best resolves to a junk
-# artist row. Compared via artist_lookup_key, so case/whitespace/Unicode
-# variants all match. Extend as needed for other bucket folder names.
+# Folder names that denote a compilation / various-artists / non-album bucket
+# rather than a real artist. The _VA_MB_UUIDS set above skips these when they
+# carry the VA *tag*; this set is the by-name equivalent. It guards two paths:
+# the Discogs name-search fallback (an untagged "Compilations" folder would
+# otherwise burn a rate-limited search per album and resolve to a junk row),
+# and — more importantly — the folder-level skip in scan/import-collection,
+# which fires BEFORE name-binding so a bucket folder never latches onto an
+# already-monitored same-named row (e.g. a stray "Compilations" artist that
+# got added once and now silently swallows every compilation). Compared via
+# artist_lookup_key, so case/whitespace/Unicode variants all match. "Non-Album"
+# is beets' singleton bucket; "Verschillende artiesten" is the Dutch VA label
+# beets writes under a non-English locale. Extend as needed for other buckets.
 _SKIP_ARTIST_NAMES = frozenset(
     artist_lookup_key(n) for n in (
         "Various Artists",
@@ -2246,8 +2322,17 @@ _SKIP_ARTIST_NAMES = frozenset(
         "#Compilations",
         "Compilations",
         "Compilation",
+        "Non-Album",
+        "Verschillende artiesten",
     )
 )
+
+
+def _is_skippable_collection_dir(artist_name: str) -> bool:
+    """True for non-artist bucket folders (compilations, various-artists,
+    beets' Non-Album) that must not be resolved or matched as a single
+    artist. Applied at the top of the scan / import per-folder workers."""
+    return artist_lookup_key(artist_name) in _SKIP_ARTIST_NAMES
 
 _ALBUM_ARTIST_ID_DESC = "musicbrainz album artist id"
 _TRACK_ARTIST_ID_DESC = "musicbrainz artist id"
@@ -2875,7 +2960,7 @@ def _resolve_tag_id(
 
 
 def _cache_hit_for_tag_id(
-    ctx: _CollectionCtx, tag_id: str,
+    ctx: _CollectionCtx, tag_id: str, dir_name: str,
 ) -> Optional[ArtistRecord]:
     """Check the in-memory cache for an artist already monitored under
     this raw tag id. Tags are either MB UUIDs or numeric IDs (which may
@@ -2890,18 +2975,24 @@ def _cache_hit_for_tag_id(
     """
     cls = _classify_id(tag_id)
     if cls == "musicbrainz":
+        # MB ids are UUIDs — globally unique, so a hit is unambiguous and
+        # needs no name validation.
         return ctx.monitored_by_mb.get(tag_id)
     if cls == "numeric":
         n = int(tag_id)
         # A numeric tag is either a Discogs or Deezer ID; we don't know
-        # which without resolving. Probe both caches — at most one will
-        # hit, and a coincidental collision (same integer used as a
-        # Discogs ID for one artist and a Deezer ID for another) is
-        # vanishingly unlikely in practice.
-        rec = ctx.monitored_by_discogs.get(n)
-        if rec is not None:
-            return rec
-        return ctx.monitored_by_deezer.get(n)
+        # which without resolving. The two id spaces overlap heavily at low
+        # numbers, so a numeric tag for one artist routinely collides with a
+        # *different* artist's id in the other namespace. Probing the caches
+        # blindly would then bind, e.g., a "Armin van Buuren, ..." folder to
+        # whoever happens to hold Discogs id == that Deezer id. Guard every
+        # hit with the same name check _resolve_tag_id applies, so a collision
+        # falls through to the (slower, API-validated) resolve path instead of
+        # silently marking the album owned under the wrong artist.
+        for rec in (ctx.monitored_by_discogs.get(n),
+                    ctx.monitored_by_deezer.get(n)):
+            if rec is not None and _name_matches_credit(rec.name, dir_name):
+                return rec
     return None
 
 
@@ -2938,7 +3029,7 @@ def _resolve_from_tags(
         # Cheap cache probe first — for collaborations where one of the
         # contributing artists is already monitored, this saves the
         # Deezer + Discogs API calls inside _resolve_tag_id.
-        cached = _cache_hit_for_tag_id(ctx, tag_id)
+        cached = _cache_hit_for_tag_id(ctx, tag_id, dir_name)
         if cached is not None:
             resolved = _resolved_from_cached(cached)
             _bump(ctx, "tag_resolve_cache_hits")
@@ -3321,6 +3412,13 @@ def _process_collection_artist(
     ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
 ) -> None:
     """Process one filesystem artist directory."""
+    # Compilation / various-artists / non-album bucket folders aren't a single
+    # artist; skip the whole folder up front rather than emitting a per-album
+    # "could not resolve" warning + unmatched record for each track.
+    if _is_skippable_collection_dir(artist_name):
+        _bump(ctx, "artists_skipped_compilation")
+        return
+
     albums_by_artist: dict[int, list[dict]] = {}
 
     for album in albums.values():
@@ -3458,6 +3556,7 @@ def _run_import_collection(
                 "artists_already_monitored": 0,
                 "artists_add_rejected": 0,
                 "artists_api_failures": 0,
+                "artists_skipped_compilation": 0,
                 "albums_resolved_via_tags": 0,
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,

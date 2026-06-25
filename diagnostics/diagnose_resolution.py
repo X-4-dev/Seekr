@@ -101,6 +101,17 @@ def artist_lookup_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold().strip()
 
 
+# Bucket folders the scan skips outright (mirror of seekr's _SKIP_ARTIST_NAMES)
+# — compilations / various-artists / beets' Non-Album. Not a single artist, so
+# the diagnostic excludes them rather than reporting every track as a no-match.
+_SKIP_FOLDER_KEYS = frozenset(
+    artist_lookup_key(n) for n in (
+        "Various Artists", "Various", "VA", "#Compilations",
+        "Compilations", "Compilation", "Non-Album", "Verschillende artiesten",
+    )
+)
+
+
 def _classify_id(value: str) -> str:
     v = value.strip()
     if not v:
@@ -360,6 +371,10 @@ def analyze(db: _DB, root: Path, read_tags: bool,
             print(f"... {i}/{total} artist folders", file=sys.stderr)
 
         artist_folder = artist_dir.name.strip()
+        # The scan skips compilation/various-artists/non-album buckets outright;
+        # mirror that so they don't flood the report as no-matches.
+        if artist_lookup_key(artist_folder) in _SKIP_FOLDER_KEYS:
+            continue
         try:
             album_dirs = sorted(
                 d for d in artist_dir.iterdir()
