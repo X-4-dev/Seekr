@@ -472,7 +472,7 @@ class TestMonitorDownloads:
         assert len(persisted["baduser"]) == 1
 
     def test_rejection_accumulates_across_runs(self, s, mock_slskd, monkeypatch):
-        from tests.test_persistence import _ts
+        from test_persistence import _ts
         # Simulate a previous run having recorded 2 recent rejections for baduser.
         s.max_user_rejections = 3
         s.ignored_users = []
@@ -496,7 +496,7 @@ class TestMonitorDownloads:
         assert len(s.load_rejections(s.rejections_path, 168)["baduser"]) == 3
 
     def test_old_rejections_decay_so_user_not_blocked(self, s, mock_slskd, monkeypatch):
-        from tests.test_persistence import _ts
+        from test_persistence import _ts
         # Two rejections, but both are older than the decay window. At startup they
         # age out, so a single fresh rejection this run must NOT trip the threshold.
         s.max_user_rejections = 3

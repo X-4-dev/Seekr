@@ -268,7 +268,7 @@ class TestInitialize:
         assert s.folder_cache == {"u": {}}
 
     def test_runtime_state_loads_persisted_rejections(self, s, monkeypatch):
-        from tests.test_persistence import _ts
+        from test_persistence import _ts
         s.rejection_decay_hours = 168
         s.save_rejections(s.rejections_path, {"baduser": [_ts(hours_ago=1), _ts(hours_ago=2)]})
         monkeypatch.setattr(s, "load_folder_cache", lambda p, ttl_hours, max_folders=5000: {})
