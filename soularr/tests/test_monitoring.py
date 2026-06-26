@@ -789,19 +789,28 @@ class TestImportJournaling:
         monkeypatch.setattr(s, "save_grab_list",
                             lambda p, g: persisted.update(snapshot=dict(g)))
         wedged = threading.Event()
+        release = threading.Event()
 
         def wedged_import(data, failed):
             wedged.set()
-            threading.Event().wait(30)   # never returns within the test
+            release.wait(30)   # held until the assertions below have run
 
         monkeypatch.setattr(s, "process_completed_album", wedged_import)
         import_threads = []
         s._poll_cycle(grab_list, [], import_threads, threading.Lock())
         assert wedged.wait(5)
-        # The import is abandoned (still running); the album is journaled importing in
-        # both the live and persisted grab_list, so reconcile+recovery can rescue it.
+        # The import is abandoned mid-flight (still running); the album is journaled
+        # importing in both the live and persisted grab_list, so reconcile+recovery
+        # can rescue it.
         assert grab_list[1]["import_state"] == "importing"
         assert persisted["snapshot"][1]["import_state"] == "importing"
+        # Release and join the import daemon before returning. An abandoned thread
+        # that outlives the test wakes after monkeypatch teardown and re-saves the
+        # grab list against the restored (None) grab_list_file_path, raising an
+        # unhandled-thread-exception warning during a later, unrelated test.
+        release.set()
+        for t in import_threads:
+            t.join(5)
 
     def test_importing_album_skipped_on_subsequent_poll(self, s, mock_slskd, monkeypatch):
         # An album already marked importing is owned by its import thread; a later
