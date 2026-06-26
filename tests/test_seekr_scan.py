@@ -922,5 +922,71 @@ class TagIdentityOverrideTest(unittest.TestCase):
         self.assertEqual(fake.added_payloads, [])
 
 
+class MarkOwnedMultiContributorTest(unittest.TestCase):
+    """A collaboration folder resolves to several artist_ids; the release must
+    be owned under every contributor that lists it, not just the first."""
+
+    def _ctx(self, client):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def _dir(self, tmp, artist, album):
+        d = Path(tmp) / artist / album
+        d.mkdir(parents=True)
+        (d / "01 track.mp3").write_bytes(b"\x00")
+        return d
+
+    def test_owned_under_every_contributor_that_lists_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "DJ Vadim, Sena Dagadu", "Work Hard (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Work Hard", "year": 2015, "owned": 0}],
+                2: [{"id": 20, "title": "Work Hard", "year": 2015, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(
+                ctx, "DJ Vadim, Sena Dagadu", [d], [1, 2])
+            self.assertEqual(matched, {d})
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual(len(own), 1)  # one bulk POST
+            self.assertEqual(
+                {it["album_id"] for it in own[0][1]["items"]}, {10, 20})
+            self.assertEqual(ctx.stats.get("albums_marked_owned"), 2)
+            self.assertEqual(ctx.stats.get("albums_matched_via_title"), 1)  # per dir
+
+    def test_only_owned_under_contributor_that_has_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Solo (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Solo", "year": 2015, "owned": 0}],
+                2: [{"id": 99, "title": "Other Thing", "year": 2000, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(ctx, "A, B", [d], [1, 2])
+            self.assertEqual(matched, {d})
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual({it["album_id"] for it in own[0][1]["items"]}, {10})
+            self.assertNotIn("albums_not_matched", ctx.stats)  # folder matched
+
+    def test_no_contributor_has_it_is_a_single_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Missing (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Unrelated", "year": 2015, "owned": 0}],
+                2: [{"id": 20, "title": "Also Unrelated", "year": 2000, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(ctx, "A, B", [d], [1, 2])
+            self.assertEqual(matched, set())
+            self.assertEqual(ctx.stats.get("albums_not_matched"), 1)
+            self.assertEqual(
+                [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
