@@ -1654,6 +1654,17 @@ def _scan_resolve_and_add(
             return []
         resolved_list = [resolved_one]
 
+    return _add_resolved_list(ctx, resolved_list)
+
+
+def _add_resolved_list(
+    ctx: "_CollectionCtx", resolved_list: list["ResolvedArtist"],
+) -> list[int]:
+    """Add (or dedup against) each ResolvedArtist under the monitored lock and
+    return the local artist_id(s). An artist already monitored resolves to its
+    existing id (no add); a new one is added via `_add_resolved_artist`. Shared
+    by `_scan_resolve_and_add` (missing-artist add path) and
+    `_scan_tag_identity_override` (Mode-A rebind path)."""
     artist_ids: list[int] = []
     with ctx.monitored_lock:
         for resolved in resolved_list:
@@ -1665,6 +1676,59 @@ def _scan_resolve_and_add(
             if added_id is not None:
                 artist_ids.append(added_id)
     return artist_ids
+
+
+def _scan_tag_identity_override(
+    ctx: "_CollectionCtx", artist_name: str, rec: "ArtistRecord",
+    tag_ids: list[str],
+) -> Optional[list[int]]:
+    """Mode-A guard: when a folder binds by name to a monitored row but its
+    files' authoritative `TXXX:MusicBrainz Album Artist Id` names a *different*
+    MB artist, prefer the tag identity — resolve/add the tagged artist and bind
+    the folder there instead of force-fitting it under the wrong same-named row.
+
+    Scoped to MB UUIDs (globally unique → no id-namespace collision, no
+    duplicate-row hazard). Numeric Discogs/Deezer tags are deliberately ignored.
+
+    Returns the rebound artist_id(s), or None to keep the existing name binding.
+    Conservative by construction: returns None (no API call) whenever the tag
+    agrees with the bound row or there is nothing authoritative to compare, and
+    only ever rebinds to an artist that *shares the folder name*."""
+    mb_tags = [
+        t for t in tag_ids
+        if _classify_id(t) == "musicbrainz" and t not in _VA_MB_UUIDS
+    ]
+    # No MB tag, or the bound row has no mb_id to compare against → can't tell
+    # they disagree; leave the name binding alone.
+    if not mb_tags or not rec.mb_id:
+        return None
+    # Tag agrees with the bound row (the overwhelmingly common case) → keep it.
+    # Pure in-memory check: no network for correctly-monitored folders.
+    if rec.mb_id in mb_tags:
+        return None
+
+    # Disagreement: the folder's MB artist id(s) differ from the bound row's.
+    # Resolve the tag(s) (MB fetch — only reached for the genuine suspects) and
+    # rebind, but only to a same-named artist (a beets mistag pointing elsewhere
+    # must never drag the whole folder off its binding).
+    resolved = _resolve_from_tags(ctx, mb_tags, artist_name)
+    candidates = [
+        r for r in resolved
+        if r.mb_id and r.mb_id != rec.mb_id
+        and _name_matches_credit(r.name, artist_name)
+    ]
+    if not candidates:
+        return None
+
+    ids = _add_resolved_list(ctx, candidates)
+    if not ids:
+        return None
+    log.info(
+        "rebinding '%s' from monitored '%s' (id=%d) to tagged MB artist(s) %s",
+        artist_name, rec.name, rec.artist_id, [r.mb_id for r in candidates],
+    )
+    _bump(ctx, "artists_rebound_by_tag")
+    return ids
 
 
 def _album_relpath(music_root: Optional[Path], album_dir: Path) -> Optional[str]:
@@ -2073,7 +2137,23 @@ def _scan_one_artist_dir(
 
     rec = ctx.monitored_by_name.get(artist_lookup_key(artist_name))
     if rec is not None:
-        artist_ids = [rec.artist_id]
+        # Mode-A guard: a same-named row captures the folder by name and
+        # otherwise ignores the files' authoritative MB album-artist tag. If
+        # that tag names a *different* MB artist, rebind to it instead of
+        # force-fitting the folder under the wrong same-named row.
+        override = None
+        if add_artists and ID3 is not None:
+            tag_ids = _read_artist_dir_tag_ids(
+                changed_dirs, ID3, ID3NoHeaderError)
+            override = _scan_tag_identity_override(
+                ctx, artist_name, rec, tag_ids)
+        if override == [-1]:
+            # Dry-run: the correct artist would be added, so there's no real
+            # row to mark albums owned against — report and move on.
+            log.info("[DRY] would rebind %s from '%s' to its tagged MB artist",
+                     artist_name, rec.name)
+            return contributions
+        artist_ids = override or [rec.artist_id]
     elif not add_artists:
         _bump(ctx, "artists_not_in_db")
         return contributions

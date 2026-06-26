@@ -797,5 +797,111 @@ class ScanSkipsCompilationTest(unittest.TestCase):
         ])
 
 
+class TagIdentityOverrideTest(unittest.TestCase):
+    """_scan_tag_identity_override: when a folder binds by name to a monitored
+    row but its files' MB album-artist tag names a *different* MB artist, prefer
+    the tag — rebind (to an existing row) or add the correct artist. Scoped to
+    MB UUIDs; conservative everywhere else."""
+
+    UUID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"  # the wrong, bound row
+    UUID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"  # the correct, tagged artist
+
+    def _ctx(self, client=None, *, dry_run=False, **caches):
+        return cli._CollectionCtx(
+            client=client, dry_run=dry_run, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_tag_agrees_no_override(self):
+        # Bound row's mb_id == the tag → no rebind, and no API call (the client
+        # is None, so any fetch would raise).
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [self.UUID_A]))
+        self.assertNotIn("artists_rebound_by_tag", ctx.stats)
+
+    def test_row_without_mb_id_no_override(self):
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", discogs_id=99)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [self.UUID_B]))
+
+    def test_numeric_tag_ignored(self):
+        # Numeric Discogs/Deezer tags are out of scope in v1 → no override.
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, ["123456"]))
+
+    def test_va_uuid_ignored(self):
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        va = next(iter(cli._VA_MB_UUIDS))
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [va]))
+
+    def test_rebind_to_existing_monitored_row(self):
+        # The correct same-named artist is already monitored under UUID_B as a
+        # different row → rebind to it via the cache, no POST /artists.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        right = cli.ArtistRecord(artist_id=2, name="Mísia", mb_id=self.UUID_B)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong, self.UUID_B: right})
+        self.assertEqual(
+            cli._scan_tag_identity_override(ctx, "Mísia", wrong, [self.UUID_B]),
+            [2])
+        self.assertEqual(fake.added_payloads, [])  # no add: pure rebind
+        self.assertEqual(ctx.stats.get("artists_rebound_by_tag"), 1)
+
+    def test_rebind_adds_missing_artist(self):
+        # The correct artist isn't monitored at all (true Mode A) → resolve the
+        # tag and add it, then bind there.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 77, "albums_synced": 5},
+        )
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertEqual(ids, [77])
+        self.assertEqual(len(fake.added_payloads), 1)
+        self.assertEqual(fake.added_payloads[0]["mb_id"], self.UUID_B)
+        self.assertEqual(ctx.stats.get("artists_rebound_by_tag"), 1)
+
+    def test_rebind_dry_run_returns_placeholder(self):
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, dry_run=True, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertEqual(ids, [-1])
+        self.assertEqual(fake.added_payloads, [])  # dry-run: no POST
+
+    def test_mistag_different_name_no_override(self):
+        # The tag resolves to an unrelated artist (a beets mistag) → must NOT
+        # drag the folder off its binding. Only same-named rebinds are allowed.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Taylor Swift"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertIsNone(ids)
+        self.assertEqual(fake.added_payloads, [])
+
+
 if __name__ == "__main__":
     unittest.main()
