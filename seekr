@@ -1654,6 +1654,17 @@ def _scan_resolve_and_add(
             return []
         resolved_list = [resolved_one]
 
+    return _add_resolved_list(ctx, resolved_list)
+
+
+def _add_resolved_list(
+    ctx: "_CollectionCtx", resolved_list: list["ResolvedArtist"],
+) -> list[int]:
+    """Add (or dedup against) each ResolvedArtist under the monitored lock and
+    return the local artist_id(s). An artist already monitored resolves to its
+    existing id (no add); a new one is added via `_add_resolved_artist`. Shared
+    by `_scan_resolve_and_add` (missing-artist add path) and
+    `_scan_tag_identity_override` (Mode-A rebind path)."""
     artist_ids: list[int] = []
     with ctx.monitored_lock:
         for resolved in resolved_list:
@@ -1665,6 +1676,68 @@ def _scan_resolve_and_add(
             if added_id is not None:
                 artist_ids.append(added_id)
     return artist_ids
+
+
+def _scan_tag_identity_override(
+    ctx: "_CollectionCtx", artist_name: str, rec: "ArtistRecord",
+    tag_ids: list[str],
+) -> Optional[list[int]]:
+    """Mode-A guard: when a folder binds by name to a monitored row but its
+    files' authoritative `TXXX:MusicBrainz Album Artist Id` names a *different*
+    MB artist, prefer the tag identity — resolve/add the tagged artist and bind
+    the folder there instead of force-fitting it under the wrong same-named row.
+
+    Scoped to MB UUIDs (globally unique → no id-namespace collision, no
+    duplicate-row hazard). Numeric Discogs/Deezer tags are deliberately ignored.
+
+    Returns the rebound artist_id(s), or None to keep the existing name binding.
+    Conservative by construction: returns None (no API call) whenever the tag
+    agrees with the bound row or there is nothing authoritative to compare, and
+    only ever rebinds to an artist that *shares the folder name*."""
+    mb_tags = [
+        t for t in tag_ids
+        if _classify_id(t) == "musicbrainz" and t not in _VA_MB_UUIDS
+    ]
+    # No MB tag, or the bound row has no mb_id to compare against → can't tell
+    # they disagree; leave the name binding alone.
+    if not mb_tags or not rec.mb_id:
+        return None
+    # Tag agrees with the bound row (the overwhelmingly common case) → keep it.
+    # Pure in-memory check: no network for correctly-monitored folders.
+    if rec.mb_id in mb_tags:
+        return None
+
+    # Disagreement: the folder's MB artist id(s) differ from the bound row's.
+    # Resolve the tag(s) (MB fetch — only reached for the genuine suspects) and
+    # rebind, but only to a same-named artist (a beets mistag pointing elsewhere
+    # must never drag the whole folder off its binding).
+    resolved = _resolve_from_tags(ctx, mb_tags, artist_name)
+    candidates = [
+        r for r in resolved
+        if r.mb_id and r.mb_id != rec.mb_id
+        and _name_matches_credit(r.name, artist_name)
+    ]
+    if not candidates:
+        return None
+
+    ids = _add_resolved_list(ctx, candidates)
+    # The server dedups POST /artists by name-resolved cross-refs, so a
+    # genuinely-distinct same-named MB artist can collapse straight back into
+    # the very row we're escaping (the add returns rec.artist_id with
+    # "synced 0 albums" — see add_and_sync_artist). Drop any id that's just the
+    # bound row again: re-binding the folder to the same wrong artist fixes
+    # nothing and the "rebinding" log would be a lie. A real rebind — an
+    # already-monitored sibling row, or (once the server stops fusing) a
+    # freshly-added distinct row — yields an id != rec.artist_id.
+    ids = [i for i in ids if i != rec.artist_id]
+    if not ids:
+        return None
+    log.info(
+        "rebinding '%s' from monitored '%s' (id=%d) to tagged MB artist(s) %s",
+        artist_name, rec.name, rec.artist_id, [r.mb_id for r in candidates],
+    )
+    _bump(ctx, "artists_rebound_by_tag")
+    return ids
 
 
 def _album_relpath(music_root: Optional[Path], album_dir: Path) -> Optional[str]:
@@ -1685,19 +1758,21 @@ def _scan_mark_owned_for_dir(
     album_dirs: list[Path], artist_ids: list[int],
     ID3=None, ID3NoHeaderError=None,
 ) -> set[Path]:
-    """Match each album directory against the monitored album(s) of any of
-    the given artist_ids and mark the match owned. A directory matched
-    under the first artist that owns it (collaboration folders resolve to
-    several artist_ids; the album lives under each).
+    """Match each album directory against the monitored album(s) of the given
+    artist_ids and mark the match owned under **every** artist that lists it.
+    A collaboration folder resolves to several artist_ids and the release lives
+    in each contributor's discography, so owning it under only the first would
+    leave the others showing it as wanted.
 
     Genres from the album folder's files are pushed for every matched row,
     whether or not it was already owned — so a re-scan after re-tagging
     refreshes them.
 
     Returns the set of album directories that matched a monitored album row
-    (already-owned, freshly marked owned, or a dry-run would-mark) without
-    hitting an API failure. Directories with no matching row are left out so
-    the incremental scan retries them next run (retry-on-no-match).
+    (already-owned, freshly marked owned, or a dry-run would-mark) under at
+    least one artist without hitting an API failure. Directories with no
+    matching row at all are left out so the incremental scan retries them next
+    run (retry-on-no-match).
 
     Every own/path write this artist needs is collected and pushed as a single
     bulk POST /albums/own (one write transaction, one round trip) instead of
@@ -1749,8 +1824,20 @@ def _scan_mark_owned_for_dir(
             mb_release_group_ids=rg_ids, tag_album_ids=tag_album_ids,
         )
 
-        matched = None
-        matched_via_tag = False
+        # Genres read once from the folder, reused for every contributor that
+        # lists the release. relpath likewise.
+        genres = (
+            _read_genres_from_file(sample, ID3, ID3NoHeaderError)
+            if sample is not None else []
+        )
+        relpath = _album_relpath(ctx.music_root, album_dir)
+
+        # Own the release under EVERY resolved artist that lists it (not just
+        # the first): a collaboration folder's release is in each contributor's
+        # discography, and owning it under only one leaves the rest showing it
+        # as wanted. The per-dir "matched via tag/title" stat is bumped once,
+        # on the first contributor that hits.
+        dir_matched = False
         for aid in artist_ids:
             if aid not in albums_by_artist:
                 resp = c.get(f"/artists/{aid}/albums")
@@ -1761,14 +1848,56 @@ def _scan_mark_owned_for_dir(
                     albums_by_artist[aid] = []
                     continue
                 albums_by_artist[aid] = resp or []
+
             matched = _match_album_by_tag_ids(ctx, album_meta, albums_by_artist[aid])
             matched_via_tag = matched is not None
             if matched is None:
                 matched = find_matching_album(title, year, albums_by_artist[aid])
-            if matched:
-                break
+            if not matched:
+                continue
 
-        if not matched:
+            if not dir_matched:
+                dir_matched = True
+                _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
+                      else "albums_matched_via_title")
+
+            if sample is not None:
+                _set_album_genres(ctx, matched["id"], matched["title"], genres)
+
+            if matched.get("owned"):
+                _bump(ctx, "albums_already_owned")
+                # Backfill/refresh the stored location for albums owned before
+                # path reporting existed (or that moved since). Only fires on a
+                # full scan: --incremental skips unchanged dirs entirely.
+                if relpath and matched.get("path") != relpath:
+                    if ctx.dry_run:
+                        log.info("[DRY] would update path: %s — %s -> %s",
+                                 artist_name, matched["title"], relpath)
+                        _bump(ctx, "albums_path_updated")
+                        matched_dirs.add(album_dir)
+                    else:
+                        pending.append(_OwnWrite(
+                            album_id=matched["id"], path=relpath,
+                            kind="path", title=matched["title"],
+                            album_dir=album_dir,
+                        ))
+                else:
+                    matched_dirs.add(album_dir)
+                continue
+
+            if ctx.dry_run:
+                log.info("[DRY] would mark owned: %s — %s",
+                         artist_name, matched["title"])
+                _bump(ctx, "albums_marked_owned")
+                matched_dirs.add(album_dir)
+                continue
+
+            pending.append(_OwnWrite(
+                album_id=matched["id"], path=relpath,
+                kind="own", title=matched["title"], album_dir=album_dir,
+            ))
+
+        if not dir_matched:
             _bump(ctx, "albums_not_matched")
             if ctx.diagnose:
                 # Pool every resolved artist_id's candidates so a near-miss
@@ -1794,48 +1923,6 @@ def _scan_mark_owned_for_dir(
             else:
                 log.warning("no match: %s — %s", artist_name, title)
             continue
-
-        _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
-              else "albums_matched_via_title")
-
-        if sample is not None:
-            _set_album_genres(
-                ctx, matched["id"], matched["title"],
-                _read_genres_from_file(sample, ID3, ID3NoHeaderError),
-            )
-
-        relpath = _album_relpath(ctx.music_root, album_dir)
-
-        if matched.get("owned"):
-            _bump(ctx, "albums_already_owned")
-            # Backfill/refresh the stored location for albums owned before
-            # path reporting existed (or that moved since). Only fires on a
-            # full scan: --incremental skips unchanged dirs entirely.
-            if relpath and matched.get("path") != relpath:
-                if ctx.dry_run:
-                    log.info("[DRY] would update path: %s — %s -> %s",
-                             artist_name, matched["title"], relpath)
-                    _bump(ctx, "albums_path_updated")
-                    matched_dirs.add(album_dir)
-                else:
-                    pending.append(_OwnWrite(
-                        album_id=matched["id"], path=relpath,
-                        kind="path", title=matched["title"], album_dir=album_dir,
-                    ))
-            else:
-                matched_dirs.add(album_dir)
-            continue
-
-        if ctx.dry_run:
-            log.info("[DRY] would mark owned: %s — %s", artist_name, matched["title"])
-            _bump(ctx, "albums_marked_owned")
-            matched_dirs.add(album_dir)
-            continue
-
-        pending.append(_OwnWrite(
-            album_id=matched["id"], path=relpath,
-            kind="own", title=matched["title"], album_dir=album_dir,
-        ))
 
     if pending:
         matched_dirs |= _post_owned_batch(ctx, artist_name, pending)
@@ -2073,7 +2160,28 @@ def _scan_one_artist_dir(
 
     rec = ctx.monitored_by_name.get(artist_lookup_key(artist_name))
     if rec is not None:
-        artist_ids = [rec.artist_id]
+        # Mode-A guard: a same-named row captures the folder by name and
+        # otherwise ignores the files' authoritative MB album-artist tag. If
+        # that tag names a *different* MB artist, rebind to it instead of
+        # force-fitting the folder under the wrong same-named row.
+        override = None
+        if add_artists and ID3 is not None:
+            tag_ids = _read_artist_dir_tag_ids(
+                changed_dirs, ID3, ID3NoHeaderError)
+            override = _scan_tag_identity_override(
+                ctx, artist_name, rec, tag_ids)
+        if override and all(i == -1 for i in override):
+            # Dry-run: every rebind target is a placeholder add, so there's no
+            # real row to mark albums owned against — report and move on. (A
+            # same-named collaboration folder can rebind to several artists at
+            # once, hence the all-placeholder check rather than == [-1].)
+            log.info("[DRY] would rebind %s from '%s' to its tagged MB artist",
+                     artist_name, rec.name)
+            return contributions
+        # Drop any stray placeholder so a partial dry-run rebind (one sibling
+        # already monitored, another a placeholder add) never reaches
+        # GET /artists/-1/albums.
+        artist_ids = [i for i in override if i != -1] if override else [rec.artist_id]
     elif not add_artists:
         _bump(ctx, "artists_not_in_db")
         return contributions
@@ -2088,11 +2196,17 @@ def _scan_one_artist_dir(
             _bump(ctx, "artists_not_added")
             return contributions
         # A dry-run add returns the -1 placeholder, so there's no real
-        # artist on the server to fetch albums from — report and move on.
-        if artist_ids == [-1]:
+        # artist on the server to fetch albums from — report and move on. (A
+        # collaboration folder can resolve to several contributors at once,
+        # hence the all-placeholder check rather than == [-1].)
+        if all(i == -1 for i in artist_ids):
             log.info("[DRY] would add artist then mark its albums owned: %s",
                      artist_name)
             return contributions
+        # Drop any stray placeholder so a partial dry-run add (one contributor
+        # already monitored, another a placeholder add) never reaches
+        # GET /artists/-1/albums.
+        artist_ids = [i for i in artist_ids if i != -1]
 
     matched_dirs = _scan_mark_owned_for_dir(
         ctx, artist_name, changed_dirs, artist_ids, ID3, ID3NoHeaderError,

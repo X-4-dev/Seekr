@@ -116,9 +116,13 @@ class _FakeDiscogs:
 
 
 class _FakeMB:
-    def __init__(self, albums=None, tracks=None):
+    def __init__(self, albums=None, tracks=None, resolve_map=None):
         self._albums = albums or []
         self._tracks = tracks or {}
+        self._resolve_map = resolve_map or {}
+
+    def resolve_artist(self, name):
+        return self._resolve_map.get(name)
 
     def list_albums(self, mb_id):
         return iter(self._albums)
@@ -128,11 +132,15 @@ class _FakeMB:
 
 
 class _FakeDeezer:
-    def __init__(self, albums=None, tracks=None, meta=None):
+    def __init__(self, albums=None, tracks=None, meta=None, resolve_map=None):
         # albums: list of (RemoteAlbum, deezer_album_id)
         self._albums = albums or []
         self._tracks = tracks or {}
         self._meta = meta if meta is not None else RemoteArtistMeta()
+        self._resolve_map = resolve_map or {}
+
+    def resolve_artist(self, name):
+        return self._resolve_map.get(name)
 
     def get_artist_meta(self, deezer_artist_id):
         return self._meta
@@ -296,6 +304,65 @@ class SyncArtistTest(_SyncDBFixture):
         reg = _FakeRegistry()
         with self.assertRaises(ValueError):
             sync.sync_artist(reg, self.db, 999_999)
+
+
+class AddAndSyncArtistFusionTest(_SyncDBFixture):
+    """add_and_sync_artist must not fuse a distinct same-named artist into an
+    existing row via a *name-resolved* cross-ref (the conflation that defeated
+    the Mode-A rebind: Portuguese 'Mísia' collapsing into Japanese 'MISIA')."""
+
+    JP = "11111111-1111-4111-8111-111111111111"
+    PT = "22222222-2222-4222-8222-222222222222"
+
+    def _seed_existing(self, *, mb_id, deezer_id):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz" if mb_id else "deezer",
+            source_artist_id=mb_id or str(deezer_id),
+            name="MISIA", mb_id=mb_id, deezer_id=deezer_id, monitor_mode="all",
+        )
+        return aid
+
+    def test_distinct_mb_artist_is_added_not_fused(self):
+        # Existing JP MISIA owns Deezer id 999. Adding the PT Mísia (its own MB
+        # id) must NOT borrow 999 by name and collapse into the JP row.
+        jp = self._seed_existing(mb_id=self.JP, deezer_id=999)
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(albums=[
+                RemoteAlbum("Animal Sentimental", 2022, "Album",
+                            source_album_id="rg1")],
+                tracks={"rg1": [RemoteTrack(1, 1, "t")]}),
+            deezer=_FakeDeezer(resolve_map={"Mísia": 999}),  # name-collision
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.PT,
+            name="Mísia", mb_id=self.PT)
+        self.assertEqual(result["status"], "ok")
+        self.assertNotEqual(result["artist_id"], jp)
+        new = self.db.get_artist(result["artist_id"])
+        self.assertIsNone(new["deezer_id"])   # colliding cross-ref dropped
+        self.assertEqual(new["mb_id"], self.PT)
+        # JP row untouched.
+        self.assertEqual(self.db.get_artist(jp)["deezer_id"], 999)
+
+    def test_same_artist_not_over_dropped(self):
+        # When the colliding row can't be proven distinct (it has no mb_id),
+        # keep the old behaviour: attach the cross-ref and let dedup merge, so
+        # one artist isn't duplicated.
+        owner = self._seed_existing(mb_id=None, deezer_id=999)
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(),
+            deezer=_FakeDeezer(resolve_map={"Mísia": 999}),
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.PT,
+            name="Mísia", mb_id=self.PT)
+        # deezer 999 still attached → add_artist dedups into the owner row.
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], owner)
 
 
 class SyncAllArtistsTest(_SyncDBFixture):

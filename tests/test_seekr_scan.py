@@ -797,5 +797,196 @@ class ScanSkipsCompilationTest(unittest.TestCase):
         ])
 
 
+class TagIdentityOverrideTest(unittest.TestCase):
+    """_scan_tag_identity_override: when a folder binds by name to a monitored
+    row but its files' MB album-artist tag names a *different* MB artist, prefer
+    the tag — rebind (to an existing row) or add the correct artist. Scoped to
+    MB UUIDs; conservative everywhere else."""
+
+    UUID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"  # the wrong, bound row
+    UUID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"  # the correct, tagged artist
+
+    def _ctx(self, client=None, *, dry_run=False, **caches):
+        return cli._CollectionCtx(
+            client=client, dry_run=dry_run, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_tag_agrees_no_override(self):
+        # Bound row's mb_id == the tag → no rebind, and no API call (the client
+        # is None, so any fetch would raise).
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [self.UUID_A]))
+        self.assertNotIn("artists_rebound_by_tag", ctx.stats)
+
+    def test_row_without_mb_id_no_override(self):
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", discogs_id=99)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [self.UUID_B]))
+
+    def test_numeric_tag_ignored(self):
+        # Numeric Discogs/Deezer tags are out of scope in v1 → no override.
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, ["123456"]))
+
+    def test_va_uuid_ignored(self):
+        rec = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        ctx = self._ctx()
+        va = next(iter(cli._VA_MB_UUIDS))
+        self.assertIsNone(
+            cli._scan_tag_identity_override(ctx, "Mísia", rec, [va]))
+
+    def test_rebind_to_existing_monitored_row(self):
+        # The correct same-named artist is already monitored under UUID_B as a
+        # different row → rebind to it via the cache, no POST /artists.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        right = cli.ArtistRecord(artist_id=2, name="Mísia", mb_id=self.UUID_B)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong, self.UUID_B: right})
+        self.assertEqual(
+            cli._scan_tag_identity_override(ctx, "Mísia", wrong, [self.UUID_B]),
+            [2])
+        self.assertEqual(fake.added_payloads, [])  # no add: pure rebind
+        self.assertEqual(ctx.stats.get("artists_rebound_by_tag"), 1)
+
+    def test_rebind_adds_missing_artist(self):
+        # The correct artist isn't monitored at all (true Mode A) → resolve the
+        # tag and add it, then bind there.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 77, "albums_synced": 5},
+        )
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertEqual(ids, [77])
+        self.assertEqual(len(fake.added_payloads), 1)
+        self.assertEqual(fake.added_payloads[0]["mb_id"], self.UUID_B)
+        self.assertEqual(ctx.stats.get("artists_rebound_by_tag"), 1)
+
+    def test_rebind_dry_run_returns_placeholder(self):
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, dry_run=True, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertEqual(ids, [-1])
+        self.assertEqual(fake.added_payloads, [])  # dry-run: no POST
+
+    def test_server_fusion_back_to_same_row_no_rebind(self):
+        # The correct artist isn't monitored, so the override POSTs to add it —
+        # but the server dedups by name-resolved cross-refs and returns the very
+        # row we're escaping (rec.artist_id), "synced 0 albums". That's a no-op:
+        # the override must NOT claim a rebind, so the album stays a visible
+        # no-match rather than silently binding to the wrong row again.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 1, "albums_synced": 0},  # server fuses → id 1
+        )
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertIsNone(ids)
+        self.assertNotIn("artists_rebound_by_tag", ctx.stats)
+
+    def test_mistag_different_name_no_override(self):
+        # The tag resolves to an unrelated artist (a beets mistag) → must NOT
+        # drag the folder off its binding. Only same-named rebinds are allowed.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Taylor Swift"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertIsNone(ids)
+        self.assertEqual(fake.added_payloads, [])
+
+
+class MarkOwnedMultiContributorTest(unittest.TestCase):
+    """A collaboration folder resolves to several artist_ids; the release must
+    be owned under every contributor that lists it, not just the first."""
+
+    def _ctx(self, client):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def _dir(self, tmp, artist, album):
+        d = Path(tmp) / artist / album
+        d.mkdir(parents=True)
+        (d / "01 track.mp3").write_bytes(b"\x00")
+        return d
+
+    def test_owned_under_every_contributor_that_lists_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "DJ Vadim, Sena Dagadu", "Work Hard (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Work Hard", "year": 2015, "owned": 0}],
+                2: [{"id": 20, "title": "Work Hard", "year": 2015, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(
+                ctx, "DJ Vadim, Sena Dagadu", [d], [1, 2])
+            self.assertEqual(matched, {d})
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual(len(own), 1)  # one bulk POST
+            self.assertEqual(
+                {it["album_id"] for it in own[0][1]["items"]}, {10, 20})
+            self.assertEqual(ctx.stats.get("albums_marked_owned"), 2)
+            self.assertEqual(ctx.stats.get("albums_matched_via_title"), 1)  # per dir
+
+    def test_only_owned_under_contributor_that_has_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Solo (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Solo", "year": 2015, "owned": 0}],
+                2: [{"id": 99, "title": "Other Thing", "year": 2000, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(ctx, "A, B", [d], [1, 2])
+            self.assertEqual(matched, {d})
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual({it["album_id"] for it in own[0][1]["items"]}, {10})
+            self.assertNotIn("albums_not_matched", ctx.stats)  # folder matched
+
+    def test_no_contributor_has_it_is_a_single_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Missing (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Unrelated", "year": 2015, "owned": 0}],
+                2: [{"id": 20, "title": "Also Unrelated", "year": 2000, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            matched = cli._scan_mark_owned_for_dir(ctx, "A, B", [d], [1, 2])
+            self.assertEqual(matched, set())
+            self.assertEqual(ctx.stats.get("albums_not_matched"), 1)
+            self.assertEqual(
+                [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

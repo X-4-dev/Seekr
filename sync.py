@@ -1122,6 +1122,47 @@ def fetch_tracks_for_single_album(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_distinct(
+    source_client,
+    db: Database,
+    name: str,
+    ref_key: str,
+    authoritative_mb_id: Optional[str],
+) -> Optional[int]:
+    """Resolve a sibling cross-ref id by name for enrichment, but refuse one
+    that would fuse two distinct same-named artists into one row.
+
+    A bare name search returns the most popular namesake's id. Attaching it is
+    fine when that id is free or belongs to the *same* artist (dedup then
+    correctly merges). It is wrong when the id already belongs to a **different
+    MB artist** — that is the conflation the disambiguation case hits (e.g. the
+    Portuguese "Mísia" name-resolving onto the Japanese "MISIA"'s Deezer id).
+    We can prove "different" only when the colliding row carries an mb_id that
+    differs from the authoritative one we're adding; in that case drop the id so
+    the new artist stays its own row. Otherwise keep the old behaviour (attach →
+    let add_artist's cross-ref dedup merge), which avoids duplicating one artist.
+    """
+    try:
+        resolved = source_client.resolve_artist(name)
+    except Exception:
+        log.exception("%s resolve_artist failed for %s", ref_key, name)
+        return None
+    if resolved is None:
+        return None
+    if authoritative_mb_id:
+        owner = db.find_artist_by_any_cross_ref(**{ref_key: resolved})
+        if owner is not None:
+            owner_mb = owner.get("mb_id")
+            if owner_mb and owner_mb != authoritative_mb_id:
+                log.info(
+                    "dropping name-resolved %s=%s for %s — belongs to distinct "
+                    "MB artist %s (avoids same-named fusion)",
+                    ref_key, resolved, name, owner_mb,
+                )
+                return None
+    return resolved
+
+
 def add_and_sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -1179,21 +1220,28 @@ def add_and_sync_artist(
     # but the source catalogs don't know about it, so searching with it misses.
     if resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
+        # The supplied MB id (when the caller anchors on MusicBrainz) is the
+        # authoritative identity. A *name* search for the other sources returns
+        # the most popular namesake, which for a same-named-but-distinct artist
+        # is the wrong entity — and attaching its id fuses the two into one row
+        # (Portuguese "Mísia" collapsing into Japanese "MISIA"). _resolve_distinct
+        # drops such a cross-ref when it provably belongs to a different MB
+        # artist, so the new artist lands as its own row and syncs its own
+        # discography. See add_artist's cross-ref UNIQUE dedup.
+        authoritative_mb_id = mb_id
         if source != "musicbrainz" and mb_id is None:
             try:
                 mb_id = sources.musicbrainz.resolve_artist(resolve_name)
             except Exception:
                 log.exception("MB resolve_artist failed for %s", resolve_name)
         if source != "deezer" and deezer_id is None:
-            try:
-                deezer_id = sources.deezer.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("Deezer resolve_artist failed for %s", resolve_name)
+            deezer_id = _resolve_distinct(
+                sources.deezer, db, resolve_name, "deezer_id",
+                authoritative_mb_id)
         if source != "discogs" and discogs_id is None:
-            try:
-                discogs_id = sources.discogs.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("Discogs resolve_artist failed for %s", resolve_name)
+            discogs_id = _resolve_distinct(
+                sources.discogs, db, resolve_name, "discogs_id",
+                authoritative_mb_id)
 
     artist_id, created = db.add_artist(
         source=source,
