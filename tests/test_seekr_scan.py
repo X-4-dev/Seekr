@@ -222,6 +222,22 @@ def _music_tree(tmp: Path, layout: dict):
             (d / "01 track.mp3").write_bytes(b"\x00")
 
 
+class _StubID3:
+    """A non-None ID3 stand-in for tests that exercise _run_scan's tag-reading
+    branches (compilation skip, album-id matching). Those branches are gated on
+    ``ID3 is not None``, so they only run when mutagen is importable — which it
+    is not in the CI test image (mutagen is a CLI-only dependency). Patching
+    _try_import_id3 to return this stub makes such tests hermetic: the
+    per-test patches of _read_is_compilation / _read_album_ids_from_file drive
+    the behaviour, and the unpatched genre read stays a clean no-op here."""
+
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    def getall(self, _key):
+        return []
+
+
 class RunScanTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -261,6 +277,8 @@ class RunScanTest(unittest.TestCase):
                                "mb_release_group_id": "rg-elo-debut"}]},
         )
         with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=(["rg-elo-debut"], [])):
             rc = cli._run_scan(self.root, dry_run=False)
@@ -282,6 +300,8 @@ class RunScanTest(unittest.TestCase):
                                "year": 2025, "owned": 0}]},
         )
         with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
              patch.object(cli, "_read_is_compilation", return_value=True):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
