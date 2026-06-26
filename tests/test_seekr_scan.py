@@ -889,6 +889,25 @@ class TagIdentityOverrideTest(unittest.TestCase):
         self.assertEqual(ids, [-1])
         self.assertEqual(fake.added_payloads, [])  # dry-run: no POST
 
+    def test_server_fusion_back_to_same_row_no_rebind(self):
+        # The correct artist isn't monitored, so the override POSTs to add it —
+        # but the server dedups by name-resolved cross-refs and returns the very
+        # row we're escaping (rec.artist_id), "synced 0 albums". That's a no-op:
+        # the override must NOT claim a rebind, so the album stays a visible
+        # no-match rather than silently binding to the wrong row again.
+        wrong = cli.ArtistRecord(artist_id=1, name="Mísia", mb_id=self.UUID_A)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 1, "albums_synced": 0},  # server fuses → id 1
+        )
+        ctx = self._ctx(fake, by_mb={self.UUID_A: wrong})
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Mísia"}):
+            ids = cli._scan_tag_identity_override(
+                ctx, "Mísia", wrong, [self.UUID_B])
+        self.assertIsNone(ids)
+        self.assertNotIn("artists_rebound_by_tag", ctx.stats)
+
     def test_mistag_different_name_no_override(self):
         # The tag resolves to an unrelated artist (a beets mistag) → must NOT
         # drag the folder off its binding. Only same-named rebinds are allowed.

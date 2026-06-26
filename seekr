@@ -1721,6 +1721,15 @@ def _scan_tag_identity_override(
         return None
 
     ids = _add_resolved_list(ctx, candidates)
+    # The server dedups POST /artists by name-resolved cross-refs, so a
+    # genuinely-distinct same-named MB artist can collapse straight back into
+    # the very row we're escaping (the add returns rec.artist_id with
+    # "synced 0 albums" — see add_and_sync_artist). Drop any id that's just the
+    # bound row again: re-binding the folder to the same wrong artist fixes
+    # nothing and the "rebinding" log would be a lie. A real rebind — an
+    # already-monitored sibling row, or (once the server stops fusing) a
+    # freshly-added distinct row — yields an id != rec.artist_id.
+    ids = [i for i in ids if i != rec.artist_id]
     if not ids:
         return None
     log.info(
