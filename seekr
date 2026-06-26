@@ -2170,13 +2170,18 @@ def _scan_one_artist_dir(
                 changed_dirs, ID3, ID3NoHeaderError)
             override = _scan_tag_identity_override(
                 ctx, artist_name, rec, tag_ids)
-        if override == [-1]:
-            # Dry-run: the correct artist would be added, so there's no real
-            # row to mark albums owned against — report and move on.
+        if override and all(i == -1 for i in override):
+            # Dry-run: every rebind target is a placeholder add, so there's no
+            # real row to mark albums owned against — report and move on. (A
+            # same-named collaboration folder can rebind to several artists at
+            # once, hence the all-placeholder check rather than == [-1].)
             log.info("[DRY] would rebind %s from '%s' to its tagged MB artist",
                      artist_name, rec.name)
             return contributions
-        artist_ids = override or [rec.artist_id]
+        # Drop any stray placeholder so a partial dry-run rebind (one sibling
+        # already monitored, another a placeholder add) never reaches
+        # GET /artists/-1/albums.
+        artist_ids = [i for i in override if i != -1] if override else [rec.artist_id]
     elif not add_artists:
         _bump(ctx, "artists_not_in_db")
         return contributions
@@ -2191,11 +2196,17 @@ def _scan_one_artist_dir(
             _bump(ctx, "artists_not_added")
             return contributions
         # A dry-run add returns the -1 placeholder, so there's no real
-        # artist on the server to fetch albums from — report and move on.
-        if artist_ids == [-1]:
+        # artist on the server to fetch albums from — report and move on. (A
+        # collaboration folder can resolve to several contributors at once,
+        # hence the all-placeholder check rather than == [-1].)
+        if all(i == -1 for i in artist_ids):
             log.info("[DRY] would add artist then mark its albums owned: %s",
                      artist_name)
             return contributions
+        # Drop any stray placeholder so a partial dry-run add (one contributor
+        # already monitored, another a placeholder add) never reaches
+        # GET /artists/-1/albums.
+        artist_ids = [i for i in artist_ids if i != -1]
 
     matched_dirs = _scan_mark_owned_for_dir(
         ctx, artist_name, changed_dirs, artist_ids, ID3, ID3NoHeaderError,
