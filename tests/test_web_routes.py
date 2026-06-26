@@ -48,6 +48,9 @@ class _FakeDiscogs:
     def search_artists(self, q):
         return [{"discogs_id": 1, "name": "Result", "thumb": None}]
 
+    def fetch_tracks(self, _master_id):
+        return None
+
 
 class _FakeResolver:
     def resolve_artist(self, name):
@@ -56,12 +59,22 @@ class _FakeResolver:
     def search_artists(self, query):
         return []
 
+    def fetch_tracks(self, _album_id):
+        return None
+
 
 class _FakeSources:
     def __init__(self):
         self.discogs = _FakeDiscogs()
         self.musicbrainz = _FakeResolver()
         self.deezer = _FakeResolver()
+
+    def ordered_sources(self):
+        # Mirrors SourceRegistry's surface so on-demand track fetches that some
+        # add/want flows trigger as a side effect run cleanly (and find no
+        # tracks) instead of raising AttributeError into the swallow-and-log
+        # path, which spewed a stray traceback during otherwise-passing tests.
+        return ["discogs", "musicbrainz", "deezer"]
 
     def close(self):
         pass
