@@ -7,3 +7,6 @@ waitress==3.0.2
 # autotagged/renamed by beets (writing MusicBrainz IDs) instead of the basic
 # music-tag path. Inert unless enabled, but installed so the image can run it.
 beets==2.3.1
+# beets -> confuse imports typing_extensions unconditionally, but it isn't pulled
+# in transitively on Python 3.14, so `beet` fails to start without it pinned here.
+typing_extensions==4.12.2
