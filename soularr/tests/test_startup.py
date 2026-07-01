@@ -251,6 +251,61 @@ class TestLoadSettings:
         s.load_settings(cfg)
         assert s.processed_dir is None
 
+    # --- [Import] beets backend ------------------------------------------- #
+    def test_import_defaults_when_section_absent(self, s, monkeypatch):
+        # No [Import] section at all (existing users upgrading) must not crash and
+        # must leave beets off with the documented defaults.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        s.load_settings(self._full_config())
+        assert s.use_beets is False
+        assert s.needs_review_dir is None
+        assert s.beets_config_dir == "/data/beets"
+
+    def test_beets_enabled_with_both_dirs(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {
+            "use_beets": "True",
+            "needs_review_dir": "  /needs_review  ",  # whitespace is stripped
+            "beets_config_dir": "/custom/beets",
+        }
+        s.load_settings(cfg)
+        assert s.use_beets is True
+        assert s.needs_review_dir == "/needs_review"
+        assert s.beets_config_dir == "/custom/beets"
+
+    def test_beets_falls_back_without_processed_dir(self, s, monkeypatch):
+        # use_beets on but no processed_dir -> beets would have nowhere to file
+        # matches, so it must fall back to the legacy tagger (use_beets forced off).
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()  # no processed_dir
+        cfg["Import"] = {"use_beets": "True", "needs_review_dir": "/needs_review"}
+        s.load_settings(cfg)
+        assert s.use_beets is False
+
+    def test_beets_falls_back_without_needs_review_dir(self, s, monkeypatch):
+        # use_beets on but no needs_review_dir -> unmatched albums would be lost, so
+        # it must fall back to the legacy tagger (use_beets forced off).
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {"use_beets": "True"}  # needs_review_dir missing
+        s.load_settings(cfg)
+        assert s.use_beets is False
+
+    def test_beets_needs_review_blank_is_none_and_falls_back(self, s, monkeypatch):
+        # A blank needs_review_dir is treated as unset (same as processed_dir), so an
+        # otherwise-enabled beets config still falls back rather than parking albums
+        # into an empty path.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {"use_beets": "True", "needs_review_dir": "   "}
+        s.load_settings(cfg)
+        assert s.needs_review_dir is None
+        assert s.use_beets is False
+
 
 # --------------------------------------------------------------------------- #
 # initialize_runtime_state / initialize_api_clients

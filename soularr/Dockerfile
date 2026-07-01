@@ -11,6 +11,10 @@ RUN apt-get update \
     && pip install --no-cache-dir -r requirements.txt
 
 COPY soularr/ ./soularr/
+# Beets config for the optional import backend ([Import] use_beets). Baked into
+# the image here; run.sh seeds it into BEETSDIR (/data/beets) on first boot so it
+# persists on the mounted volume and stays operator-editable.
+COPY beets/ ./beets/
 COPY run.sh ./
 
 RUN sed -i 's/\r$//' run.sh \
@@ -22,6 +26,10 @@ EXPOSE 8265
 
 ENV PYTHONUNBUFFERED=1
 ENV IN_DOCKER=Yes
+# Beets config dir (only used when [Import] use_beets is true). run.sh seeds the
+# baked-in /app/beets/config.yaml here on first boot; keep it on the /data mount so
+# operator edits and the beets library db persist across container restarts.
+ENV BEETSDIR=/data/beets
 # Cap glibc per-thread malloc arenas: the import/search threads otherwise
 # multiply arenas and the freed-but-retained heap inflates container RSS.
 ENV MALLOC_ARENA_MAX=2

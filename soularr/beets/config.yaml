@@ -1,0 +1,43 @@
+# Beets configuration for Soularr's optional import backend.
+#
+# This file is baked into the image at /app/beets/config.yaml and seeded on first
+# boot into the beets config dir (BEETSDIR, default /data/beets) by run.sh, so it
+# persists on the mounted volume and can be edited by operators WITHOUT rebuilding
+# the image. Seeding never clobbers an existing /data/beets/config.yaml.
+#
+# It is only used when [Import] use_beets = true in config.ini. Soularr invokes
+# `beet import -q` on each completed album's staging folder; beets autotags it
+# against MusicBrainz, writes the full ID set (MusicBrainz Album/Release Group/
+# Artist Ids that Seekr's scan matches on), and moves+renames it into `directory`.
+
+# Where beets files confidently-matched albums. Must match [Slskd] processed_dir
+# in config.ini and the container's /processed mount.
+directory: /processed
+
+# beets' own library database (tracks what it has imported). Persisted on /data so
+# it survives container restarts; it is part of the backup surface.
+library: /data/musiclibrary.db
+
+import:
+  move: yes              # move files into `directory` (don't copy — source is the staging folder)
+  write: yes             # write tags (incl. MusicBrainz IDs) to the files
+  quiet: yes             # never prompt — Soularr runs beets non-interactively
+  quiet_fallback: skip   # weak/no MusicBrainz match => leave the album unimported
+                         # (Soularr parks it in [Import] needs_review_dir for a
+                         # later manual `beet import`)
+  resume: no
+  incremental: no
+  log: /data/beets-import.log
+
+musicbrainz:
+  # MusicBrainz allows ~1 request/sec; beets self-throttles. searchlimit bounds
+  # candidate releases fetched per album.
+  searchlimit: 5
+
+# "Very basic" setup: no plugins. Add lastgenre/fetchart/chroma later if wanted.
+plugins: []
+
+paths:
+  default: $albumartist/$album%aunique{}/$track $title
+  singleton: $artist/Non-Album/$title
+  comp: Various Artists/$album%aunique{}/$track $title

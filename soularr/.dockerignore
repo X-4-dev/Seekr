@@ -1,0 +1,16 @@
+# The image only needs the package, the beets config, requirements.txt and run.sh
+# (see Dockerfile COPY lines). Everything else — especially the multi-hundred-MB
+# local test-environment (slskd data, downloads) — must stay out of the build
+# context so builds are fast and reproducible.
+test-environment/
+tests/
+resources/
+.git/
+**/__pycache__/
+**/*.pyc
+*.md
+docker-compose*.yml
+docker-compose*.yaml
+config.ini
+Changelog.md
+.pytest_cache/

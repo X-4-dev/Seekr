@@ -21,6 +21,7 @@ import threading
 # the rest of the code (and the tests) can reference/patch soularr.time.sleep,
 # soularr.requests.get, soularr.music_tag.load_file, soularr.slskd_api.SlskdClient.
 import time  # noqa: F401
+import subprocess  # noqa: F401
 import requests  # noqa: F401
 import music_tag  # noqa: F401
 import slskd_api  # noqa: F401
@@ -42,6 +43,21 @@ slskd_download_dir = None
 # so it's clear which albums have been completely processed. None = leave the
 # finished album in slskd_download_dir (original behaviour).
 processed_dir = None
+# === [Import] optional beets backend ===
+# When use_beets is True, process_completed_album drives `beet import -q` to
+# autotag/rename each completed album (writing the MusicBrainz IDs Seekr's scan
+# matches on) instead of the basic music_tag path. beets files a confident match
+# into processed_dir; a weak/no match is left unimported and Soularr parks it in
+# needs_review_dir for a later manual `beet import`. Both default off/None; the
+# config loader forces use_beets back to False if processed_dir or needs_review_dir
+# is missing (it would otherwise lose unmatched albums).
+use_beets = None
+# Directory where beets parks albums it can't confidently match (quiet_fallback:
+# skip). Required when use_beets is True.
+needs_review_dir = None
+# Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml and
+# the beets library db). Default /data/beets, seeded from the image by run.sh.
+beets_config_dir = None
 slskd_host_url = None
 seekr_host_url = None
 # Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
@@ -313,6 +329,7 @@ from soularr.seekr import *  # noqa: E402,F401,F403
 from soularr.matching import *  # noqa: E402,F401,F403
 from soularr.slskd_ops import *  # noqa: E402,F401,F403
 from soularr.importer import *  # noqa: E402,F401,F403
+from soularr.beets_import import *  # noqa: E402,F401,F403
 from soularr.search import *  # noqa: E402,F401,F403
 from soularr.failures import *  # noqa: E402,F401,F403
 from soularr.monitor import *  # noqa: E402,F401,F403
@@ -327,7 +344,13 @@ from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
-from soularr.importer import _failed_entry_from_album_data  # noqa: E402,F401
+from soularr.importer import (  # noqa: E402,F401
+    _failed_entry_from_album_data,
+    _relocate_album_folder,
+    _import_with_music_tag,
+    _import_with_beets,
+)
+from soularr.beets_import import _audio_files_present, _ensure_beets_config  # noqa: E402,F401
 from soularr.search import (  # noqa: E402,F401
     _throttle_search,
     _search_text_with_retry,

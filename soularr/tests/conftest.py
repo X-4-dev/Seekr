@@ -25,6 +25,11 @@ _DEFAULT_GLOBALS = {
     "slskd_api_key": "test-key",
     "slskd_download_dir": "/downloads",
     "processed_dir": None,
+    # Optional beets import backend. Default off so the existing suite exercises the
+    # legacy music_tag import path byte-for-byte; the beets tests set these explicitly.
+    "use_beets": False,
+    "needs_review_dir": None,
+    "beets_config_dir": "/data/beets",
     "slskd_host_url": "http://slskd:5030",
     "seekr_host_url": "http://seekr:8001",
     # Phase 1 outbound auth. Default None = no X-API-Key header, matching the

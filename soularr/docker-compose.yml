@@ -22,8 +22,15 @@ services:
       #Optional. Only needed if you set "processed_dir" in config.ini. Completed,
       #validated albums are moved here so it's clear which have been processed.
       #The container path must match processed_dir; may be a different volume than
-      #/downloads. Remove this line if processed_dir is unset.
+      #/downloads. Remove this line if processed_dir is unset. With [Import]
+      #use_beets on, this is also where beets files confidently-matched albums.
       - /path/to/processed:/processed
-      #Select where you are storing your config file. Leave "/data" since thats where the script expects the config file to be
+      #Optional. Only needed with [Import] use_beets on. Albums beets can't
+      #confidently match are parked here for a later manual `beet import`. The
+      #container path must match [Import] needs_review_dir. Remove if use_beets off.
+      - /path/to/needs_review:/needs_review
+      #Select where you are storing your config file. Leave "/data" since thats where
+      #the script expects the config file to be. With use_beets on, /data also holds
+      #the beets config (beets/) and library db (musiclibrary.db).
       - /path/to/config/dir:/data
     image: registry.example/soularr:latest
