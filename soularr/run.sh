@@ -6,6 +6,17 @@
 #Default interval is 300 seconds (5 minutes) if not set
 INTERVAL=${SCRIPT_INTERVAL:-300}
 
+#Seed the beets config (optional import backend) into the mounted BEETSDIR on first
+#boot so it persists on /data and stays operator-editable without rebuilding the
+#image. Only copies when the destination config is absent — never clobbers edits.
+#Harmless when use_beets is off (beets just isn't invoked).
+BEETS_DIR="${BEETSDIR:-/data/beets}"
+if [ ! -f "$BEETS_DIR/config.yaml" ] && [ -f /app/beets/config.yaml ]; then
+    mkdir -p "$BEETS_DIR"
+    cp /app/beets/config.yaml "$BEETS_DIR/config.yaml"
+    echo "Seeded beets config into $BEETS_DIR/config.yaml"
+fi
+
 #Start the API server once in the background (metrics + control for Seekr on :8265).
 #It is a separate long-lived process that outlives each per-cycle soularr run.
 #Disable by setting API_ENABLED=false. tini -g forwards signals to the whole
