@@ -413,6 +413,12 @@ album into `processed_dir` alongside the rest.
   `$BEETSDIR/config.yaml` (default `/data/beets`) on first boot — edit it there to
   change the `paths:` naming scheme, add plugins, etc. It is never overwritten once
   present, so your edits survive restarts and image upgrades.
+- **Keep `[Import] beets_config_dir` and the container's `BEETSDIR` env in sync.**
+  The first-boot seeding writes to `BEETSDIR`, but Soularr runs `beet` against
+  `beets_config_dir`. They default to the same path (`/data/beets`); if you change
+  one, change the other, or `beet` will run against an unseeded config dir (falling
+  back to beets' own defaults — no `directory`/`move`), which silently sends every
+  album to review.
 - beets writes its library db to `/data/musiclibrary.db` and an import log to
   `/data/beets-import.log`.
 
