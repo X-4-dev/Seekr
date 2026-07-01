@@ -118,33 +118,54 @@ def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
                 logger.warning(f"Skipping removal of {rm_dir} because it's not empty.")
 
 
-def move_album_to_processed(album_data, import_folder_fullpath):
+def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
     """
-    Relocate a fully staged+tagged album folder from the download directory into
-    soularr.processed_dir (flat: processed_dir/<same folder name>). Returns the
-    final folder path. Best-effort: the album is already complete and tagged, so
-    a relocation failure logs and leaves the folder in place (returns the original
-    path) rather than failing the album.
+    Relocate a staged album folder flat into dest_dir/<same folder name> and return
+    the final path. Best-effort: a relocation failure logs and leaves the folder in
+    place (returns the original path) rather than failing the album. `purpose` names
+    the destination in the logs ("processed" / "needs-review"). A falsy dest_dir is
+    a no-op (returns the original path).
     """
-    if not soularr.processed_dir:
+    if not dest_dir:
         return import_folder_fullpath
     folder_name = os.path.basename(os.path.normpath(import_folder_fullpath))
-    dst = os.path.join(soularr.processed_dir, folder_name)
+    dst = os.path.join(dest_dir, folder_name)
     try:
-        os.makedirs(soularr.processed_dir, exist_ok=True)
+        os.makedirs(dest_dir, exist_ok=True)
         # shutil.move into an existing dir would nest the source inside it; replace
         # a stale prior copy of the same album so the result is the canonical one.
         if os.path.exists(dst):
-            logger.warning(f"Replacing existing processed album folder: {dst}")
+            logger.warning(f"Replacing existing {purpose} album folder: {dst}")
             shutil.rmtree(dst)
         shutil.move(import_folder_fullpath, dst)
         return dst
     except Exception:
         logger.exception(
-            f"Could not move staged album to processed dir ({import_folder_fullpath} "
+            f"Could not move staged album to {purpose} dir ({import_folder_fullpath} "
             f"-> {dst}); leaving it in the download directory."
         )
         return import_folder_fullpath
+
+
+def move_album_to_processed(album_data, import_folder_fullpath):
+    """
+    Relocate a fully staged+tagged album folder from the download directory into
+    soularr.processed_dir (flat: processed_dir/<same folder name>). Returns the
+    final folder path. Best-effort: the album is already complete and tagged, so
+    a relocation failure logs and leaves the folder in place. Legacy (music_tag)
+    path only — the beets path lets beets file the album into processed_dir itself.
+    """
+    return soularr._relocate_album_folder(import_folder_fullpath, soularr.processed_dir, "processed")
+
+
+def park_album_for_review(album_data, import_folder_fullpath):
+    """
+    Move a beets-unmatched album out of the download dir into needs_review_dir for a
+    later manual `beet import`, so it isn't lost or re-downloaded. Returns the final
+    path. Best-effort (see _relocate_album_folder): a move failure leaves the folder
+    in the download dir but the album is still accounted as needs_review.
+    """
+    return soularr._relocate_album_folder(import_folder_fullpath, soularr.needs_review_dir, "needs-review")
 
 
 def write_audio_tags(album_data):
@@ -187,10 +208,23 @@ def process_completed_album(album_data, failed_grab):
         soularr.stats_record_grab(album_data, "download_failed")
         return
     soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
+    # Tag + file the staged album. beets (when enabled) autotags against MusicBrainz
+    # and moves the album into processed_dir itself; the legacy path writes basic
+    # tags and moves the folder. A hard beets failure raises out of here so the
+    # album stays journaled "importing" for recover_pending_imports.
+    if soularr.use_beets:
+        soularr._import_with_beets(album_data, import_folder_fullpath, release_type)
+    else:
+        soularr._import_with_music_tag(album_data, import_folder_fullpath, release_type)
+
+
+def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
+    """Legacy import tail: write basic tags in place, then move the whole folder to
+    processed_dir. Records `imported` and drops the album from the wanted list."""
     soularr.write_audio_tags(album_data)
-    # Final step: relocate the complete, tagged folder out of the download dir into
-    # the processed dir (no-op when processed_dir is unset). Tagging happened above
-    # while the album was still in the download dir; we move the whole folder once.
+    # Relocate the complete, tagged folder out of the download dir into the processed
+    # dir (no-op when processed_dir is unset). Tagging happened above while the album
+    # was still in the download dir; we move the whole folder once.
     final_folder = soularr.move_album_to_processed(album_data, import_folder_fullpath)
     if final_folder != import_folder_fullpath:
         album_data["import_folder"] = final_folder
@@ -203,6 +237,45 @@ def process_completed_album(album_data, failed_grab):
     # Successful album: record the final per-file transfer stats (bytes/speed/state
     # are still attached from the last status poll). Runs on an import worker
     # thread; the recorder serialises its own writes.
+    soularr.stats_record_grab(album_data, "imported")
+    soularr.delete_from_wanted(album_data["album_id"])
+
+
+def _import_with_beets(album_data, import_folder_fullpath, release_type):
+    """
+    Beets import tail: run `beet import -q` on the staged folder and account the
+    outcome. A confident match is moved+tagged into processed_dir by beets itself; a
+    weak/no match is parked in needs_review_dir for a later manual `beet import`.
+
+    In BOTH outcomes the album is dropped from the wanted list: the download itself
+    succeeded, so re-fetching it can't improve a metadata match — the review folder
+    is the to-do queue, not the wanted list. A hard beets failure (RuntimeError) is
+    left to propagate so the album stays journaled "importing" and is retried.
+    """
+    outcome = soularr.beets_import_album(import_folder_fullpath)
+    if outcome == "needs_review":
+        parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
+        album_data["import_folder"] = parked
+        logger.warning(
+            f"Needs review (no confident MusicBrainz match): {album_data['artist']} - "
+            f"{album_data['title']} ({release_type}) parked at {parked}. "
+            f"Run `beet import` on it manually to finish tagging."
+        )
+        soularr.stats_record_grab(album_data, "needs_review")
+        soularr.delete_from_wanted(album_data["album_id"])
+        return
+    # outcome == "imported": beets moved+tagged the album into processed_dir. Only
+    # non-audio leftovers (nfo/artwork beets didn't claim) may remain in the staging
+    # folder; drop it if empty, otherwise leave the leftovers rather than fail.
+    album_data["import_folder"] = soularr.processed_dir or import_folder_fullpath
+    try:
+        os.rmdir(import_folder_fullpath)
+    except OSError:
+        pass
+    logger.info(
+        f"Imported with beets: {album_data['artist']} - {album_data['title']} "
+        f"({release_type}) -> {soularr.processed_dir}"
+    )
     soularr.stats_record_grab(album_data, "imported")
     soularr.delete_from_wanted(album_data["album_id"])
 

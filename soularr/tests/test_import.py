@@ -426,3 +426,84 @@ class TestProcessCompletedAlbum:
         s.process_completed_album(_album_data([]), [])
         # On move failure it returns early and never deletes from wanted.
         assert deleted == []
+
+
+# --------------------------------------------------------------------------- #
+# process_completed_album — beets backend
+# --------------------------------------------------------------------------- #
+class TestProcessCompletedAlbumBeets:
+    def _setup(self, s, tmp_path, monkeypatch):
+        """Stage a real album in the download dir with beets enabled; stub the
+        wanted-delete and stats recorder. Returns (files, staging, deleted, recorded)."""
+        s.slskd_download_dir = str(tmp_path)
+        s.use_beets = True
+        s.processed_dir = str(tmp_path / "processed")
+        s.needs_review_dir = str(tmp_path / "review")
+        src = tmp_path / "SrcFolder"
+        src.mkdir()
+        (src / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        deleted, recorded = [], []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "stats_record_grab", lambda ad, outcome: recorded.append(outcome))
+        staging = tmp_path / "Artist - Album (2020)"
+        return files, staging, deleted, recorded
+
+    def test_imported_moves_via_beets_and_deletes_wanted(self, s, tmp_path, monkeypatch):
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+
+        def fake_beets(folder):  # confident match: beets moved the audio out
+            for n in list(os.listdir(folder)):
+                os.remove(os.path.join(folder, n))
+            return "imported"
+
+        monkeypatch.setattr(s, "beets_import_album", fake_beets)
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["imported"]
+        assert deleted == [1]
+        assert not staging.exists()  # emptied staging folder cleaned up
+        assert album["import_folder"] == s.processed_dir
+
+    def test_needs_review_parks_and_deletes_wanted(self, s, tmp_path, monkeypatch):
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["needs_review"]
+        assert deleted == [1]  # dropped from wanted; review folder is the to-do queue
+        parked = tmp_path / "review" / "Artist - Album (2020)"
+        assert (parked / "song.flac").exists()
+        assert not staging.exists()
+        assert album["import_folder"] == str(parked)
+
+    def test_hard_failure_propagates_and_keeps_wanted(self, s, tmp_path, monkeypatch):
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+
+        def boom(folder):
+            raise RuntimeError("beets boom")
+
+        monkeypatch.setattr(s, "beets_import_album", boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            s.process_completed_album(_album_data(files), [])
+        # Not accounted, not removed from wanted — stays journaled for recovery,
+        # with staging intact so recovery can re-run beets on it.
+        assert recorded == []
+        assert deleted == []
+        assert (staging / "song.flac").exists()
+
+    def test_music_tag_path_when_beets_off(self, s, tmp_path, monkeypatch):
+        s.slskd_download_dir = str(tmp_path)
+        s.use_beets = False
+        called = []
+        monkeypatch.setattr(s, "beets_import_album",
+                            lambda folder: called.append(folder) or "imported")
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        src = tmp_path / "SrcFolder"
+        src.mkdir()
+        (src / "song.flac").write_text("d")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        s.process_completed_album(_album_data(files), [])
+        assert called == []  # beets never invoked when use_beets is off
+        assert (tmp_path / "Artist - Album (2020)" / "song.flac").exists()
