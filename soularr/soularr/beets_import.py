@@ -15,11 +15,19 @@ then classifies the outcome by whether audio files remain in the staging folder
 (beets empties them on a successful, moved import). It never moves files itself.
 """
 import os
+import shutil
 import logging
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Image-baked beets config (copied in by the Dockerfile). The wrapper seeds it into
+# beets_config_dir on demand so `beet` always runs against a configured dir even
+# when beets_config_dir was pointed away from the container's BEETSDIR env (which
+# run.sh seeds on first boot). Without this a mismatch would leave `beet` on its own
+# default config — no `directory`/`move` — silently sending every album to review.
+_IMAGE_BEETS_CONFIG = "/app/beets/config.yaml"
 
 # Audio extensions used to detect whether beets imported (i.e. moved) the album's
 # tracks out of the staging folder. Lower-case, no leading dot.
@@ -43,6 +51,31 @@ def _audio_files_present(folder):
             if ext in _AUDIO_EXTENSIONS:
                 return True
     return False
+
+
+def _ensure_beets_config(config_dir):
+    """
+    Seed the image-baked beets config into config_dir if it has none, so `beet`
+    never runs against an unconfigured dir. Idempotent (never overwrites an existing
+    config, so operator edits are preserved) and best-effort: a missing image seed
+    (e.g. a non-Docker dev run) or a copy error is logged and left for beets to
+    resolve via its own config lookup.
+    """
+    target = os.path.join(config_dir, "config.yaml")
+    if os.path.exists(target):
+        return
+    if not os.path.exists(_IMAGE_BEETS_CONFIG):
+        logger.debug(
+            "beets: no config at %s and no image seed at %s; letting beets resolve "
+            "its own config.", target, _IMAGE_BEETS_CONFIG,
+        )
+        return
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        shutil.copyfile(_IMAGE_BEETS_CONFIG, target)
+        logger.info("beets: seeded config into %s", target)
+    except OSError:
+        logger.exception("beets: could not seed config into %s", config_dir)
 
 
 def beets_import_album(staging_folder):
@@ -71,8 +104,10 @@ def beets_import_album(staging_folder):
         )
         return "imported"
 
+    config_dir = soularr.beets_config_dir or "/data/beets"
+    soularr._ensure_beets_config(config_dir)
     cmd = ["beet", "import", "-q", staging_folder]
-    env = {**os.environ, "BEETSDIR": soularr.beets_config_dir or "/data/beets"}
+    env = {**os.environ, "BEETSDIR": config_dir}
     logger.info("beets: importing %s", staging_folder)
     try:
         result = soularr.subprocess.run(

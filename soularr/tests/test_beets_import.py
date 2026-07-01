@@ -110,6 +110,46 @@ class TestRecoveryIdempotency:
         assert fake.calls == []
 
 
+class TestEnsureBeetsConfig:
+    def _seed(self, s, tmp_path, monkeypatch, content="directory: /processed\n"):
+        seed = tmp_path / "image_config.yaml"
+        seed.write_text(content)
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(seed))
+        return seed
+
+    def test_seeds_when_missing(self, s, tmp_path, monkeypatch):
+        self._seed(s, tmp_path, monkeypatch, content="directory: /processed\n")
+        cfgdir = tmp_path / "beetsdir"  # does not exist yet
+        s._ensure_beets_config(str(cfgdir))
+        assert (cfgdir / "config.yaml").read_text() == "directory: /processed\n"
+
+    def test_never_overwrites_existing(self, s, tmp_path, monkeypatch):
+        self._seed(s, tmp_path, monkeypatch, content="image-default\n")
+        cfgdir = tmp_path / "beetsdir"
+        cfgdir.mkdir()
+        (cfgdir / "config.yaml").write_text("operator-edited\n")
+        s._ensure_beets_config(str(cfgdir))
+        # operator edits are preserved — the image seed is not copied over them
+        assert (cfgdir / "config.yaml").read_text() == "operator-edited\n"
+
+    def test_noop_without_image_seed(self, s, tmp_path, monkeypatch):
+        monkeypatch.setattr(s.beets_import, "_IMAGE_BEETS_CONFIG", str(tmp_path / "absent.yaml"))
+        cfgdir = tmp_path / "beetsdir"
+        s._ensure_beets_config(str(cfgdir))
+        assert not cfgdir.exists()  # nothing created, no crash
+
+    def test_import_seeds_config_dir_before_invoking(self, s, tmp_path, monkeypatch):
+        # The real call path seeds the config dir the wrapper points `beet` at, even
+        # when it differs from wherever run.sh seeded BEETSDIR.
+        self._seed(s, tmp_path, monkeypatch, content="directory: /processed\n")
+        cfgdir = tmp_path / "unseeded_beetsdir"
+        s.beets_config_dir = str(cfgdir)
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(folder)) == "imported"
+        assert (cfgdir / "config.yaml").exists()
+
+
 class TestAudioDetection:
     def test_detects_nested_audio(self, s, tmp_path):
         (tmp_path / "Disk 1").mkdir()

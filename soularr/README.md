@@ -414,11 +414,11 @@ album into `processed_dir` alongside the rest.
   change the `paths:` naming scheme, add plugins, etc. It is never overwritten once
   present, so your edits survive restarts and image upgrades.
 - **Keep `[Import] beets_config_dir` and the container's `BEETSDIR` env in sync.**
-  The first-boot seeding writes to `BEETSDIR`, but Soularr runs `beet` against
-  `beets_config_dir`. They default to the same path (`/data/beets`); if you change
-  one, change the other, or `beet` will run against an unseeded config dir (falling
-  back to beets' own defaults — no `directory`/`move`), which silently sends every
-  album to review.
+  First-boot seeding writes to `BEETSDIR`, but Soularr runs `beet` against
+  `beets_config_dir` (both default to `/data/beets`). If they differ, Soularr
+  auto-seeds a *default* config into `beets_config_dir` so imports still work — but
+  any edits you made at `BEETSDIR` (custom `paths:`, plugins) won't be the ones
+  beets uses. Point both at the same dir so your edited config is the active one.
 - beets writes its library db to `/data/musiclibrary.db` and an import log to
   `/data/beets-import.log`.
 

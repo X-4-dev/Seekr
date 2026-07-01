@@ -350,7 +350,7 @@ from soularr.importer import (  # noqa: E402,F401
     _import_with_music_tag,
     _import_with_beets,
 )
-from soularr.beets_import import _audio_files_present  # noqa: E402,F401
+from soularr.beets_import import _audio_files_present, _ensure_beets_config  # noqa: E402,F401
 from soularr.search import (  # noqa: E402,F401
     _throttle_search,
     _search_text_with_retry,
