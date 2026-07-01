@@ -52,7 +52,15 @@ services:
     stop_grace_period: 60s
     volumes:
       - /path/to/slskd/downloads:/downloads
+      # Optional. Set processed_dir in config.ini to move finished albums here.
+      # Required when [Import] use_beets is on (beets files matches here).
       # - /path/to/processed:/processed
+      # Optional. Only needed with [Import] use_beets on: beets parks albums it
+      # can't confidently match here (matches [Import] needs_review_dir) for a
+      # later manual `beet import`.
+      # - /path/to/needs_review:/needs_review
+      # /data also holds the beets config (beets/) and library db (musiclibrary.db)
+      # when use_beets is on.
       - ./soularr/data:/data
     networks:
       - seekr-net
