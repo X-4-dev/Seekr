@@ -140,6 +140,38 @@ def load_settings(cfg):
         logger.info(f"Processed dir set: completed albums will be moved to {soularr.processed_dir}")
     else:
         logger.info("Processed dir not set; completed albums remain in the download dir")
+
+    # === [Import] optional beets backend ===
+    # When use_beets is on, completed albums are autotagged/renamed by `beet import`
+    # (writing MusicBrainz IDs) instead of the basic music_tag path. beets files a
+    # confident match into processed_dir itself and leaves a weak match unimported,
+    # which Soularr parks in needs_review_dir for a later manual `beet import`.
+    soularr.beets_config_dir = cfg.get("Import", "beets_config_dir", fallback="/data/beets").strip()
+    _needs_review = cfg.get("Import", "needs_review_dir", fallback="").strip()
+    soularr.needs_review_dir = _needs_review or None
+    soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
+    if soularr.use_beets:
+        # beets needs somewhere to file matches (processed_dir) and somewhere to park
+        # unmatched albums (needs_review_dir). Missing either would make the import
+        # path lose albums, so fall back to the legacy music_tag path instead of
+        # running beets half-configured.
+        missing = []
+        if not soularr.processed_dir:
+            missing.append("[Slskd] processed_dir")
+        if not soularr.needs_review_dir:
+            missing.append("[Import] needs_review_dir")
+        if missing:
+            logger.error(
+                "use_beets is on but %s not set; falling back to the legacy "
+                "music_tag import path.", " and ".join(missing)
+            )
+            soularr.use_beets = False
+        else:
+            logger.info(
+                "Beets import enabled: matches -> %s, unmatched -> %s (config dir %s)",
+                soularr.processed_dir, soularr.needs_review_dir, soularr.beets_config_dir,
+            )
+
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]
     # Optional. Sent as X-API-Key on every outbound Seekr call. Empty/whitespace ->
