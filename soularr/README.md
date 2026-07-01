@@ -24,7 +24,7 @@ Each cycle:
 2. **Search** — for each album, run a Soulseek search via SLSKD and find matching peer directories. Select the best peer (lowest load, free upload slot, highest speed).
 3. **Enqueue** — send the download to SLSKD.
 4. **Monitor** — poll every 5 seconds. Classify each album as `not_started`, `downloading`, or `stalled`. Cancel and re-queue stalled albums; defer queued-but-not-started albums to the next run.
-5. **Import** — move completed files to a staging folder, write audio tags, then optionally relocate the finished album to `processed_dir`.
+5. **Import** — move completed files to a staging folder, then tag and file the album. By default a built-in tagger writes basic tags (album/album-artist/disc) and relocates the folder to `processed_dir`. With `[Import] use_beets` on, [beets](https://beets.io) autotags the album against MusicBrainz (writing the MusicBrainz IDs Seekr's scan matches on) and files it into `processed_dir` itself — see [Import backend (beets)](#import-backend-beets).
 6. **Clean up** — remove the album from Seekr's wanted list; record failures.
 
 ---
@@ -65,8 +65,12 @@ services:
     volumes:
       - /path/to/slskd/downloads:/downloads
       - /path/to/config/dir:/data
-      # Optional: only needed when processed_dir is set in config.ini
+      # Optional: only needed when processed_dir is set in config.ini (and where
+      # beets files matched albums when [Import] use_beets is on)
       # - /path/to/processed:/processed
+      # Optional: only needed when [Import] use_beets is on — where beets parks
+      # albums it can't confidently match, for a later manual `beet import`
+      # - /path/to/needs_review:/needs_review
     image: registry.example/soularr:latest
 ```
 
@@ -138,6 +142,21 @@ host_url = http://localhost:5000
 # Optional. Sent as X-API-Key on every outbound Seekr call. Required when
 # your Seekr instance enforces SEEKR_API_KEY; leave unset when it does not.
 # api_key = your_seekr_api_key
+
+[Import]
+# Optional beets import backend. When true, completed albums are autotagged and
+# renamed by beets (writing MusicBrainz IDs) instead of the basic built-in tagger.
+# A confident match is filed straight into [Slskd] processed_dir; an album beets
+# can't confidently match is parked in needs_review_dir for a later manual import.
+# Requires both processed_dir and needs_review_dir — otherwise Soularr logs an
+# error and falls back to the built-in tagger. See "Import backend (beets)".
+use_beets = false
+# Where beets parks unmatched albums. Required when use_beets is true. Docker: add
+# a volume mount at this path.
+needs_review_dir = /needs_review
+# Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
+# db; seeded from the image on first boot and persisted on /data.
+beets_config_dir = /data/beets
 
 [Slskd]
 api_key = your_slskd_api_key
@@ -347,6 +366,62 @@ wanted_refresh_interval = 1800
 
 ---
 
+## Import backend (beets)
+
+By default Soularr tags completed albums with a minimal built-in tagger (album,
+album-artist, disc numbers) and moves them to `processed_dir`. This is fast but
+writes **no MusicBrainz IDs**, so Seekr's library scan has to fall back to
+name-based matching for downloaded albums.
+
+Enabling the optional [beets](https://beets.io) backend (`[Import] use_beets = true`)
+makes Soularr run `beet import -q` on each completed album instead. beets autotags
+the album against MusicBrainz and writes the full MusicBrainz ID set (Album /
+Release Group / Artist Ids) — the same tags Seekr's scan matches on — then moves and
+renames the album into `processed_dir` itself.
+
+**Outcomes.** For each album beets either:
+
+- **Confidently matches it** → beets tags and files it into `processed_dir`; Soularr
+  records it `imported` and removes it from Seekr's wanted list (same as the
+  built-in path).
+- **Can't confidently match it** (`quiet_fallback: skip`) → beets leaves it
+  untagged. Soularr moves it to `needs_review_dir`, records it `needs_review`, and
+  **still removes it from the wanted list** — the download itself succeeded, so
+  re-downloading can't improve the match. The review folder is the to-do queue, not
+  the wanted list.
+
+A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
+either outcome: the album stays journaled and is retried on the next start, exactly
+like an interrupted import.
+
+**Manual review workflow.** Periodically resolve the parked albums by hand:
+
+```sh
+# Inside the container (or anywhere BEETSDIR/config.yaml + the paths are reachable):
+BEETSDIR=/data/beets beet import /needs_review
+```
+
+Run interactively, pick the right release for each, and beets moves the resolved
+album into `processed_dir` alongside the rest.
+
+**Requirements & setup.**
+
+- Set `processed_dir` **and** `needs_review_dir`; if either is missing Soularr logs
+  an error and falls back to the built-in tagger.
+- Mount a volume for `needs_review_dir` (e.g. `- /path/to/needs_review:/needs_review`).
+- The beets config is baked into the image at `/app/beets/config.yaml` and seeded to
+  `$BEETSDIR/config.yaml` (default `/data/beets`) on first boot — edit it there to
+  change the `paths:` naming scheme, add plugins, etc. It is never overwritten once
+  present, so your edits survive restarts and image upgrades.
+- beets writes its library db to `/data/musiclibrary.db` and an import log to
+  `/data/beets-import.log`.
+
+**Expectations.** MusicBrainz rate-limits to ~1 request/second and beets self-throttles,
+so beets imports are noticeably slower than the instant built-in tagger — fine for a
+background daemon, but a large backlog takes time to work through.
+
+---
+
 ## Daemon Mode
 
 Run with `--daemon` (or set `DAEMON_MODE=true`) for a long-lived process:
@@ -425,6 +500,9 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
 | `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
 | `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
+| `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
+| `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
+| `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
 
 ---
 
@@ -447,3 +525,7 @@ Check that `download_dir` in `config.ini` matches the path SLSKD writes to insid
 ### Config changes aren't being picked up
 
 In daemon mode, a hot reload fires when `config.ini`'s mtime changes. If you're editing the file via an external editor, make sure the editor saves in-place rather than truncate+recreate (which may leave a briefly-empty file that the reload rejects). Check the log for a `Reloaded config.ini after on-disk change.` line to confirm the reload landed.
+
+### `use_beets = true` but albums are still tagged with the built-in tagger
+
+beets requires **both** `[Slskd] processed_dir` and `[Import] needs_review_dir` to be set — otherwise it would have nowhere to file matched or unmatched albums. When either is missing, Soularr logs `use_beets is on but … not set; falling back to the legacy music_tag import path.` and uses the built-in tagger. Set both paths (and mount a volume for `needs_review_dir`) and the beets path will engage. Also confirm `beet` is installed in the image — a missing binary surfaces as repeated import failures in the log, and those albums stay journaled for retry rather than being mis-tagged.
