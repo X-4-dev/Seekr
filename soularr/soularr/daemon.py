@@ -178,10 +178,12 @@ def _run_continuous():
         in_flight = soularr.reconcile_in_flight(
             soularr.load_grab_list(soularr.grab_list_file_path)
         )
+        # The continuous stream is one long stats run; open it before recovery so
+        # the recovered outcomes recorded via stats_record_grab aren't dropped.
+        soularr.stats_start_run()
         # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
         in_flight = soularr.recover_pending_imports(in_flight)
         wanted = soularr.collect_wanted_records()
-        soularr.stats_start_run()
         try:
             failed = soularr.run_grab_cycle(wanted, in_flight, continuous=True)
             soularr.report_final_results(failed)
@@ -193,6 +195,9 @@ def _run_continuous():
             soularr.update_status(last_cycle_outcome="fatal")
             logger.exception("Error during continuous stream; daemon will exit.")
     except Exception:
+        # Close the run if setup (recover/collect) failed after it was opened;
+        # no-op when it never started or the inner handler already finished it.
+        soularr.stats_finish_run(exit_status="fatal")
         logger.exception("Unexpected error setting up continuous stream.")
 
 
@@ -278,6 +283,11 @@ def run_daemon():
                 soularr.load_grab_list(soularr.grab_list_file_path)
             )
             # Phase 4.8: re-drive any import interrupted by a prior crash/shutdown.
+            # Recovery records terminal outcomes via stats_record_grab, which drops
+            # records while no run is open — open the run first (start_run is
+            # idempotent; the start below joins this run).
+            if soularr.has_pending_imports(in_flight):
+                soularr.stats_start_run()
             in_flight = soularr.recover_pending_imports(in_flight)
             wanted = soularr.collect_wanted_records()
             if len(wanted) > 0 or in_flight:
@@ -295,6 +305,8 @@ def run_daemon():
                     soularr.update_status(last_cycle_outcome="fatal")
                     logger.exception("Error during daemon cycle; continuing.")
             else:
+                # Close a recovery-only run (no-op when none was opened).
+                soularr.stats_finish_run(exit_status="ok")
                 logger.info("No wanted releases and nothing in flight; idling.")
                 soularr.update_status(
                     state="paused" if paused else "idle",

@@ -211,6 +211,33 @@ class TestRunDaemon:
         assert started == []      # no run started with nothing to do
         assert sleeps["n"] == 1
 
+    def test_recovery_opens_stats_run_before_recovering(self, s, monkeypatch, _daemon_deps):
+        # Startup recovery records terminal outcomes via stats_record_grab, which
+        # drops records while no run is open — the cycle must open the run BEFORE
+        # recover_pending_imports, and close a recovery-only run when nothing else
+        # is wanted afterwards.
+        monkeypatch.setattr(s, "reconcile_in_flight",
+                            lambda loaded: {"9": {"import_state": "importing"}})
+        order = []
+        monkeypatch.setattr(s, "stats_start_run", lambda: order.append("start"))
+        monkeypatch.setattr(s, "stats_finish_run",
+                            lambda exit_status="ok": order.append(f"finish:{exit_status}"))
+
+        def fake_recover(loaded):
+            order.append("recover")
+            return {}  # everything recovered — nothing left in flight
+
+        monkeypatch.setattr(s, "recover_pending_imports", fake_recover)
+        monkeypatch.setattr(s, "collect_wanted_records", lambda: [])
+
+        def fake_sleep(sec, ev):
+            s.shutdown_event.set()  # exit after one cycle
+
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+        s.run_daemon()
+        assert order[:2] == ["start", "recover"]
+        assert "finish:ok" in order  # the recovery-only run is closed, not orphaned
+
     def test_exits_without_looping_when_slskd_never_healthy(self, s, monkeypatch, _daemon_deps):
         monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: False)
         ran = []

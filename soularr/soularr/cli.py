@@ -311,7 +311,12 @@ def main():
                 )
                 # Re-drive any import interrupted by a prior crash/shutdown (Phase
                 # 4.8). Idempotent; on success the album leaves in_flight so it isn't
-                # also resumed as an in-flight download.
+                # also resumed as an in-flight download. Recovery records terminal
+                # outcomes via stats_record_grab, which drops records while no run is
+                # open — so open the run first (start_run is idempotent; the start
+                # below joins this run rather than opening a second one).
+                if soularr.has_pending_imports(in_flight):
+                    soularr.stats_start_run()
                 in_flight = soularr.recover_pending_imports(in_flight)
                 wanted_records = soularr.collect_wanted_records()
                 if len(wanted_records) > 0 or in_flight:
@@ -320,6 +325,8 @@ def main():
                     soularr.report_final_results(failed_count)
                     soularr.stats_finish_run(exit_status="ok")
                 else:
+                    # Close a recovery-only run (no-op when none was opened).
+                    soularr.stats_finish_run(exit_status="ok")
                     logger.info("No releases wanted. Exiting...")
         except Exception:
             # finish_run is a no-op if start_run never ran (e.g. a failure before

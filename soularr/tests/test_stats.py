@@ -127,6 +127,7 @@ class TestCapture:
         s.stats_record_grab(_imported_album(1), "imported")
         s.stats_record_grab(_imported_album(2), "download_failed")
         s.stats_record_grab(_imported_album(3), "deferred")
+        s.stats_record_grab(_imported_album(6), "needs_review")
         s.stats_record_wanted(_wanted(4), "search_failed")
         s.stats_record_wanted(_wanted(5), "no_match")
         s.stats_finish_run()
@@ -136,6 +137,7 @@ class TestCapture:
         assert run["imported_count"] == 1
         assert run["failed_download_count"] == 1
         assert run["deferred_count"] == 1
+        assert run["needs_review_count"] == 1
         assert run["failed_search_count"] == 1
         assert run["no_match_count"] == 1
         # bytes_downloaded only counts imported albums.
@@ -298,7 +300,110 @@ class TestReadApi:
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
         assert ov == {"exists": False, "totals": {}, "runs": [],
-                      "quality": [], "peers": [], "imports": [], "failures": []}
+                      "quality": [], "peers": [], "imports": [], "review": [],
+                      "failures": []}
+
+    def test_needs_review_visibility(self, s):
+        # The beets review queue must be visible everywhere: its own totals
+        # counter and recent-review list (the manual `beet import` to-do queue),
+        # the overview payload, and NOT in the failure rollups — the download
+        # succeeded, only the autotag is pending.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "needs_review")
+        s.stats_finish_run()
+        s.stats_close()
+
+        totals = s.stats_totals(s.stats_db_path)
+        assert totals["needs_review"] == 1
+        assert totals["imported"] == 1
+        assert totals["failed"] == 0
+
+        review = s.stats_recent_review(s.stats_db_path)
+        assert len(review) == 1
+        assert review[0]["artist"] == "Artist"
+        assert review[0]["title"] == "Title"
+        assert review[0]["bytes"] == 300
+        assert review[0]["recorded_at"]
+
+        assert s.stats_recent_failures(s.stats_db_path) == []
+        assert s.stats_recent_imports(s.stats_db_path)[0]["title"] == "Title"
+
+        ov = s.stats_overview(s.stats_db_path)
+        assert ov["totals"]["needs_review"] == 1
+        assert len(ov["review"]) == 1
+        assert ov["failures"] == []
+
+    def test_v1_db_gains_needs_review_column(self, s):
+        # A stats.db created before needs_review_count existed must be migrated
+        # in place on open, and the new outcome recorded/counted normally.
+        conn = s.init_stats_db(s.stats_db_path)
+        conn.execute("ALTER TABLE runs DROP COLUMN needs_review_count")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+        conn.close()
+
+        _recorder(s)  # reopens via create_stats_recorder -> init_stats_db
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "needs_review")
+        s.stats_finish_run()
+        s.stats_close()
+
+        run = s.stats_recent_runs(s.stats_db_path)[0]
+        assert run["needs_review_count"] == 1
+        assert s.stats_totals(s.stats_db_path)["needs_review"] == 1
+
+
+class TestRunLifecycle:
+    def test_start_run_is_idempotent(self, s):
+        # Startup recovery opens the run before the cycle's own start_run; the
+        # second call must join the open run, not create a second row.
+        rec = _recorder(s)
+        s.stats_start_run()
+        first = rec._run_id
+        s.stats_start_run()
+        assert rec._run_id == first
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
+        runs = s.stats_recent_runs(s.stats_db_path)
+        assert len(runs) == 1
+        assert runs[0]["imported_count"] == 1
+
+    def test_orphaned_run_closed_as_aborted_on_next_start(self, s):
+        # A hard-killed process (no finish_run) must not leave a row that reads
+        # as "running" forever with an ever-growing live duration; the next
+        # start_run closes it out as aborted with an unknown (NULL) duration.
+        rec = _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        rec.close()  # simulate hard kill: connection dropped, run never finished
+        s.stats_recorder = None
+
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_finish_run()
+        s.stats_close()
+
+        runs = s.stats_recent_runs(s.stats_db_path)  # newest first
+        assert len(runs) == 2
+        orphan = runs[1]
+        assert orphan["exit_status"] == "aborted"
+        assert orphan["finished_at"] is not None
+        assert orphan["duration_seconds"] is None
+        # The albums it recorded remain attributed to it.
+        assert orphan["imported_count"] == 1  # via the live-albums fallback
+
+    def test_in_progress_run_still_shows_live_duration(self, s):
+        # The NULL-duration guard must not break the genuine in-progress case.
+        _recorder(s)
+        s.stats_start_run()
+        runs = s.stats_recent_runs(s.stats_db_path)
+        assert runs[0]["finished_at"] is None
+        assert runs[0]["duration_seconds"] is not None
+        assert runs[0]["duration_seconds"] >= 0
 
 
 class TestSafety:

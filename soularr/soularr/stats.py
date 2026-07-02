@@ -4,7 +4,8 @@ Optional SQLite statistics capture served to Seekr via /api/stats.
 Records three grains of data per Soularr run:
   - runs:      one summary row per cycle (timings + counts).
   - albums:    one row per album outcome (imported / search_failed / no_match /
-               download_failed / deferred), with quality and peer aggregates.
+               download_failed / deferred / needs_review), with quality and peer
+               aggregates.
   - transfers: one row per file (peer, size, bytes, speed, final state, retries).
 
 Everything here is strictly best-effort. The recorder is created only when
@@ -29,7 +30,7 @@ import soularr
 logger = logging.getLogger("soularr")
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -47,6 +48,7 @@ CREATE TABLE IF NOT EXISTS runs (
     no_match_count       INTEGER,
     failed_download_count INTEGER,
     deferred_count       INTEGER,
+    needs_review_count   INTEGER,
     bytes_downloaded     INTEGER,
     search_seconds       REAL,
     monitor_seconds      REAL,
@@ -97,6 +99,9 @@ _OUTCOME_COLUMNS = {
     "no_match": "no_match_count",
     "download_failed": "failed_download_count",
     "deferred": "deferred_count",
+    # beets backend: downloaded fine but MusicBrainz couldn't confidently match
+    # it, so the album was parked in needs_review_dir for a manual `beet import`.
+    "needs_review": "needs_review_count",
 }
 
 
@@ -114,6 +119,21 @@ class StatsRecorder:
     def start_run(self):
         now = datetime.now().strftime(TS_FORMAT)
         with self._lock:
+            # Idempotent: startup recovery opens the run before the cycle's own
+            # start_run (recovered outcomes must land inside an open run or
+            # record_album drops them); the cycle's later call joins that run
+            # instead of starting a second row.
+            if self._run_id is not None:
+                return
+            # Close out runs a hard-killed process (SIGKILL, power loss) left
+            # unfinished — without this they read as "running" forever, with a
+            # live-computed duration that grows without bound. The true end time
+            # is unknowable, so duration_seconds stays NULL.
+            self._conn.execute(
+                "UPDATE runs SET finished_at = ?, exit_status = 'aborted' "
+                "WHERE finished_at IS NULL",
+                (now,),
+            )
             cur = self._conn.execute("INSERT INTO runs (started_at) VALUES (?)", (now,))
             self._run_id = cur.lastrowid
             self._run_fields = {}
@@ -249,6 +269,12 @@ def init_stats_db(path):
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(_SCHEMA)
+    # v1 -> v2: CREATE TABLE IF NOT EXISTS doesn't touch a pre-existing runs
+    # table, so add columns introduced after v1 in place. Column-presence is the
+    # real check (idempotent, works even if user_version was never advanced).
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    if "needs_review_count" not in existing:
+        conn.execute("ALTER TABLE runs ADD COLUMN needs_review_count INTEGER")
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
     return conn
@@ -402,8 +428,13 @@ def stats_recent_runs(db, limit=50):
     return _read_rows(
         db,
         "SELECT r.id, r.started_at, r.finished_at, "
+        # Live-elapsed fallback ONLY for genuinely in-progress rows: an aborted
+        # run (closed by the next start_run) keeps duration NULL, it must not
+        # read as a figure that grows with every refresh.
         "COALESCE(r.duration_seconds, "
+        "    CASE WHEN r.finished_at IS NULL THEN "
         "    CAST((julianday('now', 'localtime') - julianday(r.started_at)) * 86400 AS INTEGER)"
+        "    END"
         ") AS duration_seconds, "
         "r.wanted_count, r.filtered_count, r.in_flight_count, "
         "COALESCE(r.searched_count, "
@@ -425,6 +456,9 @@ def stats_recent_runs(db, limit=50):
         "COALESCE(r.deferred_count, "
         "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'deferred')"
         ") AS deferred_count, "
+        "COALESCE(r.needs_review_count, "
+        "    (SELECT COUNT(*) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'needs_review')"
+        ") AS needs_review_count, "
         "COALESCE(r.bytes_downloaded, "
         "    (SELECT COALESCE(SUM(a.bytes), 0) FROM albums a WHERE a.run_id = r.id AND a.outcome = 'imported')"
         ") AS bytes_downloaded, "
@@ -451,6 +485,10 @@ def stats_totals(db):
         "(SELECT COUNT(DISTINCT album_id) FROM albums "
         " WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
         " AND album_id IS NOT NULL) AS failed, "
+        # needs_review albums leave the wanted list on parking (like imported),
+        # so they can't recur across runs and a plain COUNT(*) is accurate. Not
+        # counted as "failed": the download succeeded, only the autotag is pending.
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'needs_review') AS needs_review, "
         "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported') AS bytes_downloaded",
     )
     return rows[0] if rows else {}
@@ -493,6 +531,18 @@ def stats_recent_imports(db, limit=25):
     )
 
 
+def stats_recent_review(db, limit=25):
+    """Albums parked in needs_review_dir (beets couldn't confidently match them),
+    newest first — the operator's manual `beet import` to-do queue."""
+    return _read_rows(
+        db,
+        "SELECT artist, title, year, filetype, bytes, file_count, recorded_at "
+        "FROM albums WHERE outcome = 'needs_review' "
+        "ORDER BY id DESC LIMIT ?",
+        (limit,),
+    )
+
+
 def stats_recent_failures(db, limit=50):
     return _read_rows(
         db,
@@ -511,7 +561,7 @@ def stats_overview(path, runs_limit=25, peers_limit=15, imports_limit=25, failur
     missing/unopenable DB by reporting exists=False with empty sections.
     """
     empty = {"exists": False, "totals": {}, "runs": [],
-             "quality": [], "peers": [], "imports": [], "failures": []}
+             "quality": [], "peers": [], "imports": [], "review": [], "failures": []}
     if not path or not os.path.exists(path):
         return empty
     try:
@@ -528,6 +578,7 @@ def stats_overview(path, runs_limit=25, peers_limit=15, imports_limit=25, failur
             "quality": stats_quality_breakdown(conn),
             "peers": stats_top_peers(conn, limit=peers_limit),
             "imports": stats_recent_imports(conn, limit=imports_limit),
+            "review": stats_recent_review(conn, limit=imports_limit),
             "failures": stats_recent_failures(conn, limit=failures_limit),
         }
     finally:
