@@ -67,6 +67,45 @@ class ClassifyIdTest(unittest.TestCase):
         self.assertEqual(cli._classify_id(""), "unknown")
 
 
+class ScanCacheRoundTripTest(unittest.TestCase):
+    """The import-collection scan cache must round-trip every AlbumMeta field
+    the importer's decisions depend on. is_compilation regressed once: it was
+    read from tags on a fresh scan but never persisted, so cached runs lost
+    the TCMP skip and force-fit compilations under a single contributor."""
+
+    def test_round_trip_preserves_is_compilation(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                music_root = Path(tmp) / "music"
+                collection = {
+                    "Various Composers": {
+                        "Movie Themes": cli.AlbumMeta(
+                            title="Movie Themes", year=1999,
+                            path=str(music_root / "Various Composers"
+                                     / "Movie Themes (1999)"),
+                            genres=["Soundtrack"],
+                            is_compilation=True,
+                        ),
+                        "Solo Album": cli.AlbumMeta(
+                            title="Solo Album", year=2001,
+                            path=str(music_root / "Various Composers"
+                                     / "Solo Album (2001)"),
+                        ),
+                    },
+                }
+                cli._save_scan_cache(music_root, collection)
+                loaded = cli._load_scan_cache(music_root)
+
+        self.assertIsNotNone(loaded)
+        albums = loaded["Various Composers"]
+        self.assertTrue(albums["Movie Themes"].is_compilation)
+        self.assertFalse(albums["Solo Album"].is_compilation)
+        self.assertEqual(albums["Movie Themes"].genres, ["Soundtrack"])
+        self.assertEqual(albums["Solo Album"].year, 2001)
+
+
 class SplitMultiValueTest(unittest.TestCase):
     def test_semicolon_preferred(self):
         self.assertEqual(

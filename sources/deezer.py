@@ -27,6 +27,21 @@ _TYPE_MAP = {
     "compile": "Compilation",
 }
 
+
+class DeezerError(RuntimeError):
+    """Raised when a Deezer call that should have data fails. Mirrors
+    DiscogsError / MusicBrainzError: lets sync_artist tell 'request failed'
+    apart from 'artist legitimately has no albums' — the latter is a 200 OK
+    with an empty list and must NOT raise. sync.py catches this and refuses
+    to stamp synced_at, so the artist is retried rather than recorded as
+    fully synced with a truncated (or empty) discography."""
+
+
+# Deezer signals API errors with HTTP 200 + {"error": {...}}. This code means
+# "no such item" (DataException) — for an album listing that's an empty
+# discography, not a transport fault, so it must not raise.
+_DEEZER_DATA_NOT_FOUND = 800
+
 # Per-IP floor: Deezer documents ~50 req/5sec = 10 req/sec PER IP. Probe
 # results suggest the real ceiling is higher but we stay close to docs to
 # avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
@@ -196,14 +211,34 @@ class DeezerClient(BaseClient):
         self,
         deezer_artist_id: int,
     ) -> Iterator[tuple[RemoteAlbum, int]]:
-        """Yield (album, deezer_album_id) pairs."""
+        """Yield (album, deezer_album_id) pairs.
+
+        Raises DeezerError on HTTP/transport failure (including a failure
+        partway through pagination) and on Deezer's 200-OK error envelope
+        (e.g. quota exceeded), so a dropped request can't silently truncate
+        the discography and let sync_artist stamp synced_at. A "no data"
+        envelope (code 800 — unknown artist) and a legitimate 200-OK with no
+        albums both yield nothing without raising. (Mirrors
+        Discogs/MusicBrainz.list_albums.)
+        """
         url = f"/artist/{deezer_artist_id}/albums"
         params: dict = {"limit": 100}
 
         while url:
             data = self.get(url, params=params)
-            if not data:
-                return
+            if data is None:
+                raise DeezerError(
+                    f"Deezer /artist/{deezer_artist_id}/albums request "
+                    f"failed at {url}"
+                )
+            err = data.get("error")
+            if isinstance(err, dict):
+                if err.get("code") == _DEEZER_DATA_NOT_FOUND:
+                    return
+                raise DeezerError(
+                    f"Deezer /artist/{deezer_artist_id}/albums returned an "
+                    f"error: {err.get('message') or err}"
+                )
 
             for item in data.get("data") or []:
                 rtype = _TYPE_MAP.get(

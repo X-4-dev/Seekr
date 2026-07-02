@@ -318,6 +318,7 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/wanted"),
             ("GET", "/ui/wanted.txt"),
             ("POST", "/ui/wanted/remove"),
+            ("POST", "/ui/wanted/reorder"),
             ("GET", "/ui/imports"),
             ("GET", "/ui/partials/import-activity"),
             # plus everything a downloader can do

@@ -260,6 +260,7 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/wanted"),                   # Wanted page
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export
     _compile("POST", r"/ui/wanted/remove"),           # Remove from wanted list
+    _compile("POST", r"/ui/wanted/reorder"),          # Drag-reorder the queue
     _compile("GET", r"/ui/imports"),                  # Import activity page
     _compile("GET", r"/ui/partials/import-activity"), # Import activity: poll
 ]

@@ -22,7 +22,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from sources.deezer import DeezerClient
+from sources.deezer import DeezerClient, DeezerError
 
 
 def _make_client() -> DeezerClient:
@@ -133,9 +133,52 @@ class ListAlbumsTest(unittest.TestCase):
             out = list(client.list_albums_with_catalog(123))
         self.assertEqual([a.title for a, _ in out], ["A", "B"])
 
-    def test_empty_response_stops(self):
+    def test_raises_on_transport_failure(self):
+        """get_json returns None on HTTP/transport failure. The album listing
+        must surface that as an exception so sync_artist refuses to stamp
+        synced_at — a silent empty yield would record a Deezer-anchored artist
+        as fully synced with zero albums (mirrors Discogs/MusicBrainz)."""
         client = _make_client()
         with patch.object(client, "get", return_value=None):
+            with self.assertRaises(DeezerError):
+                list(client.list_albums_with_catalog(123))
+
+    def test_raises_on_failure_partway_through_pagination(self):
+        """A page-2 failure must raise, not silently truncate the
+        discography after page 1's results."""
+        client = _make_client()
+        page1 = {"data": [{"id": 1, "title": "A", "record_type": "album"}],
+                 "next": "https://api.deezer.com/next"}
+        with patch.object(client, "get", side_effect=[page1, None]):
+            with self.assertRaises(DeezerError):
+                list(client.list_albums_with_catalog(123))
+
+    def test_raises_on_error_envelope(self):
+        """Deezer reports quota exhaustion as HTTP 200 + {"error": ...};
+        treating that as an empty discography is the same silent truncation
+        as a transport failure."""
+        client = _make_client()
+        body = {"error": {"type": "Exception",
+                          "message": "Quota limit exceeded", "code": 4}}
+        with patch.object(client, "get", return_value=body):
+            with self.assertRaises(DeezerError):
+                list(client.list_albums_with_catalog(123))
+
+    def test_data_not_found_envelope_yields_nothing(self):
+        """Code 800 (DataException) means the artist id doesn't exist on
+        Deezer — an empty discography, not a fault; it must not raise (a
+        stale deezer_id would otherwise block synced_at forever)."""
+        client = _make_client()
+        body = {"error": {"type": "DataException",
+                          "message": "no data", "code": 800}}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(list(client.list_albums_with_catalog(123)), [])
+
+    def test_empty_200_yields_nothing(self):
+        """A real artist with zero albums is a legitimate 200-OK with an
+        empty list — no exception."""
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": []}):
             self.assertEqual(list(client.list_albums_with_catalog(123)), [])
 
     def test_build_catalog_maps_normalized_title(self):

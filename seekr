@@ -2836,10 +2836,13 @@ def _parse_collection(
 # ---------------------------------------------------------------------------
 
 # Bumped from 1 -> 2 when AlbumMeta gained the album-level tag-ID fields
-# (mb_release_group_ids, tag_album_ids), and 2 -> 3 when it gained `genres`
-# (read from the TCON frame). An older cache is missing the newer fields and
-# is silently rejected by _load_scan_cache, forcing a fresh filesystem scan.
-_SCAN_CACHE_VERSION = 3
+# (mb_release_group_ids, tag_album_ids), 2 -> 3 when it gained `genres`
+# (read from the TCON frame), and 3 -> 4 when it gained `is_compilation`
+# (the TCMP flag — a cache without it would let cached runs force-fit
+# compilation folders under a single contributor, the very bug the flag
+# prevents). An older cache is missing the newer fields and is silently
+# rejected by _load_scan_cache, forcing a fresh filesystem scan.
+_SCAN_CACHE_VERSION = 4
 
 
 def _scan_cache_path(music_root: Path) -> Path:
@@ -2975,6 +2978,7 @@ def _load_scan_cache(
                 ),
                 tag_album_ids=list(meta.get("tag_album_ids") or []),
                 genres=list(meta.get("genres") or []),
+                is_compilation=bool(meta.get("is_compilation")),
             )
     return collection
 
@@ -2998,6 +3002,7 @@ def _save_scan_cache(
                     "mb_release_group_ids": list(meta.mb_release_group_ids),
                     "tag_album_ids": list(meta.tag_album_ids),
                     "genres": list(meta.genres),
+                    "is_compilation": meta.is_compilation,
                 }
                 for title, meta in albums.items()
             }
