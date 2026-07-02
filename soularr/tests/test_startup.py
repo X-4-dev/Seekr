@@ -213,6 +213,15 @@ class TestLoadSettings:
         assert set(s.ignored_users) == {"alice", "bob", "charlie"}
         assert "" not in s.ignored_users
 
+    def test_ignored_users_entries_stripped(self, s, monkeypatch):
+        # "alice, bob" must yield "bob", not " bob" (which would never match a
+        # peer's username, silently disabling the ignore).
+        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        cfg = self._full_config()
+        cfg["Search Settings"]["ignored_users"] = "alice, bob , charlie"
+        s.load_settings(cfg)
+        assert set(s.ignored_users) == {"alice", "bob", "charlie"}
+
     def test_search_workers_clamped_to_one(self, s, monkeypatch):
         monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
         cfg = self._full_config()

@@ -213,7 +213,9 @@ def load_settings(cfg):
     # and overload slskd. Clamped to >= 1. Default 8.
     soularr.max_concurrent_fetches = max(1, cfg.getint("Slskd", "max_concurrent_fetches", fallback=8))
 
-    raw_ignored = cfg.get("Search Settings", "ignored_users", fallback="").split(",")
+    # Strip each entry (like every other comma-separated setting): "alice, bob"
+    # must yield "bob", not " bob", which would never match a peer's username.
+    raw_ignored = [u.strip() for u in cfg.get("Search Settings", "ignored_users", fallback="").split(",")]
     persisted_rejected = soularr.load_rejected_users(soularr.rejected_users_path)
     soularr.ignored_users = [u for u in list(set(raw_ignored + persisted_rejected)) if u]
     if persisted_rejected:

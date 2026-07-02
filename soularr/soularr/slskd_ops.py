@@ -291,13 +291,20 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
     return False, {}, ""
 
 
-def slskd_do_enqueue(username, files, file_dir):
+def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
     After enqueue, any files SLSKD queued from the same directory that weren't in the requested
     list (e.g. .nfo, .jpg queued because SLSKD operates at directory level) are cancelled.
+
+    keep_filenames: extra filenames exempt from that cancellation sweep. A
+    single-file requeue (monitor.handle_failed_file) shares its directory with the
+    album's OTHER tracked transfers — in-progress, queued, or already succeeded —
+    and without this exemption the sweep would cancel-and-remove every one of them,
+    killing the rest of the album on each retry.
     """
+    keep_filenames = keep_filenames or frozenset()
     downloads = []
     try:
         enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
@@ -349,6 +356,10 @@ def slskd_do_enqueue(username, files, file_dir):
                 "username": username,
                 "size": slskd_file["size"],
             })
+        elif slskd_file["filename"] in keep_filenames:
+            # A transfer the caller already tracks (another file of the same
+            # album) — leave it alone.
+            continue
         else:
             # SLSKD queued this file but we didn't request it — cancel it.
             # remove=True so it's also dropped from slskd's Downloads page: we

@@ -257,7 +257,13 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 size = file["size"]
                 data_dict = [{"filename": file["filename"], "size": size}]
                 logger.info(f"Requeueing file (attempt {attempt}/{max_retries}): {file['filename']}")
-                requeue = soularr.slskd_do_enqueue(file["username"], data_dict, file["file_dir"])
+                # keep_filenames: the album's other tracked transfers live in the
+                # same slskd directory, and slskd_do_enqueue's unrequested-file
+                # sweep would otherwise cancel-and-remove them all on every retry.
+                requeue = soularr.slskd_do_enqueue(
+                    file["username"], data_dict, file["file_dir"],
+                    keep_filenames={f["filename"] for f in grab_list[album_id]["files"]},
+                )
                 if requeue is not None:
                     download_file["id"] = requeue[0]["id"]
                     _ = soularr.slskd_download_status(grab_list[album_id]["files"])
@@ -427,10 +433,12 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     with soularr.grab_list_lock:
         album_ids = list(grab_list.keys())
     for album_id in album_ids:
-        # An admitted album never disappears mid-cycle except by this thread (or, in
-        # 4.8, its import thread on completion), so guard defensively so a concurrent
-        # remover can't trip an access.
-        if album_id not in grab_list:
+        # An "importing" entry may be popped by its import thread at any moment, so
+        # a `in grab_list` check followed by a subscript could still KeyError in the
+        # gap; take one .get() snapshot instead. Past the importing check below the
+        # entry is owned by this thread and can't vanish.
+        entry = grab_list.get(album_id)
+        if entry is None:
             continue
         # Phase 4.8: an album whose import is in flight (marked "importing") is owned
         # by its import thread (which removes it on completion) or by startup
@@ -438,7 +446,7 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # non-empty (so the windowed driver waits for the import) but is excluded from
         # any_downloading and state_by_id so it neither hangs the loop nor counts as
         # transferring.
-        if grab_list[album_id].get("import_state") == "importing":
+        if entry.get("import_state") == "importing":
             continue
         if not soularr.slskd_download_status(grab_list[album_id]["files"]):
             # Couldn't read every file's status. Either the transfers vanished from
@@ -630,6 +638,12 @@ def monitor_downloads(grab_list, failed_grab):
             any_downloading, read_failed_ids, _state = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
+            # Refresh the status heartbeat each poll (a no-op outside daemon mode).
+            # A daemon running the batch path can sit in this loop for hours; the
+            # windowed driver publishes per-poll, and without this the heartbeat
+            # would go stale here and a staleness healthcheck would flag a live
+            # daemon as hung.
+            soularr.update_status(admitted=len(grab_list))
             # Exit once no album is actively downloading, OR a shutdown was
             # requested. not_started/still-queued albums that survived are persisted
             # to grab_list.json and resumed on the next run.
@@ -685,9 +699,11 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
     with soularr.grab_list_lock:
         album_ids = list(grab_list.keys())
     for album_id in album_ids:
-        if album_id not in grab_list:
+        # One .get() snapshot: an import thread can pop an "importing" entry between
+        # a membership check and a subscript, so never do them separately.
+        entry = grab_list.get(album_id)
+        if entry is None:
             continue
-        entry = grab_list[album_id]
         if state_by_id.get(album_id) != "not_started":
             # Started, stalled, completed, or unreadable this cycle — reset so the
             # grace only ever counts *consecutive* not_started cycles.
@@ -734,6 +750,10 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             no_match_ids.add(album_id)
             failed_grab.append(album)
             del grab_list[album_id]
+            # Record the miss like every other no_match (search/match misses pair
+            # stats_record_wanted with account_failed_album); without this the
+            # album would hit the denylist but never appear in the stats at all.
+            soularr.stats_record_wanted(album, "no_match")
             soularr.account_failed_album(album)
             logger.info(
                 f"Admitted album {album_id} never started and exhausted "

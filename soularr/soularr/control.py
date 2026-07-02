@@ -21,10 +21,18 @@ after the nonce is consumed.
 import os
 import json
 import logging
+import threading
+import itertools
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Uniquifies concurrent control writes from the SAME process: the API server
+# handles requests on a thread pool, so two simultaneous control POSTs would
+# otherwise share one `{path}.{pid}.tmp` and truncate each other mid-write.
+# Mirrors persistence._atomic_write's tmp-naming scheme.
+_tmp_seq = itertools.count()
 
 # The only commands the daemon acts on. Anything else is consumed (its nonce is
 # recorded so it isn't re-evaluated) but otherwise ignored.
@@ -47,7 +55,7 @@ def write_control(path, command, nonce=None):
         "command": command,
         "nonce": nonce if nonce is not None else soularr.time.time_ns(),
     }
-    tmp_path = f"{path}.{os.getpid()}.tmp"
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
     try:
         with open(tmp_path, "w") as f:
             json.dump(payload, f)

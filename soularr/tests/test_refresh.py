@@ -111,8 +111,10 @@ class TestRefreshBacklogOnce:
         # filter_list mocked to identity (denylist/blacklist applied for real
         # elsewhere) so we exercise the dedup-against-everything logic.
         monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
-        # wanted = ids 1..6
-        monkeypatch.setattr(s, "collect_wanted_records", lambda: [_album(i) for i in range(1, 7)])
+        # wanted = ids 1..6 (the refresher fetches via get_records so a Seekr
+        # failure raises instead of masquerading as an empty wanted list)
+        monkeypatch.setattr(s, "get_records",
+                            lambda raise_on_error=False: [_album(i) for i in range(1, 7)])
         backlog = s.Backlog([_album(1), _album(2)])   # pending
         grab_list = {3: {"x": 1}}                      # admitted / in flight
         no_match_ids = {4}                             # accounted: given up
@@ -124,13 +126,30 @@ class TestRefreshBacklogOnce:
     def test_removes_unwanted_pending_but_leaves_admitted(self, s, monkeypatch):
         monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
         # id 2 dropped from wanted; admitted id 9 also no longer wanted.
-        monkeypatch.setattr(s, "collect_wanted_records", lambda: [_album(1), _album(3)])
+        monkeypatch.setattr(s, "get_records",
+                            lambda raise_on_error=False: [_album(1), _album(3)])
         backlog = s.Backlog([_album(1), _album(2), _album(3)])
         grab_list = {9: {"x": 1}}   # admitted album, no longer wanted
         added, removed = s._refresh_backlog_once(backlog, grab_list, set(), [])
         assert added == 0 and removed == 1
         assert backlog.snapshot_ids() == {1, 3}   # un-wanted pending id 2 dropped
         assert 9 in grab_list                     # admitted album left untouched
+
+    def test_fetch_failure_leaves_backlog_intact(self, s, monkeypatch):
+        # Regression: a Seekr blip used to come back as an EMPTY wanted list, which
+        # retain_ids read as "nothing wanted" and evicted the entire pending
+        # backlog. The refresher's fetch must raise instead (caught+retried by
+        # _backlog_refresher), leaving the backlog untouched.
+        import pytest
+
+        def boom(raise_on_error=False):
+            assert raise_on_error is True
+            raise RuntimeError("Seekr unreachable")
+        monkeypatch.setattr(s, "get_records", boom)
+        backlog = s.Backlog([_album(1), _album(2)])
+        with pytest.raises(RuntimeError):
+            s._refresh_backlog_once(backlog, {}, set(), [])
+        assert backlog.snapshot_ids() == {1, 2}   # nothing evicted
 
 
 # --------------------------------------------------------------------------- #

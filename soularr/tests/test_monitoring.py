@@ -252,7 +252,8 @@ class TestMonitorDownloads:
                             lambda data, failed: imported.append(data["album_id"]))
         requeues = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: requeues.append(1) or [{"id": "newid"}])
+                            lambda username, files, file_dir, keep_filenames=None:
+                            requeues.append(1) or [{"id": "newid"}])
         # File a succeeded; file b cancelled and stays cancelled after every
         # requeue -> retried to the limit, then the album is given up on.
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
@@ -386,7 +387,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         requeues = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir:
+                            lambda username, files, file_dir, keep_filenames=None:
                             requeues.append(1) or [{"id": "newid"}])
         # Two files: a succeeded, b errored (and stays errored after requeue) ->
         # b is retried up to the 5-attempt limit, then the album is given up on.
@@ -426,7 +427,8 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         requeue_calls = []
         monkeypatch.setattr(s, "slskd_do_enqueue",
-                            lambda username, files, file_dir: requeue_calls.append(1) or None)
+                            lambda username, files, file_dir, keep_filenames=None:
+                            requeue_calls.append(1) or None)
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
             "a": ("Completed, Succeeded", 10, 0),
             "b": ("Completed, TimedOut", 5, 0),
@@ -446,6 +448,42 @@ class TestMonitorDownloads:
         assert 1 not in grab_list
         assert len(failed) == 1
         assert len(requeue_calls) == s.max_file_retries
+
+    def test_requeue_protects_sibling_transfers(self, s, mock_slskd, monkeypatch):
+        # Regression: the requeue must pass the album's tracked filenames as
+        # keep_filenames so slskd_do_enqueue's unrequested-file sweep can't
+        # cancel-and-remove the album's other transfers (they share a directory).
+        clock = {"t": 1000.0}
+
+        def fake_time():
+            clock["t"] += 100
+            return clock["t"]
+
+        monkeypatch.setattr(s.time, "time", fake_time)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        seen_keeps = []
+
+        def fake_enqueue(username, files, file_dir, keep_filenames=None):
+            seen_keeps.append(set(keep_filenames or ()))
+            return [{"id": "newid"}]
+        monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, Errored", 5, 0),
+            "newid": ("Completed, Errored", 5, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d", "size": 10,
+                 "status": {"state": "Completed, Errored", "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+        s.monitor_downloads(grab_list, [])
+        assert seen_keeps and all(k == {"fa", "fb"} for k in seen_keeps)
 
     def _reject_grab_list(self):
         return {1: {

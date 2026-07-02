@@ -557,6 +557,31 @@ class TestSlskdDoEnqueue:
         assert len(result) == 1
         mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="unwanted", remove=True)
 
+    def test_keep_filenames_exempt_from_cancel_sweep(self, s, mock_slskd):
+        # Regression: a single-file requeue shares its directory with the album's
+        # OTHER tracked transfers; without keep_filenames the unrequested-file
+        # sweep cancelled-and-removed every sibling on each retry, killing the
+        # rest of the album.
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = {
+            "directories": [{
+                "directory": "dir",
+                "files": [
+                    {"filename": "dir\\track1.flac", "id": "t1", "size": 100},   # requeued
+                    {"filename": "dir\\track2.flac", "id": "t2", "size": 100},   # sibling, in flight
+                    {"filename": "dir\\cover.jpg", "id": "junk", "size": 5},     # genuinely unrequested
+                ],
+            }]
+        }
+        files = [{"filename": "dir\\track1.flac", "size": 100}]
+        result = s.slskd_do_enqueue(
+            "u", files, "dir",
+            keep_filenames={"dir\\track1.flac", "dir\\track2.flac"},
+        )
+        assert [f["id"] for f in result] == ["t1"]
+        # Only the junk file is cancelled — never the tracked sibling.
+        mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="junk", remove=True)
+
     def test_timeout_when_files_never_appear(self, s, mock_slskd, monkeypatch):
         mock_slskd.transfers.enqueue.return_value = True
         mock_slskd.transfers.get_downloads.return_value = {"directories": []}

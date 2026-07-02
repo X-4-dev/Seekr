@@ -37,11 +37,17 @@ def delete_from_wanted(album_id):
         return False
 
 
-def get_records() -> list:
+def get_records(raise_on_error=False) -> list:
     """
     Fetches the full wanted list from Seekr. The endpoint returns the
     entire list in a single JSON response with no pagination; if max_albums_per_run
     is configured we truncate the result locally.
+
+    raise_on_error: by default a fetch failure returns [] so a Seekr blip never
+    crashes a run — but that makes an outage indistinguishable from a genuinely
+    empty wanted list. The continuous-mode backlog refresher needs the distinction
+    (an "empty" list evicts its entire pending backlog), so it passes True to have
+    failures propagate instead.
     """
     url = soularr.seekr_host_url.rstrip("/") + "/wanted"
     try:
@@ -50,12 +56,18 @@ def get_records() -> list:
         records = response.json()
     except requests.exceptions.RequestException as ex:
         logger.error(f"Failed to fetch wanted records from Seekr at {url}: {ex}")
+        if raise_on_error:
+            raise
         return []
     except ValueError as ex:
         logger.error(f"Seekr returned invalid JSON from {url}: {ex}")
+        if raise_on_error:
+            raise
         return []
     if not isinstance(records, list):
         logger.error(f"Seekr returned unexpected payload type {type(records).__name__}; expected list")
+        if raise_on_error:
+            raise ValueError(f"Seekr returned unexpected payload type {type(records).__name__}")
         return []
     logger.info(f"Fetched {len(records)} wanted record(s) from Seekr")
     if soularr.max_albums_per_run > 0 and len(records) > soularr.max_albums_per_run:

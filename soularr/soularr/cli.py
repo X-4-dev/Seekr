@@ -340,7 +340,15 @@ def main():
     finally:
         soularr.stats_close()
         if folder_cache_loaded:
-            soularr.save_folder_cache(soularr.folder_cache_path, soularr.folder_cache, max_folders=soularr.folder_cache_max_folders)
+            # Snapshot under the lock (mirroring _maintain_folder_cache): the
+            # backlog refresher is joined with a bounded timeout, so it can still be
+            # pruning/reassigning folder_cache while this save iterates it — a live
+            # iteration would raise mid-dump and lose the shutdown save entirely.
+            with soularr.folder_cache_lock:
+                cache_snapshot = {
+                    user: dict(folders) for user, folders in soularr.folder_cache.items()
+                }
+            soularr.save_folder_cache(soularr.folder_cache_path, cache_snapshot, max_folders=soularr.folder_cache_max_folders)
         # Release only a lock this process actually acquired (release_lock_file
         # is itself a no-op when we don't hold it), so a --no-lock-file run never
         # disturbs a concurrently running instance's lock.

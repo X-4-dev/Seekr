@@ -183,7 +183,12 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     failure ids (failed_grab) so the refresher doesn't immediately re-queue an
     album the pipeline just failed/abandoned this run.
     """
-    wanted = soularr.collect_wanted_records()
+    # raise_on_error: get_records' default failure mode (return []) is
+    # indistinguishable from a genuinely empty wanted list, and an "empty" list
+    # makes retain_ids evict the ENTIRE pending backlog — so a transient Seekr blip
+    # would dump every queued album. Raising instead lands in _backlog_refresher's
+    # catch, which leaves the backlog untouched and retries next interval.
+    wanted = soularr.get_records(raise_on_error=True)
     wanted_ids = {album["id"] for album in wanted}
     # Phase 4.4: grab_list now has a real lock, so snapshot its keys under it instead
     # of the _safe_set retry stopgap. no_match_ids / failed_grab still have no lock
