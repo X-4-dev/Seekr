@@ -202,7 +202,7 @@ class TestRecoverPendingImports:
     def test_redrives_importing_and_drops_on_success(self, s, monkeypatch):
         called = []
         monkeypatch.setattr(s, "process_completed_album",
-                            lambda entry, failed: called.append(entry["album_id"]))
+                            lambda entry, failed, recovering=False: called.append(entry["album_id"]))
         loaded = {
             1: {"import_state": "importing", "title": "T", "artist": "A", "files": []},
             2: {"title": "other", "files": []},   # a normal in-flight download
@@ -213,7 +213,7 @@ class TestRecoverPendingImports:
         assert 2 in result              # untouched in-flight download stays
 
     def test_keeps_entry_when_recovery_crashes(self, s, monkeypatch):
-        def boom(entry, failed):
+        def boom(entry, failed, recovering=False):
             raise RuntimeError("disk full")
         monkeypatch.setattr(s, "process_completed_album", boom)
         loaded = {1: {"import_state": "importing", "files": []}}
@@ -507,3 +507,86 @@ class TestProcessCompletedAlbumBeets:
         s.process_completed_album(_album_data(files), [])
         assert called == []  # beets never invoked when use_beets is off
         assert (tmp_path / "Artist - Album (2020)" / "song.flac").exists()
+
+
+# --------------------------------------------------------------------------- #
+# process_completed_album — beets recovery (recovering=True)
+# --------------------------------------------------------------------------- #
+class TestBeetsRecovery:
+    def _setup(self, s, tmp_path, monkeypatch):
+        """Enable beets with processed/review dirs under tmp_path; stub the
+        wanted-delete and stats recorder. Returns (deleted, recorded)."""
+        s.slskd_download_dir = str(tmp_path)
+        s.use_beets = True
+        s.processed_dir = str(tmp_path / "processed")
+        s.needs_review_dir = str(tmp_path / "review")
+        deleted, recorded = [], []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "stats_record_grab", lambda ad, outcome: recorded.append(outcome))
+        return deleted, recorded
+
+    def test_fully_consumed_album_accounts_imported(self, s, tmp_path, monkeypatch):
+        # Crash window: the prior run's beets import moved every track into the
+        # library, but the album was still journaled "importing". On recovery both
+        # source and staging are gone — the album must be accounted imported (via
+        # beets_import_album's no-audio idempotent path), NOT rolled back as
+        # download_failed and re-downloaded from the wanted list.
+        deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        failed = []
+        s.process_completed_album(_album_data(files), failed, recovering=True)
+        assert recorded == ["imported"]
+        assert deleted == [1]
+        assert failed == []
+        # the recreated (empty) staging folder is cleaned up again
+        assert not (tmp_path / "Artist - Album (2020)").exists()
+
+    def test_partially_consumed_album_retries_remainder(self, s, tmp_path, monkeypatch):
+        # beet was killed mid-move: track 1 reached the library, track 2 is still
+        # staged. Recovery must not roll back — the consumed file is skipped, beets
+        # re-runs on the remainder, and a weak match parks it for review.
+        deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        staging = tmp_path / "Artist - Album (2020)"
+        staging.mkdir()
+        (staging / "02 track.flac").write_text("data")
+        files = [
+            {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
+            {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
+        ]
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        s.process_completed_album(_album_data(files), [], recovering=True)
+        assert files[0].get("beets_consumed") is True
+        assert recorded == ["needs_review"]
+        assert deleted == [1]
+        parked = tmp_path / "review" / "Artist - Album (2020)"
+        assert (parked / "02 track.flac").exists()
+
+    def test_fresh_import_missing_file_still_rolls_back(self, s, tmp_path, monkeypatch):
+        # NOT recovering: a vanished source file on a normal run stays an anomaly —
+        # rolled back and failed for re-search, even with beets enabled.
+        deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        failed = []
+        s.process_completed_album(_album_data(files), failed)
+        assert recorded == ["download_failed"]
+        assert deleted == []
+        assert len(failed) == 1
+
+    def test_has_pending_imports(self, s):
+        assert s.has_pending_imports({"1": {"import_state": "importing"}}) is True
+        assert s.has_pending_imports({"1": {"title": "in-flight download"}}) is False
+        assert s.has_pending_imports({"1": "not-a-dict"}) is False
+        assert s.has_pending_imports({}) is False
+        assert s.has_pending_imports(None) is False
+
+    def test_recover_pending_imports_passes_recovering_flag(self, s, monkeypatch):
+        seen = []
+
+        def fake_process(album_data, failed_grab, recovering=False):
+            seen.append(recovering)
+
+        monkeypatch.setattr(s, "process_completed_album", fake_process)
+        loaded = {"7": {"import_state": "importing", "title": "T", "artist": "A"}}
+        out = s.recover_pending_imports(loaded)
+        assert seen == [True]
+        assert out == {}

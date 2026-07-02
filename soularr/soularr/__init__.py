@@ -55,8 +55,9 @@ use_beets = None
 # Directory where beets parks albums it can't confidently match (quiet_fallback:
 # skip). Required when use_beets is True.
 needs_review_dir = None
-# Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml and
-# the beets library db). Default /data/beets, seeded from the image by run.sh.
+# Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
+# library db path is set inside it, default /data/musiclibrary.db). Default
+# /data/beets, seeded from the image by run.sh.
 beets_config_dir = None
 slskd_host_url = None
 seekr_host_url = None

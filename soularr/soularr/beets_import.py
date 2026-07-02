@@ -17,10 +17,20 @@ then classifies the outcome by whether audio files remain in the staging folder
 import os
 import shutil
 import logging
+import threading
+from datetime import datetime
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Serialises `beet import` invocations across import threads. The monitor launches
+# one import thread per completed album, but every beets run shares one SQLite
+# library (config.yaml `library:`) and one import log; concurrent `beet` processes
+# race on the database ("database is locked" -> non-zero exit -> the album is left
+# journaled "importing" until the next restart). MusicBrainz throttles to ~1 req/s
+# process-wide anyway, so serialising costs no real throughput.
+_beets_lock = threading.Lock()
 
 # Image-baked beets config (copied in by the Dockerfile). The wrapper seeds it into
 # beets_config_dir on demand so `beet` always runs against a configured dir even
@@ -78,6 +88,62 @@ def _ensure_beets_config(config_dir):
         logger.exception("beets: could not seed config into %s", config_dir)
 
 
+def review_queue_snapshot(review_dir):
+    """
+    List the album folders currently sitting in `review_dir` (needs_review_dir):
+    the LIVE manual-import queue. Unlike the stats-history "review" list, an album
+    an operator has since imported (and thus removed from the folder) drops off.
+
+    Returns {"configured": bool, "albums": [...]}, albums newest-parked first,
+    each carrying the folder name, file/audio counts, total bytes, and the
+    parked-at folder mtime (stats TS format, so UIs can render it like
+    recorded_at). A falsy review_dir reports configured=False; a configured but
+    missing/unreadable dir is an empty queue. Best-effort and read-only — this
+    feeds an API endpoint, so OS errors yield an empty/partial listing, never an
+    exception.
+    """
+    if not review_dir:
+        return {"configured": False, "albums": []}
+    result = {"configured": True, "albums": []}
+    try:
+        entries = os.listdir(review_dir)
+    except OSError:
+        return result
+    albums = []
+    for name in entries:
+        folder = os.path.join(review_dir, name)
+        if not os.path.isdir(folder):
+            continue
+        files = audio = 0
+        total_bytes = 0
+        parked_at = None
+        try:
+            parked_at = datetime.fromtimestamp(
+                os.path.getmtime(folder)).strftime("%Y-%m-%dT%H:%M:%S")
+        except (OSError, OverflowError, ValueError):
+            pass
+        for root, _dirs, names in os.walk(folder):
+            for fname in names:
+                files += 1
+                ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+                if ext in _AUDIO_EXTENSIONS:
+                    audio += 1
+                try:
+                    total_bytes += os.path.getsize(os.path.join(root, fname))
+                except OSError:
+                    pass
+        albums.append({
+            "folder": name,
+            "files": files,
+            "audio_files": audio,
+            "bytes": total_bytes,
+            "parked_at": parked_at,
+        })
+    albums.sort(key=lambda a: a["parked_at"] or "", reverse=True)
+    result["albums"] = albums
+    return result
+
+
 def beets_import_album(staging_folder):
     """
     Run `beet import -q` on `staging_folder` and classify the outcome.
@@ -110,9 +176,10 @@ def beets_import_album(staging_folder):
     env = {**os.environ, "BEETSDIR": config_dir}
     logger.info("beets: importing %s", staging_folder)
     try:
-        result = soularr.subprocess.run(
-            cmd, env=env, capture_output=True, text=True, timeout=BEET_IMPORT_TIMEOUT,
-        )
+        with _beets_lock:
+            result = soularr.subprocess.run(
+                cmd, env=env, capture_output=True, text=True, timeout=BEET_IMPORT_TIMEOUT,
+            )
     except FileNotFoundError as exc:
         # `beet` binary missing (beets not installed in the image). A hard error:
         # every album would fail identically, so surface it loudly via the caller.

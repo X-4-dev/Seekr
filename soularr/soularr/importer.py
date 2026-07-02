@@ -22,7 +22,7 @@ def _failed_entry_from_album_data(album_data):
     }
 
 
-def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab):
+def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab, recovering=False):
     """
     Moves all album files into the staging import folder.
     Returns (rm_dirs, success). On failure, rolls back all moved files and cleans up.
@@ -33,6 +33,14 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     and is re-searched) rather than staging the album truncated. The album was only
     handed here after every file reached "Completed, Succeeded", so a file missing
     now is an anomaly, not the normal case.
+
+    `recovering` marks a startup re-drive of an interrupted import (Phase 4.8). With
+    the beets backend, a prior run may have gotten as far as `beet import` moving
+    files out of staging into the library before the album was unjournaled — so on a
+    recovery pass a file missing from BOTH the source and the staging folder is
+    treated as consumed by that prior import (marked file["beets_consumed"], exempt
+    from the completeness check) instead of failing the album, which would re-download
+    an album that is already (partly or wholly) in the library.
     """
     rm_dirs = []
     moved_files_history = []
@@ -77,6 +85,19 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
             if os.path.isfile(dst_file) and os.path.getsize(dst_file) == file.get("size"):
                 logger.info(f"File already staged (resuming interrupted import): {dst_file}")
                 continue
+            # Beets recovery: the prior run's `beet import` moved this file out of
+            # staging into the library before the album could be unjournaled. Mark it
+            # consumed and carry on, so the beets branch can classify the album (all
+            # files consumed => beets_import_album's idempotent already-imported path;
+            # some staged => beets retries just the remainder). Requires dst to be
+            # truly absent — a partial file at dst still fails below.
+            if recovering and soularr.use_beets and not os.path.exists(dst_file):
+                logger.info(
+                    f"File absent from source and staging during import recovery "
+                    f"(consumed by a prior beets import): {os.path.basename(dst_file)}"
+                )
+                file["beets_consumed"] = True
+                continue
             # Source file is missing even though the album was reported complete and
             # the destination isn't a valid already-staged copy. Staging would produce
             # a truncated album, so roll back and fail it for re-search.
@@ -95,7 +116,7 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
     # an external tool sweeping the folder) or otherwise not landing where expected,
     # so an album is never staged for import with files missing.
     missing = [file["import_path"] for file in album_data["files"]
-               if not os.path.isfile(file["import_path"])]
+               if not file.get("beets_consumed") and not os.path.isfile(file["import_path"])]
     if missing:
         logger.error(
             f"Completeness check failed for {album_data['artist']} - {album_data['title']}: "
@@ -187,7 +208,7 @@ def write_audio_tags(album_data):
             logger.exception(f"Error writing tags for: {file['import_path']}")
 
 
-def process_completed_album(album_data, failed_grab):
+def process_completed_album(album_data, failed_grab, recovering=False):
     release_type = album_data.get("release_type", "Album")
     folder_name = album_data["artist"] + " - " + album_data["title"]
     # Year may be blank when the source record had no releaseDate — skip the
@@ -200,7 +221,8 @@ def process_completed_album(album_data, failed_grab):
     import_folder_fullpath = os.path.join(soularr.slskd_download_dir, import_folder_name)
     album_data["import_folder"] = import_folder_fullpath
     os.makedirs(import_folder_fullpath, exist_ok=True)
-    rm_dirs, move_ok = soularr.move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab)
+    rm_dirs, move_ok = soularr.move_files_to_import_folder(
+        album_data, import_folder_fullpath, failed_grab, recovering=recovering)
     if not move_ok:
         # Downloaded fully but couldn't be staged (missing source file / failed
         # move). It's rolled back into failed_grab and re-searched next run, so
@@ -280,6 +302,16 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     soularr.delete_from_wanted(album_data["album_id"])
 
 
+def has_pending_imports(loaded):
+    """True if any persisted grab_list entry is journaled import_state="importing",
+    i.e. recover_pending_imports has work to do. The cycle drivers use this to open
+    the stats run BEFORE recovery: recovery records terminal outcomes (imported /
+    needs_review / download_failed) via stats_record_grab, which silently drops
+    records while no run is open."""
+    return any(isinstance(entry, dict) and entry.get("import_state") == "importing"
+               for entry in (loaded or {}).values())
+
+
 def recover_pending_imports(loaded):
     """
     Re-drive imports interrupted before they finished (Phase 4.8).
@@ -294,7 +326,9 @@ def recover_pending_imports(loaded):
 
     For each loaded entry marked "importing", re-run process_completed_album, which
     is now idempotent (move_files_to_import_folder treats an already-staged file as
-    moved), so a partially-moved album completes instead of erroring. On normal
+    moved, and — via recovering=True with the beets backend — a file missing from
+    both source and staging as consumed by the prior run's `beet import`), so a
+    partially-moved or partially/fully-imported album completes instead of erroring. On normal
     return — success OR a clean failure (rolled back + accounted) — the entry is
     removed from `loaded` so it isn't also resumed as an in-flight download. Only an
     unexpected crash leaves it marked "importing" for the next start to retry.
@@ -315,7 +349,7 @@ def recover_pending_imports(loaded):
         entry["album_id"] = album_id
         thread_failed = []
         try:
-            soularr.process_completed_album(entry, thread_failed)
+            soularr.process_completed_album(entry, thread_failed, recovering=True)
         except Exception:
             logger.exception(
                 f"Failed to recover interrupted import for album {album_id}; "

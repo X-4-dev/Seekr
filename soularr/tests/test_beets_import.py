@@ -150,6 +150,87 @@ class TestEnsureBeetsConfig:
         assert (cfgdir / "config.yaml").exists()
 
 
+class TestConcurrency:
+    def test_concurrent_imports_are_serialized(self, s, tmp_path, monkeypatch):
+        # One SQLite library + one import log are shared by every beets run, and the
+        # monitor launches one import thread per completed album — two threads must
+        # never have `beet` running at the same time (observed concurrency stays 1).
+        import threading
+
+        f1 = _make_staging(tmp_path, name="A - One (2020)")
+        f2 = _make_staging(tmp_path, name="B - Two (2020)")
+        state = {"active": 0, "max": 0}
+        guard = threading.Lock()
+
+        def run(cmd, **kwargs):
+            with guard:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            # Real wait (time.sleep is no-opped by conftest) to hold the "beet is
+            # running" window open long enough for the other thread to overlap if
+            # nothing serialises them.
+            threading.Event().wait(0.05)
+            for root, _dirs, names in os.walk(cmd[-1]):
+                for n in names:
+                    if n.endswith(".flac"):
+                        os.remove(os.path.join(root, n))
+            with guard:
+                state["active"] -= 1
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(s.subprocess, "run", run)
+        results = []
+        threads = [
+            threading.Thread(target=lambda f=f: results.append(s.beets_import_album(str(f))))
+            for f in (f1, f2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert sorted(results) == ["imported", "imported"]
+        assert state["max"] == 1
+
+
+class TestReviewQueueSnapshot:
+    def test_unconfigured(self, s):
+        assert s.review_queue_snapshot(None) == {"configured": False, "albums": []}
+        assert s.review_queue_snapshot("") == {"configured": False, "albums": []}
+
+    def test_missing_dir_is_empty_queue(self, s, tmp_path):
+        snap = s.review_queue_snapshot(str(tmp_path / "gone"))
+        assert snap == {"configured": True, "albums": []}
+
+    def test_lists_folders_with_counts_newest_first(self, s, tmp_path):
+        import time
+
+        old = tmp_path / "Old - Album (1999)"
+        old.mkdir()
+        (old / "01.flac").write_text("aaaa")   # audio, 4 bytes
+        (old / "cover.jpg").write_text("bb")   # non-audio, 2 bytes
+        new = tmp_path / "New - Album (2024)"
+        new.mkdir()
+        (new / "Disk 1").mkdir()
+        (new / "Disk 1" / "01.mp3").write_text("cccccc")  # nested audio, 6 bytes
+        (tmp_path / "stray.txt").write_text("x")  # top-level file: not an album
+        past = time.time() - 3600
+        os.utime(old, (past, past))
+
+        snap = s.review_queue_snapshot(str(tmp_path))
+        assert snap["configured"] is True
+        assert [a["folder"] for a in snap["albums"]] == \
+            ["New - Album (2024)", "Old - Album (1999)"]
+        newer, older = snap["albums"]
+        assert newer["files"] == 1
+        assert newer["audio_files"] == 1
+        assert newer["bytes"] == 6
+        assert older["files"] == 2
+        assert older["audio_files"] == 1
+        assert older["bytes"] == 6
+        # parked_at uses the stats TS format so UIs render it like recorded_at.
+        assert older["parked_at"] and "T" in older["parked_at"]
+
+
 class TestAudioDetection:
     def test_detects_nested_audio(self, s, tmp_path):
         (tmp_path / "Disk 1").mkdir()
