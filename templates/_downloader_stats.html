@@ -39,6 +39,16 @@
       <li class="result"><span class="rname">Runs</span><strong>{{ t.runs }}</strong></li>
       <li class="result"><span class="rname">Imported</span><strong>{{ t.imported }}</strong></li>
       <li class="result"><span class="rname">Failed albums</span><strong>{{ t.failed }}</strong></li>
+      {# Beets review queue. Prefer the LIVE count (actual needs_review_dir
+         contents — clears as albums are manually imported) over the lifetime
+         needs_review outcome total; older Soularr payloads have neither or only
+         the latter. Only shown when non-empty. #}
+      {% set review_count = stats.review_dir.albums|length
+         if (stats.review_dir is defined and stats.review_dir.configured)
+         else t.needs_review %}
+      {% if review_count %}
+      <li class="result"><span class="rname">Needs review</span><strong>{{ review_count }}</strong></li>
+      {% endif %}
       <li class="result"><span class="rname">Downloaded</span><strong>{{ human_bytes(t.bytes_downloaded) }}</strong></li>
     </ul>
   </section>
@@ -56,6 +66,7 @@
           <th>Wanted</th>
           <th>Searched</th>
           <th>Imported</th>
+          <th>Review</th>
           <th>Failed</th>
           <th>Data</th>
           <th>Status</th>
@@ -74,6 +85,8 @@
           <td>{{ r.wanted_count if r.wanted_count is not none else '—' }}</td>
           <td>{{ r.searched_count if r.searched_count is not none else '—' }}</td>
           <td><strong>{{ r.imported_count if r.imported_count is not none else '—' }}</strong></td>
+          {# needs_review_count is Undefined on payloads from older Soularr — render 0. #}
+          <td>{{ r.needs_review_count or 0 }}</td>
           <td>
             {% if total_fail %}<span class="danger">{{ total_fail }}</span>
             {% else %}0{% endif %}

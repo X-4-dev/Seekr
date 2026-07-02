@@ -2294,6 +2294,71 @@ class UsersGroupAccessTest(_RouteFixture):
         self.assertIn("Recent failures", r.text)
         self.assertIn("Animals", r.text)
         self.assertIn("Foxtrot", r.text)
+        # Payload has no "review" key (older Soularr) — section stays hidden.
+        self.assertNotIn("Needs review", r.text)
+
+    def test_import_activity_shows_beets_review_queue(self):
+        # Albums beets parked for a manual `beet import` render as their own
+        # "Needs review" section between imports and failures.
+        stats = {
+            "configured": True, "reachable": True, "ok": True, "exists": True,
+            "imports": [],
+            "review": [{"artist": "Aphex Twin", "title": "Drukqs",
+                        "year": "2001", "filetype": "flac", "bytes": 2048,
+                        "file_count": 30,
+                        "recorded_at": "2026-07-01T09:00:00"}],
+            "failures": [],
+        }
+        with patch.object(web.downloader, "stats", return_value=stats):
+            r = self.client.get("/ui/partials/import-activity")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Needs review", r.text)
+        self.assertIn("Drukqs", r.text)
+        self.assertIn("beet import", r.text)
+        # A populated review queue is activity — the empty-state text must not show.
+        self.assertNotIn("No imports or failures recorded yet", r.text)
+
+    def test_import_activity_prefers_live_review_queue(self):
+        # When the payload carries the live review_dir listing (actual
+        # needs_review_dir contents), it is authoritative: the folders render
+        # and the stats-history review list — which still contains albums the
+        # operator has since imported — does not.
+        stats = {
+            "configured": True, "reachable": True, "ok": True, "exists": True,
+            "imports": [], "failures": [],
+            "review": [{"artist": "Old History", "title": "Gone Already",
+                        "year": "1999", "filetype": "flac", "bytes": 1,
+                        "recorded_at": "2026-06-01T00:00:00"}],
+            "review_dir": {"configured": True, "albums": [
+                {"folder": "Aphex Twin - Drukqs (2001)", "files": 30,
+                 "audio_files": 30, "bytes": 2048,
+                 "parked_at": "2026-07-01T09:00:00"},
+            ]},
+        }
+        with patch.object(web.downloader, "stats", return_value=stats):
+            r = self.client.get("/ui/partials/import-activity")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Needs review", r.text)
+        self.assertIn("Aphex Twin - Drukqs (2001)", r.text)
+        self.assertNotIn("Gone Already", r.text)
+
+    def test_import_activity_live_queue_empty_clears_section(self):
+        # Live queue configured and empty = everything has been manually
+        # imported: no review section at all, even though history has entries.
+        stats = {
+            "configured": True, "reachable": True, "ok": True, "exists": True,
+            "imports": [], "failures": [],
+            "review": [{"artist": "Old History", "title": "Gone Already",
+                        "year": "1999", "filetype": "flac", "bytes": 1,
+                        "recorded_at": "2026-06-01T00:00:00"}],
+            "review_dir": {"configured": True, "albums": []},
+        }
+        with patch.object(web.downloader, "stats", return_value=stats):
+            r = self.client.get("/ui/partials/import-activity")
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Needs review", r.text)
+        self.assertNotIn("Gone Already", r.text)
+        self.assertIn("No imports or failures recorded yet", r.text)
 
     def test_add_page_hides_monitor_control(self):
         self.assertNotIn('name="monitor_mode"', self.client.get("/ui/add").text)

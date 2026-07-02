@@ -68,6 +68,78 @@
   </section>
   {% endif %}
 
+  {# ── Needs review ── #}
+  {# beets couldn't confidently match these against MusicBrainz; the download
+     succeeded and the album is parked in the review folder awaiting a manual
+     `beet import`. The LIVE queue (review_dir: the folder's actual contents,
+     so a manually imported album drops off) is authoritative when the payload
+     provides it; older Soularr payloads fall back to the stats history. #}
+  {% set live_review = stats.review_dir if stats.review_dir is defined and stats.review_dir.configured else none %}
+  {% set review_items = live_review.albums if live_review else stats.review %}
+  {% if live_review and live_review.albums %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Needs review</h2></header>
+    <p class="muted">Downloaded but not confidently matched — currently parked
+      in the review folder for a manual <code>beet import</code>.</p>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Folder</th>
+          <th>Files</th>
+          <th>Audio</th>
+          <th>Size</th>
+          <th>Parked</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for a in live_review.albums[:15] %}
+        <tr>
+          <td>{{ a.folder }}</td>
+          <td class="muted">{{ a.files }}</td>
+          <td class="muted">{{ a.audio_files }}</td>
+          <td class="muted">{{ human_bytes(a.bytes) if a.bytes else '—' }}</td>
+          <td class="muted">{{ a.parked_at[:16]|replace("T", " ") if a.parked_at else '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% elif not live_review and stats.review %}
+  <section class="env-section" style="animation:none">
+    <header class="env-section__head"><h2>Needs review</h2></header>
+    <p class="muted">Downloaded but not confidently matched — parked in the
+      review folder for a manual <code>beet import</code>.</p>
+    <div class="table-scroll">
+    <table class="albums">
+      <thead>
+        <tr>
+          <th>Artist</th>
+          <th>Title</th>
+          <th>Year</th>
+          <th>Format</th>
+          <th>Size</th>
+          <th>When</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for v in stats.review[:15] %}
+        <tr>
+          <td>{{ v.artist }}</td>
+          <td>{{ v.title }}</td>
+          <td class="muted">{{ v.year or '—' }}</td>
+          <td class="muted">{{ v.filetype or '—' }}</td>
+          <td class="muted">{{ human_bytes(v.bytes) if v.bytes else '—' }}</td>
+          <td class="muted">{{ v.recorded_at[:16]|replace("T", " ") }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+  {% endif %}
+
   {# ── Recent failures ── #}
   {% if stats.failures %}
   <section class="env-section" style="animation:none">
@@ -97,7 +169,7 @@
   </section>
   {% endif %}
 
-  {% if not stats.imports and not stats.failures %}
+  {% if not stats.imports and not review_items and not stats.failures %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
     <p class="muted">No imports or failures recorded yet.</p>

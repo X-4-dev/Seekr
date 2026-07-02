@@ -404,6 +404,12 @@ BEETSDIR=/data/beets beet import /needs_review
 Run interactively, pick the right release for each, and beets moves the resolved
 album into `processed_dir` alongside the rest.
 
+The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
+listing the **live** contents of `needs_review_dir` (folder name, file/audio
+counts, size, parked time) — re-scanned per request, so albums you resolve by
+hand drop off on the next poll. The stats DB's `needs_review` outcomes remain as
+history alongside it.
+
 **Requirements & setup.**
 
 - Set `processed_dir` **and** `needs_review_dir`; if either is missing Soularr logs

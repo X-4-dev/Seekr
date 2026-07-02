@@ -16,7 +16,7 @@ import configparser
 
 from flask import Flask, Response, jsonify, request
 
-from soularr import stats, control
+from soularr import stats, control, beets_import
 
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
@@ -164,6 +164,27 @@ def _resolve_log_path(config_dir, var_dir):
     if os.path.isabs(filename):
         return filename
     return os.path.join(var_dir, filename)
+
+
+def _resolve_needs_review_dir(config_dir):
+    """
+    Resolve ``[Import] needs_review_dir`` from config.ini in the API server's own
+    process (it doesn't run soularr's config_loader), expanding env vars like
+    soularr's EnvInterpolation so both processes resolve the same path. Returns
+    None when the config or the key is missing/blank — the live review queue then
+    reports configured=False.
+    """
+    config_path = _get_config_path(config_dir)
+    if not os.path.exists(config_path):
+        return None
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(config_path)
+        raw = os.path.expandvars(
+            parser.get("Import", "needs_review_dir", fallback="")).strip()
+    except (configparser.Error, ValueError):
+        return None
+    return raw or None
 
 
 def _open_log(log_path):
@@ -356,7 +377,14 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         # may not exist (statistics disabled, or no run has finished yet);
         # stats_overview tolerates that by reporting exists=False with empty sections.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
-        return jsonify(stats.stats_overview(db_path))
+        payload = stats.stats_overview(db_path)
+        # Live review queue: the actual needs_review_dir contents, re-scanned per
+        # request. Unlike the stats-history "review" section, an album the
+        # operator has manually imported (removed from the folder) drops off.
+        payload["review_dir"] = beets_import.review_queue_snapshot(
+            _resolve_needs_review_dir(app.config["CONFIG_DIR"])
+        )
+        return jsonify(payload)
 
     @app.route("/api/status")
     def get_status():

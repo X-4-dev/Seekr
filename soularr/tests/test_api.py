@@ -418,3 +418,36 @@ class TestSignalDaemon:
         monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append(pid))
         assert api._signal_daemon(str(data_dir)) is False
         assert killed == []  # never reached os.kill
+
+
+# --------------------------------------------------------------------------- #
+# /api/stats live review queue (review_dir)
+# --------------------------------------------------------------------------- #
+class TestStatsReviewDir:
+    def test_unconfigured_when_no_config(self, client):
+        payload = client.get("/api/stats").get_json()
+        assert payload["review_dir"] == {"configured": False, "albums": []}
+
+    def test_reflects_folder_contents_live(self, data_dir, client):
+        # config.ini is re-read per request, so writing it after app creation is
+        # fine (matches _resolve_log_path's behaviour).
+        review = data_dir / "review"
+        album = review / "Artist - Album (2020)"
+        album.mkdir(parents=True)
+        (album / "01.flac").write_text("audio")
+        (data_dir / "config.ini").write_text(
+            f"[Import]\nneeds_review_dir = {review}\n"
+        )
+
+        payload = client.get("/api/stats").get_json()
+        rd = payload["review_dir"]
+        assert rd["configured"] is True
+        assert [a["folder"] for a in rd["albums"]] == ["Artist - Album (2020)"]
+        assert rd["albums"][0]["audio_files"] == 1
+
+        # Operator imports the album (folder removed) -> the LIVE queue clears
+        # on the next poll, unlike the stats-history review list.
+        import shutil
+        shutil.rmtree(album)
+        payload = client.get("/api/stats").get_json()
+        assert payload["review_dir"] == {"configured": True, "albums": []}
