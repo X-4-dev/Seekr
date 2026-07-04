@@ -232,8 +232,10 @@ _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui/albums/{id}/tracks"),       # Track listing
     _compile("GET", r"/ui/albums/{id}/download"),     # Per-album ZIP
     _compile("GET", r"/ui/albums/{id}/download/preview"),   # Per-album size modal
+    _compile("GET", r"/ui/albums/{id}/download/file"),      # Per-album loose file (unzipped)
     _compile("GET", r"/ui/artists/{id}/download"),    # Discography ZIP
     _compile("GET", r"/ui/artists/{id}/download/preview"),  # Discography size modal
+    _compile("GET", r"/ui/artists/{id}/download/file"),     # Discography loose file (unzipped)
     _compile("GET", r"/ui/art/artist/{id}/[a-z]+"),   # Artist artwork
     _compile("GET", r"/ui/art/album/{id}"),           # Album artwork
     _compile("POST", r"/logout"),                     # Sign out

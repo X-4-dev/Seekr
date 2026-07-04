@@ -136,6 +136,31 @@
           setTimeout(close, 0);
         }
       });
+      // Unzipped "Files" option: fetch each track as its own download so they
+      // land loose in a phone's download folder (nothing to unzip). One anchor
+      // click only pulls one file, and browsers throttle rapid programmatic
+      // downloads, so trigger them one at a time on a short stagger. Same-origin
+      // + the endpoint's Content-Disposition: attachment forces a save rather
+      // than navigation; the anchors attach to <body>, so closing #modal (above)
+      // doesn't interrupt the run.
+      host.addEventListener("click", function (e) {
+        var btn = e.target.closest("[data-download-files]");
+        if (!btn) return;
+        var base = btn.getAttribute("data-files-url");
+        var count = parseInt(btn.getAttribute("data-file-count"), 10) || 0;
+        var i = 0;
+        (function next() {
+          if (i >= count) return;
+          var a = document.createElement("a");
+          a.href = base + "&index=" + i;
+          a.rel = "noopener";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          i += 1;
+          setTimeout(next, 700);
+        })();
+      });
       document.addEventListener("keydown", function (e) {
         if (e.key === "Escape" && host.firstElementChild) close();
       });

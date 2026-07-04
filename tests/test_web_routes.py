@@ -1992,6 +1992,116 @@ class DownloadTest(_RouteFixture):
             self.client.get(f"/ui/albums/{album_id}/download",
                             headers=_HEADERS).status_code, 404)
 
+    # --- Unzipped (loose-file) downloads -----------------------------------
+
+    def test_album_preview_offers_files_option(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        r = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # The modal exposes the per-file endpoint (JS appends &index=N) so the
+        # loose-file download can reuse the same plan.
+        self.assertRegex(
+            r.text,
+            rf'data-files-url="/ui/albums/{album_id}/download/file\?plan=[\w-]+"')
+        self.assertIn('data-download-files', r.text)
+
+    def test_album_file_download_serves_one_loose_file(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        # index 0 is the first member of the deterministic (sorted) walk.
+        r = self.client.get(
+            f"/ui/albums/{album_id}/download/file?plan={token}&index=0",
+            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"\x00\x01")            # the raw file bytes
+        self.assertNotEqual(r.headers["content-type"], "application/zip")
+        self.assertEqual(r.headers["content-length"], "2")  # single-file length
+        # Flattened, descriptive filename (folder segment -> ' - ').
+        self.assertIn("Dummy (1994) - 01 track.mp3",
+                      r.headers["content-disposition"])
+
+    def test_album_file_plan_reused_across_files(self):
+        # _peek_plan must not consume the plan, so every file of one unzipped
+        # download reuses the single stashed walk.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
+                               headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        with patch.object(web, "_zip_members",
+                          side_effect=AssertionError("re-walked")):
+            names = []
+            for i in (0, 1):
+                r = self.client.get(
+                    f"/ui/albums/{album_id}/download/file?plan={token}&index={i}",
+                    headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+                names.append(r.headers["content-disposition"])
+        self.assertIn("01 track.mp3", names[0])
+        self.assertIn("cover.jpg", names[1])
+
+    def test_album_file_download_records_log_row(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 track.mp3",))
+        r = self.client.get(
+            f"/ui/albums/{album_id}/download/file?index=0", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["kind"], "album-file")   # distinct from a ZIP
+        self.assertEqual(row["target_id"], album_id)
+        self.assertEqual(row["file_count"], 1)
+        self.assertEqual(row["planned_bytes"], 2)
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["bytes_sent"], 2)
+
+    def test_album_file_download_works_without_plan(self):
+        # A tokenless (or expired) request re-walks the dir and still resolves
+        # the same index.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "cover.jpg"))
+        r = self.client.get(
+            f"/ui/albums/{album_id}/download/file?index=1", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("cover.jpg", r.headers["content-disposition"])
+
+    def test_album_file_index_out_of_range_404(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1, files=("01 track.mp3",))
+        self.assertEqual(self.client.get(
+            f"/ui/albums/{album_id}/download/file?index=9",
+            headers=_HEADERS).status_code, 404)
+
+    def test_album_file_negative_index_422(self):
+        # ge=0 on the query param rejects a negative index before the handler.
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        self.assertEqual(self.client.get(
+            f"/ui/albums/{album_id}/download/file?index=-1",
+            headers=_HEADERS).status_code, 422)
+
+    def test_artist_file_download_serves_loose_file(self):
+        self._enable()
+        self._album("Dummy", 1994, 1)
+        self._album("Third", 2008, 2)
+        r = self.client.get(
+            f"/ui/artists/{self.aid}/download/file?index=0", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # Discography arcnames carry the artist folder too, flattened here.
+        self.assertIn("Portishead - Dummy (1994) - 01 track.mp3",
+                      r.headers["content-disposition"])
+        rows = self.db.list_download_log()
+        self.assertEqual(rows[0]["kind"], "artist-file")
+
     def test_symlinked_files_excluded(self):
         self._enable()
         outside = Path(self._tmp.name) / "outside"

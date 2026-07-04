@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -1150,6 +1151,18 @@ def _zip_members(prefix: str, album_dir: Path) -> list[tuple[str, Path]]:
     return members
 
 
+def _content_disposition(filename: str) -> str:
+    """A Content-Disposition value that forces a download saved as `filename`
+    (already sanitized, extension included). ASCII fallback plus RFC 5987
+    filename* so non-ASCII names survive."""
+    ascii_name = filename.encode("ascii", "ignore").decode().strip() or "download"
+    utf8_name = urllib.parse.quote(filename, safe="")
+    return (
+        f'attachment; filename="{ascii_name}"; '
+        f"filename*=UTF-8''{utf8_name}"
+    )
+
+
 def _zip_headers(stem: str) -> dict:
     """Content-Disposition for a ZIP named after `stem` (sanitized; ASCII
     fallback plus RFC 5987 filename* so non-ASCII artist names survive)."""
@@ -1162,6 +1175,17 @@ def _zip_headers(stem: str) -> dict:
             f"filename*=UTF-8''{utf8_stem}.zip"
         ),
     }
+
+
+def _file_download_name(arcname: str) -> str:
+    """A single, descriptive filename for one member of an unzipped download.
+    The arcname carries the album (and, for a discography, the artist) folder
+    as path segments; flatten them to a ' - ' separated name so the loose files
+    stay grouped and sorted in a phone's download folder, then strip anything
+    illegal in a filename. e.g. 'Animals (1977)/01 Pigs.flac' ->
+    'Animals (1977) - 01 Pigs.flac'."""
+    flat = arcname.replace("/", " - ")
+    return _FILENAME_BAD_RE.sub("", flat).strip().strip(".") or "download"
 
 
 # User-Agent strings are unbounded; cap what we persist so a hostile client
@@ -1264,6 +1288,78 @@ def _logged_zip_response(
     )
 
 
+def _file_stream(path: Path, chunk_size: int = 64 * 1024):
+    """Yield a file's bytes in chunks for a streamed single-file download."""
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
+
+
+def _logged_file_response(
+    request: Request,
+    path: Path,
+    download_name: str,
+    *,
+    kind: str,
+    target_id: int,
+    title: str,
+) -> Response:
+    """Stream a single loose file as an attachment while recording it in
+    download_log, mirroring _logged_zip_response. Unlike the ZIP stream a lone
+    file's length is known up front, so this sends Content-Length — a phone
+    then shows a real progress bar. Backs the unzipped (loose-file) option, so
+    the per-file bytes still land in the activity log and can't be used to slip
+    under the account-sharing monitor. `kind` is suffixed '-file' so the log
+    distinguishes these from a single-archive ZIP download."""
+    db = request.app.state.db
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    ip = _client_ip(request)
+    who = request.session.get("name", "") or ""
+    log_id: Optional[int] = None
+    try:
+        log_id = db.start_download_log(
+            user_id=request.session.get("user_id"),
+            username=who,
+            role=request.session.get("role", "") or "",
+            ip=ip,
+            user_agent=_user_agent(request),
+            kind=kind,
+            target_id=target_id,
+            title=title,
+            file_count=1,
+            planned_bytes=size,
+        )
+    except Exception:
+        log.exception("download-log start failed")
+    log.info(
+        "download user=%s id=%s ip=%s kind=%s target=%s file=%s bytes=%d",
+        who or "?", request.session.get("user_id"), ip,
+        kind, target_id, download_name, size,
+    )
+
+    def _done(sent: int, final: str) -> None:
+        if log_id is not None:
+            db.finish_download_log(log_id, sent, final)
+
+    media_type = (
+        mimetypes.guess_type(download_name)[0] or "application/octet-stream"
+    )
+    return StreamingResponse(
+        _counting_stream(_file_stream(path), _done),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": _content_disposition(download_name),
+            "Content-Length": str(size),
+        },
+    )
+
+
 # --- Download confirmation: size preview + single-walk plan cache -----------
 #
 # Clicking a download first GETs a /preview endpoint that walks the album
@@ -1349,6 +1445,27 @@ def _take_plan(
     return entry["members"]
 
 
+def _peek_plan(
+    app, token: Optional[str], kind: str, target_id: int
+) -> Optional[list[tuple[str, Path]]]:
+    """Like _take_plan but leaves the plan in place, so the many per-file
+    requests of one unzipped download all reuse a single stashed walk instead
+    of consuming it on the first file. Same freshness/kind/target guards;
+    returns None on any miss so the caller re-walks (self-healing). The plan
+    still expires on its own TTL."""
+    if not token:
+        return None
+    with _download_plans_lock:
+        entry = app.state.download_plans.get(token)
+    if entry is None:
+        return None
+    if entry["kind"] != kind or entry["target_id"] != target_id:
+        return None
+    if time.monotonic() - entry["created"] > _PLAN_TTL:
+        return None
+    return entry["members"]
+
+
 def _album_members(db, root, album) -> list[tuple[str, Path]]:
     """Resolved (arcname, path) members for one owned album, or [] if its dir
     is gone. The album's own directory name is the arc prefix."""
@@ -1379,10 +1496,13 @@ def _download_confirm(
     *,
     title: str,
     download_url: str,
+    files_url: str,
     album_count: int,
     members: list[tuple[str, Path]],
 ) -> Response:
-    """Render the size-confirmation modal fragment for a pending download."""
+    """Render the size-confirmation modal fragment for a pending download.
+    `download_url` starts the single ZIP; `files_url` is the per-file endpoint
+    (the modal's JS appends &index=N) for the unzipped loose-file option."""
     file_count, total_bytes = _download_summary(members)
     return templates.TemplateResponse(
         request,
@@ -1391,6 +1511,7 @@ def _download_confirm(
             request,
             title=title,
             download_url=download_url,
+            files_url=files_url,
             album_count=album_count,
             file_count=file_count,
             size=_human_bytes(total_bytes),
@@ -1416,6 +1537,7 @@ def album_download_preview(request: Request, album_id: int):
         request,
         title=f"{artist_name} — {album['title']}",
         download_url=f"/ui/albums/{album_id}/download?plan={token}",
+        files_url=f"/ui/albums/{album_id}/download/file?plan={token}",
         album_count=1,
         members=members,
     )
@@ -1437,6 +1559,7 @@ def artist_download_preview(request: Request, artist_id: int):
         request,
         title=strip_disambiguation(artist["name"]),
         download_url=f"/ui/artists/{artist_id}/download?plan={token}",
+        files_url=f"/ui/artists/{artist_id}/download/file?plan={token}",
         album_count=album_count,
         members=members,
     )
@@ -1496,6 +1619,75 @@ def artist_download(request: Request, artist_id: int, plan: Optional[str] = None
     return _logged_zip_response(
         request, artist_name, members,
         kind="artist", target_id=artist_id, title=artist_name,
+    )
+
+
+# --- Unzipped downloads: one loose file per request -------------------------
+#
+# The "Download files" option in the confirm modal fetches each member as its
+# own attachment (the modal's JS walks index=0..file_count-1) so the tracks
+# land directly in a phone's download folder with nothing to unzip. Each
+# request reuses the same stashed plan via _peek_plan (which, unlike _take_plan,
+# doesn't consume it) and indexes into that deterministic member list; a cache
+# miss re-walks, and _zip_members' sort keeps the index meaning the same file.
+
+
+@router.get("/ui/albums/{album_id}/download/file", include_in_schema=False)
+def album_download_file(
+    request: Request,
+    album_id: int,
+    index: int = Query(..., ge=0),
+    plan: Optional[str] = None,
+):
+    """One file of an owned album, served loose (not zipped). `index` selects
+    the member from the walk the preview stashed under `plan`; a cache miss
+    re-walks the dir so tokenless/expired requests still resolve."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _peek_plan(request.app, plan, "album", album_id)
+    if members is None:
+        album_dir = _album_dir(root, album)
+        if album_dir is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+        members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+    if index >= len(members):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    arcname, path = members[index]
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    return _logged_file_response(
+        request, path, _file_download_name(arcname),
+        kind="album-file", target_id=album_id,
+        title=f"{artist_name} — {album['title']}",
+    )
+
+
+@router.get("/ui/artists/{artist_id}/download/file", include_in_schema=False)
+def artist_download_file(
+    request: Request,
+    artist_id: int,
+    index: int = Query(..., ge=0),
+    plan: Optional[str] = None,
+):
+    """One file of an artist's discography, served loose (not zipped)."""
+    db = request.app.state.db
+    root = _music_root(db)
+    artist = db.get_artist(artist_id)
+    if root is None or artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _peek_plan(request.app, plan, "artist", artist_id)
+    if members is None:
+        members, _count = _artist_members(db, root, artist_id)
+    if index >= len(members):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    arcname, path = members[index]
+    artist_name = strip_disambiguation(artist["name"])
+    return _logged_file_response(
+        request, path, _file_download_name(arcname),
+        kind="artist-file", target_id=artist_id, title=artist_name,
     )
 
 
