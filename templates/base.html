@@ -102,6 +102,23 @@
       }
     }, true);
 
+    // Show/hide all tracks (artist page). Reuses each row's own "tracks"
+    // button — which loads or clears its panel — by clicking only the ones
+    // not already in the target state. Scoped to #albums-wrap, whose rows are
+    // the server-filtered album set, so this respects the owned/type filter.
+    window.toggleAllTracks = function (btn) {
+      var show = btn.getAttribute("aria-pressed") !== "true";
+      var scope = btn.closest("#albums-wrap") || document;
+      scope.querySelectorAll(".tracks-toggle").forEach(function (t) {
+        var sel = t.getAttribute("hx-target");
+        var panel = sel ? document.querySelector(sel) : null;
+        var open = !!(panel && panel.firstElementChild);
+        if (show !== open) t.click();
+      });
+      btn.setAttribute("aria-pressed", show ? "true" : "false");
+      btn.textContent = show ? "Hide all tracks" : "Show all tracks";
+    };
+
     // Modal close: the #modal host holds an HTMX-swapped confirmation dialog.
     // Empty it on Cancel/Download click (the Download anchor's file download
     // doesn't navigate, so the modal would otherwise linger), on a backdrop

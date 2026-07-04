@@ -1178,6 +1178,28 @@ a.genre-chip { text-decoration: none; }
   letter-spacing: 0;
 }
 
+/* "Show all tracks" toggle sits above the table, right-aligned. The button
+   isn't inside .controls, so it doesn't inherit the ghost styling — restate it
+   here to match the page-level ghost actions. */
+.tracks-all-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 0 0.6rem;
+}
+.tracks-toggle-all {
+  background: transparent;
+  color: var(--fg-dim);
+  border: 1px solid var(--line);
+  box-shadow: none;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  padding: 0.4rem 0.7rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.tracks-toggle-all:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+
 /* Deliberate narrow-screen strategy: scroll the table horizontally rather
    than letting the actions column crush or overflow the viewport. */
 .table-scroll {

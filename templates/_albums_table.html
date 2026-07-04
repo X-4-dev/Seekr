@@ -50,6 +50,13 @@
 {% if not albums %}
   <div class="empty">{{ 'No albums match this filter.' if owned != 'all' or rtype != 'all' else 'No albums synced yet.' }}</div>
 {% else %}
+{# Expand/collapse every track panel below. Only the albums that pass the
+   owned/type filter have rows here (the filter runs server-side), so this
+   honours whatever filter is active without knowing anything about it. #}
+<div class="tracks-all-bar">
+  <button type="button" class="ghost tracks-toggle-all" aria-pressed="false"
+          onclick="toggleAllTracks(this)">Show all tracks</button>
+</div>
 <div class="table-scroll">
 <table class="albums">
   <thead>

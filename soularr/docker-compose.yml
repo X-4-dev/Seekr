@@ -26,7 +26,7 @@ services:
       #use_beets on, this is also where beets files confidently-matched albums.
       - /path/to/processed:/processed
       #Optional. Only needed with [Import] use_beets on. Albums beets can't
-      #confidently match are parked here for a later manual `beet import`. The
+#confidently match are parked here for a later manual `beet import`. The
       #container path must match [Import] needs_review_dir. Remove if use_beets off.
       - /path/to/needs_review:/needs_review
       #Select where you are storing your config file. Leave "/data" since thats where
