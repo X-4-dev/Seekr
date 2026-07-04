@@ -4,7 +4,7 @@
    announces transitions). The poll carries the table's current sort/filter
    state via hx-include so the completion response can refresh the albums
    table out-of-band with the synced discography. #}
-<div id="artist-sync-status"{% if sync_running %} hx-get="/ui/artists/{{ artist.id }}/sync-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML" hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state"{% endif %}>
+<div id="artist-sync-status"{% if sync_running %} hx-get="/ui/artists/{{ artist.id }}/sync-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML" hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state"{% endif %}>
   {% if sync_running %}
     <span class="badge running">Syncing {{ sync_name or 'artist' }}…</span>
     {% if not sync_is_mine %}

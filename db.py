@@ -1382,6 +1382,53 @@ class Database:
             "artistName": row["artist_name"],
         }
 
+    @staticmethod
+    def _media_by_album(track_rows: list[sqlite3.Row]) -> dict[int, list[dict]]:
+        """Group track rows (album_id, medium_number, title) into the
+        {mediumNumber, tracks: [...]} media lists the views render, keyed by
+        album id."""
+        grouped: dict[int, dict[int, list]] = {}
+        for tr in track_rows:
+            album_media = grouped.setdefault(tr["album_id"], {})
+            mn = tr["medium_number"]
+            album_media.setdefault(mn, []).append({
+                "title": tr["title"],
+                "albumId": tr["album_id"],
+                "mediumNumber": mn,
+            })
+        return {
+            album_id: [
+                {"mediumNumber": mn, "tracks": media[mn]}
+                for mn in sorted(media)
+            ]
+            for album_id, media in grouped.items()
+        }
+
+    _TRACKS_FOR_ALBUMS_SQL = """
+        SELECT album_id, medium_number, position, title
+        FROM tracks
+        WHERE album_id IN ({placeholders})
+        ORDER BY album_id, medium_number, position
+    """
+
+    def get_tracks_for_albums(
+        self, album_ids: list[int]
+    ) -> dict[int, list[dict]]:
+        """Media track listings for many albums in one query, keyed by album
+        id (absent when an album has no stored tracks). Same per-album shape
+        as get_album_tracks — the artist page's expand-all renders every
+        panel from this one fetch instead of one request per album."""
+        if not album_ids:
+            return {}
+        with self._ro() as conn:
+            rows = conn.execute(
+                self._TRACKS_FOR_ALBUMS_SQL.format(
+                    placeholders=",".join("?" * len(album_ids))
+                ),
+                album_ids,
+            ).fetchall()
+        return self._media_by_album(rows)
+
     def _hydrate_albums_with_tracks(
         self,
         conn: sqlite3.Connection,
@@ -1391,37 +1438,18 @@ class Database:
             return []
 
         ids = [row["id"] for row in rows]
-        placeholders = ",".join("?" * len(ids))
         track_rows = conn.execute(
-            f"""
-            SELECT album_id, medium_number, position, title
-            FROM tracks
-            WHERE album_id IN ({placeholders})
-            ORDER BY album_id, medium_number, position
-            """,
+            self._TRACKS_FOR_ALBUMS_SQL.format(
+                placeholders=",".join("?" * len(ids))
+            ),
             ids,
         ).fetchall()
-
-        tracks_by_album: dict[int, dict[int, list]] = {}
-        for tr in track_rows:
-            album_media = tracks_by_album.setdefault(tr["album_id"], {})
-            mn = tr["medium_number"]
-            album_media.setdefault(mn, []).append({
-                "title": tr["title"],
-                "albumId": tr["album_id"],
-                "mediumNumber": mn,
-            })
+        media_by_album = self._media_by_album(track_rows)
 
         results = []
         for row in rows:
             album = self._album_summary(row)
-            album["media"] = []
-            media_map = tracks_by_album.get(row["id"], {})
-            for mn in sorted(media_map):
-                album["media"].append({
-                    "mediumNumber": mn,
-                    "tracks": media_map[mn],
-                })
+            album["media"] = media_by_album.get(row["id"], [])
             results.append(album)
         return results
 

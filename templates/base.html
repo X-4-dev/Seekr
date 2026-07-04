@@ -87,10 +87,11 @@
     // hides it on the next. When the panel is open (or its load is still in
     // flight) we treat the click as a close/cancel and stop the event in the
     // capture phase so htmx never fires its GET — only re-opening re-fetches.
-    // aria-expanded therefore tracks intent (open or loading-toward-open)
-    // synchronously, which is what toggleAllTracks keys off; a response that
-    // lands after its toggle was collapsed is discarded by the afterSwap
-    // guard below. Shared by the artist + wanted pages.
+    // aria-expanded tracks intent (open or loading-toward-open) synchronously;
+    // a response that lands after its toggle was collapsed is discarded by
+    // the afterSwap guard below. Shared by the artist + wanted pages; the
+    // artist page's expand-all is server-rendered (?tracks=all) and composes
+    // with this — pre-filled panels close/reload per row the same way.
     document.addEventListener("click", function (e) {
       var btn = e.target.closest(".tracks-toggle");
       if (!btn) return;
@@ -115,21 +116,6 @@
         e.target.replaceChildren();
       }
     });
-
-    // Show/hide all tracks (artist page). Reuses each row's own "tracks"
-    // button — which loads or clears its panel — by clicking only the ones
-    // not already in (or loading toward) the target state per aria-expanded.
-    // Scoped to #albums-wrap, whose rows are the server-filtered album set,
-    // so this respects the owned/type filter.
-    window.toggleAllTracks = function (btn) {
-      var show = btn.getAttribute("aria-pressed") !== "true";
-      var scope = btn.closest("#albums-wrap") || document;
-      scope.querySelectorAll(".tracks-toggle").forEach(function (t) {
-        if ((t.getAttribute("aria-expanded") === "true") !== show) t.click();
-      });
-      btn.setAttribute("aria-pressed", String(show));
-      btn.textContent = show ? "Hide all tracks" : "Show all tracks";
-    };
 
     // Modal close: the #modal host holds an HTMX-swapped confirmation dialog.
     // Empty it on Cancel/Download click (the Download anchor's file download

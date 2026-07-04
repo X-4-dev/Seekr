@@ -1,14 +1,17 @@
+{# Expand-all-tracks state; defaulted so render sites that never expand
+   (single-row swaps, older callers) need no explicit context. #}
+{% set tracks = tracks | default('none') %}
 {% macro sort_th(key, label) %}
   {% set active = (sort == key) %}
   {% set next_dir = 'desc' if (active and dir == 'asc') else 'asc' %}
   <th class="sortable {{ 'sorted' if active else '' }}">
     {# Real href so the header is keyboard-focusable and Enter-activatable;
        htmx intercepts the click when JS is on. #}
-    <a href="/ui/artists/{{ artist.id }}/albums?sort={{ key }}&dir={{ next_dir }}&owned={{ owned }}&rtype={{ rtype }}"
+    <a href="/ui/artists/{{ artist.id }}/albums?sort={{ key }}&dir={{ next_dir }}&owned={{ owned }}&rtype={{ rtype }}&tracks={{ tracks }}"
        hx-get="/ui/artists/{{ artist.id }}/albums"
        hx-target="#albums-wrap" hx-swap="innerHTML"
        hx-vals='{"sort": "{{ key }}", "dir": "{{ next_dir }}"}'
-       hx-include="#owned-filter, #rtype-filter">
+       hx-include="#owned-filter, #rtype-filter, #tracks-state">
       {{ label }}{% if active %} <span class="sort-arrow">{{ '▲' if dir == 'asc' else '▼' }}</span>{% endif %}
     </a>
   </th>
@@ -20,7 +23,7 @@
     <select id="owned-filter" name="owned"
             hx-get="/ui/artists/{{ artist.id }}/albums"
             hx-target="#albums-wrap" hx-swap="innerHTML"
-            hx-include="#rtype-filter"
+            hx-include="#rtype-filter, #tracks-state"
             hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}"}'>
       <option value="all" {{ 'selected' if owned == 'all' else '' }}>All</option>
       <option value="owned" {{ 'selected' if owned == 'owned' else '' }}>Owned</option>
@@ -32,7 +35,7 @@
     <select id="rtype-filter" name="rtype"
             hx-get="/ui/artists/{{ artist.id }}/albums"
             hx-target="#albums-wrap" hx-swap="innerHTML"
-            hx-include="#owned-filter"
+            hx-include="#owned-filter, #tracks-state"
             hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}"}'>
       <option value="all" {{ 'selected' if rtype == 'all' else '' }}>All types</option>
       {% for t in release_types %}
@@ -46,16 +49,25 @@
 {# State for the page-level monitor-mode / want-all controls to preserve via hx-include. #}
 <input type="hidden" id="sort-state" name="sort" value="{{ sort }}">
 <input type="hidden" id="dir-state" name="dir" value="{{ dir }}">
+<input type="hidden" id="tracks-state" name="tracks" value="{{ tracks }}">
 
 {% if not albums %}
   <div class="empty">{{ 'No albums match this filter.' if owned != 'all' or rtype != 'all' else 'No albums synced yet.' }}</div>
 {% else %}
-{# Expand/collapse every track panel below. Only the albums that pass the
-   owned/type filter have rows here (the filter runs server-side), so this
-   honours whatever filter is active without knowing anything about it. #}
+{# Expand/collapse every track panel: re-render this fragment with the tracks
+   state flipped. The server fills every panel from one bulk query, so this is
+   one request however many rows there are, and the state rides the fragment
+   params like sort/filter do — changing a filter while expanded keeps the new
+   rows expanded. #}
+{% set tracks_next = 'none' if tracks == 'all' else 'all' %}
 <div class="tracks-all-bar">
-  <button type="button" class="ghost tracks-toggle-all" aria-pressed="false"
-          onclick="toggleAllTracks(this)">Show all tracks</button>
+  <button type="button" class="ghost tracks-toggle-all"
+          aria-pressed="{{ 'true' if tracks == 'all' else 'false' }}"
+          hx-get="/ui/artists/{{ artist.id }}/albums"
+          hx-target="#albums-wrap" hx-swap="innerHTML"
+          hx-vals='{"sort": "{{ sort }}", "dir": "{{ dir }}", "tracks": "{{ tracks_next }}"}'
+          hx-include="#owned-filter, #rtype-filter">
+    {{ 'Hide all tracks' if tracks == 'all' else 'Show all tracks' }}</button>
 </div>
 <div class="table-scroll">
 <table class="albums">

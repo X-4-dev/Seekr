@@ -668,6 +668,18 @@ class WantedAndHydrationTest(_DBFixture):
         self.assertEqual(wanted["artistName"], "Artist A")
         self.assertEqual(wanted["releaseDate"], "2000-01-01")
 
+    def test_get_tracks_for_albums_bulk(self):
+        # One query for many albums; albums without tracks are simply absent.
+        rows = self.db.get_albums_for_artist(self.aid)
+        plain_id = next(r["id"] for r in rows if r["title"] == "Plain")
+        by_album = self.db.get_tracks_for_albums([self.wanted_id, plain_id])
+        self.assertEqual(set(by_album), {self.wanted_id})
+        self.assertEqual(
+            by_album[self.wanted_id],
+            self.db.get_album_tracks(self.wanted_id),
+        )
+        self.assertEqual(self.db.get_tracks_for_albums([]), {})
+
     def test_set_album_wanted_surfaces_in_aggregate(self):
         self.db.set_album_wanted(self.wanted_id, True)
         all_wanted = self.db.get_all_wanted_missing()

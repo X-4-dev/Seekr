@@ -76,7 +76,7 @@
     <select name="monitor_mode"
             hx-post="/ui/artists/{{ artist.id }}/monitor-mode"
             hx-target="#albums-wrap" hx-swap="innerHTML"
-            hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state">
+            hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">
       {% for m in ['all', 'selected', 'none'] %}
       <option value="{{ m }}" {{ 'selected' if artist.monitor_mode == m else '' }}>{{ m }}</option>
       {% endfor %}
@@ -87,14 +87,14 @@
   <button class="ghost"
           hx-post="/ui/artists/{{ artist.id }}/wanted"
           hx-target="#albums-wrap" hx-swap="innerHTML"
-          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state">Want all missing</button>
+          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want all missing</button>
   {% endif %}
   {% if can_unwant %}
   <button class="ghost"
           hx-post="/ui/artists/{{ artist.id }}/unwanted"
           hx-confirm="Clear every wanted mark for {{ artist.name }}?"
           hx-target="#albums-wrap" hx-swap="innerHTML"
-          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state">Un-want all</button>
+          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Un-want all</button>
   {% endif %}
   {% if can_sync %}
   <button class="ghost"

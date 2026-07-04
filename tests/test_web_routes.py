@@ -465,6 +465,86 @@ class UiGetPageTest(_RouteFixture):
         self.assertNotIn("hero__bio", r.text)
 
 
+class ExpandAllTracksTest(_RouteFixture):
+    """The albums fragment's ?tracks=all state: every filtered row's track
+    panel is rendered server-side from one bulk query, instead of the old
+    client-side expand-all that fired one /tracks request per album row."""
+
+    def _make_artist(self):
+        aid = self._artist("Floyd")
+        self.db.upsert_albums(aid, [
+            {"title": "Animals", "year": 1977, "thumb": None,
+             "release_type": "Album", "source": "discogs",
+             "source_priority": 0, "discogs_master_id": 1,
+             "mb_release_group_id": None, "deezer_album_id": None},
+            {"title": "The Wall", "year": 1979, "thumb": None,
+             "release_type": "Album", "source": "discogs",
+             "source_priority": 0, "discogs_master_id": 2,
+             "mb_release_group_id": None, "deezer_album_id": None},
+        ])
+        albums = self.db.get_albums_for_artist(aid)
+        self.db.save_tracks(albums[0]["id"], [
+            {"medium_number": 1, "position": 1, "title": "Pigs on the Wing 1"},
+            {"medium_number": 1, "position": 2, "title": "Dogs"},
+        ])
+        return aid, albums
+
+    def test_tracks_all_renders_listings_inline(self):
+        aid, _albums = self._make_artist()
+        with patch.object(self.db, "get_album_tracks",
+                          side_effect=AssertionError("per-album query")):
+            r = self.client.get(
+                f"/ui/artists/{aid}/albums?tracks=all", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Pigs on the Wing 1", r.text)
+        self.assertIn("Dogs", r.text)
+        self.assertIn("Hide all tracks", r.text)
+        self.assertIn('aria-pressed="true"', r.text)
+        # The hidden state input carries the expansion through filter/sort/
+        # monitor-mode re-renders via hx-include.
+        self.assertIn('id="tracks-state" name="tracks" value="all"', r.text)
+        # The tracked album's own toggle reflects its pre-filled panel; the
+        # album without stored tracks stays collapsed (nothing to show).
+        self.assertIn('aria-expanded="true"', r.text)
+        self.assertIn('aria-expanded="false"', r.text)
+
+    def test_default_is_collapsed(self):
+        aid, _albums = self._make_artist()
+        r = self.client.get(f"/ui/artists/{aid}/albums", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Pigs on the Wing 1", r.text)
+        self.assertIn("Show all tracks", r.text)
+        self.assertIn('id="tracks-state" name="tracks" value="none"', r.text)
+
+    def test_bogus_tracks_value_normalized(self):
+        aid, _albums = self._make_artist()
+        r = self.client.get(
+            f"/ui/artists/{aid}/albums?tracks=weird", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Pigs on the Wing 1", r.text)
+        self.assertIn('id="tracks-state" name="tracks" value="none"', r.text)
+
+    def test_tracks_all_composes_with_owned_filter(self):
+        # The filter prunes rows before the bulk track fetch, so a hidden
+        # album's tracks are neither queried nor rendered.
+        aid, albums = self._make_artist()
+        self.db.set_owned(albums[0]["id"], True)  # Animals (the tracked one)
+        r = self.client.get(
+            f"/ui/artists/{aid}/albums?tracks=all&owned=missing",
+            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Pigs on the Wing 1", r.text)
+        self.assertIn("The Wall", r.text)
+        self.assertIn("Hide all tracks", r.text)
+
+    def test_detail_page_honors_tracks_param(self):
+        aid, _albums = self._make_artist()
+        r = self.client.get(f"/ui/artists/{aid}?tracks=all", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Pigs on the Wing 1", r.text)
+        self.assertIn("Hide all tracks", r.text)
+
+
 class _StubArtCache:
     """Stands in for art_cache.cache_for(db): records requested URLs (and
     each request's size class) and serves a real on-disk JPEG so

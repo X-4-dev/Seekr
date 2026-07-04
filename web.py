@@ -331,6 +331,21 @@ def _prepare_albums(
     return albums, sort, direction, owned, rtype, release_types, has_downloadable
 
 
+def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
+    """Context for the albums table's expand-all-tracks state: the normalized
+    `tracks` flag plus, when expanded, every listed album's track listing from
+    one bulk query. The expand-all control re-renders the fragment with
+    ?tracks=all instead of firing one /tracks request per album row — the
+    state rides the fragment params exactly like sort and the filters, so it
+    survives filter/sort changes for free."""
+    tracks = "all" if tracks == "all" else "none"
+    tracks_by_album = (
+        db.get_tracks_for_albums([a["id"] for a in albums])
+        if tracks == "all" else {}
+    )
+    return {"tracks": tracks, "tracks_by_album": tracks_by_album}
+
+
 def _albums_fragment(
     request: Request,
     db,
@@ -339,9 +354,11 @@ def _albums_fragment(
     direction: str = "asc",
     owned: str = "all",
     rtype: str = "all",
+    tracks: str = "none",
 ) -> Response:
     """Render just the albums table — the HTMX swap target shared by the
-    sort/filter controls and the monitor-mode and want-all actions."""
+    sort/filter controls, the expand-all-tracks toggle, and the monitor-mode
+    and want-all actions."""
     albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
         db, artist["id"], sort, direction, owned, rtype
     )
@@ -357,6 +374,7 @@ def _albums_fragment(
             "rtype": rtype,
             "release_types": release_types,
             "downloads_enabled": _downloads_enabled(request),
+            **_tracks_ctx(db, albums, tracks),
             **_caps(request),
         },
     )
@@ -1713,6 +1731,7 @@ def artist_detail(
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
     rtype: str = "all",
+    tracks: str = "none",
 ):
     db = request.app.state.db
     artist = db.get_artist(artist_id)
@@ -1740,6 +1759,7 @@ def artist_detail(
             owned=owned,
             rtype=rtype,
             release_types=release_types,
+            **_tracks_ctx(db, albums, tracks),
             downloads_enabled=downloads_enabled,
             # has_downloadable comes from _prepare_albums (computed over the
             # unfiltered list, so ?owned=missing doesn't hide the discography
@@ -1760,8 +1780,10 @@ def artist_albums(
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
     rtype: str = "all",
+    tracks: str = "none",
 ):
-    """HTMX fragment behind the sort-header links and the owned/type filters."""
+    """HTMX fragment behind the sort-header links, the owned/type filters and
+    the expand-all-tracks toggle."""
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
@@ -1769,7 +1791,9 @@ def artist_albums(
     # Downloaders are pinned to owned albums (see artist_detail).
     if not _is_member(request):
         owned = "owned"
-    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
+    return _albums_fragment(
+        request, db, artist, sort, direction, owned, rtype, tracks
+    )
 
 
 @router.post("/ui/artists/{artist_id}/monitor-mode", include_in_schema=False)
@@ -1781,6 +1805,7 @@ def set_monitor_mode(
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
     rtype: str = Form("all"),
+    tracks: str = Form("none"),
 ):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -1790,7 +1815,8 @@ def set_monitor_mode(
     if not db.set_monitor_mode(artist_id, monitor_mode):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     return _albums_fragment(
-        request, db, db.get_artist(artist_id), sort, direction, owned, rtype
+        request, db, db.get_artist(artist_id), sort, direction, owned, rtype,
+        tracks,
     )
 
 
@@ -1802,6 +1828,7 @@ def mark_all_wanted(
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
     rtype: str = Form("all"),
+    tracks: str = Form("none"),
 ):
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
@@ -1817,7 +1844,9 @@ def mark_all_wanted(
         except Exception:
             log.exception("track fetch failed for %s", artist["name"])
     db.set_wanted_for_artist(artist_id, True)
-    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
+    return _albums_fragment(
+        request, db, artist, sort, direction, owned, rtype, tracks
+    )
 
 
 @router.post("/ui/artists/{artist_id}/unwanted", include_in_schema=False)
@@ -1828,6 +1857,7 @@ def unmark_all_wanted(
     direction: str = Form("asc", alias="dir"),
     owned: str = Form("all"),
     rtype: str = Form("all"),
+    tracks: str = Form("none"),
 ):
     """Clear every wanted mark for the artist — the inverse of
     mark_all_wanted (and the UI face of DELETE /artists/{id}/wanted)."""
@@ -1838,7 +1868,9 @@ def unmark_all_wanted(
     if artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     db.set_wanted_for_artist(artist_id, False)
-    return _albums_fragment(request, db, artist, sort, direction, owned, rtype)
+    return _albums_fragment(
+        request, db, artist, sort, direction, owned, rtype, tracks
+    )
 
 
 @router.post("/ui/artists/{artist_id}/delete", include_in_schema=False)
@@ -1934,6 +1966,7 @@ def artist_sync_status(
     direction: str = Query("asc", alias="dir"),
     owned: str = "all",
     rtype: str = "all",
+    tracks: str = "none",
 ):
     running = _artist_sync_lock.locked()
     if poll and running:
@@ -1953,10 +1986,16 @@ def artist_sync_status(
         albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
             db, artist_id, sort, direction, owned, rtype
         )
+        # downloads_enabled + caps were previously omitted here, so the
+        # refreshed table rendered without the download/admin row actions
+        # until a manual reload.
         ctx.update(
             refresh_albums=True, albums=albums,
             sort=sort, dir=direction, owned=owned,
             rtype=rtype, release_types=release_types,
+            downloads_enabled=_downloads_enabled(request),
+            **_tracks_ctx(db, albums, tracks),
+            **_caps(request),
         )
     return templates.TemplateResponse(
         request, "_artist_sync_status.html", ctx,
