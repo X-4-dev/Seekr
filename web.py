@@ -1151,11 +1151,22 @@ def _zip_members(prefix: str, album_dir: Path) -> list[tuple[str, Path]]:
     return members
 
 
+def _safe_filename(name: str) -> str:
+    """Strip characters illegal in a filename (never empty)."""
+    return _FILENAME_BAD_RE.sub("", name).strip().strip(".") or "download"
+
+
 def _content_disposition(filename: str) -> str:
     """A Content-Disposition value that forces a download saved as `filename`
     (already sanitized, extension included). ASCII fallback plus RFC 5987
     filename* so non-ASCII names survive."""
-    ascii_name = filename.encode("ascii", "ignore").decode().strip() or "download"
+    ascii_name = filename.encode("ascii", "ignore").decode().strip()
+    if not ascii_name.lstrip("."):
+        ascii_name = "download"
+    elif ascii_name.startswith("."):
+        # A fully non-ASCII stem leaves only the extension; keep it usable
+        # (e.g. '北京.flac' -> 'download.flac', not a hidden '.flac').
+        ascii_name = "download" + ascii_name
     utf8_name = urllib.parse.quote(filename, safe="")
     return (
         f'attachment; filename="{ascii_name}"; '
@@ -1164,17 +1175,8 @@ def _content_disposition(filename: str) -> str:
 
 
 def _zip_headers(stem: str) -> dict:
-    """Content-Disposition for a ZIP named after `stem` (sanitized; ASCII
-    fallback plus RFC 5987 filename* so non-ASCII artist names survive)."""
-    stem = _FILENAME_BAD_RE.sub("", stem).strip().strip(".") or "download"
-    ascii_stem = stem.encode("ascii", "ignore").decode().strip() or "download"
-    utf8_stem = urllib.parse.quote(stem, safe="")
-    return {
-        "Content-Disposition": (
-            f'attachment; filename="{ascii_stem}.zip"; '
-            f"filename*=UTF-8''{utf8_stem}.zip"
-        ),
-    }
+    """Content-Disposition for a ZIP named after `stem`."""
+    return {"Content-Disposition": _content_disposition(f"{_safe_filename(stem)}.zip")}
 
 
 def _file_download_name(arcname: str) -> str:
@@ -1184,8 +1186,7 @@ def _file_download_name(arcname: str) -> str:
     stay grouped and sorted in a phone's download folder, then strip anything
     illegal in a filename. e.g. 'Animals (1977)/01 Pigs.flac' ->
     'Animals (1977) - 01 Pigs.flac'."""
-    flat = arcname.replace("/", " - ")
-    return _FILENAME_BAD_RE.sub("", flat).strip().strip(".") or "download"
+    return _safe_filename(arcname.replace("/", " - "))
 
 
 # User-Agent strings are unbounded; cap what we persist so a hostile client
@@ -1235,22 +1236,23 @@ def _counting_stream(source, on_done):
             log.exception("download-log finish failed")
 
 
-def _logged_zip_response(
+def _start_download_log(
     request: Request,
-    stem: str,
-    members: list[tuple[str, Path]],
     *,
     kind: str,
     target_id: int,
     title: str,
-) -> StreamingResponse:
-    """Stream `members` as a ZIP while recording the download in download_log:
-    a row opens here with the estimated size, then closes with the actual bytes
-    delivered and a final status when the stream ends or the client disconnects.
-    Logging is best-effort — every DB call is guarded so it can never break the
-    download itself."""
+    file_count: int,
+    planned_bytes: int,
+    detail: str,
+):
+    """Open a download_log row and return the on_done callback that closes it
+    (fed to _counting_stream). Shared by the ZIP and loose-file responses so
+    the audit fields the account-sharing monitor reads can't drift between the
+    two paths. Logging is best-effort — every DB call is guarded so it can
+    never break the download itself. `detail` is the free-form tail of the
+    audit log line (e.g. 'files=12' or the single file's name)."""
     db = request.app.state.db
-    file_count, planned_bytes = _download_summary(members)
     ip = _client_ip(request)
     # The session carries the display name (not the login handle); store it as
     # the who-snapshot so the row stays legible after the account is deleted.
@@ -1272,29 +1274,55 @@ def _logged_zip_response(
     except Exception:
         log.exception("download-log start failed")
     log.info(
-        "download user=%s id=%s ip=%s kind=%s target=%s files=%d bytes=%d",
+        "download user=%s id=%s ip=%s kind=%s target=%s %s bytes=%d",
         who or "?", request.session.get("user_id"), ip,
-        kind, target_id, file_count, planned_bytes,
+        kind, target_id, detail, planned_bytes,
     )
 
     def _done(sent: int, final: str) -> None:
         if log_id is not None:
             db.finish_download_log(log_id, sent, final)
 
+    return _done
+
+
+def _logged_zip_response(
+    request: Request,
+    stem: str,
+    members: list[tuple[str, Path]],
+    *,
+    kind: str,
+    target_id: int,
+    title: str,
+) -> StreamingResponse:
+    """Stream `members` as a ZIP while recording the download in download_log:
+    a row opens here with the estimated size, then closes with the actual bytes
+    delivered and a final status when the stream ends or the client disconnects."""
+    file_count, planned_bytes = _download_summary(members)
+    done = _start_download_log(
+        request, kind=kind, target_id=target_id, title=title,
+        file_count=file_count, planned_bytes=planned_bytes,
+        detail=f"files={file_count}",
+    )
     return StreamingResponse(
-        _counting_stream(zipstream.zip_stream(members), _done),
+        _counting_stream(zipstream.zip_stream(members), done),
         media_type="application/zip",
         headers=_zip_headers(stem),
     )
 
 
-def _file_stream(path: Path, chunk_size: int = 64 * 1024):
-    """Yield a file's bytes in chunks for a streamed single-file download."""
+def _file_stream(path: Path, limit: int, chunk_size: int = 64 * 1024):
+    """Yield up to `limit` bytes of a file in chunks for a streamed single-file
+    download. The cap matches the Content-Length advertised from a pre-stream
+    stat, so a file still being written to (a concurrent import/re-tag) can't
+    overrun the declared length and kill the response mid-stream."""
+    remaining = limit
     with open(path, "rb") as f:
-        while True:
-            chunk = f.read(chunk_size)
+        while remaining > 0:
+            chunk = f.read(min(chunk_size, remaining))
             if not chunk:
                 break
+            remaining -= len(chunk)
             yield chunk
 
 
@@ -1314,44 +1342,19 @@ def _logged_file_response(
     the per-file bytes still land in the activity log and can't be used to slip
     under the account-sharing monitor. `kind` is suffixed '-file' so the log
     distinguishes these from a single-archive ZIP download."""
-    db = request.app.state.db
     try:
         size = path.stat().st_size
     except OSError:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    ip = _client_ip(request)
-    who = request.session.get("name", "") or ""
-    log_id: Optional[int] = None
-    try:
-        log_id = db.start_download_log(
-            user_id=request.session.get("user_id"),
-            username=who,
-            role=request.session.get("role", "") or "",
-            ip=ip,
-            user_agent=_user_agent(request),
-            kind=kind,
-            target_id=target_id,
-            title=title,
-            file_count=1,
-            planned_bytes=size,
-        )
-    except Exception:
-        log.exception("download-log start failed")
-    log.info(
-        "download user=%s id=%s ip=%s kind=%s target=%s file=%s bytes=%d",
-        who or "?", request.session.get("user_id"), ip,
-        kind, target_id, download_name, size,
+    done = _start_download_log(
+        request, kind=kind, target_id=target_id, title=title,
+        file_count=1, planned_bytes=size, detail=f"file={download_name}",
     )
-
-    def _done(sent: int, final: str) -> None:
-        if log_id is not None:
-            db.finish_download_log(log_id, sent, final)
-
     media_type = (
         mimetypes.guess_type(download_name)[0] or "application/octet-stream"
     )
     return StreamingResponse(
-        _counting_stream(_file_stream(path), _done),
+        _counting_stream(_file_stream(path, size), done),
         media_type=media_type,
         headers={
             "Content-Disposition": _content_disposition(download_name),
@@ -1405,13 +1408,17 @@ def _download_summary(members: list[tuple[str, Path]]) -> tuple[int, int]:
 
 
 def _stash_plan(
-    app, kind: str, target_id: int, members: list[tuple[str, Path]]
+    app, kind: str, target_id: int, members: list[tuple[str, Path]],
+    token: Optional[str] = None,
 ) -> str:
-    """Cache a resolved member list under a fresh token; return the token.
-    Prunes expired entries and evicts the oldest once over the cap."""
+    """Cache a resolved member list and return its token (fresh unless given).
+    Prunes expired entries and evicts the oldest once over the cap. The
+    per-file endpoints pass `token` to re-stash a fresh walk under the plan id
+    the client is already iterating, so one cache miss doesn't turn into a
+    re-walk on every remaining file of the run."""
     plans: dict = app.state.download_plans
     now = time.monotonic()
-    token = secrets.token_urlsafe(16)
+    token = token or secrets.token_urlsafe(16)
     with _download_plans_lock:
         for tok in [t for t, e in plans.items() if now - e["created"] > _PLAN_TTL]:
             plans.pop(tok, None)
@@ -1427,43 +1434,45 @@ def _stash_plan(
     return token
 
 
+def _load_plan(
+    app, token: Optional[str], kind: str, target_id: int, *, consume: bool
+) -> Optional[list[tuple[str, Path]]]:
+    """The member list stashed under `token` iff it exists, is fresh, and
+    matches the kind/target; None on any miss (the caller walks fresh). With
+    `consume` the entry is popped (one-shot, for the single ZIP download);
+    without it the entry stays and its TTL clock restarts, so the many
+    per-file requests of one unzipped run keep the plan alive for as long as
+    the run is actually progressing."""
+    if not token:
+        return None
+    now = time.monotonic()
+    with _download_plans_lock:
+        plans = app.state.download_plans
+        entry = plans.pop(token, None) if consume else plans.get(token)
+        if entry is None:
+            return None
+        if entry["kind"] != kind or entry["target_id"] != target_id:
+            return None
+        if now - entry["created"] > _PLAN_TTL:
+            return None
+        if not consume:
+            entry["created"] = now
+    return entry["members"]
+
+
 def _take_plan(
     app, token: Optional[str], kind: str, target_id: int
 ) -> Optional[list[tuple[str, Path]]]:
-    """Pop and return the member list for `token` iff it exists, is fresh, and
-    matches the kind/target. Otherwise None (the caller walks fresh)."""
-    if not token:
-        return None
-    with _download_plans_lock:
-        entry = app.state.download_plans.pop(token, None)
-    if entry is None:
-        return None
-    if entry["kind"] != kind or entry["target_id"] != target_id:
-        return None
-    if time.monotonic() - entry["created"] > _PLAN_TTL:
-        return None
-    return entry["members"]
+    """Pop and return the member list for `token` (see _load_plan)."""
+    return _load_plan(app, token, kind, target_id, consume=True)
 
 
 def _peek_plan(
     app, token: Optional[str], kind: str, target_id: int
 ) -> Optional[list[tuple[str, Path]]]:
-    """Like _take_plan but leaves the plan in place, so the many per-file
-    requests of one unzipped download all reuse a single stashed walk instead
-    of consuming it on the first file. Same freshness/kind/target guards;
-    returns None on any miss so the caller re-walks (self-healing). The plan
-    still expires on its own TTL."""
-    if not token:
-        return None
-    with _download_plans_lock:
-        entry = app.state.download_plans.get(token)
-    if entry is None:
-        return None
-    if entry["kind"] != kind or entry["target_id"] != target_id:
-        return None
-    if time.monotonic() - entry["created"] > _PLAN_TTL:
-        return None
-    return entry["members"]
+    """Like _take_plan but leaves the plan in place and slides its TTL, for
+    the per-file requests of an unzipped download (see _load_plan)."""
+    return _load_plan(app, token, kind, target_id, consume=False)
 
 
 def _album_members(db, root, album) -> list[tuple[str, Path]]:
@@ -1579,10 +1588,7 @@ def album_download(request: Request, album_id: int, plan: Optional[str] = None):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _take_plan(request.app, plan, "album", album_id)
     if members is None:
-        album_dir = _album_dir(root, album)
-        if album_dir is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+        members = _album_members(db, root, album)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     artist = db.get_artist(album["artist_id"])
@@ -1628,8 +1634,10 @@ def artist_download(request: Request, artist_id: int, plan: Optional[str] = None
 # own attachment (the modal's JS walks index=0..file_count-1) so the tracks
 # land directly in a phone's download folder with nothing to unzip. Each
 # request reuses the same stashed plan via _peek_plan (which, unlike _take_plan,
-# doesn't consume it) and indexes into that deterministic member list; a cache
-# miss re-walks, and _zip_members' sort keeps the index meaning the same file.
+# doesn't consume it and slides its TTL so an in-progress run never expires)
+# and indexes into that deterministic member list; a cache miss re-walks and
+# re-stashes under the same token, and _zip_members' sort keeps the index
+# meaning the same file.
 
 
 @router.get("/ui/albums/{album_id}/download/file", include_in_schema=False)
@@ -1649,10 +1657,9 @@ def album_download_file(
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _peek_plan(request.app, plan, "album", album_id)
     if members is None:
-        album_dir = _album_dir(root, album)
-        if album_dir is None:
-            return Response(status_code=status.HTTP_404_NOT_FOUND)
-        members = _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
+        members = _album_members(db, root, album)
+        if plan and members:
+            _stash_plan(request.app, "album", album_id, members, token=plan)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     arcname, path = members[index]
@@ -1681,6 +1688,8 @@ def artist_download_file(
     members = _peek_plan(request.app, plan, "artist", artist_id)
     if members is None:
         members, _count = _artist_members(db, root, artist_id)
+        if plan and members:
+            _stash_plan(request.app, "artist", artist_id, members, token=plan)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     arcname, path = members[index]

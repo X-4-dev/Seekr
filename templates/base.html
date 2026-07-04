@@ -84,38 +84,50 @@
     })();
 
     // Tracks toggle: a "tracks" button loads its panel on first click and
-    // hides it on the next. When the panel is already open we clear it and
-    // stop the event in the capture phase so htmx never fires its GET — only
-    // re-opening re-fetches. Shared by the artist + wanted pages.
+    // hides it on the next. When the panel is open (or its load is still in
+    // flight) we treat the click as a close/cancel and stop the event in the
+    // capture phase so htmx never fires its GET — only re-opening re-fetches.
+    // aria-expanded therefore tracks intent (open or loading-toward-open)
+    // synchronously, which is what toggleAllTracks keys off; a response that
+    // lands after its toggle was collapsed is discarded by the afterSwap
+    // guard below. Shared by the artist + wanted pages.
     document.addEventListener("click", function (e) {
       var btn = e.target.closest(".tracks-toggle");
       if (!btn) return;
       var sel = btn.getAttribute("hx-target");
       var panel = sel ? document.querySelector(sel) : null;
-      if (panel && panel.firstElementChild) {
+      var open = (panel && panel.firstElementChild) ||
+                 btn.getAttribute("aria-expanded") === "true";
+      if (open) {
         e.stopImmediatePropagation();
         e.preventDefault();
-        panel.replaceChildren();
+        if (panel) panel.replaceChildren();
         btn.setAttribute("aria-expanded", "false");
       } else {
         btn.setAttribute("aria-expanded", "true");
       }
     }, true);
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      var id = e.target.id;
+      if (!id) return;
+      var btn = document.querySelector('.tracks-toggle[hx-target="#' + id + '"]');
+      if (btn && btn.getAttribute("aria-expanded") !== "true") {
+        e.target.replaceChildren();
+      }
+    });
 
     // Show/hide all tracks (artist page). Reuses each row's own "tracks"
     // button — which loads or clears its panel — by clicking only the ones
-    // not already in the target state. Scoped to #albums-wrap, whose rows are
-    // the server-filtered album set, so this respects the owned/type filter.
+    // not already in (or loading toward) the target state per aria-expanded.
+    // Scoped to #albums-wrap, whose rows are the server-filtered album set,
+    // so this respects the owned/type filter.
     window.toggleAllTracks = function (btn) {
       var show = btn.getAttribute("aria-pressed") !== "true";
       var scope = btn.closest("#albums-wrap") || document;
       scope.querySelectorAll(".tracks-toggle").forEach(function (t) {
-        var sel = t.getAttribute("hx-target");
-        var panel = sel ? document.querySelector(sel) : null;
-        var open = !!(panel && panel.firstElementChild);
-        if (show !== open) t.click();
+        if ((t.getAttribute("aria-expanded") === "true") !== show) t.click();
       });
-      btn.setAttribute("aria-pressed", show ? "true" : "false");
+      btn.setAttribute("aria-pressed", String(show));
       btn.textContent = show ? "Hide all tracks" : "Show all tracks";
     };
 
@@ -139,10 +151,11 @@
       // Unzipped "Files" option: fetch each track as its own download so they
       // land loose in a phone's download folder (nothing to unzip). One anchor
       // click only pulls one file, and browsers throttle rapid programmatic
-      // downloads, so trigger them one at a time on a short stagger. Same-origin
-      // + the endpoint's Content-Disposition: attachment forces a save rather
-      // than navigation; the anchors attach to <body>, so closing #modal (above)
-      // doesn't interrupt the run.
+      // downloads, so trigger them one at a time on a short stagger. The
+      // download attribute keeps a non-attachment response (a 404 for a
+      // vanished file, a session-expired login page) from navigating away and
+      // killing the rest of the run; the anchors attach to <body>, so closing
+      // #modal (above) doesn't interrupt it either.
       host.addEventListener("click", function (e) {
         var btn = e.target.closest("[data-download-files]");
         if (!btn) return;
@@ -153,6 +166,7 @@
           if (i >= count) return;
           var a = document.createElement("a");
           a.href = base + "&index=" + i;
+          a.download = "";
           a.rel = "noopener";
           document.body.appendChild(a);
           a.click();
