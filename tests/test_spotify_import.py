@@ -3,13 +3,13 @@
 Covers, without network:
   - artists vs tracks mode artist-list construction (dedup, primary-artist
     grouping) with add_and_sync_artist stubbed.
-  - want_all plumbing: mark_wanted drives the wanted-marking in artists mode,
-    tracks mode never floods the Wanted page.
+  - want_scope plumbing: "all"/"popular"/"none" drive the wanted-marking in
+    artists mode, tracks mode never floods the Wanted page regardless.
   - the per_artist_hook engine extension (runs for ok+exists, failures are
     swallowed, lastfm callers unaffected).
-  - _match_playlist_tracks against a real temp Database: normalized matching,
-    owned short-circuit, best-album precedence, unmatched tally, and the
-    track-sync-first recipe.
+  - _want_albums_containing_tracks against a real temp Database: normalized
+    matching, owned short-circuit, best-album precedence, unmatched tally,
+    and the track-sync-first recipe.
 """
 
 from __future__ import annotations
@@ -127,17 +127,46 @@ class ImportSpotifyArtistsModeTest(unittest.TestCase):
         self.assertEqual(summary["total_tracks"], 3)
         self.assertNotIn("tracks_matched", summary)
 
-    def test_mark_wanted_drives_want_all(self):
+    def test_want_scope_all_drives_want_all(self):
         tracks = [(["A"], "T1"), (["B"], "T2")]
         db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist", side_effect=_ok_add()):
-            sync.import_spotify_playlist(
-                _sources(tracks), db, _PID, mode="artists", mark_wanted=True,
+            summary = sync.import_spotify_playlist(
+                _sources(tracks), db, _PID, mode="artists", want_scope="all",
             )
         self.assertEqual(sorted(db.wanted_calls), [(1, True), (2, True)])
         self.assertEqual(len(db.monitor_calls), 2)
+        self.assertEqual(summary["want_scope"], "all")
 
-    def test_without_mark_wanted_nothing_is_wanted(self):
+    def test_want_scope_popular_calls_popular_path_with_shared_n(self):
+        tracks = [(["A"], "T1"), (["B"], "T2")]
+        db = _FakeDb()
+        calls = []
+
+        def _fake_popular(sources, db_, artist_id, *, top_n=None):
+            calls.append((artist_id, top_n))
+            return {"tracks_matched": 1, "tracks_owned": 0,
+                    "tracks_unmatched": 0, "albums_marked": 1,
+                    "unmatched": [], "top_tracks_found": 1,
+                    "popularity_source": "lastfm"}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_ok_add()), \
+             patch.object(sync, "want_popular_for_artist",
+                          side_effect=_fake_popular):
+            summary = sync.import_spotify_playlist(
+                _sources(tracks), db, _PID, mode="artists",
+                want_scope="popular", popular_top_n=7,
+            )
+        # One shared N for every artist; monitor-all re-asserted per artist;
+        # no whole-discography flood.
+        self.assertEqual(sorted(calls), [(1, 7), (2, 7)])
+        self.assertEqual(len(db.monitor_calls), 2)
+        self.assertEqual(db.wanted_calls, [])
+        self.assertEqual(summary["want_scope"], "popular")
+        self.assertEqual(summary["popular_top_n"], 7)
+        self.assertEqual(summary["popular_albums_marked"], 2)
+
+    def test_default_scope_none_nothing_is_wanted(self):
         tracks = [(["A"], "T1")]
         db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist", side_effect=_ok_add()):
@@ -147,6 +176,7 @@ class ImportSpotifyArtistsModeTest(unittest.TestCase):
         self.assertEqual(db.wanted_calls, [])
         self.assertEqual(db.monitor_calls, [])
         self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["want_scope"], "none")
 
     def test_accepts_full_url(self):
         src = _sources([(["A"], "T")])
@@ -176,18 +206,19 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
         db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist",
                           side_effect=_ok_add({"A": 1, "B": 2})), \
-             patch.object(sync, "_match_playlist_tracks",
+             patch.object(sync, "_want_albums_containing_tracks",
                           side_effect=_fake_match):
             summary = sync.import_spotify_playlist(
-                _sources(tracks), db, _PID, mode="tracks", mark_wanted=True,
+                _sources(tracks), db, _PID, mode="tracks", want_scope="all",
             )
         # Guest never added; each primary artist hooked with its own titles.
         self.assertEqual(summary["unique_artists"], 2)
         self.assertEqual(sorted(hooked), [(1, ["T1", "T2"]), (2, ["T3"])])
         self.assertEqual(summary["tracks_matched"], 3)
         self.assertEqual(summary["albums_marked"], 2)
-        # Tracks mode never floods the Wanted page, even with mark_wanted.
+        # Tracks mode never floods the Wanted page, whatever scope was posted.
         self.assertEqual(db.wanted_calls, [])
+        self.assertNotIn("popular_albums_marked", summary)
 
     def test_hook_runs_for_existing_artists_too(self):
         tracks = [(["A"], "T1")]
@@ -204,7 +235,7 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
 
         with patch.object(sync, "add_and_sync_artist",
                           side_effect=_fake_exists), \
-             patch.object(sync, "_match_playlist_tracks",
+             patch.object(sync, "_want_albums_containing_tracks",
                           side_effect=_fake_match):
             summary = sync.import_spotify_playlist(
                 _sources(tracks), _FakeDb(), _PID, mode="tracks",
@@ -221,7 +252,7 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
                     "unmatched": ["Rare B-side"]}
 
         with patch.object(sync, "add_and_sync_artist", side_effect=_ok_add()), \
-             patch.object(sync, "_match_playlist_tracks",
+             patch.object(sync, "_want_albums_containing_tracks",
                           side_effect=_fake_match):
             summary = sync.import_spotify_playlist(
                 _sources(tracks), _FakeDb(), _PID, mode="tracks",
@@ -245,7 +276,7 @@ class PerArtistHookEngineTest(unittest.TestCase):
             summary = sync._import_artist_list(
                 SimpleNamespace(), _FakeDb(), self._artists(),
                 seed_key="playlist", seed_value="p",
-                want_all=False, per_artist_hook=_boom,
+                want_scope="none", per_artist_hook=_boom,
             )
         # The artist still counts as added despite the hook failure.
         self.assertEqual(summary["added"], 1)
@@ -262,13 +293,13 @@ class PerArtistHookEngineTest(unittest.TestCase):
         # No kwargs given: monitor-all still wants everything (lastfm path).
         self.assertEqual(db.wanted_calls, [(1, True)])
 
-    def test_want_all_false_skips_wanted_marking(self):
+    def test_want_scope_none_skips_wanted_marking(self):
         db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist",
                           side_effect=_ok_add()):
             sync._import_artist_list(
                 SimpleNamespace(), db, self._artists(),
-                seed_key="tag", seed_value="t", want_all=False,
+                seed_key="tag", seed_value="t", want_scope="none",
             )
         self.assertEqual(db.wanted_calls, [])
         self.assertEqual(db.monitor_calls, [])
@@ -283,8 +314,8 @@ def _album_record(title, year=2000, *, release_type="Album"):
     }
 
 
-class MatchPlaylistTracksTest(unittest.TestCase):
-    """_match_playlist_tracks against a real on-disk Database."""
+class WantAlbumsContainingTracksTest(unittest.TestCase):
+    """_want_albums_containing_tracks against a real on-disk Database."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -322,7 +353,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
             "Greatest Hits", ["Song A"], year=2010, release_type="Compilation",
         )
         studio = self._add_album("Debut", ["Song A", "Song B"], year=2000)
-        stats = sync._match_playlist_tracks(
+        stats = sync._want_albums_containing_tracks(
             SimpleNamespace(), self.db, self.artist_id, ["Song A"],
         )
         self.assertEqual(stats["tracks_matched"], 1)
@@ -332,7 +363,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
 
     def test_normalized_matching(self):
         album = self._add_album("Debut", ["Café del Mar"])
-        stats = sync._match_playlist_tracks(
+        stats = sync._want_albums_containing_tracks(
             SimpleNamespace(), self.db, self.artist_id, ["cafe del mar"],
         )
         self.assertEqual(stats["tracks_matched"], 1)
@@ -342,7 +373,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
         owned = self._add_album("Debut", ["Song A"])
         self.db.set_owned(owned, True)
         other = self._add_album("Live at X", ["Song A"], release_type="Live")
-        stats = sync._match_playlist_tracks(
+        stats = sync._want_albums_containing_tracks(
             SimpleNamespace(), self.db, self.artist_id, ["Song A"],
         )
         self.assertEqual(stats["tracks_owned"], 1)
@@ -352,7 +383,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
 
     def test_unmatched_titles_tallied(self):
         self._add_album("Debut", ["Song A"])
-        stats = sync._match_playlist_tracks(
+        stats = sync._want_albums_containing_tracks(
             SimpleNamespace(), self.db, self.artist_id,
             ["Song A", "Never Heard Of It"],
         )
@@ -362,7 +393,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
 
     def test_same_album_marked_once(self):
         album = self._add_album("Debut", ["Song A", "Song B"])
-        stats = sync._match_playlist_tracks(
+        stats = sync._want_albums_containing_tracks(
             SimpleNamespace(), self.db, self.artist_id, ["Song A", "Song B"],
         )
         self.assertEqual(stats["tracks_matched"], 2)
@@ -374,7 +405,7 @@ class MatchPlaylistTracksTest(unittest.TestCase):
         # the matcher must try a track fetch before matching.
         self.db.upsert_albums(self.artist_id, [_album_record("Debut")])
         with patch.object(sync, "fetch_tracks_only_for_artist") as fetch:
-            stats = sync._match_playlist_tracks(
+            stats = sync._want_albums_containing_tracks(
                 SimpleNamespace(), self.db, self.artist_id, ["Song A"],
             )
         fetch.assert_called_once()

@@ -13,7 +13,14 @@ from typing import Iterator, Optional
 
 from matching import normalize_title
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
+from . import (
+    BaseClient,
+    RateLimiter,
+    RemoteAlbum,
+    RemoteArtistMeta,
+    RemoteTopTrack,
+    RemoteTrack,
+)
 
 log = logging.getLogger(__name__)
 
@@ -304,3 +311,48 @@ class DeezerClient(BaseClient):
             params = None
 
         return tracks if tracks else None
+
+    def top_tracks(
+        self, deezer_artist_id: int, limit: int = 10,
+    ) -> list[RemoteTopTrack]:
+        """Return an artist's most-streamed tracks via /artist/{id}/top,
+        most popular first, following the `next` cursor like fetch_tracks.
+
+        This is the popularity fallback behind Last.fm, best-effort by
+        design: it never raises. An error envelope (code 800 = unknown
+        artist, a normal miss), a transport failure, or a failure partway
+        through pagination all degrade to whatever was collected so far
+        (possibly ``[]``) — the caller treats an empty result as "no
+        popularity data", never as an aborted import. (Contrast
+        list_albums_with_catalog, where a partial listing must raise.)
+        """
+        url: Optional[str] = f"/artist/{deezer_artist_id}/top"
+        params: Optional[dict] = {"limit": min(limit, 100)}
+        out: list[RemoteTopTrack] = []
+
+        while url and len(out) < limit:
+            data = self.get(url, params=params)
+            if not data:
+                break
+            err = data.get("error")
+            if isinstance(err, dict):
+                if err.get("code") == _DEEZER_DATA_NOT_FOUND:
+                    log.debug(
+                        "Deezer artist %s unknown (no top tracks)",
+                        deezer_artist_id,
+                    )
+                else:
+                    log.warning(
+                        "Deezer /artist/%s/top returned an error: %s",
+                        deezer_artist_id, err.get("message") or err,
+                    )
+                break
+            for item in data.get("data") or []:
+                title = (item.get("title") or "").strip()
+                if not title:
+                    continue
+                out.append(RemoteTopTrack(title=title, rank=len(out) + 1))
+            url = data.get("next")
+            params = None
+
+        return out[:limit]

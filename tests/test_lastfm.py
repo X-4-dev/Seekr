@@ -169,6 +169,86 @@ class SimilarArtistsParseTest(unittest.TestCase):
         self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
 
 
+class TopTracksParseTest(unittest.TestCase):
+    """artist.getTopTracks parsing — mirrors TopArtistsParseTest: request
+    params, mbid-over-name keying, null tolerance, and the never-raises
+    contract (popularity is discovery data)."""
+
+    def _client(self) -> LastfmClient:
+        return LastfmClient("key", "ua")
+
+    def _capture(self, payload):
+        seen = {}
+
+        def _fake(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return payload
+
+        return seen, _fake
+
+    def test_request_params_and_limit_clamp(self):
+        c = self._client()
+        seen, fake = self._capture({"toptracks": {"track": []}})
+        with patch.object(c, "get_json", side_effect=fake):
+            c.top_tracks(name="Slowdive", limit=99999)
+        self.assertEqual(seen["params"]["method"], "artist.gettoptracks")
+        self.assertEqual(seen["params"]["artist"], "Slowdive")
+        self.assertEqual(seen["params"]["api_key"], "key")
+        self.assertEqual(seen["params"]["format"], "json")
+        self.assertEqual(seen["params"]["autocorrect"], 1)
+        self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+
+    def test_mbid_preferred_over_name(self):
+        c = self._client()
+        seen, fake = self._capture({"toptracks": {"track": []}})
+        with patch.object(c, "get_json", side_effect=fake):
+            c.top_tracks(mbid="abc-123", name="Slowdive")
+        self.assertEqual(seen["params"]["mbid"], "abc-123")
+        self.assertNotIn("artist", seen["params"])
+
+    def test_no_identifiers_short_circuits(self):
+        c = self._client()
+        with patch.object(c, "get_json") as gj:
+            self.assertEqual(c.top_tracks(), [])
+            self.assertEqual(c.top_tracks(name="   "), [])
+        gj.assert_not_called()
+
+    def test_titles_in_order_with_1_based_ranks(self):
+        c = self._client()
+        payload = {"toptracks": {"track": [
+            {"name": "Alison"},
+            {"name": "When the Sun Hits"},
+            {"name": "Sugar for the Pill"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_tracks(name="Slowdive", limit=3)
+        self.assertEqual([t.title for t in out],
+                         ["Alison", "When the Sun Hits", "Sugar for the Pill"])
+        self.assertEqual([t.rank for t in out], [1, 2, 3])
+
+    def test_drops_nameless_and_garbage_entries(self):
+        c = self._client()
+        payload = {"toptracks": {"track": [
+            {"name": ""},
+            "garbage",
+            {"nomame": "x"},
+            {"name": "  Real  "},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_tracks(name="X")
+        self.assertEqual([(t.title, t.rank) for t in out], [("Real", 1)])
+
+    def test_missing_or_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, {}, {"toptracks": None}, {"toptracks": {}},
+                        {"toptracks": {"track": None}},
+                        {"toptracks": {"track": "garbage"}},
+                        {"error": 6, "message": "artist not found"}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.top_tracks(name="x"), [], payload)
+
+
 # ---------------------------------------------------------------------------
 # Lane / rate-floor configuration
 # ---------------------------------------------------------------------------
@@ -445,6 +525,111 @@ class ImportLastfmTagTest(unittest.TestCase):
                 monitor_mode="selected",
             )
         self.assertEqual(db.wanted_calls, [])
+
+    def test_want_scope_popular_marks_via_popular_path(self):
+        # Popular scope: monitor-all is re-asserted per artist (new AND
+        # existing — same invariant as want-all), the popular path runs with
+        # one shared N, and the whole-discography flood never happens.
+        artists = [
+            {"name": "New", "mbid": "u1"},
+            {"name": "Old", "mbid": "u2"},
+            {"name": "Nodata", "mbid": "u3"},
+        ]
+
+        def _fake_add(sources, db, *, source_artist_id, **kw):
+            if source_artist_id == "u2":
+                return {"status": "exists", "existed_by": "cross_ref",
+                        "artist_id": 9, "albums_synced": 0, "tracks_fetched": 0}
+            aid = 7 if source_artist_id == "u1" else 11
+            return {"status": "ok", "existed_by": None, "artist_id": aid,
+                    "albums_synced": 2, "tracks_fetched": 0}
+
+        calls = []
+
+        def _fake_popular(sources, db, artist_id, *, top_n=None):
+            calls.append((artist_id, top_n))
+            if artist_id == 11:  # no popularity data anywhere
+                return {"tracks_matched": 0, "tracks_owned": 0,
+                        "tracks_unmatched": 0, "albums_marked": 0,
+                        "unmatched": [], "top_tracks_found": 0,
+                        "popularity_source": None}
+            return {"tracks_matched": 4, "tracks_owned": 1,
+                    "tracks_unmatched": 1, "albums_marked": 2,
+                    "unmatched": ["x"], "top_tracks_found": 5,
+                    "popularity_source": "lastfm"}
+
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "want_popular_for_artist",
+                          side_effect=_fake_popular):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25,
+                monitor_mode="all", want_scope="popular", popular_top_n=5,
+            )
+        # One shared N for every artist, incl. the pre-existing one.
+        self.assertEqual(sorted(calls), [(7, 5), (9, 5), (11, 5)])
+        self.assertEqual(sorted(db.monitor_calls),
+                         [(7, "all"), (9, "all"), (11, "all")])
+        # No whole-discography wanting.
+        self.assertEqual(db.wanted_calls, [])
+        # Summary tallies: sums plus the no-data bucket (sorted names).
+        self.assertEqual(summary["popular_top_n"], 5)
+        self.assertEqual(summary["popular_albums_marked"], 4)
+        self.assertEqual(summary["popular_tracks_matched"], 8)
+        self.assertEqual(summary["popular_tracks_owned"], 2)
+        self.assertEqual(summary["popular_tracks_unmatched"], 2)
+        self.assertEqual(summary["popular_no_data"], 1)
+        self.assertEqual(summary["popular_no_data_names"], ["Nodata"])
+
+    def test_want_scope_popular_respects_monitor_gate(self):
+        # 'selected'/'none' monitor modes never want — popular included.
+        artists = [{"name": "New", "mbid": "u1"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 7,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        db = _FakeDb()
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "want_popular_for_artist") as popular:
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), db, "shoegaze", 25,
+                monitor_mode="selected", want_scope="popular",
+            )
+        popular.assert_not_called()
+        self.assertEqual(db.wanted_calls, [])
+        self.assertEqual(db.monitor_calls, [])
+        # The popular keys still exist (zeroed) so the UI block renders.
+        self.assertEqual(summary["popular_albums_marked"], 0)
+
+    def test_want_scope_popular_resolves_default_n_once(self):
+        # popular_top_n=None resolves SEEKR_POPULAR_TRACKS_DEFAULT (built-in
+        # 10) once up front; every artist sees the same value.
+        artists = [{"name": "A", "mbid": "u1"}, {"name": "B", "mbid": "u2"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None,
+                    "artist_id": 1 if kw["name"] == "A" else 2,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        calls = []
+
+        def _fake_popular(sources, db, artist_id, *, top_n=None):
+            calls.append(top_n)
+            return {"tracks_matched": 0, "tracks_owned": 0,
+                    "tracks_unmatched": 0, "albums_marked": 0,
+                    "unmatched": [], "top_tracks_found": 1,
+                    "popularity_source": "lastfm"}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add), \
+             patch.object(sync, "want_popular_for_artist",
+                          side_effect=_fake_popular):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+                monitor_mode="all", want_scope="popular",
+            )
+        self.assertEqual(calls, [10, 10])
+        self.assertEqual(summary["popular_top_n"], 10)
 
     def test_resync_existing_refreshes_only_existing_artists(self):
         # With resync_existing the importer re-syncs artists that already

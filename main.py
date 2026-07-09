@@ -28,7 +28,7 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
@@ -65,6 +65,7 @@ from sync import (
     summarize_sync_reports,
     sync_all_artists,
     sync_artist,
+    want_popular_for_artist,
 )
 
 _LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -273,6 +274,7 @@ _SESSION_SECRET = _load_or_create_session_secret()
 # ---------------------------------------------------------------------------
 
 MonitorMode = Literal["all", "selected", "none"]
+WantScope = Literal["all", "popular", "none"]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
 
 
@@ -288,6 +290,13 @@ class ArtistAddRequest(BaseModel):
     If no cross-refs are provided and the artist is anchored on a
     non-Discogs source, the server falls back to name-based resolution
     on MB and Deezer so the initial sync has something to work with.
+
+    `want` marks albums Wanted after the add: 'all' wants the whole
+    unowned discography; 'popular' wants only the albums containing the
+    artist's `popular_top_n` most-streamed tracks (Last.fm, Deezer
+    fallback; `popular_top_n=None` uses SEEKR_POPULAR_TRACKS_DEFAULT).
+    Defaults to 'none' — this endpoint never wanted anything before, and
+    the `seekr` CLI scan posts here.
     """
     source: ArtistSource
     source_artist_id: str
@@ -298,6 +307,8 @@ class ArtistAddRequest(BaseModel):
     mb_id: Optional[str] = None
     deezer_id: Optional[int] = None
     monitor_mode: MonitorMode = "all"
+    want: WantScope = "none"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
 
 
 class MonitorModeRequest(BaseModel):
@@ -309,13 +320,19 @@ class LastfmTagImportRequest(BaseModel):
 
     Each returned artist is added anchored on its MusicBrainz id and given an
     initial sync. `monitor_mode` defaults to 'all', so every album of every
-    imported artist is monitored. `resync_existing` re-syncs artists that are
-    already in the library (refreshing their discographies) instead of leaving
-    them as-is; off by default because it spends rate-limited source calls.
+    imported artist is monitored. `want_scope` picks what lands on the Wanted
+    page per artist: 'all' (the default — today's implicit behavior) wants the
+    whole unowned discography, 'popular' only the albums containing each
+    artist's `popular_top_n` most-streamed tracks, 'none' nothing.
+    `resync_existing` re-syncs artists that are already in the library
+    (refreshing their discographies) instead of leaving them as-is; off by
+    default because it spends rate-limited source calls.
     """
     tag: str
     count: int = 25
     monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
 
 
@@ -324,13 +341,19 @@ class LastfmSimilarImportRequest(BaseModel):
 
     Each returned artist is added anchored on its MusicBrainz id and given an
     initial sync. `monitor_mode` defaults to 'all', so every album of every
-    imported artist is monitored. `resync_existing` re-syncs artists that are
-    already in the library (refreshing their discographies) instead of leaving
-    them as-is; off by default because it spends rate-limited source calls.
+    imported artist is monitored. `want_scope` picks what lands on the Wanted
+    page per artist: 'all' (the default — today's implicit behavior) wants the
+    whole unowned discography, 'popular' only the albums containing each
+    artist's `popular_top_n` most-streamed tracks, 'none' nothing.
+    `resync_existing` re-syncs artists that are already in the library
+    (refreshing their discographies) instead of leaving them as-is; off by
+    default because it spends rate-limited source calls.
     """
     artist: str
     count: int = 25
     monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
 
 
@@ -818,12 +841,36 @@ def add_artist(body: ArtistAddRequest):
                 "detail": "Artist already monitored",
                 "artist_id": result["artist_id"],
             })
-        return {
+        result = {
             "status": "exists",
             "artist_id": result["artist_id"],
             "albums_synced": 0,
             "tracks_fetched": 0,
         }
+    return _apply_want_scope(result, body)
+
+
+def _apply_want_scope(result: dict, body: ArtistAddRequest) -> dict:
+    """Post-add wanting for POST /artists, per `body.want` — mirrors the UI
+    add's want step (web.add_artist). Runs on a fresh add ("ok") and on an
+    exact re-add ("exists"); the 409 cross-ref branch raises before this. An
+    existing artist may never have had tracks fetched, so the want-all path
+    fills them first (the popular matcher does its own fetch)."""
+    if body.want == "all":
+        if db.artist_needs_track_sync(result["artist_id"]):
+            try:
+                fetch_tracks_only_for_artist(sources, db, result["artist_id"])
+            except Exception:
+                log.exception(
+                    "track fetch failed for artist %s", result["artist_id"],
+                )
+        db.set_wanted_for_artist(result["artist_id"], True)
+        result = {**result, "wanted": "all"}
+    elif body.want == "popular":
+        stats = want_popular_for_artist(
+            sources, db, result["artist_id"], top_n=body.popular_top_n,
+        )
+        result = {**result, "wanted": "popular", "popular": stats}
     return result
 
 
@@ -845,6 +892,8 @@ def import_lastfm_tag_endpoint(body: LastfmTagImportRequest):
     return import_lastfm_tag(
         sources, db, tag, body.count,
         monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
     )
 
@@ -867,6 +916,8 @@ def import_lastfm_similar_endpoint(body: LastfmSimilarImportRequest):
     return import_lastfm_similar(
         sources, db, artist, body.count,
         monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
     )
 

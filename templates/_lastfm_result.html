@@ -26,6 +26,14 @@
       <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
       {% endif %}
     </ul>
+    {% if summary.popular_albums_marked is defined %}
+    <ul class="results">
+      <li class="result"><span class="rname">Popular albums marked wanted (top {{ summary.popular_top_n }} tracks)</span><strong>{{ summary.popular_albums_marked }}</strong></li>
+      <li class="result"><span class="rname">Top tracks already owned</span><strong>{{ summary.popular_tracks_owned }}</strong></li>
+      <li class="result"><span class="rname">Top tracks not matched to an album</span><strong>{{ summary.popular_tracks_unmatched }}</strong></li>
+      {{ result_row("No popularity data (nothing marked)", summary.popular_no_data, summary.popular_no_data_names) }}
+    </ul>
+    {% endif %}
     {% if summary.added %}
     <p><a href="/ui">View your library →</a></p>
     {% endif %}

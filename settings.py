@@ -144,6 +144,16 @@ SECTIONS = (
                 value_type="bool",
                 default="1",
             ),
+            Setting(
+                "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",
+                "Default top-track count for the 'popular releases only' "
+                "wanted scope when adding or importing artists: the albums "
+                "containing the artist's N most-streamed tracks (Last.fm, "
+                "Deezer fallback) are marked wanted.",
+                editable=True,
+                value_type="int", min_value=1, max_value=100,
+                default="10",
+            ),
         ),
     },
     {

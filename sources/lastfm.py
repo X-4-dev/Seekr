@@ -21,7 +21,7 @@ import logging
 import re
 from typing import Optional
 
-from . import BaseClient, RateLimiter
+from . import BaseClient, RateLimiter, RemoteTopTrack
 
 log = logging.getLogger(__name__)
 
@@ -211,4 +211,56 @@ class LastfmClient(BaseClient):
                 continue
             mbid = (item.get("mbid") or "").strip() or None
             out.append({"name": name, "mbid": mbid})
+        return out
+
+    def top_tracks(
+        self,
+        *,
+        mbid: Optional[str] = None,
+        name: Optional[str] = None,
+        limit: int = 10,
+    ) -> list[RemoteTopTrack]:
+        """Return an artist's most-streamed tracks via artist.getTopTracks,
+        most popular first.
+
+        Looks up by MusicBrainz id when available (unambiguous), else by
+        name with ``autocorrect=1`` so redirected artist names fold onto
+        their canonical page. Popularity is discovery data, not
+        sync-integrity data, so this never raises: a transport failure, an
+        error payload ({"error": 6, ...} fails the container check), or no
+        usable input all return ``[]``.
+        """
+        params = {
+            "method": "artist.gettoptracks",
+            "api_key": self._api_key,
+            "format": "json",
+            "limit": max(1, min(int(limit), MAX_LIMIT)),
+            "autocorrect": 1,
+        }
+        if mbid:
+            params["mbid"] = mbid
+        elif name and name.strip():
+            params["artist"] = name.strip()
+        else:
+            return []
+
+        data = self.get_json(API_BASE, params=params)
+        if not data:
+            return []
+
+        container = data.get("toptracks")
+        if not isinstance(container, dict):
+            return []
+        tracks = container.get("track")
+        if not isinstance(tracks, list):
+            return []
+
+        out: list[RemoteTopTrack] = []
+        for item in tracks:
+            if not isinstance(item, dict):
+                continue
+            title = (item.get("name") or "").strip()
+            if not title:
+                continue
+            out.append(RemoteTopTrack(title=title, rank=len(out) + 1))
         return out

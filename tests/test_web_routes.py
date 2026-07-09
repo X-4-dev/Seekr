@@ -1158,6 +1158,34 @@ class LastfmImportRouteTest(_RouteFixture):
         r = self.client.get("/ui/partials/lastfm-status", headers=_HEADERS)
         self.assertIn("Import failed", r.text)
 
+    def test_want_scope_and_top_n_forwarded(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "shoegaze", "want_scope": "popular",
+                      "popular_top_n": "5"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 5)
+
+    def test_want_scope_junk_and_top_n_out_of_range_fall_back(self):
+        # Junk scope pins to "all" (today's implicit behavior); an
+        # out-of-range N becomes None so sync resolves the setting default.
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "x", "want_scope": "bogus",
+                      "popular_top_n": "0"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["want_scope"], "all")
+        self.assertIsNone(kw["popular_top_n"])
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
@@ -1173,7 +1201,7 @@ class SpotifyImportRouteTest(_RouteFixture):
         "already_existing_names": ["B"], "no_mbid_names": [],
         "mode": "artists", "playlist_id": _PID, "playlist_name": "Test Mix",
         "total_tracks": 12, "truncated": False, "unique_artists": 2,
-        "mark_wanted": False,
+        "want_scope": "none",
     }
 
     def setUp(self):
@@ -1233,12 +1261,40 @@ class SpotifyImportRouteTest(_RouteFixture):
             self.client.post(
                 "/ui/spotify", headers=_HEADERS,
                 data={"playlist": self._PID, "mode": "tracks",
-                      "monitor_mode": "selected", "mark_wanted": "on"},
+                      "monitor_mode": "selected", "want_scope": "all"},
             )
         kw = imp.call_args.kwargs
         self.assertEqual(kw["mode"], "tracks")
         self.assertEqual(kw["monitor_mode"], "all")
-        self.assertTrue(kw["mark_wanted"])
+        # The posted scope rides through; sync ignores it in tracks mode.
+        self.assertEqual(kw["want_scope"], "all")
+
+    def test_want_scope_defaults_to_none(self):
+        # Matches the old unchecked mark_wanted checkbox: a post without the
+        # field must not start wanting discographies.
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "artists"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["want_scope"], "none")
+        self.assertIsNone(kw["popular_top_n"])
+
+    def test_popular_scope_and_top_n_forwarded(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "artists",
+                      "want_scope": "popular", "popular_top_n": "7"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 7)
 
     def test_unknown_mode_falls_back_to_artists(self):
         with self._no_csrf(), \
@@ -1358,19 +1414,70 @@ class AddArtistRouteTest(_RouteFixture):
 
     def test_add_to_wanted_marks_discography(self):
         with self._no_csrf(), patch("sync.sync_artist", side_effect=self._fake_sync):
-            self._post(add_wanted="1")
+            self._post(want_scope="all")
         artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
         wanted = self.db.get_wanted_artists()
         self.assertTrue(any(w["id"] == artist["id"] for w in wanted))
         r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
         self.assertIn("added to Wanted", r.text)
 
-    def test_add_without_wanted_leaves_unwanted(self):
+    def test_add_with_scope_none_leaves_unwanted(self):
         with self._no_csrf(), patch("sync.sync_artist", side_effect=self._fake_sync):
-            self._post()  # checkbox unchecked -> field absent
+            self._post(want_scope="none")
         artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
         wanted = self.db.get_wanted_artists()
         self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
+
+    def test_add_popular_scope_runs_popular_path(self):
+        stats = {"tracks_matched": 2, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 2, "unmatched": [], "top_tracks_found": 5,
+                 "popularity_source": "lastfm"}
+        with self._no_csrf(), \
+             patch("sync.sync_artist", side_effect=self._fake_sync), \
+             patch.object(web, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            self._post(want_scope="popular", popular_top_n="5")
+        popular.assert_called_once()
+        self.assertEqual(popular.call_args.kwargs["top_n"], 5)
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("2 popular albums added to Wanted", r.text)
+
+    def test_add_popular_no_data_reports_nothing_marked(self):
+        stats = {"tracks_matched": 0, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 0, "unmatched": [], "top_tracks_found": 0,
+                 "popularity_source": None}
+        with self._no_csrf(), \
+             patch("sync.sync_artist", side_effect=self._fake_sync), \
+             patch.object(web, "want_popular_for_artist", return_value=stats):
+            self._post(want_scope="popular")
+        r = self.client.get("/ui/partials/add-status", headers=_HEADERS)
+        self.assertIn("no popularity data found", r.text)
+        # Nothing landed on the Wanted page.
+        artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        wanted = self.db.get_wanted_artists()
+        self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
+
+    def test_add_invalid_scope_pinned_to_none(self):
+        with self._no_csrf(), \
+             patch("sync.sync_artist", side_effect=self._fake_sync), \
+             patch.object(web, "want_popular_for_artist") as popular:
+            self._post(want_scope="everything")
+        popular.assert_not_called()
+        artist = self.db.find_artist_by_any_cross_ref(discogs_id=5)
+        wanted = self.db.get_wanted_artists()
+        self.assertFalse(any(w["id"] == artist["id"] for w in wanted))
+
+    def test_add_popular_top_n_out_of_range_becomes_default(self):
+        stats = {"tracks_matched": 0, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 0, "unmatched": [], "top_tracks_found": 1,
+                 "popularity_source": "lastfm"}
+        with self._no_csrf(), \
+             patch("sync.sync_artist", side_effect=self._fake_sync), \
+             patch.object(web, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            self._post(want_scope="popular", popular_top_n="500")
+        # Out-of-range N -> None -> sync resolves the setting default.
+        self.assertIsNone(popular.call_args.kwargs["top_n"])
 
     def test_add_existing_links_to_record(self):
         aid = self._artist("Existing", discogs_id=5)
@@ -1382,7 +1489,7 @@ class AddArtistRouteTest(_RouteFixture):
         self.assertIn(f"/ui/artists/{aid}", r.text)
 
     def test_readd_existing_with_wanted_remarks(self):
-        # Re-adding a known artist with the box ticked is the way to (re-)want
+        # Re-adding a known artist with scope "all" is the way to (re-)want
         # them: no re-sync runs, but the discography lands on Wanted. The
         # existing album has no tracks yet, so the track-fetch hook fires.
         aid = self._artist("Existing", discogs_id=5)
@@ -1394,7 +1501,7 @@ class AddArtistRouteTest(_RouteFixture):
         }])
         with self._no_csrf(), patch("sync.sync_artist") as syn, \
                 patch.object(web, "fetch_tracks_only_for_artist") as fetch:
-            self._post(name="Existing", add_wanted="1")
+            self._post(name="Existing", want_scope="all")
         syn.assert_not_called()  # already known -> no re-sync
         fetch.assert_called_once()  # untracked album -> tracks fetched first
         wanted = self.db.get_wanted_artists()
@@ -2696,6 +2803,18 @@ class UsersGroupAccessTest(_RouteFixture):
     def test_add_page_hides_monitor_control(self):
         self.assertNotIn('name="monitor_mode"', self.client.get("/ui/add").text)
         self.assertNotIn('name="monitor_mode"', self.client.get("/ui/lastfm").text)
+
+    def test_member_pages_show_want_scope_with_prefilled_default(self):
+        # The 'user' group can want, so the scope select and the top-N input
+        # (prefilled from SEEKR_POPULAR_TRACKS_DEFAULT, built-in 10) render on
+        # every add/import surface.
+        for path in ("/ui/add", "/ui/lastfm", "/ui/lastfm-similar",
+                     "/ui/spotify"):
+            with self.subTest(path=path):
+                r = self.client.get(path)
+                self.assertIn('name="want_scope"', r.text)
+                self.assertIn('name="popular_top_n"', r.text)
+                self.assertIn('value="10"', r.text)
 
     def test_admin_pages_redirect(self):
         for path in ("/ui/sync", "/ui/settings", "/ui/users"):

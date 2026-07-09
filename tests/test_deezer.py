@@ -246,6 +246,77 @@ class FetchTracksTest(unittest.TestCase):
             self.assertIsNone(client.fetch_tracks(1))
 
 
+class TopTracksTest(unittest.TestCase):
+    """top_tracks is the best-effort popularity fallback: unlike the album
+    listing it must NEVER raise — a failure degrades to [] (the caller's
+    'no popularity data' path), never aborts an import worker."""
+
+    def test_limit_param_and_truncation(self):
+        client = _make_client()
+        body = {"data": [{"title": f"T{i}"} for i in range(10)]}
+        with patch.object(client, "get", return_value=body) as get:
+            out = client.top_tracks(27, limit=3)
+        self.assertEqual(get.call_args.kwargs.get("params")
+                         or get.call_args.args[1], {"limit": 3})
+        self.assertEqual([t.title for t in out], ["T0", "T1", "T2"])
+        self.assertEqual([t.rank for t in out], [1, 2, 3])
+
+    def test_pagination_follows_next_until_limit(self):
+        client = _make_client()
+        page1 = {"data": [{"title": "One"}, {"title": "Two"}],
+                 "next": "https://api.deezer.com/artist/27/top?index=2"}
+        page2 = {"data": [{"title": "Three"}]}
+        with patch.object(client, "get", side_effect=[page1, page2]) as get:
+            out = client.top_tracks(27, limit=3)
+        self.assertEqual([t.title for t in out], ["One", "Two", "Three"])
+        self.assertEqual([t.rank for t in out], [1, 2, 3])
+        # Second request follows the absolute `next` URL verbatim.
+        self.assertEqual(get.call_args.args[0], page1["next"])
+
+    def test_stops_at_limit_without_extra_page(self):
+        client = _make_client()
+        page1 = {"data": [{"title": "One"}, {"title": "Two"}],
+                 "next": "https://api.deezer.com/artist/27/top?index=2"}
+        with patch.object(client, "get", side_effect=[page1]) as get:
+            out = client.top_tracks(27, limit=2)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(get.call_count, 1)
+
+    def test_data_not_found_envelope_returns_empty(self):
+        client = _make_client()
+        body = {"error": {"type": "DataException",
+                          "message": "no data", "code": 800}}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(client.top_tracks(27), [])
+
+    def test_other_error_envelope_returns_empty_without_raising(self):
+        client = _make_client()
+        body = {"error": {"type": "Exception",
+                          "message": "Quota limit exceeded", "code": 4}}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(client.top_tracks(27), [])
+
+    def test_transport_failure_returns_empty(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(client.top_tracks(27), [])
+
+    def test_mid_pagination_failure_keeps_partial(self):
+        client = _make_client()
+        page1 = {"data": [{"title": "One"}],
+                 "next": "https://api.deezer.com/artist/27/top?index=1"}
+        with patch.object(client, "get", side_effect=[page1, None]):
+            out = client.top_tracks(27, limit=5)
+        self.assertEqual([t.title for t in out], ["One"])
+
+    def test_blank_titles_skipped(self):
+        client = _make_client()
+        body = {"data": [{"title": ""}, {"title": "  Real "}, {}]}
+        with patch.object(client, "get", return_value=body):
+            out = client.top_tracks(27)
+        self.assertEqual([(t.title, t.rank) for t in out], [("Real", 1)])
+
+
 class GetArtistMetaTest(unittest.TestCase):
     def _meta(self, payload):
         client = _make_client()

@@ -1305,6 +1305,8 @@ def import_lastfm_tag(
     count: int = 25,
     monitor_mode: str = "all",
     *,
+    want_scope: str = "all",
+    popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
@@ -1324,6 +1326,8 @@ def import_lastfm_tag(
         sources, db, artists,
         seed_key="tag", seed_value=tag,
         monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
     )
@@ -1336,6 +1340,8 @@ def import_lastfm_similar(
     count: int = 25,
     monitor_mode: str = "all",
     *,
+    want_scope: str = "all",
+    popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
@@ -1355,6 +1361,8 @@ def import_lastfm_similar(
         sources, db, artists,
         seed_key="seed_artist", seed_value=seed_artist,
         monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
     )
@@ -1365,13 +1373,103 @@ def import_lastfm_similar(
 # ---------------------------------------------------------------------------
 
 
-# Track-level mode marks ONE album per matched title; when several albums
+# Track-title→album matching marks ONE album per matched title (playlist
+# tracks mode and the popular-wanted scope alike); when several albums
 # contain the track, prefer the canonical studio release over live takes and
 # compilations. Lower rank wins; unknown types sort last.
-_PLAYLIST_RELEASE_TYPE_RANK = {
+_TRACK_MATCH_RELEASE_TYPE_RANK = {
     "Album": 0, "EP": 1, "Single": 2, "Live": 3, "Soundtrack": 4,
     "Compilation": 5,
 }
+
+
+def _fetch_top_track_titles(
+    sources: SourceRegistry, db: Database, artist_id: int, limit: int,
+) -> tuple[list[str], Optional[str]]:
+    """Top-`limit` most-streamed track titles for an artist, most popular
+    first, plus which source supplied them ('lastfm' | 'deezer' | None).
+
+    Chain: Last.fm keyed on the artist's mb_id; if an mbid attempt returned
+    nothing, retry Last.fm by (de-disambiguated) name — Last.fm's mbid index
+    is patchy; if still nothing, Deezer /artist/{id}/top via deezer_id.
+    Every hop is null-tolerant and exception-swallowing (an import worker
+    thread must never die here); an artist unknown everywhere yields
+    ([], None).
+    """
+    artist = db.get_artist(artist_id)
+    if not artist:
+        return [], None
+
+    hits: list = []
+    tried_mbid = False
+    try:
+        if artist["mb_id"]:
+            tried_mbid = True
+            hits = sources.lastfm.top_tracks(mbid=artist["mb_id"], limit=limit)
+        else:
+            hits = sources.lastfm.top_tracks(
+                name=strip_disambiguation(artist["name"]), limit=limit,
+            )
+    except Exception:
+        log.exception("Last.fm top_tracks failed for artist %s", artist_id)
+    if not hits and tried_mbid:
+        try:
+            hits = sources.lastfm.top_tracks(
+                name=strip_disambiguation(artist["name"]), limit=limit,
+            )
+        except Exception:
+            log.exception(
+                "Last.fm top_tracks name retry failed for artist %s", artist_id,
+            )
+    if hits:
+        return [t.title for t in hits[:limit]], "lastfm"
+
+    if artist["deezer_id"]:
+        try:
+            hits = sources.deezer.top_tracks(artist["deezer_id"], limit=limit)
+        except Exception:
+            log.exception("Deezer top_tracks failed for artist %s", artist_id)
+        if hits:
+            return [t.title for t in hits[:limit]], "deezer"
+    return [], None
+
+
+def want_popular_for_artist(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    *,
+    top_n: Optional[int] = None,
+) -> dict:
+    """Mark wanted the albums best containing the artist's top-N most-
+    streamed tracks (Last.fm, Deezer fallback).
+
+    Returns the _want_albums_containing_tracks stats dict plus
+    {"top_tracks_found": int, "popularity_source": str | None}.
+    When no source has popularity data, marks NOTHING wanted (the caller
+    chose a narrow scope; flooding the whole discography would be worse)
+    and returns top_tracks_found=0 so callers can surface it.
+    """
+    n = top_n if top_n else (
+        settings.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
+    )
+    titles, src = _fetch_top_track_titles(sources, db, artist_id, n)
+    if not titles:
+        log.info(
+            "no popularity data for artist %s — nothing marked wanted",
+            artist_id,
+        )
+        return {
+            "tracks_matched": 0,
+            "tracks_owned": 0,
+            "tracks_unmatched": 0,
+            "albums_marked": 0,
+            "unmatched": [],
+            "top_tracks_found": 0,
+            "popularity_source": None,
+        }
+    stats = _want_albums_containing_tracks(sources, db, artist_id, titles)
+    return {**stats, "top_tracks_found": len(titles), "popularity_source": src}
 
 
 def import_spotify_playlist(
@@ -1380,7 +1478,8 @@ def import_spotify_playlist(
     playlist: str,
     *,
     mode: str = "artists",
-    mark_wanted: bool = False,
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
     monitor_mode: str = "all",
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
@@ -1389,8 +1488,9 @@ def import_spotify_playlist(
 
     `mode` picks what the playlist contributes:
       artists — every credited artist on every track is added (and
-                initial-synced); with `mark_wanted`, each artist's entire
-                unowned discography lands on the Wanted page.
+                initial-synced); with a wanted scope, each artist's unowned
+                discography — whole or popular-only — lands on the Wanted
+                page.
       tracks  — only each track's primary (first-listed) artist is added, and
                 instead of wanting whole discographies, the album best
                 containing each playlist track is marked wanted. Featured
@@ -1398,11 +1498,12 @@ def import_spotify_playlist(
                 primary artist's release; titles that never match surface in
                 ``unmatched_tracks`` rather than failing silently.
 
-    See ``_import_artist_list`` for the shared add/sync mechanics and the base
-    summary shape (the seed label here is ``playlist``). On top of it the
-    summary carries ``mode``/``playlist_id``/``playlist_name``/``total_tracks``
-    /``truncated``/``unique_artists``/``mark_wanted``, plus the track-matching
-    tallies in tracks mode.
+    See ``_import_artist_list`` for the shared add/sync mechanics (including
+    ``want_scope``/``popular_top_n`` semantics) and the base summary shape
+    (the seed label here is ``playlist``). On top of it the summary carries
+    ``mode``/``playlist_id``/``playlist_name``/``total_tracks``/``truncated``
+    /``unique_artists``/``want_scope``, plus the track-matching tallies in
+    tracks mode.
 
     Raises ValueError on an unparseable playlist reference and lets
     ``SpotifyScrapeError`` propagate — the web layer turns both into form
@@ -1440,7 +1541,7 @@ def import_spotify_playlist(
     }
 
     def _hook(artist: dict, result: dict) -> None:
-        stats = _match_playlist_tracks(
+        stats = _want_albums_containing_tracks(
             sources, db, result["artist_id"], artist["track_titles"],
         )
         with tally_lock:
@@ -1461,7 +1562,10 @@ def import_spotify_playlist(
         monitor_mode="all" if mode == "tracks" else monitor_mode,
         resync_existing=resync_existing,
         max_workers=max_workers,
-        want_all=(mode == "artists" and mark_wanted),
+        # Tracks mode wants specific albums via the hook; it must not also
+        # run a per-artist whole-or-popular wanting pass.
+        want_scope=(want_scope if mode == "artists" else "none"),
+        popular_top_n=popular_top_n,
         per_artist_hook=_hook if mode == "tracks" else None,
     )
 
@@ -1472,7 +1576,7 @@ def import_spotify_playlist(
         total_tracks=pl.total,
         truncated=pl.truncated,
         unique_artists=len(artist_dicts),
-        mark_wanted=mark_wanted,
+        want_scope=want_scope,
     )
     if mode == "tracks":
         # Cap the unmatched listing so a mostly-unmatched mega-playlist can't
@@ -1484,13 +1588,15 @@ def import_spotify_playlist(
     return summary
 
 
-def _match_playlist_tracks(
+def _want_albums_containing_tracks(
     sources: SourceRegistry,
     db: Database,
     artist_id: int,
     titles: list[str],
 ) -> dict:
-    """Mark wanted the albums of `artist_id` that contain `titles`.
+    """Mark wanted the albums of `artist_id` that best contain `titles` —
+    shared by the Spotify importer's tracks mode and the popular-wanted
+    scope (want_popular_for_artist).
 
     Matching is exact-normalized-equality (`normalize_title`) only — track
     titles are short, and fuzzy tiers risk wanting the wrong album; unmatched
@@ -1541,8 +1647,8 @@ def _match_playlist_tracks(
         best = min(
             candidates,
             key=lambda a: (
-                _PLAYLIST_RELEASE_TYPE_RANK.get(
-                    a["release_type"], len(_PLAYLIST_RELEASE_TYPE_RANK)
+                _TRACK_MATCH_RELEASE_TYPE_RANK.get(
+                    a["release_type"], len(_TRACK_MATCH_RELEASE_TYPE_RANK)
                 ),
                 a["year"] is None,
                 a["year"] or 0,
@@ -1567,7 +1673,8 @@ def _import_artist_list(
     monitor_mode: str = "all",
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
-    want_all: bool = True,
+    want_scope: str = "all",              # "all" | "popular" | "none"
+    popular_top_n: Optional[int] = None,  # None -> SEEKR_POPULAR_TRACKS_DEFAULT
     per_artist_hook: Optional[Callable[[dict, dict], None]] = None,
 ) -> dict:
     """Add (and initial-sync) each discovered artist.
@@ -1589,12 +1696,18 @@ def _import_artist_list(
     as-is — picking up releases added since they were last synced. Off by
     default because a re-sync spends rate-limited source calls per artist.
 
-    `want_all=False` decouples monitor-all from want-everything: albums stay
-    monitored but are not flooded onto the Wanted page (the Spotify importer's
-    track-level mode wants specific albums itself instead).
+    `want_scope` decides what lands on the Wanted page for each artist (only
+    under `monitor_mode="all"` — 'selected'/'none' leave wanting to the user):
+    "all" wants every unowned album; "popular" wants only the albums
+    containing each artist's `popular_top_n` most-streamed tracks
+    (want_popular_for_artist; `popular_top_n=None` resolves
+    SEEKR_POPULAR_TRACKS_DEFAULT once, up front, so one N covers the whole
+    operation); "none" wants nothing — albums stay monitored but are not
+    flooded onto the Wanted page (the Spotify importer's track-level mode
+    wants specific albums itself instead).
 
     `per_artist_hook(artist, result)`, when given, runs on the pool thread for
-    every artist that was added or already existed (after the want-all step).
+    every artist that was added or already existed (after the want step).
     `artist` is the caller's own dict, so extra keys (e.g. the playlist
     importer's ``track_titles``) ride through untouched. Hook failures are
     logged and swallowed — the artist itself was added fine.
@@ -1603,7 +1716,12 @@ def _import_artist_list(
       ``{<seed_key>, requested, added, already_existing, no_mbid, failed,
       errors, resync_existing}`` plus the matching ``added_names`` /
       ``already_existing_names`` / ``no_mbid_names`` lists (sorted) so the UI
-      can show who fell into each bucket.
+      can show who fell into each bucket. With ``want_scope="popular"`` it
+      additionally carries ``popular_top_n`` (the resolved N),
+      ``popular_albums_marked`` / ``popular_tracks_matched`` /
+      ``popular_tracks_owned`` / ``popular_tracks_unmatched`` (summed over
+      artists), and ``popular_no_data`` + ``popular_no_data_names`` (sorted)
+      for artists no source had popularity data for (nothing marked).
     """
     summary = {
         seed_key: seed_value,
@@ -1621,6 +1739,22 @@ def _import_artist_list(
         "already_existing_names": [],
         "no_mbid_names": [],
     }
+    if want_scope == "popular":
+        # Resolve N once, before the pool: one value covers the whole
+        # operation, so every worker (and the summary) sees the same N even
+        # if the setting is edited mid-import.
+        popular_top_n = popular_top_n if popular_top_n else (
+            settings.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
+        )
+        summary.update({
+            "popular_top_n": popular_top_n,
+            "popular_albums_marked": 0,
+            "popular_tracks_matched": 0,
+            "popular_tracks_owned": 0,
+            "popular_tracks_unmatched": 0,
+            "popular_no_data": 0,
+            "popular_no_data_names": [],
+        })
 
     addable = artists
     if not addable:
@@ -1656,6 +1790,21 @@ def _import_artist_list(
             except Exception:
                 log.exception("track fetch failed for %s", name)
         db.set_wanted_for_artist(artist_id, True)
+
+    def _want_popular_unowned(artist_id: int, name: str) -> dict:
+        """Popular-scope counterpart of _want_all_unowned: mark wanted only
+        the albums containing the artist's top-N most-streamed tracks.
+
+        Re-asserts monitor-all first for the same reason _want_all_unowned
+        does (see its docstring): _want_albums_containing_tracks only marks
+        monitored albums, and an existing artist may sit at 'selected'/
+        'none'. No separate track fetch is needed — the matcher fetches
+        missing listings itself.
+        """
+        db.set_monitor_mode(artist_id, "all")
+        return want_popular_for_artist(
+            sources, db, artist_id, top_n=popular_top_n,
+        )
 
     def _do(artist: dict) -> dict:
         if artist.get("mbid"):
@@ -1730,12 +1879,22 @@ def _import_artist_list(
                 sync_artist(sources, db, result["artist_id"])
             except Exception:
                 log.exception("re-sync failed for %s", artist["name"])
-        # A monitor-all import lands every artist's unowned albums on the Wanted
-        # page — both freshly-added artists and ones that already existed (both
-        # are re-monitored to 'all' so all their unowned albums qualify).
-        # 'selected'/'none' leave the wanted choice to the user.
-        if want_all and monitor_mode == "all":
-            _want_all_unowned(result["artist_id"], artist["name"])
+        # A monitor-all import lands each artist's unowned albums on the
+        # Wanted page — the whole discography or just the popular slice,
+        # per want_scope — both for freshly-added artists and ones that
+        # already existed (both are re-monitored to 'all' so their unowned
+        # albums qualify). "none" and 'selected'/'none' monitor modes leave
+        # the wanted choice to the user.
+        if monitor_mode == "all":
+            if want_scope == "all":
+                _want_all_unowned(result["artist_id"], artist["name"])
+            elif want_scope == "popular":
+                result = {
+                    **result,
+                    "popular": _want_popular_unowned(
+                        result["artist_id"], artist["name"]
+                    ),
+                }
         if per_artist_hook is not None:
             try:
                 per_artist_hook(artist, result)
@@ -1767,11 +1926,27 @@ def _import_artist_list(
             else:  # "exists"
                 summary["already_existing"] += 1
                 summary["already_existing_names"].append(artist["name"])
+            # Only artists that reached the want step carry a "popular"
+            # stats dict (unresolved ones never do). This loop is
+            # single-threaded, so the sums need no lock.
+            popular = result.get("popular")
+            if want_scope == "popular" and popular:
+                summary["popular_albums_marked"] += popular["albums_marked"]
+                summary["popular_tracks_matched"] += popular["tracks_matched"]
+                summary["popular_tracks_owned"] += popular["tracks_owned"]
+                summary["popular_tracks_unmatched"] += (
+                    popular["tracks_unmatched"]
+                )
+                if popular["top_tracks_found"] == 0:
+                    summary["popular_no_data"] += 1
+                    summary["popular_no_data_names"].append(artist["name"])
 
     # Futures complete out of order; present each bucket alphabetically.
     summary["added_names"].sort()
     summary["already_existing_names"].sort()
     summary["no_mbid_names"].sort()
+    if want_scope == "popular":
+        summary["popular_no_data_names"].sort()
     return summary
 
 

@@ -226,6 +226,123 @@ class AddArtistTest(_MainFixture):
         )
 
 
+class AddArtistWantScopeTest(_MainFixture):
+    """The `want` field on POST /artists. Default 'none' is CLI-compat
+    critical: the `seekr` scan posts here and must not start flooding the
+    Wanted page."""
+
+    def _body(self, **kw):
+        base = dict(source="discogs", source_artist_id="100",
+                    name="New", discogs_id=100)
+        base.update(kw)
+        return main.ArtistAddRequest(**base)
+
+    def _sync_report(self):
+        return SimpleNamespace(albums_synced=1, tracks_fetched=0,
+                               artist_name="New", errors=[])
+
+    def test_default_want_none_marks_nothing(self):
+        with patch.object(sync, "sync_artist", return_value=self._sync_report()), \
+             patch.object(main, "want_popular_for_artist") as popular:
+            res = main.add_artist(self._body())
+        popular.assert_not_called()
+        self.assertNotIn("wanted", res)
+        self.assertEqual(self.db.get_all_wanted_missing(), [])
+
+    def test_want_popular_on_ok(self):
+        stats = {"tracks_matched": 1, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 1, "unmatched": [], "top_tracks_found": 5,
+                 "popularity_source": "lastfm"}
+        with patch.object(sync, "sync_artist", return_value=self._sync_report()), \
+             patch.object(main, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            res = main.add_artist(self._body(want="popular", popular_top_n=5))
+        popular.assert_called_once()
+        self.assertEqual(popular.call_args.kwargs["top_n"], 5)
+        self.assertEqual(res["wanted"], "popular")
+        self.assertEqual(res["popular"], stats)
+
+    def test_want_all_on_ok(self):
+        with patch.object(sync, "sync_artist", return_value=self._sync_report()), \
+             patch.object(main, "fetch_tracks_only_for_artist", return_value=0):
+            res = main.add_artist(self._body(want="all"))
+        self.assertEqual(res["wanted"], "all")
+
+    def test_want_popular_on_exact_exists(self):
+        # A bare re-add by the same (source, source_artist_id) with no
+        # cross-refs returns 200 "exists" — the want step still runs, so
+        # re-adding is the natural way to (re-)want someone.
+        self.db.add_artist(source="discogs", source_artist_id="100",
+                           name="New", monitor_mode="all")
+        stats = {"tracks_matched": 0, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 0, "unmatched": [], "top_tracks_found": 0,
+                 "popularity_source": None}
+        body = main.ArtistAddRequest(
+            source="discogs", source_artist_id="100", name="New",
+            want="popular",
+        )
+        with patch.object(main, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            res = main.add_artist(body)
+        self.assertEqual(res["status"], "exists")
+        popular.assert_called_once()
+        self.assertEqual(res["wanted"], "popular")
+
+    def test_want_not_applied_on_cross_ref_409(self):
+        self._add_artist("Existing", sid="55", discogs_id=100)
+        with patch.object(main, "want_popular_for_artist") as popular:
+            with self.assertRaises(HTTPException) as cm:
+                main.add_artist(self._body(want="popular"))
+        self.assertEqual(cm.exception.status_code, 409)
+        popular.assert_not_called()
+
+    def test_popular_top_n_bounds_rejected(self):
+        from pydantic import ValidationError
+        for bad in (0, 101):
+            with self.assertRaises(ValidationError):
+                self._body(want="popular", popular_top_n=bad)
+
+
+class LastfmImportEndpointsTest(_MainFixture):
+    """The JSON import endpoints forward want_scope/popular_top_n."""
+
+    def test_tag_endpoint_forwards_want_fields(self):
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_tag_endpoint(main.LastfmTagImportRequest(
+                tag="shoegaze", want_scope="popular", popular_top_n=5,
+            ))
+        self.assertEqual(imp.call_args.kwargs["want_scope"], "popular")
+        self.assertEqual(imp.call_args.kwargs["popular_top_n"], 5)
+
+    def test_tag_endpoint_defaults_keep_want_all(self):
+        with patch.object(main, "import_lastfm_tag",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_tag_endpoint(
+                main.LastfmTagImportRequest(tag="shoegaze"),
+            )
+        self.assertEqual(imp.call_args.kwargs["want_scope"], "all")
+        self.assertIsNone(imp.call_args.kwargs["popular_top_n"])
+
+    def test_similar_endpoint_forwards_want_fields(self):
+        with patch.object(main, "import_lastfm_similar",
+                          return_value={"ok": True}) as imp:
+            main.import_lastfm_similar_endpoint(
+                main.LastfmSimilarImportRequest(
+                    artist="Radiohead", want_scope="popular", popular_top_n=3,
+                ),
+            )
+        self.assertEqual(imp.call_args.kwargs["want_scope"], "popular")
+        self.assertEqual(imp.call_args.kwargs["popular_top_n"], 3)
+
+    def test_popular_top_n_bounds_rejected(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.LastfmTagImportRequest(tag="x", popular_top_n=0)
+        with self.assertRaises(ValidationError):
+            main.LastfmSimilarImportRequest(artist="x", popular_top_n=101)
+
+
 class SyncSingleTest(_MainFixture):
     def test_404(self):
         with self.assertRaises(HTTPException) as cm:

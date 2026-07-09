@@ -42,7 +42,7 @@ class CatalogTest(unittest.TestCase):
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
-                "SEEKR_DEDUPE_ALBUMS",
+                "SEEKR_DEDUPE_ALBUMS", "SEEKR_POPULAR_TRACKS_DEFAULT",
                 "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
             ]),
         )
@@ -78,6 +78,19 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(settings.validate("SEEKR_META_REFRESH_DAYS", "14"), "14")
         with self.assertRaises(ValueError):
             settings.validate("SEEKR_META_REFRESH_DAYS", "0")  # min 1
+
+    def test_popular_tracks_default_validation_and_default(self):
+        # Read per-operation (resolve_typed), so no restart flag; DB writes
+        # are validated to 1–100.
+        self.assertFalse(
+            settings.get("SEEKR_POPULAR_TRACKS_DEFAULT").restart_required,
+        )
+        self.assertEqual(
+            settings.validate("SEEKR_POPULAR_TRACKS_DEFAULT", "25"), "25",
+        )
+        for bad in ("0", "101"):
+            with self.assertRaises(ValueError):
+                settings.validate("SEEKR_POPULAR_TRACKS_DEFAULT", bad)
 
 
 class PrecedenceTest(_SettingsFixture):

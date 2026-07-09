@@ -69,6 +69,7 @@ from sync import (
     summarize_sync_reports,
     sync_all_artists,
     sync_artist,
+    want_popular_for_artist,
 )
 
 log = logging.getLogger(__name__)
@@ -158,6 +159,21 @@ router = APIRouter()
 
 _SEE_OTHER = status.HTTP_303_SEE_OTHER
 _MONITOR_MODES = ("all", "selected", "none")
+# What an add/import marks Wanted per artist: the whole discography, only
+# the albums containing the artist's top-N most-streamed tracks, or nothing.
+_WANT_SCOPES = ("all", "popular", "none")
+
+
+def _popular_default(db) -> int:
+    """Resolved SEEKR_POPULAR_TRACKS_DEFAULT — prefills the top-N number
+    inputs on the add/import pages."""
+    return settings_catalog.resolve_typed(db, "SEEKR_POPULAR_TRACKS_DEFAULT") or 10
+
+
+def _clamp_popular_top_n(value: int) -> Optional[int]:
+    """Form convention for the top-N input: anything outside 1–100 (including
+    the unposted-field default 0) means 'use the setting default' (None)."""
+    return value if 1 <= value <= 100 else None
 
 # Last.fm tag-import job state. Module-level (like _DUMMY_HASH) rather
 # than app.state: only the routes below touch it, so keeping it here avoids
@@ -596,6 +612,7 @@ def add_page(request: Request):
             request,
             nav_active="add",
             monitor_modes=_MONITOR_MODES,
+            popular_default=_popular_default(request.app.state.db),
             # Status-panel state rendered inline (no page-load probe), so a
             # revisit mid-add immediately shows the running import.
             **_add_status_ctx(),
@@ -671,7 +688,8 @@ def add_artist(
     name: str = Form(...),
     thumb: str = Form(""),
     monitor_mode: str = Form("all"),
-    add_wanted: bool = Form(False),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
     csrf: str = Form(""),
 ):
     """Start adding an artist (from any source) in the background and return
@@ -692,9 +710,13 @@ def add_artist(
     # control, so pin it to the default rather than trust a posted value.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
-    # Marking the discography Wanted is a member capability; ignore a posted
-    # flag from a role that can't want (the downloader form never shows it).
-    add_wanted = add_wanted and _is_member(request)
+    # Marking the discography Wanted is a member capability; pin the scope to
+    # "none" for a role that can't want (the downloader form never shows the
+    # control, so its posts fall back to the Form default — which must not
+    # start wanting things for that role).
+    if not _is_member(request) or want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
 
     # Validate the posted source/id at the HTTP boundary, before taking the
     # lock. source/source_artist_id are free-text hidden form fields, so a
@@ -744,21 +766,35 @@ def add_artist(
                 deezer_id=deezer_id,
                 monitor_mode=monitor_mode,
             )
-            # Drop the discography straight onto the Wanted list when asked —
-            # both for a fresh add ("ok") and for a re-submit of an artist
-            # that's already known ("exists"), so re-adding is the natural way
-            # to (re-)want someone. A fresh add just synced tracks, but an
+            # Drop albums straight onto the Wanted list when asked — the whole
+            # discography or just the popular slice, per want_scope — both for
+            # a fresh add ("ok") and for a re-submit of an artist that's
+            # already known ("exists"), so re-adding is the natural way to
+            # (re-)want someone. A fresh add just synced tracks, but an
             # existing artist may never have had them fetched; mirror
             # mark_all_wanted and fill them first so the Wanted view has them.
+            # Unlike the importers, no monitor mode is forced here: the
+            # chosen mode is respected and unmonitored albums stay unmarked.
             artist_id = result.get("artist_id")
-            if add_wanted and result.get("status") in ("ok", "exists") and artist_id:
-                if db.artist_needs_track_sync(artist_id):
-                    try:
-                        fetch_tracks_only_for_artist(sources, db, artist_id)
-                    except Exception:
-                        log.exception("track fetch failed for %s", name)
-                db.set_wanted_for_artist(artist_id, True)
-                result = {**result, "wanted": True}
+            if want_scope != "none" and result.get("status") in ("ok", "exists") \
+                    and artist_id:
+                if want_scope == "all":
+                    if db.artist_needs_track_sync(artist_id):
+                        try:
+                            fetch_tracks_only_for_artist(sources, db, artist_id)
+                        except Exception:
+                            log.exception("track fetch failed for %s", name)
+                    db.set_wanted_for_artist(artist_id, True)
+                    result = {**result, "wanted": True}
+                else:  # popular
+                    stats = want_popular_for_artist(
+                        sources, db, artist_id, top_n=popular_top_n,
+                    )
+                    result = {
+                        **result,
+                        "wanted": stats["albums_marked"] > 0,
+                        "popular": stats,
+                    }
             _add_state = {"name": name, "result": result, "error": None}
         except Exception:
             log.exception("add + initial sync failed for %s", name)
@@ -793,7 +829,8 @@ def lastfm_page(request: Request):
     return templates.TemplateResponse(
         request,
         "lastfm.html",
-        _ctx(request, nav_active="lastfm", monitor_modes=_MONITOR_MODES),
+        _ctx(request, nav_active="lastfm", monitor_modes=_MONITOR_MODES,
+             popular_default=_popular_default(request.app.state.db)),
     )
 
 
@@ -820,6 +857,8 @@ def lastfm_import(
     tag: str = Form(...),
     count: int = Form(25),
     monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
     csrf: str = Form(""),
 ):
@@ -850,6 +889,10 @@ def lastfm_import(
     # Only admins choose the monitor mode (see add_artist); pin it otherwise.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
+    # "all" is today's implicit behavior; junk falls back to it.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
     count = max(1, min(count, 1000))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
@@ -875,7 +918,9 @@ def lastfm_import(
         try:
             summary = import_lastfm_tag(
                 sources, db, tag, count,
-                monitor_mode=monitor_mode, resync_existing=resync,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
             )
             _lastfm_import_state = {
                 "tag": tag, "summary": summary, "error": None,
@@ -928,7 +973,8 @@ def lastfm_similar_page(request: Request):
     return templates.TemplateResponse(
         request,
         "lastfm_similar.html",
-        _ctx(request, nav_active="lastfm-similar", monitor_modes=_MONITOR_MODES),
+        _ctx(request, nav_active="lastfm-similar", monitor_modes=_MONITOR_MODES,
+             popular_default=_popular_default(request.app.state.db)),
     )
 
 
@@ -956,6 +1002,8 @@ def lastfm_similar_import(
     artist: str = Form(...),
     count: int = Form(25),
     monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
     csrf: str = Form(""),
 ):
@@ -974,6 +1022,10 @@ def lastfm_similar_import(
     # Only admins choose the monitor mode (see add_artist); pin it otherwise.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
+    # "all" is today's implicit behavior; junk falls back to it.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
     count = max(1, min(count, 1000))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
@@ -1002,7 +1054,9 @@ def lastfm_similar_import(
         try:
             summary = import_lastfm_similar(
                 sources, db, artist, count,
-                monitor_mode=monitor_mode, resync_existing=resync,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
             )
             _lastfm_similar_import_state = {
                 "seed_artist": artist, "summary": summary, "error": None,
@@ -1054,7 +1108,8 @@ def spotify_page(request: Request):
     return templates.TemplateResponse(
         request,
         "spotify.html",
-        _ctx(request, nav_active="spotify", monitor_modes=_MONITOR_MODES),
+        _ctx(request, nav_active="spotify", monitor_modes=_MONITOR_MODES,
+             popular_default=_popular_default(request.app.state.db)),
     )
 
 
@@ -1082,7 +1137,8 @@ def spotify_import(
     background_tasks: BackgroundTasks,
     playlist: str = Form(...),
     mode: str = Form("artists"),
-    mark_wanted: str = Form(""),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
     monitor_mode: str = Form("all"),
     resync_existing: str = Form(""),
     csrf: str = Form(""),
@@ -1108,8 +1164,12 @@ def spotify_import(
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES \
             or mode == "tracks":
         monitor_mode = "all"
+    # "none" matches the old unchecked mark_wanted checkbox; junk falls back
+    # to it. (Tracks mode ignores the scope — it wants matched albums itself.)
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
-    wanted = mark_wanted.strip().lower() in ("on", "true", "1", "yes")
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
 
     pid = spotify_scrape.parse_playlist_id(playlist)
@@ -1136,7 +1196,7 @@ def spotify_import(
         try:
             summary = import_spotify_playlist(
                 sources, db, pid,
-                mode=mode, mark_wanted=wanted,
+                mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
                 monitor_mode=monitor_mode, resync_existing=resync,
             )
             _spotify_import_state = {

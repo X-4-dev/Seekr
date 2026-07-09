@@ -81,6 +81,16 @@ class RemoteTrack:
 
 
 @dataclass(slots=True)
+class RemoteTopTrack:
+    """One of an artist's most-streamed tracks, most popular first —
+    returned by a source's top_tracks(). rank is the 1-based popularity
+    position per the returning source."""
+
+    title: str
+    rank: int
+
+
+@dataclass(slots=True)
 class RemoteArtistMeta:
     """Normalized artist presentation metadata (images, bio) returned by a
     source's get_artist_meta(). Every field is optional — a source supplies
