@@ -103,13 +103,14 @@ Every page, control, and mutation outside a group's remit is hidden in the UI **
 | **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort, owned-filter, and release-type-filter controls (the type dropdown lists only the types actually present on this artist, in canonical order). Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. |
 | **Add** | `/ui/add` | Discogs artist search → add + initial sync (runs in the background with a live status panel). |
 | **Last.fm** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). |
+| **Spotify** | `/ui/spotify` | Import a **public Spotify playlist** — no Spotify account or API key needed (see [Spotify playlist importer](#spotify-playlist-importer)). Two modes: add every credited artist, or track-level (add primary artists and mark only the albums containing the playlist's tracks wanted). |
 | **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
 | **Downloader** | `/ui/downloader` | *(admin only)* Status and control for a [Soularr](#downloader-soularr) downloader on the tailnet: live admitted/transferring/pending counts and a Run / Pause / Resume control. Liveness is read from Soularr's heartbeat (a stale one shows as **Down**), so a crashed daemon can't masquerade as running. |
 | **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
 | **Users** | `/ui/users` | *(admin only)* Manage accounts: create users, reset passwords, set the permission group (admin / user / downloader), and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
 
-Long-running actions (add, per-artist sync, full sync, Last.fm import) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
+Long-running actions (add, per-artist sync, full sync, Last.fm and Spotify imports) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
 
 ---
 
@@ -815,6 +816,17 @@ seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
 Every matched artist gets a full initial sync, so a large `--count` can take several minutes. The JSON endpoint runs the work synchronously in the request (the CLI sizes its request timeout to the count automatically); the web UI instead starts the import in the background and polls a status panel, so the page returns immediately and the result is waiting even if you navigate away. Per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
 
 **API key.** The importer needs a Last.fm API key. seekr ships a bundled public key so it works with no setup; set `LASTFM_API_KEY` (free at <https://www.last.fm/api/account/create>) to use your own key's rate budget instead of sharing the bundled one.
+
+### Spotify playlist importer
+
+Import any **public** Spotify playlist from the **Spotify** page (`/ui/spotify`) — no Spotify account, API key, or Premium subscription. seekr reads the playlist the same way an anonymous visitor's browser does: a bundled headless Chromium captures the web player's own session once (cached at `$XDG_CACHE_HOME/seekr/spotify-session.json`, so later imports skip the browser until the ~1-hour token expires), then the tracklist is paged over plain HTTP.
+
+Two modes, chosen per import:
+
+- **All artists** *(default)* — every artist credited on the playlist (features included) is deduplicated and added through the normal add-and-sync path (resolved by name across MusicBrainz → Deezer → Discogs, like the Last.fm importer's no-MBID path). An optional checkbox also marks each imported artist's missing albums wanted.
+- **Track-level** — only each track's *primary* artist is added, and instead of wanting whole discographies, seekr matches each playlist track title against the artist's synced albums and marks just the best containing album wanted (studio releases beat live albums and compilations; already-owned albums satisfy the track and mark nothing). Titles that don't match anything are counted and listed in the result panel.
+
+Matching is exact (accent/punctuation-folded) rather than fuzzy, so a remaster suffix or retitled edit can land in the unmatched list — visible, never silently wrong. Playlists are read up to 2000 tracks; longer ones are truncated and flagged. The Spotify requests are deliberately few (one page per 100 tracks) and never go through the rotating proxy, since the anonymous session is tied to the IP that captured it.
 
 ---
 

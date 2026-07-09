@@ -3,17 +3,13 @@
 # ---------------------------------------------------------------------------
 # Builder stage: install dependencies into a venv we can copy verbatim.
 # Keeping the build toolchain out of the final image keeps it small.
+#
+# Debian slim (glibc), not alpine: Playwright's Chromium build does not run
+# on musl. Every current dependency ships a manylinux wheel, so no compilers
+# are needed here — if a future dependency falls back to an sdist, add
+# `apt-get install -y --no-install-recommends build-essential` to this stage.
 # ---------------------------------------------------------------------------
-FROM python:3.12-alpine AS builder
-
-# Build deps: gcc/musl-dev for any wheels without musl prebuilts (uvloop,
-# httptools, etc.). libffi-dev/openssl-dev for cryptography transitive deps.
-RUN apk add --no-cache \
-        gcc \
-        musl-dev \
-        libffi-dev \
-        openssl-dev \
-        make
+FROM python:3.12-slim AS builder
 
 WORKDIR /build
 
@@ -26,22 +22,36 @@ RUN python -m venv /opt/venv \
 
 
 # ---------------------------------------------------------------------------
-# Runtime stage: minimal image, non-root user, just the venv + app code.
+# Runtime stage: minimal image, non-root user, just the venv + app code
+# (plus the headless Chromium the Spotify playlist importer captures with).
 # ---------------------------------------------------------------------------
-FROM python:3.12-alpine
+FROM python:3.12-slim
 
-# Runtime libs only — no compilers in the final image. tini gives us
+# A fixed, world-readable browser location: `playwright install` defaults to
+# the invoking user's home cache, which the non-root `seekr` user could not
+# see. Set before the install so both the install below and the app at
+# runtime agree on the path.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+# Runtime OS deps only — no compilers in the final image. tini gives us
 # clean PID-1 signal handling so SIGTERM/SIGINT propagate correctly.
-RUN apk add --no-cache \
-        libffi \
-        tini \
- && addgroup -S -g 1000 seekr \
- && adduser -S -D -H -u 1000 -G seekr seekr \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 1000 seekr \
+ && useradd -u 1000 -g seekr -M -d /nonexistent -s /usr/sbin/nologin seekr \
  && mkdir -p /data /app \
  && chown -R seekr:seekr /data /app
 
 # Bring in the prebuilt venv from the builder.
 COPY --from=builder /opt/venv /opt/venv
+
+# Headless Chromium shell (--only-shell: no full browser UI build) plus its
+# shared-library deps, installed as root before the app code so source edits
+# don't invalidate this ~heavy layer. The `seekr` user only needs read+exec,
+# which the default umask provides.
+RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
+ && rm -rf /var/lib/apt/lists/* /tmp/* /root/.cache
 
 # Application code. Only server-side files — the `seekr` CLI is shipped
 # separately and runs on the user's host, not inside the container.
@@ -65,13 +75,14 @@ VOLUME ["/data"]
 
 EXPOSE 8000
 
-# Healthcheck hits the unauthenticated /health route.
+# Healthcheck hits the unauthenticated /health route. python, not wget:
+# Debian slim ships neither wget nor curl.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8000/health > /dev/null || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
 
 # tini → uvicorn. Single worker because the in-process write lock and
 # APScheduler-less BackgroundTasks both assume one process.
-ENTRYPOINT ["/sbin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["uvicorn", "main:app", \
      "--host", "0.0.0.0", \
      "--port", "8000", \

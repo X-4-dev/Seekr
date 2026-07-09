@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Spotify playlist import — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Spotify playlist</p>
+<h1>Import a playlist</h1>
+<p class="lead">Paste a link to any <strong>public</strong> Spotify playlist — no Spotify
+  account needed. seekr reads the tracklist and adds the artists, synced across every
+  source. Artists are resolved by name across MusicBrainz, Deezer, and Discogs — only
+  artists not found on any source are skipped.</p>
+
+<form class="lastfm-form" hx-post="/ui/spotify" hx-target="#spotify-result"
+      hx-swap="outerHTML" hx-indicator="#spotify-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="field">
+    <span>Playlist URL or id</span>
+    <input class="search" type="text" name="playlist"
+           placeholder="https://open.spotify.com/playlist/…"
+           autocomplete="off" autofocus required>
+  </label>
+  <fieldset class="field">
+    <legend>What to import</legend>
+    <label class="field-check" title="Add every artist credited on the playlist, features included">
+      <input type="radio" name="mode" value="artists" checked>
+      <span>All artists — add every credited artist</span>
+    </label>
+    <label class="field-check" title="Add each track's primary artist, then mark only the albums containing the playlist's tracks wanted">
+      <input type="radio" name="mode" value="tracks">
+      <span>Track-level — only want the albums containing the playlist's tracks</span>
+    </label>
+  </fieldset>
+  <label class="field field-check" title="All-artists mode only: mark every missing album of each imported artist wanted">
+    <input type="checkbox" name="mark_wanted" value="on">
+    <span>Mark imported artists wanted (all-artists mode)</span>
+  </label>
+  {% if can_monitor %}
+  <label class="field">
+    <span>Monitor mode</span>
+    <select name="monitor_mode">
+      {% for m in monitor_modes %}
+      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+    <input type="checkbox" name="resync_existing" value="on">
+    <span>Resync existing artists</span>
+  </label>
+  <button type="submit">Import</button>
+</form>
+
+<p id="spotify-busy" class="htmx-indicator muted">Starting import…</p>
+
+{# Stable live region: the inner #spotify-result is swapped on each poll, so
+   the aria-live wrapper must sit outside it to announce changes. The load
+   trigger means revisiting the page shows a still-running import (or the
+   last run's result) instead of a blank panel. #}
+<div aria-live="polite">
+  <div id="spotify-result" hx-get="/ui/partials/spotify-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
+{% endblock %}

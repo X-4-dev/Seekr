@@ -1,0 +1,17 @@
+{# Spotify playlist import status panel — swap target for the import form
+   POST, the page-load probe, and its own 2s poll while a run is active.
+   Mirrors _lastfm_status.html; once idle it renders the last run's outcome
+   via _spotify_result.html. #}
+<div id="spotify-result"{% if running %} hx-get="/ui/partials/spotify-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    {# A rejected submit (bad URL, stale CSRF) while a run is active shows
+       its error here without losing the running panel. The poll returns 204
+       until the run ends, so the error stays visible meanwhile. #}
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <span class="badge running">Importing playlist…</span>
+    <p class="muted">Reading the playlist, then adding and syncing each artist.
+      Safe to navigate away — the result will be waiting here when you come back.</p>
+  {% else %}
+    {% include "_spotify_result.html" %}
+  {% endif %}
+</div>

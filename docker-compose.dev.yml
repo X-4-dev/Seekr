@@ -18,7 +18,8 @@ services:
       - ./data:/data
       # - /path/to/your/music:/music:ro
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8000/health"]
+      # python, not wget: the Debian-slim base image ships neither wget nor curl.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

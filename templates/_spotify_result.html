@@ -1,0 +1,64 @@
+{% macro result_row(label, count, names) %}
+  {% if names %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for n in names %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+{% if error %}
+  <div class="error-box">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="lastfm-summary">
+    <p class="lead">Playlist <strong>{{ summary.playlist_name or summary.playlist_id }}</strong>
+      — {{ summary.total_tracks }} track{{ '' if summary.total_tracks == 1 else 's' }},
+      {{ summary.unique_artists }} unique artist{{ '' if summary.unique_artists == 1 else 's' }}{% if summary.truncated %}
+      (long playlist — only the first 2000 tracks were read){% endif %}.</p>
+    <ul class="results">
+      {{ result_row("Added", summary.added, summary.added_names) }}
+      {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
+      {{ result_row("Not found on any source (skipped)", summary.no_mbid, summary.no_mbid_names) }}
+      {% if summary.failed %}
+      <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
+      {% endif %}
+    </ul>
+    {% if summary.mode == 'tracks' %}
+    <ul class="results">
+      <li class="result"><span class="rname">Tracks matched to an album</span><strong>{{ summary.tracks_matched }}</strong></li>
+      <li class="result"><span class="rname">Tracks already owned</span><strong>{{ summary.tracks_owned }}</strong></li>
+      <li class="result"><span class="rname">Albums marked wanted</span><strong>{{ summary.albums_marked }}</strong></li>
+      {% if summary.tracks_unmatched %}
+      <li class="result">
+        <details class="result-names">
+          <summary><span class="rname">Tracks not matched</span><strong>{{ summary.tracks_unmatched }}</strong></summary>
+          <ul class="result-artists">
+            {% for t in summary.unmatched_tracks %}<li>{{ t }}</li>{% endfor %}
+            {% if summary.tracks_unmatched > summary.unmatched_tracks|length %}
+            <li class="muted">…and {{ summary.tracks_unmatched - summary.unmatched_tracks|length }} more.</li>
+            {% endif %}
+          </ul>
+        </details>
+      </li>
+      {% endif %}
+    </ul>
+    {% endif %}
+    {% if summary.added or summary.albums_marked %}
+    <p><a href="/ui{% if summary.mode == 'tracks' %}/wanted{% endif %}">View your {{ 'wanted list' if summary.mode == 'tracks' else 'library' }} →</a></p>
+    {% endif %}
+    {% if summary.errors %}
+    <details>
+      <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+{% endif %}

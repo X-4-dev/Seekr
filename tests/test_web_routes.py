@@ -1160,6 +1160,149 @@ class LastfmImportRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class SpotifyImportRouteTest(_RouteFixture):
+    """POST /ui/spotify mirrors the Last.fm importer shell: background task,
+    module-global lock/state, polled status partial. import_spotify_playlist
+    itself is patched — its orchestration is covered in test_spotify_import."""
+
+    _PID = "37i9dQZF1DXcBWIGoYBM5M"
+    _SUMMARY = {
+        "playlist": "Test Mix", "requested": 2, "added": 1,
+        "already_existing": 1, "no_mbid": 0, "failed": 0, "errors": [],
+        "resync_existing": False, "added_names": ["A"],
+        "already_existing_names": ["B"], "no_mbid_names": [],
+        "mode": "artists", "playlist_id": _PID, "playlist_name": "Test Mix",
+        "total_tracks": 12, "truncated": False, "unique_artists": 2,
+        "mark_wanted": False,
+    }
+
+    def setUp(self):
+        super().setUp()
+        # Job state is module-global (web.py); reset between tests.
+        web._spotify_import_state = {
+            "playlist": None, "summary": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_page_renders(self):
+        r = self.client.get("/ui/spotify", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("playlist", r.text)
+
+    def test_start_runs_import_and_status_shows_result(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": f"https://open.spotify.com/playlist/{self._PID}",
+                      "mode": "artists"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Importing", r.text)
+        imp.assert_called_once()
+        # The URL was reduced to the bare playlist id before the run.
+        self.assertEqual(imp.call_args.args[2], self._PID)
+        self.assertEqual(imp.call_args.kwargs["mode"], "artists")
+        self.assertFalse(web._spotify_import_lock.locked())
+        r2 = self.client.get("/ui/partials/spotify-status", headers=_HEADERS)
+        self.assertIn("Test Mix", r2.text)
+        self.assertNotIn("Importing", r2.text)
+
+    def test_bad_playlist_url_starts_nothing(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist") as imp:
+            r = self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": "https://example.com/nope"},
+            )
+        imp.assert_not_called()
+        self.assertIn("look like a Spotify playlist", r.text)
+        self.assertFalse(web._spotify_import_lock.locked())
+
+    def test_tracks_mode_forces_monitor_all_and_passes_flags(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "tracks",
+                      "monitor_mode": "selected", "mark_wanted": "on"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["mode"], "tracks")
+        self.assertEqual(kw["monitor_mode"], "all")
+        self.assertTrue(kw["mark_wanted"])
+
+    def test_unknown_mode_falls_back_to_artists(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "everything"},
+            )
+        self.assertEqual(imp.call_args.kwargs["mode"], "artists")
+
+    def test_post_while_running_does_not_start_second_import(self):
+        lock = web._spotify_import_lock
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), \
+                 patch.object(web, "import_spotify_playlist") as imp:
+                r = self.client.post(
+                    "/ui/spotify", headers=_HEADERS,
+                    data={"playlist": self._PID},
+                )
+            imp.assert_not_called()
+            self.assertIn("Importing", r.text)
+        finally:
+            lock.release()
+
+    def test_poll_mid_run_returns_204(self):
+        lock = web._spotify_import_lock
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            r = self.client.get(
+                "/ui/partials/spotify-status?poll=1", headers=_HEADERS,
+            )
+            self.assertEqual(r.status_code, 204)
+        finally:
+            lock.release()
+
+    def test_scrape_failure_reports_specific_error_and_releases_lock(self):
+        from sources.spotify_scrape import SpotifyScrapeError
+
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          side_effect=SpotifyScrapeError("it may be private")):
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS, data={"playlist": self._PID},
+            )
+        self.assertFalse(web._spotify_import_lock.locked())
+        r = self.client.get("/ui/partials/spotify-status", headers=_HEADERS)
+        self.assertIn("Couldn&#39;t read the playlist", r.text)
+        self.assertIn("it may be private", r.text)
+
+    def test_generic_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS, data={"playlist": self._PID},
+            )
+        self.assertFalse(web._spotify_import_lock.locked())
+        r = self.client.get("/ui/partials/spotify-status", headers=_HEADERS)
+        self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class AddArtistRouteTest(_RouteFixture):
     """POST /ui/add runs add_and_sync_artist as a background task (the
     initial sync can take minutes on a prolific artist) and parks the

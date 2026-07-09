@@ -18,7 +18,8 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -33,6 +34,7 @@ from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.lastfm import LastfmClient
 from sources.musicbrainz import MusicBrainzClient
+from sources.spotify_scrape import SpotifyScrapeClient
 
 log = logging.getLogger(__name__)
 
@@ -159,6 +161,12 @@ class SourceRegistry:
         # It never supplies albums/tracks and is intentionally absent from the
         # priority chain below.
         self.lastfm = LastfmClient(lastfm_api_key, user_agent, **client_kwargs)
+        # Discovery-only, like Last.fm: reads public playlists for the
+        # importer. Deliberately not proxied/rate-limited (see the module
+        # docstring) and absent from the priority chain and 429 accounting.
+        self.spotify = SpotifyScrapeClient(
+            connect_timeout=connect_timeout, read_timeout=read_timeout,
+        )
 
         self._priority = {
             name.strip().lower(): idx
@@ -199,6 +207,7 @@ class SourceRegistry:
         self.musicbrainz.close()
         self.deezer.close()
         self.lastfm.close()
+        self.spotify.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1351,6 +1360,203 @@ def import_lastfm_similar(
     )
 
 
+# ---------------------------------------------------------------------------
+# Spotify playlist importer
+# ---------------------------------------------------------------------------
+
+
+# Track-level mode marks ONE album per matched title; when several albums
+# contain the track, prefer the canonical studio release over live takes and
+# compilations. Lower rank wins; unknown types sort last.
+_PLAYLIST_RELEASE_TYPE_RANK = {
+    "Album": 0, "EP": 1, "Single": 2, "Live": 3, "Soundtrack": 4,
+    "Compilation": 5,
+}
+
+
+def import_spotify_playlist(
+    sources: SourceRegistry,
+    db: Database,
+    playlist: str,
+    *,
+    mode: str = "artists",
+    mark_wanted: bool = False,
+    monitor_mode: str = "all",
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Import a public Spotify playlist's artists (no account needed).
+
+    `mode` picks what the playlist contributes:
+      artists — every credited artist on every track is added (and
+                initial-synced); with `mark_wanted`, each artist's entire
+                unowned discography lands on the Wanted page.
+      tracks  — only each track's primary (first-listed) artist is added, and
+                instead of wanting whole discographies, the album best
+                containing each playlist track is marked wanted. Featured
+                guests are not added — a feature almost always lives on the
+                primary artist's release; titles that never match surface in
+                ``unmatched_tracks`` rather than failing silently.
+
+    See ``_import_artist_list`` for the shared add/sync mechanics and the base
+    summary shape (the seed label here is ``playlist``). On top of it the
+    summary carries ``mode``/``playlist_id``/``playlist_name``/``total_tracks``
+    /``truncated``/``unique_artists``/``mark_wanted``, plus the track-matching
+    tallies in tracks mode.
+
+    Raises ValueError on an unparseable playlist reference and lets
+    ``SpotifyScrapeError`` propagate — the web layer turns both into form
+    errors.
+    """
+    from sources import spotify_scrape
+
+    pid = spotify_scrape.parse_playlist_id(playlist)
+    if pid is None:
+        raise ValueError(f"not a Spotify playlist URL or id: {playlist!r}")
+    pl = sources.spotify.fetch_playlist(pid)
+
+    # Dedupe to unique artists, order-preserving (playlist order is the
+    # user's own curation order), first-seen casing wins. In tracks mode each
+    # artist dict also accumulates the titles it must match afterwards.
+    by_key: dict[str, dict] = {}
+    for artist_names, title in pl.tracks:
+        names = artist_names if mode == "artists" else artist_names[:1]
+        for name in names:
+            key = normalize_title(name) or name.casefold()
+            entry = by_key.setdefault(
+                key, {"name": name, "mbid": None, "track_titles": []}
+            )
+            if mode == "tracks":
+                entry["track_titles"].append(title)
+    artist_dicts = list(by_key.values())
+
+    tally_lock = threading.Lock()
+    track_tally = {
+        "tracks_matched": 0,
+        "tracks_owned": 0,
+        "tracks_unmatched": 0,
+        "albums_marked": 0,
+        "unmatched_tracks": [],
+    }
+
+    def _hook(artist: dict, result: dict) -> None:
+        stats = _match_playlist_tracks(
+            sources, db, result["artist_id"], artist["track_titles"],
+        )
+        with tally_lock:
+            track_tally["tracks_matched"] += stats["tracks_matched"]
+            track_tally["tracks_owned"] += stats["tracks_owned"]
+            track_tally["tracks_unmatched"] += stats["tracks_unmatched"]
+            track_tally["albums_marked"] += stats["albums_marked"]
+            track_tally["unmatched_tracks"].extend(
+                f"{artist['name']} — {title}" for title in stats["unmatched"]
+            )
+
+    summary = _import_artist_list(
+        sources, db, artist_dicts,
+        seed_key="playlist", seed_value=pl.name or pid,
+        # Track-level wants are invisible unless their album is monitored
+        # (wanted listings require monitored=1), so tracks mode always
+        # monitors everything and skips the want-all flood.
+        monitor_mode="all" if mode == "tracks" else monitor_mode,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+        want_all=(mode == "artists" and mark_wanted),
+        per_artist_hook=_hook if mode == "tracks" else None,
+    )
+
+    summary.update(
+        mode=mode,
+        playlist_id=pid,
+        playlist_name=pl.name,
+        total_tracks=pl.total,
+        truncated=pl.truncated,
+        unique_artists=len(artist_dicts),
+        mark_wanted=mark_wanted,
+    )
+    if mode == "tracks":
+        # Cap the unmatched listing so a mostly-unmatched mega-playlist can't
+        # balloon the result panel; the count above stays exact.
+        track_tally["unmatched_tracks"] = sorted(
+            track_tally["unmatched_tracks"]
+        )[:50]
+        summary.update(track_tally)
+    return summary
+
+
+def _match_playlist_tracks(
+    sources: SourceRegistry,
+    db: Database,
+    artist_id: int,
+    titles: list[str],
+) -> dict:
+    """Mark wanted the albums of `artist_id` that contain `titles`.
+
+    Matching is exact-normalized-equality (`normalize_title`) only — track
+    titles are short, and fuzzy tiers risk wanting the wrong album; unmatched
+    counts keep the tradeoff visible. Per title: any owning album already
+    `owned` satisfies it (nothing marked); otherwise the single best
+    containing album (studio release over live/compilation, then oldest) is
+    marked wanted, provided it's monitored.
+
+    Returns {tracks_matched, tracks_owned, tracks_unmatched, albums_marked,
+    unmatched: [titles]}.
+    """
+    # Track listings may not exist yet for a freshly-added (or long-idle)
+    # artist; fetch them first — same recipe as _want_all_unowned. A failure
+    # is non-fatal: match against whatever listings exist.
+    if db.artist_needs_track_sync(artist_id):
+        try:
+            fetch_tracks_only_for_artist(sources, db, artist_id)
+        except Exception:
+            log.exception("track fetch failed for artist %s", artist_id)
+
+    albums = {a["id"]: a for a in db.get_albums_for_artist(artist_id)}
+    media_by_album = db.get_tracks_for_albums(list(albums))
+    index: dict[str, list[dict]] = {}
+    for album_id, media in media_by_album.items():
+        for medium in media:
+            for track in medium["tracks"]:
+                key = normalize_title(track["title"])
+                if key:
+                    index.setdefault(key, []).append(albums[album_id])
+
+    stats = {
+        "tracks_matched": 0,
+        "tracks_owned": 0,
+        "tracks_unmatched": 0,
+        "albums_marked": 0,
+        "unmatched": [],
+    }
+    marked: set[int] = set()
+    for title in titles:
+        candidates = index.get(normalize_title(title))
+        if not candidates:
+            stats["tracks_unmatched"] += 1
+            stats["unmatched"].append(title)
+            continue
+        if any(a["owned"] for a in candidates):
+            stats["tracks_owned"] += 1
+            continue
+        best = min(
+            candidates,
+            key=lambda a: (
+                _PLAYLIST_RELEASE_TYPE_RANK.get(
+                    a["release_type"], len(_PLAYLIST_RELEASE_TYPE_RANK)
+                ),
+                a["year"] is None,
+                a["year"] or 0,
+                a["id"],
+            ),
+        )
+        stats["tracks_matched"] += 1
+        if best["monitored"] and best["id"] not in marked:
+            db.set_album_wanted(best["id"], True)
+            marked.add(best["id"])
+    stats["albums_marked"] = len(marked)
+    return stats
+
+
 def _import_artist_list(
     sources: SourceRegistry,
     db: Database,
@@ -1361,13 +1567,16 @@ def _import_artist_list(
     monitor_mode: str = "all",
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    want_all: bool = True,
+    per_artist_hook: Optional[Callable[[dict, dict], None]] = None,
 ) -> dict:
-    """Add (and initial-sync) each Last.fm-discovered artist.
+    """Add (and initial-sync) each discovered artist.
 
-    Shared by `import_lastfm_tag` and `import_lastfm_similar`: the only thing
-    that differs between them is how `artists` was produced and how the seed is
-    labelled in the summary (`seed_key`/`seed_value`, e.g. ``tag``/``"shoegaze"``
-    or ``seed_artist``/``"Radiohead"``). An artist carrying a Last.fm-supplied
+    Shared by `import_lastfm_tag`, `import_lastfm_similar`, and
+    `import_spotify_playlist`: the only thing that differs between them is how
+    `artists` was produced and how the seed is labelled in the summary
+    (`seed_key`/`seed_value`, e.g. ``tag``/``"shoegaze"`` or
+    ``seed_artist``/``"Radiohead"``). An artist carrying a supplied
     MusicBrainz id is anchored on MusicBrainz directly; one without is resolved
     by name against MusicBrainz, then Deezer, then Discogs (in that order) and
     anchored on the first source that matches. Only artists that no source can
@@ -1379,6 +1588,16 @@ def _import_artist_list(
     (their discography refreshed across every source) instead of being left
     as-is — picking up releases added since they were last synced. Off by
     default because a re-sync spends rate-limited source calls per artist.
+
+    `want_all=False` decouples monitor-all from want-everything: albums stay
+    monitored but are not flooded onto the Wanted page (the Spotify importer's
+    track-level mode wants specific albums itself instead).
+
+    `per_artist_hook(artist, result)`, when given, runs on the pool thread for
+    every artist that was added or already existed (after the want-all step).
+    `artist` is the caller's own dict, so extra keys (e.g. the playlist
+    importer's ``track_titles``) ride through untouched. Hook failures are
+    logged and swallowed — the artist itself was added fine.
 
     Returns a summary dict:
       ``{<seed_key>, requested, added, already_existing, no_mbid, failed,
@@ -1515,8 +1734,15 @@ def _import_artist_list(
         # page — both freshly-added artists and ones that already existed (both
         # are re-monitored to 'all' so all their unowned albums qualify).
         # 'selected'/'none' leave the wanted choice to the user.
-        if monitor_mode == "all":
+        if want_all and monitor_mode == "all":
             _want_all_unowned(result["artist_id"], artist["name"])
+        if per_artist_hook is not None:
+            try:
+                per_artist_hook(artist, result)
+            except Exception:
+                log.exception(
+                    "per-artist import hook failed for %s", artist["name"]
+                )
         return result
 
     with ThreadPoolExecutor(

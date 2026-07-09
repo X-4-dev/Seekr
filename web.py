@@ -56,6 +56,7 @@ import zipstream
 from matching import strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
+from sources import spotify_scrape
 from sync import (
     add_and_sync_artist,
     default_parallel_artists,
@@ -63,6 +64,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_spotify_playlist,
     parse_duration,
     summarize_sync_reports,
     sync_all_artists,
@@ -174,6 +176,11 @@ _lastfm_similar_import_state: dict = {
     "seed_artist": None, "summary": None, "error": None,
 }
 
+# Spotify playlist importer — same single-running-job-per-kind contract as
+# the two Last.fm importers above, under its own lock/state.
+_spotify_import_lock = threading.Lock()
+_spotify_import_state: dict = {"playlist": None, "summary": None, "error": None}
+
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
 # of laying out the whole list — and zero cover images, to spare source
@@ -248,6 +255,7 @@ def _caps(request: Request) -> dict:
         "can_want": member,
         "can_add": member,
         "can_lastfm": member,
+        "can_spotify": member,
         "can_wanted": member,
         "can_imports": member,
         "show_all_albums": member,
@@ -1025,6 +1033,145 @@ def partial_lastfm_similar_status(request: Request, poll: int = 0):
         request,
         running=running,
         seed_artist=state.get("seed_artist"),
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spotify playlist importer
+#
+# Same start/poll shape as the two Last.fm importers above, seeded by a public
+# playlist URL (sync.import_spotify_playlist — anonymous web-player scrape, no
+# Spotify account). Two modes: add every credited artist, or track-level (add
+# primary artists, mark only the albums containing the playlist's tracks
+# wanted).
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/spotify", include_in_schema=False)
+def spotify_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "spotify.html",
+        _ctx(request, nav_active="spotify", monitor_modes=_MONITOR_MODES),
+    )
+
+
+def _spotify_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    playlist: Optional[str] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the playlist-import status panel — the swap target shared by
+    the form POST, the page-load probe, and the 2s poll while a run is
+    active."""
+    return templates.TemplateResponse(
+        request, "_spotify_status.html",
+        _ctx(request, running=running, playlist=playlist,
+             summary=summary, error=error),
+    )
+
+
+@router.post("/ui/spotify", include_in_schema=False)
+def spotify_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    playlist: str = Form(...),
+    mode: str = Form("artists"),
+    mark_wanted: str = Form(""),
+    monitor_mode: str = Form("all"),
+    resync_existing: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a playlist import in the background and return the polling panel.
+
+    Mirrors lastfm_import. The playlist reference is validated up front so a
+    junk URL never launches the capture browser."""
+    global _spotify_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _spotify_status_response(
+            request, running=_spotify_import_lock.locked(),
+            playlist=_spotify_import_state.get("playlist"),
+            error="Session expired — reload and try again.",
+        )
+
+    if mode not in ("artists", "tracks"):
+        mode = "artists"
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    # Track-level wants are invisible on unmonitored albums, so tracks mode
+    # always monitors everything regardless of the select.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES \
+            or mode == "tracks":
+        monitor_mode = "all"
+    # Unchecked checkboxes aren't posted at all; a checked one sends "on".
+    wanted = mark_wanted.strip().lower() in ("on", "true", "1", "yes")
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+
+    pid = spotify_scrape.parse_playlist_id(playlist)
+    if pid is None:
+        return _spotify_status_response(
+            request, running=_spotify_import_lock.locked(),
+            playlist=_spotify_import_state.get("playlist"),
+            error="That doesn't look like a Spotify playlist URL or id.",
+        )
+
+    if not _spotify_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _spotify_status_response(
+            request, running=True,
+            playlist=_spotify_import_state.get("playlist"),
+        )
+
+    _spotify_import_state = {"playlist": pid, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _spotify_import_state
+        try:
+            summary = import_spotify_playlist(
+                sources, db, pid,
+                mode=mode, mark_wanted=wanted,
+                monitor_mode=monitor_mode, resync_existing=resync,
+            )
+            _spotify_import_state = {
+                "playlist": pid, "summary": summary, "error": None,
+            }
+        except spotify_scrape.SpotifyScrapeError as exc:
+            log.warning("Spotify playlist import failed for %r: %s", pid, exc)
+            _spotify_import_state = {
+                "playlist": pid, "summary": None,
+                "error": f"Couldn't read the playlist — {exc}",
+            }
+        except Exception:
+            log.exception("Spotify playlist import failed for %r", pid)
+            _spotify_import_state = {
+                "playlist": pid, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _spotify_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _spotify_status_response(request, running=True, playlist=pid)
+
+
+@router.get("/ui/partials/spotify-status", include_in_schema=False)
+def partial_spotify_status(request: Request, poll: int = 0):
+    state = _spotify_import_state
+    running = _spotify_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _spotify_status_response(
+        request,
+        running=running,
+        playlist=state.get("playlist"),
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )
