@@ -14,8 +14,17 @@ services:
       # Override SOULARR_URL so the downloader panel connects to the sibling container
       # without needing to set it in .env for local dev.
       - SOULARR_URL=http://soularr:8265
+      # The SQLite DB lives on a named volume, NOT the ./data bind mount:
+      # concurrent connections (parallel imports/syncs) wedge Docker
+      # Desktop's Windows file-share locking — new opens fail with "unable
+      # to open database file" or hang until a container restart. Named
+      # volumes live on the Linux VM's own filesystem where POSIX locks
+      # work. Caches/artwork stay on ./data (plain file writes are fine).
+      # Inspect the DB with: docker exec seekr-dev python -c "import sqlite3; ..."
+      - SEEKR_DB_PATH=/db/seekr.db
     volumes:
       - ./data:/data
+      - seekr-db:/db
       # - /path/to/your/music:/music:ro
     healthcheck:
       # python, not wget: the Debian-slim base image ships neither wget nor curl.
@@ -69,3 +78,7 @@ services:
 networks:
   seekr-net:
     driver: bridge
+
+volumes:
+  seekr-db:
+    name: seekr-dev-db
