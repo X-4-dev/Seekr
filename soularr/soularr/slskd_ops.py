@@ -402,7 +402,54 @@ def _download_is_missing(file, exc):
     return status == 404
 
 
-def slskd_download_status(downloads):
+def index_all_downloads(payload):
+    """
+    Index a transfers.get_all_downloads payload by (username, file id). The
+    payload is a list of per-user objects: [{username, directories: [{directory,
+    files: [{id, state, ...}]}]}], where each file object is the same transfer
+    shape the per-file GET returns. Tolerates missing keys (returns what it can).
+    Shared by reconcile_in_flight and the monitor's per-poll bulk status read.
+    """
+    index = {}
+    for user in payload or []:
+        uname = user.get("username")
+        for directory in user.get("directories", []) or []:
+            for file in directory.get("files", []) or []:
+                index[(uname, file.get("id"))] = file
+    return index
+
+
+def fetch_downloads_index():
+    """
+    One bulk read of every download slskd currently tracks, indexed by
+    (username, file id) for slskd_download_status. Returns None when slskd can't
+    be queried — a transient outage, distinct from an empty index ({}), which
+    means slskd answered and holds no transfers.
+    """
+    try:
+        live = soularr.slskd.transfers.get_all_downloads()
+    except Exception as ex:
+        logger.warning(f"Could not read downloads from slskd for this poll: {ex}")
+        return None
+    return index_all_downloads(live)
+
+
+def mark_statuses_unreadable(downloads):
+    """
+    The bulk downloads read failed, so every file's state is unknown this cycle:
+    set status None WITHOUT the missing flag — exactly slskd_download_status's
+    transient-error outcome — and return False. The monitor then defers the
+    album for a cycle instead of failing it (an slskd blip hitting every album
+    at once must never fail them), and no per-file requests are attempted
+    against an slskd that is already struggling.
+    """
+    for file in downloads:
+        file["status"] = None
+        file.pop("status_missing", None)
+    return False
+
+
+def slskd_download_status(downloads, index=None):
     """
     Takes a list of files and gets the status of each file and packs it into the
     file object. Returns False if any file's status could not be read.
@@ -420,9 +467,28 @@ def slskd_download_status(downloads):
         status_missing flag is set, so the monitor only skips the album for this
         cycle — a momentary blip, or a full slskd outage hitting every album at
         once, never fails the album.
+
+    index: optional {(username, file id): transfer} mapping built from ONE
+    successful bulk get_all_downloads read (fetch_downloads_index). Every file
+    found in it is resolved locally with no HTTP — the monitor polls every
+    tracked file each 5s cycle, so per-file GETs sustain ~N_files/5 requests
+    per second (a full 50-album window is ~100 req/s around the clock), which
+    dominated idle CPU in both the Soularr and slskd containers. A file ABSENT
+    from the index falls through to the per-file read below, so the rare cases
+    (a vanished transfer, or a transfer admitted concurrently with the bulk
+    snapshot) keep the exact 404-vs-transient classification and finished-file
+    exception documented above, at ~one extra request per absent file per
+    cycle. A failed bulk read must NOT be passed here as an empty index —
+    that's what mark_statuses_unreadable is for.
     """
     ok = True
     for file in downloads:
+        if index is not None:
+            entry = index.get((file["username"], file["id"]))
+            if entry is not None:
+                file["status"] = entry
+                file.pop("status_missing", None)
+                continue
         try:
             file["status"] = soularr.slskd.transfers.get_download(file["username"], file["id"])
             file.pop("status_missing", None)
@@ -486,14 +552,9 @@ def reconcile_in_flight(loaded):
             "trusting the persisted grab list unchanged.", exc_info=True
         )
         return loaded
-    # Index every live transfer by (username, file_id). get_all_downloads returns a
-    # list of per-user objects: [{username, directories: [{directory, files:[{id,...}]}]}].
-    index = {}
-    for user in live or []:
-        uname = user.get("username")
-        for directory in user.get("directories", []) or []:
-            for file in directory.get("files", []) or []:
-                index[(uname, file.get("id"))] = file
+    # Index every live transfer by (username, file_id) — shared helper with the
+    # monitor's per-poll bulk status read.
+    index = index_all_downloads(live)
     reconciled = {}
     dropped = 0
     for album_id, entry in loaded.items():

@@ -731,7 +731,7 @@ class TestWindowedPipelineEndToEnd:
 
         # Every admitted album reports all files Completed, Succeeded on its first
         # poll, so a slot frees each cycle and the window refills.
-        def fake_status(files):
+        def fake_status(files, index=None):
             for f in files:
                 f["status"] = {"state": "Completed, Succeeded",
                                "bytesTransferred": 1, "size": 1, "averageSpeed": 1}

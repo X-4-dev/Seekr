@@ -432,6 +432,23 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     # below is safe against them; the lock is needed only for the iteration/serialize.
     with soularr.grab_list_lock:
         album_ids = list(grab_list.keys())
+    # ONE bulk transfer read per poll cycle instead of one HTTP GET per tracked
+    # file: per-file reads sustain ~N_files/5 requests per second (a full
+    # 50-album window is ~100 req/s around the clock), which dominated idle CPU
+    # in both the Soularr and slskd containers. bulk_failed = slskd couldn't be
+    # queried at all — every album is then deferred as a transient unknown this
+    # cycle (mark_statuses_unreadable) without falling back to hammering
+    # per-file requests against an slskd that is already struggling. Skipped
+    # entirely when nothing needs polling (empty window / everything importing).
+    downloads_index = None
+    bulk_failed = False
+    if any(
+        (entry := grab_list.get(aid)) is not None
+        and entry.get("import_state") != "importing"
+        for aid in album_ids
+    ):
+        downloads_index = soularr.fetch_downloads_index()
+        bulk_failed = downloads_index is None
     for album_id in album_ids:
         # An "importing" entry may be popped by its import thread at any moment, so
         # a `in grab_list` check followed by a subscript could still KeyError in the
@@ -448,10 +465,16 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         # transferring.
         if entry.get("import_state") == "importing":
             continue
-        if not soularr.slskd_download_status(grab_list[album_id]["files"]):
+        read_ok = (
+            soularr.mark_statuses_unreadable(grab_list[album_id]["files"])
+            if bulk_failed
+            else soularr.slskd_download_status(grab_list[album_id]["files"], index=downloads_index)
+        )
+        if not read_ok:
             # Couldn't read every file's status. Either the transfers vanished from
-            # slskd (404 — fail the album after a grace period) or it's a transient
-            # read failure (defer this cycle). Don't fall through to classification.
+            # slskd (absent from the bulk read — fail the album after a grace
+            # period) or the bulk read itself failed (transient — defer this
+            # cycle). Don't fall through to classification.
             # While an album sits in its vanished-transfer grace window, keep the
             # loop alive so the grace can elapse and the album be failed this run.
             read_failed_ids.add(album_id)

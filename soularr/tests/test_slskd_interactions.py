@@ -160,6 +160,153 @@ class TestSlskdDownloadStatus:
 
 
 # --------------------------------------------------------------------------- #
+# Bulk download status (one get_all_downloads per poll, not one GET per file)
+# --------------------------------------------------------------------------- #
+class TestBulkDownloadStatus:
+    """
+    The monitor polls every tracked file's status each 5s cycle. Done as one
+    HTTP request per file, a full window (e.g. 50 albums x 10 files) is ~100
+    requests/second sustained against slskd — the dominant idle CPU cost in
+    both containers. The poll instead makes ONE get_all_downloads call per
+    cycle and resolves each file from the indexed payload.
+    """
+
+    def _payload(self, *entries):
+        users = {}
+        for uname, fid, state in entries:
+            users.setdefault(uname, []).append(
+                {"id": fid, "state": state, "bytesTransferred": 0, "filename": f"f{fid}"})
+        return [{"username": u, "directories": [{"directory": "d", "files": files}]}
+                for u, files in users.items()]
+
+    def test_index_all_downloads_shape(self, s):
+        idx = s.index_all_downloads(
+            self._payload(("u", "1", "InProgress"), ("v", "2", "Queued, Remotely")))
+        assert idx[("u", "1")]["state"] == "InProgress"
+        assert idx[("v", "2")]["state"] == "Queued, Remotely"
+        assert s.index_all_downloads(None) == {}
+        assert s.index_all_downloads([{"username": "u"}]) == {}  # tolerates gaps
+
+    def test_fetch_downloads_index_success(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.return_value = \
+            self._payload(("u", "1", "InProgress"))
+        idx = s.fetch_downloads_index()
+        assert ("u", "1") in idx
+
+    def test_fetch_downloads_index_failure_returns_none(self, s, mock_slskd):
+        mock_slskd.transfers.get_all_downloads.side_effect = Exception("down")
+        assert s.fetch_downloads_index() is None
+
+    def test_status_from_index_populates_without_http(self, s, mock_slskd):
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads, index={("u", "1"): {"state": "InProgress"}})
+        assert ok is True
+        assert downloads[0]["status"] == {"state": "InProgress"}
+        mock_slskd.transfers.get_download.assert_not_called()
+
+    def _http_404(self):
+        resp = requests.models.Response()
+        resp.status_code = 404
+        return requests.exceptions.HTTPError(response=resp)
+
+    def test_absent_from_index_falls_back_to_per_file_read(self, s, mock_slskd):
+        # Absence from the bulk snapshot is rare (vanished transfer, or a
+        # transfer admitted concurrently with the snapshot); it is confirmed
+        # with a per-file read so the 404-vs-transient classification is
+        # exactly the legacy path's.
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads, index={})
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert downloads[0]["status_missing"] is True
+        assert mock_slskd.transfers.get_download.call_count == 1
+
+    def test_absent_but_admitted_mid_snapshot_resolves_per_file(self, s, mock_slskd):
+        # The concurrent-admission race: the file was enqueued after the bulk
+        # snapshot was taken, so the per-file fallback finds it alive.
+        mock_slskd.transfers.get_download.return_value = {"state": "Queued, Remotely"}
+        downloads = [{"username": "u", "id": "1", "filename": "f"}]
+        ok = s.slskd_download_status(downloads, index={})
+        assert ok is True
+        assert downloads[0]["status"] == {"state": "Queued, Remotely"}
+
+    def test_absent_but_succeeded_preserves_success(self, s, mock_slskd):
+        mock_slskd.transfers.get_download.side_effect = self._http_404()
+        prev = {"state": "Completed, Succeeded", "bytesTransferred": 10}
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status": prev}]
+        ok = s.slskd_download_status(downloads, index={})
+        assert ok is True
+        assert downloads[0]["status"] == prev
+        assert "status_missing" not in downloads[0]
+
+    def test_present_in_index_clears_missing_flag(self, s):
+        downloads = [{"username": "u", "id": "1", "filename": "f", "status_missing": True}]
+        ok = s.slskd_download_status(downloads, index={("u", "1"): {"state": "InProgress"}})
+        assert ok is True
+        assert "status_missing" not in downloads[0]
+
+    def test_mark_statuses_unreadable_is_transient(self, s):
+        # Bulk fetch failed: every file is a transient unknown this cycle —
+        # status None but NOT missing (mirrors a per-file network error).
+        downloads = [{"username": "u", "id": "1", "filename": "f",
+                      "status_missing": True, "status": {"state": "InProgress"}}]
+        ok = s.mark_statuses_unreadable(downloads)
+        assert ok is False
+        assert downloads[0]["status"] is None
+        assert "status_missing" not in downloads[0]
+
+
+class TestPollCycleBulkFetch:
+    def _grab(self):
+        return {
+            1: {"title": "T1", "artist": "A", "files": [
+                {"username": "u", "id": "1", "filename": "f1"},
+                {"username": "u", "id": "2", "filename": "f2"}]},
+            2: {"title": "T2", "artist": "B", "files": [
+                {"username": "v", "id": "3", "filename": "f3"}]},
+        }
+
+    def _bulk(self):
+        return [
+            {"username": "u", "directories": [{"directory": "d", "files": [
+                {"id": "1", "state": "Queued, Remotely", "bytesTransferred": 0},
+                {"id": "2", "state": "Queued, Remotely", "bytesTransferred": 0}]}]},
+            {"username": "v", "directories": [{"directory": "d", "files": [
+                {"id": "3", "state": "Queued, Remotely", "bytesTransferred": 0}]}]},
+        ]
+
+    def test_one_bulk_fetch_per_cycle_no_per_file_gets(self, s, mock_slskd):
+        import threading
+        mock_slskd.transfers.get_all_downloads.return_value = self._bulk()
+        grab_list = self._grab()
+        any_dl, read_failed, state_by_id = s._poll_cycle(grab_list, [], [], threading.Lock())
+        assert mock_slskd.transfers.get_all_downloads.call_count == 1
+        mock_slskd.transfers.get_download.assert_not_called()
+        assert read_failed == set()
+        assert state_by_id == {1: "not_started", 2: "not_started"}
+        assert grab_list[1]["files"][0]["status"]["state"] == "Queued, Remotely"
+
+    def test_bulk_failure_defers_every_album(self, s, mock_slskd):
+        import threading
+        mock_slskd.transfers.get_all_downloads.side_effect = Exception("slskd down")
+        grab_list = self._grab()
+        any_dl, read_failed, state_by_id = s._poll_cycle(grab_list, [], [], threading.Lock())
+        # Transient outage: both albums deferred (unknown state), none failed,
+        # no per-file fallback requests hammered a down slskd.
+        assert read_failed == {1, 2}
+        assert 1 in grab_list and 2 in grab_list
+        mock_slskd.transfers.get_download.assert_not_called()
+        assert "status_missing" not in grab_list[1]["files"][0]
+
+    def test_empty_grab_list_makes_no_slskd_calls(self, s, mock_slskd):
+        import threading
+        s._poll_cycle({}, [], [], threading.Lock())
+        mock_slskd.transfers.get_all_downloads.assert_not_called()
+        mock_slskd.transfers.get_download.assert_not_called()
+
+
+# --------------------------------------------------------------------------- #
 # cancel_and_delete
 # --------------------------------------------------------------------------- #
 class TestCancelAndDelete:

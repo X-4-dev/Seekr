@@ -444,6 +444,14 @@ Supporting thread-safety work: per-thread SLSKD client (`_SlskdClientProxy` back
 
 ---
 
+### Performance: Download monitoring polls slskd once per cycle, not once per file
+
+**Problem:** Every 5s monitor poll called `GET /transfers/downloads/{username}/{id}` for every tracked file. With a populated window this is enormous sustained traffic — the production ceiling (50 admitted albums × ~10 files) is ~100 HTTP requests/second around the clock, even when nothing is transferring (albums sitting "Queued, Remotely" at slow peers are still polled per-file every cycle). Measured at ~1.7 ms client CPU per call, that alone is ~17% of a core on fast hardware — several times that on a small server — plus roughly double inside slskd serving the requests. This was the dominant, stable "idle" CPU consumer in both containers.
+
+**Changed:** `_poll_cycle` now makes ONE `get_all_downloads` bulk read per cycle (skipped entirely when nothing needs polling), indexes it by `(username, file id)` (`fetch_downloads_index` / `index_all_downloads`, shared with the resume reconcile), and `slskd_download_status` resolves each file from that snapshot. A file absent from the snapshot — rare: a vanished transfer, or one admitted concurrently with the read — falls back to the legacy per-file GET, so the 404-vs-transient classification and the finished-file exception are byte-for-byte unchanged. If the bulk read itself fails, every album is deferred as a transient unknown for that cycle (`mark_statuses_unreadable`) without falling back to hammering per-file requests against an slskd that is already struggling. Net: a full 50-album window costs 1 request per 5s instead of ~500.
+
+---
+
 ### Performance: Idle daemon no longer rewrites the folder cache every wake
 
 **Problem:** The periodic folder-cache maintenance (continuous-mode refresher wake / discrete-loop `cache_flush_interval`, default every 15 minutes) always serialized the entire cache to `folder_cache.json` — a per-entry dict copy plus an `indent=2` `json.dump` with fsync. At a large `folder_cache_max_folders` (e.g. 125k folders ≈ 287 MB of JSON) that measured ~32 CPU-seconds per wake, burned even when the daemon was completely idle and the file identical — ~3.6% of a core sustained, as repeating 100%-core bursts.
