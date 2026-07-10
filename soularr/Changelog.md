@@ -444,6 +444,16 @@ Supporting thread-safety work: per-thread SLSKD client (`_SlskdClientProxy` back
 
 ---
 
+### Bug: Failed albums black-holed for the daemon's life in continuous mode
+
+**Problem:** The per-run failure semantics — "the album stays wanted and is retried from another peer next run", with the give-up purges running at each cycle's tail — never got translated to the continuous daemon stream. The stream's tail only runs at shutdown, and the backlog refresher excluded every id recorded in `no_match_ids`/`failed_grab` from re-admission for the life of the stream. So once an album failed a download (or a no-match's instant Seekr DELETE blipped), it sat in Seekr's wanted list indefinitely: never re-searched, never counted toward `max_download_failures`, and never removed — until the daemon restarted. Visible as wanted albums Soularr neither searched, downloaded, nor removed.
+
+**Fix:** Each backlog refresh now starts with `_resolve_stale_failures`, the continuous-mode stand-in for the discrete tail. For every album recorded as failed this stream that is still in the wanted list: transfer failures that have crossed the album-level give-up backstop are removed from Seekr right then (`purge_exhausted_download_albums`; legacy `purge_failed_from_wanted` with the blocklist off, including the blocklist-off denylist accounting), and everything else has its failure record cleared so the refresher's merge re-queues it — the stream's equivalent of "retried next run", at most one `wanted_refresh_interval` later. An album whose DELETE fails stays excluded (never pointlessly re-downloaded) and the DELETE is retried on the next refresh. The purge helpers now return the albums they actually deleted to support this.
+
+**Also:** `delete_from_wanted` retries transient failures (connection/timeout/5xx) up to 3 attempts with a short backoff — a missed DELETE leaves the album wanted, and on the import-success path that meant a possible duplicate re-download. A 4xx (bad key, unknown album) is definitive and is not retried.
+
+---
+
 ### Refactor: `main()` split into focused functions
 
 The original `main()` was a single monolithic 150+ line function. It is now an ~40 line orchestrator that delegates to: `parse_args`, `setup_file_paths`, `load_and_validate_config`, `load_settings`, `setup_logging`, `initialize_runtime_state`, `initialize_api_clients`, `collect_wanted_records`, `run_grab_cycle`, `report_final_results` (and loads the in-flight grab list directly).

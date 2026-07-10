@@ -135,7 +135,11 @@ def grab_most_wanted_windowed(albums, in_flight=None, continuous=False):
     continuous (Phase 4.2, daemon only): run as one long-lived stream and start a
     background refresher thread that keeps the shared backlog current against Seekr
     until shutdown — instead of draining `albums` once and returning. The refresher
-    only starts when wanted_refresh_interval > 0.
+    only starts when wanted_refresh_interval > 0. Because this tail then only runs
+    at shutdown, the refresher itself resolves still-wanted failures mid-stream
+    (_resolve_stale_failures): give-up-threshold albums are purged from Seekr at
+    the next refresh and the rest are re-queued for retry, so a failed album is
+    never excluded-but-wanted for the daemon's whole life.
     """
     grab_list = dict(in_flight or {})
     albums_by_id = {album["id"]: album for album in albums}

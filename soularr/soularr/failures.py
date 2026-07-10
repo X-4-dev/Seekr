@@ -65,9 +65,27 @@ def account_failed_album(album):
                     f"Search failed for album {album['id']}; left in Seekr wanted list "
                     f"(remove_wanted_on_failure is off)"
                 )
-        if should_delete and soularr.delete_from_wanted(album["id"]):
-            with open(soularr.failure_file_path, "a") as f:
+        if should_delete:
+            _delete_and_record([album])
+
+
+def _delete_and_record(albums):
+    """
+    Shared purge tail: DELETE each album from Seekr's wanted list and append the
+    successfully deleted ones to failure_list.txt (append: the failure list is
+    reset once per run and earlier failures may already have written entries).
+    Returns the albums actually deleted — a failed DELETE leaves its album
+    wanted, and callers use the returned list to decide what to retry.
+    """
+    deleted = []
+    for album in albums:
+        if soularr.delete_from_wanted(album["id"]):
+            deleted.append(album)
+    if deleted:
+        with open(soularr.failure_file_path, "a") as f:
+            for album in deleted:
                 f.write(f"{album['artistName']} - {album['title']}\n")
+    return deleted
 
 
 def purge_failed_from_wanted(all_failed):
@@ -75,7 +93,8 @@ def purge_failed_from_wanted(all_failed):
     Deletes failed albums from Seekr's wanted list. If the denylist is
     enabled, only deletes albums that have now hit max_search_failures —
     a single transient failure won't permanently drop an album.
-    Writes a record of every DELETE'd album to failure_list.txt.
+    Writes a record of every DELETE'd album to failure_list.txt and returns
+    the albums actually deleted.
     """
     if soularr.enable_search_denylist:
         denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
@@ -91,18 +110,11 @@ def purge_failed_from_wanted(all_failed):
     else:
         to_delete = all_failed
     if not to_delete:
-        return
-    deleted = []
-    for album in to_delete:
-        if soularr.delete_from_wanted(album["id"]):
-            deleted.append(album)
+        return []
+    deleted = _delete_and_record(to_delete)
     if deleted:
-        # Append: the failure list is reset once per run (reset_failure_list) and
-        # search failures may already have written entries earlier in the cycle.
-        with open(soularr.failure_file_path, "a") as f:
-            for album in deleted:
-                f.write(f"{album['artistName']} - {album['title']}\n")
         logger.info(f"Removed {len(deleted)} failed album(s) from Seekr wanted list; record written to {soularr.failure_file_path}")
+    return deleted
 
 
 def log_grab_summary(grab_list, failed_grab):
@@ -149,11 +161,12 @@ def purge_exhausted_download_albums(failed_grab):
     Counting distinct peers (not total attempts) means an album with a single
     repeatedly-failing peer never crosses the threshold — that case is left to
     block decay rather than a permanent give-up. max_download_failures <= 0
-    disables the backstop entirely (pure decay).
+    disables the backstop entirely (pure decay). Returns the albums actually
+    deleted.
     """
     threshold = soularr.max_download_failures
     if threshold <= 0:
-        return
+        return []
     exhausted = [
         album for album in failed_grab
         if soularr.count_blocked_peers(
@@ -161,20 +174,15 @@ def purge_exhausted_download_albums(failed_grab):
         ) >= threshold
     ]
     if not exhausted:
-        return
-    deleted = []
-    for album in exhausted:
-        if soularr.delete_from_wanted(album["id"]):
-            deleted.append(album)
+        return []
+    deleted = _delete_and_record(exhausted)
     if deleted:
-        with open(soularr.failure_file_path, "a") as f:
-            for album in deleted:
-                f.write(f"{album['artistName']} - {album['title']}\n")
         logger.info(
             f"Gave up on {len(deleted)} album(s) after failed downloads from "
             f">= {threshold} distinct peer(s); removed from Seekr wanted list. "
             f"Record written to {soularr.failure_file_path}"
         )
+    return deleted
 
 
 def update_denylist_from_results(all_failed, grab_list):

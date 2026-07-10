@@ -136,8 +136,18 @@ class TestPurgeFailedFromWanted:
         s.save_search_denylist(s.denylist_file_path, {})
         called = []
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: called.append(aid))
-        s.purge_failed_from_wanted([{"id": 1, "title": "T", "artistName": "A"}])
+        assert s.purge_failed_from_wanted([{"id": 1, "title": "T", "artistName": "A"}]) == []
         assert called == []
+
+    def test_returns_deleted_albums(self, s, monkeypatch):
+        # The continuous-mode resolver needs to know which albums actually left
+        # Seekr's wanted list, so the purge returns them.
+        s.enable_search_denylist = False
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: aid == 1)
+        failed = [{"id": 1, "title": "T1", "artistName": "A"},
+                  {"id": 2, "title": "T2", "artistName": "B"}]
+        deleted = s.purge_failed_from_wanted(failed)
+        assert [a["id"] for a in deleted] == [1]   # id 2's DELETE failed
 
 
 # --------------------------------------------------------------------------- #
@@ -194,6 +204,23 @@ class TestPurgeExhaustedDownloadAlbums:
             {"id": 2, "title": "T2", "artistName": "B"},
         ])
         assert called == [1]
+
+    def test_returns_deleted_albums(self, s, monkeypatch):
+        # The continuous-mode resolver relies on the returned list to keep a
+        # failed-DELETE album excluded (and retried) instead of re-queued.
+        s.max_download_failures = 2
+        s.download_blocklist = self._blocks((1, "a"), (1, "b"))
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        deleted = s.purge_exhausted_download_albums([{"id": 1, "title": "T1", "artistName": "A"}])
+        assert [a["id"] for a in deleted] == [1]
+
+    def test_returns_empty_when_disabled_or_below(self, s, monkeypatch):
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        s.max_download_failures = 0
+        assert s.purge_exhausted_download_albums([{"id": 1, "title": "T", "artistName": "A"}]) == []
+        s.max_download_failures = 3
+        s.download_blocklist = self._blocks((1, "a"))
+        assert s.purge_exhausted_download_albums([{"id": 1, "title": "T", "artistName": "A"}]) == []
 
 
 # --------------------------------------------------------------------------- #

@@ -24,17 +24,34 @@ def _seekr_headers() -> dict:
 def delete_from_wanted(album_id):
     """
     Removes an album from Seekr's wanted list. Never raises — a Seekr
-    blip should not crash the run. Returns True on success, False otherwise.
+    blip should not crash the run. A missed DELETE leaves the album wanted (so
+    it can be re-searched, or — after a successful import — even re-downloaded),
+    so transient failures (connection/timeout/5xx) are retried a couple of times
+    with a short backoff before giving up. A 4xx is a definitive answer (bad
+    key, unknown album) and is not retried. Returns True on success, False
+    otherwise.
     """
     url = soularr.seekr_host_url.rstrip("/") + f"/albums/{album_id}/wanted"
-    try:
-        response = requests.delete(url, headers=_seekr_headers(), timeout=10)
-        response.raise_for_status()
-        logger.info(f"Removed album {album_id} from Seekr wanted list")
-        return True
-    except requests.exceptions.RequestException as ex:
-        logger.warning(f"Failed to remove album {album_id} from Seekr wanted list: {ex}")
-        return False
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.delete(url, headers=_seekr_headers(), timeout=10)
+            response.raise_for_status()
+            logger.info(f"Removed album {album_id} from Seekr wanted list")
+            return True
+        except requests.exceptions.RequestException as ex:
+            status = getattr(getattr(ex, "response", None), "status_code", None)
+            if status is not None and status < 500:
+                logger.warning(f"Failed to remove album {album_id} from Seekr wanted list: {ex}")
+                return False
+            if attempt < attempts:
+                soularr.time.sleep(2 * attempt)
+                continue
+            logger.warning(
+                f"Failed to remove album {album_id} from Seekr wanted list "
+                f"after {attempts} attempt(s): {ex}"
+            )
+            return False
 
 
 def get_records(raise_on_error=False) -> list:

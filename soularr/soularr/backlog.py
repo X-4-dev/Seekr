@@ -169,10 +169,108 @@ def _safe_set(fn):
     return set()
 
 
+def _resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_grab):
+    """
+    Continuous-mode stand-in for the discrete cycle's end-of-run failure
+    processing, run at the top of every backlog refresh. The discrete path
+    re-fetches the wanted list each cycle and retries download failures ("stays
+    wanted, retried from another peer next run"), giving up via the purge at
+    each cycle's tail — but a continuous stream reaches its tail only at
+    shutdown, while the refresher excludes every id in no_match_ids/failed_grab
+    from re-admission. Without this pass, any album that failed after being
+    grabbed sat in Seekr's wanted list for the daemon's whole life: never
+    re-searched, never counted toward the give-up backstop, never removed.
+
+    For every album recorded as failed this stream that is STILL in the wanted
+    list (and neither admitted nor already pending):
+      - transfer failures that crossed the album-level give-up backstop are
+        removed from Seekr now (purge_exhausted_download_albums; with the
+        blocklist off, the legacy purge_failed_from_wanted applies instead),
+        mirroring the discrete tail's config semantics including the
+        blocklist-off denylist accounting;
+      - everything else has its failure record cleared so the caller's merge
+        re-queues it through filter_list — the stream's "retried next run".
+        That includes a no-match whose instant Seekr removal failed (the
+        re-search will re-account it, retrying the DELETE).
+    Albums whose DELETE fails stay recorded (still excluded from re-admission,
+    so they aren't pointlessly re-downloaded) and the DELETE is retried on the
+    next refresh.
+
+    Thread-safety: no_match_ids/failed_grab are mutated by the driver thread,
+    but only for albums that are mid-pipeline (in the backlog, checked out, or
+    in grab_list) — exactly the ids skipped here — so the per-item set.discard /
+    list.remove calls (each atomic under the GIL) can't race a concurrent
+    append/add for the same album.
+    """
+    wanted_by_id = {album["id"]: album for album in wanted}
+    with soularr.grab_list_lock:
+        in_flight_ids = set(grab_list)
+    skip = in_flight_ids | backlog.snapshot_ids()
+    no_match_snapshot = _safe_set(lambda: set(no_match_ids))
+    stale_transfer, stale_no_match, seen = [], [], set()
+    for album in list(failed_grab):
+        aid = album["id"]
+        if aid not in wanted_by_id or aid in skip or aid in seen:
+            continue
+        seen.add(aid)
+        (stale_no_match if aid in no_match_snapshot else stale_transfer).append(album)
+    # Defensive: a no_match id with no failed_grab record (shouldn't happen —
+    # every no-match path appends one) still resolves via the wanted record.
+    for aid in no_match_snapshot:
+        if aid in wanted_by_id and aid not in skip and aid not in seen:
+            seen.add(aid)
+            stale_no_match.append(wanted_by_id[aid])
+    if not (stale_transfer or stale_no_match):
+        return
+    # Mirror grab_most_wanted's tail for the transfer failures: with the
+    # blocklist off they feed the album-level search denylist, then the purge
+    # (give-up backstop with the blocklist on, legacy purge with it off).
+    if soularr.enable_search_denylist and not soularr.enable_download_blocklist and stale_transfer:
+        soularr.update_denylist_from_results(stale_transfer, {})
+    deleted_ids = set()
+    if soularr.remove_wanted_on_failure and stale_transfer:
+        deleted = (soularr.purge_exhausted_download_albums(stale_transfer)
+                   if soularr.enable_download_blocklist
+                   else soularr.purge_failed_from_wanted(stale_transfer))
+        deleted_ids = {album["id"] for album in deleted}
+    # Deleted albums keep their failure record: they're still in THIS pass's
+    # (pre-delete) wanted snapshot, so the record is what excludes them from the
+    # merge below; they fall out of the stale set next refresh. Exhausted albums
+    # whose DELETE failed likewise stay recorded, and the purge retries above.
+    retry_ids = {album["id"] for album in stale_transfer + stale_no_match}
+    retry_ids -= deleted_ids
+    exhausted_ids = {
+        album["id"] for album in stale_transfer
+        if soularr.remove_wanted_on_failure and soularr.enable_download_blocklist
+        and soularr.max_download_failures > 0
+        and soularr.count_blocked_peers(
+            soularr.download_blocklist, album["id"], soularr.max_peer_download_failures
+        ) >= soularr.max_download_failures
+    }
+    retry_ids -= exhausted_ids
+    if not retry_ids:
+        return
+    for aid in retry_ids:
+        no_match_ids.discard(aid)
+    for album in [a for a in list(failed_grab) if a["id"] in retry_ids]:
+        try:
+            failed_grab.remove(album)
+        except ValueError:
+            pass
+    logger.info(
+        f"Backlog refresh: clearing {len(retry_ids)} previously-failed album(s) "
+        f"still wanted for re-queueing"
+        + (f"; gave up on {len(deleted_ids)}" if deleted_ids else "") + "."
+    )
+
+
 def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     """
     One reconciliation pass of the live wanted list into the shared backlog:
       - fetch the current wanted records from Seekr (no lock held — network call),
+      - resolve failures recorded this stream that are still wanted (give up on
+        the exhausted ones, clear the rest for re-queueing — see
+        _resolve_stale_failures),
       - append genuinely-new eligible albums (deduped against admitted + already-
         pending + accounted-this-run, then run through filter_list for the
         denylist/blacklist), and
@@ -181,7 +279,8 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
 
     "Accounted-this-run" = no_match_ids (given up) plus the monitor's download-
     failure ids (failed_grab) so the refresher doesn't immediately re-queue an
-    album the pipeline just failed/abandoned this run.
+    album the pipeline just failed/abandoned this run — after the resolution
+    pass, what remains excluded is only failures awaiting their Seekr removal.
     """
     # raise_on_error: get_records' default failure mode (return []) is
     # indistinguishable from a genuinely empty wanted list, and an "empty" list
@@ -189,6 +288,7 @@ def _refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab):
     # would dump every queued album. Raising instead lands in _backlog_refresher's
     # catch, which leaves the backlog untouched and retries next interval.
     wanted = soularr.get_records(raise_on_error=True)
+    soularr._resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_grab)
     wanted_ids = {album["id"] for album in wanted}
     # Phase 4.4: grab_list now has a real lock, so snapshot its keys under it instead
     # of the _safe_set retry stopgap. no_match_ids / failed_grab still have no lock

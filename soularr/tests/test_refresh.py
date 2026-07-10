@@ -109,8 +109,10 @@ class TestBacklog:
 class TestRefreshBacklogOnce:
     def test_appends_only_genuinely_new_eligible(self, s, monkeypatch):
         # filter_list mocked to identity (denylist/blacklist applied for real
-        # elsewhere) so we exercise the dedup-against-everything logic.
+        # elsewhere) so we exercise the dedup-against-everything logic. Stale-
+        # failure resolution stubbed out — it has its own tests below.
         monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
+        monkeypatch.setattr(s, "_resolve_stale_failures", lambda *a: None)
         # wanted = ids 1..6 (the refresher fetches via get_records so a Seekr
         # failure raises instead of masquerading as an empty wanted list)
         monkeypatch.setattr(s, "get_records",
@@ -122,6 +124,28 @@ class TestRefreshBacklogOnce:
         added, removed = s._refresh_backlog_once(backlog, grab_list, no_match_ids, failed_grab)
         assert added == 1 and removed == 0
         assert backlog.snapshot_ids() == {1, 2, 6}     # only id 6 was genuinely new
+
+    def test_still_wanted_failures_are_resolved_then_requeued(self, s, monkeypatch):
+        # The continuous-mode black-hole regression: an album that failed a
+        # download (failed_grab) or was a no-match whose Seekr removal failed
+        # (no_match_ids) but is STILL in the wanted list must be re-queued by the
+        # refresher — not excluded for the daemon's whole life while also never
+        # being removed from Seekr.
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = True
+        s.max_download_failures = 5          # neither album is near the give-up
+        monkeypatch.setattr(s, "get_records",
+                            lambda raise_on_error=False: [_album(4), _album(5), _album(6)])
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        backlog = s.Backlog([])
+        no_match_ids = {4}                             # no-match whose DELETE blipped
+        failed_grab = [_album(4), _album(5)]           # 5 = transfer failure
+        added, removed = s._refresh_backlog_once(backlog, {}, no_match_ids, failed_grab)
+        assert backlog.snapshot_ids() == {4, 5, 6}     # both failures re-queued + the new 6
+        assert added == 3 and removed == 0
+        assert failed_grab == [] and no_match_ids == set()
+        assert deleted == []                           # below give-up: nothing removed
 
     def test_removes_unwanted_pending_but_leaves_admitted(self, s, monkeypatch):
         monkeypatch.setattr(s, "filter_list", lambda albums, in_flight_ids=None: albums or None)
@@ -150,6 +174,127 @@ class TestRefreshBacklogOnce:
         with pytest.raises(RuntimeError):
             s._refresh_backlog_once(backlog, {}, set(), [])
         assert backlog.snapshot_ids() == {1, 2}   # nothing evicted
+
+
+# --------------------------------------------------------------------------- #
+# _resolve_stale_failures (continuous-mode failure retry / give-up)
+# --------------------------------------------------------------------------- #
+class TestResolveStaleFailures:
+    """
+    In continuous daemon mode the discrete cycle's end-of-run failure processing
+    (purges, "retried next run") only runs at shutdown, so the refresher must
+    resolve albums recorded as failed this stream that are still in Seekr's
+    wanted list: give up on the exhausted ones, clear the rest for re-queueing.
+    """
+
+    def _blocks(self, aid, *users):
+        return {f"{aid}|{u}": {"album_id": aid, "username": u,
+                               "blocked_at": "x", "failures": 1}
+                for u in users}
+
+    def test_transfer_failure_below_giveup_cleared_for_retry(self, s, monkeypatch):
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = True
+        s.max_download_failures = 5
+        s.download_blocklist = self._blocks(1, "a", "b")   # 2 < 5 distinct peers
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert failed_grab == []     # cleared -> the merge re-queues it
+        assert deleted == []         # below the give-up threshold: stays wanted
+
+    def test_exhausted_transfer_failure_is_given_up(self, s, monkeypatch):
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = True
+        s.max_download_failures = 3
+        s.download_blocklist = self._blocks(1, "a", "b", "c")   # 3 distinct peers
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert deleted == [1]                          # give-up backstop fired mid-stream
+        assert [a["id"] for a in failed_grab] == [1]   # stays excluded this pass
+        with open(s.failure_file_path) as f:
+            assert "A - T1" in f.read()
+
+    def test_failed_giveup_delete_stays_excluded_and_retries(self, s, monkeypatch):
+        # If the give-up DELETE blips, the album must stay excluded (not
+        # re-downloaded) and the delete retried on the next refresh.
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = True
+        s.max_download_failures = 3
+        s.download_blocklist = self._blocks(1, "a", "b", "c")
+        attempts = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: attempts.append(aid) and False)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert [a["id"] for a in failed_grab] == [1]   # still tracked/excluded
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert attempts == [1, 1]                      # delete retried next refresh
+
+    def test_no_match_still_wanted_cleared_for_retry(self, s, monkeypatch):
+        # A no-match was already accounted (and normally deleted) the instant it
+        # happened; still being wanted means the DELETE failed or removal is off.
+        # It must be cleared so the re-search (and re-account) can happen.
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = True
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        no_match_ids = {1}
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, no_match_ids, failed_grab)
+        assert failed_grab == [] and no_match_ids == set()
+        assert deleted == []   # no double-accounting here; re-search re-accounts
+
+    def test_pure_no_match_id_without_record_uses_wanted_record(self, s, monkeypatch):
+        # Defensive: an id in no_match_ids with no failed_grab entry still
+        # resolves (the album record comes from the wanted list itself).
+        s.remove_wanted_on_failure = True
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        no_match_ids = {1}
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, no_match_ids, [])
+        assert no_match_ids == set()
+
+    def test_remove_off_transfer_failure_requeued_without_delete(self, s, monkeypatch):
+        s.remove_wanted_on_failure = False
+        s.enable_download_blocklist = True
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert failed_grab == [] and deleted == []
+
+    def test_blocklist_off_legacy_purge_applies(self, s, monkeypatch):
+        # With the per-peer blocklist off, a download failure is purged like the
+        # discrete tail does (denylist off -> every failure is deleted).
+        s.remove_wanted_on_failure = True
+        s.enable_download_blocklist = False
+        s.enable_search_denylist = False
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([_album(1)], s.Backlog([]), {}, set(), failed_grab)
+        assert deleted == [1]
+        assert [a["id"] for a in failed_grab] == [1]   # deleted: stays excluded this pass
+
+    def test_in_flight_and_pending_failures_untouched(self, s, monkeypatch):
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        no_match_ids = {2}
+        failed_grab = [_album(1), _album(2)]
+        # id 1 is admitted (in grab_list); id 2 is already pending in the backlog.
+        s._resolve_stale_failures([_album(1), _album(2)], s.Backlog([_album(2)]),
+                                  {1: {"x": 1}}, no_match_ids, failed_grab)
+        assert [a["id"] for a in failed_grab] == [1, 2]
+        assert no_match_ids == {2} and deleted == []
+
+    def test_no_longer_wanted_failures_untouched(self, s, monkeypatch):
+        deleted = []
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
+        failed_grab = [_album(1)]
+        s._resolve_stale_failures([], s.Backlog([]), {}, set(), failed_grab)
+        assert [a["id"] for a in failed_grab] == [1] and deleted == []
 
 
 # --------------------------------------------------------------------------- #

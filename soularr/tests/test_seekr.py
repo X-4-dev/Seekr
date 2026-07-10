@@ -22,6 +22,38 @@ class TestDeleteFromWanted:
                             MagicMock(side_effect=requests.exceptions.ConnectionError("down")))
         assert s.delete_from_wanted(5) is False
 
+    def test_transient_failure_is_retried_then_succeeds(self, s, monkeypatch):
+        # A missed DELETE leaves the album wanted (and re-downloadable mid-stream),
+        # so transient failures are retried before giving up.
+        s.seekr_host_url = "http://seekr:8001"
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        delete = MagicMock(side_effect=[requests.exceptions.Timeout("slow"), resp])
+        monkeypatch.setattr(s.requests, "delete", delete)
+        assert s.delete_from_wanted(5) is True
+        assert delete.call_count == 2
+
+    def test_persistent_failure_gives_up_after_retries(self, s, monkeypatch):
+        s.seekr_host_url = "http://seekr:8001"
+        delete = MagicMock(side_effect=requests.exceptions.ConnectionError("down"))
+        monkeypatch.setattr(s.requests, "delete", delete)
+        assert s.delete_from_wanted(5) is False
+        assert delete.call_count == 3
+
+    def test_definitive_4xx_is_not_retried(self, s, monkeypatch):
+        # A 4xx is a definitive answer (bad key / unknown album) — retrying the
+        # same request can't change it.
+        s.seekr_host_url = "http://seekr:8001"
+        resp = MagicMock()
+        resp.status_code = 403
+        err = requests.exceptions.HTTPError("403 Forbidden")
+        err.response = resp
+        resp.raise_for_status.side_effect = err
+        delete = MagicMock(return_value=resp)
+        monkeypatch.setattr(s.requests, "delete", delete)
+        assert s.delete_from_wanted(5) is False
+        assert delete.call_count == 1
+
     def test_sends_api_key_header_when_set(self, s, monkeypatch):
         s.seekr_host_url = "http://seekr:8001"
         s.seekr_api_key = "secret"

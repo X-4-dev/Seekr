@@ -342,7 +342,7 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 # soularr._name (and the tests reference some directly), so re-export explicitly.
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
-from soularr.backlog import _backlog_refresher, _refresh_backlog_once  # noqa: E402,F401
+from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401
 from soularr.matching import _match_ratio  # noqa: E402,F401
 from soularr.slskd_ops import _fetch_directory, _dir_name_matches_album, _cache_entry_expired  # noqa: E402,F401
 from soularr.importer import (  # noqa: E402,F401

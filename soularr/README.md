@@ -446,7 +446,7 @@ In Docker this is the recommended mode. Set `DAEMON_MODE=true` in the container 
 
 **Discrete cycles (default):** Soularr fetches all wanted albums, searches and enqueues them, monitors downloads to completion, then sleeps for `daemon_poll_interval` seconds before repeating.
 
-**Continuous/windowed mode (optional):** Set `max_active_albums` (or the split `max_transferring_albums` + `max_admitted_albums`) to a positive value. Soularr then admits albums incrementally — keeping the window full as slots free — and runs one continuous monitor loop. With `wanted_refresh_interval > 0`, a background thread re-fetches the Seekr wanted list and merges new albums into the live backlog as they become wanted.
+**Continuous/windowed mode (optional):** Set `max_active_albums` (or the split `max_transferring_albums` + `max_admitted_albums`) to a positive value. Soularr then admits albums incrementally — keeping the window full as slots free — and runs one continuous monitor loop. With `wanted_refresh_interval > 0`, a background thread re-fetches the Seekr wanted list and merges new albums into the live backlog as they become wanted. Each refresh also resolves failures from earlier in the stream that are still wanted: albums past the give-up thresholds are removed from the wanted list right then, and the rest are re-queued for retry — the continuous equivalent of the discrete mode's "retried next run".
 
 **Hot reload:** The daemon re-reads `config.ini` whenever it detects a change on disk. Settings that are **not** hot-reloaded and require a container restart: SLSKD connection parameters (`host_url`, `api_key`, `url_base`), `max_concurrent_fetches`, and logging.
 
