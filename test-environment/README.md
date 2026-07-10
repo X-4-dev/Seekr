@@ -101,3 +101,15 @@ This env aims to mirror prod; diff the following against the real prod server
    (`docker-compose.yaml`: mem 2g / pids 512 / cpus 2.0), replicated here.
    slskd/soularr limits, `TZ`, and `SCRIPT_INTERVAL` are replicated from
    repo prod-intent files — confirm against the real prod soularr/slskd compose.
+8. **Transfer dirs on a SINGLE parent mount** — soularr mounts `./media` once and
+   `config.ini` points `download_dir`/`processed_dir`/`needs_review_dir` at the
+   `media/{slskd_downloads,completed,to_review}` subdirs. This is deliberate: with
+   three *separate* bind mounts (as prod currently has), a completed-album move
+   between them is cross-mount, so `os.rename` fails `EXDEV` and `shutil.move`
+   falls back to a full recursive byte copy+delete — profiled as ~50% of soularr's
+   on-CPU time under download load (import threads), plus the same cost again in
+   the beets `move: yes` step. A single parent mount makes those moves intra-mount
+   renames (verified: 0 byte-copies). **Recommend prod adopt the same layout:**
+   replace the three soularr binds with one
+   `/mnt/data/soularr_downloads:/mnt/data/soularr_downloads` and point the config
+   paths (and beets `directory`) at the subdirs.

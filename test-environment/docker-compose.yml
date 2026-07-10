@@ -32,7 +32,7 @@ services:
     user: "1000:1000"
     volumes:
       - ./slskd:/app:rw
-      - ./downloads:/app/downloads
+      - ./media/slskd_downloads:/app/downloads
       - ./slskd/incomplete:/app/incomplete
     restart: unless-stopped
     networks:
@@ -68,9 +68,10 @@ services:
     # SIGKILL mid-drain leaves a stale lock and the next start crash-loops.
     stop_grace_period: 60s
     volumes:
-      - ./downloads:/downloads
-      - ./processed:/processed
-      - ./needs_review:/needs_review
+      # Single parent mount so download_dir/processed_dir/needs_review_dir all live
+      # under ONE mount point — moves between them become intra-mount renames instead
+      # of cross-mount (EXDEV) copy+delete. Mirrors the recommended prod layout.
+      - ./media:/media
       - ./soularr:/data
     depends_on:
       - slskd

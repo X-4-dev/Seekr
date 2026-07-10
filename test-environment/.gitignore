@@ -3,13 +3,16 @@
 # committed — it includes downloaded (copyrighted) music.
 
 # Shared transfer dirs (downloaded audio, moved/imported albums, review queue).
-# Ignore contents but keep the dir present via .gitkeep so bind mounts resolve.
-downloads/*
-!downloads/.gitkeep
-processed/*
-!processed/.gitkeep
-needs_review/*
-!needs_review/.gitkeep
+# All three live under a SINGLE parent (media/) that is bind-mounted once, so moves
+# between them are intra-mount renames instead of cross-mount (EXDEV) copies — the
+# recommended prod layout. Ignore contents but keep the dirs present via .gitkeep so
+# the bind mount resolves.
+media/slskd_downloads/*
+!media/slskd_downloads/.gitkeep
+media/completed/*
+!media/completed/.gitkeep
+media/to_review/*
+!media/to_review/.gitkeep
 
 # Build/run logs.
 build.log
@@ -28,7 +31,7 @@ soularr/*
 !soularr/.gitkeep
 
 # Keep the empty shared dirs present on a fresh checkout so compose's bind
-# mounts resolve.
-!downloads/.gitkeep
-!processed/.gitkeep
-!needs_review/.gitkeep
+# mount resolves.
+!media/slskd_downloads/.gitkeep
+!media/completed/.gitkeep
+!media/to_review/.gitkeep
