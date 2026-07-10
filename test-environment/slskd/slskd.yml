@@ -1,0 +1,46 @@
+web:
+  authentication:
+    disabled: false
+    username: slskd
+    password: slskd
+    jwt:
+      key: ~
+      ttl: 604800000
+    api_keys:
+      my_api_key:
+        key: example-slskd-api-key-for-local-testing
+        cidr: 0.0.0.0/0,::/0
+soulseek:
+  username: my_test_user1984
+  # Quoted: a leading '*' is a YAML alias reference, which fails to parse.
+  password: 'test-password'
+
+  connection:
+    timeout:
+      connect: 15000
+      inactivity: 20000
+      transfer: 30000
+
+  buffer:
+    read: 16384
+    write: 16384
+    transfer: 262144
+    write_queue: 250
+
+retention:
+  search: 720 # 12 hours
+  transfers:
+    upload:
+      succeeded: 720 # 12 hours
+      errored: 30
+      cancelled: 5
+    download:
+      succeeded: 1440 # 1 day
+      errored: 20160 # 2 weeks
+      cancelled: 5
+
+transfers:
+  upload:
+    slots: 5
+  download:
+    slots: 100

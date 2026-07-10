@@ -1,0 +1,34 @@
+# Profiling test environment — track only the scaffolding (compose, configs,
+# scripts, README). Everything below is runtime/generated and must NOT be
+# committed — it includes downloaded (copyrighted) music.
+
+# Shared transfer dirs (downloaded audio, moved/imported albums, review queue).
+# Ignore contents but keep the dir present via .gitkeep so bind mounts resolve.
+downloads/*
+!downloads/.gitkeep
+processed/*
+!processed/.gitkeep
+needs_review/*
+!needs_review/.gitkeep
+
+# Build/run logs.
+build.log
+*.log
+
+# slskd writes its database, logs, and state into ./slskd (mounted at /app).
+# Keep only the config file.
+slskd/*
+!slskd/slskd.yml
+!slskd/.gitkeep
+
+# Soularr writes runtime state into ./soularr (mounted at /data): stats.db,
+# caches, lock, failure/blocklist files, seeded beets config. Keep only config.
+soularr/*
+!soularr/config.ini
+!soularr/.gitkeep
+
+# Keep the empty shared dirs present on a fresh checkout so compose's bind
+# mounts resolve.
+!downloads/.gitkeep
+!processed/.gitkeep
+!needs_review/.gitkeep

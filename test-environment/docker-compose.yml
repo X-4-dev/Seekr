@@ -1,0 +1,149 @@
+# Dedicated Seekr + Soularr + slskd profiling test environment.
+#
+# One stack, one network, all three services integrated so the full download
+# triangle produces real Soulseek transfer load:
+#
+#   Seekr  --serves wanted list-->  Soularr  --searches/downloads-->  slskd
+#     ^                                  |                              |
+#     +----------- reads /api/stats -----+          logs into ---> Soulseek net
+#
+# Aims for production fidelity; see README.md for the delta list to diff against
+# the real prod server. Bring up with:  docker compose up -d --build
+# (seed the DB first — see README.md "First run".)
+name: seekr-profile
+
+services:
+  # --------------------------------------------------------------------------
+  # slskd — Soulseek daemon. Reuses the real test Soulseek account + api key in
+  # slskd/slskd.yml. Internal-only: no host port publish (WinNAT reserved ranges
+  # + an existing slskd on this host make host binds fail). Soularr reaches it at
+  # http://slskd:5030 over profile-net; inspect via `docker exec slskd ...`.
+  # --------------------------------------------------------------------------
+  slskd:
+    image: slskd/slskd:latest
+    container_name: slskd
+    hostname: slskd
+    environment:
+      - TZ=Etc/UTC
+      - SLSKD_REMOTE_CONFIGURATION=true
+      - SLSKD_DOWNLOADS_DIR=/app/downloads
+      - SLSKD_INCOMPLETE_DIR=/app/incomplete
+      - SLSKD_THROTTLING_SEARCH_INCOMING_CONCURRENCY=10
+    user: "1000:1000"
+    volumes:
+      - ./slskd:/app:rw
+      - ./downloads:/app/downloads
+      - ./slskd/incomplete:/app/incomplete
+    restart: unless-stopped
+    networks:
+      - profile-net
+
+  # --------------------------------------------------------------------------
+  # Soularr — built from local source (this IS "latest"; no public image). Daemon
+  # mode, API server on :8265 for Seekr to read status/stats. Pulls the wanted
+  # list from Seekr and drives slskd. Config in soularr/config.ini.
+  # --------------------------------------------------------------------------
+  soularr:
+    build:
+      context: ../soularr
+      dockerfile: Dockerfile
+    image: seekr-soularr:latest
+    container_name: soularr
+    hostname: soularr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Etc/UTC
+      - DAEMON_MODE=true
+      - SCRIPT_INTERVAL=300
+      - API_ENABLED=true
+    user: "1000:1000"
+    # Loopback publish for host-side profiling/verification (curl /api/stats).
+    # Seekr itself reaches Soularr over profile-net at http://soularr:8265, not
+    # via this host port.
+    ports:
+      - "127.0.0.1:8265:8265"
+    # Give the daemon time to finish its graceful shutdown drain (windowed import
+    # + admit-pool drain can exceed Docker's default 10s stop timeout), else a
+    # SIGKILL mid-drain leaves a stale lock and the next start crash-loops.
+    stop_grace_period: 60s
+    volumes:
+      - ./downloads:/downloads
+      - ./processed:/processed
+      - ./needs_review:/needs_review
+      - ./soularr:/data
+    depends_on:
+      - slskd
+      - seekr
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    networks:
+      - profile-net
+
+  # --------------------------------------------------------------------------
+  # Seekr — built from local source. Serves the wanted list to Soularr and reads
+  # Soularr's status/stats (SOULARR_URL). Runtime settings mirror the prod
+  # docker-compose.yaml (loopback bind, healthcheck, cap_drop, limits). The DB
+  # lives on a NAMED VOLUME (not the ./data bind mount) — the Windows file-share
+  # lock workaround; seed it from ../data/seekr.db (see README.md).
+  # --------------------------------------------------------------------------
+  seekr:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: seekr-seekr:latest
+    container_name: seekr
+    hostname: seekr
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      - XDG_CACHE_HOME=/data/cache
+      # Downloader panel reads Soularr's /api/status and /api/stats here.
+      - SOULARR_URL=http://soularr:8265
+      # DB on the named volume, NOT ./data — concurrent SQLite opens
+      # (Soularr's wanted-list reads + the sync worker) wedge Docker Desktop's
+      # Windows file-share locking on a bind mount.
+      - SEEKR_DB_PATH=/db/seekr.db
+    volumes:
+      # Art cache + importer caches shared with the host dev data dir (avoids
+      # re-fetching artwork). The bind-mounted ../data/seekr.db here is unused —
+      # SEEKR_DB_PATH points at the named volume below.
+      - ../data:/data
+      - seekr-profile-db:/db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Generous: first boot runs schema migrations over the ~1.3GB seeded DB.
+      start_period: 40s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 512
+    cpus: 2.0
+    networks:
+      - profile-net
+
+networks:
+  profile-net:
+    name: profile-net
+    driver: bridge
+
+volumes:
+  # Seeded out-of-band by seed-db.sh (copies the real DB in and marks ~300
+  # wanted) before the first `up`, so it is external to compose's lifecycle:
+  # `docker compose down` must not destroy it, and `up` must not race to
+  # create an empty one. Run seed-db.sh first.
+  seekr-profile-db:
+    external: true
+    name: seekr-profile-db

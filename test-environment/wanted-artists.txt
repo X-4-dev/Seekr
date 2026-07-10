@@ -1,0 +1,35 @@
+# Curated artist list for the profiling wanted set.
+# One artist name per line (matched case-insensitively against Seekr's artists).
+# Lines starting with '#' and blank lines are ignored.
+#
+# mark-wanted.sh marks up to PER_ARTIST (default 15) distinct-title studio
+# albums (release_type='Album') per artist as wanted, replacing the previous
+# wanted list. Edit this list to whatever popular artists you want Soularr to
+# hammer, then run:  ./mark-wanted.sh  (then restart soularr to apply now).
+#
+# NOTE: this library is Discogs-sourced and most rows lack MusicBrainz IDs /
+# artwork, so "studio album" can't be distinguished from bootleg variants by
+# metadata — prolific artists (Dylan, Miles Davis) pull in some bootlegs. For a
+# guaranteed-popular set, trim this to artists with cleaner catalogues or raise
+# PER_ARTIST and prune afterwards.
+
+Pink Floyd
+The Beatles
+Radiohead
+Daft Punk
+Fleetwood Mac
+Led Zeppelin
+Miles Davis
+David Bowie
+Nirvana
+Metallica
+Queen
+Bob Dylan
+Kendrick Lamar
+Taylor Swift
+Coldplay
+Depeche Mode
+The Rolling Stones
+Michael Jackson
+Nine Inch Nails
+Tame Impala
