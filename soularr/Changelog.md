@@ -444,6 +444,16 @@ Supporting thread-safety work: per-thread SLSKD client (`_SlskdClientProxy` back
 
 ---
 
+### Performance: Idle daemon no longer rewrites the folder cache every wake
+
+**Problem:** The periodic folder-cache maintenance (continuous-mode refresher wake / discrete-loop `cache_flush_interval`, default every 15 minutes) always serialized the entire cache to `folder_cache.json` — a per-entry dict copy plus an `indent=2` `json.dump` with fsync. At a large `folder_cache_max_folders` (e.g. 125k folders ≈ 287 MB of JSON) that measured ~32 CPU-seconds per wake, burned even when the daemon was completely idle and the file identical — ~3.6% of a core sustained, as repeating 100%-core bursts.
+
+**Changed:**
+- The flush is skipped when the cache is unchanged: a new `folder_cache_dirty` mark is set when `_fetch_directory` caches a listing (and re-set when a save fails, so it retries), and the prune/cap pass reports whether it removed anything. An idle wake now costs ~0.06s. The end-of-process save in `cli.main` remains unconditional.
+- When a save does happen it is cheaper: entries already carrying `cached_at` (all of them, since Phase 4.5) are referenced instead of copied, and the JSON is written compact — the 287 MB example drops to 176 MB, cutting dump CPU, disk I/O, and the startup load/parse time. `save_folder_cache` now returns success for the dirty-retry logic.
+
+---
+
 ### Bug: Failed albums black-holed for the daemon's life in continuous mode
 
 **Problem:** The per-run failure semantics — "the album stays wanted and is retried from another peer next run", with the give-up purges running at each cycle's tail — never got translated to the continuous daemon stream. The stream's tail only runs at shutdown, and the backlog refresher excluded every id recorded in `no_match_ids`/`failed_grab` from re-admission for the life of the stream. So once an album failed a download (or a no-match's instant Seekr DELETE blipped), it sat in Seekr's wanted list indefinitely: never re-searched, never counted toward `max_download_failures`, and never removed — until the daemon restarted. Visible as wanted albums Soularr neither searched, downloaded, nor removed.

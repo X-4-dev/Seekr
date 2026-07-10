@@ -49,21 +49,42 @@ def _maintain_folder_cache():
     folder_cache_lock (so a concurrent _fetch_directory insert can't race the
     iteration), then the disk write runs on the snapshot OUTSIDE the lock (per
     Invariant D — never hold a lock across the disk write).
+
+    The flush is skipped entirely when the cache is unchanged — no listing
+    fetched since the last flush (folder_cache_dirty) and nothing pruned/capped
+    this pass. Serializing a full cache costs tens of CPU-seconds and hundreds
+    of MB of I/O at large folder_cache_max_folders, which an idle daemon used to
+    burn every wake rewriting an identical file.
     """
     with soularr.folder_cache_lock:
+        before = sum(len(folders) for folders in soularr.folder_cache.values())
         pruned = soularr.cap_folder_cache(
             soularr.prune_folder_cache(soularr.folder_cache, soularr.folder_cache_ttl_hours),
             soularr.folder_cache_max_folders,
         )
         soularr.folder_cache = pruned
-        # Shallow-copy the outer + per-user dicts under the lock so the save's
-        # iteration can't trip over a concurrent insert into the live cache (the
-        # per-entry dicts are immutable once cached, so they need no deep copy).
-        snapshot = {user: dict(folders) for user, folders in pruned.items()}
-    soularr.save_folder_cache(
-        soularr.folder_cache_path, snapshot,
-        max_folders=soularr.folder_cache_max_folders,
-    )
+        after = sum(len(folders) for folders in pruned.values())
+        # prune/cap only ever remove entries, so a changed count means the disk
+        # copy is stale even if nothing new was fetched.
+        changed = soularr.folder_cache_dirty or after != before
+        if changed:
+            # Consume the dirty mark while still under the lock: an insert racing
+            # the save below re-marks it rather than being silently absorbed.
+            soularr.folder_cache_dirty = False
+            # Shallow-copy the outer + per-user dicts under the lock so the save's
+            # iteration can't trip over a concurrent insert into the live cache (the
+            # per-entry dicts are immutable once cached, so they need no deep copy).
+            snapshot = {user: dict(folders) for user, folders in pruned.items()}
+    if changed:
+        ok = soularr.save_folder_cache(
+            soularr.folder_cache_path, snapshot,
+            max_folders=soularr.folder_cache_max_folders,
+        )
+        if not ok:
+            # Failed write: re-mark so the next maintenance pass retries instead
+            # of treating the cache as persisted.
+            with soularr.folder_cache_lock:
+                soularr.folder_cache_dirty = True
     soularr.trim_memory()
 
 

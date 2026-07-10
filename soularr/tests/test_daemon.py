@@ -267,7 +267,10 @@ class TestRunDaemon:
         monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
         flushes = []
         monkeypatch.setattr(s, "save_folder_cache",
-                            lambda p, c, max_folders=5000: flushes.append(1))
+                            lambda p, c, max_folders=5000: flushes.append(1) or True)
+        # Mark the cache changed: an unchanged cache (rightly) skips the write,
+        # and this test is about the flush timer firing.
+        s.folder_cache_dirty = True
         s.cache_flush_interval = 100
         # last_flush = time() = 0; now = time() = 200 (> 100) -> flush.
         times = iter([0, 200])
@@ -289,7 +292,7 @@ class TestRunDaemon:
         }}
         saved = {}
         monkeypatch.setattr(s, "save_folder_cache",
-                            lambda p, c, max_folders=5000: saved.update(cache=c))
+                            lambda p, c, max_folders=5000: saved.update(cache=c) or True)
         monkeypatch.setattr(s, "trim_memory", lambda: None)
         s._maintain_folder_cache()
         # In-memory cache was pruned in place.
@@ -299,6 +302,63 @@ class TestRunDaemon:
         assert "stale" not in saved["cache"].get("u", {})
         assert "fresh" in saved["cache"]["u"]
         assert saved["cache"] is not s.folder_cache
+
+    def test_maintain_skips_flush_when_cache_unchanged(self, s, monkeypatch):
+        # Serializing the full cache costs tens of CPU-seconds at large caps, so an
+        # idle wake (nothing fetched since the last flush, nothing pruned) must not
+        # rewrite an identical file every cache_flush_interval.
+        import time as _t
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache_max_folders = 5000
+        s.folder_cache = {"u": {"fresh": {"files": [], "cached_at": _t.time()}}}
+        s.folder_cache_dirty = False
+        saves = []
+        monkeypatch.setattr(s, "save_folder_cache",
+                            lambda p, c, max_folders=5000: saves.append(1) or True)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s._maintain_folder_cache()
+        assert saves == []
+
+    def test_maintain_flushes_when_dirty_and_clears_flag(self, s, monkeypatch):
+        import time as _t
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache_max_folders = 5000
+        s.folder_cache = {"u": {"fresh": {"files": [], "cached_at": _t.time()}}}
+        s.folder_cache_dirty = True   # a listing was fetched since the last flush
+        saves = []
+        monkeypatch.setattr(s, "save_folder_cache",
+                            lambda p, c, max_folders=5000: saves.append(1) or True)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s._maintain_folder_cache()
+        assert saves == [1]
+        assert s.folder_cache_dirty is False
+
+    def test_maintain_flushes_when_prune_removed_despite_clean_flag(self, s, monkeypatch):
+        # A TTL prune changes the cache even with no new fetches; the shrunken
+        # cache must reach disk so a restart doesn't resurrect expired entries.
+        import time as _t
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache_max_folders = 5000
+        s.folder_cache = {"u": {"stale": {"files": [], "cached_at": _t.time() - 48 * 3600}}}
+        s.folder_cache_dirty = False
+        saves = []
+        monkeypatch.setattr(s, "save_folder_cache",
+                            lambda p, c, max_folders=5000: saves.append(1) or True)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s._maintain_folder_cache()
+        assert saves == [1]
+
+    def test_maintain_remarks_dirty_when_flush_fails(self, s, monkeypatch):
+        # A failed write must not count as persisted: the next wake retries it.
+        import time as _t
+        s.folder_cache_ttl_hours = 24
+        s.folder_cache_max_folders = 5000
+        s.folder_cache = {"u": {"fresh": {"files": [], "cached_at": _t.time()}}}
+        s.folder_cache_dirty = True
+        monkeypatch.setattr(s, "save_folder_cache", lambda p, c, max_folders=5000: False)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        s._maintain_folder_cache()
+        assert s.folder_cache_dirty is True
 
     def test_writes_status_transitions(self, s, monkeypatch, _daemon_deps):
         # Phase 4.3: the daemon reports its lifecycle via update_status. Override the

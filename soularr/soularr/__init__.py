@@ -244,6 +244,13 @@ _status = {}
 # === Runtime State & Caches ===
 search_cache = {}
 folder_cache = {}
+# True when folder_cache has changed since it was last persisted (a fetched
+# listing was inserted, or a save failed and must be retried). The periodic
+# maintenance flush (_maintain_folder_cache) skips its full-cache serialization
+# — tens of CPU-seconds and hundreds of MB at large folder_cache_max_folders —
+# while this is False and its prune/cap pass removed nothing, so an idle daemon
+# stops rewriting an identical file every wake. Guarded by folder_cache_lock.
+folder_cache_dirty = False
 # Negative cache of (username, file_dir) pairs whose directory fetch returned an
 # HTTP 500 from slskd. A 500 is a peer-side path-parsing failure (e.g. malformed
 # paths like @@ysjlc\...), not a connectivity issue, and reliably recurs for the

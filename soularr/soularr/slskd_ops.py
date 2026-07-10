@@ -128,6 +128,9 @@ def _fetch_directory(username, file_dir):
                 # setdefault avoids a lost-update race where one thread resets
                 # folder_cache[username] to {} after another has stored a dir.
                 soularr.folder_cache.setdefault(username, {})[file_dir] = directory
+                # Mark the cache changed so the next periodic maintenance pass
+                # persists it (an unchanged cache skips the expensive flush).
+                soularr.folder_cache_dirty = True
                 # A success clears the peer's failure tally so earlier transient
                 # blips don't accumulate toward sidelining a now-healthy peer.
                 soularr.user_fetch_failures.pop(username, None)

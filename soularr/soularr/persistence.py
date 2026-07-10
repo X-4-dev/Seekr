@@ -474,7 +474,16 @@ def save_folder_cache(file_path, cache, max_folders=5000):
     entry that doesn't have one yet so TTL can be enforced on the next load.
     Entries loaded from a previous run keep their original timestamp —
     re-stamping them here would reset the TTL on every save, so entries on a
-    regularly-scheduled instance would never expire.
+    regularly-scheduled instance would never expire. Returns True on success,
+    False otherwise — the periodic maintenance flush uses this to keep the
+    cache marked dirty (and retry) after a failed write.
+
+    Serialization is sized for large caches (folder_cache_max_folders can be
+    six figures): entries that already carry cached_at — since Phase 4.5,
+    every entry fetched or previously saved — are referenced as-is instead of
+    copied, and the JSON is written compact (no indent; the file is machine-
+    read only). At a 125k-folder cap, indent=2 alone added ~60% file size and
+    ~30% dump CPU on top of the per-entry copies.
     """
     try:
         stamped = {}
@@ -482,14 +491,18 @@ def save_folder_cache(file_path, cache, max_folders=5000):
         for username, folders in cache.items():
             stamped[username] = {}
             for folder, data in folders.items():
-                entry = dict(data)
-                entry.setdefault("cached_at", now)
-                stamped[username][folder] = entry
+                if "cached_at" not in data:
+                    # Copy-on-stamp so the caller's (live) entry isn't mutated.
+                    data = dict(data)
+                    data["cached_at"] = now
+                stamped[username][folder] = data
         stamped = soularr.cap_folder_cache(stamped, max_folders)
-        _atomic_write(file_path, lambda f: json.dump(stamped, f, indent=2))
+        _atomic_write(file_path, lambda f: json.dump(stamped, f, separators=(",", ":")))
         logger.info(f"Saved folder cache with {len(stamped)} user entr(ies)")
+        return True
     except OSError as ex:
         logger.error(f"Error saving folder cache: {ex}")
+        return False
 
 
 def save_grab_list(file_path, grab_list):

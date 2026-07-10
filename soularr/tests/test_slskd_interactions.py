@@ -451,6 +451,16 @@ class TestFolderCacheTTL:
         assert directory["cached_at"] == 1000.0
         assert s.folder_cache["u"]["d"]["cached_at"] == 1000.0
 
+    def test_fetch_marks_folder_cache_dirty(self, s, mock_slskd):
+        # The periodic maintenance flush only writes the (potentially huge) cache
+        # to disk when something changed; a fetched listing is such a change.
+        s.slskd_version_supported = True
+        s.folder_cache_dirty = False
+        mock_slskd.users.directory.return_value = [self._payload()]
+        status, _ = s._fetch_directory("u", "d")
+        assert status == "ok"
+        assert s.folder_cache_dirty is True
+
     def test_cache_entry_expired_helper(self, s, monkeypatch):
         s.folder_cache_ttl_hours = 24
         monkeypatch.setattr(s.time, "time", lambda: 1_000_000.0)

@@ -388,6 +388,31 @@ class TestFolderCache:
         s.save_folder_cache(str(path), cache)
         saved = json.loads(path.read_text())
         assert "cached_at" in saved["user"]["dir"]
+        # Stamping must not mutate the caller's (live) cache entry.
+        assert "cached_at" not in cache["user"]["dir"]
+
+    def test_save_returns_success(self, s, tmp_path, monkeypatch):
+        # The maintenance flush uses the return value to keep the cache marked
+        # dirty after a failed write (so it is retried next wake).
+        path = tmp_path / "fc.json"
+        assert s.save_folder_cache(str(path), {"u": {"d": {"files": []}}}) is True
+
+        def boom(*a, **k):
+            raise OSError("disk full")
+        monkeypatch.setattr(s.persistence, "_atomic_write", boom)
+        assert s.save_folder_cache(str(path), {"u": {"d": {"files": []}}}) is False
+
+    def test_save_is_compact_and_round_trips(self, s, tmp_path):
+        # The cache file is machine-read only; indent=2 added ~60% size and ~30%
+        # serialization CPU at large caps, so it is written compact.
+        path = tmp_path / "fc.json"
+        cache = {"user": {"dir": {"files": [{"filename": "a.flac", "size": 1}],
+                                  "cached_at": time.time()}}}
+        s.save_folder_cache(str(path), cache)
+        text = path.read_text()
+        assert "\n" not in text.strip()
+        loaded = s.load_folder_cache(str(path), ttl_hours=24)
+        assert loaded["user"]["dir"]["files"] == [{"filename": "a.flac", "size": 1}]
 
     # --- prune_folder_cache (Phase 4.5) ---
     def test_prune_drops_expired_keeps_fresh(self, s):
