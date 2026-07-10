@@ -16,16 +16,29 @@ import soularr
 
 logger = logging.getLogger("soularr")
 
+# Safety-net cap on a single idle wait slice (seconds). The idle wait blocks on
+# wake_event, which both run-now and the shutdown handler set, so the common wake
+# paths are instant regardless of this value; the cap only bounds how long a
+# hypothetical direct shutdown_event.set() (not via the handler) could go
+# unobserved. Large enough that the idle wait wakes rarely, small enough that such
+# a stray stop is still honoured well within Docker's stop grace period.
+_SLEEP_SLICE = 30.0
+
 
 def _interruptible_sleep(seconds, event):
     """
     Sleep up to `seconds`, waking immediately if `event` (the shutdown signal) is
     set, OR if a run-now wake is requested (soularr.wake_event, set by SIGUSR1 or a
-    "run" control command). The wait is polled in <=1s slices so a wake_event set
-    while blocked is observed promptly even when the SIGUSR1 that set it did not
-    interrupt the underlying lock wait — a 1s worst-case latency for "run now",
-    with negligible idle cost. The portable control-file "run" (no signal) is
-    instead picked up at the top of the next cycle, within one poll interval.
+    "run" control command).
+
+    The wait BLOCKS on wake_event rather than re-checking every second: a run-now
+    releases the wait instantly (it sets wake_event), and the shutdown handler also
+    sets wake_event (see _install_signal_handlers) so a stop releases it instantly
+    too. This avoids the ~1/second futex churn the old <=1s polling incurred for the
+    whole idle interval (the refresher's only job between cycles is to sleep, so that
+    poll was pure waste). The remaining `_SLEEP_SLICE` cap is just a safety net so
+    any future path that sets shutdown_event WITHOUT going through the handler is
+    still observed within the cap instead of only at the interval's end.
     """
     if not seconds or seconds <= 0:
         return
@@ -36,7 +49,7 @@ def _interruptible_sleep(seconds, event):
         remaining = deadline - soularr.time.monotonic()
         if remaining <= 0:
             return
-        event.wait(timeout=min(remaining, 1.0))
+        soularr.wake_event.wait(timeout=min(remaining, _SLEEP_SLICE))
 
 
 def _maintain_folder_cache():
@@ -98,6 +111,10 @@ def _install_signal_handlers():
     def _handler(signum, _frame):
         logger.info(f"Received signal {signum}; requesting graceful shutdown.")
         soularr.shutdown_event.set()
+        # _interruptible_sleep blocks on wake_event, so also set it to release any
+        # daemon thread parked in the idle wait immediately on stop (shutdown_event
+        # is still what the loops check, so this never triggers a spurious cycle).
+        soularr.wake_event.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:

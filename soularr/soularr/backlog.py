@@ -330,6 +330,15 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
     """
     while not event.is_set():
         soularr._interruptible_sleep(interval, event)
+        # Consume the run-now wake each cycle, mirroring the discrete loop's
+        # per-cycle wake_event.clear(). Continuous mode never runs that loop, so
+        # without this a "run now" (SIGUSR1 / control "run") that set wake_event
+        # would leave it stuck set — _interruptible_sleep would then return
+        # instantly every iteration and this refresher would busy-loop at ~100%
+        # CPU (re-fetching the wanted list and re-serialising folder_cache.json).
+        # A run-now arriving mid-stream re-sets it before the next wait, so it is
+        # still honoured exactly once.
+        soularr.wake_event.clear()
         if event.is_set():
             break
         try:

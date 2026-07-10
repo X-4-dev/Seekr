@@ -364,6 +364,41 @@ class TestBacklogRefresher:
         monkeypatch.setattr(s, "maybe_reload_config", boom)
         s._backlog_refresher(s.Backlog([]), {}, set(), [], ev, 10)  # must not raise
 
+    def test_consumes_wake_event_so_it_does_not_busy_loop(self, s, monkeypatch):
+        # Regression: continuous mode has no discrete-loop wake_event.clear(), so a
+        # "run now" (SIGUSR1 / control "run") left wake_event stuck set. Then
+        # _interruptible_sleep returned instantly EVERY iteration and the refresher
+        # busy-looped at ~100% CPU (re-fetching /wanted + re-serialising the whole
+        # folder_cache.json). The refresher must consume (clear) the run-now wake each
+        # cycle, as the discrete loop does, so the next sleep waits the full interval.
+        ev = threading.Event()          # shutdown
+        s.wake_event.set()              # a run-now that set the wake
+        sleep_saw = []
+        iterations = {"n": 0}
+
+        def fake_sleep(sec, e):
+            # Record whether the run-now flag is still set when we enter the wait —
+            # the real _interruptible_sleep returns instantly while it is set.
+            sleep_saw.append(s.wake_event.is_set())
+        monkeypatch.setattr(s, "_interruptible_sleep", fake_sleep)
+
+        def fake_refresh(*a):
+            iterations["n"] += 1
+            if iterations["n"] >= 2:
+                ev.set()                # exit after the second iteration
+        monkeypatch.setattr(s, "_refresh_backlog_once", fake_refresh)
+        monkeypatch.setattr(s, "_maintain_folder_cache", lambda: None)
+        monkeypatch.setattr(s, "maybe_reload_config", lambda: None)
+
+        s._backlog_refresher(s.Backlog([]), {}, set(), [], ev, 10)
+
+        # First wait honours the run-now (flag set -> wakes immediately); every wait
+        # after that must see the flag cleared, i.e. it would actually sleep the
+        # interval instead of spinning.
+        assert sleep_saw[0] is True
+        assert all(seen is False for seen in sleep_saw[1:])
+        assert s.wake_event.is_set() is False
+
 
 # --------------------------------------------------------------------------- #
 # _continuous_mode_enabled (daemon gate)

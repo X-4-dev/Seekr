@@ -46,6 +46,23 @@ class TestInterruptibleSleep:
         s.wake_event.set()
         s._interruptible_sleep(5, ev)  # would block 5s if it ignored wake_event
 
+    def test_blocks_on_wake_event_without_per_second_polling(self, s, monkeypatch):
+        # The idle wait must not spin: it blocks on wake_event (which a run-now
+        # sets) with a long timeout, rather than re-polling every <=1s just to
+        # observe wake_event. A run-now still wakes it instantly because setting
+        # wake_event releases the wait; the long timeout only caps the idle churn.
+        ev = threading.Event()  # shutdown NOT set
+        seen = []
+
+        def spy(timeout=None):
+            seen.append(timeout)
+            ev.set()  # break the loop after the first (real) wait
+            return True
+        monkeypatch.setattr(s.wake_event, "wait", spy)
+        s._interruptible_sleep(300, ev)
+        assert seen, "idle wait should block on wake_event"
+        assert seen[0] > 1.0, f"expected a long wait slice, got {seen[0]} (per-second poll)"
+
 
 # --------------------------------------------------------------------------- #
 # _install_signal_handlers
@@ -66,6 +83,20 @@ class TestInstallSignalHandlers:
             raise ValueError("not main thread")
         monkeypatch.setattr(signal, "signal", boom)
         s._install_signal_handlers()  # no exception
+
+    def test_shutdown_handler_also_wakes_idle_sleepers(self, s, monkeypatch):
+        # _interruptible_sleep blocks on wake_event (not shutdown_event) to avoid
+        # per-second polling, so the shutdown handler must ALSO set wake_event —
+        # otherwise a stop signal wouldn't release a daemon thread parked in the
+        # idle wait until its long timeout elapsed.
+        captured = {}
+        monkeypatch.setattr(signal, "signal", lambda sig, handler: captured.__setitem__(sig, handler))
+        s.shutdown_event.clear()
+        s.wake_event.clear()
+        s._install_signal_handlers()
+        captured[signal.SIGTERM](signal.SIGTERM, None)
+        assert s.shutdown_event.is_set()
+        assert s.wake_event.is_set()
 
     @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"),
                         reason="SIGUSR1 is POSIX-only (daemon runs in a Linux container)")
