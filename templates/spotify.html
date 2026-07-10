@@ -17,17 +17,14 @@
            placeholder="https://open.spotify.com/playlist/…"
            autocomplete="off" autofocus required>
   </label>
-  <fieldset class="field">
-    <legend>What to import</legend>
-    <label class="field-check" title="Add every artist credited on the playlist, features included">
-      <input type="radio" name="mode" value="artists" checked>
-      <span>All artists — add every credited artist</span>
-    </label>
-    <label class="field-check" title="Add each track's primary artist, then mark only the albums containing the playlist's tracks wanted">
-      <input type="radio" name="mode" value="tracks">
-      <span>Track-level — only want the albums containing the playlist's tracks</span>
-    </label>
-  </fieldset>
+  <label class="field"
+         title="All artists — add every credited artist (features included). Track-level — add each track's primary artist, then want only the albums containing the playlist's tracks.">
+    <span>What to import</span>
+    <select name="mode">
+      <option value="artists" selected>Every credited artist</option>
+      <option value="tracks">Track-level (playlist albums)</option>
+    </select>
+  </label>
   <label class="field"
          title="All-artists mode only — tracks mode wants matched albums itself">
     <span>Want</span>
