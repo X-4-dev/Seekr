@@ -101,7 +101,7 @@ class TestRunReview:
         log = tmp_path / "needs_review.log"
         log.write_text(
             "skip /downloads/A - One (2020)\n"
-            "duplicate /downloads/B - Two (2020)\n"
+            "skip /downloads/B - Two (2020)\n"
             "skip /downloads/C - Gone (2019)\n"  # never parked / already handled
         )
         imp = _fake_importer({"A - One (2020)": "import", "B - Two (2020)": "skip"})
@@ -115,6 +115,42 @@ class TestRunReview:
         # A was imported (audio gone); B was skipped (audio remains for manual cleanup).
         assert not (a / "01 Song.flac").exists()
         assert (b / "01 Song.flac").exists()
+
+    def test_duplicate_tagged_albums_are_not_reviewed(self, s, tmp_path):
+        # beets parks two kinds of album: a weak/no MusicBrainz match ("skip") and one
+        # that is already in the library ("duplicate-keep"/"duplicate-replace"). Only the
+        # skip is worth a manual review; re-importing a duplicate just makes the operator
+        # confirm a skip. So duplicate-tagged folders must NOT be handed to beets.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        s_ = _album(review_dir, "A - Skip Me (2020)")
+        d = _album(review_dir, "B - Dupe (2019)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - Skip Me (2020)\n"
+            "duplicate-keep /downloads/B - Dupe (2019)\n"
+        )
+        imp = _fake_importer({"A - Skip Me (2020)": "import"})
+        rc = review.run_review(
+            str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp
+        )
+        assert rc == 0
+        # Only the skip-tagged album reaches beets; the duplicate never does.
+        assert [os.path.basename(c[0]) for c in imp.calls] == ["A - Skip Me (2020)"]
+        assert not (s_ / "01 Song.flac").exists()   # skip album imported
+        assert (d / "01 Song.flac").exists()          # duplicate left untouched
+
+    def test_all_duplicates_means_empty_queue(self, s, tmp_path):
+        # A log with nothing but duplicates has no reviewable work; beets is never run.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        _album(review_dir, "B - Dupe (2019)")
+        log = tmp_path / "needs_review.log"
+        log.write_text("duplicate-replace /downloads/B - Dupe (2019)\n")
+        imp = _fake_importer({})
+        rc = review.run_review(str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp)
+        assert rc == 0
+        assert imp.calls == []
 
     def test_missing_log_returns_zero(self, s, tmp_path):
         review_dir = tmp_path / "to_review"

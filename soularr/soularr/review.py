@@ -7,13 +7,18 @@ Run INSIDE the Soularr container, while it is idle:
     docker exec -it soularr python -m soularr.review
 
 When the beets backend is on ([Import] use_beets), Soularr's automated
-`beet import -q -l <log>` pass parks albums beets could not confidently match
-(skip / duplicate / error) in needs_review_dir and records one line per album in
-`<beets_config_dir>/needs_review.log`. This tool walks that log and drives an
-INTERACTIVE `beet import` on each still-parked album, against the container's beets
-library (/data/musiclibrary.db) — so the operator finishes tagging using beets' own
-prompt and the result lands in the same library Soularr's scan matches on (which a
-host-side `beet import` against a different DB would not).
+`beet import -q -l <log>` pass parks albums beets did not import in needs_review_dir
+and records one tagged line per album in `<beets_config_dir>/needs_review.log`. This
+tool walks that log and drives an INTERACTIVE `beet import` on each still-parked album,
+against the container's beets library (/data/musiclibrary.db) — so the operator finishes
+tagging using beets' own prompt and the result lands in the same library Soularr's scan
+matches on (which a host-side `beet import` against a different DB would not).
+
+Only `skip`-tagged albums (a weak/no MusicBrainz match) are reviewed. `duplicate-*`
+entries are parked because beets found the album ALREADY in the library, so re-importing
+would just make the operator confirm a skip — those are counted and listed but never
+handed to beets. They stay in needs_review_dir for the operator to delete like any other
+leftover.
 
 Path translation: the beets `--log` records the album's *staging* path (in the slskd
 download dir), which no longer exists by review time — Soularr moved the folder, flat,
@@ -202,19 +207,27 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         return 0
 
     resolved = resolve_candidates(parse_review_log(text), needs_review_dir)
-    # "Live" = worth reviewing: the folder is still there AND still holds audio. beets
-    # (move: yes) empties a folder's audio on a confident import but leaves any non-audio
-    # clutter (cover.jpg / .nfo / .cue) behind, so a folder can survive an import with no
-    # tracks left. Gating on audio — not mere existence — keeps such already-imported
-    # leftovers out of the queue instead of re-running `beet import` on them every session.
-    live, gone = [], []
+    # Partition into three buckets:
+    #   gone  — folder missing or no audio left: beets already imported it (move: yes
+    #           empties the audio, leaving only cover.jpg / .nfo / .cue clutter) or it
+    #           was removed. Gating on audio — not mere existence — keeps such leftovers
+    #           out of the queue instead of re-running `beet import` on them every session.
+    #   dupes — still parked WITH audio but tagged duplicate-*: beets skipped it because
+    #           it is ALREADY in the library. Re-importing only makes the operator confirm
+    #           a skip, so these are listed but never handed to beets.
+    #   live  — still parked WITH audio and tagged "skip": a weak/no MusicBrainz match,
+    #           the only kind actually worth a manual review.
+    live, gone, dupes = [], [], []
     for r in resolved:
-        if r["exists"] and soularr._audio_files_present(r["path"]):
-            live.append(r)
-        else:
+        if not (r["exists"] and soularr._audio_files_present(r["path"])):
             gone.append(r)
+        elif r["tag"].startswith("duplicate"):
+            dupes.append(r)
+        else:
+            live.append(r)
+    dupe_note = f", {len(dupes)} duplicate(s) already in library" if dupes else ""
     print(f"Needs-review queue: {len(live)} album(s) to review, "
-          f"{len(gone)} already handled — from {log_path}")
+          f"{len(gone)} already handled{dupe_note} — from {log_path}")
     _print_activity_advisory(status_file_path)
     if not live:
         print(f"\nNothing to import. When you're done for good, delete the log: {log_path}")
