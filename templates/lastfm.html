@@ -20,6 +20,11 @@
     <span>How many</span>
     <input type="number" name="count" value="25" min="1" max="1000">
   </label>
+  <label class="field field-narrow"
+         title="Skip this many of the tag's most-popular artists before importing — set it higher to reach lesser-known artists further down the list">
+    <span>Skip</span>
+    <input type="number" name="skip" value="0" min="0" max="999">
+  </label>
   {% if can_monitor %}
   <label class="field">
     <span>Monitor mode</span>

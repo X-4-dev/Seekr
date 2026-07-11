@@ -118,7 +118,9 @@ class LastfmClient(BaseClient):
         raw = bio.get("content") or bio.get("summary") or ""
         return _bio_to_text(raw) or None
 
-    def top_artists_for_tag(self, tag: str, limit: int = 25) -> list[dict]:
+    def top_artists_for_tag(
+        self, tag: str, limit: int = 25, *, offset: int = 0,
+    ) -> list[dict]:
         """Return the top artists for a Last.fm tag.
 
         Each entry is ``{"name": str, "mbid": str | None}``. The MusicBrainz id
@@ -126,20 +128,30 @@ class LastfmClient(BaseClient):
         artists; those come back with ``mbid=None`` and are the caller's to skip
         or resolve by name.
 
+        ``offset`` skips that many of the most-popular artists before the
+        returned window, so a caller can reach lesser-known artists further down
+        the ranking. The single Last.fm request fetches ``offset + limit``
+        artists (capped at ``MAX_LIMIT``) and this returns the slice
+        ``[offset : offset + limit]``; the cap means the reachable ranking ends
+        at ``MAX_LIMIT``, so a large offset can yield fewer than ``limit``
+        artists (or none).
+
         Returns ``[]`` on a transport failure or a response without a usable
         ``topartists.artist`` array (mirrors Lidarr's null-tolerant parser).
         """
         tag = (tag or "").strip()
         if not tag:
             return []
-        limit = max(1, min(int(limit), MAX_LIMIT))
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        fetch = min(offset + limit, MAX_LIMIT)
 
         data = self.get_json(
             API_BASE,
             params={
                 "method": "tag.gettopartists",
                 "tag": tag,
-                "limit": limit,
+                "limit": fetch,
                 "api_key": self._api_key,
                 "format": "json",
             },
@@ -163,9 +175,11 @@ class LastfmClient(BaseClient):
                 continue
             mbid = (item.get("mbid") or "").strip() or None
             out.append({"name": name, "mbid": mbid})
-        return out
+        return out[offset : offset + limit]
 
-    def similar_artists(self, artist: str, limit: int = 25) -> list[dict]:
+    def similar_artists(
+        self, artist: str, limit: int = 25, *, offset: int = 0,
+    ) -> list[dict]:
         """Return the artists Last.fm considers similar to `artist`.
 
         Each entry is ``{"name": str, "mbid": str | None}``, ordered as Last.fm
@@ -174,20 +188,28 @@ class LastfmClient(BaseClient):
         empty for many artists; those come back with ``mbid=None`` and are the
         caller's to skip or resolve by name.
 
+        ``offset`` skips that many of the most-similar artists before the
+        returned window, so a caller can reach lesser-known artists further down
+        the ranking (``artist.getSimilar`` does not paginate, so this fetches
+        ``offset + limit`` — capped at ``MAX_LIMIT`` — and slices). The cap
+        means a large offset can yield fewer than ``limit`` artists (or none).
+
         Returns ``[]`` on a transport failure or a response without a usable
         ``similarartists.artist`` array.
         """
         artist = (artist or "").strip()
         if not artist:
             return []
-        limit = max(1, min(int(limit), MAX_LIMIT))
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        fetch = min(offset + limit, MAX_LIMIT)
 
         data = self.get_json(
             API_BASE,
             params={
                 "method": "artist.getSimilar",
                 "artist": artist,
-                "limit": limit,
+                "limit": fetch,
                 "api_key": self._api_key,
                 "format": "json",
             },
@@ -211,7 +233,7 @@ class LastfmClient(BaseClient):
                 continue
             mbid = (item.get("mbid") or "").strip() or None
             out.append({"name": name, "mbid": mbid})
-        return out
+        return out[offset : offset + limit]
 
     def top_tracks(
         self,

@@ -856,6 +856,7 @@ def lastfm_import(
     background_tasks: BackgroundTasks,
     tag: str = Form(...),
     count: int = Form(25),
+    skip: int = Form(0),
     monitor_mode: str = Form("all"),
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
@@ -894,6 +895,9 @@ def lastfm_import(
         want_scope = "all"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
     count = max(1, min(count, 1000))
+    # Skip the first N by popularity; capped at 999 so at least one artist
+    # remains reachable under the source's rank-1000 ceiling.
+    skip = max(0, min(skip, 999))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
@@ -919,6 +923,7 @@ def lastfm_import(
             summary = import_lastfm_tag(
                 sources, db, tag, count,
                 monitor_mode=monitor_mode,
+                offset=skip,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
             )
@@ -1001,6 +1006,7 @@ def lastfm_similar_import(
     background_tasks: BackgroundTasks,
     artist: str = Form(...),
     count: int = Form(25),
+    skip: int = Form(0),
     monitor_mode: str = Form("all"),
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
@@ -1027,6 +1033,9 @@ def lastfm_similar_import(
         want_scope = "all"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
     count = max(1, min(count, 1000))
+    # Skip the first N by similarity; capped at 999 so at least one artist
+    # remains reachable under the source's rank-1000 ceiling.
+    skip = max(0, min(skip, 999))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not artist:
@@ -1055,6 +1064,7 @@ def lastfm_similar_import(
             summary = import_lastfm_similar(
                 sources, db, artist, count,
                 monitor_mode=monitor_mode,
+                offset=skip,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
             )

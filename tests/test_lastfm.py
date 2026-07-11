@@ -92,6 +92,66 @@ class TopArtistsParseTest(unittest.TestCase):
         self.assertEqual(seen["params"]["format"], "json")
         self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
 
+    def test_offset_skips_and_windows(self):
+        """offset drops the first N ranked artists and limit windows the rest,
+        so the caller reaches lesser-known artists further down the list."""
+        c = self._client()
+        payload = {"topartists": {"artist": [
+            {"name": f"A{i}", "mbid": f"m{i}"} for i in range(10)
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze", 3, offset=2)
+        self.assertEqual(out, [
+            {"name": "A2", "mbid": "m2"},
+            {"name": "A3", "mbid": "m3"},
+            {"name": "A4", "mbid": "m4"},
+        ])
+
+    def test_offset_fetches_offset_plus_limit(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return {"topartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_artists_for_tag("post-rock", 20, offset=40)
+        # One page, so the request must fetch far enough to include the window.
+        self.assertEqual(seen["params"]["limit"], 60)
+
+    def test_offset_plus_limit_capped_at_max(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return {"topartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_artists_for_tag("post-rock", 50, offset=990)
+        self.assertEqual(seen["params"]["limit"], 1000)  # capped at MAX_LIMIT
+
+    def test_negative_offset_clamped_to_zero(self):
+        c = self._client()
+        payload = {"topartists": {"artist": [
+            {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze", 2, offset=-5)
+        self.assertEqual(out, [
+            {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
+        ])
+
+    def test_offset_past_available_yields_empty(self):
+        c = self._client()
+        payload = {"topartists": {"artist": [
+            {"name": "Only", "mbid": "a"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_for_tag("shoegaze", 5, offset=10)
+        self.assertEqual(out, [])
+
     def test_enabled_flag(self):
         self.assertTrue(LastfmClient("key", "ua").enabled)
         self.assertFalse(LastfmClient("", "ua").enabled)
@@ -167,6 +227,56 @@ class SimilarArtistsParseTest(unittest.TestCase):
         self.assertEqual(seen["params"]["api_key"], "key")
         self.assertEqual(seen["params"]["format"], "json")
         self.assertEqual(seen["params"]["limit"], 1000)  # clamped to MAX_LIMIT
+
+    def test_offset_skips_and_windows(self):
+        """artist.getSimilar does not paginate, so offset fetches enough and
+        slices — dropping the most-similar N to surface lesser-known artists."""
+        c = self._client()
+        payload = {"similarartists": {"artist": [
+            {"name": f"S{i}", "mbid": f"m{i}"} for i in range(10)
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("Slowdive", 3, offset=2)
+        self.assertEqual(out, [
+            {"name": "S2", "mbid": "m2"},
+            {"name": "S3", "mbid": "m3"},
+            {"name": "S4", "mbid": "m4"},
+        ])
+
+    def test_offset_fetches_offset_plus_limit(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return {"similarartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.similar_artists("Radiohead", 20, offset=40)
+        self.assertEqual(seen["params"]["limit"], 60)
+
+    def test_offset_plus_limit_capped_at_max(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return {"similarartists": {"artist": []}}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.similar_artists("Radiohead", 50, offset=990)
+        self.assertEqual(seen["params"]["limit"], 1000)  # capped at MAX_LIMIT
+
+    def test_negative_offset_clamped_to_zero(self):
+        c = self._client()
+        payload = {"similarartists": {"artist": [
+            {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("Slowdive", 2, offset=-5)
+        self.assertEqual(out, [
+            {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
+        ])
 
 
 class TopTracksParseTest(unittest.TestCase):
@@ -275,11 +385,11 @@ class _FakeLastfm:
     def __init__(self, artists):
         self._artists = artists
 
-    def top_artists_for_tag(self, tag, limit):
-        return self._artists
+    def top_artists_for_tag(self, tag, limit, *, offset=0):
+        return self._artists[offset:offset + limit]
 
-    def similar_artists(self, artist, limit):
-        return self._artists
+    def similar_artists(self, artist, limit, *, offset=0):
+        return self._artists[offset:offset + limit]
 
 
 class _FakeResolver:

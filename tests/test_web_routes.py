@@ -1171,6 +1171,36 @@ class LastfmImportRouteTest(_RouteFixture):
         self.assertEqual(kw["want_scope"], "popular")
         self.assertEqual(kw["popular_top_n"], 5)
 
+    def test_skip_forwarded_as_offset(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "shoegaze", "skip": "40"},
+            )
+        self.assertEqual(imp.call_args.kwargs["offset"], 40)
+
+    def test_skip_defaults_zero_and_clamps(self):
+        # Absent skip -> 0; a negative or over-cap value is clamped to [0, 999].
+        with self._no_csrf(), \
+             patch.object(web, "import_lastfm_tag",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS, data={"tag": "shoegaze"},
+            )
+            self.assertEqual(imp.call_args.kwargs["offset"], 0)
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "shoegaze", "skip": "-5"},
+            )
+            self.assertEqual(imp.call_args.kwargs["offset"], 0)
+            self.client.post(
+                "/ui/lastfm", headers=_HEADERS,
+                data={"tag": "shoegaze", "skip": "5000"},
+            )
+            self.assertEqual(imp.call_args.kwargs["offset"], 999)
+
     def test_want_scope_junk_and_top_n_out_of_range_fall_back(self):
         # Junk scope pins to "all" (today's implicit behavior); an
         # out-of-range N becomes None so sync resolves the setting default.

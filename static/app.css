@@ -449,6 +449,9 @@ select { cursor: pointer; }
   color: var(--muted);
 }
 .lastfm-form input[type="number"] { width: 7rem; }
+/* Skip only holds a small rank offset (0–999); keep it tight so the extra
+   control costs minimal width on this already-busy row. */
+.lastfm-form .field-narrow input[type="number"] { width: 4.5rem; }
 /* Checkbox option sits on the form's baseline row (align-items: flex-end), so
    pad it down to line up with the other inputs and lay the box + label out
    horizontally with a normal-cased, readable label. */

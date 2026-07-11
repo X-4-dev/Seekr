@@ -1305,23 +1305,26 @@ def import_lastfm_tag(
     count: int = 25,
     monitor_mode: str = "all",
     *,
+    offset: int = 0,
     want_scope: str = "all",
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
-    """Import the top `count` artists of a Last.fm tag.
+    """Import `count` artists of a Last.fm tag, skipping the first `offset`.
 
-    Fetches the tag's top artists, then adds (and initial-syncs) each one.
-    Artists carrying a MusicBrainz id are anchored on MusicBrainz; those
-    without one (Last.fm leaves the field empty for many) are resolved by name
-    against MusicBrainz, Deezer, then Discogs. Only artists no source can
-    resolve are skipped and tallied.
+    Fetches the tag's top artists (ranked by popularity), skips the first
+    `offset` of them, then adds (and initial-syncs) the next `count`. Skipping
+    lets a caller reach lesser-known artists further down the ranking. Artists
+    carrying a MusicBrainz id are anchored on MusicBrainz; those without one
+    (Last.fm leaves the field empty for many) are resolved by name against
+    MusicBrainz, Deezer, then Discogs. Only artists no source can resolve are
+    skipped and tallied.
 
     See ``_import_artist_list`` for the shared add/sync mechanics and the
     summary shape (the seed label here is ``tag``).
     """
-    artists = sources.lastfm.top_artists_for_tag(tag, count)
+    artists = sources.lastfm.top_artists_for_tag(tag, count, offset=offset)
     return _import_artist_list(
         sources, db, artists,
         seed_key="tag", seed_value=tag,
@@ -1340,23 +1343,26 @@ def import_lastfm_similar(
     count: int = 25,
     monitor_mode: str = "all",
     *,
+    offset: int = 0,
     want_scope: str = "all",
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
 ) -> dict:
-    """Import the top `count` artists Last.fm considers similar to `seed_artist`.
+    """Import `count` artists similar to `seed_artist`, skipping the first `offset`.
 
-    Fetches the seed artist's similar artists, then adds (and initial-syncs)
-    each one. Artists carrying a MusicBrainz id are anchored on MusicBrainz;
-    those without one (Last.fm leaves the field empty for many) are resolved by
-    name against MusicBrainz, Deezer, then Discogs. Only artists no source can
-    resolve are skipped and tallied.
+    Fetches the seed artist's similar artists (ranked by descending
+    similarity), skips the first `offset` of them, then adds (and
+    initial-syncs) the next `count`. Skipping lets a caller reach lesser-known
+    artists further down the ranking. Artists carrying a MusicBrainz id are
+    anchored on MusicBrainz; those without one (Last.fm leaves the field empty
+    for many) are resolved by name against MusicBrainz, Deezer, then Discogs.
+    Only artists no source can resolve are skipped and tallied.
 
     See ``_import_artist_list`` for the shared add/sync mechanics and the
     summary shape (the seed label here is ``seed_artist``).
     """
-    artists = sources.lastfm.similar_artists(seed_artist, count)
+    artists = sources.lastfm.similar_artists(seed_artist, count, offset=offset)
     return _import_artist_list(
         sources, db, artists,
         seed_key="seed_artist", seed_value=seed_artist,
