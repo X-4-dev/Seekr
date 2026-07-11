@@ -47,13 +47,18 @@ def parse_review_log(text):
     Parse beets `--log` text into an ordered, basename-deduped list of (tag, path).
 
     Each non-empty line is "<tag> <path...>": the tag is the first whitespace-delimited
-    token and the remainder (which may itself contain spaces) is the path. Lines with no
-    path are ignored. The FIRST occurrence of a given basename wins, so an album logged
-    on several automated passes (e.g. an import retry) appears once, in first-seen order.
+    token and the remainder (which may itself contain spaces) is the path. Lines whose
+    remainder does not start with "/" are ignored — this drops both pathless lines and
+    any session header beets writes (e.g. an "import started <asctime>" banner), which
+    would otherwise inflate the "already handled" count with phantom entries. (The check
+    is a literal leading "/" rather than os.path.isabs so it is independent of the host
+    OS parsing these container paths — the log always holds absolute POSIX staging paths.)
+    The FIRST occurrence of a given basename wins, so an album logged on several automated
+    passes (e.g. an import retry) appears once, in first-seen order.
 
-    NOTE: assumes beets writes bare "<tag> <path>" lines with no leading timestamp — the
-    default import-log format. Verified against the installed beets in the container; if
-    a future beets prefixes lines, this partition-on-first-space parse is where to adapt.
+    NOTE: parked paths are the album's absolute staging path (in the slskd download dir).
+    If a future beets prefixes each line with a timestamp, this partition-on-first-space
+    parse is where to adapt.
     """
     entries = []
     seen = set()
@@ -63,7 +68,7 @@ def parse_review_log(text):
             continue
         tag, _, path = line.partition(" ")
         path = path.strip()
-        if not path:
+        if not path.startswith("/"):
             continue
         base = os.path.basename(os.path.normpath(path))
         if base in seen:
@@ -171,8 +176,17 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         return 0
 
     resolved = resolve_candidates(parse_review_log(text), needs_review_dir)
-    live = [r for r in resolved if r["exists"]]
-    gone = [r for r in resolved if not r["exists"]]
+    # "Live" = worth reviewing: the folder is still there AND still holds audio. beets
+    # (move: yes) empties a folder's audio on a confident import but leaves any non-audio
+    # clutter (cover.jpg / .nfo / .cue) behind, so a folder can survive an import with no
+    # tracks left. Gating on audio — not mere existence — keeps such already-imported
+    # leftovers out of the queue instead of re-running `beet import` on them every session.
+    live, gone = [], []
+    for r in resolved:
+        if r["exists"] and soularr._audio_files_present(r["path"]):
+            live.append(r)
+        else:
+            gone.append(r)
     print(f"Needs-review queue: {len(live)} album(s) to review, "
           f"{len(gone)} already handled — from {log_path}")
     _print_activity_advisory(status_file_path)

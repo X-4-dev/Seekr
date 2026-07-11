@@ -14,6 +14,12 @@ BEETS_DIR="${BEETSDIR:-/data/beets}"
 if [ ! -f "$BEETS_DIR/config.yaml" ] && [ -f /app/beets/config.yaml ]; then
     mkdir -p "$BEETS_DIR"
     cp /app/beets/config.yaml "$BEETS_DIR/config.yaml"
+    #The baked-in config ships an empty discogs user_token (never commit a secret);
+    #inject the real one from the env here so the seeded, persisted config is
+    #authenticated. Only on this first-boot seed — later operator edits are preserved.
+    if [ -n "$DISCOGS_TOKEN" ]; then
+        sed -i "s|^\( *user_token:\).*|\1 $DISCOGS_TOKEN|" "$BEETS_DIR/config.yaml"
+    fi
     echo "Seeded beets config into $BEETS_DIR/config.yaml"
 fi
 

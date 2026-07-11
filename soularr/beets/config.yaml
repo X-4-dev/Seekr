@@ -74,7 +74,10 @@ musicbrainz:
     search_limit: 10
 
 discogs:
-    user_token: YOUR_DISCOGS_TOKEN
+    # Never commit a real token here. run.sh substitutes the DISCOGS_TOKEN env var
+    # into this line when it seeds the config on first boot (same token the rest of
+    # the stack uses). If you add it after first boot, edit this line in place.
+    user_token: ""
     index_tracks: no
     featured_string: Feat.
     data_source_mismatch_penalty: 0.5

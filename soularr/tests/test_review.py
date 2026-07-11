@@ -41,6 +41,15 @@ class TestParseReviewLog:
         text = "\n   \nskip\nskip /downloads/A - One (2020)\n"
         assert review.parse_review_log(text) == [("skip", "/downloads/A - One (2020)")]
 
+    def test_ignores_session_header_lines(self):
+        # beets may write a non-path session banner; a line whose remainder isn't an
+        # absolute (/-rooted) path is dropped so it can't become a phantom entry.
+        text = (
+            "import started Sat Jul 11 11:43:38 2026\n"
+            "skip /downloads/A - One (2020)\n"
+        )
+        assert review.parse_review_log(text) == [("skip", "/downloads/A - One (2020)")]
+
 
 class TestResolveCandidates:
     def test_translates_staging_path_to_review_dir_by_basename(self, tmp_path):
@@ -132,6 +141,21 @@ class TestRunReview:
         rc = review.run_review(str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp)
         assert rc == 0
         assert imp.calls == []  # nothing present, beets never invoked
+
+    def test_audioless_leftover_folder_is_not_reimported(self, s, tmp_path):
+        # A folder beets already imported can survive with non-audio clutter left
+        # behind (cover art, .nfo). It must be treated as handled, not re-imported.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        leftover = review_dir / "A - One (2020)"
+        leftover.mkdir()
+        (leftover / "cover.jpg").write_text("image-bytes")  # no audio remaining
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/A - One (2020)\n")
+        imp = _fake_importer({})
+        rc = review.run_review(str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp)
+        assert rc == 0
+        assert imp.calls == []  # audioless leftover is skipped, beets never invoked
 
 
 class TestDefaultImporter:
