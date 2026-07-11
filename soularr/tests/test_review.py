@@ -159,17 +159,30 @@ class TestRunReview:
 
 
 class TestDefaultImporter:
-    def test_run_beet_import_command_and_env(self, s, monkeypatch, tmp_path):
+    def test_run_beet_import_forces_interactive(self, s, monkeypatch, tmp_path):
         calls = []
 
         def fake_run(cmd, **kwargs):
-            calls.append((cmd, kwargs))
+            # Capture the -c overlay's contents while the temp file still exists;
+            # _run_beet_import deletes it once run() returns.
+            overlay = cmd[cmd.index("-c") + 1]
+            with open(overlay) as f:
+                calls.append((cmd, kwargs, f.read()))
             return SimpleNamespace(returncode=0)
 
         monkeypatch.setattr(s.subprocess, "run", fake_run)
         folder = str(tmp_path / "A - One (2020)")
         review._run_beet_import(folder, "/data/beets")
-        cmd, kwargs = calls[0]
-        # Interactive: no -q, folder as the target.
-        assert cmd == ["beet", "import", folder]
+        cmd, kwargs, overlay_text = calls[0]
+        # A highest-priority `-c <overlay>` forces interactive mode; folder is the
+        # target and there is no -q. (A CLI -q could only turn quiet ON, never off,
+        # so the overlay — not a flag — is what defeats the config's quiet: yes.)
+        assert cmd[0] == "beet"
+        assert cmd[-2:] == ["import", folder]
+        assert "-q" not in cmd
         assert kwargs["env"]["BEETSDIR"] == "/data/beets"
+        # The overlay turns quiet back off so the operator actually gets prompted.
+        assert "quiet: no" in overlay_text
+        # And it is cleaned up after the run — no temp files leaked in the container.
+        overlay_path = cmd[cmd.index("-c") + 1]
+        assert not os.path.exists(overlay_path)

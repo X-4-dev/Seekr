@@ -36,10 +36,21 @@ import os
 import sys
 import json
 import logging
+import tempfile
 
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# Highest-priority config overlay that forces the manual `beet import` to be
+# INTERACTIVE. The seeded beets config (soularr/beets/config.yaml) runs the automated
+# pass with `import.quiet: yes` + `quiet_fallback: skip`, which — because config-level
+# quiet is the default for the -q option — would make even this invocation auto-skip
+# weak matches WITHOUT ever prompting, silently defeating the whole point of manual
+# review. A CLI `-q` can only turn quiet ON, never off, so we can't cancel it with a
+# flag; instead we layer this via `beet -c <overlay>` (which takes precedence over
+# BEETSDIR/config.yaml) to turn quiet back off and restore the interactive prompt.
+_INTERACTIVE_OVERLAY = "import:\n  quiet: no\n  quiet_fallback: ask\n"
 
 
 def parse_review_log(text):
@@ -121,12 +132,27 @@ def _run_beet_import(folder, beets_config_dir):
     """
     Invoke INTERACTIVE `beet import` on `folder` against beets_config_dir's library.
 
-    Interactive by design: no `-q`, and stdio is inherited (not captured) so beets'
-    own prompt drives the operator's approve / skip / pick-candidate decision. Returns
-    the CompletedProcess. Uses soularr.subprocess so tests can patch it.
+    Interactive by design: stdio is inherited (not captured) so beets' own prompt drives
+    the operator's approve / skip / pick-candidate decision. A highest-priority config
+    overlay (`-c`, see _INTERACTIVE_OVERLAY) forces `import.quiet: no` back on — without
+    it the seeded config's `quiet: yes` / `quiet_fallback: skip` makes beets auto-skip
+    weak matches without ever prompting. The overlay is a throwaway temp file removed as
+    soon as the run returns. Returns the CompletedProcess. Uses soularr.subprocess so
+    tests can patch it.
     """
     env = {**os.environ, "BEETSDIR": beets_config_dir}
-    return soularr.subprocess.run(["beet", "import", folder], env=env)
+    fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(_INTERACTIVE_OVERLAY)
+        return soularr.subprocess.run(
+            ["beet", "-c", overlay, "import", folder], env=env
+        )
+    finally:
+        try:
+            os.remove(overlay)
+        except OSError:
+            pass
 
 
 def _print_activity_advisory(status_file_path):
