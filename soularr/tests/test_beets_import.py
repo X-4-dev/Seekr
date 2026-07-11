@@ -64,7 +64,12 @@ class TestBeetsImportAlbum:
         monkeypatch.setattr(s.subprocess, "run", fake)
         s.beets_import_album(str(folder))
         cmd, kwargs = fake.calls[0]
-        assert cmd == ["beet", "import", "-q", str(folder)]
+        # -q for quiet, -l <log> so each parked album's reason (skip/duplicate/error)
+        # is recorded to the needs-review log in the beets config dir, then the folder.
+        assert cmd[:3] == ["beet", "import", "-q"]
+        assert cmd[-1] == str(folder)
+        assert "-l" in cmd
+        assert cmd[cmd.index("-l") + 1] == os.path.join("/custom/beets", "needs_review.log")
         assert kwargs["env"]["BEETSDIR"] == "/custom/beets"
         assert kwargs["timeout"] == s.BEET_IMPORT_TIMEOUT
 

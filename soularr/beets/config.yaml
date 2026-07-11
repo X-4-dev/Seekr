@@ -18,6 +18,8 @@ directory: /processed
 # it survives container restarts; it is part of the backup surface.
 library: /data/musiclibrary.db
 
+plugins: scrub deezer musicbrainz discogs duplicates
+
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
   write: yes             # write tags (incl. MusicBrainz IDs) to the files
@@ -27,15 +29,61 @@ import:
                          # later manual `beet import`)
   resume: no
   incremental: no
+  # Fallback log for a bare `beet import` (no -l). Soularr's automated invocation
+  # passes `-l <beets_config_dir>/needs_review.log`, which OVERRIDES this per run, so
+  # parked albums (skip/duplicate/error) are recorded there for the `soularr.review`
+  # manual-import tool. beets only logs unimported albums, never successful imports.
   log: /data/beets-import.log
 
-musicbrainz:
-  # MusicBrainz allows ~1 request/sec; beets self-throttles. searchlimit bounds
-  # candidate releases fetched per album.
-  searchlimit: 5
+per_disc_numbering: yes
 
-# "Very basic" setup: no plugins. Add lastgenre/fetchart/chroma later if wanted.
-plugins: []
+scrub:
+    auto: yes
+
+duplicates:
+    merge: yes
+    delete: yes
+
+match:
+    strong_rec_thresh: 0.18
+    distance_weights:
+        data_source: 0.2
+        artist: 0.6
+        tracks: 1.0
+        missing_tracks: 99.0
+        unmatched_tracks: 99.0
+        album: 1.0
+        year: 0.6
+
+musicbrainz:
+    host: musicbrainz.org
+    https: no
+    ratelimit: 1
+    ratelimit_interval: 1.0
+    extra_tags: []
+    genres: no
+    genres_tag: genre
+    external_ids:
+        discogs: yes
+        bandcamp: yes
+        spotify: yes
+        deezer: yes
+        beatport: yes
+        tidal: yes
+    data_source_mismatch_penalty: 0
+    search_limit: 10
+
+discogs:
+    user_token: YOUR_DISCOGS_TOKEN
+    index_tracks: no
+    featured_string: Feat.
+    data_source_mismatch_penalty: 0.5
+    search_limit: 10
+
+deezer:
+    search_query_ascii: no
+    data_source_mismatch_penalty: 1
+    search_limit: 5
 
 paths:
   default: $albumartist/$album%aunique{}/$track $title

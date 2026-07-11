@@ -384,25 +384,35 @@ renames the album into `processed_dir` itself.
 - **Confidently matches it** → beets tags and files it into `processed_dir`; Soularr
   records it `imported` and removes it from Seekr's wanted list (same as the
   built-in path).
-- **Can't confidently match it** (`quiet_fallback: skip`) → beets leaves it
-  untagged. Soularr moves it to `needs_review_dir`, records it `needs_review`, and
-  **still removes it from the wanted list** — the download itself succeeded, so
-  re-downloading can't improve the match. The review folder is the to-do queue, not
-  the wanted list.
+- **Can't confidently match it** (`quiet_fallback: skip`), or it's a **duplicate** →
+  beets leaves it untagged and records the reason (`skip` / `duplicate` / error) in
+  the needs-review log (`<beets_config_dir>/needs_review.log`, written via `beet`'s
+  `-l` flag — beets logs only unimported albums, never successful ones). Soularr moves
+  it to `needs_review_dir`, records it `needs_review`, and **still removes it from the
+  wanted list** — the download itself succeeded, so re-downloading can't improve the
+  match. The review folder is the to-do queue, not the wanted list.
 
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
 
-**Manual review workflow.** Periodically resolve the parked albums by hand:
+**Manual review workflow.** When Soularr is **idle** (this is a separate `beet`
+process — running it during an active import can hit "database is locked" on the
+shared library), resolve the parked albums with the bundled reviewer:
 
 ```sh
-# Inside the container (or anywhere BEETSDIR/config.yaml + the paths are reachable):
-BEETSDIR=/data/beets beet import /needs_review
+docker exec -it soularr import-missing
+# (import-missing is a PATH alias for: python -m soularr.review)
 ```
 
-Run interactively, pick the right release for each, and beets moves the resolved
-album into `processed_dir` alongside the rest.
+It walks `needs_review.log`, translates each entry to its folder in `needs_review_dir`
+(skipping any already imported/removed — so an interrupted session resumes for free),
+and runs an **interactive** `beet import` on each against the container's beets library
+(`/data/musiclibrary.db`). Pick the right release per album; beets moves matches into
+`processed_dir`. Skipped leftovers stay in `needs_review_dir` for you to delete, and
+**you** delete `needs_review.log` when the session is done — the tool never deletes
+anything. (You can still run a bare `BEETSDIR=/data/beets beet import <folder>` by hand
+for a one-off.)
 
 The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
 listing the **live** contents of `needs_review_dir` (folder name, file/audio

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Convenience alias for the manual needs-review importer:
+#   docker exec -it soularr import-missing
+# is exactly `python -m soularr.review` (see soularr/soularr/review.py). It walks
+# <beets_config_dir>/needs_review.log and drives an interactive `beet import` over
+# each album parked in needs_review_dir, against the container's beets library.
+# Run it only while Soularr is idle. Extra args (e.g. -c/-v) are forwarded.
+cd /app && exec python -m soularr.review "$@"

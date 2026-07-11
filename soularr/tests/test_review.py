@@ -1,0 +1,151 @@
+"""
+Tests for the on-demand needs-review importer (soularr/review.py).
+
+The real `beet` CLI is never invoked: run_review takes an injectable `import_fn`
+whose fake simulates beets' effect on a folder (emptying its audio on an "import",
+leaving it on a "skip"). The pure log-parsing / path-translation helpers are tested
+directly.
+"""
+import os
+from types import SimpleNamespace
+
+from soularr import review
+
+
+class TestParseReviewLog:
+    def test_extracts_tag_and_path_preserving_spaces(self):
+        text = "skip /downloads/Artist Name - The Album (2020)\n"
+        assert review.parse_review_log(text) == [
+            ("skip", "/downloads/Artist Name - The Album (2020)")
+        ]
+
+    def test_multiple_tags_and_order(self):
+        text = (
+            "skip /downloads/A - One (2020)\n"
+            "duplicate /downloads/B - Two (2020)\n"
+        )
+        assert review.parse_review_log(text) == [
+            ("skip", "/downloads/A - One (2020)"),
+            ("duplicate", "/downloads/B - Two (2020)"),
+        ]
+
+    def test_dedupes_by_basename_first_wins(self):
+        # Same album logged twice (e.g. an import retry) collapses to one, first tag.
+        text = (
+            "skip /downloads/A - One (2020)\n"
+            "duplicate /downloads/A - One (2020)\n"
+        )
+        assert review.parse_review_log(text) == [("skip", "/downloads/A - One (2020)")]
+
+    def test_ignores_blank_and_pathless_lines(self):
+        text = "\n   \nskip\nskip /downloads/A - One (2020)\n"
+        assert review.parse_review_log(text) == [("skip", "/downloads/A - One (2020)")]
+
+
+class TestResolveCandidates:
+    def test_translates_staging_path_to_review_dir_by_basename(self, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        (review_dir / "A - One (2020)").mkdir()  # present
+        entries = [
+            ("skip", "/downloads/A - One (2020)"),      # exists in review_dir
+            ("duplicate", "/downloads/B - Gone (2019)"),  # does not
+        ]
+        resolved = review.resolve_candidates(entries, str(review_dir))
+        assert resolved[0]["path"] == str(review_dir / "A - One (2020)")
+        assert resolved[0]["exists"] is True
+        assert resolved[0]["tag"] == "skip"
+        assert resolved[1]["exists"] is False
+
+
+def _fake_importer(behavior):
+    """Fake import_fn: for each folder, `behavior[basename]` is "import" (delete its
+    audio, as beets move:yes would) or "skip" (leave it). Records calls on `.calls`."""
+    calls = []
+
+    def imp(folder, beets_config_dir):
+        calls.append((folder, beets_config_dir))
+        if behavior.get(os.path.basename(folder)) == "import":
+            for root, _dirs, names in os.walk(folder):
+                for n in names:
+                    if n.endswith(".flac"):
+                        os.remove(os.path.join(root, n))
+        return SimpleNamespace(returncode=0)
+
+    imp.calls = calls
+    return imp
+
+
+def _album(review_dir, name):
+    folder = review_dir / name
+    folder.mkdir()
+    (folder / "01 Song.flac").write_text("audio-bytes")
+    return folder
+
+
+class TestRunReview:
+    def test_imports_present_and_skips_vanished(self, s, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        a = _album(review_dir, "A - One (2020)")
+        b = _album(review_dir, "B - Two (2020)")
+        log = tmp_path / "needs_review.log"
+        log.write_text(
+            "skip /downloads/A - One (2020)\n"
+            "duplicate /downloads/B - Two (2020)\n"
+            "skip /downloads/C - Gone (2019)\n"  # never parked / already handled
+        )
+        imp = _fake_importer({"A - One (2020)": "import", "B - Two (2020)": "skip"})
+        rc = review.run_review(
+            str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp
+        )
+        assert rc == 0
+        # Only the two folders actually present are handed to beets; the gone one isn't.
+        assert sorted(os.path.basename(c[0]) for c in imp.calls) == \
+            ["A - One (2020)", "B - Two (2020)"]
+        # A was imported (audio gone); B was skipped (audio remains for manual cleanup).
+        assert not (a / "01 Song.flac").exists()
+        assert (b / "01 Song.flac").exists()
+
+    def test_missing_log_returns_zero(self, s, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        rc = review.run_review(
+            str(review_dir), str(tmp_path / "beets"), str(tmp_path / "absent.log"),
+            import_fn=_fake_importer({}),
+        )
+        assert rc == 0
+
+    def test_unconfigured_needs_review_dir_returns_one(self, s, tmp_path):
+        rc = review.run_review(
+            None, str(tmp_path / "beets"), str(tmp_path / "x.log"),
+            import_fn=_fake_importer({}),
+        )
+        assert rc == 1
+
+    def test_empty_queue_when_all_vanished(self, s, tmp_path):
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/Gone - Album (2000)\n")
+        imp = _fake_importer({})
+        rc = review.run_review(str(review_dir), str(tmp_path / "beets"), str(log), import_fn=imp)
+        assert rc == 0
+        assert imp.calls == []  # nothing present, beets never invoked
+
+
+class TestDefaultImporter:
+    def test_run_beet_import_command_and_env(self, s, monkeypatch, tmp_path):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(s.subprocess, "run", fake_run)
+        folder = str(tmp_path / "A - One (2020)")
+        review._run_beet_import(folder, "/data/beets")
+        cmd, kwargs = calls[0]
+        # Interactive: no -q, folder as the target.
+        assert cmd == ["beet", "import", folder]
+        assert kwargs["env"]["BEETSDIR"] == "/data/beets"

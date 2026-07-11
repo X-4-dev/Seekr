@@ -16,9 +16,12 @@ COPY soularr/ ./soularr/
 # persists on the mounted volume and stays operator-editable.
 COPY beets/ ./beets/
 COPY run.sh ./
+# `import-missing` is a PATH alias for `python -m soularr.review` — the manual
+# needs-review importer — so operators can run `docker exec -it soularr import-missing`.
+COPY import-missing /usr/local/bin/import-missing
 
-RUN sed -i 's/\r$//' run.sh \
-    && chmod +x run.sh
+RUN sed -i 's/\r$//' run.sh /usr/local/bin/import-missing \
+    && chmod +x run.sh /usr/local/bin/import-missing
 
 # API server (metrics + control for Seekr). Served by soularr.api when API_ENABLED
 # is true (the default).

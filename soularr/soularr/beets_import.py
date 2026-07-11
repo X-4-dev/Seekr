@@ -53,6 +53,19 @@ _AUDIO_EXTENSIONS = frozenset({
 BEET_IMPORT_TIMEOUT = 900
 
 
+def needs_review_log_path():
+    """
+    Path to the beets `--log` file recording albums parked for manual review.
+
+    Lives in the beets config dir (default /data/beets) so it sits on the persistent
+    /data mount beside the beets library and config. beets' import log records ONLY
+    skipped / duplicate / error albums (never a successful import), so this file is
+    exactly the needs-review queue: one line per parked album. Soularr never prunes
+    it — the operator owns it and the `soularr.review` tool reads it (see that module).
+    """
+    return os.path.join(soularr.beets_config_dir or "/data/beets", "needs_review.log")
+
+
 def _audio_files_present(folder):
     """True if any audio file (by extension) remains anywhere under `folder`."""
     for _root, _dirs, names in os.walk(folder):
@@ -172,7 +185,11 @@ def beets_import_album(staging_folder):
 
     config_dir = soularr.beets_config_dir or "/data/beets"
     soularr._ensure_beets_config(config_dir)
-    cmd = ["beet", "import", "-q", staging_folder]
+    # `-l` records WHY each album is left unimported (skip / duplicate / error) into
+    # the needs-review log, which the on-demand `soularr.review` tool later walks to
+    # drive a manual `beet import`. The CLI flag overrides config.yaml's `log:` so the
+    # location is guaranteed even against an already-seeded, unedited config.
+    cmd = ["beet", "import", "-q", "-l", needs_review_log_path(), staging_folder]
     env = {**os.environ, "BEETSDIR": config_dir}
     logger.info("beets: importing %s", staging_folder)
     try:

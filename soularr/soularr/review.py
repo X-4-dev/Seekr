@@ -1,0 +1,228 @@
+#!/usr/bin/env python
+"""
+On-demand manual import of the beets needs-review queue.
+
+Run INSIDE the Soularr container, while it is idle:
+
+    docker exec -it soularr python -m soularr.review
+
+When the beets backend is on ([Import] use_beets), Soularr's automated
+`beet import -q -l <log>` pass parks albums beets could not confidently match
+(skip / duplicate / error) in needs_review_dir and records one line per album in
+`<beets_config_dir>/needs_review.log`. This tool walks that log and drives an
+INTERACTIVE `beet import` on each still-parked album, against the container's beets
+library (/data/musiclibrary.db) — so the operator finishes tagging using beets' own
+prompt and the result lands in the same library Soularr's scan matches on (which a
+host-side `beet import` against a different DB would not).
+
+Path translation: the beets `--log` records the album's *staging* path (in the slskd
+download dir), which no longer exists by review time — Soularr moved the folder, flat,
+into needs_review_dir under the same basename. So each logged path is translated to
+`needs_review_dir/<basename>`; a folder no longer there was already imported (beets
+moved it out) or removed, and is skipped. That yields free resume across interrupted
+sessions: a re-run simply skips everything already handled, with no progress file.
+
+Cleanup is the operator's: delete `needs_review.log` and sweep any leftover (skipped)
+folders at the end of a session. This tool never deletes anything and never prunes the
+log — matching the existing host-side `import_skipped.sh` workflow.
+
+Contention: run this only when Soularr is idle. Each `beet` process shares the one
+SQLite library, and this runs as a SEPARATE process from the daemon, so the in-process
+import lock does not cover it — a concurrent automated import can fail with
+"database is locked". The tool prints an advisory (and the daemon's live status, if
+available) but does not block; the operator is responsible for timing.
+"""
+import os
+import sys
+import json
+import logging
+
+import soularr
+
+logger = logging.getLogger("soularr")
+
+
+def parse_review_log(text):
+    """
+    Parse beets `--log` text into an ordered, basename-deduped list of (tag, path).
+
+    Each non-empty line is "<tag> <path...>": the tag is the first whitespace-delimited
+    token and the remainder (which may itself contain spaces) is the path. Lines with no
+    path are ignored. The FIRST occurrence of a given basename wins, so an album logged
+    on several automated passes (e.g. an import retry) appears once, in first-seen order.
+
+    NOTE: assumes beets writes bare "<tag> <path>" lines with no leading timestamp — the
+    default import-log format. Verified against the installed beets in the container; if
+    a future beets prefixes lines, this partition-on-first-space parse is where to adapt.
+    """
+    entries = []
+    seen = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        tag, _, path = line.partition(" ")
+        path = path.strip()
+        if not path:
+            continue
+        base = os.path.basename(os.path.normpath(path))
+        if base in seen:
+            continue
+        seen.add(base)
+        entries.append((tag, path))
+    return entries
+
+
+def resolve_candidates(entries, needs_review_dir):
+    """
+    Map logged (tag, staging_path) entries to their current needs_review location.
+
+    Returns a list of dicts {tag, basename, path, exists}, where `path` is
+    needs_review_dir/<basename> and `exists` is whether that folder is present. A
+    missing folder was already imported (beets moved it out) or manually removed.
+    """
+    resolved = []
+    for tag, path in entries:
+        base = os.path.basename(os.path.normpath(path))
+        candidate = os.path.join(needs_review_dir, base)
+        resolved.append({
+            "tag": tag,
+            "basename": base,
+            "path": candidate,
+            "exists": os.path.isdir(candidate),
+        })
+    return resolved
+
+
+def _folder_stats(folder):
+    """(audio_files, total_files, total_bytes) under `folder`; best-effort (OS errors
+    on individual files are ignored). Reuses the canonical audio-extension set."""
+    audio = total = 0
+    size = 0
+    for root, _dirs, names in os.walk(folder):
+        for name in names:
+            total += 1
+            ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            if ext in soularr.beets_import._AUDIO_EXTENSIONS:
+                audio += 1
+            try:
+                size += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return audio, total, size
+
+
+def _run_beet_import(folder, beets_config_dir):
+    """
+    Invoke INTERACTIVE `beet import` on `folder` against beets_config_dir's library.
+
+    Interactive by design: no `-q`, and stdio is inherited (not captured) so beets'
+    own prompt drives the operator's approve / skip / pick-candidate decision. Returns
+    the CompletedProcess. Uses soularr.subprocess so tests can patch it.
+    """
+    env = {**os.environ, "BEETSDIR": beets_config_dir}
+    return soularr.subprocess.run(["beet", "import", folder], env=env)
+
+
+def _print_activity_advisory(status_file_path):
+    """
+    Best-effort advisory that Soularr should be idle before reviewing. Prints the
+    daemon's status.json (when present and its heartbeat is recent) so the operator can
+    see at a glance whether work is in flight. Never blocks and never raises — it is a
+    heuristic, not a lock.
+    """
+    print(
+        "\n  Run this only while Soularr is idle: this is a separate `beet` process, so\n"
+        "  a concurrent automated import contends on the shared library and can fail\n"
+        "  with \"database is locked\"."
+    )
+    if not status_file_path:
+        return
+    try:
+        with open(status_file_path) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        return
+    heartbeat = status.get("heartbeat")
+    if isinstance(heartbeat, (int, float)) and (soularr.time.time() - heartbeat) < 120:
+        shown = {k: v for k, v in status.items() if k != "updated_at"}
+        print("  NOTE: Soularr's daemon heartbeat is recent — it appears to be running:")
+        print(f"    {shown}")
+
+
+def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=None,
+               import_fn=None):
+    """
+    Walk the needs-review log and interactively import each still-present album.
+
+    Returns a process exit code: 0 on normal completion (including an empty queue), 1
+    when needs_review_dir is not configured. `import_fn(folder, beets_config_dir)`
+    defaults to _run_beet_import and is injected in tests.
+    """
+    import_fn = import_fn or _run_beet_import
+    if not needs_review_dir:
+        print("[Import] needs_review_dir is not configured; nothing to review.")
+        return 1
+    try:
+        with open(log_path) as f:
+            text = f.read()
+    except OSError:
+        print(f"No review log at {log_path}; nothing has been parked for review.")
+        return 0
+
+    resolved = resolve_candidates(parse_review_log(text), needs_review_dir)
+    live = [r for r in resolved if r["exists"]]
+    gone = [r for r in resolved if not r["exists"]]
+    print(f"Needs-review queue: {len(live)} album(s) to review, "
+          f"{len(gone)} already handled — from {log_path}")
+    _print_activity_advisory(status_file_path)
+    if not live:
+        print(f"\nNothing to import. When you're done for good, delete the log: {log_path}")
+        return 0
+
+    # Seed the beets config into beets_config_dir if absent, so the interactive `beet`
+    # always runs configured (mirrors the automated path); best-effort/no-op otherwise.
+    soularr._ensure_beets_config(beets_config_dir)
+
+    imported = skipped = 0
+    for i, r in enumerate(live, 1):
+        audio, total, size = _folder_stats(r["path"])
+        print(f"\n--- {i}/{len(live)}  [{r['tag']}]  {r['basename']} ---")
+        print(f"    {audio} audio / {total} files, {size / (1024 * 1024):.1f} MB")
+        print(f"    {r['path']}")
+        result = import_fn(r["path"], beets_config_dir)
+        rc = getattr(result, "returncode", 0)
+        if rc != 0:
+            print(f"    beets exited {rc}; leaving this album in place.")
+        # beets (move: yes) empties the folder of audio on a confident import and leaves
+        # it on a skip, so the folder's post-run state — not the exit code — tells us
+        # what happened.
+        if os.path.isdir(r["path"]) and soularr._audio_files_present(r["path"]):
+            skipped += 1
+        else:
+            imported += 1
+
+    print(f"\nDone: {imported} imported, {skipped} left in {needs_review_dir}.")
+    print(f"Remember: delete {log_path} and remove any leftover folders when the "
+          f"session is finished — this tool never deletes anything.")
+    return 0
+
+
+def main():
+    """Entry point for `python -m soularr.review`. Loads config.ini exactly as the
+    daemon does (so needs_review_dir / beets_config_dir cannot drift), then reviews."""
+    args = soularr.parse_args()
+    soularr.setup_file_paths(args)
+    cfg = soularr.load_and_validate_config()
+    soularr.load_settings(cfg)
+    return run_review(
+        needs_review_dir=soularr.needs_review_dir,
+        beets_config_dir=soularr.beets_config_dir or "/data/beets",
+        log_path=soularr.needs_review_log_path(),
+        status_file_path=soularr.status_file_path,
+    )
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    sys.exit(main())
