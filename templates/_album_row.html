@@ -37,6 +37,11 @@
               hx-include="#owned-filter">un-own</button>
       {% endif %}
       {% if downloads_enabled and album.path %}
+      {# Audition panel: shares the tracks-toggle open/close handler in
+         base.html (first click loads, second clears the panel). #}
+      <button class="link tracks-toggle" type="button" aria-expanded="false"
+              hx-get="/ui/albums/{{ album.id }}/listen"
+              hx-target="#listen-{{ album.id }}" hx-swap="innerHTML">listen</button>
       {# Opens a size-confirmation modal (#modal) instead of downloading
          straight away; the modal's Download link starts the actual ZIP. #}
       <button class="link" type="button"
@@ -76,6 +81,7 @@
     {% endif %}
   </td>
 </tr>
+<tr class="tracks-row"><td colspan="4" id="listen-{{ album.id }}"></td></tr>
 <tr class="tracks-row"><td colspan="4" id="tracks-{{ album.id }}">
   {#- Expand-all pre-fills the panel server-side; albums with no stored
       tracks stay collapsed (nothing to show). The row's own toggle still

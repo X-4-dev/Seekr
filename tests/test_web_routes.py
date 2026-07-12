@@ -2132,9 +2132,10 @@ class SettingsPageTest(_RouteFixture):
         kill.assert_not_called()
 
 
-class DownloadTest(_RouteFixture):
-    """ZIP downloads of owned albums served from the SEEKR_MUSIC_ROOT mount
-    at the scan-reported albums.path locations."""
+class _MusicRootFixture(_RouteFixture):
+    """Shared fixture for the endpoints that serve files from the
+    SEEKR_MUSIC_ROOT mount (downloads and audition streaming): one artist
+    plus helpers to enable the mount and lay albums out on disk."""
 
     def setUp(self):
         super().setUp()
@@ -2166,6 +2167,11 @@ class DownloadTest(_RouteFixture):
         if own:
             self.db.set_owned(album_id, True, path=rel)
         return album_id
+
+
+class DownloadTest(_MusicRootFixture):
+    """ZIP downloads of owned albums served from the SEEKR_MUSIC_ROOT mount
+    at the scan-reported albums.path locations."""
 
     def _zip(self, resp):
         self.assertEqual(resp.status_code, 200)
@@ -2504,6 +2510,199 @@ class DownloadTest(_RouteFixture):
         self.assertNotIn("Download ZIP", r.text)
 
 
+class AuditionTest(_MusicRootFixture):
+    """In-browser audition of an owned album: the listen panel lists the
+    album's on-disk audio files and the stream endpoint serves one inline
+    with Range support so the <audio> element can seek."""
+
+    _FILES = ("01 one.mp3", "02 two.flac", "cover.jpg", "notes.wma")
+
+    def _listen_album(self, **kw):
+        """An owned album whose mp3 holds 10 known bytes for range tests."""
+        album_id = self._album("Dummy", 1994, 1,
+                               files=kw.pop("files", self._FILES), **kw)
+        d = self.music / "Portishead" / "Dummy (1994)"
+        mp3 = d / "01 one.mp3"
+        if mp3.exists():
+            mp3.write_bytes(b"0123456789")
+        return album_id
+
+    def _stream(self, album_id, index, **kw):
+        headers = dict(_HEADERS)
+        headers.update(kw.pop("headers", {}))
+        return self.client.get(
+            f"/ui/albums/{album_id}/stream?index={index}", headers=headers, **kw)
+
+    # --- listen panel -----------------------------------------------------
+
+    def test_listen_panel_lists_playable_files_with_stream_urls(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(f"/ui/albums/{album_id}/listen", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # The panel carries the stream URL base (with a plan token) once;
+        # each playable row carries its member index. Sorted walk order:
+        # mp3=0, flac=1, cover.jpg=2, notes.wma=3.
+        self.assertRegex(
+            r.text, rf'data-stream-base="/ui/albums/{album_id}/stream\?plan=[\w-]+"')
+        self.assertIn('data-index="0"', r.text)
+        self.assertIn('data-index="1"', r.text)
+        self.assertEqual(r.text.count("data-index"), 2)
+        self.assertIn("01 one.mp3", r.text)
+        self.assertIn("02 two.flac", r.text)
+        # Non-audio files don't appear; non-playable audio is listed but inert.
+        self.assertNotIn("cover.jpg", r.text)
+        self.assertIn("notes.wma", r.text)
+        self.assertIn("not streamable", r.text)
+        self.assertIn("<audio", r.text)
+
+    def test_listen_panel_404_when_downloads_disabled(self):
+        self.music.mkdir(exist_ok=True)  # root exists but setting unset
+        album_id = self._listen_album()
+        self.assertEqual(self.client.get(
+            f"/ui/albums/{album_id}/listen", headers=_HEADERS).status_code, 404)
+
+    def test_listen_panel_404_when_not_owned(self):
+        self._enable()
+        album_id = self._listen_album(own=False)
+        self.assertEqual(self.client.get(
+            f"/ui/albums/{album_id}/listen", headers=_HEADERS).status_code, 404)
+
+    def test_listen_panel_message_when_no_streamable_audio(self):
+        self._enable()
+        album_id = self._listen_album(files=("cover.jpg", "notes.wma"))
+        r = self.client.get(f"/ui/albums/{album_id}/listen", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("No streamable audio", r.text)
+        self.assertNotIn("data-index", r.text)
+
+    def test_artist_page_shows_listen_button_when_available(self):
+        self._enable()
+        self._listen_album()
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertIn("/listen", r.text)
+
+    def test_artist_page_hides_listen_button_when_disabled(self):
+        self.music.mkdir(exist_ok=True)
+        self._listen_album()
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertNotIn("/listen", r.text)
+
+    # --- stream endpoint ----------------------------------------------------
+
+    def test_stream_serves_full_file_inline(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 0)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")
+        self.assertEqual(r.headers["content-type"], "audio/mpeg")
+        self.assertEqual(r.headers["accept-ranges"], "bytes")
+        self.assertEqual(r.headers["content-length"], "10")
+        self.assertTrue(r.headers["content-disposition"].startswith("inline"))
+
+    def test_stream_flac_content_type(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 1)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["content-type"], "audio/flac")
+
+    def test_stream_range_returns_partial(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 0, headers={"Range": "bytes=2-5"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"2345")
+        self.assertEqual(r.headers["content-range"], "bytes 2-5/10")
+        self.assertEqual(r.headers["content-length"], "4")
+
+    def test_stream_open_ended_and_suffix_ranges(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 0, headers={"Range": "bytes=4-"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"456789")
+        self.assertEqual(r.headers["content-range"], "bytes 4-9/10")
+        r = self._stream(album_id, 0, headers={"Range": "bytes=-3"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"789")
+        self.assertEqual(r.headers["content-range"], "bytes 7-9/10")
+
+    def test_stream_range_end_clamped_to_size(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 0, headers={"Range": "bytes=8-999"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"89")
+        self.assertEqual(r.headers["content-range"], "bytes 8-9/10")
+
+    def test_stream_unsatisfiable_range_416(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self._stream(album_id, 0, headers={"Range": "bytes=99-"})
+        self.assertEqual(r.status_code, 416)
+        self.assertEqual(r.headers["content-range"], "bytes */10")
+
+    def test_stream_malformed_range_serves_full(self):
+        self._enable()
+        album_id = self._listen_album()
+        for bad in ("bytes=zz", "chunks=0-1", "bytes=5-2", "bytes=-"):
+            with self.subTest(range=bad):
+                r = self._stream(album_id, 0, headers={"Range": bad})
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.content, b"0123456789")
+
+    def test_stream_rejects_non_audio_and_unplayable_files(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream(album_id, 2).status_code, 404)  # cover.jpg
+        self.assertEqual(self._stream(album_id, 3).status_code, 404)  # notes.wma
+
+    def test_stream_index_out_of_range_404(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.assertEqual(self._stream(album_id, 9).status_code, 404)
+
+    def test_stream_404_when_not_owned(self):
+        self._enable()
+        album_id = self._listen_album(own=False)
+        self.assertEqual(self._stream(album_id, 0).status_code, 404)
+
+    def test_stream_records_log_row_full_and_range(self):
+        self._enable()
+        album_id = self._listen_album()
+        self._stream(album_id, 0)
+        self._stream(album_id, 0, headers={"Range": "bytes=2-5"})
+        rows = self.db.list_download_log()
+        self.assertEqual(len(rows), 2)
+        by_planned = sorted(rows, key=lambda r: r["planned_bytes"])
+        ranged, full = by_planned
+        for row in (full, ranged):
+            self.assertEqual(row["kind"], "album-stream")
+            self.assertEqual(row["target_id"], album_id)
+            self.assertEqual(row["status"], "completed")
+            self.assertIn("Dummy", row["title"])
+        self.assertEqual(full["planned_bytes"], 10)
+        self.assertEqual(full["bytes_sent"], 10)
+        self.assertEqual(ranged["planned_bytes"], 4)
+        self.assertEqual(ranged["bytes_sent"], 4)
+
+    def test_stream_reuses_listen_plan_without_rewalk(self):
+        self._enable()
+        album_id = self._listen_album()
+        panel = self.client.get(f"/ui/albums/{album_id}/listen",
+                                headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", panel.text).group(1)
+        with patch.object(web, "_zip_members",
+                          side_effect=AssertionError("re-walked")):
+            r = self.client.get(
+                f"/ui/albums/{album_id}/stream?index=0&plan={token}",
+                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")
+
+
 class DownloadPlanCacheTest(unittest.TestCase):
     """Direct coverage of the _stash_plan/_take_plan TTL + eviction semantics
     that the end-to-end DownloadTest can't easily force (no httpx needed)."""
@@ -2686,6 +2885,17 @@ class RoleAccessTest(_RouteFixture):
         # No music root configured -> 404, but crucially not a 403 role block.
         r = self.client.get(f"/ui/albums/{albums[0]['id']}/download")
         self.assertNotEqual(r.status_code, 403)
+
+    def test_downloader_listen_and_stream_not_role_blocked(self):
+        # Auditioning owned albums is part of the downloader surface; the
+        # default-deny allowlist must carry both audition routes.
+        aid, albums = self._owned_and_missing_artist()
+        self._login("dl", "dlpass1234")
+        for path in (f"/ui/albums/{albums[0]['id']}/listen",
+                     f"/ui/albums/{albums[0]['id']}/stream?index=0"):
+            with self.subTest(path=path):
+                r = self.client.get(path, follow_redirects=False)
+                self.assertNotIn(r.status_code, (303, 403))
 
     def test_admin_can_reach_users_page(self):
         self._login("admin", "adminpass1")

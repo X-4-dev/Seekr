@@ -118,6 +118,55 @@
       }
     });
 
+    // Audition player: delegated handlers so they cover every HTMX-swapped
+    // listen panel. Clicking a track row streams that file through the
+    // panel's shared <audio>; when a track ends, playback auto-advances to
+    // the next playable row until the album is done. A failed load marks
+    // the row and stops. Closing the panel (the shared tracks-toggle
+    // handler empties it) detaches the <audio>, which halts playback.
+    (function () {
+      function rows(panel) {
+        return Array.prototype.slice.call(
+          panel.querySelectorAll(".listen-track"));
+      }
+      function play(panel, btn) {
+        var audio = panel.querySelector("audio");
+        if (!audio) return;
+        rows(panel).forEach(function (b) {
+          b.classList.remove("playing", "play-failed");
+        });
+        btn.classList.add("playing");
+        audio.src = panel.getAttribute("data-stream-base") +
+          "&index=" + btn.getAttribute("data-index");
+        audio.play();
+      }
+      document.addEventListener("click", function (e) {
+        var btn = e.target.closest(".listen-track");
+        if (!btn) return;
+        var panel = btn.closest(".album-listen-panel");
+        if (panel) play(panel, btn);
+      });
+      // 'ended' and 'error' don't bubble — listen in the capture phase and
+      // filter to the panels' own <audio>, since load errors from other
+      // elements (e.g. album cover images) come through here too.
+      document.addEventListener("ended", function (e) {
+        var panel = e.target.closest && e.target.closest(".album-listen-panel");
+        if (!panel) return;
+        var all = rows(panel);
+        var next = all[all.findIndex(function (b) {
+          return b.classList.contains("playing");
+        }) + 1];
+        if (next) play(panel, next);
+        else all.forEach(function (b) { b.classList.remove("playing"); });
+      }, true);
+      document.addEventListener("error", function (e) {
+        if (!e.target.matches || !e.target.matches(".album-listen-panel audio")) return;
+        var panel = e.target.closest(".album-listen-panel");
+        var current = panel.querySelector(".listen-track.playing");
+        if (current) current.classList.replace("playing", "play-failed");
+      }, true);
+    })();
+
     // Modal close: the #modal host holds an HTMX-swapped confirmation dialog.
     // Empty it on Cancel/Download click (the Download anchor's file download
     // doesn't navigate, so the modal would otherwise linger), on a backdrop
