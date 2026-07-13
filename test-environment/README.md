@@ -84,7 +84,6 @@ Tracked (edit these):
 test-environment/
 ├── docker-compose.yml       # the stack definition (3 services, 1 network, 1 named volume)
 ├── docker-compose.agent.yml # OPT-IN overlay: adds the collection-agent + remote mode (§12)
-├── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
 ├── seed-db.sh               # one-time: copy the real DB into the named volume + mark ~300 wanted
 ├── mark-wanted.sh           # curate the wanted list against the live container (repeatable)
 ├── mark_wanted.py           # the marker that runs *inside* the seekr container (invoked by ↑)
@@ -104,6 +103,18 @@ Generated at runtime (git-ignored; safe to delete when the stack is down):
 ├── agent-music/  (everything except .gitkeep)       # real music you serve via the §12 overlay
 └── build.log, *.log
 ```
+
+Local-only — **git-ignored, create by hand** (not committed):
+
+```
+└── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+```
+
+`.env` is **not tracked** — the repo-root `.gitignore` ignores every `.env` (it holds
+secrets-shaped values). A fresh checkout won't have it; author it yourself (§10 documents
+every key). The committed `env.example` at the repo root is the nearest template. Because
+it's ignored, edits to it — e.g. flipping `PROXY_URL` — never show up in `git status` and
+are yours alone to manage.
 
 Empty `.gitkeep` files keep the `media/*` and `slskd/` dirs present on a fresh checkout so
 the bind mounts resolve. The Seekr **database itself does not live in any of these dirs** —
@@ -306,6 +317,9 @@ docker compose logs -f soularr
 ## 10. Configuration reference
 
 ### `.env` (Seekr) — local test values, do **not** reuse on any exposed host
+
+`.env` is **git-ignored** (repo-root `.gitignore`), so it's local to your box — create it
+by hand from the keys below; it is not part of a fresh checkout.
 
 | Key | Value here | Meaning |
 |-----|-----------|---------|
