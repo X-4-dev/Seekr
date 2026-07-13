@@ -630,6 +630,46 @@ def _m015_album_aliases(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 016: per-album file manifest (the remote-collection listing source)
+#
+# The download/audition serving layer needs, per owned album, the list of files
+# that make up its directory (audio plus cover art, cues, logs — everything the
+# ZIP carries) with each file's size. A local mount answers that with a live
+# os.walk + stat; a remote collection reached over the tailnet cannot afford a
+# per-file round trip at 600k tracks. The scanner already walks every album
+# during `seekr scan`, so it records the manifest here and the remote backend
+# serves listings and size previews straight from the DB — leaving the remote
+# host responsible only for streaming bytes.
+#
+#   (album_id, relpath) -> size, mtime   relpath is POSIX, relative to the
+#                                        album directory (not the music root),
+#                                        so it's independent of albums.path and
+#                                        the download's arc prefix.
+#
+# The FK cascades: dropping an album clears its manifest. A re-scan replaces an
+# album's rows wholesale (delete + insert) so a removed file leaves no orphan.
+# ---------------------------------------------------------------------------
+
+
+def _m016_album_files(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_files (
+            album_id INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            relpath  TEXT    NOT NULL,
+            size     INTEGER NOT NULL,
+            mtime    REAL    NOT NULL,
+            PRIMARY KEY (album_id, relpath)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_files_album
+            ON album_files(album_id);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -646,6 +686,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("013_download_log", _m013_download_log, False),
     ("014_artist_priority", _m014_artist_priority, False),
     ("015_album_aliases", _m015_album_aliases, False),
+    ("016_album_files", _m016_album_files, False),
 ]
 
 

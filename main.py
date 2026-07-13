@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
+import pathsafe
 import settings as settings_catalog
 from db import Database
 from matching import strip_disambiguation
@@ -401,6 +402,36 @@ class AlbumOwnBulkRequest(BaseModel):
     items: list[AlbumOwnBulkItem]
 
 
+class AlbumFileItem(BaseModel):
+    """One file within an album directory. `relpath` is POSIX and relative to
+    the album dir itself (e.g. '01 track.flac' or 'CD1/02.flac'), so it's
+    independent of the album's music-root path; `size` is bytes and `mtime` a
+    unix timestamp (both captured by the scanner's walk)."""
+    relpath: str
+    size: int = Field(ge=0)
+    mtime: float
+
+
+class AlbumFilesRequest(BaseModel):
+    """Replace one album's file manifest (POST /albums/{id}/files)."""
+    files: list[AlbumFileItem]
+
+
+class AlbumFilesBulkItem(BaseModel):
+    """One album's manifest rewrite within a bulk request."""
+    album_id: int
+    files: list[AlbumFileItem]
+
+
+class AlbumFilesBulkRequest(BaseModel):
+    """Replace the file manifests of many albums in one write transaction.
+    The scanner (`seekr scan` / `import-collection`) walks each owned album and
+    batches its per-album manifest pushes through this so a remote collection
+    backend can serve listings and size previews from the DB without touching
+    the collection host."""
+    items: list[AlbumFilesBulkItem]
+
+
 class UserCreateRequest(BaseModel):
     """Create an account. `role` is one of webauth.ROLES (admin/user/downloader);
     `password` must be at least MIN_PASSWORD_LEN characters; `name` is the
@@ -440,6 +471,22 @@ def _validate_album_path(path: str) -> str:
     ):
         raise HTTPException(422, "invalid album path")
     return path.rstrip("/")
+
+
+def _validate_album_files(
+    files: list[AlbumFileItem],
+) -> list[tuple[str, int, float]]:
+    """Validate a scan-reported file manifest before it's persisted. Same
+    traversal defense as _validate_album_path applied to each dir-relative
+    file path — nothing hostile should reach the manifest the serving layer
+    later resolves and streams."""
+    out: list[tuple[str, int, float]] = []
+    for f in files:
+        rel = f.relpath.strip()
+        if not pathsafe.is_safe_rel(rel) or re.match(r"^[A-Za-z]:", rel):
+            raise HTTPException(422, "invalid file relpath")
+        out.append((rel, f.size, f.mtime))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1229,6 +1276,35 @@ def set_album_genres_bulk(body: AlbumGenresBulkRequest):
         "updated": len(body.items) - len(missing),
         "missing": missing,
     }
+
+
+@app.post("/albums/files")
+def set_album_files_bulk(body: AlbumFilesBulkRequest):
+    """Bulk replace album file manifests: one write transaction for the whole
+    batch. Relpaths are validated per file; an invalid one 422s the request
+    (the scan only ever sends dir-relative paths it walked). Unknown album ids
+    are skipped and reported back rather than failing the batch — the scan
+    tolerates per-album failures and shouldn't lose the rest to one stale id."""
+    items = [
+        (item.album_id, _validate_album_files(item.files))
+        for item in body.items
+    ]
+    missing = db.set_album_files_bulk(items)
+    return {
+        "status": "ok",
+        "updated": len(items) - len(missing),
+        "missing": missing,
+    }
+
+
+@app.post("/albums/{album_id}/files")
+def set_album_files(album_id: int, body: AlbumFilesRequest):
+    """Replace one album's file manifest — the per-album fallback for a scan
+    hitting a server without the bulk endpoint."""
+    if not db.get_album(album_id):
+        raise HTTPException(404, "Album not found")
+    db.set_album_files_bulk([(album_id, _validate_album_files(body.files))])
+    return {"status": "ok", "album_id": album_id}
 
 
 @app.post("/albums/{album_id}/genres")

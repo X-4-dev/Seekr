@@ -555,6 +555,45 @@ class AlbumEndpointsTest(_MainFixture):
         # The batch 422'd before any write: the album stays unowned.
         self.assertEqual(self.db.get_album(self.album_id)["owned"], 0)
 
+    def test_set_album_files_ok_and_404(self):
+        res = main.set_album_files(self.album_id, main.AlbumFilesRequest(files=[
+            main.AlbumFileItem(relpath="01 track.flac", size=2000, mtime=1.0),
+        ]))
+        self.assertEqual(res["status"], "ok")
+        rows = self.db.get_album_files(self.album_id)
+        self.assertEqual([r["relpath"] for r in rows], ["01 track.flac"])
+        with self.assertRaises(HTTPException) as cm:
+            main.set_album_files(999, main.AlbumFilesRequest(files=[]))
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_set_album_files_bulk_reports_missing(self):
+        res = main.set_album_files_bulk(main.AlbumFilesBulkRequest(items=[
+            main.AlbumFilesBulkItem(album_id=self.album_id, files=[
+                main.AlbumFileItem(relpath="a.flac", size=1, mtime=1.0),
+                main.AlbumFileItem(relpath="CD1/b.flac", size=2, mtime=2.0),
+            ]),
+            main.AlbumFilesBulkItem(album_id=999, files=[
+                main.AlbumFileItem(relpath="c.flac", size=3, mtime=3.0)]),
+        ]))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["missing"], [999])
+        self.assertEqual(
+            [r["relpath"] for r in self.db.get_album_files(self.album_id)],
+            ["CD1/b.flac", "a.flac"])
+
+    def test_set_album_files_rejects_traversal_relpath(self):
+        for bad in ("../escape.flac", "/abs.flac", "a\\b.flac", "C:x.flac"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HTTPException) as cm:
+                    main.set_album_files_bulk(main.AlbumFilesBulkRequest(items=[
+                        main.AlbumFilesBulkItem(album_id=self.album_id, files=[
+                            main.AlbumFileItem(relpath=bad, size=1, mtime=1.0)]),
+                    ]))
+                self.assertEqual(cm.exception.status_code, 422)
+        # Nothing hostile reached the manifest.
+        self.assertEqual(self.db.get_album_files(self.album_id), [])
+
     def test_fetch_album_tracks_no_tracks_found(self):
         with patch.object(main, "fetch_tracks_for_single_album", return_value=None):
             res = main.fetch_album_tracks(self.album_id)
