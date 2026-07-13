@@ -24,6 +24,8 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [Importers](#importers)
 - [Artwork & biographies](#artwork--biographies)
 - [Downloading your albums](#downloading-your-albums)
+- [Auditioning owned albums](#auditioning-owned-albums)
+- [Download activity log](#download-activity-log)
 - [Downloader (Soularr)](#downloader-soularr)
 - [Deployment & security](#deployment--security)
 - [Troubleshooting](#troubleshooting)
@@ -52,7 +54,7 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 - **No push notifications** — there's no webhook or notification system. You poll `/wanted` or run the CLI to check for new releases.
 - **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through a multi-IP sticky proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
 - **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
-- **Album deduplication is title-based** — albums from different sources are merged by normalised title. If an album has significantly different titles across sources (e.g. bonus edition naming) it may appear as two separate entries.
+- **Album deduplication is title-based (with a tracklist-backed second pass)** — albums from different sources are merged by normalised title at sync time. A same-titled release from two sources becomes one row. Releases whose titles differ (e.g. "Splitting The Atom" vs "Splitting The Atom EP") land as separate rows, then a post-sync **dedupe pass** (`SEEKR_DEDUPE_ALBUMS`, on by default) merges any pair whose *tracklists* prove identical and remembers the merged-away title so a later sync doesn't re-create it. What still slips through is a genuine edition difference — a deluxe edition with bonus tracks has a different tracklist, so it stays a distinct entry by design.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
 - **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock, the module-level job locks (full sync, per-artist sync, add, Last.fm import, Discogs back-fill), and the `BackgroundTasks`-based scheduler all assume one process; do not scale this horizontally.
 
@@ -92,25 +94,27 @@ Login establishes a signed-cookie session, which also authorises JSON API calls 
 Three permission groups exist:
 
 - **admin** — full access (everything below).
-- **user** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm**, and **Wanted** pages (including removing wanted releases). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
-- **downloader** — restricted to the Library and artist pages, sees only *owned* albums there, and can view their tracks and use the per-album and full-discography ZIP downloads.
+- **user** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm** (tag and similar), and **Wanted** pages (including removing wanted releases and reordering the queue). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
+- **downloader** — restricted to the Library and artist pages, sees only *owned* albums there, and can audition their tracks in the browser, download per-track, and use the per-album and full-discography ZIP downloads. Can't reach the **Download log** (that's admin-only).
 
 Every page, control, and mutation outside a group's remit is hidden in the UI **and** refused by the server (`webauth.can_access` is the allowlist the middleware enforces).
 
 | Page | Path | What it does |
 |---|---|---|
 | **Library** | `/ui` | Paged, A–Z jump-rail listing of monitored artists with images. Infinite-scroll (HTMX), search box, and a **Genres** tab that opens a genre picker; picking a genre filters the library to it. |
-| **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort, owned-filter, and release-type-filter controls (the type dropdown lists only the types actually present on this artist, in canonical order). Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. |
-| **Add** | `/ui/add` | Discogs artist search → add + initial sync (runs in the background with a live status panel). |
-| **Last.fm** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). |
+| **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort, owned-filter, and release-type-filter controls (the type dropdown lists only the types actually present on this artist, in canonical order). Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. For an **owned** album whose files are mounted, the "tracks" panel becomes an **audition player** — click any track to play it in the browser, with auto-advance and album-to-album chaining, plus a per-track download alongside the whole-album ZIP (see [Auditioning owned albums](#auditioning-owned-albums)). |
+| **Add** | `/ui/add` | Discogs artist search → add + initial sync (runs in the background with a live status panel). A **Want** dropdown chooses what to mark wanted on add: nothing, the whole discography, or *popular releases only* (the albums holding the artist's top tracks — see `SEEKR_POPULAR_TRACKS_DEFAULT`). |
+| **Last.fm tag** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). Shares the Add page's monitor-mode and **Want** scope controls, plus a **Skip** offset to page past artists already imported from earlier runs. |
+| **Last.fm similar** | `/ui/lastfm-similar` | Import the artists Last.fm considers **similar** to a seed artist you name — same background job, monitor-mode, Want scope, and Skip offset as the tag importer (see [Last.fm tag importer](#lastfm-tag-importer)). |
 | **Spotify** | `/ui/spotify` | Import a **public Spotify playlist** — no Spotify account or API key needed (see [Spotify playlist importer](#spotify-playlist-importer)). Two modes: add every credited artist, or track-level (add primary artists and mark only the albums containing the playlist's tracks wanted). |
-| **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. |
+| **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. Artist groups can be **dragged into a manual order**; that order is persisted and drives the order the downloader works the queue (it flows through `GET /wanted` — see [Step 6](#step-6--the-wanted-list)). Un-reordered artists stay in date-added (FIFO) order behind any you've ranked. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
 | **Downloader** | `/ui/downloader` | *(admin only)* Status and control for a [Soularr](#downloader-soularr) downloader on the tailnet: live admitted/transferring/pending counts and a Run / Pause / Resume control. Liveness is read from Soularr's heartbeat (a stale one shows as **Down**), so a crashed daemon can't masquerade as running. |
 | **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
-| **Users** | `/ui/users` | *(admin only)* Manage accounts: create users, reset passwords, set the permission group (admin / user / downloader), and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
+| **Users** | `/ui/users` | *(admin only)* Manage accounts: create users (with an optional **display name** distinct from the login handle), reset passwords, set the permission group (admin / user / downloader), rename, and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
+| **Download log** | `/ui/download-log` | *(admin only)* Recent download and audition-stream activity — who pulled which album, from which IP, and how many bytes actually moved — with a per-IP roll-up that flags a single account seen from multiple IPs (possible account sharing). See [Download activity log](#download-activity-log). |
 
-Long-running actions (add, per-artist sync, full sync, Last.fm and Spotify imports) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
+Long-running actions (add, per-artist sync, full sync, and the Last.fm tag/similar and Spotify imports) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
 
 ---
 
@@ -120,7 +124,7 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 
 Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Settings fall into three buckets:
 
-- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), and `SEEKR_MUSIC_ROOT`.
+- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), `SEEKR_MUSIC_ROOT`, `SEEKR_DEDUPE_ALBUMS`, `SEEKR_POPULAR_TRACKS_DEFAULT`, and `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`.
 - **Restart-required** — baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts). These are flagged "applies after restart" on the page, which offers a restart button.
 - **Env-only** — sensitive values (tokens, keys, passwords, secrets, and `PROXY_URL`) are never editable from the browser and render masked.
 
@@ -131,6 +135,8 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `DEEZER_TOKEN` | No | Deezer access token (most Deezer endpoints work without one) |
 | `LASTFM_API_KEY` | No | Last.fm API key for the tag importer. seekr ships a bundled public key, so the importer works with no setup; set your own to use a private key's rate budget. |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
+| `SEEKR_DEDUPE_ALBUMS` | No | When on (default), a post-sync pass merges albums that are the same release spelled differently across sources (e.g. "Splitting The Atom" vs "Splitting The Atom EP") once their tracklists prove identical, and remembers the merged-away title so a later sync doesn't re-create it. Set to `0` to leave such duplicates as separate rows. Applies live. |
+| `SEEKR_POPULAR_TRACKS_DEFAULT` | No | Default top-track count for the "popular releases only" want scope on the Add and Last.fm (tag/similar) importers: the albums containing the artist's N most-streamed tracks (Last.fm, Deezer fallback) are marked wanted. Range 1–100. Default: `10`. Applies live. |
 | `SEEKR_GENRE_MIN_SHARE` | No | Minimum fraction (0–1) of an artist's genre-tagged albums a genre must appear on to count as that artist's genre — drives the displayed tags, the genre filter, and the genres-page counts alike. Raise toward `0.5` for core-only genres. The aggregation is materialized into the `artist_genres` table and rebuilt automatically when this (or any other genre knob) changes, so an edit shows up on the next page load with no re-scan. Default: `0.30`. |
 | `SEEKR_GENRE_MIN_ALBUMS_FOR_AGG` | No | Small-catalog fallback: artists with this many or fewer genre-tagged albums keep all their genres (too little to aggregate). Default: `2`. |
 | `SEEKR_GENRE_MAX_PER_ARTIST` | No | Hard cap on genres shown per artist — of those clearing the share rule, only the top N by popularity (album count) are kept. Default: `5`. |
@@ -155,7 +161,8 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `MAX_WORKERS` | No | Default worker count for `/sync`. If unset, tracks `PROXY_IP_COUNT` (one worker per upstream IP). Override to push harder or back off without changing IP count. |
 | `HTTP_CONNECT_TIMEOUT` | No | TCP/TLS connect timeout in seconds (default: 10) |
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
-| `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
+| `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads and in-browser [audition](#auditioning-owned-albums) of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download/audition links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
+| `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS` | No | How long (days) to keep [download-activity](#download-activity-log) rows (who downloaded/streamed what, from which IP). Older rows are pruned on startup. IP and User-Agent are personal data, so keep this no longer than you need; `0` retains everything forever. Default: `180`. Applies live. |
 | `SOULARR_URL` | No | Base URL of a [Soularr](#downloader-soularr) downloader's WebUI on the tailnet, e.g. `http://100.64.0.x:8265` (no trailing path). Enables the admin **Downloader** panel — reading Soularr's status and triggering run/pause/resume. Editable from the Settings page; blank (default) disables the panel. Status polling needs only this; the controls also need `SOULARR_API_KEY`. |
 | `SOULARR_API_KEY` | No | Shared secret seekr sends as `X-API-Key` when forwarding run/pause/resume to Soularr; must equal Soularr's `[WebUI] api_key`. **Independent of `SEEKR_API_KEY`** — that secures the reverse (Soularr → seekr data path); this secures seekr → Soularr (control path). Env-only and masked. Blank leaves the panel status-only. |
 
@@ -318,7 +325,9 @@ You can also mark individual albums wanted with `seekr want album <id>`, which d
 
 `GET /wanted` returns every album where `wanted = 1`, `monitored = 1`, and `owned = 0`. Each entry includes the full track listing nested by disc, grouped by artist. This is the endpoint designed to be consumed by a download client or shopping list.
 
-`GET /wanted/artists` returns a summary: just the artists that have at least one wanted album, with a count.
+**Queue order.** Artists come back in the order the downloader should work them: any you've manually ranked by dragging groups on the [Wanted page](#web-ui) lead, in your chosen order, and the rest follow FIFO by when they were first added to the queue (a newly wanted artist lands at the back rather than jumping ahead alphabetically). The manual rank lives in `artists.priority` (NULL = automatic) and is honoured by `GET /wanted` itself, so reordering in the UI changes the order Soularr picks albums up — no separate API call.
+
+`GET /wanted/artists` returns a summary: just the artists that have at least one wanted album, with a count, in the same queue order.
 
 ### Flag summary
 
@@ -379,12 +388,14 @@ seekr wanted artists                   # List artists with wanted releases
 seekr own <album_id> [...]             # Mark albums as owned
 
 seekr user list                        # List accounts and their roles
-seekr user add <username> [--role admin|user|downloader] [--password PW]
+seekr user add <username> [--role admin|user|downloader] [--password PW] [--name NAME]
                                        #   Create an account (role defaults to
                                        #   downloader; prompts for the password
-                                       #   if --password is omitted)
+                                       #   if --password is omitted; display
+                                       #   name defaults to the username)
 seekr user passwd <username> [--password PW]        # Reset a user's password
 seekr user role <username> <admin|user|downloader>  # Change a user's permission group
+seekr user name <username> <new name>  # Change a user's display name
 seekr user remove <username> [...]     # Delete accounts (the last admin is protected)
 
 seekr scan [path]                      # Scan filesystem, add missing artists,
@@ -395,8 +406,11 @@ seekr import-collection <path>         # Bulk-import a tagged music library
                                        #   (reads source IDs from MP3 tags)
 
 seekr lastfm-tag-import <tag>          # Add the top artists for a Last.fm tag
-                                       #   (--count N, --monitor-mode MODE,
-                                       #   --resync-existing)
+                                       #   (--count N, --skip N, --monitor-mode
+                                       #   MODE, --resync-existing)
+seekr lastfm-similar-import <artist>   # Add the artists Last.fm considers
+                                       #   similar to a seed artist
+                                       #   (same options as lastfm-tag-import)
 ```
 
 **Examples:**
@@ -407,6 +421,7 @@ seekr want artist "Apollo 440" "Hybrid"
 seekr missing "Apollo 440"
 seekr import-collection /music --workers 4
 seekr lastfm-tag-import shoegaze --count 50
+seekr lastfm-similar-import "Slowdive" --count 30
 ```
 
 > **Track scope for sync:** `seekr sync` fetches track listings only for monitored, unowned albums by default. Three mutually-exclusive flags change which albums get tracks: `--missing-tracks` (the default), `--owned-tracks` (albums you own), and `--all-tracks` (both). They work with every sync form (`--all`, a `'B*'` prefix, or named artists). Owned-album tracks are skipped by default because you already have them — `--owned-tracks`/`--all-tracks` on a full sync can trigger a large one-time backfill of track listings across your owned library, bounded by the per-source rate limits.
@@ -643,7 +658,7 @@ curl -X POST "http://localhost:8000/artists/backfill-discogs?prefix=B"
 
 Artists anchored on MusicBrainz or Deezer before add-time Discogs resolution existed carry `discogs_id = NULL`, so their pages show no Discogs link. This walks them once, resolving each by name search; it's rate-limited Discogs work, so it runs in the background and logs progress. Re-running is safe — already-filled rows are skipped. Like the full sync, only one back-fill runs at a time; an overlapping call returns `{"status": "backfill_already_running"}`. Also available as `seekr backfill-discogs [prefix]`.
 
-### Last.fm tag import
+### Last.fm import
 
 ```bash
 # Add the top `count` artists of a Last.fm tag (synchronous; each added artist
@@ -651,8 +666,16 @@ Artists anchored on MusicBrainz or Deezer before add-time Discogs resolution exi
 # Importers section for the full behaviour and the CLI equivalent.
 curl -X POST http://localhost:8000/import/lastfm-tag \
   -H "Content-Type: application/json" \
-  -d '{"tag": "shoegaze", "count": 50, "monitor_mode": "all", "resync_existing": false}'
+  -d '{"tag": "shoegaze", "count": 50, "skip": 0, "monitor_mode": "all", "resync_existing": false}'
+
+# Add the artists Last.fm considers similar to a seed artist (same shape and
+# semantics as the tag import, seeded by a name instead of a tag).
+curl -X POST http://localhost:8000/import/lastfm-similar \
+  -H "Content-Type: application/json" \
+  -d '{"artist": "Slowdive", "count": 30, "skip": 0, "monitor_mode": "all", "resync_existing": false}'
 ```
+
+`skip` (default `0`) pages past the first N results — handy for pulling a second batch from the same tag/seed without re-importing the ones you already have. Both endpoints run the work synchronously in the request and return the same `{requested, added, already_existing, no_mbid, failed}` summary (the similar import also echoes the resolved `seed_artist`).
 
 ### Users
 
@@ -661,22 +684,24 @@ Account and permission-group management — the JSON counterpart of the admin-on
 ```bash
 # List accounts
 curl http://localhost:8000/users
-# => [{"id": 1, "username": "admin", "role": "admin", "created_at": "..."}]
+# => [{"id": 1, "username": "admin", "name": "admin", "role": "admin", "created_at": "..."}]
 
-# Create a user (201 Created; 409 if the username already exists)
+# Create a user (201 Created; 409 if the username already exists).
+# 'name' is the display name shown in the UI (distinct from the login handle).
 curl -X POST http://localhost:8000/users \
   -H "Content-Type: application/json" \
-  -d '{"username": "bob", "password": "s3cret-pw", "role": "downloader"}'
+  -d '{"username": "bob", "name": "Bob", "password": "s3cret-pw", "role": "downloader"}'
 
-# Reset a password / change a role
+# Reset a password / change a role / rename the display name
 curl -X PUT http://localhost:8000/users/2/password -H "Content-Type: application/json" -d '{"password": "new-s3cret"}'
 curl -X PUT http://localhost:8000/users/2/role     -H "Content-Type: application/json" -d '{"role": "admin"}'
+curl -X PUT http://localhost:8000/users/2/name     -H "Content-Type: application/json" -d '{"name": "Robert"}'
 
 # Delete a user
 curl -X DELETE http://localhost:8000/users/2
 ```
 
-The last remaining admin is protected: demoting (`PUT …/role`) or deleting (`DELETE …`) it returns **409 Conflict**, so the instance can never be left without an administrator. These endpoints are gated by `SEEKR_API_KEY` — and unlike the rest of the JSON API they are **never open**: when no key is configured (where other endpoints fall back to an open API), anonymous calls to `/users` are refused, so an open data API can't be used to mint UI accounts. A logged-in admin session still reaches them. Also available as `seekr user list|add|passwd|role|remove`.
+The last remaining admin is protected: demoting (`PUT …/role`) or deleting (`DELETE …`) it returns **409 Conflict**, so the instance can never be left without an administrator. These endpoints are gated by `SEEKR_API_KEY` — and unlike the rest of the JSON API they are **never open**: when no key is configured (where other endpoints fall back to an open API), anonymous calls to `/users` are refused, so an open data API can't be used to mint UI accounts. A logged-in admin session still reaches them. Also available as `seekr user list|add|passwd|role|name|remove`.
 
 ### Downloader control
 
@@ -804,16 +829,21 @@ Available two ways, both hitting the same `POST /import/lastfm-tag` endpoint:
 seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
 ```
 
-…or the **Last.fm** page in the web UI (a tag box + count + monitor mode).
+…or the **Last.fm tag** page in the web UI (a tag box + count + monitor mode + want scope + skip).
 
 | Option | Default | Description |
 |---|---|---|
 | `tag` | — | The Last.fm tag to import (required) |
 | `--count` | `25` | How many top artists to import (1–1000) |
+| `--skip` | `0` | Offset into the tag's ranked list — skip the first N artists before taking `--count`. Lets you pull a second batch (`--skip 50 --count 50`) without re-importing the first. |
 | `--monitor-mode` | `all` | Monitor mode for added artists — `none`, `all`, or `selected`. `all` (the default) monitors every album of each imported artist; a large import will therefore mark many albums monitored at once. Use `selected` or `none` to add and sync the artists without auto-monitoring their albums. |
 | `--resync-existing` | off | Re-sync artists that are already in the library (refreshes their discographies to pick up releases added since their last sync). Off by default because each re-sync spends rate-limited source calls. |
 
+The web form additionally exposes the **Want** scope (the same control as the Add page): mark nothing wanted, the whole discography, or *popular releases only* (the albums holding each artist's top tracks — see `SEEKR_POPULAR_TRACKS_DEFAULT`).
+
 Every matched artist gets a full initial sync, so a large `--count` can take several minutes. The JSON endpoint runs the work synchronously in the request (the CLI sizes its request timeout to the count automatically); the web UI instead starts the import in the background and polls a status panel, so the page returns immediately and the result is waiting even if you navigate away. Per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
+
+**Similar-artists variant.** The **Last.fm similar** page (`/ui/lastfm-similar`), CLI `seekr lastfm-similar-import <artist>`, and `POST /import/lastfm-similar` do the same thing seeded by an **artist name** instead of a tag: they pull the artists Last.fm considers similar (`artist.getsimilar`) and run them through the identical add-and-sync path, options, and summary. Use it to fan a library out from a handful of anchor artists.
 
 **API key.** The importer needs a Last.fm API key. seekr ships a bundled public key so it works with no setup; set `LASTFM_API_KEY` (free at <https://www.last.fm/api/account/create>) to use your own key's rate budget instead of sharing the bundled one.
 
@@ -852,7 +882,12 @@ docker exec seekr python art_migrate.py --prune     # also delete orphans
 
 ## Downloading your albums
 
-Owned albums can be downloaded from the web UI as ZIP archives — a single album from its row (`download`), or every owned album of an artist from the **Download ZIP** button on the artist page. Archives are built on the fly and stream immediately: entries are stored uncompressed (audio is already compressed), nothing is staged on disk, and a discography ZIP is laid out as `Artist/Album (Year)/track…`. Because the size isn't known up front, browsers show indeterminate progress and interrupted downloads can't resume. Downloads are a **web-UI-only** feature — there's no JSON API equivalent.
+Owned albums can be downloaded from the web UI — a single album from its row (`download`), every owned album of an artist from the **Download ZIP** button on the artist page, or a single track from the [audition](#auditioning-owned-albums) panel. Each download opens a **size-confirmation modal** first (walked once, so it reports the real file count and byte total before you commit), then offers two ways to take it:
+
+- **ZIP** — one archive to unzip later. Built on the fly and streamed immediately: entries are stored uncompressed (audio is already compressed), nothing is staged on disk, and a discography ZIP is laid out as `Artist/Album (Year)/track…`. Because the size isn't known up front, browsers show indeterminate progress and an interrupted download can't resume.
+- **Files** — each track saved on its own (loose files), handy on a phone where nothing needs unzipping. A per-track download from the audition panel is always a single loose file (there's nothing to zip), named `Album (Year) - 01 track.flac`.
+
+Downloads are a **web-UI-only** feature — there's no JSON API equivalent. Every download (and every audition stream) is recorded in the [download activity log](#download-activity-log) with the bytes actually delivered.
 
 This is the one feature that needs the server to touch your actual music files, so it takes a little more setup than the rest of seekr. Three pieces, all optional until you want it:
 
@@ -883,6 +918,43 @@ Albums owned by **earlier** scans (before this feature, or before the path was l
 ### Behaviour at download time
 
 An album whose folder has since moved or vanished returns 404 — re-scan to fix. A discography ZIP silently skips any vanished folders and includes the rest, 404ing only when nothing at all is downloadable. The ZIP builder skips symlinks and re-validates that every path stays under the music root, so a tampered DB row or planted link can't pull in files from outside the library.
+
+---
+
+## Auditioning owned albums
+
+Before downloading an album you can **play it in the browser** to confirm it's the right rip. On the artist page, the **tracks** panel of any *owned* album whose files are mounted becomes an audition player instead of the stored track listing: every on-disk audio file is a click-to-play row wired to a native `<audio>` element, with a per-track download alongside.
+
+This shares all of the [download setup](#downloading-your-albums) — it needs the music mounted, `SEEKR_MUSIC_ROOT` set, and the album owned-and-located by a scan. No extra configuration; when downloads are enabled, audition is too. (Tracks panels for *unowned* albums, or when no music is mounted, still show the plain stored track listing fetched from the sources.)
+
+**Playback behaviour:**
+
+- **One track at a time, library-wide.** Starting a track silences every other open panel (it pauses and drops the source to abort in-flight buffering), so no matter how many album panels you've expanded, only one thing ever plays.
+- **Auto-advance and album chaining.** A finished track rolls into the next one; a finished *album* continues into the first track of the next owned album in the table, auto-opening its panel. Manually starting a different track, or collapsing the panel mid-play, cancels the chain.
+- **Format support.** Browsers can decode MP3, FLAC, Ogg/Opus, M4A/AAC, and WAV — those play inline. Formats a browser can't decode (`.ape`, `.wv`, `.wma`, `.aiff`, DSD, …) are still **listed**, greyed-out and marked "not streamable", and remain downloadable — they just can't be auditioned in place.
+- **Seeking.** The stream endpoint serves HTTP range requests (`206 Partial Content`), so the `<audio>` scrubber can seek without re-downloading from the start.
+
+**It counts as data transfer.** Streaming a FLAC album moves the same gigabytes as downloading it, so every audition stream is recorded in the [download activity log](#download-activity-log) (as an `album-stream` row) with the bytes actually delivered — an account can't sidestep the sharing monitor by streaming instead of downloading.
+
+Like downloads, audition is **web-UI-only** and confined to the `downloader`/`user`/`admin` groups by the same server-side allowlist; the underlying stream route (`GET /ui/albums/{id}/stream`) refuses any album that isn't owned-and-located.
+
+---
+
+## Download activity log
+
+Because a shared login can pull (or stream) a lot of data, seekr records every download and audition stream so an admin can attribute the traffic. The **Download log** page (`/ui/download-log`, admin-only) shows recent activity — who, what album, from which IP and User-Agent, how many bytes actually moved, and whether it completed — plus a **per-IP roll-up** that flags any single account seen from **2 or more** distinct IPs in the window, the tell-tale of account sharing. The page shows the most recent 500 rows over a rolling 30-day window.
+
+Each row is written when a transfer *starts* (`status = started`) and updated when it ends (`completed` / `aborted` / `error`) with `bytes_sent` — the true bytes delivered, which for an aborted or range-limited transfer is less than the up-front `planned_bytes` estimate. The `kind` column distinguishes the surfaces:
+
+| `kind` | Surface |
+|---|---|
+| `album` | Whole-album ZIP |
+| `artist` | Discography ZIP |
+| `album-file` | One loose file from an album — the album's "Files" option, or a per-track download from the audition panel |
+| `artist-file` | One loose file from a discography's "Files" option |
+| `album-stream` | An audition stream (in-browser playback) |
+
+The row keeps a **denormalized snapshot** of the username, role, and album title, so it stays legible after the account or album is later deleted; a deleted user's `user_id` is nulled (`ON DELETE SET NULL`) but the history survives for audit. IP and User-Agent are personal data, so old rows are pruned on startup according to **`SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`** (default 180; `0` keeps everything forever) — set it to the shortest window your monitoring actually needs. The real client IP is taken from `X-Forwarded-For` when seekr sits behind the bundled reverse proxy.
 
 ---
 
@@ -1008,7 +1080,7 @@ The control buttons are admin-only and CSRF-protected like every other state-cha
 
 ## Deployment & security
 
-Seekr exposes a control surface — [ZIP downloads](#downloading-your-albums)), adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
+Seekr exposes a control surface — [downloads and in-browser audition](#downloading-your-albums) of your music, adding/deleting artists, triggering rate-limited syncs, and managing accounts — so anything internet-exposed should be locked down. The defaults fail closed where it matters; this section is the checklist for a public deployment.
 
 ### 1. Terminate TLS in front of seekr
 
@@ -1069,7 +1141,7 @@ This only happens with name-based addition (the CLI `add` command or `POST /arti
 Every request except `/health` and the docs paths needs `X-API-Key: <value>`. Don't forget to set `SEEKR_API_KEY` in your CLI environment as well as the server's `.env`.
 
 **Albums showing up twice for the same release**
-The deduplicator matches by normalised title. Significantly different editions ("Dummy" vs "Dummy: Deluxe Edition" with parenthetical suffixes) will be treated as different albums. There's no built-in merge — manual cleanup in the DB is required.
+The sync-time deduplicator matches by normalised title, and the post-sync dedupe pass (`SEEKR_DEDUPE_ALBUMS`, on by default) additionally merges differently-titled rows whose *tracklists* are identical. What survives as two rows is a genuine edition difference — "Dummy" vs "Dummy: Deluxe Edition" with extra tracks — because the tracklists differ. To clean up duplicates that predate the dedupe pass, run `python -m diagnostics.dedupe_albums` (dry-run) then `--apply` (see [Diagnostics](#diagnostics)); true edition differences still need manual DB cleanup if you want them collapsed.
 
 **No download links appear in the web UI**
 Download links only show for albums that are both **owned** and **located**. Check, in order: (1) `SEEKR_MUSIC_ROOT` is set to the container-side mount path (e.g. `/music`) — if it's blank, every link is hidden; (2) the `/music` volume is actually mounted (`docker exec seekr ls /music` should list your library — recreate the container with `docker compose up -d` after editing the volume); (3) you've run a full, non-`--incremental` `seekr scan` since enabling the feature, so the server has learned each album's path. Manual owns carry no path until a scan finds them on disk.
@@ -1110,6 +1182,7 @@ There's no separate config to back up — settings live in environment variables
 ├── db.py                 # SQLite data access layer (writes serialised via lock)
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
+├── dedupe.py             # Post-sync merge of same-release albums with identical tracklists
 ├── art_cache.py          # Persistent on-disk image cache (artist/album artwork)
 ├── art_migrate.py        # One-off cache recompression/prune pass (see Artwork & biographies)
 ├── zipstream.py          # Streaming ZIP builder for the album downloads
@@ -1124,8 +1197,10 @@ There's no separate config to back up — settings live in environment variables
 │
 ├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
 │   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)
+│   ├── diagnose_resolution.py# Collection folders bound to the wrong same-named artist
 │   ├── diagnose_proxy.py #   Raw proxy stickiness / rotation / idle behaviour
-│   └── diagnose_sync.py  #   Reproduce a real sync's HTTP through the proxy
+│   ├── diagnose_sync.py  #   Reproduce a real sync's HTTP through the proxy
+│   └── dedupe_albums.py  #   One-time cross-source duplicate cleanup (see Diagnostics)
 │
 ├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
 │                         #   Self-contained: includes the HTTP client,
@@ -1153,19 +1228,22 @@ There's no separate config to back up — settings live in environment variables
 
 ## Diagnostics
 
-`diagnostics/` holds three standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>`. The two that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
+`diagnostics/` holds five standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>` (or `python -m diagnostics.<script>`). The ones that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
 
 | Script | Purpose | Needs |
 |---|---|---|
 | `diagnose_albums.py` | Why a multi-source album merge failed — `survey` finds artists whose album rows are missing a cross-source ID the artist row has; `artist <id>` re-pulls from MB/Discogs and diffs against the DB; `mb-probe` checks a raw MusicBrainz response. | The seekr DB (`SEEKR_DB_PATH`, else `./seekr.db`); the `artist`/`mb-probe` subcommands also read the same `DISCOGS_TOKEN` / `MB_TOKEN` / `USER_AGENT` env vars sync.py uses. |
+| `diagnose_resolution.py` | Which collection folders the scan would bind to the **wrong same-named artist** (or fail to match). Reproduces `seekr scan`'s folder→artist binding offline and uses the files' MusicBrainz tags as ground truth to classify each miss (misrouted / missing / discography gap / unmonitored / ambiguous). Read-only. | The seekr DB and the on-disk, beets-tagged library. |
 | `diagnose_proxy.py` | Raw proxy behaviour for the per-lane rate-limit model — `sticky`, `rotate`, `concurrent`, `idle`, `all`. Instruments urllib3's connection creation to tell genuine connection *reuse* from a silent *reconnect*. Self-contained (only `requests`/`urllib3`). | `PROXY_URL` / `PROXY_IP_COUNT`. |
 | `diagnose_sync.py` | Reproduce a real sync's HTTP through the proxy — for "a plain GET passes the proxy but an actual sync fails". Drives the **real** source clients against live artists, so request shapes, auth, keep-alive, the rate limiter, the retry budget, and the 429 re-GET match production. Reuses `diagnose_proxy`'s connection counter. No DB needed. | `PROXY_URL` plus the source env vars; subcommands `discogs` / `musicbrainz` / `deezer` / `sync` / `retry` / `all`. |
+| `dedupe_albums.py` | **One-time** cross-source duplicate cleanup — finds every album pair that is the same release under differently-spelled titles with identical tracklists and merges each cluster into one canonical row (recording aliases so a later sync won't re-create them). Dry-run by default; `--apply` performs the merges (irreversible — back up first), `--artist <id>` scopes to one. Uses the same `db.Database.dedupe_artist` logic as the live post-sync hook, so it can't disagree with it. Only needed to clean up history predating `SEEKR_DEDUPE_ALBUMS`. | The seekr DB. |
 
 ```bash
 # Examples (run from the repo root)
 python diagnostics/diagnose_albums.py survey
 python diagnostics/diagnose_proxy.py concurrent
 python diagnostics/diagnose_sync.py all
+python -m diagnostics.dedupe_albums            # dry run; add --apply to merge
 
 # Inside the container (the scripts aren't baked in — copy them first)
 docker cp diagnostics seekr:/app/diagnostics
@@ -1263,6 +1341,10 @@ Currently shipped migrations:
 | 009 | `user_role_rename` | One-line data fix: renames any `users.role = 'users'` to `'user'`. The middle permission group briefly shipped under the plural literal; the auth middleware logs out sessions whose role it doesn't recognise, so rows carrying the old value are renamed in place rather than left unusable. |
 | 010 | `artist_genres` | Materializes the per-artist genre aggregation (formerly recomputed on every read) into an `artist_genres` junction table, with a reverse `(genre_id, artist_id)` index so the library's genre filter is index-only. Both FKs cascade on delete. The table is **created empty** — populating it needs the share-rule knobs, which resolve through the settings catalog (DB-override→env→default) that migrations can't see — so the first read after startup builds it, and a background warm at startup pre-pays that cost off the request path. `db.Database` keeps it current automatically: a per-artist refresh on `set_album_genres`, and a generation-counter-guarded full rebuild whenever the formula knobs change (a UI/settings write bumps the counter; the next read rebuilds). That generation counter starts stale every process, so each startup rebuilds once — which also repairs any drift from album_genres writes that landed while this process wasn't running. Net effect for the user is unchanged from the old query-time form: edit a genre knob and the next page reflects it, no manual re-scan. **New `album_genres` writers must go through `db.set_album_genres`/`set_album_genres_bulk`** (or otherwise refresh this table), or the materialized view drifts until the next rebuild. |
 | 011 | `artists_normalized_name` | Adds `artists.normalized_name` (`matching.normalize_title` output: lowercased, punctuation stripped, accents folded; `COLLATE NOCASE`) plus an index on it, and backfills every existing row. The library search and A–Z letter rail previously folded names at query time via a `seekr_normalize` SQL callback — a per-row trip into the Python interpreter that full-scanned `artists` on every keystroke (and twice per request: page rows + header COUNT). The stored, indexed column lets SQLite's prefix `LIKE` use the index instead. **Invariant:** any path that writes `artists.name` must write `normalized_name` in step (today `add_artist` is the only name writer). |
+| 012 | `users_name` | Adds `users.name` — a **display name** distinct from the login `username` — and backfills it to the username for existing rows so nothing renders blank. Surfaced on the Users page and settable via `seekr user add --name` / `seekr user name`. |
+| 013 | `download_log` | Adds the `download_log` table backing the [Download activity log](#download-activity-log) — one row per album/discography download **or audition stream**, recording user/role/IP/User-Agent snapshots, `kind`, target id, denormalized title, `planned_bytes` vs actual `bytes_sent`, and a `started`→`completed`/`aborted`/`error` status. `user_id` is `ON DELETE SET NULL` (a deleted account's history survives for audit) while the denormalized `username`/`title` keep the row legible after the referenced rows are gone. Indexed on `user_id` and `started_at`. Rows are pruned on startup per `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`. |
+| 014 | `artist_priority` | Adds `artists.priority` — the manual [Wanted-queue](#step-6--the-wanted-list) rank set by dragging artist groups on `/ui/wanted`. `NULL` means automatic (fall back to date-added FIFO); a non-NULL value is the manual rank (lower = higher in the queue). Honoured directly by `GET /wanted`, so the UI order drives the downloader. |
+| 015 | `album_aliases` | Adds `album_aliases` — cross-source dedup memory. When two sources spell the same release differently, both land as separate rows and the [dedupe pass](#limitations) (`SEEKR_DEDUPE_ALBUMS`) merges them once their tracklists prove identical; this table records each merged-away `(artist_id, normalized_title)` → canonical `album_id` so the *next* sync's upsert redirects the variant onto the survivor instead of re-creating it (and re-fetching its tracks through the rate-limited proxy). The PK mirrors the `albums` unique key for a single keyed lookup; both FKs cascade, so dropping an artist or the canonical album clears its aliases and a re-added album can't be shadowed by a stale redirect. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 
