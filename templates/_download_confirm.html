@@ -10,14 +10,17 @@
     <p class="modal__body">
       You're about to download <strong>{{ title }}</strong> —
       {% if album_count != 1 %}{{ album_count }} albums, {% endif %}
-      {{ file_count }} file{{ '' if file_count == 1 else 's' }},
+      {% if file_count != 1 %}{{ file_count }} files, {% endif %}
       <strong>{{ size }}</strong>.
     </p>
+    {% if files_url %}
+    {# Single-file downloads (per-track) have no ZIP/Files split to explain. #}
     <p class="modal__hint muted">
       <strong>ZIP</strong> is one file to unzip later.
       <strong>Files</strong> saves each track on its own — handy on a phone,
       where nothing needs unzipping.
     </p>
+    {% endif %}
     <div class="modal__actions">
       <button type="button" class="button-link ghost" data-modal-close>Cancel</button>
       {% if files_url %}
@@ -27,7 +30,8 @@
               data-file-count="{{ file_count }}"
               data-modal-close>Files</button>
       {% endif %}
-      <a class="button-link" href="{{ download_url }}" data-modal-close>ZIP</a>
+      <a class="button-link" href="{{ download_url }}"
+         data-modal-close>{{ download_label | default('ZIP') }}</a>
     </div>
   </div>
 </div>

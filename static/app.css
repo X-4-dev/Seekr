@@ -1311,6 +1311,45 @@ a.genre-chip { text-decoration: none; }
 .tracklist li::marker { color: var(--gold); }
 .tracklist-empty { margin: 0.3rem 0 0.5rem; font-size: 0.86rem; }
 
+/* ---------- Audition (listen) panel ---------- */
+
+.album-listen-panel {
+  padding: 0.5rem 0 0.7rem;
+  animation: fade 0.25s both;
+}
+.listen-list {
+  margin: 0.3rem 0 0.5rem;
+  padding-left: 1.6rem;
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+.listen-list li { padding: 0.08rem 0; }
+.listen-list li::marker { color: var(--gold); }
+/* `button.` prefix lifts specificity above button.link (as
+   wanted-group__toggle does) so the playing/failed colours win. */
+button.listen-track { font: inherit; text-align: left; }
+button.listen-track.playing { color: var(--gold-2); }
+button.listen-track.playing::before { content: "▶ "; }
+button.listen-track.play-failed {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+.listen-unplayable { font-size: 0.84rem; }
+/* Per-track download action: right-pinned so it stacks directly beneath the
+   album row's own download button (td.actions right-pins its content and both
+   cells share the 0.7rem inset), in the same type as the track name. Hovering
+   anywhere in the row lights the name and the download action together. */
+.listen-list .listen-dl { float: right; font: inherit; }
+.listen-list li:hover .listen-track:not(.play-failed),
+.listen-list li:hover .listen-dl { color: var(--gold-2); }
+.album-listen-panel audio {
+  display: block;
+  width: 100%;
+  max-width: 30rem;
+  height: 2.1rem;
+  margin-top: 0.3rem;
+}
+
 /* ---------- Wanted ---------- */
 
 .wanted-summary { margin: 0.1rem 0 1rem; color: var(--muted); }

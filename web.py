@@ -357,17 +357,40 @@ def _prepare_albums(
 
 def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
     """Context for the albums table's expand-all-tracks state: the normalized
-    `tracks` flag plus, when expanded, every listed album's track listing from
-    one bulk query. The expand-all control re-renders the fragment with
-    ?tracks=all instead of firing one /tracks request per album row — the
-    state rides the fragment params exactly like sort and the filters, so it
-    survives filter/sort changes for free."""
+    `tracks` flag plus, when expanded, every listed album's panel content —
+    the audition variant (playable on-disk files) for owned albums with
+    streamable audio, the stored track listing from one bulk query for the
+    rest. The expand-all control re-renders the fragment with ?tracks=all
+    instead of firing one /tracks request per album row — the state rides the
+    fragment params exactly like sort and the filters, so it survives
+    filter/sort changes for free."""
     tracks = "all" if tracks == "all" else "none"
-    tracks_by_album = (
-        db.get_tracks_for_albums([a["id"] for a in albums])
-        if tracks == "all" else {}
-    )
-    return {"tracks": tracks, "tracks_by_album": tracks_by_album}
+    if tracks != "all":
+        return {"tracks": tracks, "tracks_by_album": {},
+                "audition_by_album": {}}
+    audition = {}
+    root = _music_root(db)
+    if root is not None:
+        for a in albums:
+            if not a["owned"]:
+                continue
+            files = _audition_files(_album_members(db, root, a))
+            if any(f["playable"] for f in files):
+                # The token is fresh but deliberately NOT stashed: expanding
+                # all tracks would otherwise push one plan per owned album
+                # into the shared cache, evicting pending download plans
+                # (_PLAN_MAX). The stream endpoint's cache-miss self-heal
+                # re-walks and stashes under this token on the first track
+                # actually played, so only auditioned albums occupy slots.
+                audition[a["id"]] = {
+                    "files": files,
+                    "stream_base": (f"/ui/albums/{a['id']}/stream"
+                                    f"?plan={secrets.token_urlsafe(16)}"),
+                }
+    tracks_by_album = db.get_tracks_for_albums(
+        [a["id"] for a in albums if a["id"] not in audition])
+    return {"tracks": tracks, "tracks_by_album": tracks_by_album,
+            "audition_by_album": audition}
 
 
 def _albums_fragment(
@@ -1391,10 +1414,11 @@ def _safe_filename(name: str) -> str:
     return _FILENAME_BAD_RE.sub("", name).strip().strip(".") or "download"
 
 
-def _content_disposition(filename: str) -> str:
+def _content_disposition(filename: str, *, disposition: str = "attachment") -> str:
     """A Content-Disposition value that forces a download saved as `filename`
     (already sanitized, extension included). ASCII fallback plus RFC 5987
-    filename* so non-ASCII names survive."""
+    filename* so non-ASCII names survive. The audition stream passes
+    disposition='inline' so the browser plays rather than saves."""
     ascii_name = filename.encode("ascii", "ignore").decode().strip()
     if not ascii_name.lstrip("."):
         ascii_name = "download"
@@ -1404,7 +1428,7 @@ def _content_disposition(filename: str) -> str:
         ascii_name = "download" + ascii_name
     utf8_name = urllib.parse.quote(filename, safe="")
     return (
-        f'attachment; filename="{ascii_name}"; '
+        f'{disposition}; filename="{ascii_name}"; '
         f"filename*=UTF-8''{utf8_name}"
     )
 
@@ -1546,13 +1570,19 @@ def _logged_zip_response(
     )
 
 
-def _file_stream(path: Path, limit: int, chunk_size: int = 64 * 1024):
-    """Yield up to `limit` bytes of a file in chunks for a streamed single-file
-    download. The cap matches the Content-Length advertised from a pre-stream
-    stat, so a file still being written to (a concurrent import/re-tag) can't
-    overrun the declared length and kill the response mid-stream."""
+def _file_stream(
+    path: Path, limit: int, chunk_size: int = 64 * 1024, offset: int = 0,
+):
+    """Yield up to `limit` bytes of a file from `offset` in chunks for a
+    streamed single-file download. The cap matches the Content-Length
+    advertised from a pre-stream stat, so a file still being written to (a
+    concurrent import/re-tag) can't overrun the declared length and kill the
+    response mid-stream. `offset` serves the audition endpoint's range
+    requests."""
     remaining = limit
     with open(path, "rb") as f:
+        if offset:
+            f.seek(offset)
         while remaining > 0:
             chunk = f.read(min(chunk_size, remaining))
             if not chunk:
@@ -1740,13 +1770,16 @@ def _download_confirm(
     *,
     title: str,
     download_url: str,
-    files_url: str,
+    files_url: Optional[str],
     album_count: int,
     members: list[tuple[str, Path]],
+    download_label: str = "ZIP",
 ) -> Response:
     """Render the size-confirmation modal fragment for a pending download.
     `download_url` starts the single ZIP; `files_url` is the per-file endpoint
-    (the modal's JS appends &index=N) for the unzipped loose-file option."""
+    (the modal's JS appends &index=N) for the unzipped loose-file option, or
+    None for single-file downloads where the ZIP/Files split makes no sense
+    (the sole action then reads `download_label` instead of 'ZIP')."""
     file_count, total_bytes = _download_summary(members)
     return templates.TemplateResponse(
         request,
@@ -1759,6 +1792,7 @@ def _download_confirm(
             album_count=album_count,
             file_count=file_count,
             size=_human_bytes(total_bytes),
+            download_label=download_label,
         ),
     )
 
@@ -1784,6 +1818,42 @@ def album_download_preview(request: Request, album_id: int):
         files_url=f"/ui/albums/{album_id}/download/file?plan={token}",
         album_count=1,
         members=members,
+    )
+
+
+@router.get("/ui/albums/{album_id}/download/track/preview",
+            include_in_schema=False)
+def album_track_download_preview(
+    request: Request,
+    album_id: int,
+    index: int = Query(..., ge=0),
+):
+    """Confirmation modal for one track of an owned album — the same flow as
+    the album/discography previews (walk once, report size, stash the plan)
+    scoped to a single member, whose confirmed download is the loose-file
+    endpoint (one file, so nothing to zip)."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _album_members(db, root, album)
+    if index >= len(members):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    token = _stash_plan(request.app, "album", album_id, members)
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    arcname, _path = members[index]
+    return _download_confirm(
+        request,
+        title=(f"{artist_name} — {album['title']} — "
+               f"{arcname.split('/', 1)[-1]}"),
+        download_url=(f"/ui/albums/{album_id}/download/file"
+                      f"?plan={token}&index={index}"),
+        files_url=None,
+        album_count=1,
+        members=[members[index]],
+        download_label="Download",
     )
 
 
@@ -1932,6 +2002,157 @@ def artist_download_file(
     return _logged_file_response(
         request, path, _file_download_name(arcname),
         kind="artist-file", target_id=artist_id, title=artist_name,
+    )
+
+
+# --- Audition streaming: in-browser playback of an owned album's files ------
+#
+# The tracks panel (GET .../tracks) renders an owned album's on-disk audio
+# files as play rows; the stream endpoint serves one of them inline with
+# single-range support (browsers need Range for <audio> seeking). Reuses
+# the download plan cache under its own "album-listen" kind so an audition
+# never consumes or collides with a pending download plan. Every stream
+# request logs a download_log row (kind "album-stream") with the bytes
+# actually delivered — streaming a FLAC album moves the same gigabytes as
+# downloading it, so it must stay visible to the account-sharing monitor.
+
+# Formats modern browsers decode natively, with the MIME types the <audio>
+# element expects (mimetypes is unreliable for .flac/.opus across platforms).
+_STREAM_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".wav": "audio/wav",
+}
+
+# Audio a collection may hold but browsers can't decode; the panel lists
+# these greyed-out (rather than silently omitting them) and the stream
+# endpoint refuses them.
+_UNSTREAMABLE_AUDIO = {
+    ".aif", ".aiff", ".ape", ".dff", ".dsf", ".mpc",
+    ".shn", ".tak", ".tta", ".wma", ".wv",
+}
+
+_RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)$")
+
+
+def _parse_range(header: Optional[str], size: int):
+    """Interpret a Range header against a `size`-byte file: (start, end)
+    inclusive for a single satisfiable range, the string 'unsatisfiable'
+    when the syntax is valid but out of bounds (-> 416), or None when the
+    header is absent, malformed, multi-range, or inverted — RFC 9110 lets a
+    server ignore Range entirely, so those all fall back to a full 200."""
+    if not header:
+        return None
+    m = _RANGE_RE.match(header.strip())
+    if not m:
+        return None
+    start_s, end_s = m.groups()
+    if start_s:
+        start = int(start_s)
+        if start >= size:
+            return "unsatisfiable"
+        end = min(int(end_s), size - 1) if end_s else size - 1
+        if start > end:
+            return None
+        return start, end
+    if end_s:  # suffix form bytes=-N: the last N bytes
+        n = int(end_s)
+        if n == 0:
+            return "unsatisfiable"
+        return max(0, size - n), size - 1
+    return None  # "bytes=-"
+
+
+def _audition_files(members: list[tuple[str, Path]]) -> list[dict]:
+    """The audio members of an album walk as audition rows for the tracks
+    panel: member index (the stream endpoint's selector), display name, and
+    whether a browser can decode it."""
+    files = []
+    for i, (arcname, _path) in enumerate(members):
+        ext = Path(arcname).suffix.lower()
+        if ext not in _STREAM_TYPES and ext not in _UNSTREAMABLE_AUDIO:
+            continue  # cover art, cues, logs — not part of an audition
+        files.append({
+            "index": i,
+            # Drop the arc prefix (the album dir itself); keep any deeper
+            # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
+            "name": arcname.split("/", 1)[-1],
+            "playable": ext in _STREAM_TYPES,
+        })
+    return files
+
+
+@router.get("/ui/albums/{album_id}/stream", include_in_schema=False)
+def album_stream(
+    request: Request,
+    album_id: int,
+    index: int = Query(..., ge=0),
+    plan: Optional[str] = None,
+):
+    """One audio file of an owned album, served inline for the audition
+    player. `index` selects the member from the walk the tracks panel
+    stashed under `plan`; a cache miss re-walks the dir so tokenless or
+    expired requests still resolve. Non-streamable members 404 — this
+    endpoint is strictly the playable-audio surface, the download endpoints
+    serve everything else."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _peek_plan(request.app, plan, "album-listen", album_id)
+    if members is None:
+        members = _album_members(db, root, album)
+        if plan and members:
+            _stash_plan(request.app, "album-listen", album_id, members,
+                        token=plan)
+    if index >= len(members):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    arcname, path = members[index]
+    media_type = _STREAM_TYPES.get(Path(arcname).suffix.lower())
+    if media_type is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+
+    rng = _parse_range(request.headers.get("range"), size)
+    if rng == "unsatisfiable":
+        return Response(
+            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+            headers={"Content-Range": f"bytes */{size}"},
+        )
+    start, end = rng if rng else (0, size - 1)
+    length = end - start + 1
+
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    name = _file_download_name(arcname)
+    done = _start_download_log(
+        request, kind="album-stream", target_id=album_id,
+        title=f"{artist_name} — {album['title']}",
+        file_count=1, planned_bytes=length,
+        detail=f"file={name} range={start}-{end}/{size}",
+    )
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Disposition": _content_disposition(name, disposition="inline"),
+    }
+    if rng:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(
+        _counting_stream(_file_stream(path, length, offset=start), done),
+        status_code=(status.HTTP_206_PARTIAL_CONTENT if rng
+                     else status.HTTP_200_OK),
+        media_type=media_type,
+        headers=headers,
     )
 
 
@@ -2274,6 +2495,25 @@ def album_tracks(request: Request, album_id: int):
     # the owned filter) — don't let ID enumeration reveal their listings.
     if album is None or (not _is_member(request) and not album["owned"]):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    # An owned album with browser-decodable files gets the audition variant:
+    # its on-disk files as click-to-play rows plus the <audio> element (the
+    # player JS in base.html drives playback). The file walk is stashed as
+    # an 'album-listen' plan so per-track streams don't re-walk the dir.
+    root = _music_root(db)
+    if album["owned"] and root is not None:
+        members = _album_members(db, root, album)
+        files = _audition_files(members)
+        if any(f["playable"] for f in files):
+            token = _stash_plan(request.app, "album-listen", album_id, members)
+            return templates.TemplateResponse(
+                request,
+                "_album_tracks.html",
+                {
+                    "album_id": album_id,
+                    "files": files,
+                    "stream_base": f"/ui/albums/{album_id}/stream?plan={token}",
+                },
+            )
     return templates.TemplateResponse(
         request,
         "_album_tracks.html",

@@ -1,7 +1,9 @@
 {# Pre-rendered track panel for the expand-all state; defaulted empty so the
    single-row swap endpoints (own/wanted toggles) need no tracks context and
-   render the row collapsed. #}
+   render the row collapsed. Owned albums with streamable files get the
+   audition (playable) variant, mirroring the /tracks endpoint. #}
 {% set row_media = (tracks_by_album | default({})).get(album.id) %}
+{% set row_audition = (audition_by_album | default({})).get(album.id) %}
 <tbody id="album-group-{{ album.id }}" class="album-group">
 <tr id="album-{{ album.id }}">
   <td class="year">{{ album.year or '—' }}</td>
@@ -25,7 +27,7 @@
   <td><span class="badge">{{ album.release_type }}</span></td>
   <td class="actions">
     <button class="link tracks-toggle" type="button"
-            aria-expanded="{{ 'true' if row_media else 'false' }}"
+            aria-expanded="{{ 'true' if row_media or row_audition else 'false' }}"
             hx-get="/ui/albums/{{ album.id }}/tracks"
             hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
     {% if album.owned %}
@@ -77,10 +79,15 @@
   </td>
 </tr>
 <tr class="tracks-row"><td colspan="4" id="tracks-{{ album.id }}">
-  {#- Expand-all pre-fills the panel server-side; albums with no stored
-      tracks stay collapsed (nothing to show). The row's own toggle still
-      lazy-loads/clears it per album afterwards. -#}
-  {%- if row_media %}
+  {#- Expand-all pre-fills the panel server-side; albums with nothing to
+      show (no playable files, no stored tracks) stay collapsed. The row's
+      own toggle still lazy-loads/clears it per album afterwards. -#}
+  {%- if row_audition %}
+  {%- with files = row_audition.files, stream_base = row_audition.stream_base,
+          album_id = album.id %}
+  {%- include "_album_tracks.html" %}
+  {%- endwith %}
+  {%- elif row_media %}
   {%- with media = row_media, album_id = album.id %}
   {%- include "_album_tracks.html" %}
   {%- endwith %}
