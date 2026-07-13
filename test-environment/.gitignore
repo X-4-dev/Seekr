@@ -30,6 +30,12 @@ soularr/*
 !soularr/config.ini
 !soularr/.gitkeep
 
+# Remote-collection overlay (docker-compose.agent.yml): real music dropped here
+# is served by the collection-agent. Ignore contents (copyrighted audio), keep
+# the dir present via .gitkeep so the bind mount resolves.
+agent-music/*
+!agent-music/.gitkeep
+
 # Keep the empty shared dirs present on a fresh checkout so compose's bind
 # mount resolves.
 !media/slskd_downloads/.gitkeep
