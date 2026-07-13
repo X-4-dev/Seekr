@@ -3308,6 +3308,43 @@ class UserManagementTest(_RouteFixture):
         # Renaming someone else must not touch the admin's own session name.
         self.assertEqual(self._session()["name"], "Admin")
 
+    def test_set_username(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob"
+        )
+        r = self.client.post(
+            f"/ui/users/{uid}/username",
+            data={"csrf": csrf, "username": "bob@example.com"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(uid)["username"], "bob@example.com")
+
+    def test_set_username_rejects_invalid(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob"
+        )
+        r = self.client.post(
+            f"/ui/users/{uid}/username",
+            data={"csrf": csrf, "username": "bob smith"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.get_user(uid)["username"], "bob")
+
+    def test_set_username_rejects_duplicate(self):
+        csrf = self._login_admin()
+        uid = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "downloader", "Bob"
+        )
+        r = self.client.post(
+            f"/ui/users/{uid}/username",
+            data={"csrf": csrf, "username": "Admin"},  # case-insensitive clash
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.get_user(uid)["username"], "bob")
+
     def test_create_rejects_short_password(self):
         csrf = self._login_admin()
         r = self.client.post(

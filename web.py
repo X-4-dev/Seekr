@@ -3419,6 +3419,43 @@ def users_create(
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 
+@router.post("/ui/users/{user_id}/username", include_in_schema=False)
+def users_set_username(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    username: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    if db.get_user(user_id) is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    username = username.strip()
+    if not webauth.valid_username(username):
+        return _users_page(
+            request, error=webauth.USERNAME_RULE,
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    # The username never lives in the session (auth keys off user_id + the
+    # password fingerprint), so a rename — even of your own account — leaves
+    # every live session valid. The UNIQUE COLLATE NOCASE constraint is the
+    # arbiter of collisions, so no look-before-update race.
+    try:
+        db.update_user_username(user_id, username)
+    except sqlite3.IntegrityError:
+        return _users_page(
+            request,
+            error=f"User “{username}” already exists.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
 @router.post("/ui/users/{user_id}/password", include_in_schema=False)
 def users_set_password(
     request: Request,
