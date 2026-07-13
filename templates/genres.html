@@ -21,16 +21,45 @@
 </nav>
 
 {% if all_genres %}
+{# Client-side filter: every genre is already in the DOM, so we hide/show chips
+   as the user types rather than round-tripping to the server like the library
+   search does. #}
+<form class="filters" onsubmit="return false">
+  <input id="genre-filter" class="search" type="search"
+         placeholder="Filter genres by name…" autocomplete="off">
+</form>
+
 <div class="genre-grid">
   {% for g in all_genres %}
-  <a class="genre-chip" href="/ui?genres={{ g.id }}">
+  <a class="genre-chip" href="/ui?genres={{ g.id }}" data-name="{{ g.name|lower }}">
     {{ g.name }} <span class="genre-count">{{ g.artist_count }}</span>
   </a>
   {% endfor %}
 </div>
+<div class="empty" id="genre-empty" hidden>No genres match that filter.</div>
 <p class="muted genre-note">Genres come from your owned files — picking one shows
   the artists with owned music in that genre.</p>
 {% else %}
 <div class="empty">No genres yet — they appear once you own genre-tagged music.</div>
 {% endif %}
+
+<script>
+  (function () {
+    var input = document.getElementById("genre-filter");
+    var grid = document.querySelector(".genre-grid");
+    var empty = document.getElementById("genre-empty");
+    if (!input || !grid) return;
+    var chips = Array.prototype.slice.call(grid.querySelectorAll(".genre-chip"));
+    input.addEventListener("input", function () {
+      var q = input.value.trim().toLowerCase();
+      var shown = 0;
+      chips.forEach(function (chip) {
+        var match = !q || chip.getAttribute("data-name").indexOf(q) !== -1;
+        chip.hidden = !match;
+        if (match) shown++;
+      });
+      if (empty) empty.hidden = shown !== 0;
+    });
+  })();
+</script>
 {% endblock %}
