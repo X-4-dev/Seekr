@@ -2311,6 +2311,62 @@ class DownloadTest(_MusicRootFixture):
             self.client.get(f"/ui/albums/{unowned}/download/preview",
                             headers=_HEADERS).status_code, 404)
 
+    def test_track_preview_reports_single_file(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1,
+                               files=("01 track.mp3", "02 more.mp3"))
+        r = self.client.get(
+            f"/ui/albums/{album_id}/download/track/preview?index=0",
+            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Portishead — Dummy — 01 track.mp3", r.text)
+        self.assertIn("2 bytes", r.text)
+        # Single file: no file-count line, no ZIP/Files split — just one
+        # Download action pointing at the loose-file endpoint with the plan.
+        self.assertNotIn("files,", r.text)
+        self.assertNotIn("data-download-files", r.text)
+        self.assertIn(">Download</a>", r.text)
+        self.assertRegex(
+            r.text,
+            rf"/ui/albums/{album_id}/download/file\?plan=[\w-]+&amp;index=0")
+
+    def test_track_preview_confirm_serves_file_without_rewalk(self):
+        self._enable()
+        album_id = self._album("Dummy", 1994, 1)
+        prev = self.client.get(
+            f"/ui/albums/{album_id}/download/track/preview?index=0",
+            headers=_HEADERS)
+        token = re.search(r"plan=([\w-]+)", prev.text).group(1)
+        with patch.object(web, "_zip_members",
+                          side_effect=AssertionError("re-walked")):
+            r = self.client.get(
+                f"/ui/albums/{album_id}/download/file?plan={token}&index=0",
+                headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"\x00\x01")
+        self.assertTrue(
+            r.headers["content-disposition"].startswith("attachment"))
+
+    def test_track_preview_404s(self):
+        self._enable()
+        owned = self._album("Dummy", 1994, 1)
+        unowned = self._album("Third", 2008, 2, own=False)
+        for url in (
+            f"/ui/albums/{owned}/download/track/preview?index=9",    # bad idx
+            f"/ui/albums/{unowned}/download/track/preview?index=0",  # unowned
+            "/ui/albums/99999/download/track/preview?index=0",       # no row
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(
+                    self.client.get(url, headers=_HEADERS).status_code, 404)
+
+    def test_track_preview_404_when_downloads_disabled(self):
+        self.music.mkdir(exist_ok=True)  # root exists but setting unset
+        album_id = self._album("Dummy", 1994, 1)
+        self.assertEqual(self.client.get(
+            f"/ui/albums/{album_id}/download/track/preview?index=0",
+            headers=_HEADERS).status_code, 404)
+
     def test_artist_download_aggregates_and_skips_vanished(self):
         self._enable()
         self._album("Dummy", 1994, 1)
@@ -2589,6 +2645,15 @@ class AuditionTest(_MusicRootFixture):
         self.assertEqual(r.status_code, 200)
         self.assertNotIn("data-index", r.text)
         self.assertNotIn("<audio", r.text)
+
+    def test_tracks_panel_rows_offer_track_downloads(self):
+        self._enable()
+        album_id = self._listen_album()
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        # Every audio row — the two playable ones AND the unstreamable .wma —
+        # carries the per-track confirm-modal trigger.
+        self.assertEqual(
+            r.text.count(f"/ui/albums/{album_id}/download/track/preview"), 3)
 
     def test_expand_all_renders_playable_panels(self):
         # ?tracks=all pre-fills owned streamable albums with the audition
@@ -2925,7 +2990,9 @@ class RoleAccessTest(_RouteFixture):
         aid, albums = self._owned_and_missing_artist()
         self._login("dl", "dlpass1234")
         for path in (f"/ui/albums/{albums[0]['id']}/tracks",
-                     f"/ui/albums/{albums[0]['id']}/stream?index=0"):
+                     f"/ui/albums/{albums[0]['id']}/stream?index=0",
+                     f"/ui/albums/{albums[0]['id']}/download/track/preview"
+                     "?index=0"):
             with self.subTest(path=path):
                 r = self.client.get(path, follow_redirects=False)
                 self.assertNotIn(r.status_code, (303, 403))

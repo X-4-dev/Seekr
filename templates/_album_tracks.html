@@ -5,15 +5,23 @@
      audition variant that also detaches the <audio>, halting playback. #}
   {% if files %}
   {# Audition variant (owned album with streamable files): each on-disk
-     track is a play row wired to the player JS in base.html. #}
+     track is a play row wired to the player JS in base.html, plus a
+     per-track download that opens the usual size-confirmation modal.
+     Unplayable rows can't stream but download fine. #}
   <ol class="listen-list">
     {% for f in files %}
     {% if f.playable %}
     <li><button type="button" class="link listen-track"
-                data-index="{{ f.index }}">{{ f.name }}</button></li>
+                data-index="{{ f.index }}">{{ f.name }}</button>
+      <button type="button" class="link listen-dl"
+              hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
+              hx-target="#modal" hx-swap="innerHTML">download</button></li>
     {% else %}
     <li class="listen-unplayable muted">{{ f.name }}
-      <span class="badge">not streamable</span></li>
+      <span class="badge">not streamable</span>
+      <button type="button" class="link listen-dl"
+              hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
+              hx-target="#modal" hx-swap="innerHTML">download</button></li>
     {% endif %}
     {% endfor %}
   </ol>

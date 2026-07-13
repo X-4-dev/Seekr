@@ -1335,6 +1335,9 @@ button.listen-track.play-failed {
   text-decoration: line-through;
 }
 .listen-unplayable { font-size: 0.84rem; }
+/* Per-track download action: quieter than the track name so the play rows
+   stay the primary affordance. */
+.listen-list .listen-dl { margin-left: 0.6rem; font-size: 0.78rem; }
 .album-listen-panel audio {
   display: block;
   width: 100%;

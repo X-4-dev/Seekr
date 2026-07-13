@@ -1770,13 +1770,16 @@ def _download_confirm(
     *,
     title: str,
     download_url: str,
-    files_url: str,
+    files_url: Optional[str],
     album_count: int,
     members: list[tuple[str, Path]],
+    download_label: str = "ZIP",
 ) -> Response:
     """Render the size-confirmation modal fragment for a pending download.
     `download_url` starts the single ZIP; `files_url` is the per-file endpoint
-    (the modal's JS appends &index=N) for the unzipped loose-file option."""
+    (the modal's JS appends &index=N) for the unzipped loose-file option, or
+    None for single-file downloads where the ZIP/Files split makes no sense
+    (the sole action then reads `download_label` instead of 'ZIP')."""
     file_count, total_bytes = _download_summary(members)
     return templates.TemplateResponse(
         request,
@@ -1789,6 +1792,7 @@ def _download_confirm(
             album_count=album_count,
             file_count=file_count,
             size=_human_bytes(total_bytes),
+            download_label=download_label,
         ),
     )
 
@@ -1814,6 +1818,42 @@ def album_download_preview(request: Request, album_id: int):
         files_url=f"/ui/albums/{album_id}/download/file?plan={token}",
         album_count=1,
         members=members,
+    )
+
+
+@router.get("/ui/albums/{album_id}/download/track/preview",
+            include_in_schema=False)
+def album_track_download_preview(
+    request: Request,
+    album_id: int,
+    index: int = Query(..., ge=0),
+):
+    """Confirmation modal for one track of an owned album — the same flow as
+    the album/discography previews (walk once, report size, stash the plan)
+    scoped to a single member, whose confirmed download is the loose-file
+    endpoint (one file, so nothing to zip)."""
+    db = request.app.state.db
+    root = _music_root(db)
+    album = db.get_album(album_id)
+    if root is None or album is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    members = _album_members(db, root, album)
+    if index >= len(members):
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    token = _stash_plan(request.app, "album", album_id, members)
+    artist = db.get_artist(album["artist_id"])
+    artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
+    arcname, _path = members[index]
+    return _download_confirm(
+        request,
+        title=(f"{artist_name} — {album['title']} — "
+               f"{arcname.split('/', 1)[-1]}"),
+        download_url=(f"/ui/albums/{album_id}/download/file"
+                      f"?plan={token}&index={index}"),
+        files_url=None,
+        album_count=1,
+        members=[members[index]],
+        download_label="Download",
     )
 
 
