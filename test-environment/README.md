@@ -1,115 +1,397 @@
-# Seekr + Soularr + slskd — profiling test environment
+# Seekr + Soularr + slskd — profiling & build-test environment
 
-A single, self-contained stack running all three services fully integrated so
-the whole download triangle produces **real Soulseek transfer load** for
-performance profiling.
+This directory (`test-environment/` at the repo root) is a **single, self-contained
+Docker stack** that runs all three services of the download pipeline fully wired
+together, so the whole chain produces **real Soulseek transfer load**. Use it to:
+
+- **profile performance** — reproduce real CPU/memory/transfer behaviour under load, and
+- **test builds** — rebuild Seekr and/or Soularr from your local source and confirm a
+  change works end-to-end before it ships.
+
+It is the *only* dev/test stack in the repo. It deliberately mirrors production so you
+can trust what you measure; every unavoidable deviation from prod is listed in
+[Production-fidelity deltas](#production-fidelity-deltas) so the operator can diff it
+against the real prod server (a different host).
+
+> This stack downloads real, copyrighted music over the Soulseek network using a real
+> account. It is for local testing only. Nothing under `media/`, `slskd/` (except the
+> config), or `soularr/` runtime files is committed — see [What's tracked](#whats-tracked-vs-generated).
+
+---
+
+## 1. What the three services are
+
+If you've never seen this pipeline, here is the whole thing in one picture:
 
 ```
-  Seekr  --serves wanted list-->  Soularr  --searches/downloads-->  slskd
-    ^                                  |                              |
-    +----------- reads /api/stats -----+          logs into ---> Soulseek net
+  Seekr  --serves "wanted" list-->  Soularr  --searches/downloads-->  slskd
+    ^                                    |                              |
+    +------------ reads /api/stats ------+           logs in to --> Soulseek network
 ```
 
-- **Seekr** (built from repo root) — serves the wanted list, reads Soularr's
-  `/api/status` + `/api/stats`. UI at http://127.0.0.1:8000 (admin / `seekr-dev-admin`).
-- **Soularr** (built from `../soularr`) — daemon mode, API on :8265. Pulls the
-  wanted list from Seekr, drives slskd. Config: `soularr/config.ini`.
-- **slskd** (`slskd/slskd:latest`) — real test Soulseek account in
-  `slskd/slskd.yml`. Internal-only (no host port); reach via `docker exec slskd`.
+| Service | What it is | Role in this stack |
+|---------|-----------|--------------------|
+| **Seekr** | This repo. A self-hosted music-library manager with a Lidarr-compatible API. Holds a catalogue of ~1.27M albums, each flagged `owned` / `monitored` / `wanted`. | The **source of truth for what to download**. Serves the "wanted but missing" album list to Soularr, and reads Soularr's live stats back into its downloader panel. |
+| **Soularr** | A bridge daemon (built from `../soularr`). | The **orchestrator**. Pulls the wanted list from Seekr, turns each album into Soulseek searches, picks the best peer/file matches, drives the downloads through slskd, then tags/imports finished albums. |
+| **slskd** | The [Soulseek daemon](https://github.com/slskd/slskd) (`slskd/slskd:latest`). | The **transport**. Logs into the Soulseek P2P network with a real test account and does the actual searching and file transfers. |
 
-## First run
+**The integration contract** (all pre-wired in the config here):
 
-The Seekr DB lives on the named volume `seekr-profile-db` (Windows lock
-workaround), seeded once from the real `../data/seekr.db`. Two steps: seed the
-DB, then bring the stack up.
+- **Soularr → Seekr**: `GET`s the wanted list from `http://seekr:8000` with header
+  `X-API-Key: example-seekr-api-key` (must equal Seekr's `SEEKR_API_KEY`).
+- **Soularr → slskd**: drives searches/downloads at `http://slskd:5030` using slskd's API key.
+- **slskd → Soulseek**: logs in with the `soulseek.username/password` in `slskd/slskd.yml`.
+- **Seekr → Soularr**: reads `GET /api/status` and `/api/stats` from `http://soularr:8265`
+  (via `SOULARR_URL`) to render its downloader panel. Seekr degrades gracefully if
+  Soularr is down.
+
+"Wanted" is not a queue or a table — it's a boolean flag on album rows in Seekr's DB
+(`wanted=1 AND monitored=1 AND owned=0`). **Whatever is flagged wanted is exactly the
+load you profile.** Changing the load = changing which rows are flagged (see
+[§6 Controlling the load](#6-controlling-the-load)).
+
+---
+
+## 2. Prerequisites
+
+Everything runs on this Windows dev box; the notes below reflect that.
+
+1. **Docker Desktop** (Linux containers, Compose v2). Confirm with `docker compose version`.
+2. **A bash shell** for the `.sh` helper scripts — Git Bash / MSYS (ships with Git for
+   Windows). The scripts use `docker` under the hood, so Docker Desktop must be running.
+3. **The real Seekr database** at `../data/seekr.db` (i.e. `<repo>/data/seekr.db`). This
+   is the operator's ~1.3 GB, 1.27M-album library and is the seed for this env. It is
+   **not** in git — you must already have it on the box. Without it, `seed-db.sh` aborts.
+4. **Disk space** — the seeded DB volume is ~1.3 GB, container images a few GB, and
+   downloaded audio grows `media/` without bound while the stack runs.
+5. **Outbound internet** — slskd must reach the Soulseek network.
+
+You do **not** need a separate Seekr/Soularr image from any registry: this stack **builds
+both from your local source** (`Dockerfile` at the repo root for Seekr, `../soularr/Dockerfile`
+for Soularr) and pulls only `slskd/slskd:latest`. "Latest Seekr/Soularr" therefore means
+*your current working tree*, which is exactly what makes this usable for build-testing.
+
+---
+
+## 3. What's tracked vs generated
+
+Only the **scaffolding** is committed; all runtime state is git-ignored (it includes
+downloaded music and secrets-shaped config).
+
+Tracked (edit these):
+
+```
+test-environment/
+├── docker-compose.yml       # the stack definition (3 services, 1 network, 1 named volume)
+├── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+├── seed-db.sh               # one-time: copy the real DB into the named volume + mark ~300 wanted
+├── mark-wanted.sh           # curate the wanted list against the live container (repeatable)
+├── mark_wanted.py           # the marker that runs *inside* the seekr container (invoked by ↑)
+├── wanted-artists.txt       # the artist list mark-wanted.sh reads
+├── slskd/slskd.yml          # slskd config: real test Soulseek account + api key + slots
+├── soularr/config.ini       # Soularr config: pre-wired to seekr + slskd, prod-shaped tuning
+└── README.md                # this file
+```
+
+Generated at runtime (git-ignored; safe to delete when the stack is down):
+
+```
+├── media/{slskd_downloads,completed,to_review}/   # downloaded / imported / review-queue audio
+├── slskd/  (everything except slskd.yml)           # slskd's own db, logs, shares, state
+├── soularr/ (everything except config.ini)         # stats.db, caches, logs, beets config, lock
+└── build.log, *.log
+```
+
+Empty `.gitkeep` files keep the `media/*` and `slskd/` dirs present on a fresh checkout so
+the bind mounts resolve. The Seekr **database itself does not live in any of these dirs** —
+it lives on a named Docker volume (`seekr-profile-db`), for the reason in
+[delta #1](#production-fidelity-deltas).
+
+---
+
+## 4. First-time setup
+
+Two commands seed the DB and bring the stack up; a third curates a good profiling load.
+Run everything **from inside `test-environment/`** in a bash shell:
 
 ```bash
 cd test-environment
-./seed-db.sh                      # seeds seekr-profile-db (also marks ~300 wanted)
-docker compose up -d --build      # build seekr+soularr, pull slskd, start all
-./mark-wanted.sh                  # (recommended) curated popular wanted set
-docker compose restart soularr    # apply the curated list immediately
+
+# 1. Seed the DB. Copies ../data/seekr.db into the named volume `seekr-profile-db`
+#    and flags ~300 albums wanted. Idempotent — re-run to reset the volume from scratch.
+./seed-db.sh
+
+# 2. Build Seekr + Soularr from local source, pull slskd, start all three.
+docker compose up -d --build
+
+# 3. (Recommended) Replace the wanted list with a curated popular set that actually
+#    produces transfers, then apply it immediately.
+./mark-wanted.sh
+docker compose restart soularr
 ```
 
-`seed-db.sh` marks a generic first-300-rows wanted set as a baseline; those are
-mostly obscure albums that fail Soulseek searches (search load, little transfer
-load). For **transfer-path load**, run `mark-wanted.sh` (below) to replace it
-with a curated popular set. Re-running `seed-db.sh` re-seeds the volume from
-scratch.
+**Why step 3 matters:** `seed-db.sh` flags the *first ~300 unowned rows*, which are mostly
+obscure Discogs releases that fail Soulseek searches — that gives you *search* load but
+almost no *transfer* load. `mark-wanted.sh` instead flags studio albums by household-name
+artists that reliably download, which is what you want for transfer-path profiling. See
+[§6](#6-controlling-the-load).
 
-## Curating the wanted set (`mark-wanted.sh`)
+Then confirm it's actually working — see [§8 Verifying end-to-end](#8-verifying-end-to-end).
 
-Soularr only downloads what Seekr marks wanted, so the wanted list determines
-what load you profile. `mark-wanted.sh` replaces the wanted list with up to
-`PER_ARTIST` (default 15) distinct-title studio albums for each artist in
-`wanted-artists.txt`:
+### Access points once it's up
+
+| What | URL / command | Credentials |
+|------|---------------|-------------|
+| Seekr web UI | http://127.0.0.1:8000/ui | user `admin` / password `seekr-dev-admin` |
+| Seekr API docs | http://127.0.0.1:8000/docs | — (`SEEKR_ENABLE_DOCS=1`) |
+| Seekr API | `http://127.0.0.1:8000` | header `X-API-Key: example-seekr-api-key` |
+| Soularr API/UI | http://127.0.0.1:8265 | keyless (see [delta #6](#production-fidelity-deltas)) |
+| slskd | **not published** — `docker exec slskd ...` only | web login `slskd`/`slskd` |
+
+All host ports bind to `127.0.0.1` (loopback), matching prod. slskd is internal-only by
+design ([delta #2](#production-fidelity-deltas)).
+
+---
+
+## 5. Everyday use
 
 ```bash
-# Edit wanted-artists.txt (one artist per line) to taste, then:
-./mark-wanted.sh                  # ~300 albums for the default 20 artists
-PER_ARTIST=25 ./mark-wanted.sh    # deeper per artist
-docker compose restart soularr    # apply now (else picked up at next 900s refresh)
+docker compose up -d --build        # (re)build and (re)start; rebuilds changed source
+docker compose ps                   # service status + health
+docker compose logs -f soularr      # follow Soularr driving searches/downloads
+docker compose logs -f seekr        # follow Seekr
+docker compose restart soularr      # apply a new wanted list / config.ini change now
+docker compose down                 # stop & remove containers (KEEPS the DB volume + host dirs)
+docker compose down && docker compose up -d   # clean restart, same data
 ```
 
-Runs against the live `seekr` container (no downtime). The default 20 household-
-name artists reliably produce real Soulseek downloads. Caveat: this library is
-Discogs-sourced and most rows lack MusicBrainz IDs / artwork, so "studio album"
-can't be told apart from bootleg variants by metadata — prolific artists (Dylan,
-Miles Davis) pull in some bootlegs. Trim `wanted-artists.txt` or prune afterward
-for a cleaner set.
+`docker compose down` never touches the external `seekr-profile-db` volume or the host
+`media/`/`slskd/`/`soularr/` dirs, so your seeded library and downloads survive restarts.
+To wipe the DB and start over, re-run `./seed-db.sh`.
 
-## Everyday use
+---
+
+## 6. Controlling the load
+
+The wanted set = the workload. Two tools set it:
+
+### `mark-wanted.sh` — curated, repeatable, no downtime
+
+Replaces the entire wanted list with up to `PER_ARTIST` (default 15) distinct-title studio
+albums (`release_type='Album'`, `owned=0`) for each artist in `wanted-artists.txt`. It runs
+`mark_wanted.py` *inside the live `seekr` container*, so the stack stays up.
 
 ```bash
-docker compose up -d --build      # (re)build and start
-docker compose ps                 # status
-docker compose logs -f soularr    # watch Soularr drive downloads
-docker compose down               # stop (keeps the named volume + host dirs)
+# Edit wanted-artists.txt (one artist per line; #-comments and blanks ignored), then:
+./mark-wanted.sh                    # ~300 albums across the default 20 artists
+PER_ARTIST=25 ./mark-wanted.sh      # deeper catalogue per artist → more load
+docker compose restart soularr      # apply now (else Soularr picks it up at its next
+                                    #  wanted refresh, every 900s)
 ```
 
-## Profiling
+The default 20 artists (Pink Floyd, The Beatles, Radiohead, Daft Punk, …) are
+household names that reliably return real Soulseek results.
 
-Soularr stats are on (`enable_stats=True`, `stats.db` under `soularr/`). The
-container CPU-attribution ladder (docker stats → docker top → `/proc/<pid>/task`
-per-thread deltas → in-container `process_time` micro-benchmarks) works
-unchanged against these containers.
+**Caveat:** this library is Discogs-sourced and most rows lack MusicBrainz IDs/artwork, so a
+"studio album" can't be told apart from bootleg/live variants by metadata. Prolific artists
+(Dylan, Miles Davis) will pull in some bootlegs. Trim `wanted-artists.txt`, lower
+`PER_ARTIST`, or prune afterward for a cleaner set.
 
-## Production-fidelity delta list
+### `seed-db.sh` — baseline, run at seed time
 
-This env aims to mirror prod; diff the following against the real prod server
-(a different host). Items 1–3 are forced by this Windows test box.
+Marks `WANTED_TARGET` (default 300) unowned albums wanted while seeding. This is a *search*
+load, not a transfer load (see §4). Override with `WANTED_TARGET=500 ./seed-db.sh`. Re-running
+it recreates the volume from scratch — use it to reset, not to tweak a running stack.
 
-1. **DB on named volume** (`SEEKR_DB_PATH=/db/seekr.db`) instead of the `./data`
-   bind mount — concurrent SQLite opens wedge Docker Desktop's Windows
-   file-share locking. Prod (Linux) keeps the DB wherever it normally lives.
-2. **slskd not host-published** — WinNAT reserved ranges + an existing slskd on
-   this host. Prod publishes slskd's ports normally.
+---
+
+## 7. Profiling
+
+Soularr statistics are **on** (`enable_stats=True` in `config.ini`; `stats.db` lands under
+`soularr/`), and Soularr's WebUI stats page (http://127.0.0.1:8265) shows per-run / per-album
+/ per-file numbers.
+
+The container **CPU-attribution ladder** works unchanged against these containers:
+
+1. `docker stats` — coarse per-container CPU/mem.
+2. `docker top soularr` — processes in the container.
+3. `/proc/<pid>/task` per-thread jiffy deltas — per-thread attribution without ptrace
+   (works on these containers and on prod). See the `container-cpu-attribution` memory for
+   the ready-to-paste thread-sampler one-liner.
+4. In-container `process_time` micro-benchmarks for a suspected hot function.
+
+This is the clean stack to reproduce transfer-path CPU work such as the bulk-transfer
+polling and folder-cache issues documented in the project memories
+(`soularr-bulk-transfer-polling`, `soularr-idle-cpu-folder-cache`).
+
+**To dial load up/down for a profiling run:** grow/shrink the wanted set (§6), and/or tune
+Soularr's window in `soularr/config.ini` (`[Download Settings] max_admitted_albums` /
+`max_transferring_albums`, `[Search Settings] search_workers`). Most `config.ini` settings
+hot-reload — the daemon watches the file's mtime; a few are baked at startup and need
+`docker compose restart soularr` (they're listed in the `[Daemon]` comment block in the file).
+
+---
+
+## 8. Verifying end-to-end
+
+After first run, confirm the whole triangle is live before you trust any measurement:
+
+```bash
+# Seekr healthy and serving the wanted list:
+curl -s -H "X-API-Key: example-seekr-api-key" http://127.0.0.1:8000/health
+docker exec seekr sqlite3 /db/seekr.db \
+  "SELECT count(*) FROM albums WHERE wanted=1 AND monitored=1 AND owned=0;"
+
+# slskd logged into Soulseek (look for Connected / LoggedIn):
+docker exec slskd sh -c 'wget -qO- --header="X-API-Key: example-slskd-api-key-for-local-testing" http://localhost:5030/api/v0/application' 2>/dev/null | head
+docker compose logs slskd | grep -i -E "connected|logged in"
+
+# Soularr searching/downloading:
+docker compose logs -f soularr
+
+# Bytes actually landing on disk:
+ls -R media/slskd_downloads | head
+```
+
+A healthy first run reaches slskd `Connected`/`LoggedIn`, Soularr begins searching within a
+cycle, audio appears under `media/slskd_downloads/` (then moves to `media/completed/`), and
+Seekr's downloader panel shows non-zero stats.
+
+---
+
+## 9. Testing builds
+
+Because the stack builds Seekr and Soularr from your working tree, it's the fastest way to
+confirm a source change works in a real, integrated container — not just in unit tests.
+
+**Test a Seekr change:**
+
+```bash
+# ...edit Seekr source in the repo root...
+docker compose up -d --build seekr        # rebuild only seekr; other services untouched
+docker compose logs -f seekr              # watch it boot + run migrations over the seeded DB
+docker compose ps                         # wait for STATUS = healthy
+```
+
+Then exercise the change via the UI (http://127.0.0.1:8000/ui) or the API docs
+(http://127.0.0.1:8000/docs). The `verify` skill in this repo documents driving a Seekr
+instance for end-to-end checks and applies directly here.
+
+**Test a Soularr change:**
+
+```bash
+# ...edit ../soularr source...
+docker compose up -d --build soularr
+docker compose logs -f soularr
+```
+
+**Notes for build-testing:**
+
+- `--build` only rebuilds; Docker layer-caches unchanged steps, so iterating is quick.
+- A `Dockerfile` gotcha to remember: Seekr's Dockerfile copies server modules **by explicit
+  name**. A brand-new top-level `.py` must be added to the `COPY` line or the container
+  crashes on import (see the `dockerfile-explicit-copy-list` memory). Testing here catches
+  that immediately — the container won't reach `healthy`.
+- Seekr runs schema migrations on every boot against the seeded 1.3 GB DB; the healthcheck
+  `start_period` is a generous 40 s to allow for it. A migration bug shows up as a boot
+  failure in `docker compose logs seekr`.
+- To test against a **fresh** DB (e.g. verifying migrations from a clean state), re-run
+  `./seed-db.sh` then `docker compose up -d`.
+
+---
+
+## 10. Configuration reference
+
+### `.env` (Seekr) — local test values, do **not** reuse on any exposed host
+
+| Key | Value here | Meaning |
+|-----|-----------|---------|
+| `SEEKR_API_KEY` | `example-seekr-api-key` | Enforced on API calls; must match `[Seekr] api_key` in `soularr/config.ini`. |
+| `SEEKR_UI_PASSWORD` | `seekr-dev-admin` | Seeds the bootstrap `admin` web login. |
+| `SEEKR_INSECURE_COOKIES` | `1` | Drops the cookie `Secure` flag so sessions work over plain `http://localhost`. |
+| `SEEKR_ENABLE_DOCS` | `1` | Serves interactive API docs at `/docs`. |
+| `DISCOGS_TOKEN` | set | Set to exercise live Discogs sync/search; blank = browse the imported DB only. |
+| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | empty / `default` / `1` | **No proxy.** Prod uses a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+
+`SEEKR_DB_PATH=/db/seekr.db` and `SOULARR_URL=http://soularr:8265` are set in
+`docker-compose.yml`, not `.env`.
+
+### `soularr/config.ini` — pre-wired, prod-shaped
+
+Already points `[Seekr] host_url` at `http://seekr:8000`, `[Slskd] host_url` at
+`http://slskd:5030`, uses beets for tagging, and carries production-intent `[Search Settings]` /
+`[Download Settings]` / `[Daemon]` tuning. Every key is commented inline in the file. The
+transfer dirs (`download_dir`, `processed_dir`, `needs_review_dir`) all point at subdirs of the
+single `/media` mount — see [delta #8](#production-fidelity-deltas) for why that matters.
+
+### `slskd/slskd.yml` — real test Soulseek account
+
+Soulseek user `my_test_user1984`; an API key Soularr authenticates with; download slots 100 /
+upload slots 5. Reused as-is.
+
+---
+
+## 11. Troubleshooting
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| `seed-db.sh`: `../data/seekr.db not found` | The real DB isn't on the box. You need `<repo>/data/seekr.db` first ([§2](#2-prerequisites)). |
+| Seekr crash-loops with **"attempt to write a readonly database"** | The DB volume is owned by root. `seed-db.sh` runs as root and `chown`s the volume to `1000:1000` at the end — re-run it. Seekr runs as uid 1000. |
+| Seekr won't reach `healthy` on a new build | Check `docker compose logs seekr`. Common: a new top-level module missing from the Dockerfile `COPY` list, or a migration error ([§9](#9-testing-builds)). |
+| Lots of searches, ~no downloads | You're on the generic `seed-db.sh` wanted set (obscure albums). Run `./mark-wanted.sh` + restart soularr ([§6](#6-controlling-the-load)). |
+| slskd never shows `LoggedIn` | Check outbound internet and `docker compose logs slskd`. The test Soulseek account may be rate-limited if hammered. |
+| Soularr crash-loops right after a `down`/restart | It was `SIGKILL`ed mid-drain, leaving a stale lock. `stop_grace_period` is 60 s to avoid this; if it happens, `docker compose down` fully, then `up`. |
+| Bootlegs/live albums in the wanted set | Expected — Discogs library lacks metadata to filter them. Trim `wanted-artists.txt` or prune. |
+| Can't open slskd's web UI | Intentional — it's internal-only. Use `docker exec slskd ...`, or temporarily publish a *non-colliding* host port if you must watch transfers live. |
+
+---
+
+## Production-fidelity deltas
+
+This env aims to mirror the real prod server (a different Linux host); the operator diffs
+these manually. Items 1–3 are forced by this Windows test box.
+
+1. **DB on a named volume** (`SEEKR_DB_PATH=/db/seekr.db`, volume `seekr-profile-db`) instead
+   of a `./data` bind mount — concurrent SQLite opens (Soularr's wanted-list reads + Seekr's
+   sync worker) wedge Docker Desktop's Windows file-share locking on a bind mount. Prod
+   (Linux) keeps the DB wherever it normally lives. *(The `../data/seekr.db` that is bind-
+   mounted into the seekr container at `/data` is unused for the DB — `SEEKR_DB_PATH` overrides
+   it; that mount only shares the art/importer caches.)*
+2. **slskd not host-published** — WinNAT reserved port ranges + an existing slskd on this host
+   make host binds fail. Prod publishes slskd's ports normally.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
-   `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source;
-   verify the tag and any prod build args.
-4. **No proxy** — `.env` has `PROXY_URL=` empty (per operator, "no proxy for
-   now"). Prod runs a 6-IP proxy rotator (`RATE_LIMIT_PROFILE`, `PROXY_IP_COUNT`).
-   Enabling the proxy materially changes Seekr's outbound source throughput.
-5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD`
-   and the test Soulseek account; prod uses real secrets.
-6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so
-   Soularr's status/stats are open (what Seekr reads) and the mutating
-   run/pause/resume controls are disabled (403). Add a `[WebUI] api_key` +
-   matching `SOULARR_API_KEY` in the seekr service if you need to exercise
-   control from the Seekr UI. Confirm against prod.
-7. **Resource limits** — only Seekr's prod limits are visible in the repo
-   (`docker-compose.yaml`: mem 2g / pids 512 / cpus 2.0), replicated here.
-   slskd/soularr limits, `TZ`, and `SCRIPT_INTERVAL` are replicated from
-   repo prod-intent files — confirm against the real prod soularr/slskd compose.
-8. **Transfer dirs on a SINGLE parent mount** — soularr mounts `./media` once and
-   `config.ini` points `download_dir`/`processed_dir`/`needs_review_dir` at the
-   `media/{slskd_downloads,completed,to_review}` subdirs. This is deliberate: with
-   three *separate* bind mounts (as prod currently has), a completed-album move
-   between them is cross-mount, so `os.rename` fails `EXDEV` and `shutil.move`
-   falls back to a full recursive byte copy+delete — profiled as ~50% of soularr's
-   on-CPU time under download load (import threads), plus the same cost again in
-   the beets `move: yes` step. A single parent mount makes those moves intra-mount
-   renames (verified: 0 byte-copies). **Recommend prod adopt the same layout:**
-   replace the three soularr binds with one
-   `/mnt/data/soularr_downloads:/mnt/data/soularr_downloads` and point the config
-   paths (and beets `directory`) at the subdirs.
+   `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
+   any prod build args.
+4. **No proxy** — `.env` has `PROXY_URL=` empty (per operator, "no proxy for now"). Prod runs a
+   6-IP proxy rotator (`RATE_LIMIT_PROFILE`, `PROXY_IP_COUNT`). Enabling it materially changes
+   Seekr's outbound source throughput profile.
+5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
+   Soulseek account; prod uses real secrets.
+6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's
+   status/stats are open (what Seekr reads) and the mutating run/pause/resume controls are
+   disabled (403). Add a `[WebUI] api_key` + a matching `SOULARR_API_KEY` on the seekr service
+   if you need to exercise control from the Seekr UI. Confirm against prod.
+7. **Resource limits** — only Seekr's prod limits are visible in the repo (`docker-compose.yaml`:
+   mem 2g / pids 512 / cpus 2.0), replicated here. slskd/soularr limits, `TZ`, and
+   `SCRIPT_INTERVAL` are replicated from repo prod-intent files — confirm against the real prod
+   soularr/slskd compose.
+8. **Transfer dirs on a SINGLE parent mount** — soularr mounts `./media` once and `config.ini`
+   points `download_dir`/`processed_dir`/`needs_review_dir` at the
+   `media/{slskd_downloads,completed,to_review}` subdirs. This is deliberate: with three
+   *separate* bind mounts (as prod currently has), a completed-album move between them is
+   cross-mount, so `os.rename` fails `EXDEV` and `shutil.move` falls back to a full recursive
+   byte copy+delete — profiled as ~50% of soularr's on-CPU time under download load (import
+   threads), plus the same cost again in the beets `move: yes` step. A single parent mount makes
+   those moves intra-mount renames (verified: 0 byte-copies). **Recommend prod adopt the same
+   layout:** replace the three soularr binds with one
+   `/mnt/data/soularr_downloads:/mnt/data/soularr_downloads` and point the config paths (and
+   beets `directory`) at the subdirs.
+
+---
+
+## Related
+
+- Design spec: `docs/superpowers/specs/2026-07-10-profiling-test-environment-design.md`
+- Project memories: `profiling-test-environment`, `container-cpu-attribution`,
+  `soularr-bulk-transfer-polling`, `soularr-idle-cpu-folder-cache`,
+  `dockerfile-explicit-copy-list`, `local-dev-environment`.
