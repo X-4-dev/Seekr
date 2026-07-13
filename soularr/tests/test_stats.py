@@ -1,8 +1,26 @@
 """Tests for the optional SQLite statistics capture (soularr/stats.py)."""
 import os
 import sqlite3
+from datetime import datetime, timedelta
 
 import pytest
+
+TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _backdate(path, days, album_id=None):
+    """Push album rows' recorded_at (and, when album_id is None, every run's
+    finished_at) into the past so wall-clock window filters and day-based
+    retention treat them as old. Transfers hang off album_row_id and follow."""
+    old = (datetime.now() - timedelta(days=days)).strftime(TS_FORMAT)
+    conn = sqlite3.connect(path)
+    if album_id is None:
+        conn.execute("UPDATE albums SET recorded_at = ?", (old,))
+        conn.execute("UPDATE runs SET finished_at = ?", (old,))
+    else:
+        conn.execute("UPDATE albums SET recorded_at = ? WHERE album_id = ?", (old, album_id))
+    conn.commit()
+    conn.close()
 
 
 def _imported_album(album_id=10):
@@ -154,7 +172,8 @@ class TestReadApi:
         s.stats_close()
 
         totals = s.stats_totals(s.stats_db_path)
-        assert totals["runs"] == 1
+        # The lifetime "runs" count was retired with the run-centric UI.
+        assert "runs" not in totals
         assert totals["imported"] == 1
         assert totals["failed"] == 1
         assert totals["bytes_downloaded"] == 300
@@ -219,7 +238,6 @@ class TestReadApi:
         s.stats_close()
 
         totals = s.stats_totals(s.stats_db_path)
-        assert totals["runs"] == 3
         assert totals["failed"] == 1  # one distinct failed album, not 3 attempts
 
     def test_read_api_missing_db_returns_empty(self, s, tmp_path):
@@ -259,9 +277,10 @@ class TestReadApi:
 
         ov = s.stats_overview(s.stats_db_path)
         assert ov["exists"] is True
+        assert ov["window"] == "7d"  # default window echoed back
+        assert "runs" not in ov  # the per-run table was retired
         assert ov["totals"]["imported"] == 1
         assert ov["totals"]["failed"] == 1
-        assert len(ov["runs"]) == 1
         assert ov["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
         assert {p["username"] for p in ov["peers"]} == {"u1", "u2"}
         assert len(ov["imports"]) == 1
@@ -299,9 +318,15 @@ class TestReadApi:
 
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
-        assert ov == {"exists": False, "totals": {}, "runs": [],
+        assert ov == {"exists": False, "window": "7d", "totals": {},
                       "quality": [], "peers": [], "imports": [], "review": [],
                       "failures": []}
+
+    def test_overview_normalises_invalid_window_to_default(self, s, tmp_path):
+        # A bogus ?window= must not error or leak through — it falls back to the
+        # default, echoed both in the empty and populated payloads.
+        ov = s.stats_overview(str(tmp_path / "nope.db"), window="bogus")
+        assert ov["window"] == "7d"
 
     def test_needs_review_visibility(self, s):
         # The beets review queue must be visible everywhere: its own totals
@@ -466,3 +491,119 @@ class TestSafety:
         kept_run_ids = {r["id"] for r in runs}
         album_run_ids = {a["run_id"] for a in _query(s.stats_db_path, "SELECT run_id FROM albums")}
         assert album_run_ids <= kept_run_ids
+
+
+class TestWindowing:
+    def test_all_window_has_no_cutoff(self, s):
+        assert s.stats._window_cutoff("all") is None
+        assert s.stats._window_cutoff("24h") < datetime.now().strftime(TS_FORMAT)
+        # Unknown windows fall back to the default rather than erroring.
+        assert s.stats._window_cutoff("bogus") == s.stats._window_cutoff(s.DEFAULT_WINDOW)
+
+    def test_totals_scoped_to_window(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")   # stays recent
+        s.stats_record_grab(_imported_album(2), "imported")   # backdated below
+        s.stats_finish_run()
+        s.stats_close()
+        _backdate(s.stats_db_path, days=40, album_id=2)
+
+        cut7 = s.stats._window_cutoff("7d")
+        assert s.stats_totals(s.stats_db_path, cutoff=cut7)["imported"] == 1
+        assert s.stats_totals(s.stats_db_path, cutoff=cut7)["bytes_downloaded"] == 300
+        # No cutoff ("all") keeps both.
+        assert s.stats_totals(s.stats_db_path, cutoff=None)["imported"] == 2
+        assert s.stats_totals(s.stats_db_path, cutoff=None)["bytes_downloaded"] == 600
+
+    def test_distinct_failed_within_window(self, s):
+        # A failed album retried inside the window still counts once.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_wanted(_wanted(5), "search_failed")
+        s.stats_record_wanted(_wanted(5), "no_match")   # same album, retried
+        s.stats_finish_run()
+        s.stats_close()
+        assert s.stats_totals(s.stats_db_path, cutoff=s.stats._window_cutoff("24h"))["failed"] == 1
+
+    def test_overview_window_filters_quality_and_peers(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        _backdate(s.stats_db_path, days=40, album_id=2)
+
+        recent = s.stats_overview(s.stats_db_path, window="7d")
+        assert recent["window"] == "7d"
+        assert recent["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
+        # Peers come from the in-window album only (2 files: u1, u2).
+        assert sum(p["files"] for p in recent["peers"]) == 2
+
+        lifetime = s.stats_overview(s.stats_db_path, window="all")
+        assert lifetime["quality"][0]["albums"] == 2
+        assert sum(p["files"] for p in lifetime["peers"]) == 4
+
+    def test_empty_window_zeroes_totals(self, s):
+        # Everything older than the window → all counts read zero, no error.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        _backdate(s.stats_db_path, days=40)
+
+        totals = s.stats_totals(s.stats_db_path, cutoff=s.stats._window_cutoff("24h"))
+        assert totals["imported"] == 0
+        assert totals["bytes_downloaded"] == 0
+        assert totals["failed"] == 0
+
+
+class TestTimeRetention:
+    def test_prune_by_days_deletes_old_rows_at_finish(self, s):
+        s.stats_retention_days = 30
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        _backdate(s.stats_db_path, days=40)   # age out run 1 + its album
+
+        # A later finished run applies day-retention, cascading the old rows.
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(2), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+
+        assert {a["album_id"] for a in _query(s.stats_db_path, "SELECT album_id FROM albums")} == {2}
+        # Album 2 has two files; album 1's transfers were cascaded away.
+        assert _query(s.stats_db_path, "SELECT COUNT(*) AS n FROM transfers")[0]["n"] == 2
+        # The emptied, backdated run row is pruned; the recent run remains.
+        assert len(_query(s.stats_db_path, "SELECT id FROM runs")) == 1
+
+    def test_prune_method_bounds_open_session(self, s):
+        # Continuous mode: one long OPEN run. The maintenance-tick prune() must
+        # drop aged-out albums without waiting for finish_run, while preserving
+        # the open run row itself.
+        s.stats_retention_days = 30
+        rec = _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        _backdate(s.stats_db_path, days=40, album_id=1)   # run stays open
+        s.stats_record_grab(_imported_album(2), "imported")   # recent
+
+        s.stats_prune()
+
+        assert {a["album_id"] for a in _query(s.stats_db_path, "SELECT album_id FROM albums")} == {2}
+        assert rec._run_id is not None
+        runs = _query(s.stats_db_path, "SELECT finished_at FROM runs")
+        assert len(runs) == 1 and runs[0]["finished_at"] is None
+
+    def test_prune_noop_without_retention(self, s):
+        # No caps configured: prune() must not touch anything.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        _backdate(s.stats_db_path, days=999, album_id=1)
+        s.stats_prune()
+        assert _query(s.stats_db_path, "SELECT COUNT(*) AS n FROM albums")[0]["n"] == 1

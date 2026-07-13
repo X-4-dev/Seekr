@@ -347,8 +347,12 @@ def load_settings(cfg):
     # existing deployments gain no new file unless they opt in. The DB lives at
     # stats_db_path (var_dir/stats.db, set in setup_file_paths).
     soularr.enable_stats = cfg.getboolean("Statistics", "enable_stats", fallback=False)
-    # Keep only the most recent N runs (cascading their albums/transfers) to bound
-    # the DB's growth. 0 (default) keeps everything.
+    # Retention bounds the DB's growth. Time-based retention is primary: prune
+    # albums/transfers older than N days (by recorded_at) so the stats UI's
+    # longest wall-clock window is always backed by real data. 0 (default) keeps
+    # everything. stats_retention_runs is an optional secondary cap on the number
+    # of run rows kept; whichever prune removes more data wins.
+    soularr.stats_retention_days = cfg.getint("Statistics", "stats_retention_days", fallback=0)
     soularr.stats_retention_runs = cfg.getint("Statistics", "stats_retention_runs", fallback=0)
 
     # === Daemon (Phase 3) ===

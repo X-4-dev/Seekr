@@ -377,7 +377,10 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         # may not exist (statistics disabled, or no run has finished yet);
         # stats_overview tolerates that by reporting exists=False with empty sections.
         db_path = os.path.join(app.config["VAR_DIR"], STATS_DB_FILENAME)
-        payload = stats.stats_overview(db_path)
+        # Wall-clock window for the aggregate panels; stats_overview normalises an
+        # absent/invalid value back to the default, so no validation is needed here.
+        window = request.args.get("window", stats.DEFAULT_WINDOW)
+        payload = stats.stats_overview(db_path, window=window)
         # Live review queue: the actual needs_review_dir contents, re-scanned per
         # request. Unlike the stats-history "review" section, an album the
         # operator has manually imported (removed from the folder) drops off.

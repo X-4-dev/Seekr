@@ -3066,6 +3066,47 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Download log", r.text)
 
+    def test_downloader_stats_forwards_selected_window(self):
+        self._login("admin", "adminpass1")
+        seen = {}
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            seen["window"] = window
+            # A full exists=True payload so the window tabs + overview render
+            # (catches template errors in the new markup).
+            return {
+                "configured": True, "reachable": True, "ok": True, "exists": True,
+                "window": window,
+                "totals": {"imported": 3, "failed": 1, "needs_review": 0,
+                           "bytes_downloaded": 1234},
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+            }
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get("/ui/partials/downloader-stats?window=30d")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen["window"], "30d")
+        # The active tab is marked and the poll URL carries the window forward.
+        self.assertIn('aria-selected="true"', r.text)
+        self.assertIn("last 30 days", r.text)
+        self.assertIn("downloader-stats?window=30d", r.text)
+        # The retired run-centric UI is gone.
+        self.assertNotIn("Recent runs", r.text)
+
+    def test_downloader_stats_rejects_invalid_window(self):
+        self._login("admin", "adminpass1")
+        seen = {}
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            seen["window"] = window
+            return {"configured": False}
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            self.client.get("/ui/partials/downloader-stats?window=; DROP TABLE")
+        # A bogus window never reaches the downloader — it falls back to default.
+        self.assertEqual(seen["window"], "7d")
+
     def test_downloader_mutation_forbidden(self):
         aid, albums = self._owned_and_missing_artist()
         self._login("dl", "dlpass1234")

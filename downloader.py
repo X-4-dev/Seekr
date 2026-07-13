@@ -50,8 +50,9 @@ def _command_url(base_url: str, action: str) -> str:
     return base_url.rstrip("/") + "/api/" + action
 
 
-def _stats_url(base_url: str) -> str:
-    return base_url.rstrip("/") + "/api/stats"
+def _stats_url(base_url: str, window: Optional[str] = None) -> str:
+    url = base_url.rstrip("/") + "/api/stats"
+    return f"{url}?window={window}" if window else url
 
 
 def _stream_url(base_url: str, tail: Optional[int] = None) -> str:
@@ -233,11 +234,16 @@ def stats(
     base_url: Optional[str],
     api_key: Optional[str],
     *,
+    window: Optional[str] = None,
     http=requests,
 ) -> dict:
     """Fetch Soularr's ``GET /api/stats``. Returns a structured dict — never
     raises. The key is forwarded when present; without it the request is open
-    if Soularr has no key configured, or returns 401 if it does."""
+    if Soularr has no key configured, or returns 401 if it does.
+
+    ``window`` (24h/7d/30d/all) scopes the aggregate panels to a wall-clock
+    window; it is forwarded as a query param. Soularr normalises an
+    absent/invalid value to its default, so the caller need not validate."""
     if not base_url:
         return {
             "configured": False,
@@ -248,7 +254,7 @@ def stats(
     if api_key:
         headers["X-API-Key"] = api_key
     try:
-        resp = http.get(_stats_url(base_url), headers=headers, timeout=_STATS_TIMEOUT)
+        resp = http.get(_stats_url(base_url, window), headers=headers, timeout=_STATS_TIMEOUT)
     except requests.RequestException as exc:
         return {"configured": True, "reachable": False, "error": _describe(exc)}
     if resp.status_code == 401:

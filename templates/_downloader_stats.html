@@ -2,7 +2,10 @@
    60s auto-poll. Renders nothing when the downloader isn't configured (the
    status panel already covers that state), and a single error section when
    stats can't be fetched or auth is missing. #}
-<div id="downloader-stats" hx-get="/ui/partials/downloader-stats"
+{# The selected wall-clock window rides on the poll URL, so the 60s refresh keeps
+   whatever tab the operator picked without any client-side state. window is
+   validated server-side; default 7d. #}
+<div id="downloader-stats" hx-get="/ui/partials/downloader-stats?window={{ window }}"
      hx-trigger="every 60s" hx-swap="outerHTML">
 {% if not stats.configured %}
   {# Downloader not configured — status panel already says so, stay silent. #}
@@ -29,14 +32,30 @@
       in Soularr's config.</p>
   </section>
 {% else %}
+  {# ── Window selector ── every panel below reflects the active window. Tabs
+     re-request the whole partial (outerHTML swap) with the chosen window, which
+     the new markup then carries on its auto-poll URL. #}
+  {% set windows = [('24h', '24h'), ('7d', '7d'), ('30d', '30d'), ('all', 'Total')] %}
+  {% set window_labels = {'24h': 'last 24 hours', '7d': 'last 7 days',
+                          '30d': 'last 30 days', 'all': 'all time'} %}
+  <div class="stat-window-tabs" role="tablist" aria-label="Statistics time window">
+    {% for val, label in windows %}
+    <button type="button" role="tab"
+            class="stat-window-tab{{ ' on' if window == val }}"
+            aria-selected="{{ 'true' if window == val else 'false' }}"
+            hx-get="/ui/partials/downloader-stats?window={{ val }}"
+            hx-target="#downloader-stats" hx-swap="outerHTML">{{ label }}</button>
+    {% endfor %}
+  </div>
+
   {# ── Overview totals ── #}
   {% set t = stats.totals %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head">
       <h2>Overview</h2>
+      <span class="stat-window-caption muted">{{ window_labels[window] }}</span>
     </header>
     <ul class="results dl-stats dl-stats--overview">
-      <li class="result"><span class="rname">Runs</span><strong>{{ t.runs }}</strong></li>
       <li class="result"><span class="rname">Imported</span><strong>{{ t.imported }}</strong></li>
       <li class="result"><span class="rname">Failed albums</span><strong>{{ t.failed }}</strong></li>
       {# Beets review queue. Prefer the LIVE count (actual needs_review_dir
@@ -53,59 +72,11 @@
     </ul>
   </section>
 
-  {# ── Recent runs ── #}
-  {% if stats.runs %}
-  <section class="env-section" style="animation:none">
-    <header class="env-section__head"><h2>Recent runs</h2></header>
-    <div class="table-scroll">
-    <table class="albums">
-      <thead>
-        <tr>
-          <th>Started</th>
-          <th>Duration</th>
-          <th>Wanted</th>
-          <th>Searched</th>
-          <th>Imported</th>
-          <th>Review</th>
-          <th>Failed</th>
-          <th>Data</th>
-          <th>Status</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for r in stats.runs[:10] %}
-        {% set total_fail = (r.failed_search_count or 0) + (r.no_match_count or 0) + (r.failed_download_count or 0) %}
-        <tr>
-          <td class="muted">{{ r.started_at[:16]|replace("T", " ") }}</td>
-          <td class="muted">
-            {% if r.duration_seconds is not none %}
-              {{ "%dm %02ds"|format((r.duration_seconds // 60)|int, (r.duration_seconds % 60)|int) }}
-            {% else %}—{% endif %}
-          </td>
-          <td>{{ r.wanted_count if r.wanted_count is not none else '—' }}</td>
-          <td>{{ r.searched_count if r.searched_count is not none else '—' }}</td>
-          <td><strong>{{ r.imported_count if r.imported_count is not none else '—' }}</strong></td>
-          {# needs_review_count is Undefined on payloads from older Soularr — render 0. #}
-          <td>{{ r.needs_review_count or 0 }}</td>
-          <td>
-            {% if total_fail %}<span class="danger">{{ total_fail }}</span>
-            {% else %}0{% endif %}
-          </td>
-          <td>{{ human_bytes(r.bytes_downloaded) }}</td>
-          {# In-progress runs (finished_at IS NULL) have no exit_status yet — show
-             "running" rather than a bare "None". #}
-          <td class="{{ 'danger' if r.exit_status == 'fatal' else 'muted' if not r.exit_status else '' }}">
-            {{ r.exit_status if r.exit_status else 'running' if r.finished_at is none else '—' }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    </div>
-  </section>
-  {% endif %}
-
-  {# Recently imported + Recent failures live on the member-facing /ui/imports
-     page now (templates/_import_activity.html), not here. #}
+  {# The per-run "Recent runs" table was retired: in continuous mode a run spans
+     an entire daemon session, so run boundaries were an arbitrary time axis. The
+     window tabs above replace it; live daemon health lives in the status panel.
+     Recently imported + Recent failures live on the member-facing /ui/imports
+     page (templates/_import_activity.html), not here. #}
 
   {# ── Format breakdown + Top peers (side by side) ── #}
   {% if stats.quality or stats.peers %}

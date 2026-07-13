@@ -20,7 +20,7 @@
 {# Stats sections: load on page open, then auto-refresh every 60s. The
    partial carries the hx-trigger="every 60s" on the replacement div so the
    poll continues after the first swap. #}
-<div id="downloader-stats" hx-get="/ui/partials/downloader-stats"
+<div id="downloader-stats" hx-get="/ui/partials/downloader-stats?window=7d"
      hx-trigger="load" hx-swap="outerHTML"></div>
 
 {# Live log: SSE stream proxied from Soularr's /stream?tail=MAX_LINES endpoint.

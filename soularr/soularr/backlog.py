@@ -356,3 +356,11 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
             soularr.maybe_reload_config()
         except Exception:
             logger.exception("Config reload check failed; will retry next interval.")
+        # A continuous stream is one long stats run whose finish_run (where
+        # retention is applied) fires only at shutdown, so bound the stats DB
+        # here instead of letting it grow for the whole session. Independently
+        # guarded and a no-op when no retention cap is configured.
+        try:
+            soularr.stats_prune()
+        except Exception:
+            logger.exception("Stats prune failed; will retry next interval.")

@@ -100,6 +100,7 @@ _DEFAULT_GLOBALS = {
     "per_artist_search": None,
     "enable_stats": False,
     "stats_retention_runs": 0,
+    "stats_retention_days": 0,
     "stats_recorder": None,
     # Daemon (Phase 3) defaults.
     "daemon_poll_interval": 300,

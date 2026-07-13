@@ -423,6 +423,17 @@ class TestSignalDaemon:
 # --------------------------------------------------------------------------- #
 # /api/stats live review queue (review_dir)
 # --------------------------------------------------------------------------- #
+class TestStatsWindow:
+    def test_window_param_echoed(self, client):
+        assert client.get("/api/stats?window=30d").get_json()["window"] == "30d"
+
+    def test_absent_window_defaults(self, client):
+        assert client.get("/api/stats").get_json()["window"] == "7d"
+
+    def test_invalid_window_falls_back_to_default(self, client):
+        assert client.get("/api/stats?window=nope").get_json()["window"] == "7d"
+
+
 class TestStatsReviewDir:
     def test_unconfigured_when_no_config(self, client):
         payload = client.get("/api/stats").get_json()

@@ -175,6 +175,7 @@ title_blacklist = []
 enable_stats = None
 stats_db_path = None
 stats_retention_runs = None
+stats_retention_days = None
 # Set in cli.main once config is loaded: a stats.StatsRecorder, or None when
 # statistics are disabled or the stats DB couldn't be opened.
 stats_recorder = None

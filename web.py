@@ -2993,18 +2993,30 @@ def downloader_control(request: Request, action: str):
     return _downloader_status_response(request, flash=flash)
 
 
+# Wall-clock windows the downloader-stats page buckets by. Kept in sync with
+# soularr.stats.WINDOW_DELTAS; an invalid/absent ?window= falls back to the
+# default. "all" is labelled "Total" in the UI.
+_STATS_WINDOWS = ("24h", "7d", "30d", "all")
+_STATS_WINDOW_DEFAULT = "7d"
+
+
 @router.get("/ui/partials/downloader-stats", include_in_schema=False)
 def partial_downloader_stats(request: Request):
     """Fetch Soularr's /api/stats and render the stats sections partial.
-    Loaded on page open and polled every 60s by the stats container."""
+    Loaded on page open and polled every 60s by the stats container. The
+    selected wall-clock window arrives as ?window= (set by the tab bar and
+    echoed by the auto-poll URL), so no client-side state is needed."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
+    window = request.query_params.get("window", _STATS_WINDOW_DEFAULT)
+    if window not in _STATS_WINDOWS:
+        window = _STATS_WINDOW_DEFAULT
     base_url, api_key = _downloader_config(request)
-    result = downloader.stats(base_url, api_key)
+    result = downloader.stats(base_url, api_key, window=window)
     return templates.TemplateResponse(
         request,
         "_downloader_stats.html",
-        _ctx(request, stats=result, human_bytes=_human_bytes),
+        _ctx(request, stats=result, window=window, human_bytes=_human_bytes),
     )
 
 
