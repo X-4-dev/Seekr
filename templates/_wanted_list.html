@@ -12,8 +12,8 @@
     <label class="inline">
       <input type="checkbox" id="select-all-wanted"> Select all
     </label>
-    <button type="button" class="link" id="toggle-all-wanted" aria-expanded="true"
-            title="Show or hide every artist's wanted releases">Hide all</button>
+    <button type="button" class="link" id="toggle-all-wanted" aria-expanded="false"
+            title="Show or hide every artist's wanted releases">Show all</button>
     <button type="submit" class="danger">Remove selected</button>
     <a class="wanted-export" href="/ui/wanted.txt" download
        title="Download the wanted list as plain text">Export .txt</a>
@@ -22,7 +22,7 @@
      /ui/wanted/reorder and persisted as each artist's manual priority. #}
   <div id="wanted-groups">
   {% for artist_name, albums in groups %}
-  <section class="wanted-group" data-artist-id="{{ albums[0].artistId }}">
+  <section class="wanted-group collapsed" data-artist-id="{{ albums[0].artistId }}">
     <h2>
       <span class="wanted-group__drag" aria-label="Drag to reorder"
             title="Drag to reorder the queue">⠿</span>
@@ -32,7 +32,7 @@
       </label>
       {# Clicking the artist name collapses/expands its release list, the same
          way the per-album "tracks" button toggles its panel. #}
-      <button type="button" class="link wanted-group__toggle" aria-expanded="true"
+      <button type="button" class="link wanted-group__toggle" aria-expanded="false"
               title="Show or hide this artist's wanted releases">
         <span class="wanted-group__caret" aria-hidden="true"></span>
         <span class="wanted-group__artist">{{ artist_name }}</span>
