@@ -3006,6 +3006,140 @@ class DownloadPlanCacheTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class DisabledAccountTest(_RouteFixture):
+    """Disabling an account: login is refused with the generic message, a live
+    session is revoked on its next request, and the last enabled admin is
+    protected from being suspended. UI toggle + JSON API both covered."""
+
+    def setUp(self):
+        super().setUp()
+        # Session cookies are Secure; serve over https so they replay.
+        self.client.base_url = "https://testserver"
+        self.admin_id = self.db.create_user(
+            "admin", webauth.hash_password("adminpass1"), "admin", "Admin"
+        )
+        self.user_id = self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob"
+        )
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _login(self, username, password):
+        return self.client.post(
+            "/login",
+            data={"username": username, "password": password},
+            follow_redirects=False,
+        )
+
+    # --- login gate -------------------------------------------------------
+
+    def test_disabled_user_cannot_log_in(self):
+        self.db.set_user_disabled(self.user_id, True)
+        r = self._login("bob", "bobpass1234")
+        self.assertEqual(r.status_code, 401)
+        # Generic message — does not reveal the account is merely disabled.
+        self.assertIn("Incorrect username or password", r.text)
+        self.assertNotIn("disabled", r.text.lower())
+
+    def test_reenabled_user_can_log_in_again(self):
+        self.db.set_user_disabled(self.user_id, True)
+        self.assertEqual(self._login("bob", "bobpass1234").status_code, 401)
+        self.db.set_user_disabled(self.user_id, False)
+        self.assertEqual(self._login("bob", "bobpass1234").status_code, 303)
+
+    # --- live-session revocation -----------------------------------------
+
+    def test_live_session_revoked_on_next_request_after_disable(self):
+        self.assertEqual(self._login("bob", "bobpass1234").status_code, 303)
+        # Session is live before the disable.
+        self.assertEqual(self.client.get("/ui").status_code, 200)
+        self.db.set_user_disabled(self.user_id, True)
+        r = self.client.get("/ui", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/login", r.headers["location"])
+
+    # --- UI toggle --------------------------------------------------------
+
+    def test_ui_toggle_disables_and_enables(self):
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/users/{self.user_id}/disabled",
+                headers=_HEADERS, data={"disabled": "1"},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(self.user_id)["disabled"], 1)
+        with self._no_csrf():
+            self.client.post(
+                f"/ui/users/{self.user_id}/disabled",
+                headers=_HEADERS, data={"disabled": "0"},
+                follow_redirects=False,
+            )
+        self.assertEqual(self.db.get_user(self.user_id)["disabled"], 0)
+
+    def test_ui_cannot_disable_only_enabled_admin(self):
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/users/{self.admin_id}/disabled",
+                headers=_HEADERS, data={"disabled": "1"},
+            )
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.db.get_user(self.admin_id)["disabled"], 0)
+
+    def test_ui_can_disable_admin_when_another_enabled_admin_exists(self):
+        other = self.db.create_user(
+            "admin2", webauth.hash_password("adminpass2"), "admin", "Admin2"
+        )
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/users/{self.admin_id}/disabled",
+                headers=_HEADERS, data={"disabled": "1"},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(self.db.get_user(self.admin_id)["disabled"], 1)
+        self.assertEqual(self.db.get_user(other)["disabled"], 0)
+
+    # --- JSON API ---------------------------------------------------------
+
+    def test_api_disable_and_clean_user_exposes_state(self):
+        r = self.client.put(
+            f"/users/{self.user_id}/disabled",
+            headers=_HEADERS, json={"disabled": True},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["disabled"])
+        listed = {u["username"]: u for u in
+                  self.client.get("/users", headers=_HEADERS).json()}
+        self.assertTrue(listed["bob"]["disabled"])
+        self.assertFalse(listed["admin"]["disabled"])
+
+    def test_api_cannot_disable_only_enabled_admin(self):
+        r = self.client.put(
+            f"/users/{self.admin_id}/disabled",
+            headers=_HEADERS, json={"disabled": True},
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.db.get_user(self.admin_id)["disabled"], 0)
+
+    def test_api_delete_guard_uses_enabled_admin_count(self):
+        # One enabled + one disabled admin: deleting the enabled one would
+        # strand the instance with zero usable admins, so it must be refused.
+        other = self.db.create_user(
+            "admin2", webauth.hash_password("adminpass2"), "admin", "Admin2"
+        )
+        self.db.set_user_disabled(other, True)
+        r = self.client.delete(f"/users/{self.admin_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 409)
+        self.assertIsNotNone(self.db.get_user(self.admin_id))
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class RoleAccessTest(_RouteFixture):
     """End-to-end role gating: a downloader session reaches only the Library
     and artist/download surface; admin pages bounce and mutations 403. Uses a
@@ -3062,6 +3196,47 @@ class RoleAccessTest(_RouteFixture):
         r = self.client.get("/ui/download-log")
         self.assertEqual(r.status_code, 200)
         self.assertIn("Download log", r.text)
+
+    def test_downloader_stats_forwards_selected_window(self):
+        self._login("admin", "adminpass1")
+        seen = {}
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            seen["window"] = window
+            # A full exists=True payload so the window tabs + overview render
+            # (catches template errors in the new markup).
+            return {
+                "configured": True, "reachable": True, "ok": True, "exists": True,
+                "window": window,
+                "totals": {"imported": 3, "failed": 1, "needs_review": 0,
+                           "bytes_downloaded": 1234},
+                "quality": [], "peers": [], "imports": [], "review": [],
+                "failures": [],
+            }
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get("/ui/partials/downloader-stats?window=30d")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen["window"], "30d")
+        # The active tab is marked and the poll URL carries the window forward.
+        self.assertIn('aria-selected="true"', r.text)
+        self.assertIn("last 30 days", r.text)
+        self.assertIn("downloader-stats?window=30d", r.text)
+        # The retired run-centric UI is gone.
+        self.assertNotIn("Recent runs", r.text)
+
+    def test_downloader_stats_rejects_invalid_window(self):
+        self._login("admin", "adminpass1")
+        seen = {}
+
+        def _fake_stats(base_url, api_key, *, window=None, **kw):
+            seen["window"] = window
+            return {"configured": False}
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            self.client.get("/ui/partials/downloader-stats?window=; DROP TABLE")
+        # A bogus window never reaches the downloader — it falls back to default.
+        self.assertEqual(seen["window"], "7d")
 
     def test_downloader_mutation_forbidden(self):
         aid, albums = self._owned_and_missing_artist()

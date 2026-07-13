@@ -721,7 +721,7 @@ class UsersApiTest(_MainFixture):
         self.assertEqual(cm.exception.status_code, 400)
 
     def test_create_bad_username_400(self):
-        for bad in ("o'brien", "bob smith", "<script>", "A" * 33):
+        for bad in ("o'brien", "bob smith", "<script>", "A" * 65):
             with self.subTest(username=bad):
                 with self.assertRaises(HTTPException) as cm:
                     self._create(username=bad)

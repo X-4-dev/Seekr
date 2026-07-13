@@ -631,7 +631,24 @@ def _m015_album_aliases(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Migration 016: per-album file manifest (the remote-collection listing source)
+# Migration 016: disable/enable accounts without deleting them
+#
+# `disabled` flags an account as suspended: it can't log in, and any live
+# session is revoked on its next request (the auth middleware re-reads the row
+# and treats a disabled user like a revoked one). Non-destructive — the row,
+# role, name, password hash, and download-log references are untouched, so
+# re-enabling restores access. DEFAULT 0 leaves every existing account active.
+# ---------------------------------------------------------------------------
+
+
+def _m016_users_disabled(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration 017: per-album file manifest (the remote-collection listing source)
 #
 # The download/audition serving layer needs, per owned album, the list of files
 # that make up its directory (audio plus cover art, cues, logs — everything the
@@ -652,7 +669,7 @@ def _m015_album_aliases(conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _m016_album_files(conn: sqlite3.Connection) -> None:
+def _m017_album_files(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS album_files (
@@ -686,7 +703,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("013_download_log", _m013_download_log, False),
     ("014_artist_priority", _m014_artist_priority, False),
     ("015_album_aliases", _m015_album_aliases, False),
-    ("016_album_files", _m016_album_files, False),
+    ("016_users_disabled", _m016_users_disabled, False),
+    ("017_album_files", _m017_album_files, False),
 ]
 
 

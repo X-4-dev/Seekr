@@ -333,7 +333,10 @@ datefmt = %Y-%m-%dT%H:%M:%S%z
 # SQLite capture of per-run/per-album/per-transfer stats served to Seekr
 # via /api/stats. Off by default. stats.db is written to var_dir.
 enable_stats = false
-# Keep only the most recent N runs (0 = keep everything).
+# Primary retention: delete albums/transfers older than N days so the stats
+# page's wall-clock windows stay backed by data (0 = keep everything).
+stats_retention_days = 0
+# Optional secondary cap: keep only the most recent N run rows (0 = no cap).
 stats_retention_runs = 0
 
 [Daemon]

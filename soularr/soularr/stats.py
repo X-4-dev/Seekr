@@ -23,7 +23,7 @@ import os
 import sqlite3
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import soularr
 
@@ -31,6 +31,32 @@ logger = logging.getLogger("soularr")
 
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SCHEMA_VERSION = 2
+
+# Wall-clock windows the /api/stats read API buckets by (rolling back from now).
+# "all" means no cutoff (lifetime). Unknown windows fall back to DEFAULT_WINDOW.
+DEFAULT_WINDOW = "7d"
+WINDOW_DELTAS = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "all": None,
+}
+
+
+def _window_cutoff(window):
+    """TS_FORMAT cutoff string for a window, or None for 'all' (no filter).
+
+    recorded_at is stored as a zero-padded local-time string, so a lexicographic
+    recorded_at >= cutoff comparison is a correct chronological one. Unknown
+    windows fall back to DEFAULT_WINDOW rather than erroring — the read path must
+    never fail a stats fetch over a bad query param.
+    """
+    if window not in WINDOW_DELTAS:
+        window = DEFAULT_WINDOW
+    delta = WINDOW_DELTAS[window]
+    if delta is None:
+        return None
+    return (datetime.now() - delta).strftime(TS_FORMAT)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -197,7 +223,7 @@ class StatsRecorder:
                 self._conn.rollback()
                 raise
 
-    def finish_run(self, exit_status="ok", retention_runs=0):
+    def finish_run(self, exit_status="ok", retention_runs=0, retention_days=0):
         with self._lock:
             if self._run_id is None:
                 return
@@ -238,10 +264,43 @@ class StatsRecorder:
                 f"UPDATE runs SET {cols} WHERE id = ?",
                 (*fields.values(), run_id),
             )
+            if retention_days and retention_days > 0:
+                self._prune_by_days(retention_days)
             if retention_runs and retention_runs > 0:
                 self._prune(retention_runs)
             self._conn.commit()
             self._run_id = None
+
+    def prune(self, retention_runs=0, retention_days=0):
+        """Apply the configured retention caps outside a run boundary — called on
+        the daemon's periodic maintenance tick so a long continuous session (one
+        run spanning weeks) stays bounded without waiting for the next restart.
+        A no-op when neither cap is set."""
+        with self._lock:
+            if retention_days and retention_days > 0:
+                self._prune_by_days(retention_days)
+            if retention_runs and retention_runs > 0:
+                self._prune(retention_runs)
+            self._conn.commit()
+
+    def _prune_by_days(self, retention_days):
+        """Delete albums/transfers older than retention_days (by recorded_at),
+        plus any finished run row past the cutoff that has no albums left. The
+        open run (finished_at IS NULL) and its rows are always kept."""
+        cutoff = (datetime.now() - timedelta(days=retention_days)).strftime(TS_FORMAT)
+        self._conn.execute(
+            "DELETE FROM transfers WHERE album_row_id IN "
+            "(SELECT id FROM albums WHERE recorded_at < ?)",
+            (cutoff,),
+        )
+        self._conn.execute("DELETE FROM albums WHERE recorded_at < ?", (cutoff,))
+        # Drop now-empty finished runs so discrete mode's per-cycle run rows don't
+        # accumulate unboundedly; keep the currently-open run regardless.
+        self._conn.execute(
+            "DELETE FROM runs WHERE finished_at IS NOT NULL AND finished_at < ? "
+            "AND id NOT IN (SELECT DISTINCT run_id FROM albums WHERE run_id IS NOT NULL)",
+            (cutoff,),
+        )
 
     def _prune(self, retention_runs):
         """Keep only the newest retention_runs runs, cascading albums/transfers."""
@@ -322,9 +381,30 @@ def stats_finish_run(exit_status="ok"):
     if rec is None:
         return
     try:
-        rec.finish_run(exit_status=exit_status, retention_runs=soularr.stats_retention_runs or 0)
+        rec.finish_run(
+            exit_status=exit_status,
+            retention_runs=soularr.stats_retention_runs or 0,
+            retention_days=soularr.stats_retention_days or 0,
+        )
     except Exception:
         logger.debug("stats: finish_run failed", exc_info=True)
+
+
+def stats_prune():
+    """Apply retention caps mid-session (daemon maintenance tick). No-op when
+    stats are disabled or neither retention cap is configured."""
+    rec = soularr.stats_recorder
+    if rec is None:
+        return
+    if not (soularr.stats_retention_days or soularr.stats_retention_runs):
+        return
+    try:
+        rec.prune(
+            retention_runs=soularr.stats_retention_runs or 0,
+            retention_days=soularr.stats_retention_days or 0,
+        )
+    except Exception:
+        logger.debug("stats: prune failed", exc_info=True)
 
 
 def stats_close():
@@ -468,47 +548,57 @@ def stats_recent_runs(db, limit=50):
     )
 
 
-def stats_totals(db):
+def stats_totals(db, cutoff=None):
     # "imported" and "bytes_downloaded" are read directly from the albums table
     # (like "failed") so the current in-progress run is reflected before
     # finish_run commits the summary columns to the runs table.
     # "failed" must be a distinct-album count — a failed album returns to the
-    # wanted list and is retried every run, so counting from runs.failed_*_count
-    # would re-count the same album each cycle and balloon the lifetime figure.
-    # Imported albums leave the wanted list after the first success and can't
-    # recur, so a simple COUNT(*) on albums is safe and accurate.
+    # wanted list and is retried every run/cycle, so counting rows would re-count
+    # the same album and balloon the figure; DISTINCT keeps it honest within the
+    # window too. Imported / needs_review albums leave the wanted list after the
+    # first success and can't recur, so a plain COUNT(*) is safe and accurate.
+    # cutoff (a recorded_at floor, or None) scopes every count to the selected
+    # wall-clock window; the (:cutoff IS NULL OR ...) form makes it a no-op for
+    # the lifetime ("all") window.
     rows = _read_rows(
         db,
         "SELECT "
-        "(SELECT COUNT(*) FROM runs) AS runs, "
-        "(SELECT COUNT(*) FROM albums WHERE outcome = 'imported') AS imported, "
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'imported' "
+        "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS imported, "
         "(SELECT COUNT(DISTINCT album_id) FROM albums "
         " WHERE outcome IN ('search_failed', 'no_match', 'download_failed') "
-        " AND album_id IS NOT NULL) AS failed, "
-        # needs_review albums leave the wanted list on parking (like imported),
-        # so they can't recur across runs and a plain COUNT(*) is accurate. Not
-        # counted as "failed": the download succeeded, only the autotag is pending.
-        "(SELECT COUNT(*) FROM albums WHERE outcome = 'needs_review') AS needs_review, "
-        "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported') AS bytes_downloaded",
+        " AND album_id IS NOT NULL "
+        " AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS failed, "
+        # needs_review: download succeeded, only the autotag is pending — not
+        # counted as "failed".
+        "(SELECT COUNT(*) FROM albums WHERE outcome = 'needs_review' "
+        "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS needs_review, "
+        "(SELECT COALESCE(SUM(bytes), 0) FROM albums WHERE outcome = 'imported' "
+        "   AND (:cutoff IS NULL OR recorded_at >= :cutoff)) AS bytes_downloaded",
+        {"cutoff": cutoff},
     )
     return rows[0] if rows else {}
 
 
-def stats_quality_breakdown(db):
+def stats_quality_breakdown(db, cutoff=None):
     return _read_rows(
         db,
         "SELECT filetype, COUNT(*) AS albums, COALESCE(SUM(bytes), 0) AS bytes "
         "FROM albums WHERE outcome = 'imported' AND filetype != '' "
+        "AND (:cutoff IS NULL OR recorded_at >= :cutoff) "
         "GROUP BY filetype ORDER BY albums DESC",
+        {"cutoff": cutoff},
     )
 
 
-def stats_top_peers(db, limit=20):
+def stats_top_peers(db, limit=20, cutoff=None):
     # Join to albums and keep only imported-album transfers: a failed or deferred
     # album also writes transfer rows (with partial/zero bytes), and a deferred
     # album re-imported on a later run would otherwise have both runs' rows summed
     # here. Restricting to outcome='imported' keeps this consistent with
     # stats_totals/stats_quality_breakdown and counts each delivered file once.
+    # Transfers carry no timestamp of their own, so the window filter applies to
+    # the parent album's recorded_at via the join.
     return _read_rows(
         db,
         "SELECT t.username AS username, COUNT(*) AS files, "
@@ -516,8 +606,9 @@ def stats_top_peers(db, limit=20):
         "CAST(AVG(NULLIF(t.average_speed, 0)) AS INTEGER) AS avg_speed "
         "FROM transfers t JOIN albums a ON a.id = t.album_row_id "
         "WHERE t.username IS NOT NULL AND a.outcome = 'imported' "
-        "GROUP BY t.username ORDER BY bytes DESC LIMIT ?",
-        (limit,),
+        "AND (:cutoff IS NULL OR a.recorded_at >= :cutoff) "
+        "GROUP BY t.username ORDER BY bytes DESC LIMIT :limit",
+        {"cutoff": cutoff, "limit": limit},
     )
 
 
@@ -553,14 +644,22 @@ def stats_recent_failures(db, limit=50):
     )
 
 
-def stats_overview(path, runs_limit=25, peers_limit=15, imports_limit=25, failures_limit=25):
+def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
+                   imports_limit=25, failures_limit=25):
     """
     Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
     shape the /api/stats endpoint serves, including "exists". Tolerates a
     missing/unopenable DB by reporting exists=False with empty sections.
+
+    window (24h/7d/30d/all) scopes the aggregate panels — totals, quality
+    breakdown, top peers — to a rolling wall-clock window; "window" is echoed
+    back so the UI can reflect the resolved (normalised) value. The recent
+    imports/review/failures lists stay "recent N" (they feed the member-facing
+    /ui/imports page and are inherently time-ordered), not windowed.
     """
-    empty = {"exists": False, "totals": {}, "runs": [],
+    window = window if window in WINDOW_DELTAS else DEFAULT_WINDOW
+    empty = {"exists": False, "window": window, "totals": {},
              "quality": [], "peers": [], "imports": [], "review": [], "failures": []}
     if not path or not os.path.exists(path):
         return empty
@@ -570,13 +669,14 @@ def stats_overview(path, runs_limit=25, peers_limit=15, imports_limit=25, failur
     except sqlite3.Error as ex:
         logger.warning(f"stats: could not open DB for read: {ex}")
         return empty
+    cutoff = _window_cutoff(window)
     try:
         return {
             "exists": True,
-            "totals": stats_totals(conn),
-            "runs": stats_recent_runs(conn, limit=runs_limit),
-            "quality": stats_quality_breakdown(conn),
-            "peers": stats_top_peers(conn, limit=peers_limit),
+            "window": window,
+            "totals": stats_totals(conn, cutoff=cutoff),
+            "quality": stats_quality_breakdown(conn, cutoff=cutoff),
+            "peers": stats_top_peers(conn, limit=peers_limit, cutoff=cutoff),
             "imports": stats_recent_imports(conn, limit=imports_limit),
             "review": stats_recent_review(conn, limit=imports_limit),
             "failures": stats_recent_failures(conn, limit=failures_limit),

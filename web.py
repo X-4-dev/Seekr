@@ -481,7 +481,13 @@ def login_submit(
     # Verify even when the user is missing, against a throwaway hash, so the
     # response time doesn't reveal whether a username exists.
     stored = user["password_hash"] if user else _DUMMY_HASH
-    if not webauth.verify_password(password, stored) or user is None:
+    password_ok = webauth.verify_password(password, stored)
+    # A disabled account is rejected exactly like a wrong password — same
+    # generic message, same throttle record — so the response doesn't reveal
+    # to an outside caller (even one holding the right password) that the
+    # account exists but is suspended. The password is verified first either
+    # way, so timing can't separate the two cases.
+    if not password_ok or user is None or user["disabled"]:
         _login_throttle.record_failure(username)
         return templates.TemplateResponse(
             request,
@@ -2909,18 +2915,30 @@ def downloader_control(request: Request, action: str):
     return _downloader_status_response(request, flash=flash)
 
 
+# Wall-clock windows the downloader-stats page buckets by. Kept in sync with
+# soularr.stats.WINDOW_DELTAS; an invalid/absent ?window= falls back to the
+# default. "all" is labelled "Total" in the UI.
+_STATS_WINDOWS = ("24h", "7d", "30d", "all")
+_STATS_WINDOW_DEFAULT = "7d"
+
+
 @router.get("/ui/partials/downloader-stats", include_in_schema=False)
 def partial_downloader_stats(request: Request):
     """Fetch Soularr's /api/stats and render the stats sections partial.
-    Loaded on page open and polled every 60s by the stats container."""
+    Loaded on page open and polled every 60s by the stats container. The
+    selected wall-clock window arrives as ?window= (set by the tab bar and
+    echoed by the auto-poll URL), so no client-side state is needed."""
     if not _is_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
+    window = request.query_params.get("window", _STATS_WINDOW_DEFAULT)
+    if window not in _STATS_WINDOWS:
+        window = _STATS_WINDOW_DEFAULT
     base_url, api_key = _downloader_config(request)
-    result = downloader.stats(base_url, api_key)
+    result = downloader.stats(base_url, api_key, window=window)
     return templates.TemplateResponse(
         request,
         "_downloader_stats.html",
-        _ctx(request, stats=result, human_bytes=_human_bytes),
+        _ctx(request, stats=result, window=window, human_bytes=_human_bytes),
     )
 
 
@@ -3432,8 +3450,13 @@ def users_set_role(
             request, error="Pick a valid role.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    # Never demote the last admin — it would lock everyone out of admin.
-    if user["role"] == ROLE_ADMIN and role != ROLE_ADMIN and db.count_admins() <= 1:
+    # Never demote the last admin who can still sign in — it would lock everyone
+    # out of admin. Enabled count so a disabled admin can't mask the last one.
+    if (
+        user["role"] == ROLE_ADMIN
+        and role != ROLE_ADMIN
+        and db.count_enabled_admins() <= 1
+    ):
         return _users_page(
             request,
             error="Can't change the role of the only admin.",
@@ -3489,13 +3512,48 @@ def users_delete(request: Request, user_id: int, csrf: str = Form("")):
             error="You can't delete the account you're signed in as.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
-    if user["role"] == ROLE_ADMIN and db.count_admins() <= 1:
+    if user["role"] == ROLE_ADMIN and db.count_enabled_admins() <= 1:
         return _users_page(
             request,
             error="Can't delete the only admin.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
     db.delete_user(user_id)
+    return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
+
+
+@router.post("/ui/users/{user_id}/disabled", include_in_schema=False)
+def users_set_disabled(
+    request: Request,
+    user_id: int,
+    csrf: str = Form(""),
+    disabled: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    user = db.get_user(user_id)
+    if user is None:
+        return _users_page(
+            request, error="No such user.", status_code=status.HTTP_404_NOT_FOUND
+        )
+    want_disabled = disabled == "1"
+    # Never suspend the last admin who can still sign in — it would leave no one
+    # able to administer the instance. Counts *enabled* admins so an already-
+    # disabled admin doesn't mask the last usable one.
+    if (
+        want_disabled
+        and user["role"] == ROLE_ADMIN
+        and db.count_enabled_admins() <= 1
+    ):
+        return _users_page(
+            request,
+            error="Can't disable the only admin.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    db.set_user_disabled(user_id, want_disabled)
     return RedirectResponse("/ui/users", status_code=_SEE_OTHER)
 
 

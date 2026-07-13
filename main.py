@@ -455,6 +455,10 @@ class UserNameRequest(BaseModel):
     name: str
 
 
+class UserDisabledRequest(BaseModel):
+    disabled: bool
+
+
 _PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")
 
 
@@ -592,11 +596,12 @@ async def _auth_middleware(request, call_next):
     # decides what it may still do. Re-reading the row on every request (a
     # SQLite point lookup) makes deleting a user, changing their role, or
     # resetting their password take effect on their next request instead of
-    # at cookie expiry (~14 days). Revoked outright: a missing row, a stale
-    # password fingerprint (webauth.hash_fingerprint, written at login), and
-    # legacy sessions from before accounts existed (authed but no user_id) —
-    # there is no row to validate those against, so they must not keep their
-    # old full access. Public paths skip the lookup; they need no auth anyway.
+    # at cookie expiry (~14 days). Revoked outright: a missing row, a disabled
+    # account, a stale password fingerprint (webauth.hash_fingerprint, written
+    # at login), and legacy sessions from before accounts existed (authed but
+    # no user_id) — there is no valid row to keep those alive, so they must not
+    # keep their old full access. Public paths skip the lookup; they need no
+    # auth anyway.
     if request.session.get("authed") and not is_public(path):
         user_id = request.session.get("user_id")
         # get_user is a synchronous SQLite point read; run it on the threadpool
@@ -606,8 +611,11 @@ async def _auth_middleware(request, call_next):
             await run_in_threadpool(db.get_user, user_id)
             if user_id is not None else None
         )
-        if user is None or request.session.get("pwfp") != hash_fingerprint(
-            user["password_hash"]
+        if (
+            user is None
+            or user["disabled"]
+            or request.session.get("pwfp")
+            != hash_fingerprint(user["password_hash"])
         ):
             request.session.clear()
             if request.method == "GET" and is_ui_path(path):
@@ -1571,6 +1579,7 @@ def _clean_user(u: dict) -> dict:
         "username": u["username"],
         "name": u["name"],
         "role": u["role"],
+        "disabled": bool(u["disabled"]),
         "created_at": u["created_at"],
     }
 
@@ -1626,11 +1635,12 @@ def set_user_role(user_id: int, body: UserRoleRequest):
         raise HTTPException(404, "User not found")
     if body.role not in ROLES:
         raise HTTPException(400, f"role must be one of {sorted(ROLES)}")
-    # Never demote the only admin — it would leave no one able to administer.
+    # Never demote the last admin who can still sign in — it would leave no one
+    # able to administer. Enabled count so a disabled admin can't mask the last.
     if (
         user["role"] == ROLE_ADMIN
         and body.role != ROLE_ADMIN
-        and db.count_admins() <= 1
+        and db.count_enabled_admins() <= 1
     ):
         raise HTTPException(409, "cannot change the role of the only admin")
     db.update_user_role(user_id, body.role)
@@ -1653,10 +1663,28 @@ def delete_user(user_id: int):
     user = db.get_user(user_id)
     if user is None:
         raise HTTPException(404, "User not found")
-    if user["role"] == ROLE_ADMIN and db.count_admins() <= 1:
+    if user["role"] == ROLE_ADMIN and db.count_enabled_admins() <= 1:
         raise HTTPException(409, "cannot delete the only admin")
     db.delete_user(user_id)
     return {"status": "ok", "username": user["username"]}
+
+
+@app.put("/users/{user_id}/disabled")
+def set_user_disabled(user_id: int, body: UserDisabledRequest):
+    user = db.get_user(user_id)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    # Never suspend the last admin who can still sign in — it would leave no one
+    # able to administer. Enabled count so an already-disabled admin can't mask
+    # the last usable one.
+    if (
+        body.disabled
+        and user["role"] == ROLE_ADMIN
+        and db.count_enabled_admins() <= 1
+    ):
+        raise HTTPException(409, "cannot disable the only admin")
+    db.set_user_disabled(user_id, body.disabled)
+    return {"status": "ok", "id": user_id, "disabled": body.disabled}
 
 
 # ---------------------------------------------------------------------------

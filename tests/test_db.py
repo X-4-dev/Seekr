@@ -1520,6 +1520,33 @@ class PingTest(_DBFixture):
         self.db.ping()
 
 
+class UsersDisabledTest(_DBFixture):
+    """The disable/enable helpers and the enabled-admin headcount used by the
+    delete/demote/disable guards."""
+
+    def test_new_user_is_enabled(self):
+        uid = self.db.create_user("bob", "h", "user", "Bob")
+        self.assertEqual(self.db.get_user(uid)["disabled"], 0)
+
+    def test_set_disabled_round_trips(self):
+        uid = self.db.create_user("bob", "h", "user", "Bob")
+        self.db.set_user_disabled(uid, True)
+        self.assertEqual(self.db.get_user(uid)["disabled"], 1)
+        self.db.set_user_disabled(uid, False)
+        self.assertEqual(self.db.get_user(uid)["disabled"], 0)
+
+    def test_count_enabled_admins_ignores_disabled_and_non_admins(self):
+        a1 = self.db.create_user("a1", "h", "admin", "A1")
+        self.db.create_user("a2", "h", "admin", "A2")
+        self.db.create_user("u", "h", "user", "U")
+        self.assertEqual(self.db.count_enabled_admins(), 2)
+        self.db.set_user_disabled(a1, True)
+        # A disabled admin no longer counts as a usable admin, though the raw
+        # admin headcount still sees it.
+        self.assertEqual(self.db.count_enabled_admins(), 1)
+        self.assertEqual(self.db.count_admins(), 2)
+
+
 class DownloadLogTest(_DBFixture):
     """The download_log helpers: open/close a row, list + filter, the
     account-sharing rollup, and retention pruning."""

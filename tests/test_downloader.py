@@ -296,6 +296,18 @@ class StatsTest(unittest.TestCase):
         downloader.stats("http://host:8265/", "k", http=http)
         self.assertEqual(http.calls[0][1], "http://host:8265/api/stats")
 
+    def test_window_is_forwarded_as_query_param(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "window": "30d",
+                         "totals": {}, "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", window="30d", http=http)
+        self.assertEqual(http.calls[0][1], "http://host:8265/api/stats?window=30d")
+
+    def test_no_window_omits_query_param(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False, "totals": {},
+                         "quality": [], "peers": [], "failures": []}))
+        downloader.stats("http://host:8265/", "k", http=http)
+        self.assertNotIn("?", http.calls[0][1])
+
 
 class LogStreamTest(unittest.TestCase):
     def _drain(self, gen):
