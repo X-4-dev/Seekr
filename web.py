@@ -51,6 +51,7 @@ from fastapi.templating import Jinja2Templates
 import art_cache
 import downloader
 import settings as settings_catalog
+import storage
 import webauth
 import zipstream
 from matching import strip_disambiguation
@@ -369,12 +370,12 @@ def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
         return {"tracks": tracks, "tracks_by_album": {},
                 "audition_by_album": {}}
     audition = {}
-    root = _music_root(db)
-    if root is not None:
+    store = storage.get_storage(db)
+    if store is not None:
         for a in albums:
             if not a["owned"]:
                 continue
-            files = _audition_files(_album_members(db, root, a))
+            files = _audition_files(store.list_album(a))
             if any(f["playable"] for f in files):
                 # The token is fresh but deliberately NOT stashed: expanding
                 # all tracks would otherwise push one plan per owned album
@@ -1350,63 +1351,8 @@ def album_art(request: Request, album_id: int):
 _FILENAME_BAD_RE = re.compile(r'[\x00-\x1f"\\/:*?<>|]')
 
 
-def _music_root(db) -> Optional[Path]:
-    """The library mount downloads serve from, or None when unset/invalid
-    (downloads disabled). Resolved per request like SEEKR_ART_CACHE so a
-    settings-page edit applies live."""
-    raw = settings_catalog.resolve_typed(db, "SEEKR_MUSIC_ROOT")
-    if not raw:
-        return None
-    root = Path(raw)
-    if not (root.is_absolute() and root.is_dir()):
-        return None
-    return root
-
-
 def _downloads_enabled(request: Request) -> bool:
-    return _music_root(request.app.state.db) is not None
-
-
-def _album_dir(root: Path, album: dict) -> Optional[Path]:
-    """Resolve an album row to its directory under the music root, or None
-    when it isn't downloadable (not owned, no scan-reported path, or the
-    dir vanished). The traversal checks repeat the API's write-time
-    validation as defense in depth — a hostile value here means a tampered
-    DB row, hence the warning."""
-    rel = album.get("path")
-    if not (album.get("owned") and rel):
-        return None
-    if rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
-        log.warning("refusing suspicious album path: %r", rel)
-        return None
-    try:
-        resolved = (root / rel).resolve()
-        if not resolved.is_relative_to(root.resolve()):
-            log.warning("album path escapes music root: %r", rel)
-            return None
-        if not resolved.is_dir():
-            return None
-    except OSError:
-        return None
-    return resolved
-
-
-def _zip_members(prefix: str, album_dir: Path) -> list[tuple[str, Path]]:
-    """All regular files under the album dir as (arcname, path) pairs,
-    sorted for a deterministic archive. Everything in the folder rides
-    along (cover art, cues, logs) — it's the user's own album dir.
-    Symlinks are skipped so a planted link can't pull in files from
-    outside the music root."""
-    members: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
-        dirnames.sort()
-        for name in sorted(filenames):
-            p = Path(dirpath) / name
-            if p.is_symlink() or not p.is_file():
-                continue
-            arcname = f"{prefix}/{p.relative_to(album_dir).as_posix()}"
-            members.append((arcname, p))
-    return members
+    return storage.get_storage(request.app.state.db) is not None
 
 
 def _safe_filename(name: str) -> str:
@@ -1547,8 +1493,9 @@ def _start_download_log(
 
 def _logged_zip_response(
     request: Request,
+    store: storage.Storage,
     stem: str,
-    members: list[tuple[str, Path]],
+    members: list[storage.Member],
     *,
     kind: str,
     target_id: int,
@@ -1556,44 +1503,29 @@ def _logged_zip_response(
 ) -> StreamingResponse:
     """Stream `members` as a ZIP while recording the download in download_log:
     a row opens here with the estimated size, then closes with the actual bytes
-    delivered and a final status when the stream ends or the client disconnects."""
+    delivered and a final status when the stream ends or the client disconnects.
+    Bytes come from `store` (a local file or a remote proxy) via the opener."""
     file_count, planned_bytes = _download_summary(members)
     done = _start_download_log(
         request, kind=kind, target_id=target_id, title=title,
         file_count=file_count, planned_bytes=planned_bytes,
         detail=f"files={file_count}",
     )
+
+    def _opener(m: storage.Member):
+        return store.open(m.relpath, 0, m.size)
+
     return StreamingResponse(
-        _counting_stream(zipstream.zip_stream(members), done),
+        _counting_stream(zipstream.zip_stream(members, _opener), done),
         media_type="application/zip",
         headers=_zip_headers(stem),
     )
 
 
-def _file_stream(
-    path: Path, limit: int, chunk_size: int = 64 * 1024, offset: int = 0,
-):
-    """Yield up to `limit` bytes of a file from `offset` in chunks for a
-    streamed single-file download. The cap matches the Content-Length
-    advertised from a pre-stream stat, so a file still being written to (a
-    concurrent import/re-tag) can't overrun the declared length and kill the
-    response mid-stream. `offset` serves the audition endpoint's range
-    requests."""
-    remaining = limit
-    with open(path, "rb") as f:
-        if offset:
-            f.seek(offset)
-        while remaining > 0:
-            chunk = f.read(min(chunk_size, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            yield chunk
-
-
 def _logged_file_response(
     request: Request,
-    path: Path,
+    store: storage.Storage,
+    member: storage.Member,
     download_name: str,
     *,
     kind: str,
@@ -1602,15 +1534,17 @@ def _logged_file_response(
 ) -> Response:
     """Stream a single loose file as an attachment while recording it in
     download_log, mirroring _logged_zip_response. Unlike the ZIP stream a lone
-    file's length is known up front, so this sends Content-Length — a phone
-    then shows a real progress bar. Backs the unzipped (loose-file) option, so
-    the per-file bytes still land in the activity log and can't be used to slip
-    under the account-sharing monitor. `kind` is suffixed '-file' so the log
-    distinguishes these from a single-archive ZIP download."""
+    file's length is known up front (from the listing), so this sends
+    Content-Length — a phone then shows a real progress bar. Backs the unzipped
+    (loose-file) option, so the per-file bytes still land in the activity log
+    and can't be used to slip under the account-sharing monitor. `kind` is
+    suffixed '-file' so the log distinguishes these from a single-archive ZIP
+    download."""
     try:
-        size = path.stat().st_size
+        source = store.open(member.relpath, 0, member.size)
     except OSError:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    size = member.size
     done = _start_download_log(
         request, kind=kind, target_id=target_id, title=title,
         file_count=1, planned_bytes=size, detail=f"file={download_name}",
@@ -1619,7 +1553,7 @@ def _logged_file_response(
         mimetypes.guess_type(download_name)[0] or "application/octet-stream"
     )
     return StreamingResponse(
-        _counting_stream(_file_stream(path, size), done),
+        _counting_stream(source, done),
         media_type=media_type,
         headers={
             "Content-Disposition": _content_disposition(download_name),
@@ -1660,16 +1594,11 @@ def _human_bytes(n) -> str:
     return f"{size:.1f} TB"  # unreachable; keeps the type checker happy
 
 
-def _download_summary(members: list[tuple[str, Path]]) -> tuple[int, int]:
-    """(file_count, total_bytes) for a member list. A file that vanished between
-    the walk and the stat is skipped rather than failing the whole preview."""
-    total = 0
-    for _arc, p in members:
-        try:
-            total += p.stat().st_size
-        except OSError:
-            continue
-    return len(members), total
+def _download_summary(members: list[storage.Member]) -> tuple[int, int]:
+    """(file_count, total_bytes) for a member list. Sizes come from the listing
+    the backend already produced (a local walk or the remote manifest), so the
+    preview needs no per-file stat or round-trip."""
+    return len(members), sum(m.size for m in members)
 
 
 def _stash_plan(
@@ -1740,29 +1669,12 @@ def _peek_plan(
     return _load_plan(app, token, kind, target_id, consume=False)
 
 
-def _album_members(db, root, album) -> list[tuple[str, Path]]:
-    """Resolved (arcname, path) members for one owned album, or [] if its dir
-    is gone. The album's own directory name is the arc prefix."""
-    album_dir = _album_dir(root, album)
-    if album_dir is None:
-        return []
-    return _zip_members(album["path"].rsplit("/", 1)[-1], album_dir)
-
-
-def _artist_members(db, root, artist_id: int) -> tuple[list[tuple[str, Path]], int]:
+def _artist_members(
+    db, store: storage.Storage, artist_id: int
+) -> tuple[list[storage.Member], int]:
     """(members, album_count) across every located owned album of the artist,
     deduping collaboration rows that share a directory."""
-    members: list[tuple[str, Path]] = []
-    seen: set[Path] = set()
-    album_count = 0
-    for album in db.get_albums_for_artist(artist_id):
-        album_dir = _album_dir(root, album)
-        if album_dir is None or album_dir in seen:
-            continue
-        seen.add(album_dir)
-        album_count += 1
-        members.extend(_zip_members(album["path"], album_dir))
-    return members, album_count
+    return store.list_artist(db.get_albums_for_artist(artist_id))
 
 
 def _download_confirm(
@@ -1801,11 +1713,11 @@ def _download_confirm(
 def album_download_preview(request: Request, album_id: int):
     """Confirmation modal for one album: walk once, report size, stash the plan."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     album = db.get_album(album_id)
-    if root is None or album is None:
+    if store is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members = _album_members(db, root, album)
+    members = store.list_album(album)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     token = _stash_plan(request.app, "album", album_id, members)
@@ -1833,17 +1745,17 @@ def album_track_download_preview(
     scoped to a single member, whose confirmed download is the loose-file
     endpoint (one file, so nothing to zip)."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     album = db.get_album(album_id)
-    if root is None or album is None:
+    if store is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members = _album_members(db, root, album)
+    members = store.list_album(album)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     token = _stash_plan(request.app, "album", album_id, members)
     artist = db.get_artist(album["artist_id"])
     artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
-    arcname, _path = members[index]
+    arcname = members[index].arcname
     return _download_confirm(
         request,
         title=(f"{artist_name} — {album['title']} — "
@@ -1861,11 +1773,11 @@ def album_track_download_preview(
 def artist_download_preview(request: Request, artist_id: int):
     """Confirmation modal for the discography: walk once, report size, stash."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     artist = db.get_artist(artist_id)
-    if root is None or artist is None:
+    if store is None or artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members, album_count = _artist_members(db, root, artist_id)
+    members, album_count = _artist_members(db, store, artist_id)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     token = _stash_plan(request.app, "artist", artist_id, members)
@@ -1887,20 +1799,20 @@ def album_download(request: Request, album_id: int, plan: Optional[str] = None):
     Reuses the file list a preview stashed under `plan` when present and fresh;
     otherwise walks the dir afresh, so direct (tokenless) URLs still work."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     album = db.get_album(album_id)
-    if root is None or album is None:
+    if store is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _take_plan(request.app, plan, "album", album_id)
     if members is None:
-        members = _album_members(db, root, album)
+        members = store.list_album(album)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     artist = db.get_artist(album["artist_id"])
     artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
     title = f"{artist_name} — {album['title']}"
     return _logged_zip_response(
-        request, f"{artist_name} - {album['title']}", members,
+        request, store, f"{artist_name} - {album['title']}", members,
         kind="album", target_id=album_id, title=title,
     )
 
@@ -1915,20 +1827,20 @@ def artist_download(request: Request, artist_id: int, plan: Optional[str] = None
     Reuses the file list a preview stashed under `plan` when present and fresh;
     otherwise walks afresh, so direct (tokenless) URLs still work."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     artist = db.get_artist(artist_id)
-    if root is None or artist is None:
+    if store is None or artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _take_plan(request.app, plan, "artist", artist_id)
     if members is None:
-        # Collaboration rows can share one directory; _artist_members dedups on
+        # Collaboration rows can share one directory; list_artist dedups on
         # the resolved dir so the archive doesn't carry the same files twice.
-        members, _count = _artist_members(db, root, artist_id)
+        members, _count = _artist_members(db, store, artist_id)
     if not members:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     artist_name = strip_disambiguation(artist["name"])
     return _logged_zip_response(
-        request, artist_name, members,
+        request, store, artist_name, members,
         kind="artist", target_id=artist_id, title=artist_name,
     )
 
@@ -1940,8 +1852,8 @@ def artist_download(request: Request, artist_id: int, plan: Optional[str] = None
 # land directly in a phone's download folder with nothing to unzip. Each
 # request reuses the same stashed plan via _peek_plan (which, unlike _take_plan,
 # doesn't consume it and slides its TTL so an in-progress run never expires)
-# and indexes into that deterministic member list; a cache miss re-walks and
-# re-stashes under the same token, and _zip_members' sort keeps the index
+# and indexes into that deterministic member list; a cache miss re-lists and
+# re-stashes under the same token, and the listing's sort keeps the index
 # meaning the same file.
 
 
@@ -1953,25 +1865,25 @@ def album_download_file(
     plan: Optional[str] = None,
 ):
     """One file of an owned album, served loose (not zipped). `index` selects
-    the member from the walk the preview stashed under `plan`; a cache miss
-    re-walks the dir so tokenless/expired requests still resolve."""
+    the member from the listing the preview stashed under `plan`; a cache miss
+    re-lists so tokenless/expired requests still resolve."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     album = db.get_album(album_id)
-    if root is None or album is None:
+    if store is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _peek_plan(request.app, plan, "album", album_id)
     if members is None:
-        members = _album_members(db, root, album)
+        members = store.list_album(album)
         if plan and members:
             _stash_plan(request.app, "album", album_id, members, token=plan)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    arcname, path = members[index]
+    member = members[index]
     artist = db.get_artist(album["artist_id"])
     artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
     return _logged_file_response(
-        request, path, _file_download_name(arcname),
+        request, store, member, _file_download_name(member.arcname),
         kind="album-file", target_id=album_id,
         title=f"{artist_name} — {album['title']}",
     )
@@ -1986,21 +1898,21 @@ def artist_download_file(
 ):
     """One file of an artist's discography, served loose (not zipped)."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     artist = db.get_artist(artist_id)
-    if root is None or artist is None:
+    if store is None or artist is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _peek_plan(request.app, plan, "artist", artist_id)
     if members is None:
-        members, _count = _artist_members(db, root, artist_id)
+        members, _count = _artist_members(db, store, artist_id)
         if plan and members:
             _stash_plan(request.app, "artist", artist_id, members, token=plan)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    arcname, path = members[index]
+    member = members[index]
     artist_name = strip_disambiguation(artist["name"])
     return _logged_file_response(
-        request, path, _file_download_name(arcname),
+        request, store, member, _file_download_name(member.arcname),
         kind="artist-file", target_id=artist_id, title=artist_name,
     )
 
@@ -2068,20 +1980,20 @@ def _parse_range(header: Optional[str], size: int):
     return None  # "bytes=-"
 
 
-def _audition_files(members: list[tuple[str, Path]]) -> list[dict]:
-    """The audio members of an album walk as audition rows for the tracks
+def _audition_files(members: list[storage.Member]) -> list[dict]:
+    """The audio members of an album listing as audition rows for the tracks
     panel: member index (the stream endpoint's selector), display name, and
     whether a browser can decode it."""
     files = []
-    for i, (arcname, _path) in enumerate(members):
-        ext = Path(arcname).suffix.lower()
+    for i, m in enumerate(members):
+        ext = Path(m.arcname).suffix.lower()
         if ext not in _STREAM_TYPES and ext not in _UNSTREAMABLE_AUDIO:
             continue  # cover art, cues, logs — not part of an audition
         files.append({
             "index": i,
             # Drop the arc prefix (the album dir itself); keep any deeper
             # segments so multi-disc layouts stay legible ('CD1/01 ….flac').
-            "name": arcname.split("/", 1)[-1],
+            "name": m.arcname.split("/", 1)[-1],
             "playable": ext in _STREAM_TYPES,
         })
     return files
@@ -2095,32 +2007,29 @@ def album_stream(
     plan: Optional[str] = None,
 ):
     """One audio file of an owned album, served inline for the audition
-    player. `index` selects the member from the walk the tracks panel
-    stashed under `plan`; a cache miss re-walks the dir so tokenless or
-    expired requests still resolve. Non-streamable members 404 — this
-    endpoint is strictly the playable-audio surface, the download endpoints
-    serve everything else."""
+    player. `index` selects the member from the listing the tracks panel
+    stashed under `plan`; a cache miss re-lists so tokenless or expired
+    requests still resolve. Non-streamable members 404 — this endpoint is
+    strictly the playable-audio surface, the download endpoints serve
+    everything else."""
     db = request.app.state.db
-    root = _music_root(db)
+    store = storage.get_storage(db)
     album = db.get_album(album_id)
-    if root is None or album is None:
+    if store is None or album is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     members = _peek_plan(request.app, plan, "album-listen", album_id)
     if members is None:
-        members = _album_members(db, root, album)
+        members = store.list_album(album)
         if plan and members:
             _stash_plan(request.app, "album-listen", album_id, members,
                         token=plan)
     if index >= len(members):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    arcname, path = members[index]
-    media_type = _STREAM_TYPES.get(Path(arcname).suffix.lower())
+    member = members[index]
+    media_type = _STREAM_TYPES.get(Path(member.arcname).suffix.lower())
     if media_type is None:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    size = member.size
 
     rng = _parse_range(request.headers.get("range"), size)
     if rng == "unsatisfiable":
@@ -2131,9 +2040,16 @@ def album_stream(
     start, end = rng if rng else (0, size - 1)
     length = end - start + 1
 
+    # Open eagerly so a member that vanished since it was listed 404s here
+    # rather than erroring mid-stream.
+    try:
+        source = store.open(member.relpath, offset=start, length=length)
+    except OSError:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+
     artist = db.get_artist(album["artist_id"])
     artist_name = strip_disambiguation(artist["name"]) if artist else "Unknown"
-    name = _file_download_name(arcname)
+    name = _file_download_name(member.arcname)
     done = _start_download_log(
         request, kind="album-stream", target_id=album_id,
         title=f"{artist_name} — {album['title']}",
@@ -2148,7 +2064,7 @@ def album_stream(
     if rng:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return StreamingResponse(
-        _counting_stream(_file_stream(path, length, offset=start), done),
+        _counting_stream(source, done),
         status_code=(status.HTTP_206_PARTIAL_CONTENT if rng
                      else status.HTTP_200_OK),
         media_type=media_type,
@@ -2499,9 +2415,9 @@ def album_tracks(request: Request, album_id: int):
     # its on-disk files as click-to-play rows plus the <audio> element (the
     # player JS in base.html drives playback). The file walk is stashed as
     # an 'album-listen' plan so per-track streams don't re-walk the dir.
-    root = _music_root(db)
-    if album["owned"] and root is not None:
-        members = _album_members(db, root, album)
+    store = storage.get_storage(db)
+    if album["owned"] and store is not None:
+        members = store.list_album(album)
         files = _audition_files(members)
         if any(f["playable"] for f in files):
             token = _stash_plan(request.app, "album-listen", album_id, members)

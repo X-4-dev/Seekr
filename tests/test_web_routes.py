@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
 
 import art_cache
 import main
+import storage
 import web
 import webauth
 from db import Database
@@ -2254,7 +2255,7 @@ class DownloadTest(_MusicRootFixture):
                                headers=_HEADERS)
         token = re.search(r"plan=([\w-]+)", prev.text).group(1)
         # The confirmed download with the token must not walk the dir again.
-        with patch.object(web, "_zip_members",
+        with patch.object(storage, "_walk",
                           side_effect=AssertionError("re-walked")) as walk:
             r = self.client.get(
                 f"/ui/albums/{album_id}/download?plan={token}",
@@ -2281,8 +2282,8 @@ class DownloadTest(_MusicRootFixture):
         real = web.time.monotonic
         with patch.object(web.time, "monotonic",
                           side_effect=lambda: real() + web._PLAN_TTL + 1):
-            with patch.object(web, "_zip_members",
-                              wraps=web._zip_members) as walk:
+            with patch.object(storage, "_walk",
+                              wraps=storage._walk) as walk:
                 r = self.client.get(
                     f"/ui/albums/{album_id}/download?plan={token}",
                     headers=_HEADERS)
@@ -2337,7 +2338,7 @@ class DownloadTest(_MusicRootFixture):
             f"/ui/albums/{album_id}/download/track/preview?index=0",
             headers=_HEADERS)
         token = re.search(r"plan=([\w-]+)", prev.text).group(1)
-        with patch.object(web, "_zip_members",
+        with patch.object(storage, "_walk",
                           side_effect=AssertionError("re-walked")):
             r = self.client.get(
                 f"/ui/albums/{album_id}/download/file?plan={token}&index=0",
@@ -2457,7 +2458,7 @@ class DownloadTest(_MusicRootFixture):
         prev = self.client.get(f"/ui/albums/{album_id}/download/preview",
                                headers=_HEADERS)
         token = re.search(r"plan=([\w-]+)", prev.text).group(1)
-        with patch.object(web, "_zip_members",
+        with patch.object(storage, "_walk",
                           side_effect=AssertionError("re-walked")):
             names = []
             for i in (0, 1):
@@ -2792,7 +2793,7 @@ class AuditionTest(_MusicRootFixture):
         panel = self.client.get(f"/ui/albums/{album_id}/tracks",
                                 headers=_HEADERS)
         token = re.search(r"plan=([\w-]+)", panel.text).group(1)
-        with patch.object(web, "_zip_members",
+        with patch.object(storage, "_walk",
                           side_effect=AssertionError("re-walked")):
             r = self.client.get(
                 f"/ui/albums/{album_id}/stream?index=0&plan={token}",

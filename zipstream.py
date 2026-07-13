@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 import zipfile
-from pathlib import Path
-from typing import Iterable, Iterator, Tuple
+from typing import Callable, Iterable, Iterator
+
+from storage import Member
 
 log = logging.getLogger("seekr.zipstream")
 
@@ -51,37 +53,43 @@ class _StreamBuffer(io.RawIOBase):
 
 
 def zip_stream(
-    members: Iterable[Tuple[str, Path]],
+    members: Iterable[Member],
+    opener: Callable[[Member], Iterator[bytes]],
     chunk_size: int = CHUNK_SIZE,
 ) -> Iterator[bytes]:
     """Yield a ZIP archive of ``members`` as byte chunks.
 
-    ``members`` is an iterable of (arcname, source_path). Files that can't
-    be opened are skipped (logged) — the check happens before the entry is
-    started, because a member can't be cleanly abandoned mid-archive.
-    An empty member list still yields a valid (empty) archive.
+    ``members`` is an iterable of :class:`storage.Member` (arcname + size +
+    mtime); ``opener(member)`` returns a byte iterator for that member's
+    contents — the storage backend that owns the bytes (local file or remote
+    proxy). A member whose opener raises ``OSError`` is skipped (logged) — the
+    open happens before the entry is started, because a member can't be
+    cleanly abandoned mid-archive. An empty member list still yields a valid
+    (empty) archive.
     """
     buf = _StreamBuffer()
     with zipfile.ZipFile(
         buf, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True,
     ) as zf:
-        for arcname, path in members:
+        for member in members:
             try:
-                src = open(path, "rb")
+                src = opener(member)
             except OSError as exc:
-                log.warning("skipping unreadable file %s: %s", path, exc)
+                log.warning(
+                    "skipping unreadable file %s: %s", member.relpath, exc)
                 continue
-            with src:
-                info = zipfile.ZipInfo.from_file(path, arcname)
-                with zf.open(info, mode="w") as dest:
-                    while True:
-                        chunk = src.read(chunk_size)
-                        if not chunk:
-                            break
-                        dest.write(chunk)
-                        out = buf.drain()
-                        if out:
-                            yield out
+            info = zipfile.ZipInfo(
+                member.arcname, date_time=time.localtime(member.mtime)[:6])
+            info.compress_type = zipfile.ZIP_STORED
+            # Match a regular file's mode bits (rw-r--r--) so extractors don't
+            # treat entries as having no permissions.
+            info.external_attr = 0o644 << 16
+            with zf.open(info, mode="w") as dest:
+                for chunk in src:
+                    dest.write(chunk)
+                    out = buf.drain()
+                    if out:
+                        yield out
             out = buf.drain()
             if out:
                 yield out
