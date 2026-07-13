@@ -10,18 +10,20 @@
      Unplayable rows can't stream but download fine. #}
   <ol class="listen-list">
     {% for f in files %}
+    {# The download button leads each row so its right float shares the
+       track name's line instead of dropping below it. #}
     {% if f.playable %}
-    <li><button type="button" class="link listen-track"
-                data-index="{{ f.index }}">{{ f.name }}</button>
-      <button type="button" class="link listen-dl"
-              hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
-              hx-target="#modal" hx-swap="innerHTML">download</button></li>
+    <li><button type="button" class="link listen-dl"
+                hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
+                hx-target="#modal" hx-swap="innerHTML">download</button>
+      <button type="button" class="link listen-track"
+              data-index="{{ f.index }}">{{ f.name }}</button></li>
     {% else %}
-    <li class="listen-unplayable muted">{{ f.name }}
-      <span class="badge">not streamable</span>
+    <li class="listen-unplayable muted">
       <button type="button" class="link listen-dl"
               hx-get="/ui/albums/{{ album_id }}/download/track/preview?index={{ f.index }}"
-              hx-target="#modal" hx-swap="innerHTML">download</button></li>
+              hx-target="#modal" hx-swap="innerHTML">download</button>
+      {{ f.name }} <span class="badge">not streamable</span></li>
     {% endif %}
     {% endfor %}
   </ol>
