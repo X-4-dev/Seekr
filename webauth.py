@@ -39,13 +39,17 @@ ROLES = frozenset({ROLE_ADMIN, ROLE_DOWNLOADER, ROLE_USER})
 MIN_PASSWORD_LEN = 8
 
 # Account names end up rendered into admin-facing markup and JS confirm()
-# strings, so keep the alphabet boring: 1-32 characters, starting with a
-# letter or digit, then letters/digits/dot/dash/underscore. Enforced by both
-# the web UI (web.py) and the JSON API (main.py).
-USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+# strings, so keep the alphabet bounded: 1-64 characters, starting with a
+# letter or digit, then letters/digits and the punctuation an email address
+# needs (dot, dash, underscore, percent, plus, ampersand, at). This lets an
+# email address double as a login handle. None of these characters are unsafe
+# in an HTML-escaped context, so the render paths that already autoescape
+# (Jinja `|e`, JSON serialisation) keep them harmless. Enforced by both the
+# web UI (web.py) and the JSON API (main.py).
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._%+&@-]{0,63}")
 USERNAME_RULE = (
-    "Usernames are 1-32 characters: letters, digits, dots, dashes or "
-    "underscores, starting with a letter or digit."
+    "Usernames are 1-64 characters: letters, digits, and any of . _ - % + & @ "
+    "(so an email address works), starting with a letter or digit."
 )
 
 

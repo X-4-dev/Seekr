@@ -21,8 +21,8 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>Username
       <input type="text" name="username" autocomplete="off" required
-             maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,31}"
-             title="Letters, digits, dots, dashes or underscores (max 32)">
+             maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._%+&amp;@\-]{0,63}"
+             title="Letters, digits, and any of . _ - % + &amp; @ so an email works (max 64)">
     </label>
     <label>Name
       <input type="text" name="name" autocomplete="off" required
@@ -63,7 +63,14 @@
       {% for u in users %}
       <tr>
         <td>
-          {{ u.username }}
+          <form method="post" action="/ui/users/{{ u.id }}/username" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="text" name="username" value="{{ u.username }}"
+                   autocomplete="off" required maxlength="64"
+                   pattern="[A-Za-z0-9][A-Za-z0-9._%+&amp;@\-]{0,63}"
+                   title="Letters, digits, and any of . _ - % + &amp; @ so an email works (max 64)">
+            <button type="submit" class="link">set</button>
+          </form>
           {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
         </td>
         <td>

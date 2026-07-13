@@ -1861,6 +1861,14 @@ class Database:
                 (password_hash, user_id),
             )
 
+    def update_user_username(self, user_id: int, username: str) -> None:
+        """Rename a user's login handle. Raises sqlite3.IntegrityError if the
+        username is already taken (UNIQUE COLLATE NOCASE)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET username = ? WHERE id = ?", (username, user_id)
+            )
+
     def update_user_role(self, user_id: int, role: str) -> None:
         with self._tx() as conn:
             conn.execute(

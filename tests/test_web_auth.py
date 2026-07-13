@@ -221,13 +221,19 @@ class PasswordHashTest(unittest.TestCase):
 
 class UsernameValidationTest(unittest.TestCase):
     def test_accepts_ordinary_names(self):
-        for name in ("admin", "bob", "Bob.Smith", "a", "user-2", "x_y", "A" * 32):
+        for name in ("admin", "bob", "Bob.Smith", "a", "user-2", "x_y", "A" * 64):
+            with self.subTest(name=name):
+                self.assertTrue(valid_username(name))
+
+    def test_accepts_email_addresses(self):
+        for name in ("john@example.com", "john+tag@example.com",
+                     "j&j@example.com", "100%@example.com"):
             with self.subTest(name=name):
                 self.assertTrue(valid_username(name))
 
     def test_rejects_quotes_spaces_and_extremes(self):
         for name in ("", "o'brien", 'a"b', "bob smith", ".dot", "-lead",
-                     "A" * 33, "<script>", "a\nb"):
+                     "@lead", "A" * 65, "<script>", "a\nb"):
             with self.subTest(name=name):
                 self.assertFalse(valid_username(name))
 
