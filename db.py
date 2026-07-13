@@ -1785,6 +1785,17 @@ class Database:
                 "SELECT COUNT(*) FROM users WHERE role = ?", ("admin",)
             ).fetchone()[0]
 
+    def count_enabled_admins(self) -> int:
+        """Count admins that can still actually sign in (role=admin AND not
+        disabled). The delete/demote/disable guards use this so a disabled
+        admin can't mask the last *usable* one — leaving no one able to
+        administer the instance."""
+        with self._ro() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role = ? AND disabled = 0",
+                ("admin",),
+            ).fetchone()[0]
+
     def create_user(
         self, username: str, password_hash: str, role: str, name: str
     ) -> int:
@@ -1825,6 +1836,16 @@ class Database:
         with self._tx() as conn:
             conn.execute(
                 "UPDATE users SET name = ? WHERE id = ?", (name, user_id)
+            )
+
+    def set_user_disabled(self, user_id: int, disabled: bool) -> None:
+        """Suspend (disabled=True) or restore (False) an account. Suspended
+        accounts can't log in and have their live sessions revoked on the next
+        request; nothing else about the row changes."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE users SET disabled = ? WHERE id = ?",
+                (1 if disabled else 0, user_id),
             )
 
     def delete_user(self, user_id: int) -> None:

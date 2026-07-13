@@ -139,6 +139,24 @@ class SchemaTest(unittest.TestCase):
         names = dict(conn.execute("SELECT username, name FROM users"))
         self.assertEqual(names, {"alice": "alice", "bob": "bob"})
 
+    def test_m016_adds_disabled_column_defaulting_active(self):
+        # A DB created before m016 has users with no `disabled` column. The
+        # migration must add it and leave every existing account active
+        # (disabled = 0) so a rollout doesn't lock anyone out.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:15]):
+            migrations.run(conn)  # through 015, before the disabled column
+        with conn:
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, name, "
+                "created_at) VALUES ('alice', 'h', 'admin', 'Alice', 't')"
+            )
+        migrations.run(conn)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        self.assertIn("disabled", cols)
+        row = conn.execute("SELECT disabled FROM users").fetchone()
+        self.assertEqual(row["disabled"], 0)
+
     def test_m002_tolerates_pre_existing_duplicate_cross_refs(self):
         """A DB that lived through the pre-m002 race holds the very
         duplicates m002 guards against; the migration must clear the

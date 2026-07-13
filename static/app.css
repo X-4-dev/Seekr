@@ -1831,6 +1831,11 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 .restart-panel .env-desc { max-width: none; margin-bottom: 0.8rem; }
 .restart-wait { display: flex; align-items: center; gap: 0.6rem; margin-top: 0.9rem; }
 
+/* Suspended accounts read as muted in the users table; their username field
+   and the Enable toggle stay full-strength so the row is still actionable. */
+tr.is-disabled { opacity: 0.55; }
+tr.is-disabled:hover { opacity: 1; }
+
 @media (max-width: 560px) {
   .env-head { flex-wrap: wrap; gap: 0.2rem 0.6rem; }
   .env-leader { display: none; }

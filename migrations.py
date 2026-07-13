@@ -630,6 +630,23 @@ def _m015_album_aliases(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 016: disable/enable accounts without deleting them
+#
+# `disabled` flags an account as suspended: it can't log in, and any live
+# session is revoked on its next request (the auth middleware re-reads the row
+# and treats a disabled user like a revoked one). Non-destructive — the row,
+# role, name, password hash, and download-log references are untouched, so
+# re-enabling restores access. DEFAULT 0 leaves every existing account active.
+# ---------------------------------------------------------------------------
+
+
+def _m016_users_disabled(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -646,6 +663,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("013_download_log", _m013_download_log, False),
     ("014_artist_priority", _m014_artist_priority, False),
     ("015_album_aliases", _m015_album_aliases, False),
+    ("016_users_disabled", _m016_users_disabled, False),
 ]
 
 

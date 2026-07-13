@@ -61,7 +61,7 @@
     </thead>
     <tbody>
       {% for u in users %}
-      <tr>
+      <tr class="{{ 'is-disabled' if u.disabled else '' }}">
         <td>
           <form method="post" action="/ui/users/{{ u.id }}/username" class="inline-form">
             <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -71,6 +71,7 @@
                    title="Letters, digits, and any of . _ - % + &amp; @ so an email works (max 64)">
             <button type="submit" class="link">set</button>
           </form>
+          {% if u.disabled %}<span class="badge" title="This account can't log in.">Disabled</span>{% endif %}
           {% if u.id == current_user_id %}<span class="muted">(you)</span>{% endif %}
         </td>
         <td>
@@ -102,9 +103,23 @@
           </form>
         </td>
         <td class="actions">
-          {% if u.id != current_user_id %}
           {# Single-quoted attribute + |tojson: the username lands in the JS
              string fully escaped, so quotes in it can't break the handler. #}
+          {% if u.disabled %}
+          <form method="post" action="/ui/users/{{ u.id }}/disabled" class="inline-form">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="disabled" value="0">
+            <button type="submit" class="link">Enable</button>
+          </form>
+          {% else %}
+          <form method="post" action="/ui/users/{{ u.id }}/disabled" class="inline-form"
+                onsubmit='return confirm("Disable user " + {{ u.username|tojson }} + "? They will be signed out and unable to log in.");'>
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="disabled" value="1">
+            <button type="submit" class="link">Disable</button>
+          </form>
+          {% endif %}
+          {% if u.id != current_user_id %}
           <form method="post" action="/ui/users/{{ u.id }}/delete"
                 onsubmit='return confirm("Delete user " + {{ u.username|tojson }} + "?");'>
             <input type="hidden" name="csrf" value="{{ csrf }}">
