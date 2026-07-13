@@ -78,8 +78,13 @@ def zip_stream(
                 log.warning(
                     "skipping unreadable file %s: %s", member.relpath, exc)
                 continue
-            info = zipfile.ZipInfo(
-                member.arcname, date_time=time.localtime(member.mtime)[:6])
+            # ZIP can't represent timestamps before 1980; clamp so a stray
+            # mtime (an odd manifest value, a pre-1980 file) can't 500 a
+            # download.
+            dt = time.localtime(member.mtime)[:6]
+            if dt[0] < 1980:
+                dt = (1980, 1, 1, 0, 0, 0)
+            info = zipfile.ZipInfo(member.arcname, date_time=dt)
             info.compress_type = zipfile.ZIP_STORED
             # Match a regular file's mode bits (rw-r--r--) so extractors don't
             # treat entries as having no permissions.

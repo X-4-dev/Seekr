@@ -34,6 +34,7 @@ from starlette.middleware.sessions import SessionMiddleware
 import downloader
 import pathsafe
 import settings as settings_catalog
+import storage
 from db import Database
 from matching import strip_disambiguation
 from web import router as web_router
@@ -527,6 +528,11 @@ async def lifespan(app: FastAPI):
     sources = build_sources_from_env(overrides)
     app.state.sources = sources  # read by the web UI routes (web.py)
     app.state.boot_config = settings_catalog.boot_snapshot(db)
+
+    # Pin the collection backend (local vs remote) for the process lifetime from
+    # the boot snapshot, so no request straddles two backends and a mode edit
+    # waits for a restart (SEEKR_COLLECTION_MODE is restart_required).
+    storage.configure(app.state.boot_config.get("SEEKR_COLLECTION_MODE"))
 
     # Warm the lazy first-read work (artist_genres rebuild + the library's
     # genre/stats caches) off the request path: the rebuild is pending at

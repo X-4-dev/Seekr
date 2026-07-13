@@ -2802,6 +2802,136 @@ class AuditionTest(_MusicRootFixture):
         self.assertEqual(r.content, b"0123456789")
 
 
+class _FakeAgentResponse:
+    def __init__(self, status_code, body=b""):
+        self.status_code = status_code
+        self._body = body
+        self.closed = False
+
+    def iter_content(self, n):
+        for i in range(0, len(self._body), n):
+            yield self._body[i:i + n]
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeAgentSession:
+    """Stands in for a real collection agent: serves an in-memory
+    {root_relative_path: bytes} map and honors a single Range request exactly
+    as collection_agent does, so the download/stream endpoints exercise the
+    full remote proxy path without a live agent."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def get(self, url, params=None, headers=None, stream=False, timeout=None):
+        if url.endswith("/health"):
+            return _FakeAgentResponse(200)
+        data = self.files.get((params or {}).get("path"))
+        if data is None:
+            return _FakeAgentResponse(404)
+        rng = (headers or {}).get("Range")
+        if rng:
+            m = re.match(r"bytes=(\d+)-(\d*)$", rng)
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else len(data) - 1
+            return _FakeAgentResponse(206, data[start:end + 1])
+        return _FakeAgentResponse(200, data)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RemoteCollectionTest(_RouteFixture):
+    """End-to-end remote mode: listings come from the DB manifest and bytes
+    stream through the (faked) agent. Proves the endpoint -> RemoteStorage ->
+    agent wiring, Range pass-through for audition, and the download_log audit
+    across the proxy boundary."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_mode = storage._MODE
+        storage.configure("remote")
+        self.db.set_setting("config.SEEKR_COLLECTION_URL", "http://agent:8266")
+        self.db.set_setting("config.SEEKR_COLLECTION_KEY", "k")
+        self.aid = self._artist("Portishead")
+        self.db.upsert_albums(self.aid, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+        self.db.set_owned(self.album_id, True, path="Portishead/Dummy (1994)")
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("01 one.mp3", 10, 1_000_000_000.0),
+            ("cover.jpg", 3, 1_000_000_000.0),
+        ])])
+        base = "Portishead/Dummy (1994)"
+        self.agent = _FakeAgentSession({
+            f"{base}/01 one.mp3": b"0123456789",
+            f"{base}/cover.jpg": b"\xff\xd8\xff",
+        })
+        self._sess_patch = patch.object(
+            storage, "_get_session", return_value=self.agent)
+        self._sess_patch.start()
+
+    def tearDown(self):
+        self._sess_patch.stop()
+        storage.configure(self._saved_mode)
+        super().tearDown()
+
+    def test_album_download_streams_through_agent(self):
+        r = self.client.get(
+            f"/ui/albums/{self.album_id}/download", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            self.assertEqual(sorted(zf.namelist()),
+                             ["Dummy (1994)/01 one.mp3", "Dummy (1994)/cover.jpg"])
+            self.assertEqual(zf.read("Dummy (1994)/01 one.mp3"), b"0123456789")
+        # The audit row still lands with the manifest-derived planned size.
+        rows = self.db.list_download_log()
+        self.assertEqual(rows[0]["kind"], "album")
+        self.assertEqual(rows[0]["planned_bytes"], 13)
+
+    def test_loose_file_download_through_agent(self):
+        r = self.client.get(
+            f"/ui/albums/{self.album_id}/download/file?index=0", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.content, b"0123456789")
+        self.assertEqual(r.headers["content-length"], "10")
+
+    def test_audition_stream_range_passes_through(self):
+        r = self.client.get(
+            f"/ui/albums/{self.album_id}/stream?index=0",
+            headers={**_HEADERS, "Range": "bytes=2-5"})
+        self.assertEqual(r.status_code, 206)
+        self.assertEqual(r.content, b"2345")
+        self.assertEqual(r.headers["content-range"], "bytes 2-5/10")
+
+    def test_preview_size_from_manifest_no_agent_call(self):
+        # The size preview reads the manifest only — the agent is never hit for
+        # listing/sizes (its map has no /read for a preview).
+        r = self.client.get(
+            f"/ui/albums/{self.album_id}/download/preview", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("13 bytes", r.text)
+        self.assertIn("2 files", r.text)
+
+    def test_offline_agent_degrades_availability(self):
+        # An unreachable agent reads as unavailable (so _downloads_enabled hides
+        # the links), while the metadata page still renders — listings are
+        # DB-side. available() must never raise.
+        import requests
+        storage._health.clear()
+        with patch.object(self.agent, "get",
+                          side_effect=requests.ConnectionError("x")):
+            store = storage.get_storage(self.db)
+            self.assertFalse(store.available())
+        # The artist page still renders despite the collection host being down.
+        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+
+
 class DownloadPlanCacheTest(unittest.TestCase):
     """Direct coverage of the _stash_plan/_take_plan TTL + eviction semantics
     that the end-to-end DownloadTest can't easily force (no httpx needed)."""

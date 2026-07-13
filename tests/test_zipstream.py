@@ -62,6 +62,16 @@ class ZipStreamTest(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(b"".join(chunks))) as zf:
             self.assertEqual(len(zf.read("big.mp3")), 256 * 1024)
 
+    def test_pre_1980_mtime_clamped_not_crashed(self):
+        # ZIP can't store timestamps before 1980; a member with an epoch (1970)
+        # mtime must clamp rather than raise.
+        blobs = {"a.mp3": b"x"}
+        members = [_member("a.mp3", b"x", mtime=0.0)]
+        blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertEqual(zf.namelist(), ["a.mp3"])
+            self.assertEqual(zf.getinfo("a.mp3").date_time[0], 1980)
+
     def test_empty_members_yield_valid_empty_zip(self):
         blob = b"".join(zipstream.zip_stream([], _opener({})))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:

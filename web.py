@@ -371,7 +371,7 @@ def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
                 "audition_by_album": {}}
     audition = {}
     store = storage.get_storage(db)
-    if store is not None:
+    if store is not None and store.available():
         for a in albums:
             if not a["owned"]:
                 continue
@@ -1352,7 +1352,13 @@ _FILENAME_BAD_RE = re.compile(r'[\x00-\x1f"\\/:*?<>|]')
 
 
 def _downloads_enabled(request: Request) -> bool:
-    return storage.get_storage(request.app.state.db) is not None
+    """Whether to show download/audition links: a backend is configured AND
+    currently reachable. For a remote collection this hides the links (and the
+    audition player) while the collection host is offline, rather than offering
+    ones that would fail — a cached probe keeps it cheap. Local is always
+    reachable once configured."""
+    store = storage.get_storage(request.app.state.db)
+    return store is not None and store.available()
 
 
 def _safe_filename(name: str) -> str:
@@ -2416,7 +2422,7 @@ def album_tracks(request: Request, album_id: int):
     # player JS in base.html drives playback). The file walk is stashed as
     # an 'album-listen' plan so per-track streams don't re-walk the dir.
     store = storage.get_storage(db)
-    if album["owned"] and store is not None:
+    if album["owned"] and store is not None and store.available():
         members = store.list_album(album)
         files = _audition_files(members)
         if any(f["playable"] for f in files):
