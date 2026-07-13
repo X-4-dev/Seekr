@@ -2511,9 +2511,10 @@ class DownloadTest(_MusicRootFixture):
 
 
 class AuditionTest(_MusicRootFixture):
-    """In-browser audition of an owned album: the listen panel lists the
-    album's on-disk audio files and the stream endpoint serves one inline
-    with Range support so the <audio> element can seek."""
+    """In-browser audition of an owned album: its tracks panel renders the
+    on-disk audio files as play rows and the stream endpoint serves one
+    inline with Range support so the <audio> element can seek. Albums
+    without streamable files fall back to the stored track listing."""
 
     _FILES = ("01 one.mp3", "02 two.flac", "cover.jpg", "notes.wma")
 
@@ -2533,12 +2534,12 @@ class AuditionTest(_MusicRootFixture):
         return self.client.get(
             f"/ui/albums/{album_id}/stream?index={index}", headers=headers, **kw)
 
-    # --- listen panel -----------------------------------------------------
+    # --- tracks panel (audition variant) ------------------------------------
 
-    def test_listen_panel_lists_playable_files_with_stream_urls(self):
+    def test_tracks_panel_lists_playable_files_with_stream_urls(self):
         self._enable()
         album_id = self._listen_album()
-        r = self.client.get(f"/ui/albums/{album_id}/listen", headers=_HEADERS)
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         # The panel carries the stream URL base (with a plan token) once;
         # each playable row carries its member index. Sorted walk order:
@@ -2556,37 +2557,69 @@ class AuditionTest(_MusicRootFixture):
         self.assertIn("not streamable", r.text)
         self.assertIn("<audio", r.text)
 
-    def test_listen_panel_404_when_downloads_disabled(self):
+    def test_tracks_panel_prefers_audition_over_stored_listing(self):
+        self._enable()
+        album_id = self._listen_album()
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "Mysterons"}])
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertIn('data-index="0"', r.text)
+        self.assertNotIn("Mysterons", r.text)
+
+    def test_tracks_panel_plain_when_downloads_disabled(self):
         self.music.mkdir(exist_ok=True)  # root exists but setting unset
         album_id = self._listen_album()
-        self.assertEqual(self.client.get(
-            f"/ui/albums/{album_id}/listen", headers=_HEADERS).status_code, 404)
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("data-index", r.text)
+        self.assertNotIn("<audio", r.text)
 
-    def test_listen_panel_404_when_not_owned(self):
+    def test_tracks_panel_plain_when_not_owned(self):
         self._enable()
         album_id = self._listen_album(own=False)
-        self.assertEqual(self.client.get(
-            f"/ui/albums/{album_id}/listen", headers=_HEADERS).status_code, 404)
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("data-index", r.text)
+        self.assertNotIn("<audio", r.text)
 
-    def test_listen_panel_message_when_no_streamable_audio(self):
+    def test_tracks_panel_plain_when_no_streamable_audio(self):
         self._enable()
         album_id = self._listen_album(files=("cover.jpg", "notes.wma"))
-        r = self.client.get(f"/ui/albums/{album_id}/listen", headers=_HEADERS)
+        r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
-        self.assertIn("No streamable audio", r.text)
         self.assertNotIn("data-index", r.text)
+        self.assertNotIn("<audio", r.text)
 
-    def test_artist_page_shows_listen_button_when_available(self):
+    def test_expand_all_renders_playable_panels(self):
+        # ?tracks=all pre-fills owned streamable albums with the audition
+        # variant; other albums keep their stored listing.
         self._enable()
-        self._listen_album()
-        r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
-        self.assertIn("/listen", r.text)
+        album_id = self._listen_album()
+        missing_id = self._album("Third", 2008, 2, own=False, files=None)
+        self.db.save_tracks(missing_id, [
+            {"medium_number": 1, "position": 1, "title": "Silence"}])
+        r = self.client.get(f"/ui/artists/{self.aid}/albums?tracks=all",
+                            headers=_HEADERS)
+        self.assertIn("data-stream-base", r.text)
+        self.assertIn('data-index="0"', r.text)
+        self.assertIn("Silence", r.text)
+        # The pre-rendered token is deliberately not stashed (expand-all must
+        # not flood the plan cache) — the first stream self-heals under it.
+        token = re.search(r"plan=([\w-]+)", r.text).group(1)
+        r2 = self.client.get(
+            f"/ui/albums/{album_id}/stream?index=0&plan={token}",
+            headers=_HEADERS)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.content, b"0123456789")
 
-    def test_artist_page_hides_listen_button_when_disabled(self):
-        self.music.mkdir(exist_ok=True)
+    def test_artist_page_has_no_listen_button(self):
+        # The audition player lives inside the tracks panel now — no
+        # separate listen button even when streaming is available.
+        self._enable()
         self._listen_album()
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
         self.assertNotIn("/listen", r.text)
+        self.assertIn("/tracks", r.text)
 
     # --- stream endpoint ----------------------------------------------------
 
@@ -2688,10 +2721,10 @@ class AuditionTest(_MusicRootFixture):
         self.assertEqual(ranged["planned_bytes"], 4)
         self.assertEqual(ranged["bytes_sent"], 4)
 
-    def test_stream_reuses_listen_plan_without_rewalk(self):
+    def test_stream_reuses_tracks_panel_plan_without_rewalk(self):
         self._enable()
         album_id = self._listen_album()
-        panel = self.client.get(f"/ui/albums/{album_id}/listen",
+        panel = self.client.get(f"/ui/albums/{album_id}/tracks",
                                 headers=_HEADERS)
         token = re.search(r"plan=([\w-]+)", panel.text).group(1)
         with patch.object(web, "_zip_members",
@@ -2886,12 +2919,12 @@ class RoleAccessTest(_RouteFixture):
         r = self.client.get(f"/ui/albums/{albums[0]['id']}/download")
         self.assertNotEqual(r.status_code, 403)
 
-    def test_downloader_listen_and_stream_not_role_blocked(self):
+    def test_downloader_tracks_and_stream_not_role_blocked(self):
         # Auditioning owned albums is part of the downloader surface; the
         # default-deny allowlist must carry both audition routes.
         aid, albums = self._owned_and_missing_artist()
         self._login("dl", "dlpass1234")
-        for path in (f"/ui/albums/{albums[0]['id']}/listen",
+        for path in (f"/ui/albums/{albums[0]['id']}/tracks",
                      f"/ui/albums/{albums[0]['id']}/stream?index=0"):
             with self.subTest(path=path):
                 r = self.client.get(path, follow_redirects=False)

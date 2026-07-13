@@ -119,19 +119,43 @@
     });
 
     // Audition player: delegated handlers so they cover every HTMX-swapped
-    // listen panel. Clicking a track row streams that file through the
-    // panel's shared <audio>; when a track ends, playback auto-advances to
-    // the next playable row until the album is done. A failed load marks
-    // the row and stops. Closing the panel (the shared tracks-toggle
-    // handler empties it) detaches the <audio>, which halts playback.
+    // tracks panel (owned albums render their track rows as play buttons).
+    // Clicking a track row streams that file through the panel's <audio>;
+    // starting one first silences every other open panel, so only one
+    // track ever plays regardless of how many albums are expanded. When a
+    // track ends, playback auto-advances to the next playable row, and a
+    // finished album chains into the next owned album in the table —
+    // auto-opening its tracks panel when it isn't already expanded. A
+    // failed load marks the row and stops. Closing the panel (the shared
+    // tracks-toggle handler empties it) detaches the <audio>, which halts
+    // playback.
     (function () {
       function rows(panel) {
         return Array.prototype.slice.call(
           panel.querySelectorAll(".listen-track"));
       }
+      function stopOthers(panel) {
+        Array.prototype.slice.call(
+          document.querySelectorAll(".album-listen-panel")
+        ).forEach(function (other) {
+          if (other === panel) return;
+          var audio = other.querySelector("audio");
+          if (audio && audio.getAttribute("src")) {
+            audio.pause();
+            // Dropping src (plus load()) aborts any in-flight buffering
+            // rather than just pausing on top of an open stream.
+            audio.removeAttribute("src");
+            audio.load();
+          }
+          rows(other).forEach(function (b) { b.classList.remove("playing"); });
+        });
+      }
+      var pendingAuto = null;  // panel td id an album chain is waiting on
       function play(panel, btn) {
         var audio = panel.querySelector("audio");
         if (!audio) return;
+        pendingAuto = null;  // a direct play overrides an in-flight chain
+        stopOthers(panel);
         rows(panel).forEach(function (b) {
           b.classList.remove("playing", "play-failed");
         });
@@ -140,6 +164,52 @@
           "&index=" + btn.getAttribute("data-index");
         audio.play();
       }
+      // Album chaining: when an album finishes, continue with the first
+      // track of the next owned album below it (owned rows are the only
+      // ones that can hold an audition panel). If that album's panel isn't
+      // expanded, auto-open it through the shared tracks-toggle so the
+      // chain composes with panel state; pendingAuto remembers which swap
+      // to resume on. An auto-opened album with nothing playable (plain
+      // listing) is closed again and the hunt moves on.
+      function nextAlbumPlay(group) {
+        if (!group) return;
+        for (var g = group.nextElementSibling; g; g = g.nextElementSibling) {
+          if (!g.matches || !g.matches(".album-group") ||
+              !g.querySelector(".badge.owned")) continue;
+          var track = g.querySelector(".listen-track");
+          if (track) {
+            play(track.closest(".album-listen-panel"), track);
+            return;
+          }
+          var btn = g.querySelector(".tracks-toggle");
+          var sel = btn && btn.getAttribute("hx-target");
+          var td = sel ? document.querySelector(sel) : null;
+          if (btn && td && !td.firstElementChild) {
+            pendingAuto = td.id;
+            btn.click();  // the toggle handler + htmx load the panel
+            return;
+          }
+          // Panel already open but not playable — try the next album.
+        }
+      }
+      document.body.addEventListener("htmx:afterSwap", function (e) {
+        if (!pendingAuto || e.target.id !== pendingAuto) return;
+        pendingAuto = null;
+        var track = e.target.querySelector(".listen-track");
+        if (track) {
+          play(track.closest(".album-listen-panel"), track);
+          return;
+        }
+        // Emptied before this ran = collapsed mid-load (user cancelled).
+        if (!e.target.firstElementChild) return;
+        // Loaded but nothing playable: undo the auto-open, keep hunting.
+        var btn = document.querySelector(
+          '.tracks-toggle[hx-target="#' + e.target.id + '"]');
+        if (btn) btn.setAttribute("aria-expanded", "false");
+        var group = e.target.closest(".album-group");
+        e.target.replaceChildren();
+        nextAlbumPlay(group);
+      });
       document.addEventListener("click", function (e) {
         var btn = e.target.closest(".listen-track");
         if (!btn) return;
@@ -156,8 +226,12 @@
         var next = all[all.findIndex(function (b) {
           return b.classList.contains("playing");
         }) + 1];
-        if (next) play(panel, next);
-        else all.forEach(function (b) { b.classList.remove("playing"); });
+        if (next) {
+          play(panel, next);
+        } else {
+          all.forEach(function (b) { b.classList.remove("playing"); });
+          nextAlbumPlay(panel.closest(".album-group"));
+        }
       }, true);
       document.addEventListener("error", function (e) {
         if (!e.target.matches || !e.target.matches(".album-listen-panel audio")) return;

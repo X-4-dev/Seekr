@@ -229,8 +229,7 @@ _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui/genres"),                   # Browse-by-genre subpage
     _compile("GET", r"/ui/artists/{id}"),             # Artist page
     _compile("GET", r"/ui/artists/{id}/albums"),      # Album table fragment
-    _compile("GET", r"/ui/albums/{id}/tracks"),       # Track listing
-    _compile("GET", r"/ui/albums/{id}/listen"),       # Audition panel
+    _compile("GET", r"/ui/albums/{id}/tracks"),       # Track listing / audition
     _compile("GET", r"/ui/albums/{id}/stream"),       # Audition audio stream
     _compile("GET", r"/ui/albums/{id}/download"),     # Per-album ZIP
     _compile("GET", r"/ui/albums/{id}/download/preview"),   # Per-album size modal

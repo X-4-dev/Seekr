@@ -357,17 +357,40 @@ def _prepare_albums(
 
 def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
     """Context for the albums table's expand-all-tracks state: the normalized
-    `tracks` flag plus, when expanded, every listed album's track listing from
-    one bulk query. The expand-all control re-renders the fragment with
-    ?tracks=all instead of firing one /tracks request per album row — the
-    state rides the fragment params exactly like sort and the filters, so it
-    survives filter/sort changes for free."""
+    `tracks` flag plus, when expanded, every listed album's panel content —
+    the audition variant (playable on-disk files) for owned albums with
+    streamable audio, the stored track listing from one bulk query for the
+    rest. The expand-all control re-renders the fragment with ?tracks=all
+    instead of firing one /tracks request per album row — the state rides the
+    fragment params exactly like sort and the filters, so it survives
+    filter/sort changes for free."""
     tracks = "all" if tracks == "all" else "none"
-    tracks_by_album = (
-        db.get_tracks_for_albums([a["id"] for a in albums])
-        if tracks == "all" else {}
-    )
-    return {"tracks": tracks, "tracks_by_album": tracks_by_album}
+    if tracks != "all":
+        return {"tracks": tracks, "tracks_by_album": {},
+                "audition_by_album": {}}
+    audition = {}
+    root = _music_root(db)
+    if root is not None:
+        for a in albums:
+            if not a["owned"]:
+                continue
+            files = _audition_files(_album_members(db, root, a))
+            if any(f["playable"] for f in files):
+                # The token is fresh but deliberately NOT stashed: expanding
+                # all tracks would otherwise push one plan per owned album
+                # into the shared cache, evicting pending download plans
+                # (_PLAN_MAX). The stream endpoint's cache-miss self-heal
+                # re-walks and stashes under this token on the first track
+                # actually played, so only auditioned albums occupy slots.
+                audition[a["id"]] = {
+                    "files": files,
+                    "stream_base": (f"/ui/albums/{a['id']}/stream"
+                                    f"?plan={secrets.token_urlsafe(16)}"),
+                }
+    tracks_by_album = db.get_tracks_for_albums(
+        [a["id"] for a in albums if a["id"] not in audition])
+    return {"tracks": tracks, "tracks_by_album": tracks_by_album,
+            "audition_by_album": audition}
 
 
 def _albums_fragment(
@@ -1944,13 +1967,13 @@ def artist_download_file(
 
 # --- Audition streaming: in-browser playback of an owned album's files ------
 #
-# The listen panel (GET .../listen) lists an owned album's on-disk audio
-# files; the stream endpoint serves one of them inline with single-range
-# support (browsers need Range for <audio> seeking). Reuses the download
-# plan cache under its own "album-listen" kind so an audition never
-# consumes or collides with a pending download plan. Every stream request
-# logs a download_log row (kind "album-stream") with the bytes actually
-# delivered — streaming a FLAC album moves the same gigabytes as
+# The tracks panel (GET .../tracks) renders an owned album's on-disk audio
+# files as play rows; the stream endpoint serves one of them inline with
+# single-range support (browsers need Range for <audio> seeking). Reuses
+# the download plan cache under its own "album-listen" kind so an audition
+# never consumes or collides with a pending download plan. Every stream
+# request logs a download_log row (kind "album-stream") with the bytes
+# actually delivered — streaming a FLAC album moves the same gigabytes as
 # downloading it, so it must stay visible to the account-sharing monitor.
 
 # Formats modern browsers decode natively, with the MIME types the <audio>
@@ -2005,21 +2028,10 @@ def _parse_range(header: Optional[str], size: int):
     return None  # "bytes=-"
 
 
-@router.get("/ui/albums/{album_id}/listen", include_in_schema=False)
-def album_listen(request: Request, album_id: int):
-    """The audition panel for one owned album: its streamable files as play
-    rows plus a shared <audio> element (the player JS in base.html drives
-    playback and auto-advance). Stashes the file walk as an 'album-listen'
-    plan so the per-track stream requests don't re-walk the directory."""
-    db = request.app.state.db
-    root = _music_root(db)
-    album = db.get_album(album_id)
-    if root is None or album is None:
-        return Response(status_code=status.HTTP_404_NOT_FOUND)
-    members = _album_members(db, root, album)
-    if not members:
-        return Response(status_code=status.HTTP_404_NOT_FOUND)
-    token = _stash_plan(request.app, "album-listen", album_id, members)
+def _audition_files(members: list[tuple[str, Path]]) -> list[dict]:
+    """The audio members of an album walk as audition rows for the tracks
+    panel: member index (the stream endpoint's selector), display name, and
+    whether a browser can decode it."""
     files = []
     for i, (arcname, _path) in enumerate(members):
         ext = Path(arcname).suffix.lower()
@@ -2032,16 +2044,7 @@ def album_listen(request: Request, album_id: int):
             "name": arcname.split("/", 1)[-1],
             "playable": ext in _STREAM_TYPES,
         })
-    return templates.TemplateResponse(
-        request,
-        "_album_listen.html",
-        {
-            "album_id": album_id,
-            "files": files,
-            "stream_base": f"/ui/albums/{album_id}/stream?plan={token}",
-            "any_playable": any(f["playable"] for f in files),
-        },
-    )
+    return files
 
 
 @router.get("/ui/albums/{album_id}/stream", include_in_schema=False)
@@ -2052,7 +2055,7 @@ def album_stream(
     plan: Optional[str] = None,
 ):
     """One audio file of an owned album, served inline for the audition
-    player. `index` selects the member from the walk the listen panel
+    player. `index` selects the member from the walk the tracks panel
     stashed under `plan`; a cache miss re-walks the dir so tokenless or
     expired requests still resolve. Non-streamable members 404 — this
     endpoint is strictly the playable-audio surface, the download endpoints
@@ -2452,6 +2455,25 @@ def album_tracks(request: Request, album_id: int):
     # the owned filter) — don't let ID enumeration reveal their listings.
     if album is None or (not _is_member(request) and not album["owned"]):
         return Response(status_code=status.HTTP_404_NOT_FOUND)
+    # An owned album with browser-decodable files gets the audition variant:
+    # its on-disk files as click-to-play rows plus the <audio> element (the
+    # player JS in base.html drives playback). The file walk is stashed as
+    # an 'album-listen' plan so per-track streams don't re-walk the dir.
+    root = _music_root(db)
+    if album["owned"] and root is not None:
+        members = _album_members(db, root, album)
+        files = _audition_files(members)
+        if any(f["playable"] for f in files):
+            token = _stash_plan(request.app, "album-listen", album_id, members)
+            return templates.TemplateResponse(
+                request,
+                "_album_tracks.html",
+                {
+                    "album_id": album_id,
+                    "files": files,
+                    "stream_base": f"/ui/albums/{album_id}/stream?plan={token}",
+                },
+            )
     return templates.TemplateResponse(
         request,
         "_album_tracks.html",

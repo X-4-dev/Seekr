@@ -1,7 +1,24 @@
-<div class="album-tracks-panel">
+<div class="album-tracks-panel{% if files %} album-listen-panel{% endif %}"
+     {%- if files %} data-stream-base="{{ stream_base }}"{% endif %}>
   {# No hide control here — a second click on the originating "tracks" button
-     clears this panel (see the tracks-toggle handler in base.html). #}
-  {% if media %}
+     clears this panel (see the tracks-toggle handler in base.html); for the
+     audition variant that also detaches the <audio>, halting playback. #}
+  {% if files %}
+  {# Audition variant (owned album with streamable files): each on-disk
+     track is a play row wired to the player JS in base.html. #}
+  <ol class="listen-list">
+    {% for f in files %}
+    {% if f.playable %}
+    <li><button type="button" class="link listen-track"
+                data-index="{{ f.index }}">{{ f.name }}</button></li>
+    {% else %}
+    <li class="listen-unplayable muted">{{ f.name }}
+      <span class="badge">not streamable</span></li>
+    {% endif %}
+    {% endfor %}
+  </ol>
+  <audio controls preload="none"></audio>
+  {% elif media %}
     {% for medium in media %}
       {% if media|length > 1 %}
         <p class="medium-label muted">Disc {{ medium.mediumNumber }}</p>
