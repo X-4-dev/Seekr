@@ -113,8 +113,8 @@ Local-only — **git-ignored, create by hand** (not committed):
 `.env` is **not tracked** — the repo-root `.gitignore` ignores every `.env` (it holds
 secrets-shaped values). A fresh checkout won't have it; author it yourself (§10 documents
 every key). The committed `env.example` at the repo root is the nearest template. Because
-it's ignored, edits to it — e.g. flipping `PROXY_URL` — never show up in `git status` and
-are yours alone to manage.
+it's ignored, edits to it — e.g. rotating a token or repointing `PROXY_URL` — never show up
+in `git status` and are yours alone to manage.
 
 Empty `.gitkeep` files keep the `media/*` and `slskd/` dirs present on a fresh checkout so
 the bind mounts resolve. The Seekr **database itself does not live in any of these dirs** —
@@ -328,7 +328,7 @@ by hand from the keys below; it is not part of a fresh checkout.
 | `SEEKR_INSECURE_COOKIES` | `1` | Drops the cookie `Secure` flag so sessions work over plain `http://localhost`. |
 | `SEEKR_ENABLE_DOCS` | `1` | Serves interactive API docs at `/docs`. |
 | `DISCOGS_TOKEN` | set | Set to exercise live Discogs sync/search; blank = browse the imported DB only. |
-| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | empty / `default` / `1` | **No proxy.** Prod uses a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `default` / `15` | **15-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. Prod runs a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
 
 `SEEKR_DB_PATH=/db/seekr.db` and `SOULARR_URL=http://soularr:8265` are set in
 `docker-compose.yml`, not `.env`.
@@ -570,9 +570,11 @@ these manually. Items 1–3 are forced by this Windows test box.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
    `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
    any prod build args.
-4. **No proxy** — `.env` has `PROXY_URL=` empty (per operator, "no proxy for now"). Prod runs a
-   6-IP proxy rotator (`RATE_LIMIT_PROFILE`, `PROXY_IP_COUNT`). Enabling it materially changes
-   Seekr's outbound source throughput profile.
+4. **Proxy pool size** — the test env routes Seekr's outbound source traffic through a **15-IP
+   tailnet proxy rotator** (`PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15`,
+   `RATE_LIMIT_PROFILE=default`). Prod runs a **6-IP** rotator, so per-IP rate-limit math and
+   egress headroom differ — the test env can drive sync/import harder. Set `PROXY_IP_COUNT` to
+   match whichever pool you're profiling against.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
 6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's
