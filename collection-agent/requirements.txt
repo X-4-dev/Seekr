@@ -1,0 +1,10 @@
+# Collection-host image: the byte-serving agent + the bundled `seekr` CLI.
+#
+# Agent (collection_agent.py) — a lean FastAPI service; no server modules.
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+# seekr CLI (scan / import-collection) — talks to the Seekr server over HTTP and
+# reads file tags for id-based album matching.
+requests>=2.31.0
+mutagen>=1.47.0
+tqdm>=4.66.0
