@@ -58,8 +58,10 @@ Then scan the collection from inside the container (paths default to `/music`):
 
 ```sh
 docker exec -it collection-agent seekr scan --incremental
-# first time, after deploying the manifest feature, run a full scan once to
-# backfill manifests for the existing collection:
+# Run a FULL scan (omit --incremental) once to backfill the file manifests:
+# on first deploy of the manifest feature, and after any DB rebuild/restore
+# (which leaves albums owned but their album_files manifest empty). Incremental
+# skips unchanged dirs, so it never re-walks them to rebuild the manifest.
 docker exec -it collection-agent seekr scan
 ```
 
@@ -86,3 +88,43 @@ docker exec -it collection-agent seekr scan
 
 `path` is relative to `SEEKR_COLLECTION_ROOT`; `..`, absolute paths, backslashes
 and symlink escapes are refused (`pathsafe`, shared with the server).
+
+## Troubleshooting
+
+### Downloads/audition 404 in the UI (`GET /ui/albums/<id>/download/preview` → 404)
+
+In remote mode Seekr lists an album's files from its **DB file manifest**
+(`album_files`), not by asking this agent — the agent only streams bytes. When
+that manifest is empty for an album there's nothing to list, so the download and
+audition actions 404 even though the album shows as owned (the button renders on
+`owned` + `path`, which can both be set while the manifest is missing).
+
+The manifest goes empty whenever ownership survives but `album_files` doesn't —
+most often **after a DB rebuild or restore**, or when only
+`seekr scan --incremental` has run (incremental skips unchanged dirs, so it never
+re-walks them to rebuild the manifest).
+
+Confirm it's the manifest, against the **Seekr server's** DB (not this agent):
+
+```sh
+# one album (id from the 404 URL):
+sqlite3 seekr.db "SELECT count(*) FROM album_files WHERE album_id=<id>;"
+# library-wide — owned albums vs. those missing a manifest (equal == all empty):
+sqlite3 seekr.db "SELECT
+  (SELECT count(*) FROM albums WHERE owned=1 AND path IS NOT NULL),
+  (SELECT count(*) FROM albums a WHERE a.owned=1 AND a.path IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM album_files f WHERE f.album_id=a.id));"
+```
+
+Fix: run a **full** scan (omit `--incremental`) from inside the agent so it
+re-walks every album dir and re-pushes the manifest for all owned albums:
+
+```sh
+docker exec -it collection-agent seekr scan
+```
+
+It's working when `POST /albums/files` shows up in the Seekr server log and the
+`album_files` count above climbs past 0. The scan pushes over
+`SEEKR_URL`/`SEEKR_API_KEY`; if those are wrong the scan runs but silently reaches
+nothing (no `/albums/*` calls in the Seekr log) — a transposed tailnet IP in
+`SEEKR_URL` is an easy way to hit this.
