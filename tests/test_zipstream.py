@@ -1,36 +1,43 @@
 """Tests for the streaming ZIP builder behind the album download endpoints:
 archives round-trip through zipfile, entries are STORED, big files actually
-stream in multiple chunks, and unreadable members are skipped."""
+stream in multiple chunks, and members whose opener raises are skipped.
+
+The builder is backend-agnostic: it takes storage.Member tuples plus an
+`opener(member) -> byte iterator`, so these tests drive it with an in-memory
+opener rather than the filesystem."""
 
 from __future__ import annotations
 
 import io
-import tempfile
 import unittest
 import zipfile
-from pathlib import Path
 
+import storage
 import zipstream
 
 
+def _member(arcname: str, data: bytes, mtime: float = 1_000_000_000.0):
+    return storage.Member(
+        arcname=arcname, relpath=arcname, size=len(data), mtime=mtime)
+
+
+def _opener(blobs: dict):
+    """An opener backed by an in-memory {relpath: bytes} map; a missing
+    relpath raises OSError so the builder skips it (as a vanished file would)."""
+    def _open(member):
+        try:
+            data = blobs[member.relpath]
+        except KeyError as exc:
+            raise FileNotFoundError(member.relpath) from exc
+        return iter([data])
+    return _open
+
+
 class ZipStreamTest(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.root = Path(self._tmp.name)
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def _file(self, name: str, data: bytes) -> Path:
-        p = self.root / name
-        p.write_bytes(data)
-        return p
-
     def test_round_trip(self):
-        a = self._file("a.mp3", b"alpha-bytes")
-        b = self._file("b.mp3", b"beta-bytes")
-        blob = b"".join(zipstream.zip_stream(
-            [("Album/a.mp3", a), ("Album/b.mp3", b)]))
+        blobs = {"Album/a.mp3": b"alpha-bytes", "Album/b.mp3": b"beta-bytes"}
+        members = [_member(k, v) for k, v in blobs.items()]
+        blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             self.assertIsNone(zf.testzip())
             self.assertEqual(zf.namelist(), ["Album/a.mp3", "Album/b.mp3"])
@@ -40,24 +47,40 @@ class ZipStreamTest(unittest.TestCase):
                 self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
 
     def test_large_file_yields_multiple_chunks(self):
-        big = self._file("big.mp3", b"\x5a" * (256 * 1024))
+        data = b"\x5a" * (256 * 1024)
+        blobs = {"big.mp3": data}
+
+        def _chunked_opener(member):
+            # Emulate a backend that yields the file in 64 KiB reads.
+            return (data[i:i + 64 * 1024] for i in range(0, len(data), 64 * 1024))
+
+        members = [_member("big.mp3", data)]
         chunks = list(zipstream.zip_stream(
-            [("big.mp3", big)], chunk_size=64 * 1024))
+            members, _chunked_opener, chunk_size=64 * 1024))
         # One yield per 64 KiB read plus header/trailer flushes.
         self.assertGreaterEqual(len(chunks), 4)
         with zipfile.ZipFile(io.BytesIO(b"".join(chunks))) as zf:
             self.assertEqual(len(zf.read("big.mp3")), 256 * 1024)
 
+    def test_pre_1980_mtime_clamped_not_crashed(self):
+        # ZIP can't store timestamps before 1980; a member with an epoch (1970)
+        # mtime must clamp rather than raise.
+        blobs = {"a.mp3": b"x"}
+        members = [_member("a.mp3", b"x", mtime=0.0)]
+        blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertEqual(zf.namelist(), ["a.mp3"])
+            self.assertEqual(zf.getinfo("a.mp3").date_time[0], 1980)
+
     def test_empty_members_yield_valid_empty_zip(self):
-        blob = b"".join(zipstream.zip_stream([]))
+        blob = b"".join(zipstream.zip_stream([], _opener({})))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             self.assertEqual(zf.namelist(), [])
 
     def test_unreadable_member_skipped(self):
-        a = self._file("a.mp3", b"alpha")
-        missing = self.root / "gone.mp3"
-        blob = b"".join(zipstream.zip_stream(
-            [("gone.mp3", missing), ("a.mp3", a)]))
+        blobs = {"a.mp3": b"alpha"}
+        members = [_member("gone.mp3", b""), _member("a.mp3", b"alpha")]
+        blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             self.assertEqual(zf.namelist(), ["a.mp3"])
 

@@ -44,6 +44,7 @@ class CatalogTest(unittest.TestCase):
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
                 "SEEKR_DEDUPE_ALBUMS", "SEEKR_POPULAR_TRACKS_DEFAULT",
                 "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
+                "SEEKR_COLLECTION_MODE", "SEEKR_COLLECTION_URL",
             ]),
         )
 

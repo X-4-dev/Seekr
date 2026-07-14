@@ -1,0 +1,74 @@
+# Opt-in overlay: add the remote-collection agent and flip Seekr into remote mode.
+#
+# This is SEPARATE from the transfer-load stack (docker-compose.yml). Layer it on
+# only when you want to build / connect / test / profile the collection-agent
+# container (the Tailscale-decoupled byte-serving + bundled `seekr` CLI image).
+# Leaving it off keeps the default Seekr↔Soularr↔slskd stack exactly as-is.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d --build
+#
+# When done, drop the overlay so Seekr goes back to LOCAL mode:
+#   docker compose -f docker-compose.yml -f docker-compose.agent.yml down
+#   docker compose up -d          # transfer-load stack, local collection mode
+#
+# See README.md §12 for the full build/connect/test/profile walkthrough.
+
+services:
+  # --------------------------------------------------------------------------
+  # collection-agent — built from the REPO ROOT (../..) with collection-agent/
+  # Dockerfile so it can copy the shared pathsafe.py + collection_agent.py + the
+  # `seekr` CLI. Serves file bytes on :8266 over profile-net; Seekr proxies to it
+  # at http://collection-agent:8266. Also holds the bundled CLI you scan with:
+  #   docker compose ... exec collection-agent seekr scan
+  # --------------------------------------------------------------------------
+  collection-agent:
+    build:
+      context: ..
+      dockerfile: collection-agent/Dockerfile
+    image: seekr-collection-agent:latest
+    container_name: collection-agent
+    hostname: collection-agent
+    environment:
+      # Shared secret Seekr sends as X-API-Key. Must equal the seekr service's
+      # SEEKR_COLLECTION_KEY below.
+      - SEEKR_COLLECTION_KEY=collection-dev-key
+      # The bundled `seekr scan` pushes owned albums + file manifests here (the
+      # reverse direction from SEEKR_COLLECTION_KEY). seekr:8000 on profile-net,
+      # authed with the same API key the rest of the stack uses.
+      - SEEKR_URL=http://seekr:8000
+      - SEEKR_API_KEY=example-seekr-api-key
+    volumes:
+      # Drop real music under ./agent-music (git-ignored). This is the ONLY
+      # collection the agent can actually serve bytes for — the 1.27M seeded
+      # Discogs rows in the DB have no files on this box (see README.md §12).
+      - ./agent-music:/music:ro
+      # Persist the incremental-scan signature cache across restarts.
+      - collection-agent-data:/data
+    # Optional: lets you inject tailnet-like RTT with `tc netem` for realistic
+    # latency profiling (README.md §12.4). Needs iproute2 in the container:
+    #   docker compose ... exec -u 0 collection-agent \
+    #     sh -c 'apt-get update && apt-get install -y iproute2'
+    #   docker compose ... exec -u 0 collection-agent tc qdisc add dev eth0 root netem delay 15ms 3ms
+    cap_add:
+      - NET_ADMIN
+    restart: unless-stopped
+    networks:
+      - profile-net
+
+  # --------------------------------------------------------------------------
+  # Seekr — merged onto the base service. Only adds the remote-collection env;
+  # everything else (build, DB volume, healthcheck, limits) comes from the base
+  # compose. SEEKR_COLLECTION_MODE is restart_required, so this takes effect on
+  # the (re)create that layering the overlay performs.
+  # --------------------------------------------------------------------------
+  seekr:
+    environment:
+      - SEEKR_COLLECTION_MODE=remote
+      - SEEKR_COLLECTION_URL=http://collection-agent:8266
+      - SEEKR_COLLECTION_KEY=collection-dev-key
+    depends_on:
+      - collection-agent
+
+volumes:
+  collection-agent-data:
+    name: collection-agent-data

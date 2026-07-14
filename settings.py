@@ -262,10 +262,42 @@ SECTIONS = (
             Setting(
                 "SEEKR_MUSIC_ROOT", KIND_PLAIN, "downloads disabled",
                 "Path to the music library as this server sees it (the "
-                "read-only mount inside the container, e.g. /music). Enables "
-                "ZIP downloads of owned albums at the locations reported by "
+                "read-only mount inside the container, e.g. /music). Used when "
+                "SEEKR_COLLECTION_MODE is 'local'. Enables ZIP downloads and "
+                "audition of owned albums at the locations reported by "
                 "`seekr scan`. Blank disables and hides the download links.",
                 editable=True,
+            ),
+        ),
+    },
+    {
+        "title": "Remote collection",
+        "vars": (
+            Setting(
+                "SEEKR_COLLECTION_MODE", KIND_PLAIN, "local",
+                "Where Seekr reads the music collection from. 'local' (default) "
+                "serves the SEEKR_MUSIC_ROOT mount; 'remote' proxies a "
+                "collection agent over the tailnet (SEEKR_COLLECTION_URL/_KEY), "
+                "serving listings from the DB manifest and streaming bytes from "
+                "the agent. Changing the mode needs a restart.",
+                editable=True, restart_required=True,
+                value_type="enum", choices=("local", "remote"),
+                default="local",
+            ),
+            Setting(
+                "SEEKR_COLLECTION_URL", KIND_URL, "remote collection disabled",
+                "Base URL of the collection agent on the tailnet, e.g. "
+                "http://100.64.0.x:8266 (no trailing path). Only used when "
+                "SEEKR_COLLECTION_MODE is 'remote'; blank there disables and "
+                "hides the download/play links.",
+                editable=True, value_type="url",
+            ),
+            Setting(
+                "SEEKR_COLLECTION_KEY", KIND_SECRET, "agent auth disabled",
+                "Shared secret seekr sends as X-API-Key to the collection "
+                "agent; must equal the agent's SEEKR_COLLECTION_KEY. Only used "
+                "when SEEKR_COLLECTION_MODE is 'remote'.",
+                sensitive=True,
             ),
         ),
     },

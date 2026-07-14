@@ -1831,6 +1831,10 @@ def _scan_mark_owned_for_dir(
             if sample is not None else []
         )
         relpath = _album_relpath(ctx.music_root, album_dir)
+        # The dir-relative file manifest (all files, sizes, mtimes), read once
+        # and pushed for every matched contributor row — like genres. Lets a
+        # remote collection backend list this album from the DB.
+        files = _read_album_files(album_dir)
 
         # Own the release under EVERY resolved artist that lists it (not just
         # the first): a collaboration folder's release is in each contributor's
@@ -1863,6 +1867,7 @@ def _scan_mark_owned_for_dir(
 
             if sample is not None:
                 _set_album_genres(ctx, matched["id"], matched["title"], genres)
+            _set_album_files(ctx, matched["id"], matched["title"], files)
 
             if matched.get("owned"):
                 _bump(ctx, "albums_already_owned")
@@ -2313,9 +2318,10 @@ def _run_scan(
                 continue
             new_state.update(fut.result())
 
-    # Push the final partial genre batch before reporting (a dry-run queues
-    # nothing, so this is a no-op there).
+    # Push the final partial genre + manifest batches before reporting (a
+    # dry-run queues nothing, so these are no-ops there).
     _flush_album_genres(ctx)
+    _flush_album_files(ctx)
 
     # A dry-run never converged the server, so don't advance the baseline.
     if not dry_run:
@@ -3049,6 +3055,16 @@ class _CollectionCtx:
     # Same idea for POST /albums/own (the scan's per-artist bulk own): flipped
     # on the first 404/405 so later artists skip straight to per-album posts.
     own_bulk_unsupported: bool = False
+    # Per-album file manifests queued for the bulk endpoint: (album_id, title,
+    # [(relpath, size, mtime), ...]) tuples, flushed every _MANIFEST_BATCH_SIZE
+    # albums and at end of run (_flush_album_files). Lets a remote collection
+    # backend serve listings/size previews from the DB. title is only for
+    # failure logs; the lock covers the list (import-collection's workers append).
+    file_batch: list = field(default_factory=list)
+    file_batch_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Flipped on the first 404/405 from POST /albums/files (server predates the
+    # manifest endpoint); later batches go straight to per-album posts.
+    manifest_bulk_unsupported: bool = False
     # --diagnose: when set, the scan classifies every "no match" with
     # _classify_no_match, logs the cause + nearest candidate, and accumulates
     # the per-album diagnoses below for the end-of-run breakdown.
@@ -3603,6 +3619,133 @@ def _flush_album_genres(ctx: _CollectionCtx) -> None:
         _post_genre_batch(ctx, batch)
 
 
+# ---------------------------------------------------------------------------
+# Per-album file manifest push
+#
+# For every album the scan matches to a DB row, record the files that make up
+# its directory (audio plus cover art, cues, logs — everything the download
+# ZIP carries) with each file's size and mtime, so a remote collection backend
+# can serve listings and size previews from the DB and leave the collection
+# host responsible only for streaming bytes. Mirrors the genre push exactly:
+# batched to the bulk POST /albums/files, per-album fallback for old servers,
+# flushed at end of run.
+# ---------------------------------------------------------------------------
+
+_MANIFEST_BATCH_SIZE = 50
+
+
+def _read_album_files(album_dir: Path) -> list:
+    """Every regular file under album_dir as (relpath, size, mtime), relpath
+    POSIX and relative to album_dir, sorted by relpath. This is the host-side
+    twin of the server's storage._walk: all files ride along (not just audio),
+    symlinks are skipped so a planted link can't smuggle in outside files, and
+    the sort fixes the member order the audition/loose-file endpoints index."""
+    out: list = []
+    for dirpath, dirnames, filenames in os.walk(album_dir, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            try:
+                if p.is_symlink() or not p.is_file():
+                    continue
+                st = p.stat()
+            except OSError:
+                continue
+            out.append((
+                p.relative_to(album_dir).as_posix(), st.st_size, st.st_mtime,
+            ))
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+def _post_album_files_one(
+    ctx: _CollectionCtx, album_id: int, album_title: str, files: list,
+) -> None:
+    """Single-album manifest POST — the pre-bulk wire call, kept as the
+    fallback for servers without POST /albums/files."""
+    res = ctx.client.post(
+        f"/albums/{album_id}/files",
+        {"files": [{"relpath": r, "size": s, "mtime": m} for r, s, m in files]},
+    )
+    if request_failed(res):
+        log.warning("failed to set files for %s (album_id=%d): HTTP %d %s",
+                    album_title, album_id, res.status_code, res.detail)
+        _bump(ctx, "albums_manifest_failed")
+        return
+    _bump(ctx, "albums_manifest_set")
+
+
+def _post_manifest_batch(ctx: _CollectionCtx, batch: list) -> None:
+    """Send one accumulated manifest batch to the bulk endpoint.
+
+    A 404/405 means the server predates POST /albums/files: replay this batch
+    per-album and route every later batch the same way. Other failures drop the
+    whole batch (logged + counted) — the same never-abort contract as genres."""
+    if not ctx.manifest_bulk_unsupported:
+        res = ctx.client.post(
+            "/albums/files",
+            {"items": [
+                {"album_id": aid,
+                 "files": [{"relpath": r, "size": s, "mtime": m}
+                           for r, s, m in files]}
+                for aid, _, files in batch
+            ]},
+            tolerate=(404, 405),
+        )
+        if not request_failed(res):
+            missing = set(res.get("missing") or [])
+            for aid, title, _ in batch:
+                if aid in missing:
+                    log.warning("failed to set files for %s (album_id=%d): "
+                                "no such album", title, aid)
+            _bump(ctx, "albums_manifest_set", len(batch) - len(missing))
+            if missing:
+                _bump(ctx, "albums_manifest_failed", len(missing))
+            return
+        if res.status_code not in (404, 405):
+            log.warning("bulk manifest update failed (%d albums): HTTP %d %s",
+                        len(batch), res.status_code, res.detail)
+            _bump(ctx, "albums_manifest_failed", len(batch))
+            return
+        log.info("server has no bulk manifest endpoint; using per-album posts")
+        ctx.manifest_bulk_unsupported = True
+    for aid, title, files in batch:
+        _post_album_files_one(ctx, aid, title, files)
+
+
+def _set_album_files(
+    ctx: _CollectionCtx, album_id: int, album_title: str, files: list,
+) -> None:
+    """Queue an album's file manifest for the matched row; full batches flush
+    to the bulk endpoint as they fill, and _flush_album_files pushes the
+    remainder at end of run — callers must arrange that.
+
+    Pushed for every matched row regardless of ownership so a re-scan refreshes
+    the manifest (a new/removed track) even on already-owned albums. Skipped
+    (logged only) under --dry-run, and never aborts the scan on failure."""
+    if ctx.dry_run:
+        log.info("[DRY] would set %d manifest files: %s",
+                 len(files), album_title)
+        _bump(ctx, "albums_manifest_set")
+        return
+    with ctx.file_batch_lock:
+        ctx.file_batch.append((album_id, album_title, files))
+        if len(ctx.file_batch) < _MANIFEST_BATCH_SIZE:
+            return
+        batch, ctx.file_batch = ctx.file_batch, []
+    _post_manifest_batch(ctx, batch)
+
+
+def _flush_album_files(ctx: _CollectionCtx) -> None:
+    """Push any manifest updates still queued below the batch threshold. Must
+    run after the last _set_album_files call (end of scan walk / after the
+    import worker pool joins)."""
+    with ctx.file_batch_lock:
+        batch, ctx.file_batch = ctx.file_batch, []
+    if batch:
+        _post_manifest_batch(ctx, batch)
+
+
 def _process_collection_artist(
     ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
 ) -> None:
@@ -3670,6 +3813,10 @@ def _process_collection_artist(
             # them. This is the per-artist-row album id (collaborations have a
             # separate row per contributor), so each gets its own genres.
             _set_album_genres(ctx, matched["id"], matched["title"], album.genres)
+            # The dir-relative file manifest rides on the match too, so a remote
+            # collection backend can list the album from the DB.
+            _set_album_files(ctx, matched["id"], matched["title"],
+                             _read_album_files(Path(album.path)))
 
             relpath = _album_relpath(ctx.music_root, Path(album.path))
 
@@ -3807,9 +3954,10 @@ def _run_import_collection(
 
         progress.close()
 
-        # Workers have joined; push the final partial genre batch so its
-        # results land in the stats below.
+        # Workers have joined; push the final partial genre + manifest batches
+        # so their results land in the stats below.
         _flush_album_genres(ctx)
+        _flush_album_files(ctx)
 
         summary_body = _render_import_summary(
             music_root=music_root,

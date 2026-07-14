@@ -258,10 +258,51 @@ class RunScanTest(unittest.TestCase):
         # The own write is batched into one bulk POST per artist; the item
         # carries the album dir relative to the scan root, POSIX form
         # regardless of host OS.
-        self.assertEqual(fake.post_payloads, [
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
             ("/albums/own",
              {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])
+
+    def test_pushes_file_manifest_for_matched_album(self):
+        # A matched album's full file manifest (all files, not just audio;
+        # dir-relative; sorted) is pushed so a remote backend can list it.
+        d = self.root / "Portishead" / "Dummy (1994)"
+        (d / "CD1").mkdir(parents=True)
+        (d / "01 track.flac").write_bytes(b"\x00" * 5)
+        (d / "cover.jpg").write_bytes(b"\xff\xd8\xff")
+        (d / "CD1" / "02.flac").write_bytes(b"\x00" * 7)
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        files_posts = [pl for p, pl in fake.post_payloads if p == "/albums/files"]
+        self.assertEqual(len(files_posts), 1)
+        items = files_posts[0]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["album_id"], 10)
+        got = [(f["relpath"], f["size"]) for f in items[0]["files"]]
+        self.assertEqual(got, [
+            ("01 track.flac", 5),
+            ("CD1/02.flac", 7),
+            ("cover.jpg", 3),
+        ])
+        self.assertIsInstance(items[0]["files"][0]["mtime"], float)
+
+    def test_dry_run_pushes_no_manifest(self):
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=True)
+        self.assertNotIn("/albums/files", fake.posts)
 
     def test_marks_owned_by_release_group_id_when_title_differs(self):
         # The folder title ("No Answer") differs from the synced canonical
@@ -283,7 +324,8 @@ class RunScanTest(unittest.TestCase):
                           return_value=(["rg-elo-debut"], [])):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
-        self.assertEqual(fake.post_payloads, [
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
             ("/albums/own",
              {"items": [{"album_id": 10,
                          "path": "Electric Light Orchestra/No Answer (1971)"}]}),
@@ -326,7 +368,8 @@ class RunScanTest(unittest.TestCase):
         # (dirs scan in sorted order, so the per-album posts are deterministic).
         self.assertEqual(fake.posts.count("/albums/own"), 1)
         per_album = {p: payload for p, payload in fake.post_payloads
-                     if p != "/albums/own"}
+                     if p not in ("/albums/own", "/albums/files")
+                     and not p.endswith("/files")}
         self.assertEqual(per_album, {
             "/albums/10/own": {"path": "Portishead/Dummy (1994)"},
             "/albums/11/own": {"path": "Portishead/Roseland (1998)"},
@@ -342,7 +385,7 @@ class RunScanTest(unittest.TestCase):
             cli._run_scan(self.root, dry_run=True)
         self.assertEqual(fake.posts, [])
 
-    def test_already_owned_with_matching_path_skipped(self):
+    def test_already_owned_with_matching_path_skips_own_write(self):
         _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
         fake = _FakeClient(
             artists=[{"id": 1, "name": "Portishead"}],
@@ -351,7 +394,11 @@ class RunScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake):
             cli._run_scan(self.root, dry_run=False)
-        self.assertEqual(fake.posts, [])
+        # No own write (already owned, path already correct), but the file
+        # manifest is still recorded so a remote backend can list the album —
+        # a full scan is how existing collections backfill their manifests.
+        self.assertNotIn("/albums/own", fake.posts)
+        self.assertEqual(fake.posts, ["/albums/files"])
 
     def test_already_owned_without_path_backfills(self):
         # Albums owned before path reporting existed get their location
@@ -363,7 +410,8 @@ class RunScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake):
             cli._run_scan(self.root, dry_run=False)
-        self.assertEqual(fake.post_payloads, [
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
             ("/albums/own",
              {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])
@@ -422,10 +470,12 @@ class RunScanTest(unittest.TestCase):
         self.assertEqual(fake.added_payloads[0]["monitor_mode"], "all")
         self.assertIn("/artists", fake.posts)
         self.assertIn("/albums/own", fake.posts)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
         self.assertEqual(
-            fake.post_payloads[-1],
-            ("/albums/own",
-             {"items": [{"album_id": 22, "path": "Boards of Canada/Geogaddi (2002)"}]}),
+            own,
+            [("/albums/own",
+              {"items": [{"album_id": 22,
+                          "path": "Boards of Canada/Geogaddi (2002)"}]})],
         )
 
     def test_dry_run_does_not_add_unknown_artist(self):
@@ -581,7 +631,9 @@ class IncrementalScanTest(unittest.TestCase):
         first = self._fake(owned=0)
         with patch.object(cli, "client", return_value=first):
             cli._run_scan(self.root, dry_run=False, incremental=True)
-        self.assertEqual(first.posts, ["/albums/own"])
+        # The match marks owned (during the scan) and flushes its file manifest
+        # (at end of run).
+        self.assertEqual(first.posts, ["/albums/own", "/albums/files"])
         self.assertTrue(self.state_file.exists())
 
         # Nothing changed on disk; the second run must not hit the API at all.
@@ -603,7 +655,7 @@ class IncrementalScanTest(unittest.TestCase):
         second = self._fake(owned=0)
         with patch.object(cli, "client", return_value=second):
             cli._run_scan(self.root, dry_run=False, incremental=True)
-        self.assertEqual(second.posts, ["/albums/own"])
+        self.assertEqual(second.posts, ["/albums/own", "/albums/files"])
 
     def test_no_match_not_cached_and_retried(self):
         import json
@@ -811,7 +863,8 @@ class ScanSkipsCompilationTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
-        self.assertEqual(fake.post_payloads, [
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
             ("/albums/own",
              {"items": [{"album_id": 10, "path": "Portishead/Dummy (1994)"}]}),
         ])

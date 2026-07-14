@@ -1632,6 +1632,60 @@ class Database:
         self._genre_cache = None
         return missing
 
+    def set_album_files_bulk(
+        self, items: list[tuple[int, list[tuple[str, int, float]]]],
+    ) -> list[int]:
+        """Replace the file manifests of many albums in one write transaction.
+
+        Each item is (album_id, [(relpath, size, mtime), ...]); an album's
+        rows are rewritten wholesale (delete + insert) so a file removed on
+        disk leaves no orphan. Albums that don't exist are skipped (the batch
+        is not aborted) and their ids returned, so the scan can report them
+        without losing the albums that did land — mirroring
+        set_album_genres_bulk. Batching commits once for the whole list rather
+        than paying a WAL fsync per album, which dominates a 600k-track scan."""
+        missing: list[int] = []
+        with self._tx() as conn:
+            for album_id, files in items:
+                exists = conn.execute(
+                    "SELECT 1 FROM albums WHERE id = ?", (album_id,)
+                ).fetchone()
+                if exists is None:
+                    missing.append(album_id)
+                    continue
+                conn.execute(
+                    "DELETE FROM album_files WHERE album_id = ?", (album_id,)
+                )
+                if files:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO album_files
+                            (album_id, relpath, size, mtime)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        [(album_id, rel, size, mtime)
+                         for rel, size, mtime in files],
+                    )
+        return missing
+
+    def get_album_files(self, album_id: int) -> list[dict]:
+        """One album's file manifest as ``{relpath, size, mtime}`` rows, sorted
+        by relpath so the member index is stable (the audition/loose-file
+        endpoints select a file by its position in this order). Empty when the
+        album has no manifest — the remote backend then degrades that album,
+        the local backend falls back to a live walk."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT relpath, size, mtime
+                FROM album_files
+                WHERE album_id = ?
+                ORDER BY relpath
+                """,
+                (album_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_all_genres(self) -> list[dict]:
         """Genres that are actually in use, for the genres subpage / filter.
 

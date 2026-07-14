@@ -83,13 +83,14 @@ Tracked (edit these):
 ```
 test-environment/
 ├── docker-compose.yml       # the stack definition (3 services, 1 network, 1 named volume)
-├── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+├── docker-compose.agent.yml # OPT-IN overlay: adds the collection-agent + remote mode (§12)
 ├── seed-db.sh               # one-time: copy the real DB into the named volume + mark ~300 wanted
 ├── mark-wanted.sh           # curate the wanted list against the live container (repeatable)
 ├── mark_wanted.py           # the marker that runs *inside* the seekr container (invoked by ↑)
 ├── wanted-artists.txt       # the artist list mark-wanted.sh reads
 ├── slskd/slskd.yml          # slskd config: real test Soulseek account + api key + slots
 ├── soularr/config.ini       # Soularr config: pre-wired to seekr + slskd, prod-shaped tuning
+├── agent-music/.gitkeep     # drop real music here for the collection-agent overlay (§12)
 └── README.md                # this file
 ```
 
@@ -99,8 +100,21 @@ Generated at runtime (git-ignored; safe to delete when the stack is down):
 ├── media/{slskd_downloads,completed,to_review}/   # downloaded / imported / review-queue audio
 ├── slskd/  (everything except slskd.yml)           # slskd's own db, logs, shares, state
 ├── soularr/ (everything except config.ini)         # stats.db, caches, logs, beets config, lock
+├── agent-music/  (everything except .gitkeep)       # real music you serve via the §12 overlay
 └── build.log, *.log
 ```
+
+Local-only — **git-ignored, create by hand** (not committed):
+
+```
+└── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+```
+
+`.env` is **not tracked** — the repo-root `.gitignore` ignores every `.env` (it holds
+secrets-shaped values). A fresh checkout won't have it; author it yourself (§10 documents
+every key). The committed `env.example` at the repo root is the nearest template. Because
+it's ignored, edits to it — e.g. rotating a token or repointing `PROXY_URL` — never show up
+in `git status` and are yours alone to manage.
 
 Empty `.gitkeep` files keep the `media/*` and `slskd/` dirs present on a fresh checkout so
 the bind mounts resolve. The Seekr **database itself does not live in any of these dirs** —
@@ -111,8 +125,20 @@ it lives on a named Docker volume (`seekr-profile-db`), for the reason in
 
 ## 4. First-time setup
 
-Two commands seed the DB and bring the stack up; a third curates a good profiling load.
-Run everything **from inside `test-environment/`** in a bash shell:
+There are **two ways to populate the `seekr-profile-db` volume**, and you pick one for
+the kind of work you're doing:
+
+- **`seed-db.sh` (this section)** — clone the operator's full ~1.27M-album Discogs library
+  and flag albums *wanted*. This is the **transfer-load** path: a huge catalogue with a
+  wanted list Soularr can chew on. The owned albums here have **no files on disk**.
+- **`import-collection` ([§13](#13-building-a-real-owned-collection-from-mediacompleted))** —
+  build a **small, real library from the audio already downloaded under `media/completed`**.
+  Every owned album has real files + a file manifest, which is what you need to exercise
+  owned-album UI, downloads/audition, and the remote collection-agent ([§12](#12-remote-collection-mode-the-collection-agent)).
+  The two are mutually exclusive on one volume — the last one you run wins.
+
+The transfer-load path: two commands seed the DB and bring the stack up; a third curates a
+good profiling load. Run everything **from inside `test-environment/`** in a bash shell:
 
 ```bash
 cd test-environment
@@ -239,8 +265,11 @@ After first run, confirm the whole triangle is live before you trust any measure
 ```bash
 # Seekr healthy and serving the wanted list:
 curl -s -H "X-API-Key: example-seekr-api-key" http://127.0.0.1:8000/health
-docker exec seekr sqlite3 /db/seekr.db \
-  "SELECT count(*) FROM albums WHERE wanted=1 AND monitored=1 AND owned=0;"
+# sqlite3 ships in the image. Run it via `sh -c '… "$SEEKR_DB_PATH" …'` so the
+# container DB path never appears as a leading-slash token on the host command
+# line — otherwise Git Bash rewrites `/db/seekr.db` into a Windows path.
+docker exec seekr sh -c \
+  'sqlite3 "$SEEKR_DB_PATH" "SELECT count(*) FROM albums WHERE wanted=1 AND monitored=1 AND owned=0;"'
 
 # slskd logged into Soulseek (look for Connected / LoggedIn):
 docker exec slskd sh -c 'wget -qO- --header="X-API-Key: example-slskd-api-key-for-local-testing" http://localhost:5030/api/v0/application' 2>/dev/null | head
@@ -295,14 +324,27 @@ docker compose logs -f soularr
 - Seekr runs schema migrations on every boot against the seeded 1.3 GB DB; the healthcheck
   `start_period` is a generous 40 s to allow for it. A migration bug shows up as a boot
   failure in `docker compose logs seekr`.
+- **A stale image runs stale migrations.** The DB is only ever as current as the *image* that
+  booted it — `docker compose up -d` (no `--build`) reuses a cached `seekr-seekr:latest`, so a
+  migration you just added to source won't run and its table will be silently absent (this bit
+  us: `album_files`/m017 missing until a rebuild). Always `up -d --build seekr` after touching
+  `migrations.py` or any server module you rely on, and confirm the tail of
+  `docker compose logs seekr` lists the new `Applying migration:` line.
+- The **`seekr` CLI is not in the server image** (the Dockerfile ships server modules only).
+  To run `seekr scan` / `import-collection` / `own` etc., use the `seekr-collection-agent`
+  image, which bundles the CLI ([§13](#13-building-a-real-owned-collection-from-mediacompleted)).
 - To test against a **fresh** DB (e.g. verifying migrations from a clean state), re-run
-  `./seed-db.sh` then `docker compose up -d`.
+  `./seed-db.sh` then `docker compose up -d` — or, for a genuinely empty DB, reset the volume
+  per [§13.1](#131-reset-to-a-fresh-db).
 
 ---
 
 ## 10. Configuration reference
 
 ### `.env` (Seekr) — local test values, do **not** reuse on any exposed host
+
+`.env` is **git-ignored** (repo-root `.gitignore`), so it's local to your box — create it
+by hand from the keys below; it is not part of a fresh checkout.
 
 | Key | Value here | Meaning |
 |-----|-----------|---------|
@@ -311,7 +353,7 @@ docker compose logs -f soularr
 | `SEEKR_INSECURE_COOKIES` | `1` | Drops the cookie `Secure` flag so sessions work over plain `http://localhost`. |
 | `SEEKR_ENABLE_DOCS` | `1` | Serves interactive API docs at `/docs`. |
 | `DISCOGS_TOKEN` | set | Set to exercise live Discogs sync/search; blank = browse the imported DB only. |
-| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | empty / `default` / `1` | **No proxy.** Prod uses a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `default` / `15` | **15-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. Prod runs a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
 
 `SEEKR_DB_PATH=/db/seekr.db` and `SOULARR_URL=http://soularr:8265` are set in
 `docker-compose.yml`, not `.env`.
@@ -346,6 +388,332 @@ upload slots 5. Reused as-is.
 
 ---
 
+## 12. Remote-collection mode: the collection-agent
+
+This is a **different feature** from the transfer-load triangle above and a **separate,
+opt-in overlay** — it does not run in the default stack. Use it to build, connect, test,
+and profile the `collection-agent` container: the image that lets a remote Seekr serve a
+music collection over a Tailscale tailnet without holding the files itself. One container
+does two jobs against the same read-only `/music` mount — a byte-serving agent (`/read`
+with HTTP Range, port `8266`) and the bundled `seekr` CLI you scan the collection with.
+Background: the `remote-collection-mode` memory, `collection-agent/README.md`, and the
+Phase-5 profiling hand-off `docs/remote-collection-phase5-profiling.md`.
+
+**How it changes the stack:** the overlay adds a `collection-agent` service and flips the
+**seekr** service into `SEEKR_COLLECTION_MODE=remote` (`SEEKR_COLLECTION_URL=http://collection-agent:8266`).
+In remote mode Seekr answers all listings/sizes from its own DB manifest (`album_files`)
+and asks the agent only for **bytes** — so downloads and audition stream through the agent.
+Everything else (DB volume, Soularr, slskd) is unchanged, so you keep the seeded library.
+
+> **Only the music you put under `agent-music/` is actually playable.** The 1.27M seeded
+> Discogs albums have no files on this box, so streaming/downloading them in remote mode
+> just fails to reach bytes. You make a collection "real" by dropping files under
+> `agent-music/` and scanning them (§12.3) — that scan creates the owned albums + manifests
+> Seekr can then serve.
+
+### 12.1 Build
+
+Both the agent image and (if changed) Seekr build from your working tree. Always pass
+**both** compose files so the overlay is in effect:
+
+```bash
+cd test-environment
+
+# Drop some real music to serve first (git-ignored). A handful of tagged albums
+# is plenty for functional testing; use a large sample only for scale profiling.
+cp -r /path/to/some/albums/* agent-music/
+
+# Build + start the transfer-load stack AND the agent, with seekr in remote mode.
+docker compose -f docker-compose.yml -f docker-compose.agent.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.agent.yml ps   # wait for healthy
+```
+
+The agent image is built from the **repo root** (context `..`) so it can copy the shared
+`pathsafe.py`, `collection_agent.py`, and the `seekr` CLI — the same rule as
+`collection-agent/README.md`. It reaches `healthy` once `/health` answers and reports
+`/music` mounted.
+
+> Typing `-f docker-compose.yml -f docker-compose.agent.yml` on every command is tedious.
+> Either `export COMPOSE_FILE=docker-compose.yml:docker-compose.agent.yml` for the session,
+> or keep both flags — this README spells them out so it's unambiguous which stack you mean.
+
+### 12.2 Connect (how the wiring works)
+
+The overlay pre-wires the two-way contract; you shouldn't need to touch it:
+
+- **Seekr → agent (bytes):** `SEEKR_COLLECTION_URL=http://collection-agent:8266`, authed with
+  `SEEKR_COLLECTION_KEY=collection-dev-key` sent as `X-API-Key`. Must match the agent's own
+  `SEEKR_COLLECTION_KEY` (it does — both are set to `collection-dev-key` in the overlay).
+- **agent → Seekr (scan push):** the bundled CLI pushes owned albums + manifests to
+  `SEEKR_URL=http://seekr:8000` with `SEEKR_API_KEY=example-seekr-api-key` (the same key the rest of
+  the stack already uses).
+
+Confirm the agent is up and can see the music, then that Seekr flipped to remote mode:
+
+```bash
+CF="-f docker-compose.yml -f docker-compose.agent.yml"
+
+# Agent healthy + /music mounted (root_present should be true):
+docker compose $CF exec collection-agent \
+  python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8266/health').read().decode())"
+
+# Seekr booted in remote mode (mode=remote, and the agent reachable):
+curl -s -H "X-API-Key: example-seekr-api-key" http://127.0.0.1:8000/health
+docker compose $CF logs seekr | grep -i "collection"   # remote-mode config line at boot
+```
+
+If `root_present` is false, the `agent-music/` bind came up empty — see the Windows mount
+note in [§11 Troubleshooting](#11-troubleshooting) additions below.
+
+### 12.3 Populate the manifest (scan from inside the agent)
+
+The bundled CLI runs *next to the files* and pushes each owned album's metadata + file
+manifest to Seekr. This is what makes the dropped music show up as owned, playable albums:
+
+```bash
+CF="-f docker-compose.yml -f docker-compose.agent.yml"
+
+# First time (or after adding music): full scan to backfill manifests. Paths default
+# to /music, and SEEKR_URL/SEEKR_API_KEY are already set on the service.
+docker compose $CF exec collection-agent seekr scan
+
+# Later, after appending albums: incremental (signature-cached; cache persists on /data).
+docker compose $CF exec collection-agent seekr scan --incremental
+```
+
+> Per the `scan-incremental-flag` memory, `--incremental` won't repair DB-side ownership
+> drift — run a full `seekr scan` once after any DB reseed (`./seed-db.sh`).
+
+Verify the manifest landed (these rows are what remote mode serves):
+
+```bash
+docker compose $CF exec seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" "SELECT count(*) FROM album_files;"'   # >0 after a scan
+docker compose $CF exec seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" "SELECT count(*) FROM albums WHERE owned=1;"'
+```
+
+### 12.4 Test end-to-end
+
+Browse the scanned albums in the Seekr UI (http://127.0.0.1:8000/ui, `admin` /
+`seekr-dev-admin`) and confirm the byte path works through the agent:
+
+```bash
+CF="-f docker-compose.yml -f docker-compose.agent.yml"
+
+# Pick an owned album id that has files:
+AID=$(docker compose $CF exec -T seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" "SELECT album_id FROM album_files LIMIT 1;"' | tr -d '\r')
+
+# The /ui/albums/... byte endpoints are session-gated (a bare curl gets 303 →
+# /login), so log in first and keep the session cookie in a jar:
+JAR=$(mktemp)
+curl -s -c "$JAR" -b "$JAR" -o /dev/null \
+  -d 'username=admin' -d 'password=seekr-dev-admin' \
+  http://127.0.0.1:8000/login
+
+# Audition (Range stream) — should return 200/206 with bytes:
+curl -s -b "$JAR" -o /dev/null -w 'stream ttfb=%{time_starttransfer}s http=%{http_code}\n' \
+  "http://127.0.0.1:8000/ui/albums/$AID/stream?index=0"
+
+# Mid-file Range — should return 206 with exactly the requested byte count:
+curl -s -b "$JAR" -H 'Range: bytes=100000-200000' -o /dev/null -w 'range http=%{http_code} bytes=%{size_download}\n' \
+  "http://127.0.0.1:8000/ui/albums/$AID/stream?index=0"
+
+# Whole-album ZIP download — streams N sequential agent /read calls, one per track:
+curl -s -b "$JAR" -o /dev/null -w 'download total=%{time_total}s speed=%{speed_download}B/s http=%{http_code}\n' \
+  "http://127.0.0.1:8000/ui/albums/$AID/download"
+
+# Watch the agent actually get hit for bytes while the above run:
+docker compose $CF logs -f collection-agent   # /read?path=… entries per file
+```
+
+A healthy remote setup: the UI shows the `agent-music/` albums as owned with working
+play/download links, streams return `206` for a mid-file `Range`, ZIP downloads complete,
+and the **agent** logs a `/read` per file (Seekr never hits it just to render a page —
+listings come from the DB). This is also the fastest way to build-test an agent or
+`storage.RemoteStorage` change: edit the source, `up -d --build collection-agent` (or
+`seekr`), and re-run the two curls.
+
+### 12.5 Profile
+
+The Phase-5 hand-off `docs/remote-collection-phase5-profiling.md` is the full playbook
+(what's already optimized, the candidates C1–C4, and the go/no-go bars). This overlay **is**
+its "Option B" environment — production-shaped DB state plus the agent. Key points when
+profiling here:
+
+- **Inject latency — localhost hides the whole problem.** On a same-host bridge the agent is
+  ≈ local, making every latency-sensitive result look pointless. Add tailnet-like RTT on the
+  agent's interface (the overlay already grants `NET_ADMIN`); the slim image lacks `tc`, so
+  install `iproute2` first:
+  ```bash
+  CF="-f docker-compose.yml -f docker-compose.agent.yml"
+  docker compose $CF exec -u 0 collection-agent sh -c 'apt-get update && apt-get install -y iproute2'
+  docker compose $CF exec -u 0 collection-agent tc qdisc add dev eth0 root netem delay 15ms 3ms
+  # compare 15ms (direct WireGuard), 40ms, 80ms (relayed/DERP worst case); remove with:
+  docker compose $CF exec -u 0 collection-agent tc qdisc del dev eth0 root
+  ```
+- **Measure the two workloads separately:** audition TTFB (cold vs warm, full vs mid-file
+  Range) and whole-album download throughput. Run each twice — the warm number is what a
+  hot-file cache (candidate C2) would improve. Compare remote-mode against local-mode for the
+  same file as the baseline. Commands are in the hand-off §7.
+- **CPU split — Seekr vs agent.** `docker stats` on **both** containers under load; both
+  should stay low (STORED zip, no transcode). For per-thread attribution without ptrace, use
+  the `/proc/<pid>/task` sampler from the `container-cpu-attribution` memory (py-spy needs
+  `SYS_PTRACE`, which the agent doesn't have).
+
+### 12.6 Teardown — don't leave the stack in remote mode
+
+The profiling stack exists for transfer load; remote mode is a separate feature. When done,
+drop the overlay so Seekr returns to local collection mode:
+
+```bash
+# Stop just the overlay world (removes the agent, recreates seekr in local mode on next up):
+docker compose -f docker-compose.yml -f docker-compose.agent.yml down
+
+# Back to the normal transfer-load stack:
+docker compose up -d
+```
+
+`down` keeps the `seekr-profile-db` volume and `agent-music/`; only the `collection-agent-data`
+scan cache is removable with `docker volume rm collection-agent-data`.
+
+### Additions to §11 Troubleshooting (agent overlay)
+
+| Symptom | Cause / fix |
+|---------|-------------|
+| `/health` shows `root_present: false` | `agent-music/` bind came up empty. On Docker Desktop for Windows, keep the path under `C:\Users`; a Git-Bash `mktemp -d` path isn't shareable with Docker Desktop. Put files under `test-environment/agent-music/` and re-`up`. |
+| Agent container refuses to start | It fails closed without a key. The overlay sets `SEEKR_COLLECTION_KEY=collection-dev-key`; if you cleared it, either restore it or set `SEEKR_COLLECTION_ALLOW_OPEN=1` (open, only on a trusted net). |
+| UI shows no play/download links in remote mode | Either the scan hasn't populated `album_files` (run §12.3) or Seekr can't reach the agent — `store.available()` caches `/health` for 15s, so links appear/disappear on a 15s granularity. Check `docker compose … logs collection-agent`. |
+| Seekr still in local mode after adding the overlay | `SEEKR_COLLECTION_MODE` is restart-required; it only takes effect when the seekr container is (re)created. `up -d` with both `-f` files recreates it; a bare `restart` won't apply a new mode. |
+| `tc: not found` | The slim agent image has no iproute2 — install it in-container first (§12.5). |
+| A one-off `collection-agent` CLI container shows `(unhealthy)` | Benign. The image's healthcheck probes the agent's `:8266`, which isn't running when you use the container for a one-off `seekr scan` / `seekr import-collection` instead of the long-lived agent server. It has no bearing on the CLI run. |
+
+---
+
+## 13. Building a real owned collection from `media/completed`
+
+`seed-db.sh` gives you a huge Discogs catalogue whose owned albums have **no files**.
+When you instead want a **small, real library where every owned album has actual audio +
+a file manifest** — for owned-album UI, downloads/audition, and the remote collection-agent
+([§12](#12-remote-collection-mode-the-collection-agent)) — build the DB from the music that
+the transfer pipeline has already downloaded under `media/completed/`.
+
+The tool is the bundled **`seekr import-collection`**: it reads each album folder's tags,
+resolves/adds the artist from Discogs (pulling that artist's discography into the catalogue),
+matches the downloaded album against it, marks it **owned**, and pushes the album-relative
+**file manifest** (`album_files`). Unlike `seekr scan` (§12.3), which only marks *existing*
+catalogue rows owned, `import-collection` **populates the catalogue from empty**, so it works
+against a fresh DB.
+
+### 13.1 Reset to a fresh DB
+
+`import-collection` needs a running server, so the flow is: wipe the volume → boot Seekr on
+the empty DB (migrations build the schema) → import.
+
+```bash
+cd test-environment
+
+# Stop anything using the volume, then recreate it EMPTY and hand it to uid 1000
+# (seekr runs as 1000; a root-owned volume => "attempt to write a readonly database").
+docker compose down
+docker volume rm seekr-profile-db && docker volume create seekr-profile-db
+MSYS_NO_PATHCONV=1 docker run --rm -v seekr-profile-db:/db python:3.12-slim chown -R 1000:1000 /db
+
+# Boot ONLY seekr on the fresh DB (no soularr/slskd needed to import).
+# --build matters: the built image can lag your working tree, and a stale image
+# runs stale migrations — e.g. album_files (m017) is missing, so manifest pushes
+# 404. Rebuilding from source guarantees the current schema.
+docker compose up -d --build seekr
+```
+
+Confirm the schema is current (and empty):
+
+```bash
+docker exec seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" \
+  "SELECT (SELECT count(*) FROM albums) albums, (SELECT count(*) FROM album_files) files;"'
+# expect: 0|0   — and no error about a missing album_files table
+```
+
+### 13.2 Import
+
+The **seekr image does not bundle the `seekr` CLI** (the CLI ships for the collection host,
+not the server). Run the importer from the **`seekr-collection-agent` image**, which does
+bundle it (plus `mutagen`/`tqdm`), as a one-off container on `profile-net`:
+
+```bash
+# Build the CLI-bearing image once (repo root context).
+docker build -f ../collection-agent/Dockerfile -t seekr-collection-agent:latest ..
+
+# Import media/completed. PROXY_IP_COUNT sets client concurrency (one worker per
+# egress IP); SEEKR_URL/API_KEY point the pushes at the running server. The
+# DISCOGS_TOKEN that drives artist resolution lives on the SERVER (.env), not here.
+WINPATH="$(pwd -W)/media/completed"
+MSYS_NO_PATHCONV=1 docker run -d --name seekr-import --network profile-net \
+  -v "${WINPATH}:/import:ro" \
+  -e SEEKR_URL=http://seekr:8000 -e SEEKR_API_KEY=example-seekr-api-key \
+  -e PROXY_IP_COUNT=15 \
+  seekr-collection-agent:latest \
+  seekr import-collection /import
+
+docker logs -f seekr-import          # watch it resolve artists + mark owned
+```
+
+**What to expect:**
+
+- **The first pass is slow, and the proxy only partly helps.** Each new artist triggers a
+  full server-side Discogs discography sync; deep discographies (Bowie, Miles Davis, the
+  Rolling Stones) dominate the time, and a single artist's sync is largely sequential. The
+  15-IP proxy parallelizes *across* artists (≈2× here), not within one — so budget minutes,
+  not seconds, on a first import.
+- **`album_files` stays 0 until the very end.** Manifests flush in one batch after all
+  workers join; a 0 mid-run is normal.
+- The one-off container reports `(unhealthy)` — benign (see the §12 troubleshooting note).
+
+### 13.3 Re-run to recover transient misses, and handle the rest
+
+`import-collection` is idempotent — re-running **skips already-monitored artists** (no
+re-sync) and just retries matching, so it's cheap. Run it a second time to recover albums
+whose artist add hit a transient Discogs error the first time (in this collection the re-run
+recovered Pink Floyd's *Dark Side of the Moon*, Radiohead, Tame Impala, and the Rolling
+Stones):
+
+```bash
+docker rm seekr-import 2>/dev/null
+# ...repeat the docker run from §13.2...
+```
+
+Albums still unmatched after a re-run fall into two buckets, reported in the import
+summary's **UNMATCHED ALBUMS** list:
+
+- **No source IDs in the tags → name-search fallback.** A folder whose files carry no
+  MusicBrainz/Discogs id can only be matched by an artist/title *name* search. When the
+  artist name is **ambiguous on Discogs** (e.g. *Taylor Swift* has two same-named artists),
+  the importer can't safely pick one and skips it. Fix by monitoring the correct Discogs
+  artist by hand (`seekr` add / the UI) or re-tagging the files with a source id, then
+  re-running.
+- **Genuinely not found** — a bootleg/obscure release with no Discogs match. Expected for a
+  Soulseek-sourced collection; leave it or curate it out.
+
+### 13.4 Verify
+
+```bash
+docker exec seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" \
+  "SELECT count(*) owned FROM albums WHERE owned=1;
+   SELECT count(*) manifest_rows FROM album_files;"'
+
+# List owned albums with their file counts:
+docker exec seekr sh -c 'sqlite3 -header -column "$SEEKR_DB_PATH" \
+  "SELECT ar.name artist, al.title, count(af.relpath) files
+     FROM albums al JOIN artists ar ON ar.id=al.artist_id
+     LEFT JOIN album_files af ON af.album_id=al.id
+    WHERE al.owned=1 GROUP BY al.id ORDER BY ar.name, al.title;"'
+```
+
+Now browse the owned albums in the UI (http://127.0.0.1:8000/ui). To serve their bytes over
+the collection-agent, point the agent's `agent-music/` at the same `media/completed` tree and
+follow [§12](#12-remote-collection-mode-the-collection-agent) — the manifests this import
+wrote are exactly what remote mode serves.
+
+---
+
 ## Production-fidelity deltas
 
 This env aims to mirror the real prod server (a different Linux host); the operator diffs
@@ -362,9 +730,11 @@ these manually. Items 1–3 are forced by this Windows test box.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
    `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
    any prod build args.
-4. **No proxy** — `.env` has `PROXY_URL=` empty (per operator, "no proxy for now"). Prod runs a
-   6-IP proxy rotator (`RATE_LIMIT_PROFILE`, `PROXY_IP_COUNT`). Enabling it materially changes
-   Seekr's outbound source throughput profile.
+4. **Proxy pool size** — the test env routes Seekr's outbound source traffic through a **15-IP
+   tailnet proxy rotator** (`PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15`,
+   `RATE_LIMIT_PROFILE=default`). Prod runs a **6-IP** rotator, so per-IP rate-limit math and
+   egress headroom differ — the test env can drive sync/import harder. Set `PROXY_IP_COUNT` to
+   match whichever pool you're profiling against.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
 6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's

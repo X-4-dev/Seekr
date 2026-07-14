@@ -243,6 +243,61 @@ class FindByCrossRefTest(_DBFixture):
         )
 
 
+class AlbumFilesManifestTest(_DBFixture):
+    """The per-album file manifest (album_files) that backs remote-collection
+    listings: bulk replace semantics, missing-id reporting, ordering, cascade."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test Artist",
+        )
+        self.db.upsert_albums(self.aid, [_album_record("Dummy", 1994)])
+        self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def test_round_trip_sorted_by_relpath(self):
+        # Push out of order; get_album_files returns them relpath-sorted so the
+        # member index is stable.
+        missing = self.db.set_album_files_bulk([(self.album_id, [
+            ("cover.jpg", 10, 1.0),
+            ("01 track.flac", 2000, 2.0),
+            ("CD1/02.flac", 3000, 3.5),
+        ])])
+        self.assertEqual(missing, [])
+        rows = self.db.get_album_files(self.album_id)
+        self.assertEqual([r["relpath"] for r in rows],
+                         ["01 track.flac", "CD1/02.flac", "cover.jpg"])
+        self.assertEqual(rows[0]["size"], 2000)
+        self.assertEqual(rows[1]["mtime"], 3.5)
+
+    def test_rewrite_replaces_wholesale(self):
+        self.db.set_album_files_bulk([(self.album_id, [
+            ("gone.flac", 1, 1.0), ("keep.flac", 2, 2.0)])])
+        # A re-scan with the removed file must leave no orphan row.
+        self.db.set_album_files_bulk([(self.album_id, [("keep.flac", 2, 2.0)])])
+        rows = self.db.get_album_files(self.album_id)
+        self.assertEqual([r["relpath"] for r in rows], ["keep.flac"])
+
+    def test_missing_album_reported_not_aborted(self):
+        missing = self.db.set_album_files_bulk([
+            (self.album_id, [("a.flac", 1, 1.0)]),
+            (999999, [("b.flac", 1, 1.0)]),
+        ])
+        self.assertEqual(missing, [999999])
+        # The real album still landed despite the stale id in the batch.
+        self.assertEqual(len(self.db.get_album_files(self.album_id)), 1)
+
+    def test_empty_manifest_clears(self):
+        self.db.set_album_files_bulk([(self.album_id, [("a.flac", 1, 1.0)])])
+        self.db.set_album_files_bulk([(self.album_id, [])])
+        self.assertEqual(self.db.get_album_files(self.album_id), [])
+
+    def test_cascade_on_album_delete(self):
+        self.db.set_album_files_bulk([(self.album_id, [("a.flac", 1, 1.0)])])
+        self.db.remove_artist(self.aid)  # cascades albums -> album_files
+        self.assertEqual(self.db.get_album_files(self.album_id), [])
+
+
 class UpsertAlbumsTest(_DBFixture):
     def setUp(self):
         super().setUp()

@@ -34,9 +34,11 @@ FROM python:3.12-slim
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 
 # Runtime OS deps only — no compilers in the final image. tini gives us
-# clean PID-1 signal handling so SIGTERM/SIGINT propagate correctly.
+# clean PID-1 signal handling so SIGTERM/SIGINT propagate correctly; sqlite3
+# is the CLI for ad-hoc DB inspection (`docker exec seekr sqlite3 $SEEKR_DB_PATH`),
+# which the docs and troubleshooting flows rely on.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini \
+ && apt-get install -y --no-install-recommends tini sqlite3 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 1000 seekr \
  && useradd -u 1000 -g seekr -M -d /nonexistent -s /usr/sbin/nologin seekr \
@@ -56,7 +58,7 @@ RUN /opt/venv/bin/playwright install --with-deps --only-shell chromium \
 # Application code. Only server-side files — the `seekr` CLI is shipped
 # separately and runs on the user's host, not inside the container.
 WORKDIR /app
-COPY --chown=seekr:seekr matching.py dedupe.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py ./
+COPY --chown=seekr:seekr matching.py dedupe.py migrations.py settings.py db.py sync.py webauth.py web.py main.py art_cache.py art_migrate.py zipstream.py downloader.py storage.py pathsafe.py ./
 COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/
