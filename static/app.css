@@ -652,6 +652,9 @@ select { cursor: pointer; }
   transition: border-color 0.14s, background 0.14s, color 0.14s, transform 0.1s;
 }
 .genre-chip:hover { border-color: var(--gold); color: var(--fg); transform: translateY(-1px); }
+/* The client-side filter sets chip.hidden; the display:inline-flex above would
+   otherwise beat the UA [hidden] rule and keep filtered-out chips visible. */
+.genre-chip[hidden] { display: none; }
 /* Visually hide the checkbox but keep it in the tab order (was display:none,
    which dropped it from keyboard reach). */
 .genre-chip input {
