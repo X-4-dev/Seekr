@@ -36,6 +36,10 @@ soularr/*
 agent-music/*
 !agent-music/.gitkeep
 
+# Box-specific compose override that repoints the collection-agent's /music at
+# the real local collection (e.g. ./media/completed). Local wiring, not scaffolding.
+docker-compose.agent.local.yml
+
 # Keep the empty shared dirs present on a fresh checkout so compose's bind
 # mount resolves.
 !media/slskd_downloads/.gitkeep

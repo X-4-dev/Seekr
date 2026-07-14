@@ -502,12 +502,23 @@ CF="-f docker-compose.yml -f docker-compose.agent.yml"
 # Pick an owned album id that has files:
 AID=$(docker compose $CF exec -T seekr sh -c 'sqlite3 "$SEEKR_DB_PATH" "SELECT album_id FROM album_files LIMIT 1;"' | tr -d '\r')
 
+# The /ui/albums/... byte endpoints are session-gated (a bare curl gets 303 →
+# /login), so log in first and keep the session cookie in a jar:
+JAR=$(mktemp)
+curl -s -c "$JAR" -b "$JAR" -o /dev/null \
+  -d 'username=admin' -d 'password=seekr-dev-admin' \
+  http://127.0.0.1:8000/login
+
 # Audition (Range stream) — should return 200/206 with bytes:
-curl -s -o /dev/null -w 'stream ttfb=%{time_starttransfer}s http=%{http_code}\n' \
+curl -s -b "$JAR" -o /dev/null -w 'stream ttfb=%{time_starttransfer}s http=%{http_code}\n' \
+  "http://127.0.0.1:8000/ui/albums/$AID/stream?index=0"
+
+# Mid-file Range — should return 206 with exactly the requested byte count:
+curl -s -b "$JAR" -H 'Range: bytes=100000-200000' -o /dev/null -w 'range http=%{http_code} bytes=%{size_download}\n' \
   "http://127.0.0.1:8000/ui/albums/$AID/stream?index=0"
 
 # Whole-album ZIP download — streams N sequential agent /read calls, one per track:
-curl -s -o /dev/null -w 'download total=%{time_total}s speed=%{speed_download}B/s http=%{http_code}\n' \
+curl -s -b "$JAR" -o /dev/null -w 'download total=%{time_total}s speed=%{speed_download}B/s http=%{http_code}\n' \
   "http://127.0.0.1:8000/ui/albums/$AID/download"
 
 # Watch the agent actually get hit for bytes while the above run:
