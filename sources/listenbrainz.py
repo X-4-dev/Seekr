@@ -1,0 +1,130 @@
+"""
+ListenBrainz source client — artist *discovery* and *popularity*.
+
+Like Last.fm and the Spotify scraper, ListenBrainz (LB) is not a content
+source: it never supplies the authoritative album/track discography and is not
+part of the sync priority chain. It answers discovery questions that feed the
+normal artist-add flow, all keyed on MusicBrainz ids (LB is MBID-native, so no
+name-resolution guesswork):
+
+  - "what are this artist's most-streamed recordings?" (popularity API) — a
+    complementary provider for the `want:"popular"` scope, tried after Last.fm.
+  - "who is similar to this artist?" (Labs similar-artists dataset).
+  - "who are the most-scrobbled artists sitewide?" (statistics API).
+  - "what has just been released?" (explore/fresh-releases).
+  - "what genre tags does this release-group carry?" (metadata API).
+
+LB spans two hosts, both keyless and both reachable through the same client:
+  - api.listenbrainz.org   — statistics, popularity, metadata.
+  - labs.api.listenbrainz.org — the similar-artists dataset hoster.
+
+Every method is null-tolerant and never raises: discovery/popularity data is
+not sync-integrity data, so a transport failure, an error payload, or LB's
+periodic "Popularity API disabled under load" 500 all degrade to an empty
+result and let the caller fall through to the next source.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from . import BaseClient, RateLimiter, RemoteTopTrack
+
+log = logging.getLogger(__name__)
+
+API_BASE = "https://api.listenbrainz.org"
+LABS_BASE = "https://labs.api.listenbrainz.org"
+SOURCE_NAME = "listenbrainz"
+
+# LB publishes an artist-similarity graph under several tuning "algorithms";
+# this is the general-purpose session-based one the web UI uses by default.
+DEFAULT_SIMILAR_ALGORITHM = (
+    "session_based_days_7500_session_300_contribution_5_"
+    "threshold_10_limit_100_filter_True_skip_30"
+)
+
+# Statistics/popularity pages cap at 1000; a single request fetches a window.
+MAX_LIMIT = 1000
+
+# LB asks for polite use and signals headroom via X-RateLimit-* headers. A
+# modest floor keeps us well-behaved even if a caller loops artists; the lane
+# system carries it for consistency with the other clients. Discovery makes
+# few requests, so this is rarely the binding constraint.
+_LB_FLOOR = 0.25
+_RATE_PROFILE = dict(min_sleep=_LB_FLOOR, max_sleep=2.0, headroom=5)
+
+
+class ListenBrainzClient(BaseClient):
+    def __init__(
+        self,
+        user_agent: str,
+        *,
+        proxy_url: Optional[str] = None,
+        rate_limit_profile: str = "default",
+        proxy_ip_count: int = 1,
+        connect_timeout: Optional[float] = None,
+        read_timeout: Optional[float] = None,
+    ):
+        proxied = bool(proxy_url) and rate_limit_profile == "proxy"
+        lane_count = max(1, proxy_ip_count) if proxied else 1
+        kwargs = {
+            "user_agent": user_agent,
+            "rate_limiter_factory": lambda: RateLimiter(**_RATE_PROFILE),
+            "lane_count": lane_count,
+            "proxy_url": proxy_url,
+        }
+        if connect_timeout is not None:
+            kwargs["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        super().__init__(**kwargs)
+
+    def top_tracks(
+        self,
+        *,
+        mbid: Optional[str] = None,
+        name: Optional[str] = None,  # accepted for interface symmetry; unused
+        limit: int = 10,
+    ) -> list[RemoteTopTrack]:
+        """Return an artist's most-streamed recordings, most popular first.
+
+        Backed by GET /1/popularity/top-recordings-for-artist/{mbid}, which
+        returns a bare JSON array of recording objects. LB's popularity API is
+        MBID-only — there is no name lookup — so a call without `mbid` returns
+        ``[]`` (the `name` parameter exists only to match the `top_tracks`
+        contract the other sources share). Entries are sorted by
+        ``total_listen_count`` descending (the API returns them sorted, but we
+        re-sort defensively) and deduped by case-folded title so one song's
+        live/alt recordings don't crowd out the limit. Returns ``[]`` on any
+        failure, including LB's periodic under-load 500 (get_json -> None).
+        """
+        if not mbid:
+            return []
+
+        data = self.get_json(
+            f"{API_BASE}/1/popularity/top-recordings-for-artist/{mbid}",
+        )
+        if not isinstance(data, list):
+            return []
+
+        recs = [
+            r for r in data
+            if isinstance(r, dict) and (r.get("recording_name") or "").strip()
+        ]
+        # Missing counts sort last (treated as 0). Stable sort preserves the
+        # API's own order among equal counts.
+        recs.sort(key=lambda r: r.get("total_listen_count") or 0, reverse=True)
+
+        out: list[RemoteTopTrack] = []
+        seen: set[str] = set()
+        for r in recs:
+            title = r["recording_name"].strip()
+            key = title.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(RemoteTopTrack(title=title, rank=len(out) + 1))
+            if len(out) >= max(1, int(limit)):
+                break
+        return out

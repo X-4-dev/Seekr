@@ -33,6 +33,7 @@ from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.lastfm import LastfmClient
+from sources.listenbrainz import ListenBrainzClient
 from sources.musicbrainz import MusicBrainzClient
 from sources.spotify_scrape import SpotifyScrapeClient
 
@@ -161,6 +162,10 @@ class SourceRegistry:
         # It never supplies albums/tracks and is intentionally absent from the
         # priority chain below.
         self.lastfm = LastfmClient(lastfm_api_key, user_agent, **client_kwargs)
+        # Discovery + popularity, like Last.fm: MBID-keyed, keyless, and absent
+        # from the priority chain. Supplies a complementary popularity signal
+        # (top recordings) and the sitewide/similar/fresh-release importers.
+        self.listenbrainz = ListenBrainzClient(user_agent, **client_kwargs)
         # Discovery-only, like Last.fm: reads public playlists for the
         # importer. Deliberately not proxied/rate-limited (see the module
         # docstring) and absent from the priority chain and 429 accounting.
@@ -188,7 +193,8 @@ class SourceRegistry:
         """Per-source running 429 count across every client in the registry."""
         return {
             c.source_name: c.rate_limit_hits
-            for c in (self.discogs, self.musicbrainz, self.deezer, self.lastfm)
+            for c in (self.discogs, self.musicbrainz, self.deezer,
+                      self.lastfm, self.listenbrainz)
         }
 
     def close(self) -> None:
@@ -207,6 +213,7 @@ class SourceRegistry:
         self.musicbrainz.close()
         self.deezer.close()
         self.lastfm.close()
+        self.listenbrainz.close()
         self.spotify.close()
 
 
@@ -1429,6 +1436,24 @@ def _fetch_top_track_titles(
             )
     if hits:
         return [t.title for t in hits[:limit]], "lastfm"
+
+    # ListenBrainz popularity — complementary to Last.fm and MBID-keyed, so
+    # only attempted when the artist carries an mb_id (the endpoint has no name
+    # lookup). Fills gaps where Last.fm's patchy mbid index came up empty. LB's
+    # popularity API is periodically disabled under load; top_tracks returns []
+    # then and we fall through to Deezer. `listenbrainz` is guaranteed on the
+    # real registry; getattr keeps partial source stand-ins tolerant of its
+    # absence (the source is optional discovery, never sync-integrity).
+    lb = getattr(sources, "listenbrainz", None)
+    if lb is not None and artist["mb_id"]:
+        try:
+            hits = lb.top_tracks(mbid=artist["mb_id"], limit=limit)
+        except Exception:
+            log.exception(
+                "ListenBrainz top_tracks failed for artist %s", artist_id,
+            )
+        if hits:
+            return [t.title for t in hits[:limit]], "listenbrainz"
 
     if artist["deezer_id"]:
         try:
