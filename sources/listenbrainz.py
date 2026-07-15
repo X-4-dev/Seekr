@@ -128,3 +128,52 @@ class ListenBrainzClient(BaseClient):
             if len(out) >= max(1, int(limit)):
                 break
         return out
+
+    def similar_artists(
+        self, mbid: str, limit: int = 25, *, offset: int = 0,
+        algorithm: str = DEFAULT_SIMILAR_ALGORITHM,
+    ) -> list[dict]:
+        """Return artists ListenBrainz considers similar to `mbid`.
+
+        Backed by the Labs similar-artists dataset (a bare JSON array ordered by
+        descending similarity `score`). LB is seeded by MusicBrainz id — there
+        is no name lookup — so a blank `mbid` returns ``[]``; the caller resolves
+        a name to an mbid first (e.g. MusicBrainzClient.resolve_artist).
+
+        Each entry is ``{"name": str, "mbid": str | None}`` — the same shape
+        Last.fm's `similar_artists` returns and what `_import_artist_list`
+        consumes — so the two providers' results union cleanly. Because LB is
+        MBID-native, `mbid` is virtually always populated here (unlike Last.fm).
+
+        ``offset`` skips that many of the most-similar artists before the
+        returned window, matching the Last.fm importer's semantics. Returns
+        ``[]`` on any failure or a non-array response.
+        """
+        mbid = (mbid or "").strip()
+        if not mbid:
+            return []
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+
+        data = self.get_json(
+            f"{LABS_BASE}/similar-artists/json",
+            params={"artist_mbids": mbid, "algorithm": algorithm},
+        )
+        if not isinstance(data, list):
+            return []
+
+        # The dataset is returned sorted by score desc; re-sort defensively so
+        # our offset/window is on a stable ranking regardless of server order.
+        entries = [e for e in data if isinstance(e, dict)]
+        entries.sort(key=lambda e: e.get("score") or 0, reverse=True)
+
+        out: list[dict] = []
+        for e in entries:
+            name = (e.get("name") or "").strip()
+            if not name:
+                continue
+            out.append({
+                "name": name,
+                "mbid": (e.get("artist_mbid") or "").strip() or None,
+            })
+        return out[offset : offset + limit]

@@ -1041,6 +1041,7 @@ def lastfm_similar_import(
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
+    include_listenbrainz: str = Form(""),
     csrf: str = Form(""),
 ):
     """Start a similar-artists import in the background and return the polling
@@ -1068,6 +1069,9 @@ def lastfm_similar_import(
     skip = max(0, min(skip, 999))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    include_lb = include_listenbrainz.strip().lower() in (
+        "on", "true", "1", "yes",
+    )
     if not artist:
         return _lastfm_similar_status_response(
             request, running=_lastfm_similar_import_lock.locked(),
@@ -1097,6 +1101,7 @@ def lastfm_similar_import(
                 offset=skip,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
+                include_listenbrainz=include_lb,
             )
             _lastfm_similar_import_state = {
                 "seed_artist": artist, "summary": summary, "error": None,

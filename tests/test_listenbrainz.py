@@ -117,6 +117,73 @@ class TopTracksParseTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# similar_artists parsing
+# ---------------------------------------------------------------------------
+
+
+def _sim(name, mbid, score):
+    return {"name": name, "artist_mbid": mbid, "score": score}
+
+
+class SimilarArtistsParseTest(unittest.TestCase):
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_maps_name_and_mbid_in_score_order(self):
+        c = self._client()
+        payload = [_sim("Mid", "m", 50), _sim("Top", "t", 100),
+                   _sim("Low", "l", 10)]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("seed-mbid", 25)
+        self.assertEqual(out, [
+            {"name": "Top", "mbid": "t"},
+            {"name": "Mid", "mbid": "m"},
+            {"name": "Low", "mbid": "l"},
+        ])
+
+    def test_blank_mbid_short_circuits(self):
+        c = self._client()
+        with patch.object(c, "get_json") as gj:
+            self.assertEqual(c.similar_artists("  "), [])
+        gj.assert_not_called()
+
+    def test_empty_artist_mbid_becomes_none(self):
+        c = self._client()
+        payload = [_sim("NoMbid", "", 5)]
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.similar_artists("seed"),
+                             [{"name": "NoMbid", "mbid": None}])
+
+    def test_offset_and_limit_window(self):
+        c = self._client()
+        payload = [_sim(n, n, 100 - i) for i, n in enumerate("ABCDE")]
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.similar_artists("seed", limit=2, offset=1)
+        self.assertEqual([a["name"] for a in out], ["B", "C"])
+
+    def test_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, {}, {"x": 1}, [None], ["garbage"]):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.similar_artists("seed"), [], payload)
+
+    def test_request_targets_labs_endpoint(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return []
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.similar_artists("seed-mbid")
+        self.assertIn("labs.api.listenbrainz.org/similar-artists/json",
+                      seen["url"])
+        self.assertEqual(seen["params"]["artist_mbids"], "seed-mbid")
+
+
+# ---------------------------------------------------------------------------
 # lane / rate-profile selection (mirrors the other clients)
 # ---------------------------------------------------------------------------
 
@@ -246,6 +313,162 @@ class ChainPlacementTest(unittest.TestCase):
             sources, _FakeArtistDb(mb_id="u1", deezer_id=42), 1, 10,
         )
         self.assertEqual((titles, src), (["D"], "deezer"))
+
+
+# ---------------------------------------------------------------------------
+# _merge_similar_lists
+# ---------------------------------------------------------------------------
+
+
+def _a(name, mbid=None):
+    return {"name": name, "mbid": mbid}
+
+
+class MergeSimilarListsTest(unittest.TestCase):
+    def test_interleaves_primary_first(self):
+        out = sync._merge_similar_lists(
+            [_a("P1", "p1"), _a("P2", "p2")],
+            [_a("S1", "s1"), _a("S2", "s2")],
+            10,
+        )
+        self.assertEqual([a["name"] for a in out], ["P1", "S1", "P2", "S2"])
+
+    def test_dedups_by_mbid(self):
+        out = sync._merge_similar_lists(
+            [_a("Radiohead", "rh")],
+            [_a("Radiohead (dup)", "rh"), _a("Muse", "mu")],
+            10,
+        )
+        self.assertEqual([a["name"] for a in out], ["Radiohead", "Muse"])
+
+    def test_dedups_by_casefolded_name_when_no_mbid(self):
+        out = sync._merge_similar_lists(
+            [_a("Slowdive")], [_a("slowdive"), _a("Ride")], 10,
+        )
+        self.assertEqual([a["name"] for a in out], ["Slowdive", "Ride"])
+
+    def test_caps_at_limit(self):
+        out = sync._merge_similar_lists(
+            [_a("A", "a"), _a("B", "b")], [_a("C", "c"), _a("D", "d")], 3,
+        )
+        self.assertEqual(len(out), 3)
+
+    def test_empty_secondary_returns_primary(self):
+        primary = [_a("A", "a"), _a("B", "b")]
+        self.assertEqual(sync._merge_similar_lists(primary, [], 10), primary)
+
+    def test_drops_nameless(self):
+        out = sync._merge_similar_lists([_a("", "a")], [_a("Real", "r")], 10)
+        self.assertEqual([a["name"] for a in out], ["Real"])
+
+
+# ---------------------------------------------------------------------------
+# import_lastfm_similar union with ListenBrainz
+# ---------------------------------------------------------------------------
+
+
+class _FakeResolver:
+    def __init__(self, rv=None):
+        self._rv = rv
+
+    def resolve_artist(self, name):
+        return self._rv
+
+
+class _FakeSimilarLB:
+    def __init__(self, artists=None):
+        self._artists = artists or []
+        self.calls = []
+
+    def similar_artists(self, mbid, count=25, *, offset=0):
+        self.calls.append({"mbid": mbid, "count": count, "offset": offset})
+        return list(self._artists)
+
+
+class _FakeSimilarLastfm:
+    def __init__(self, artists=None):
+        self._artists = artists or []
+
+    def similar_artists(self, artist, count=25, *, offset=0):
+        return list(self._artists)
+
+
+class ImportSimilarUnionTest(unittest.TestCase):
+    def _run(self, sources):
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            captured["kw"] = kw
+            return {"requested": len(artists)}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            sync.import_lastfm_similar(sources, object(), "Radiohead", count=10)
+        return captured
+
+    def test_unions_lastfm_and_lb_resolving_seed_mbid(self):
+        lb = _FakeSimilarLB([_a("Nirvana", "nv")])
+        sources = SimpleNamespace(
+            lastfm=_FakeSimilarLastfm([_a("Muse", "mu")]),
+            musicbrainz=_FakeResolver("seed-mbid"),
+            listenbrainz=lb,
+        )
+        captured = self._run(sources)
+        # Seed name was resolved to an mbid and handed to LB.
+        self.assertEqual(lb.calls, [{"mbid": "seed-mbid", "count": 10,
+                                     "offset": 0}])
+        # Both providers' artists present, interleaved (Last.fm first).
+        self.assertEqual([a["name"] for a in captured["artists"]],
+                         ["Muse", "Nirvana"])
+
+    def test_lb_skipped_when_seed_unresolvable(self):
+        lb = _FakeSimilarLB([_a("Nirvana", "nv")])
+        sources = SimpleNamespace(
+            lastfm=_FakeSimilarLastfm([_a("Muse", "mu")]),
+            musicbrainz=_FakeResolver(None),  # no mbid for the seed
+            listenbrainz=lb,
+        )
+        captured = self._run(sources)
+        self.assertEqual(lb.calls, [])  # never called without a seed mbid
+        self.assertEqual([a["name"] for a in captured["artists"]], ["Muse"])
+
+    def test_include_listenbrainz_false_uses_only_lastfm(self):
+        lb = _FakeSimilarLB([_a("Nirvana", "nv")])
+        sources = SimpleNamespace(
+            lastfm=_FakeSimilarLastfm([_a("Muse", "mu")]),
+            musicbrainz=_FakeResolver("seed-mbid"),
+            listenbrainz=lb,
+        )
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            return {}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            sync.import_lastfm_similar(sources, object(), "Radiohead",
+                                       count=10, include_listenbrainz=False)
+        self.assertEqual(lb.calls, [])
+        self.assertEqual([a["name"] for a in captured["artists"]], ["Muse"])
+
+    def test_seed_mbid_bypasses_resolution(self):
+        lb = _FakeSimilarLB([_a("Nirvana", "nv")])
+        sources = SimpleNamespace(
+            lastfm=_FakeSimilarLastfm([]),
+            musicbrainz=_FakeResolver("should-not-be-used"),
+            listenbrainz=lb,
+        )
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            return {}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            sync.import_lastfm_similar(sources, object(), "Radiohead",
+                                       count=10, seed_mbid="known-mbid")
+        self.assertEqual(lb.calls[0]["mbid"], "known-mbid")
+        self.assertEqual([a["name"] for a in captured["artists"]], ["Nirvana"])
 
 
 if __name__ == "__main__":

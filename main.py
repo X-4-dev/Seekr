@@ -357,6 +357,10 @@ class LastfmSimilarImportRequest(BaseModel):
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
+    # Union ListenBrainz's MBID-keyed similarity graph with Last.fm's (the seed
+    # name is resolved to an mbid for LB). On by default; set False for a
+    # Last.fm-only run.
+    include_listenbrainz: bool = True
 
 
 class AlbumGenresRequest(BaseModel):
@@ -980,6 +984,7 @@ def import_lastfm_similar_endpoint(body: LastfmSimilarImportRequest):
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
+        include_listenbrainz=body.include_listenbrainz,
     )
 
 

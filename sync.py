@@ -1343,6 +1343,54 @@ def import_lastfm_tag(
     )
 
 
+def _merge_similar_lists(
+    primary: list[dict], secondary: list[dict], limit: int,
+) -> list[dict]:
+    """Interleave two ranked ``[{name, mbid}]`` similar-artist lists into one
+    deduped list of at most `limit` artists, drawing fairly from both (primary
+    first at each rank). Dedup keys on the MusicBrainz id when present, else the
+    casefolded name, so the same artist surfaced by both providers is added
+    once. With an empty `secondary` the result is `primary` (deduped, capped),
+    which keeps the Last.fm-only path unchanged.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    limit = max(1, int(limit))
+    for i in range(max(len(primary), len(secondary))):
+        for lst in (primary, secondary):
+            if i >= len(lst):
+                continue
+            a = lst[i]
+            name = (a.get("name") or "").strip()
+            if not name:
+                continue
+            mbid = (a.get("mbid") or "").strip().lower()
+            key = mbid or f"name:{name.casefold()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(a)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _listenbrainz_similar(
+    sources: SourceRegistry, seed_mbid: Optional[str], count: int, offset: int,
+) -> list[dict]:
+    """ListenBrainz similar artists for `seed_mbid`, or ``[]`` when the source
+    is absent (partial stand-in), the mbid is unknown, or the call fails. LB is
+    optional discovery, so every failure degrades silently to no LB additions."""
+    lb = getattr(sources, "listenbrainz", None)
+    if lb is None or not seed_mbid:
+        return []
+    try:
+        return lb.similar_artists(seed_mbid, count, offset=offset)
+    except Exception:
+        log.exception("ListenBrainz similar_artists failed for %s", seed_mbid)
+        return []
+
+
 def import_lastfm_similar(
     sources: SourceRegistry,
     db: Database,
@@ -1355,21 +1403,45 @@ def import_lastfm_similar(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    include_listenbrainz: bool = True,
+    seed_mbid: Optional[str] = None,
 ) -> dict:
     """Import `count` artists similar to `seed_artist`, skipping the first `offset`.
 
     Fetches the seed artist's similar artists (ranked by descending
-    similarity), skips the first `offset` of them, then adds (and
-    initial-syncs) the next `count`. Skipping lets a caller reach lesser-known
-    artists further down the ranking. Artists carrying a MusicBrainz id are
-    anchored on MusicBrainz; those without one (Last.fm leaves the field empty
-    for many) are resolved by name against MusicBrainz, Deezer, then Discogs.
-    Only artists no source can resolve are skipped and tallied.
+    similarity) from Last.fm and — unless `include_listenbrainz` is False — also
+    from ListenBrainz, whose MBID-keyed similarity graph complements Last.fm's.
+    The two ranked lists are interleaved and deduped (see
+    ``_merge_similar_lists``) into `count` artists, skipping the first `offset`.
+    LB is MBID-seeded, so the seed's MusicBrainz id is resolved once (via
+    `seed_mbid` when the caller already knows it — e.g. a library artist — else
+    MusicBrainzClient.resolve_artist by name); if that fails, LB contributes
+    nothing and the result is exactly the Last.fm list.
+
+    Artists carrying a MusicBrainz id are anchored on MusicBrainz; those without
+    one are resolved by name against MusicBrainz, Deezer, then Discogs. Only
+    artists no source can resolve are skipped and tallied.
 
     See ``_import_artist_list`` for the shared add/sync mechanics and the
     summary shape (the seed label here is ``seed_artist``).
     """
-    artists = sources.lastfm.similar_artists(seed_artist, count, offset=offset)
+    lastfm_artists = sources.lastfm.similar_artists(
+        seed_artist, count, offset=offset,
+    )
+    artists = lastfm_artists
+    if include_listenbrainz:
+        mbid = seed_mbid
+        if not mbid:
+            try:
+                mbid = sources.musicbrainz.resolve_artist(seed_artist)
+            except Exception:
+                log.exception(
+                    "MB resolve for LB-similar seed %r failed", seed_artist,
+                )
+                mbid = None
+        lb_artists = _listenbrainz_similar(sources, mbid, count, offset)
+        artists = _merge_similar_lists(lastfm_artists, lb_artists, count)
+
     return _import_artist_list(
         sources, db, artists,
         seed_key="seed_artist", seed_value=seed_artist,

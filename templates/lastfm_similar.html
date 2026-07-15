@@ -4,7 +4,9 @@
 <p class="eyebrow">Last.fm similar</p>
 <h1>Import similar artists</h1>
 <p class="lead">Enter an artist (e.g. <em>Radiohead</em>) and seekr adds the artists
-  Last.fm considers similar, synced across every source. Artists with a MusicBrainz
+  Last.fm considers similar, synced across every source. With <strong>Include
+  ListenBrainz</strong> on, ListenBrainz's MusicBrainz-keyed similarity graph is
+  merged in too (the seed name is resolved to an MBID). Artists with a MusicBrainz
   id are anchored there; others are resolved by name across MusicBrainz, Deezer, and
   Discogs — only artists not found on any source are skipped.</p>
 
@@ -48,6 +50,10 @@
     <span>Top tracks</span>
     <input type="number" name="popular_top_n"
            value="{{ popular_default }}" min="1" max="100">
+  </label>
+  <label class="field field-check" title="Also merge in ListenBrainz's MusicBrainz-keyed similarity graph (the seed name is resolved to an MBID)">
+    <input type="checkbox" name="include_listenbrainz" value="on" checked>
+    <span>Include ListenBrainz</span>
   </label>
   <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
     <input type="checkbox" name="resync_existing" value="on">
