@@ -58,6 +58,12 @@ from matching import strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
+from sources.listenbrainz import (
+    DEFAULT_FRESH_SORT,
+    DEFAULT_SITEWIDE_RANGE,
+    FRESH_SORTS,
+    SITEWIDE_RANGES,
+)
 from sync import (
     add_and_sync_artist,
     default_parallel_artists,
@@ -65,6 +71,9 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_listenbrainz_chart,
+    import_listenbrainz_fresh,
+    import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
     summarize_sync_reports,
@@ -192,6 +201,22 @@ _lastfm_similar_import_lock = threading.Lock()
 _lastfm_similar_import_state: dict = {
     "seed_artist": None, "summary": None, "error": None,
 }
+
+# Seed-from-library importer (ListenBrainz similarity over the artists you
+# already own). Its own lock/state so it can run independently of — and its
+# status panel not clobber — the seed-by-name similar importer above.
+_lb_library_import_lock = threading.Lock()
+_lb_library_import_state: dict = {"summary": None, "error": None}
+
+# ListenBrainz sitewide top-artists (chart) importer — its own lock/state, one
+# running job at a time, same contract as the importers above.
+_lb_chart_import_lock = threading.Lock()
+_lb_chart_import_state: dict = {"range": None, "summary": None, "error": None}
+
+# ListenBrainz fresh-releases importer — its own lock/state (shares the
+# ListenBrainz page with the chart importer, but runs independently).
+_lb_fresh_import_lock = threading.Lock()
+_lb_fresh_import_state: dict = {"days": None, "summary": None, "error": None}
 
 # Spotify playlist importer — same single-running-job-per-kind contract as
 # the two Last.fm importers above, under its own lock/state.
@@ -1041,6 +1066,7 @@ def lastfm_similar_import(
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
+    include_listenbrainz: str = Form(""),
     csrf: str = Form(""),
 ):
     """Start a similar-artists import in the background and return the polling
@@ -1068,6 +1094,9 @@ def lastfm_similar_import(
     skip = max(0, min(skip, 999))
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    include_lb = include_listenbrainz.strip().lower() in (
+        "on", "true", "1", "yes",
+    )
     if not artist:
         return _lastfm_similar_status_response(
             request, running=_lastfm_similar_import_lock.locked(),
@@ -1097,6 +1126,7 @@ def lastfm_similar_import(
                 offset=skip,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
+                include_listenbrainz=include_lb,
             )
             _lastfm_similar_import_state = {
                 "seed_artist": artist, "summary": summary, "error": None,
@@ -1127,6 +1157,362 @@ def partial_lastfm_similar_status(request: Request, poll: int = 0):
         request,
         running=running,
         seed_artist=state.get("seed_artist"),
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Seed-from-library importer (ListenBrainz similarity over owned artists)
+#
+# Shares the similar-artists page (a second panel) but runs under its own
+# lock/state and background job — same single-running-job-per-kind contract as
+# the importers above.
+# ---------------------------------------------------------------------------
+
+
+def _lb_library_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the seed-from-library status panel — the swap target shared by
+    the form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_library_status.html",
+        _ctx(request, running=running, summary=summary, error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-library", include_in_schema=False)
+def listenbrainz_library_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    per_seed: int = Form(5),
+    max_seeds: int = Form(0),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a seed-from-library import in the background and return the polling
+    panel. Mirrors lastfm_similar_import but takes no seed artist — the seeds
+    are the artists you already own."""
+    global _lb_library_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_library_status_response(
+            request, running=_lb_library_import_lock.locked(),
+            error="Session expired — reload and try again.",
+        )
+
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    # Neighbours requested per seed; capped like the source's rank ceiling.
+    per_seed = max(1, min(per_seed, 100))
+    # 0 (blank field) means "use every owned artist as a seed"; else cap it.
+    max_seeds_val = None if max_seeds <= 0 else min(max_seeds, 100000)
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_library_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _lb_library_status_response(request, running=True)
+
+    _lb_library_import_state = {"summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_library_import_state
+        try:
+            summary = import_listenbrainz_similar_from_library(
+                sources, db,
+                per_seed=per_seed,
+                max_seeds=max_seeds_val,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope,
+                popular_top_n=popular_top_n,
+                resync_existing=resync,
+                fetch_genres=genres,
+            )
+            _lb_library_import_state = {"summary": summary, "error": None}
+        except Exception:
+            log.exception("ListenBrainz seed-from-library import failed")
+            _lb_library_import_state = {
+                "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_library_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_library_status_response(request, running=True)
+
+
+@router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
+def partial_lb_library_status(request: Request, poll: int = 0):
+    state = _lb_library_import_state
+    running = _lb_library_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_library_status_response(
+        request,
+        running=running,
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# ListenBrainz discovery page (sitewide top-artists chart importer)
+#
+# A dedicated page for ListenBrainz's own discovery surfaces (as opposed to the
+# similarity-driven imports on the Similar page). The chart importer mirrors the
+# Last.fm-tag trio — artist-centric, want_scope alone decides wanting.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/listenbrainz", include_in_schema=False)
+def listenbrainz_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "listenbrainz.html",
+        _ctx(request, nav_active="listenbrainz", monitor_modes=_MONITOR_MODES,
+             popular_default=_popular_default(request.app.state.db),
+             lb_ranges=SITEWIDE_RANGES, lb_range_default=DEFAULT_SITEWIDE_RANGE,
+             lb_sorts=FRESH_SORTS, lb_sort_default=DEFAULT_FRESH_SORT),
+    )
+
+
+def _lb_chart_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    range_: Optional[str] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the chart-import status panel — the swap target shared by the
+    form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_chart_status.html",
+        _ctx(request, running=running, chart_range=range_, summary=summary,
+             error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-chart", include_in_schema=False)
+def listenbrainz_chart_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    range: str = Form(DEFAULT_SITEWIDE_RANGE),
+    count: int = Form(25),
+    skip: int = Form(0),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a sitewide top-artists import in the background and return the
+    polling panel. Mirrors lastfm_import, seeded by a time range."""
+    global _lb_chart_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_chart_status_response(
+            request, running=_lb_chart_import_lock.locked(),
+            range_=_lb_chart_import_state.get("range"),
+            error="Session expired — reload and try again.",
+        )
+
+    # Unknown range coerces to the source default (the client guards too).
+    if range not in SITEWIDE_RANGES:
+        range = DEFAULT_SITEWIDE_RANGE
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    count = max(1, min(count, 1000))
+    # Skip the first N by listen count; capped at 999 so at least one artist
+    # remains reachable under the source's rank-1000 ceiling.
+    skip = max(0, min(skip, 999))
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_chart_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _lb_chart_status_response(
+            request, running=True,
+            range_=_lb_chart_import_state.get("range"),
+        )
+
+    _lb_chart_import_state = {"range": range, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_chart_import_state
+        try:
+            summary = import_listenbrainz_chart(
+                sources, db, count,
+                range_=range,
+                offset=skip,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
+                fetch_genres=genres,
+            )
+            _lb_chart_import_state = {
+                "range": range, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("ListenBrainz chart import failed for %r", range)
+            _lb_chart_import_state = {
+                "range": range, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_chart_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_chart_status_response(request, running=True, range_=range)
+
+
+@router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
+def partial_lb_chart_status(request: Request, poll: int = 0):
+    state = _lb_chart_import_state
+    running = _lb_chart_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_chart_status_response(
+        request,
+        running=running,
+        range_=state.get("range"),
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+def _lb_fresh_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    days: Optional[int] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the fresh-releases status panel — the swap target shared by the
+    form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_fresh_status.html",
+        _ctx(request, running=running, fresh_days=days, summary=summary,
+             error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-fresh", include_in_schema=False)
+def listenbrainz_fresh_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    days: int = Form(7),
+    sort: str = Form(DEFAULT_FRESH_SORT),
+    future: str = Form(""),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a fresh-releases import in the background and return the polling
+    panel. Release-centric: the artist hook wants the specific new albums."""
+    global _lb_fresh_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_fresh_status_response(
+            request, running=_lb_fresh_import_lock.locked(),
+            days=_lb_fresh_import_state.get("days"),
+            error="Session expired — reload and try again.",
+        )
+
+    if sort not in FRESH_SORTS:
+        sort = DEFAULT_FRESH_SORT
+    # Only admins choose the monitor mode; the importer pins it to "all"
+    # internally anyway (release-centric), so this only affects nothing here —
+    # kept for symmetry / future use.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    # Fresh imports default to want_scope "none" (only the fresh release-groups
+    # are wanted, via the hook); a widened scope also wants the discography.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    days = max(1, min(days, 90))
+    future_flag = future.strip().lower() in ("on", "true", "1", "yes")
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_fresh_import_lock.acquire(blocking=False):
+        return _lb_fresh_status_response(
+            request, running=True, days=_lb_fresh_import_state.get("days"),
+        )
+
+    _lb_fresh_import_state = {"days": days, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_fresh_import_state
+        try:
+            summary = import_listenbrainz_fresh(
+                sources, db,
+                days=days, sort=sort, past=True, future=future_flag,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
+                fetch_genres=genres,
+            )
+            _lb_fresh_import_state = {
+                "days": days, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("ListenBrainz fresh-releases import failed")
+            _lb_fresh_import_state = {
+                "days": days, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_fresh_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_fresh_status_response(request, running=True, days=days)
+
+
+@router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
+def partial_lb_fresh_status(request: Request, poll: int = 0):
+    state = _lb_fresh_import_state
+    running = _lb_fresh_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_fresh_status_response(
+        request,
+        running=running,
+        days=state.get("days"),
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )

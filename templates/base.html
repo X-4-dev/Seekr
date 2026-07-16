@@ -35,6 +35,7 @@
         {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add</a>{% endif %}
         {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm</a>{% endif %}
         {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar</a>{% endif %}
+        {% if can_lastfm %}<a href="/ui/listenbrainz" class="{{ 'active' if nav_active == 'listenbrainz' else '' }}">ListenBrainz</a>{% endif %}
         {% if can_spotify %}<a href="/ui/spotify" class="{{ 'active' if nav_active == 'spotify' else '' }}">Spotify</a>{% endif %}
         {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
         {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Imports</a>{% endif %}

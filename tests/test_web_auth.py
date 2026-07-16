@@ -325,6 +325,13 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/lastfm-similar"),
             ("POST", "/ui/lastfm-similar"),
             ("GET", "/ui/partials/lastfm-similar-status"),
+            ("POST", "/ui/listenbrainz-library"),
+            ("GET", "/ui/partials/listenbrainz-library-status"),
+            ("GET", "/ui/listenbrainz"),
+            ("POST", "/ui/listenbrainz-chart"),
+            ("GET", "/ui/partials/listenbrainz-chart-status"),
+            ("POST", "/ui/listenbrainz-fresh"),
+            ("GET", "/ui/partials/listenbrainz-fresh-status"),
             ("GET", "/ui/spotify"),
             ("POST", "/ui/spotify"),
             ("GET", "/ui/partials/spotify-status"),
@@ -371,6 +378,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/wanted"),
             ("GET", "/ui/imports"),
             ("GET", "/ui/partials/import-activity"),
+            ("GET", "/ui/listenbrainz"),
+            ("POST", "/ui/listenbrainz-chart"),
         ]:
             with self.subTest(path=path):
                 self.assertFalse(can_access(ROLE_DOWNLOADER, method, path))
