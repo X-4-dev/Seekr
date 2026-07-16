@@ -58,7 +58,12 @@ from matching import strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
-from sources.listenbrainz import DEFAULT_SITEWIDE_RANGE, SITEWIDE_RANGES
+from sources.listenbrainz import (
+    DEFAULT_FRESH_SORT,
+    DEFAULT_SITEWIDE_RANGE,
+    FRESH_SORTS,
+    SITEWIDE_RANGES,
+)
 from sync import (
     add_and_sync_artist,
     default_parallel_artists,
@@ -67,6 +72,7 @@ from sync import (
     import_lastfm_similar,
     import_lastfm_tag,
     import_listenbrainz_chart,
+    import_listenbrainz_fresh,
     import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
@@ -206,6 +212,11 @@ _lb_library_import_state: dict = {"summary": None, "error": None}
 # running job at a time, same contract as the importers above.
 _lb_chart_import_lock = threading.Lock()
 _lb_chart_import_state: dict = {"range": None, "summary": None, "error": None}
+
+# ListenBrainz fresh-releases importer — its own lock/state (shares the
+# ListenBrainz page with the chart importer, but runs independently).
+_lb_fresh_import_lock = threading.Lock()
+_lb_fresh_import_state: dict = {"days": None, "summary": None, "error": None}
 
 # Spotify playlist importer — same single-running-job-per-kind contract as
 # the two Last.fm importers above, under its own lock/state.
@@ -1275,7 +1286,8 @@ def listenbrainz_page(request: Request):
         "listenbrainz.html",
         _ctx(request, nav_active="listenbrainz", monitor_modes=_MONITOR_MODES,
              popular_default=_popular_default(request.app.state.db),
-             lb_ranges=SITEWIDE_RANGES, lb_range_default=DEFAULT_SITEWIDE_RANGE),
+             lb_ranges=SITEWIDE_RANGES, lb_range_default=DEFAULT_SITEWIDE_RANGE,
+             lb_sorts=FRESH_SORTS, lb_sort_default=DEFAULT_FRESH_SORT),
     )
 
 
@@ -1384,6 +1396,114 @@ def partial_lb_chart_status(request: Request, poll: int = 0):
         request,
         running=running,
         range_=state.get("range"),
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+def _lb_fresh_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    days: Optional[int] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the fresh-releases status panel — the swap target shared by the
+    form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_fresh_status.html",
+        _ctx(request, running=running, fresh_days=days, summary=summary,
+             error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-fresh", include_in_schema=False)
+def listenbrainz_fresh_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    days: int = Form(7),
+    sort: str = Form(DEFAULT_FRESH_SORT),
+    future: str = Form(""),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a fresh-releases import in the background and return the polling
+    panel. Release-centric: the artist hook wants the specific new albums."""
+    global _lb_fresh_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_fresh_status_response(
+            request, running=_lb_fresh_import_lock.locked(),
+            days=_lb_fresh_import_state.get("days"),
+            error="Session expired — reload and try again.",
+        )
+
+    if sort not in FRESH_SORTS:
+        sort = DEFAULT_FRESH_SORT
+    # Only admins choose the monitor mode; the importer pins it to "all"
+    # internally anyway (release-centric), so this only affects nothing here —
+    # kept for symmetry / future use.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    # Fresh imports default to want_scope "none" (only the fresh release-groups
+    # are wanted, via the hook); a widened scope also wants the discography.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    days = max(1, min(days, 90))
+    future_flag = future.strip().lower() in ("on", "true", "1", "yes")
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_fresh_import_lock.acquire(blocking=False):
+        return _lb_fresh_status_response(
+            request, running=True, days=_lb_fresh_import_state.get("days"),
+        )
+
+    _lb_fresh_import_state = {"days": days, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_fresh_import_state
+        try:
+            summary = import_listenbrainz_fresh(
+                sources, db,
+                days=days, sort=sort, past=True, future=future_flag,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
+            )
+            _lb_fresh_import_state = {
+                "days": days, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("ListenBrainz fresh-releases import failed")
+            _lb_fresh_import_state = {
+                "days": days, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_fresh_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_fresh_status_response(request, running=True, days=days)
+
+
+@router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
+def partial_lb_fresh_status(request: Request, poll: int = 0):
+    state = _lb_fresh_import_state
+    running = _lb_fresh_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_fresh_status_response(
+        request,
+        running=running,
+        days=state.get("days"),
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )

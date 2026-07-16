@@ -65,4 +65,60 @@
   <div id="lb-chart-result" hx-get="/ui/partials/listenbrainz-chart-status"
        hx-trigger="load" hx-swap="outerHTML"></div>
 </div>
+
+<hr class="section-rule">
+
+<p class="eyebrow">ListenBrainz · fresh releases</p>
+<h2>Import new releases</h2>
+<p class="lead">Add the artists behind albums released across ListenBrainz in the
+  last few days and mark <strong>those specific new releases</strong> wanted —
+  a running feed of just-released music, not whole discographies. Widen
+  <strong>Want</strong> if you also want each artist's back catalogue.</p>
+
+<form class="lastfm-form" hx-post="/ui/listenbrainz-fresh" hx-target="#lb-fresh-result"
+      hx-swap="outerHTML" hx-indicator="#lb-fresh-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="field field-narrow" title="How many days back to look for releases">
+    <span>Days</span>
+    <input type="number" name="days" value="7" min="1" max="90">
+  </label>
+  <label class="field" title="How the fresh-releases feed is ordered">
+    <span>Sort</span>
+    <select name="sort">
+      {% for s in lb_sorts %}
+      <option value="{{ s }}"{% if s == lb_sort_default %} selected{% endif %}>{{ s|replace('_', ' ') }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label class="field" title="What to mark Wanted for each imported artist. 'Just the new releases' wants only the fresh release-groups; the others also want the discography">
+    <span>Want</span>
+    <select name="want_scope">
+      <option value="none" selected>Just the new releases</option>
+      <option value="all">New releases + whole discography</option>
+      <option value="popular">New releases + popular</option>
+    </select>
+  </label>
+  <label class="field"
+         title="How many top tracks decide 'popular' — only used when Want includes popular">
+    <span>Top tracks</span>
+    <input type="number" name="popular_top_n"
+           value="{{ popular_default }}" min="1" max="100">
+  </label>
+  <label class="field field-check" title="Also include upcoming (not-yet-released) albums">
+    <input type="checkbox" name="future" value="on">
+    <span>Include upcoming</span>
+  </label>
+  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+    <input type="checkbox" name="resync_existing" value="on">
+    <span>Resync existing artists</span>
+  </label>
+  <button type="submit">Import</button>
+</form>
+
+<p id="lb-fresh-busy" class="htmx-indicator muted">Starting import…</p>
+
+<div aria-live="polite">
+  <div id="lb-fresh-result" hx-get="/ui/partials/listenbrainz-fresh-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
 {% endblock %}

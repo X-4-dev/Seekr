@@ -609,6 +609,247 @@ class ImportChartTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# fresh_releases parsing
+# ---------------------------------------------------------------------------
+
+
+def _release(name, rg, mbids=None, release_name="", date="", tags=None):
+    r = {"artist_credit_name": name, "release_group_mbid": rg,
+         "release_name": release_name, "release_date": date}
+    if mbids is not None:
+        r["artist_mbids"] = mbids
+    if tags is not None:
+        r["release_tags"] = tags
+    return r
+
+
+def _fresh_payload(*releases):
+    return {"payload": {"releases": list(releases),
+                        "count": len(releases)}}
+
+
+class FreshReleasesParseTest(unittest.TestCase):
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_maps_release_fields(self):
+        c = self._client()
+        payload = _fresh_payload(
+            _release("Radiohead", "rg1", ["rh"], "OK Computer", "2026-07-01",
+                     ["rock", "alternative"]),
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.fresh_releases(7)
+        self.assertEqual(out, [{
+            "name": "Radiohead", "mbid": "rh", "release_group_mbid": "rg1",
+            "release_name": "OK Computer", "release_date": "2026-07-01",
+            "tags": ["rock", "alternative"],
+        }])
+
+    def test_missing_artist_mbid_is_none(self):
+        c = self._client()
+        payload = _fresh_payload(_release("NoMbid", "rg2"))
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.fresh_releases()
+        self.assertEqual(out[0]["mbid"], None)
+        self.assertEqual(out[0]["tags"], [])
+
+    def test_drops_releases_without_name_or_rg(self):
+        c = self._client()
+        payload = _fresh_payload(
+            _release("Keeper", "rg-ok", ["m"]),
+            _release("", "rg-x", ["m"]),          # no artist name
+            _release("NoRG", "", ["m"]),          # no release-group mbid
+            "garbage",
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.fresh_releases()
+        self.assertEqual([r["name"] for r in out], ["Keeper"])
+
+    def test_unknown_sort_falls_back_and_trailing_slash_url(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return _fresh_payload()
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.fresh_releases(10, sort="nonsense", past=True, future=True)
+        # Trailing slash is required (308 otherwise) — assert it's there.
+        self.assertTrue(seen["url"].endswith("/explore/fresh-releases/"))
+        self.assertEqual(seen["params"]["sort"], "release_date")
+        self.assertEqual(seen["params"]["days"], 10)
+        self.assertEqual(seen["params"]["past"], "true")
+        self.assertEqual(seen["params"]["future"], "true")
+
+    def test_days_clamped(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return _fresh_payload()
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.fresh_releases(9999)
+        self.assertEqual(seen["params"]["days"], 90)
+
+    def test_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, [], {}, {"payload": {}},
+                        {"payload": {"releases": "x"}}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.fresh_releases(), [], payload)
+
+
+# ---------------------------------------------------------------------------
+# _want_release_groups + import_listenbrainz_fresh
+# ---------------------------------------------------------------------------
+
+
+class _FakeAlbumsDb:
+    """Records set_album_wanted calls over a fixed album roster."""
+
+    def __init__(self, albums):
+        self._albums = albums
+        self.wanted_calls = []
+
+    def get_albums_for_artist(self, artist_id):
+        return [dict(a) for a in self._albums]
+
+    def set_album_wanted(self, album_id, wanted):
+        self.wanted_calls.append((album_id, wanted))
+        for a in self._albums:
+            if a["id"] == album_id:
+                a["wanted"] = 1 if wanted else 0
+
+
+def _album(album_id, rg, *, owned=0, monitored=1, wanted=0):
+    return {"id": album_id, "mb_release_group_id": rg, "owned": owned,
+            "monitored": monitored, "wanted": wanted}
+
+
+class WantReleaseGroupsTest(unittest.TestCase):
+    def test_marks_only_monitored_unowned_matches(self):
+        db = _FakeAlbumsDb([
+            _album(1, "rg-want"),                       # eligible
+            _album(2, "rg-owned", owned=1),             # owned -> matched, skip
+            _album(3, "rg-unmon", monitored=0),         # not monitored -> skip
+            _album(4, "rg-other"),                      # not requested
+        ])
+        stats = sync._want_release_groups(
+            db, 99, ["rg-want", "rg-owned", "rg-unmon", "rg-missing"],
+        )
+        self.assertEqual(db.wanted_calls, [(1, True)])
+        self.assertEqual(stats["albums_marked"], 1)
+        # want/owned/unmon all exist as rows -> matched; missing does not.
+        self.assertEqual(stats["releases_matched"], 3)
+        self.assertEqual(stats["releases_unmatched"], 1)
+
+    def test_already_wanted_is_noop(self):
+        db = _FakeAlbumsDb([_album(1, "rg", wanted=1)])
+        stats = sync._want_release_groups(db, 1, ["rg"])
+        self.assertEqual(db.wanted_calls, [])
+        self.assertEqual(stats["albums_marked"], 0)
+        self.assertEqual(stats["releases_matched"], 1)
+
+    def test_empty_request_is_noop(self):
+        db = _FakeAlbumsDb([_album(1, "rg")])
+        stats = sync._want_release_groups(db, 1, [])
+        self.assertEqual(db.wanted_calls, [])
+        self.assertEqual(stats, {"albums_marked": 0, "releases_matched": 0,
+                                 "releases_unmatched": 0})
+
+
+class _FakeFreshLB:
+    def __init__(self, releases=None):
+        self._releases = releases or []
+        self.calls = []
+
+    def fresh_releases(self, days=7, *, sort="release_date", past=True,
+                       future=False):
+        self.calls.append({"days": days, "sort": sort, "past": past,
+                           "future": future})
+        return [dict(r) for r in self._releases]
+
+
+def _rel(name, rg, mbid=None):
+    return {"name": name, "mbid": mbid, "release_group_mbid": rg,
+            "release_name": "", "release_date": "", "tags": []}
+
+
+class ImportFreshTest(unittest.TestCase):
+    def _run(self, sources, db=None, **kwargs):
+        captured = {}
+        db = db if db is not None else _FakeAlbumsDb([])
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            captured["kw"] = kw
+            # Drive each artist's per_artist_hook so the fresh tally is
+            # exercised, mimicking _import_artist_list's real behaviour.
+            hook = kw.get("per_artist_hook")
+            if hook:
+                for i, a in enumerate(artists):
+                    hook(a, {"artist_id": 100 + i, "status": "ok"})
+            return {"fresh": kw.get("seed_value"), "requested": len(artists),
+                    "added": len(artists)}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            captured["result"] = sync.import_listenbrainz_fresh(
+                sources, db, **kwargs,
+            )
+        return captured
+
+    def test_hook_marks_matching_release_groups_wanted(self):
+        lb = _FakeFreshLB([_rel("A", "rg1", "a"), _rel("A", "rg2", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg1"), _album(2, "rg2", owned=1)])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), db=db)
+        # rg1 eligible -> marked; rg2 owned -> matched but not marked.
+        self.assertEqual(db.wanted_calls, [(1, True)])
+        self.assertEqual(cap["result"]["fresh_albums_marked"], 1)
+        self.assertEqual(cap["result"]["fresh_releases_matched"], 2)
+
+    def test_groups_releases_by_artist(self):
+        lb = _FakeFreshLB([
+            _rel("Radiohead", "rg1", "rh"),
+            _rel("Radiohead", "rg2", "rh"),   # same artist, second release
+            _rel("Muse", "rg3", "mu"),
+        ])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), days=14)
+        self.assertEqual(lb.calls[0]["days"], 14)
+        artists = {a["name"]: a for a in cap["artists"]}
+        self.assertEqual(sorted(artists), ["Muse", "Radiohead"])
+        self.assertEqual(artists["Radiohead"]["release_group_mbids"],
+                         ["rg1", "rg2"])
+        # Release-centric wiring: monitor all, want_scope none, hook present.
+        self.assertEqual(cap["kw"]["monitor_mode"], "all")
+        self.assertEqual(cap["kw"]["want_scope"], "none")
+        self.assertIsNotNone(cap["kw"]["per_artist_hook"])
+        self.assertEqual(cap["kw"]["seed_key"], "fresh")
+
+    def test_dedups_repeated_release_group_for_artist(self):
+        lb = _FakeFreshLB([
+            _rel("A", "rg1", "a"), _rel("A", "rg1", "a"),
+        ])
+        cap = self._run(SimpleNamespace(listenbrainz=lb))
+        self.assertEqual(cap["artists"][0]["release_group_mbids"], ["rg1"])
+
+    def test_want_scope_override_passes_through(self):
+        lb = _FakeFreshLB([_rel("A", "rg1", "a")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), want_scope="all")
+        self.assertEqual(cap["kw"]["want_scope"], "all")
+        self.assertEqual(cap["result"]["want_scope"], "all")
+
+    def test_absent_lb_source_yields_no_artists(self):
+        cap = self._run(SimpleNamespace())
+        self.assertEqual(cap["artists"], [])
+        self.assertEqual(cap["result"]["releases"], 0)
+
+
+# ---------------------------------------------------------------------------
 # import_listenbrainz_similar_from_library (seed-from-library)
 # ---------------------------------------------------------------------------
 

@@ -1303,6 +1303,75 @@ class ListenBrainzChartImportRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListenBrainzFreshImportRouteTest(_RouteFixture):
+    """POST /ui/listenbrainz-fresh runs the fresh-releases import as a
+    background task (release-centric: the hook wants the new albums)."""
+
+    _SUMMARY = {
+        "fresh": "7d", "requested": 1, "added": 1, "already_existing": 0,
+        "no_mbid": 0, "failed": 0, "errors": [], "resync_existing": False,
+        "added_names": ["A"], "already_existing_names": [], "no_mbid_names": [],
+        "releases": 1, "fresh_albums_marked": 1, "fresh_releases_matched": 1,
+        "fresh_releases_unmatched": 0, "want_scope": "none",
+    }
+
+    def setUp(self):
+        super().setUp()
+        web._lb_fresh_import_state = {
+            "days": None, "summary": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_import_and_forwards_flags(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_fresh",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/listenbrainz-fresh", headers=_HEADERS,
+                data={"days": "14", "sort": "confidence", "future": "on"},
+            )
+        self.assertEqual(r.status_code, 200)
+        imp.assert_called_once()
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["days"], 14)
+        self.assertEqual(kw["sort"], "confidence")
+        self.assertTrue(kw["future"])
+        self.assertEqual(kw["want_scope"], "none")
+        self.assertFalse(web._lb_fresh_import_lock.locked())
+
+    def test_days_clamped_and_unknown_sort_falls_back(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_fresh",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-fresh", headers=_HEADERS,
+                data={"days": "9999", "sort": "bogus"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["days"], 90)
+        self.assertEqual(kw["sort"], "release_date")
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_fresh",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/listenbrainz-fresh", headers=_HEADERS, data={},
+            )
+        self.assertFalse(web._lb_fresh_import_lock.locked())
+        r = self.client.get(
+            "/ui/partials/listenbrainz-fresh-status", headers=_HEADERS,
+        )
+        self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class ListenBrainzLibraryImportRouteTest(_RouteFixture):
     """POST /ui/listenbrainz-library runs the seed-from-library import as a
     background task (no seed artist — the seeds are the artists you own)."""

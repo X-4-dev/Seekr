@@ -64,6 +64,7 @@ from sync import (
     import_lastfm_similar,
     import_lastfm_tag,
     import_listenbrainz_chart,
+    import_listenbrainz_fresh,
     import_listenbrainz_similar_from_library,
     parse_duration,
     summarize_sync_reports,
@@ -284,6 +285,10 @@ ListenBrainzRange = Literal[
     "this_week", "this_month", "this_year",
     "week", "month", "quarter", "year", "half_yearly", "all_time",
 ]
+# ListenBrainz fresh-releases orderings (see sources.listenbrainz).
+ListenBrainzFreshSort = Literal[
+    "release_date", "artist_credit_name", "release_name", "confidence",
+]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
 
 
@@ -403,6 +408,27 @@ class ListenBrainzChartImportRequest(BaseModel):
     offset: int = Field(0, ge=0, le=999)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    resync_existing: bool = False
+
+
+class ListenBrainzFreshImportRequest(BaseModel):
+    """Import the artists behind ListenBrainz's fresh releases and want those
+    specific new albums.
+
+    `days` sets the window width, `sort` the ordering, and `past`/`future`
+    whether already-out / upcoming releases are included. Release-centric:
+    `want_scope` defaults to 'none' (only the fresh release-groups are wanted,
+    via the artist hook); set it to 'all'/'popular' to *also* want the broader
+    discography of each artist. `resync_existing` refreshes discographies of
+    artists already in the library.
+    """
+    days: int = Field(7, ge=1, le=90)
+    sort: ListenBrainzFreshSort = "release_date"
+    past: bool = True
+    future: bool = False
+    monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
 
@@ -1067,6 +1093,30 @@ def import_listenbrainz_chart_endpoint(body: ListenBrainzChartImportRequest):
         sources, db, body.count,
         range_=body.range,
         offset=body.offset,
+        monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
+        resync_existing=body.resync_existing,
+    )
+
+
+@app.post("/import/listenbrainz-fresh")
+def import_listenbrainz_fresh_endpoint(body: ListenBrainzFreshImportRequest):
+    """Import the artists behind ListenBrainz's fresh releases and mark those
+    specific new albums wanted.
+
+    Returns the import summary (added / already existing / not found / failed)
+    plus the fresh-releases counts: `releases` (feed artists), and how many of
+    their release-groups were `fresh_albums_marked` / `fresh_releases_matched` /
+    `fresh_releases_unmatched`. Runs synchronously — each added artist gets a
+    full initial sync — so keep the window (`days`) modest.
+    """
+    return import_listenbrainz_fresh(
+        sources, db,
+        days=body.days,
+        sort=body.sort,
+        past=body.past,
+        future=body.future,
         monitor_mode=body.monitor_mode,
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,

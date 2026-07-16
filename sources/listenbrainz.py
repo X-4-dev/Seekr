@@ -56,6 +56,14 @@ SITEWIDE_RANGES = (
 )
 DEFAULT_SITEWIDE_RANGE = "all_time"
 
+# Orderings the explore/fresh-releases endpoint accepts; anything else is
+# coerced to the default (chronological).
+FRESH_SORTS = ("release_date", "artist_credit_name", "release_name", "confidence")
+DEFAULT_FRESH_SORT = "release_date"
+# The fresh-releases window is a number of days either side of today; clamp so
+# a caller can't ask for an absurd span.
+MAX_FRESH_DAYS = 90
+
 # LB asks for polite use and signals headroom via X-RateLimit-* headers. A
 # modest floor keeps us well-behaved even if a caller loops artists; the lane
 # system carries it for consistency with the other clients. Discovery makes
@@ -188,6 +196,74 @@ class ListenBrainzClient(BaseClient):
             mbid = (item.get("artist_mbid") or "").strip() or None
             out.append({"name": name, "mbid": mbid})
         return out[offset : offset + limit]
+
+    def fresh_releases(
+        self, days: int = 7, *, sort: str = DEFAULT_FRESH_SORT,
+        past: bool = True, future: bool = False,
+    ) -> list[dict]:
+        """Return recently released (and optionally upcoming) albums.
+
+        Backed by GET /1/explore/fresh-releases/ (**note the trailing slash** —
+        the slashless form 308-redirects and ``get_json`` won't follow it),
+        whose ``payload.releases`` lists releases across all of ListenBrainz for
+        a ``days``-wide window. Each usable release is mapped to one dict::
+
+            {"name": artist_credit_name, "mbid": artist_mbids[0] | None,
+             "release_group_mbid": str, "release_name": str,
+             "release_date": str, "tags": list[str]}
+
+        keyed the way ``_import_artist_list`` and the fresh-releases importer
+        expect (``name``/``mbid`` for the artist, ``release_group_mbid`` for the
+        album to want). Releases without both an artist name and a
+        release-group mbid are dropped (nothing to add or want). ``sort`` picks
+        the ordering (see ``FRESH_SORTS``; unknown → chronological); ``past`` /
+        ``future`` include already-out / upcoming releases. Returns ``[]`` on
+        any failure or a response without a usable ``payload.releases`` array.
+        """
+        if sort not in FRESH_SORTS:
+            sort = DEFAULT_FRESH_SORT
+        days = max(1, min(int(days), MAX_FRESH_DAYS))
+
+        data = self.get_json(
+            f"{API_BASE}/1/explore/fresh-releases/",
+            params={
+                "days": days, "sort": sort,
+                "past": str(bool(past)).lower(),
+                "future": str(bool(future)).lower(),
+            },
+        )
+        if not isinstance(data, dict):
+            return []
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return []
+        releases = payload.get("releases")
+        if not isinstance(releases, list):
+            return []
+
+        out: list[dict] = []
+        for r in releases:
+            if not isinstance(r, dict):
+                continue
+            name = (r.get("artist_credit_name") or "").strip()
+            rg = (r.get("release_group_mbid") or "").strip()
+            if not name or not rg:
+                continue
+            mbids = r.get("artist_mbids")
+            mbid = None
+            if isinstance(mbids, list) and mbids:
+                mbid = (mbids[0] or "").strip() or None
+            tags = r.get("release_tags")
+            out.append({
+                "name": name,
+                "mbid": mbid,
+                "release_group_mbid": rg,
+                "release_name": (r.get("release_name") or "").strip(),
+                "release_date": (r.get("release_date") or "").strip(),
+                "tags": [t for t in tags if isinstance(t, str)]
+                        if isinstance(tags, list) else [],
+            })
+        return out
 
     def similar_artists(
         self, mbid: str, limit: int = 25, *, offset: int = 0,

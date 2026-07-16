@@ -19,7 +19,7 @@ import os
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -1389,6 +1389,143 @@ def import_listenbrainz_chart(
         resync_existing=resync_existing,
         max_workers=max_workers,
     )
+
+
+# ---------------------------------------------------------------------------
+# ListenBrainz fresh-releases importer (release-centric)
+# ---------------------------------------------------------------------------
+
+
+def _want_release_groups(
+    db: Database, artist_id: int, rg_mbids: Iterable[str],
+) -> dict:
+    """Mark wanted the artist's albums whose MusicBrainz release-group id is in
+    `rg_mbids` (a specific slice of the discography, not the whole thing).
+
+    Only monitored, unowned albums are flipped — owned albums are left as-is
+    (matched but not marked), and an already-wanted album is a no-op. Returns
+    ``{albums_marked, releases_matched, releases_unmatched}``: matched is how
+    many wanted release-groups exist as album rows for this artist, marked is
+    how many of those this call newly flipped, unmatched is the rest (no such
+    album — e.g. the release-group didn't survive dedup or the sync)."""
+    wanted = {(m or "").strip() for m in rg_mbids if (m or "").strip()}
+    if not wanted:
+        return {"albums_marked": 0, "releases_matched": 0,
+                "releases_unmatched": 0}
+
+    by_rg: dict[str, dict] = {}
+    for al in db.get_albums_for_artist(artist_id):
+        rg = (al.get("mb_release_group_id") or "").strip()
+        if rg:
+            by_rg.setdefault(rg, al)
+
+    marked = matched = 0
+    for rg in wanted:
+        al = by_rg.get(rg)
+        if not al:
+            continue
+        matched += 1
+        if al.get("owned"):
+            continue
+        if not al.get("wanted") and al.get("monitored"):
+            db.set_album_wanted(al["id"], True)
+            marked += 1
+    return {"albums_marked": marked, "releases_matched": matched,
+            "releases_unmatched": len(wanted) - matched}
+
+
+def import_listenbrainz_fresh(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    days: int = 7,
+    sort: str = "release_date",
+    past: bool = True,
+    future: bool = False,
+    monitor_mode: str = "all",
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Import artists behind ListenBrainz's fresh releases and want those
+    specific new albums.
+
+    Pulls the fresh-releases feed (``ListenBrainzClient.fresh_releases``),
+    groups the releases by artist, adds each artist through the shared importer,
+    and — via a ``per_artist_hook`` — marks wanted exactly the release-groups
+    that appeared in the feed for that artist (not the whole discography). This
+    is the release-centric shape used by the Spotify tracks importer: the
+    artist is monitored ``all`` so the new albums qualify as wanted, and
+    `want_scope` defaults to ``none`` so the hook alone decides what lands on
+    the Wanted page (set it to ``all``/``popular`` to *also* want the broader
+    discography).
+
+    ``getattr``-guarded on the ListenBrainz source (a partial registry yields
+    no releases). The summary is the ``_import_artist_list`` shape (seed label
+    ``fresh`` = the window) plus ``releases`` (feed entries kept),
+    ``fresh_albums_marked`` / ``fresh_releases_matched`` /
+    ``fresh_releases_unmatched`` (summed over artists), and ``want_scope``.
+    """
+    lb = getattr(sources, "listenbrainz", None)
+    releases = (
+        lb.fresh_releases(days, sort=sort, past=past, future=future)
+        if lb else []
+    )
+
+    # Group the flat release feed into one artist dict per artist, each
+    # carrying the release-group mbids it contributed (order-preserving; dedup
+    # on artist mbid when present, else casefolded name — matching how the
+    # other importers key artists).
+    by_key: dict[str, dict] = {}
+    for r in releases:
+        name = (r.get("name") or "").strip()
+        rg = (r.get("release_group_mbid") or "").strip()
+        if not name or not rg:
+            continue
+        mbid = (r.get("mbid") or "").strip() or None
+        key = (mbid or "").lower() or f"name:{name.casefold()}"
+        entry = by_key.setdefault(
+            key, {"name": name, "mbid": mbid, "release_group_mbids": []},
+        )
+        if rg not in entry["release_group_mbids"]:
+            entry["release_group_mbids"].append(rg)
+    artist_dicts = list(by_key.values())
+
+    tally_lock = threading.Lock()
+    fresh_tally = {
+        "fresh_albums_marked": 0,
+        "fresh_releases_matched": 0,
+        "fresh_releases_unmatched": 0,
+    }
+
+    def _hook(artist: dict, result: dict) -> None:
+        stats = _want_release_groups(
+            db, result["artist_id"], artist["release_group_mbids"],
+        )
+        with tally_lock:
+            fresh_tally["fresh_albums_marked"] += stats["albums_marked"]
+            fresh_tally["fresh_releases_matched"] += stats["releases_matched"]
+            fresh_tally["fresh_releases_unmatched"] += (
+                stats["releases_unmatched"]
+            )
+
+    summary = _import_artist_list(
+        sources, db, artist_dicts,
+        seed_key="fresh", seed_value=f"{days}d",
+        # Release-centric: monitor everything so the new albums qualify as
+        # wanted, and let the hook (not a whole/popular pass) do the wanting
+        # unless the caller explicitly widened want_scope.
+        monitor_mode="all",
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+        per_artist_hook=_hook,
+    )
+    summary.update(releases=len(artist_dicts), want_scope=want_scope)
+    summary.update(fresh_tally)
+    return summary
 
 
 def _merge_similar_lists(

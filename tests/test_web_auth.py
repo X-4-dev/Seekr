@@ -330,6 +330,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("GET", "/ui/listenbrainz"),
             ("POST", "/ui/listenbrainz-chart"),
             ("GET", "/ui/partials/listenbrainz-chart-status"),
+            ("POST", "/ui/listenbrainz-fresh"),
+            ("GET", "/ui/partials/listenbrainz-fresh-status"),
             ("GET", "/ui/spotify"),
             ("POST", "/ui/spotify"),
             ("GET", "/ui/partials/spotify-status"),
