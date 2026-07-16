@@ -469,6 +469,13 @@ select { cursor: pointer; }
   text-transform: none;
   color: var(--fg);
 }
+/* Divider between two importer panels sharing a page (e.g. seed-by-name and
+   seed-from-library on the Similar page). Themed line, generous breathing room. */
+.section-rule {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 2.4rem 0 2rem;
+}
 .lastfm-summary { margin-top: 1.4rem; }
 .lastfm-summary .result { justify-content: space-between; padding: 0.5rem 0.7rem; }
 /* The full-sync page reuses the importer form/summary layout, but its first

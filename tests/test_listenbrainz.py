@@ -471,5 +471,151 @@ class ImportSimilarUnionTest(unittest.TestCase):
         self.assertEqual([a["name"] for a in captured["artists"]], ["Nirvana"])
 
 
+# ---------------------------------------------------------------------------
+# import_listenbrainz_similar_from_library (seed-from-library)
+# ---------------------------------------------------------------------------
+
+
+class _FakeLibraryDb:
+    """Stands in for Database.get_artists(cross_ref=True): a fixed roster of
+    {id, name, mb_id, deezer_id, discogs_id} rows, returned name-sorted like
+    the real query (the caller relies on that order for `max_seeds`)."""
+
+    def __init__(self, artists):
+        self._artists = sorted(
+            artists, key=lambda a: (a.get("name") or "").casefold(),
+        )
+
+    def get_artists(self, *, cross_ref=False, with_genres=True, **kw):
+        return [dict(a) for a in self._artists]
+
+
+class _FakeLibrarySimilarLB:
+    """Similar-artists source keyed per seed mbid (unlike _FakeSimilarLB,
+    which returns one fixed list for any seed)."""
+
+    def __init__(self, by_mbid=None):
+        self._by_mbid = by_mbid or {}
+        self.calls = []
+
+    def similar_artists(self, mbid, count=25, *, offset=0):
+        self.calls.append({"mbid": mbid, "count": count, "offset": offset})
+        return [dict(a) for a in self._by_mbid.get(mbid, [])]
+
+
+def _lib_row(name, mb_id=None, artist_id=1):
+    return {"id": artist_id, "name": name, "mb_id": mb_id,
+            "deezer_id": None, "discogs_id": None}
+
+
+class ImportFromLibraryTest(unittest.TestCase):
+    def _run(self, db, lb, **kwargs):
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            captured["kw"] = kw
+            return {"library": kw.get("seed_value"), "requested": len(artists),
+                    "added": len(artists), "already_existing": 0}
+
+        sources = SimpleNamespace(listenbrainz=lb)
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            captured["result"] = sync.import_listenbrainz_similar_from_library(
+                sources, db, **kwargs,
+            )
+        return captured
+
+    def test_only_mbid_artists_seed_via_seed_mbid_path(self):
+        # B has no mb_id, so it is never used as a seed (LB is MBID-keyed).
+        db = _FakeLibraryDb([
+            _lib_row("A", "a", 1), _lib_row("B", None, 2),
+            _lib_row("C", "c", 3),
+        ])
+        lb = _FakeLibrarySimilarLB({
+            "a": [_a("Nirvana", "nv")], "c": [_a("Muse", "mu")],
+        })
+        cap = self._run(db, lb, per_seed=5)
+        self.assertEqual([c["mbid"] for c in lb.calls], ["a", "c"])
+        self.assertEqual(sorted(a["name"] for a in cap["artists"]),
+                         ["Muse", "Nirvana"])
+
+    def test_drops_neighbours_already_in_library(self):
+        # Muse already owned (by mbid), Ride already owned (by name, no mbid).
+        db = _FakeLibraryDb([
+            _lib_row("Seed", "s", 1), _lib_row("Muse", "mu", 2),
+            _lib_row("Ride", None, 3),
+        ])
+        lb = _FakeLibrarySimilarLB({
+            "s": [_a("Muse", "mu"), _a("ride"), _a("Nirvana", "nv")],
+        })
+        cap = self._run(db, lb, per_seed=10)
+        self.assertEqual([a["name"] for a in cap["artists"]], ["Nirvana"])
+
+    def test_dedups_same_neighbour_across_seeds(self):
+        db = _FakeLibraryDb([_lib_row("A", "a", 1), _lib_row("B", "b", 2)])
+        lb = _FakeLibrarySimilarLB({
+            "a": [_a("Nirvana", "nv")], "b": [_a("Nirvana", "nv")],
+        })
+        cap = self._run(db, lb, per_seed=5)
+        self.assertEqual([a["name"] for a in cap["artists"]], ["Nirvana"])
+
+    def test_max_seeds_caps_seed_count(self):
+        db = _FakeLibraryDb([
+            _lib_row("A", "a", 1), _lib_row("B", "b", 2), _lib_row("C", "c", 3),
+        ])
+        lb = _FakeLibrarySimilarLB({
+            "a": [_a("N1", "n1")], "b": [_a("N2", "n2")], "c": [_a("N3", "n3")],
+        })
+        cap = self._run(db, lb, per_seed=5, max_seeds=2)
+        # Name-sorted seeds, first two only.
+        self.assertEqual([c["mbid"] for c in lb.calls], ["a", "b"])
+        self.assertEqual(cap["result"]["seeds_considered"], 2)
+
+    def test_passes_scope_kwargs_to_import_artist_list(self):
+        db = _FakeLibraryDb([_lib_row("A", "a", 1)])
+        lb = _FakeLibrarySimilarLB({"a": [_a("Nirvana", "nv")]})
+        cap = self._run(
+            db, lb, per_seed=3, monitor_mode="none",
+            want_scope="popular", popular_top_n=7, resync_existing=True,
+        )
+        kw = cap["kw"]
+        self.assertEqual(kw["seed_key"], "library")
+        self.assertEqual(kw["monitor_mode"], "none")
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 7)
+        self.assertEqual(kw["resync_existing"], True)
+        # per_seed is the LB neighbour count, threaded to similar_artists.
+        self.assertEqual(lb.calls[0]["count"], 3)
+
+    def test_summary_carries_seed_and_candidate_counts(self):
+        db = _FakeLibraryDb([_lib_row("A", "a", 1), _lib_row("B", "b", 2)])
+        lb = _FakeLibrarySimilarLB({
+            "a": [_a("Nirvana", "nv")], "b": [],  # B yields nothing
+        })
+        cap = self._run(db, lb, per_seed=5)
+        r = cap["result"]
+        self.assertEqual(r["seeds_considered"], 2)
+        self.assertEqual(r["seeds_used"], 1)  # only A returned neighbours
+        self.assertEqual(r["candidates"], 1)
+
+    def test_absent_lb_source_yields_no_candidates(self):
+        db = _FakeLibraryDb([_lib_row("A", "a", 1)])
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            return {"requested": len(artists)}
+
+        # A partial registry with no listenbrainz attribute (see the getattr
+        # guard house pattern) must degrade to zero candidates, not crash.
+        sources = SimpleNamespace()
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            result = sync.import_listenbrainz_similar_from_library(
+                sources, db, per_seed=5,
+            )
+        self.assertEqual(captured["artists"], [])
+        self.assertEqual(result["candidates"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

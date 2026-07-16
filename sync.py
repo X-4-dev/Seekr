@@ -1453,6 +1453,98 @@ def import_lastfm_similar(
     )
 
 
+def import_listenbrainz_similar_from_library(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    per_seed: int = 5,
+    max_seeds: Optional[int] = None,
+    monitor_mode: str = "all",
+    want_scope: str = "all",
+    popular_top_n: Optional[int] = None,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Grow the library from the artists you already own.
+
+    For every library artist that has a MusicBrainz id, ask ListenBrainz for
+    its `per_seed` most-similar artists (the MBID-keyed similarity graph — no
+    name resolution needed, so the stored `mb_id` goes straight in as the
+    seed). The neighbours from all seeds are pooled, deduped (on mbid, else
+    casefolded name), and **artists already in the library are dropped up
+    front** — the point is to discover new artists, not re-list owned ones.
+    The remaining candidates are handed to ``_import_artist_list`` for the
+    usual add / initial-sync / want-scope handling.
+
+    `max_seeds` caps how many owned artists are used as seeds (they are taken
+    in name order — the order ``db.get_artists`` returns), bounding the number
+    of ListenBrainz calls this makes: one per seed. Keep `per_seed` modest and
+    set `max_seeds` on a large library — this is a deliberately heavy,
+    occasional operation.
+
+    Returns the ``_import_artist_list`` summary (seed label ``library``) plus
+    three extra counts: ``seeds_considered`` (owned artists used as seeds),
+    ``seeds_used`` (seeds that returned at least one neighbour), and
+    ``candidates`` (unique new artists actually fed to the importer). When
+    ListenBrainz is absent (a partial source registry) every seed yields
+    nothing and ``candidates`` is 0 — a safe no-op, not an error.
+    """
+    per_seed = max(1, int(per_seed))
+
+    # cross_ref gives just {id, name, mb_id, deezer_id, discogs_id} with no
+    # genre hydration — the identity columns we need for seeding and for the
+    # already-owned dedup, and nothing heavy (no bios).
+    library = db.get_artists(cross_ref=True, with_genres=False)
+
+    seeds = [a for a in library if (a.get("mb_id") or "").strip()]
+    if max_seeds is not None:
+        seeds = seeds[: max(0, int(max_seeds))]
+
+    # Every artist already owned, keyed the same way neighbours are (mbid when
+    # present, else casefolded name), so a neighbour already in the library —
+    # by either identity — is skipped rather than re-added.
+    owned: set[str] = set()
+    for a in library:
+        mbid = (a.get("mb_id") or "").strip().lower()
+        if mbid:
+            owned.add(mbid)
+        name = (a.get("name") or "").strip()
+        if name:
+            owned.add(f"name:{name.casefold()}")
+
+    candidates: list[dict] = []
+    seen: set[str] = set()
+    seeds_used = 0
+    for seed in seeds:
+        neighbours = _listenbrainz_similar(sources, seed["mb_id"], per_seed, 0)
+        if neighbours:
+            seeds_used += 1
+        for a in neighbours:
+            name = (a.get("name") or "").strip()
+            if not name:
+                continue
+            mbid = (a.get("mbid") or "").strip().lower()
+            key = mbid or f"name:{name.casefold()}"
+            if key in seen or key in owned:
+                continue
+            seen.add(key)
+            candidates.append(a)
+
+    summary = _import_artist_list(
+        sources, db, candidates,
+        seed_key="library", seed_value=f"{len(seeds)} artists",
+        monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+    )
+    summary["seeds_considered"] = len(seeds)
+    summary["seeds_used"] = seeds_used
+    summary["candidates"] = len(candidates)
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Spotify playlist importer
 # ---------------------------------------------------------------------------

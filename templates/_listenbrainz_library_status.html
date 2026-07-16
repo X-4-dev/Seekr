@@ -1,0 +1,18 @@
+{# Seed-from-library import status panel — swap target for the import form
+   POST, the page-load probe, and its own 2s poll while a run is active. While
+   running it re-fetches itself; once idle it renders the last run's outcome via
+   _listenbrainz_library_result.html (which shows nothing before any run). #}
+<div id="lb-library-result"{% if running %} hx-get="/ui/partials/listenbrainz-library-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    {# A rejected submit (stale CSRF) while a run is active shows its error here
+       without losing the running panel. The poll returns 204 until the run
+       ends, so the error stays visible meanwhile. #}
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <span class="badge running">Growing your library from ListenBrainz…</span>
+    <p class="muted">Finding artists similar to the ones you own, then adding and
+      syncing each new one. Safe to navigate away — the result will be waiting
+      here when you come back.</p>
+  {% else %}
+    {% include "_listenbrainz_library_result.html" %}
+  {% endif %}
+</div>

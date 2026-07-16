@@ -65,6 +65,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
     summarize_sync_reports,
@@ -192,6 +193,12 @@ _lastfm_similar_import_lock = threading.Lock()
 _lastfm_similar_import_state: dict = {
     "seed_artist": None, "summary": None, "error": None,
 }
+
+# Seed-from-library importer (ListenBrainz similarity over the artists you
+# already own). Its own lock/state so it can run independently of — and its
+# status panel not clobber — the seed-by-name similar importer above.
+_lb_library_import_lock = threading.Lock()
+_lb_library_import_state: dict = {"summary": None, "error": None}
 
 # Spotify playlist importer — same single-running-job-per-kind contract as
 # the two Last.fm importers above, under its own lock/state.
@@ -1132,6 +1139,114 @@ def partial_lastfm_similar_status(request: Request, poll: int = 0):
         request,
         running=running,
         seed_artist=state.get("seed_artist"),
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Seed-from-library importer (ListenBrainz similarity over owned artists)
+#
+# Shares the similar-artists page (a second panel) but runs under its own
+# lock/state and background job — same single-running-job-per-kind contract as
+# the importers above.
+# ---------------------------------------------------------------------------
+
+
+def _lb_library_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the seed-from-library status panel — the swap target shared by
+    the form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_library_status.html",
+        _ctx(request, running=running, summary=summary, error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-library", include_in_schema=False)
+def listenbrainz_library_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    per_seed: int = Form(5),
+    max_seeds: int = Form(0),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a seed-from-library import in the background and return the polling
+    panel. Mirrors lastfm_similar_import but takes no seed artist — the seeds
+    are the artists you already own."""
+    global _lb_library_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_library_status_response(
+            request, running=_lb_library_import_lock.locked(),
+            error="Session expired — reload and try again.",
+        )
+
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    # Neighbours requested per seed; capped like the source's rank ceiling.
+    per_seed = max(1, min(per_seed, 100))
+    # 0 (blank field) means "use every owned artist as a seed"; else cap it.
+    max_seeds_val = None if max_seeds <= 0 else min(max_seeds, 100000)
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_library_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _lb_library_status_response(request, running=True)
+
+    _lb_library_import_state = {"summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_library_import_state
+        try:
+            summary = import_listenbrainz_similar_from_library(
+                sources, db,
+                per_seed=per_seed,
+                max_seeds=max_seeds_val,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope,
+                popular_top_n=popular_top_n,
+                resync_existing=resync,
+            )
+            _lb_library_import_state = {"summary": summary, "error": None}
+        except Exception:
+            log.exception("ListenBrainz seed-from-library import failed")
+            _lb_library_import_state = {
+                "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_library_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_library_status_response(request, running=True)
+
+
+@router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
+def partial_lb_library_status(request: Request, poll: int = 0):
+    state = _lb_library_import_state
+    running = _lb_library_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_library_status_response(
+        request,
+        running=running,
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )

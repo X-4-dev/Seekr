@@ -63,6 +63,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_listenbrainz_similar_from_library,
     parse_duration,
     summarize_sync_reports,
     sync_all_artists,
@@ -361,6 +362,26 @@ class LastfmSimilarImportRequest(BaseModel):
     # name is resolved to an mbid for LB). On by default; set False for a
     # Last.fm-only run.
     include_listenbrainz: bool = True
+
+
+class ListenBrainzLibraryImportRequest(BaseModel):
+    """Grow the library from artists you already own, via ListenBrainz.
+
+    For each owned artist with a MusicBrainz id, ListenBrainz's `per_seed`
+    most-similar artists are gathered, pooled, deduped, and any already in the
+    library are dropped; the rest are added and initial-synced. `max_seeds`
+    caps how many owned artists are used as seeds (name order), bounding the
+    number of ListenBrainz calls — set it on a large library, since this is a
+    deliberately heavy operation (one LB call per seed). `monitor_mode` /
+    `want_scope` / `popular_top_n` / `resync_existing` behave exactly as on the
+    similar-artists import.
+    """
+    per_seed: int = Field(5, ge=1, le=100)
+    max_seeds: Optional[int] = Field(None, ge=1, le=100000)
+    monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    resync_existing: bool = False
 
 
 class AlbumGenresRequest(BaseModel):
@@ -985,6 +1006,27 @@ def import_lastfm_similar_endpoint(body: LastfmSimilarImportRequest):
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
         include_listenbrainz=body.include_listenbrainz,
+    )
+
+
+@app.post("/import/listenbrainz-similar-library")
+def import_listenbrainz_library_endpoint(body: ListenBrainzLibraryImportRequest):
+    """Grow the library from artists you already own, via ListenBrainz similarity.
+
+    Seeds ListenBrainz with each owned artist's MusicBrainz id, gathers their
+    similar artists, drops any already in the library, and adds the rest.
+    Returns the import summary plus `seeds_considered` / `seeds_used` /
+    `candidates`. Runs synchronously and makes one ListenBrainz call per seed
+    — cap it with `max_seeds` on a large library (keep `per_seed` modest too).
+    """
+    return import_listenbrainz_similar_from_library(
+        sources, db,
+        per_seed=body.per_seed,
+        max_seeds=body.max_seeds,
+        monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
+        resync_existing=body.resync_existing,
     )
 
 

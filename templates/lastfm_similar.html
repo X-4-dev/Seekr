@@ -72,4 +72,66 @@
   <div id="lastfm-similar-result" hx-get="/ui/partials/lastfm-similar-status"
        hx-trigger="load" hx-swap="outerHTML"></div>
 </div>
+
+<hr class="section-rule">
+
+<p class="eyebrow">ListenBrainz · from your library</p>
+<h2>Grow from artists you own</h2>
+<p class="lead">Skip the seed artist entirely: for every artist you already own
+  that has a MusicBrainz id, seekr asks ListenBrainz for similar artists, pools
+  them, drops the ones you already have, and adds the rest. This is a heavier,
+  occasional job — one ListenBrainz call per owned artist — so keep
+  <strong>Neighbours per artist</strong> modest and set a <strong>Seed
+  limit</strong> on a large library.</p>
+
+<form class="lastfm-form" hx-post="/ui/listenbrainz-library" hx-target="#lb-library-result"
+      hx-swap="outerHTML" hx-indicator="#lb-library-busy">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label class="field"
+         title="How many similar artists to pull for each artist you own">
+    <span>Neighbours per artist</span>
+    <input type="number" name="per_seed" value="5" min="1" max="100">
+  </label>
+  <label class="field field-narrow"
+         title="Use at most this many owned artists as seeds (name order). Leave blank to seed from every owned artist — slow on a large library">
+    <span>Seed limit</span>
+    <input type="number" name="max_seeds" placeholder="all" min="1" max="100000">
+  </label>
+  {% if can_monitor %}
+  <label class="field">
+    <span>Monitor mode</span>
+    <select name="monitor_mode">
+      {% for m in monitor_modes %}
+      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
+  <label class="field" title="What to mark Wanted for each newly added artist">
+    <span>Want</span>
+    <select name="want_scope">
+      <option value="all">Whole discography</option>
+      <option value="popular" selected>Popular releases only</option>
+      <option value="none">Nothing</option>
+    </select>
+  </label>
+  <label class="field"
+         title="How many top tracks decide 'popular' — their albums are marked wanted">
+    <span>Top tracks</span>
+    <input type="number" name="popular_top_n"
+           value="{{ popular_default }}" min="1" max="100">
+  </label>
+  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+    <input type="checkbox" name="resync_existing" value="on">
+    <span>Resync existing artists</span>
+  </label>
+  <button type="submit">Grow library</button>
+</form>
+
+<p id="lb-library-busy" class="htmx-indicator muted">Starting import…</p>
+
+<div aria-live="polite">
+  <div id="lb-library-result" hx-get="/ui/partials/listenbrainz-library-status"
+       hx-trigger="load" hx-swap="outerHTML"></div>
+</div>
 {% endblock %}
