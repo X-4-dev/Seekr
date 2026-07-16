@@ -393,6 +393,10 @@ class ListenBrainzLibraryImportRequest(BaseModel):
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
+    # Fill ListenBrainz genre tags onto each added artist's unowned albums
+    # (owned albums keep their file-scanned genres). Off by default: it spends
+    # an extra LB metadata call per artist.
+    fetch_genres: bool = False
 
 
 class ListenBrainzChartImportRequest(BaseModel):
@@ -410,6 +414,9 @@ class ListenBrainzChartImportRequest(BaseModel):
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
+    # Fill LB genre tags onto each artist's unowned albums (see the library
+    # request above). Off by default.
+    fetch_genres: bool = False
 
 
 class ListenBrainzFreshImportRequest(BaseModel):
@@ -431,6 +438,9 @@ class ListenBrainzFreshImportRequest(BaseModel):
     want_scope: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
+    # Fill LB genre tags onto each artist's unowned albums (see the library
+    # request above). Off by default.
+    fetch_genres: bool = False
 
 
 class AlbumGenresRequest(BaseModel):
@@ -1076,6 +1086,7 @@ def import_listenbrainz_library_endpoint(body: ListenBrainzLibraryImportRequest)
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
+        fetch_genres=body.fetch_genres,
     )
 
 
@@ -1097,6 +1108,7 @@ def import_listenbrainz_chart_endpoint(body: ListenBrainzChartImportRequest):
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
+        fetch_genres=body.fetch_genres,
     )
 
 
@@ -1121,6 +1133,7 @@ def import_listenbrainz_fresh_endpoint(body: ListenBrainzFreshImportRequest):
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
+        fetch_genres=body.fetch_genres,
     )
 
 

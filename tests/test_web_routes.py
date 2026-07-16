@@ -1280,12 +1280,24 @@ class ListenBrainzChartImportRouteTest(_RouteFixture):
             self.client.post(
                 "/ui/listenbrainz-chart", headers=_HEADERS,
                 data={"range": "all_time", "skip": "40",
-                      "want_scope": "popular", "popular_top_n": "5"},
+                      "want_scope": "popular", "popular_top_n": "5",
+                      "fetch_genres": "on"},
             )
         kw = imp.call_args.kwargs
         self.assertEqual(kw["offset"], 40)
         self.assertEqual(kw["want_scope"], "popular")
         self.assertEqual(kw["popular_top_n"], 5)
+        self.assertTrue(kw["fetch_genres"])
+
+    def test_fetch_genres_defaults_off(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_chart",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-chart", headers=_HEADERS,
+                data={"range": "all_time"},
+            )
+        self.assertFalse(imp.call_args.kwargs["fetch_genres"])
 
     def test_failure_reports_error_and_releases_lock(self):
         with self._no_csrf(), \

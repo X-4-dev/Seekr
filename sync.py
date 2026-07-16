@@ -1360,6 +1360,7 @@ def import_listenbrainz_chart(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    fetch_genres: bool = False,
 ) -> dict:
     """Import the `count` most-scrobbled artists sitewide on ListenBrainz,
     skipping the first `offset`.
@@ -1388,6 +1389,7 @@ def import_listenbrainz_chart(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        fetch_genres=fetch_genres,
     )
 
 
@@ -1447,6 +1449,7 @@ def import_listenbrainz_fresh(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    fetch_genres: bool = False,
 ) -> dict:
     """Import artists behind ListenBrainz's fresh releases and want those
     specific new albums.
@@ -1522,6 +1525,7 @@ def import_listenbrainz_fresh(
         resync_existing=resync_existing,
         max_workers=max_workers,
         per_artist_hook=_hook,
+        fetch_genres=fetch_genres,
     )
     summary.update(releases=len(artist_dicts), want_scope=want_scope)
     summary.update(fresh_tally)
@@ -1649,6 +1653,7 @@ def import_listenbrainz_similar_from_library(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    fetch_genres: bool = False,
 ) -> dict:
     """Grow the library from the artists you already own.
 
@@ -1723,6 +1728,7 @@ def import_listenbrainz_similar_from_library(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        fetch_genres=fetch_genres,
     )
     summary["seeds_considered"] = len(seeds)
     summary["seeds_used"] = seeds_used
@@ -2043,6 +2049,46 @@ def _want_albums_containing_tracks(
     return stats
 
 
+def _enrich_artist_genres(
+    sources: SourceRegistry, db: Database, artist_id: int,
+) -> dict:
+    """Fill in ListenBrainz genre tags for an artist's **unowned** albums.
+
+    Only unowned albums are touched: owned albums carry authoritative genres
+    read from their own file tags at scan time, which LB tags must never
+    clobber — the gap this fills is wanted-but-unowned albums, which have no
+    genres until they're downloaded and scanned. Collects those albums'
+    release-group mbids, fetches their tags in one batched call
+    (``release_group_tags``), and writes the ones that came back through the
+    bulk genre path (``set_album_genres_bulk`` — which normalizes, dedups, and
+    refreshes the materialized ``artist_genres``). ``getattr``-guarded on the
+    LB source; returns ``{"albums_tagged": n}`` (0 when LB is absent, the
+    artist has no unowned release-groups, or nothing came back)."""
+    lb = getattr(sources, "listenbrainz", None)
+    if lb is None:
+        return {"albums_tagged": 0}
+
+    rg_by_album: dict[int, str] = {}
+    for al in db.get_albums_for_artist(artist_id):
+        if al.get("owned"):
+            continue
+        rg = (al.get("mb_release_group_id") or "").strip()
+        if rg:
+            rg_by_album[al["id"]] = rg
+    if not rg_by_album:
+        return {"albums_tagged": 0}
+
+    tags = lb.release_group_tags(list(set(rg_by_album.values())))
+    items = [
+        (album_id, tags[rg])
+        for album_id, rg in rg_by_album.items()
+        if tags.get(rg)
+    ]
+    if items:
+        db.set_album_genres_bulk(items)
+    return {"albums_tagged": len(items)}
+
+
 def _import_artist_list(
     sources: SourceRegistry,
     db: Database,
@@ -2056,6 +2102,7 @@ def _import_artist_list(
     want_scope: str = "all",              # "all" | "popular" | "none"
     popular_top_n: Optional[int] = None,  # None -> SEEKR_POPULAR_TRACKS_DEFAULT
     per_artist_hook: Optional[Callable[[dict, dict], None]] = None,
+    fetch_genres: bool = False,
 ) -> dict:
     """Add (and initial-sync) each discovered artist.
 
@@ -2135,6 +2182,8 @@ def _import_artist_list(
             "popular_no_data": 0,
             "popular_no_data_names": [],
         })
+    if fetch_genres:
+        summary["genres_albums_tagged"] = 0
 
     addable = artists
     if not addable:
@@ -2282,6 +2331,21 @@ def _import_artist_list(
                 log.exception(
                     "per-artist import hook failed for %s", artist["name"]
                 )
+        # Opt-in genre enrichment: fill LB tags onto this artist's unowned
+        # albums (see _enrich_artist_genres). Runs after wanting so the wanted
+        # albums exist; failures are non-fatal (the artist landed fine).
+        if fetch_genres:
+            try:
+                result = {
+                    **result,
+                    "genres": _enrich_artist_genres(
+                        sources, db, result["artist_id"]
+                    ),
+                }
+            except Exception:
+                log.exception(
+                    "genre enrichment failed for %s", artist["name"]
+                )
         return result
 
     with ThreadPoolExecutor(
@@ -2320,6 +2384,9 @@ def _import_artist_list(
                 if popular["top_tracks_found"] == 0:
                     summary["popular_no_data"] += 1
                     summary["popular_no_data_names"].append(artist["name"])
+            genres = result.get("genres")
+            if fetch_genres and genres:
+                summary["genres_albums_tagged"] += genres["albums_tagged"]
 
     # Futures complete out of order; present each bucket alphabetically.
     summary["added_names"].sort()

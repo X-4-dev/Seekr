@@ -35,6 +35,11 @@
       {{ result_row("No popularity data (nothing marked)", summary.popular_no_data, summary.popular_no_data_names) }}
     </ul>
     {% endif %}
+    {% if summary.genres_albums_tagged is defined %}
+    <ul class="results">
+      <li class="result"><span class="rname">Albums tagged with ListenBrainz genres</span><strong>{{ summary.genres_albums_tagged }}</strong></li>
+    </ul>
+    {% endif %}
     {% if summary.added %}
     <p><a href="/ui">View your library →</a></p>
     {% endif %}

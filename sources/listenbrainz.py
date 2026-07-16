@@ -64,6 +64,10 @@ DEFAULT_FRESH_SORT = "release_date"
 # a caller can't ask for an absurd span.
 MAX_FRESH_DAYS = 90
 
+# The release-group metadata endpoint takes many mbids per call; keep each
+# request's CSV bounded so a big batch doesn't blow the URL length limit.
+TAGS_BATCH = 50
+
 # LB asks for polite use and signals headroom via X-RateLimit-* headers. A
 # modest floor keeps us well-behaved even if a caller loops artists; the lane
 # system carries it for consistency with the other clients. Discovery makes
@@ -264,6 +268,85 @@ class ListenBrainzClient(BaseClient):
                         if isinstance(tags, list) else [],
             })
         return out
+
+    def release_group_tags(
+        self, mbids: list[str], *, genres_only: bool = True,
+    ) -> dict[str, list[str]]:
+        """Return ListenBrainz genre tags for release-groups, keyed by mbid.
+
+        Backed by GET /1/metadata/release_group/?release_group_mbids={csv}&inc=tag,
+        which returns a dict keyed by release-group mbid; under each, ``.tag``
+        holds ``release_group`` (album-specific) and ``artist`` (artist-level)
+        tag lists. For each release-group the album-specific tags are preferred,
+        falling back to the artist's when the album has none. Tags are ordered
+        by descending vote ``count`` and case-folded-deduped.
+
+        With ``genres_only`` (the default) only tags carrying a ``genre_mbid``
+        (canonical MusicBrainz genres) are kept, dropping freeform noise; set it
+        False to keep every tag. Requests are batched (``TAGS_BATCH`` mbids per
+        call). Release-groups with no usable tags are simply absent from the
+        result; a failed batch contributes nothing (the others still land).
+        Returns ``{}`` when given no mbids.
+        """
+        clean: list[str] = []
+        seen_in: set[str] = set()
+        for m in mbids:
+            if not isinstance(m, str):
+                continue
+            m = m.strip()
+            if m and m not in seen_in:
+                seen_in.add(m)
+                clean.append(m)
+        if not clean:
+            return {}
+
+        out: dict[str, list[str]] = {}
+        for start in range(0, len(clean), TAGS_BATCH):
+            batch = clean[start : start + TAGS_BATCH]
+            data = self.get_json(
+                f"{API_BASE}/1/metadata/release_group/",
+                params={"release_group_mbids": ",".join(batch), "inc": "tag"},
+            )
+            if not isinstance(data, dict):
+                continue
+            for rg, entry in data.items():
+                genres = self._extract_genres(entry, genres_only)
+                if genres:
+                    out[rg] = genres
+        return out
+
+    @staticmethod
+    def _extract_genres(entry: object, genres_only: bool) -> list[str]:
+        """Pull the ordered genre list out of one metadata entry (album tags
+        preferred over artist tags; genre_mbid-only when `genres_only`)."""
+        if not isinstance(entry, dict):
+            return []
+        tagblock = entry.get("tag")
+        if not isinstance(tagblock, dict):
+            return []
+        rg_tags = tagblock.get("release_group")
+        chosen = rg_tags if isinstance(rg_tags, list) and rg_tags else (
+            tagblock.get("artist")
+        )
+        if not isinstance(chosen, list):
+            return []
+        entries = [t for t in chosen if isinstance(t, dict)]
+        entries.sort(key=lambda t: t.get("count") or 0, reverse=True)
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for t in entries:
+            if genres_only and not (t.get("genre_mbid") or "").strip():
+                continue
+            name = (t.get("tag") or "").strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(name)
+        return names
 
     def similar_artists(
         self, mbid: str, limit: int = 25, *, offset: int = 0,

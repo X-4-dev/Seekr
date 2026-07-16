@@ -607,6 +607,12 @@ class ImportChartTest(unittest.TestCase):
         cap = self._run(SimpleNamespace(), count=5)
         self.assertEqual(cap["artists"], [])
 
+    def test_fetch_genres_threads_through(self):
+        lb = _FakeChartLB([_a("A", "a")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), count=5,
+                        fetch_genres=True)
+        self.assertTrue(cap["kw"]["fetch_genres"])
+
 
 # ---------------------------------------------------------------------------
 # fresh_releases parsing
@@ -848,6 +854,204 @@ class ImportFreshTest(unittest.TestCase):
         self.assertEqual(cap["artists"], [])
         self.assertEqual(cap["result"]["releases"], 0)
 
+    def test_fetch_genres_threads_through(self):
+        lb = _FakeFreshLB([_rel("A", "rg1", "a")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), fetch_genres=True)
+        self.assertTrue(cap["kw"]["fetch_genres"])
+
+
+# ---------------------------------------------------------------------------
+# release_group_tags parsing (Phase 5 genres)
+# ---------------------------------------------------------------------------
+
+
+def _tag(name, count, genre_mbid=None):
+    d = {"tag": name, "count": count}
+    if genre_mbid is not None:
+        d["genre_mbid"] = genre_mbid
+    return d
+
+
+def _meta(rg_tags=None, artist_tags=None):
+    block = {}
+    if rg_tags is not None:
+        block["release_group"] = rg_tags
+    if artist_tags is not None:
+        block["artist"] = artist_tags
+    return {"tag": block}
+
+
+class ReleaseGroupTagsParseTest(unittest.TestCase):
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_prefers_release_group_tags_over_artist(self):
+        c = self._client()
+        payload = {"rg1": _meta(
+            rg_tags=[_tag("rock", 5, "g-rock")],
+            artist_tags=[_tag("pop", 9, "g-pop")],
+        )}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1"]), {"rg1": ["rock"]})
+
+    def test_falls_back_to_artist_tags_when_no_release_group(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[],
+                                artist_tags=[_tag("pop", 9, "g-pop")])}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1"]), {"rg1": ["pop"]})
+
+    def test_genre_mbid_filter_default(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[
+            _tag("shoegaze", 10, "g-sg"), _tag("freeform noise", 20),
+        ])}
+        with patch.object(c, "get_json", return_value=payload):
+            # genres_only drops the tag with no genre_mbid despite its count.
+            self.assertEqual(c.release_group_tags(["rg1"]), {"rg1": ["shoegaze"]})
+
+    def test_genres_only_false_keeps_freeform(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[
+            _tag("shoegaze", 10, "g-sg"), _tag("freeform", 20),
+        ])}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.release_group_tags(["rg1"], genres_only=False)
+        # Count desc: freeform(20) before shoegaze(10).
+        self.assertEqual(out, {"rg1": ["freeform", "shoegaze"]})
+
+    def test_count_order_and_casefold_dedup(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[
+            _tag("Rock", 5, "g"), _tag("metal", 20, "g"), _tag("rock", 1, "g"),
+        ])}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1"]),
+                             {"rg1": ["metal", "Rock"]})
+
+    def test_release_groups_without_tags_absent(self):
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[_tag("rock", 5, "g")]),
+                   "rg2": _meta(rg_tags=[]),  # nothing usable
+                   "rg3": "garbage"}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1", "rg2", "rg3"]),
+                             {"rg1": ["rock"]})
+
+    def test_empty_or_blank_mbids_short_circuit(self):
+        c = self._client()
+        with patch.object(c, "get_json") as gj:
+            self.assertEqual(c.release_group_tags([]), {})
+            self.assertEqual(c.release_group_tags(["  ", "", None]), {})
+        gj.assert_not_called()
+
+    def test_batches_requests(self):
+        c = self._client()
+        calls = []
+
+        def _capture(url, params=None, **kw):
+            calls.append(params["release_group_mbids"].split(","))
+            return {}
+
+        mbids = [f"rg{i}" for i in range(120)]
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.release_group_tags(mbids)
+        # 50 + 50 + 20 across three requests.
+        self.assertEqual([len(b) for b in calls], [50, 50, 20])
+
+    def test_request_targets_metadata_endpoint(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return {}
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.release_group_tags(["rg1", "rg1", "rg2"])  # dedups rg1
+        self.assertIn("/1/metadata/release_group/", seen["url"])
+        self.assertEqual(seen["params"]["inc"], "tag")
+        self.assertEqual(seen["params"]["release_group_mbids"], "rg1,rg2")
+
+    def test_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, [], "x", 5):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.release_group_tags(["rg1"]), {}, payload)
+
+
+# ---------------------------------------------------------------------------
+# _enrich_artist_genres
+# ---------------------------------------------------------------------------
+
+
+class _FakeGenresDb:
+    def __init__(self, albums):
+        self._albums = albums
+        self.bulk_calls = []
+
+    def get_albums_for_artist(self, artist_id):
+        return [dict(a) for a in self._albums]
+
+    def set_album_genres_bulk(self, items):
+        self.bulk_calls.append(list(items))
+        return []
+
+
+class _FakeTagsLB:
+    def __init__(self, by_rg=None):
+        self._by_rg = by_rg or {}
+        self.calls = []
+
+    def release_group_tags(self, mbids, *, genres_only=True):
+        self.calls.append({"mbids": list(mbids), "genres_only": genres_only})
+        want = set(mbids)
+        return {rg: list(g) for rg, g in self._by_rg.items() if rg in want}
+
+
+class EnrichArtistGenresTest(unittest.TestCase):
+    def test_only_unowned_albums_enriched(self):
+        # Owned album (rg2) must NOT be touched — its scanned genres are
+        # authoritative and would be clobbered by set_album_genres_bulk.
+        db = _FakeGenresDb([
+            _album(1, "rg1", owned=0),
+            _album(2, "rg2", owned=1),
+        ])
+        lb = _FakeTagsLB({"rg1": ["rock"], "rg2": ["pop"]})
+        stats = sync._enrich_artist_genres(
+            SimpleNamespace(listenbrainz=lb), db, 7,
+        )
+        # Only rg1 was even queried, and only album 1 was written.
+        self.assertEqual(lb.calls[0]["mbids"], ["rg1"])
+        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
+        self.assertEqual(stats, {"albums_tagged": 1})
+
+    def test_only_albums_with_returned_tags_written(self):
+        db = _FakeGenresDb([_album(1, "rg1"), _album(2, "rg2")])
+        lb = _FakeTagsLB({"rg1": ["rock"]})  # rg2 has no tags
+        stats = sync._enrich_artist_genres(
+            SimpleNamespace(listenbrainz=lb), db, 7,
+        )
+        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
+        self.assertEqual(stats["albums_tagged"], 1)
+
+    def test_no_unowned_release_groups_noop(self):
+        db = _FakeGenresDb([_album(1, "", owned=0), _album(2, "rg", owned=1)])
+        lb = _FakeTagsLB({"rg": ["x"]})
+        stats = sync._enrich_artist_genres(
+            SimpleNamespace(listenbrainz=lb), db, 7,
+        )
+        self.assertEqual(lb.calls, [])
+        self.assertEqual(db.bulk_calls, [])
+        self.assertEqual(stats["albums_tagged"], 0)
+
+    def test_absent_lb_source_noop(self):
+        db = _FakeGenresDb([_album(1, "rg1")])
+        stats = sync._enrich_artist_genres(SimpleNamespace(), db, 7)
+        self.assertEqual(db.bulk_calls, [])
+        self.assertEqual(stats["albums_tagged"], 0)
+
 
 # ---------------------------------------------------------------------------
 # import_listenbrainz_similar_from_library (seed-from-library)
@@ -975,6 +1179,12 @@ class ImportFromLibraryTest(unittest.TestCase):
         self.assertEqual(r["seeds_considered"], 2)
         self.assertEqual(r["seeds_used"], 1)  # only A returned neighbours
         self.assertEqual(r["candidates"], 1)
+
+    def test_fetch_genres_threads_through(self):
+        db = _FakeLibraryDb([_lib_row("A", "a", 1)])
+        lb = _FakeLibrarySimilarLB({"a": [_a("N", "n")]})
+        cap = self._run(db, lb, per_seed=3, fetch_genres=True)
+        self.assertTrue(cap["kw"]["fetch_genres"])
 
     def test_absent_lb_source_yields_no_candidates(self):
         db = _FakeLibraryDb([_lib_row("A", "a", 1)])

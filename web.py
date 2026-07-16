@@ -1196,6 +1196,7 @@ def listenbrainz_library_import(
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
     csrf: str = Form(""),
 ):
     """Start a seed-from-library import in the background and return the polling
@@ -1220,6 +1221,7 @@ def listenbrainz_library_import(
     # 0 (blank field) means "use every owned artist as a seed"; else cap it.
     max_seeds_val = None if max_seeds <= 0 else min(max_seeds, 100000)
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
     if not _lb_library_import_lock.acquire(blocking=False):
         # An import is already running; show its status and keep polling.
@@ -1240,6 +1242,7 @@ def listenbrainz_library_import(
                 want_scope=want_scope,
                 popular_top_n=popular_top_n,
                 resync_existing=resync,
+                fetch_genres=genres,
             )
             _lb_library_import_state = {"summary": summary, "error": None}
         except Exception:
@@ -1319,6 +1322,7 @@ def listenbrainz_chart_import(
     want_scope: str = Form("all"),
     popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
     csrf: str = Form(""),
 ):
     """Start a sitewide top-artists import in the background and return the
@@ -1346,6 +1350,7 @@ def listenbrainz_chart_import(
     # remains reachable under the source's rank-1000 ceiling.
     skip = max(0, min(skip, 999))
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
     if not _lb_chart_import_lock.acquire(blocking=False):
         # An import is already running; show its status and keep polling.
@@ -1368,6 +1373,7 @@ def listenbrainz_chart_import(
                 monitor_mode=monitor_mode,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
+                fetch_genres=genres,
             )
             _lb_chart_import_state = {
                 "range": range, "summary": summary, "error": None,
@@ -1429,6 +1435,7 @@ def listenbrainz_fresh_import(
     want_scope: str = Form("none"),
     popular_top_n: int = Form(0),
     resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
     csrf: str = Form(""),
 ):
     """Start a fresh-releases import in the background and return the polling
@@ -1457,6 +1464,7 @@ def listenbrainz_fresh_import(
     days = max(1, min(days, 90))
     future_flag = future.strip().lower() in ("on", "true", "1", "yes")
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
     if not _lb_fresh_import_lock.acquire(blocking=False):
         return _lb_fresh_status_response(
@@ -1476,6 +1484,7 @@ def listenbrainz_fresh_import(
                 monitor_mode=monitor_mode,
                 want_scope=want_scope, popular_top_n=popular_top_n,
                 resync_existing=resync,
+                fetch_genres=genres,
             )
             _lb_fresh_import_state = {
                 "days": days, "summary": summary, "error": None,
