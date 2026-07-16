@@ -1343,6 +1343,54 @@ def import_lastfm_tag(
     )
 
 
+# ---------------------------------------------------------------------------
+# ListenBrainz sitewide top-artists importer
+# ---------------------------------------------------------------------------
+
+
+def import_listenbrainz_chart(
+    sources: SourceRegistry,
+    db: Database,
+    count: int = 25,
+    *,
+    range_: str = "all_time",
+    offset: int = 0,
+    monitor_mode: str = "all",
+    want_scope: str = "all",
+    popular_top_n: Optional[int] = None,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Import the `count` most-scrobbled artists sitewide on ListenBrainz,
+    skipping the first `offset`.
+
+    Pulls ListenBrainz's sitewide artist ranking for the `range_` time window
+    (see ``ListenBrainzClient.top_artists_sitewide``) and adds them through the
+    shared importer. Artist-centric — there is no per-release wanting, so
+    `want_scope` alone decides what lands on the Wanted page. ListenBrainz is
+    MBID-native, so most entries anchor straight on MusicBrainz; the rare entry
+    without an mbid is resolved by name (MusicBrainz → Deezer → Discogs).
+
+    ``getattr``-guarded on the ListenBrainz source: a partial registry (some
+    test stand-ins omit it) yields no artists rather than raising. See
+    ``_import_artist_list`` for the shared mechanics and summary shape (the seed
+    label here is ``chart``, valued with the time range).
+    """
+    lb = getattr(sources, "listenbrainz", None)
+    artists = (
+        lb.top_artists_sitewide(range_, count, offset=offset) if lb else []
+    )
+    return _import_artist_list(
+        sources, db, artists,
+        seed_key="chart", seed_value=range_,
+        monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+    )
+
+
 def _merge_similar_lists(
     primary: list[dict], secondary: list[dict], limit: int,
 ) -> list[dict]:

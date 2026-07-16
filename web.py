@@ -58,6 +58,7 @@ from matching import strip_disambiguation
 from webauth import ROLE_ADMIN, ROLE_USER, ROLES
 
 from sources import spotify_scrape
+from sources.listenbrainz import DEFAULT_SITEWIDE_RANGE, SITEWIDE_RANGES
 from sync import (
     add_and_sync_artist,
     default_parallel_artists,
@@ -65,6 +66,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_listenbrainz_chart,
     import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
@@ -199,6 +201,11 @@ _lastfm_similar_import_state: dict = {
 # status panel not clobber — the seed-by-name similar importer above.
 _lb_library_import_lock = threading.Lock()
 _lb_library_import_state: dict = {"summary": None, "error": None}
+
+# ListenBrainz sitewide top-artists (chart) importer — its own lock/state, one
+# running job at a time, same contract as the importers above.
+_lb_chart_import_lock = threading.Lock()
+_lb_chart_import_state: dict = {"range": None, "summary": None, "error": None}
 
 # Spotify playlist importer — same single-running-job-per-kind contract as
 # the two Last.fm importers above, under its own lock/state.
@@ -1247,6 +1254,136 @@ def partial_lb_library_status(request: Request, poll: int = 0):
     return _lb_library_status_response(
         request,
         running=running,
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# ListenBrainz discovery page (sitewide top-artists chart importer)
+#
+# A dedicated page for ListenBrainz's own discovery surfaces (as opposed to the
+# similarity-driven imports on the Similar page). The chart importer mirrors the
+# Last.fm-tag trio — artist-centric, want_scope alone decides wanting.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/listenbrainz", include_in_schema=False)
+def listenbrainz_page(request: Request):
+    return templates.TemplateResponse(
+        request,
+        "listenbrainz.html",
+        _ctx(request, nav_active="listenbrainz", monitor_modes=_MONITOR_MODES,
+             popular_default=_popular_default(request.app.state.db),
+             lb_ranges=SITEWIDE_RANGES, lb_range_default=DEFAULT_SITEWIDE_RANGE),
+    )
+
+
+def _lb_chart_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    range_: Optional[str] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the chart-import status panel — the swap target shared by the
+    form POST, the page-load probe, and the 2s poll while a run is active."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_chart_status.html",
+        _ctx(request, running=running, chart_range=range_, summary=summary,
+             error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-chart", include_in_schema=False)
+def listenbrainz_chart_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    range: str = Form(DEFAULT_SITEWIDE_RANGE),
+    count: int = Form(25),
+    skip: int = Form(0),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("all"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a sitewide top-artists import in the background and return the
+    polling panel. Mirrors lastfm_import, seeded by a time range."""
+    global _lb_chart_import_state
+
+    if not _csrf_value_ok(request, csrf):
+        return _lb_chart_status_response(
+            request, running=_lb_chart_import_lock.locked(),
+            range_=_lb_chart_import_state.get("range"),
+            error="Session expired — reload and try again.",
+        )
+
+    # Unknown range coerces to the source default (the client guards too).
+    if range not in SITEWIDE_RANGES:
+        range = DEFAULT_SITEWIDE_RANGE
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "all"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    count = max(1, min(count, 1000))
+    # Skip the first N by listen count; capped at 999 so at least one artist
+    # remains reachable under the source's rank-1000 ceiling.
+    skip = max(0, min(skip, 999))
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_chart_import_lock.acquire(blocking=False):
+        # An import is already running; show its status and keep polling.
+        return _lb_chart_status_response(
+            request, running=True,
+            range_=_lb_chart_import_state.get("range"),
+        )
+
+    _lb_chart_import_state = {"range": range, "summary": None, "error": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _run() -> None:
+        global _lb_chart_import_state
+        try:
+            summary = import_listenbrainz_chart(
+                sources, db, count,
+                range_=range,
+                offset=skip,
+                monitor_mode=monitor_mode,
+                want_scope=want_scope, popular_top_n=popular_top_n,
+                resync_existing=resync,
+            )
+            _lb_chart_import_state = {
+                "range": range, "summary": summary, "error": None,
+            }
+        except Exception:
+            log.exception("ListenBrainz chart import failed for %r", range)
+            _lb_chart_import_state = {
+                "range": range, "summary": None,
+                "error": "Import failed — check the server logs.",
+            }
+        finally:
+            _lb_chart_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_chart_status_response(request, running=True, range_=range)
+
+
+@router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
+def partial_lb_chart_status(request: Request, poll: int = 0):
+    state = _lb_chart_import_state
+    running = _lb_chart_import_lock.locked()
+    if poll and running:
+        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
+        return Response(status_code=204)
+    return _lb_chart_status_response(
+        request,
+        running=running,
+        range_=state.get("range"),
         summary=None if running else state.get("summary"),
         error=None if running else state.get("error"),
     )

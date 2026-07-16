@@ -472,6 +472,143 @@ class ImportSimilarUnionTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# top_artists_sitewide parsing
+# ---------------------------------------------------------------------------
+
+
+def _stats_payload(*artists):
+    """A /1/stats/sitewide/artists response wrapping (name, mbid, listens)."""
+    return {"payload": {
+        "artists": [
+            {"artist_name": n, "artist_mbid": m, "listen_count": c}
+            for (n, m, c) in artists
+        ],
+        "count": len(artists), "offset": 0, "range": "all_time",
+    }}
+
+
+class TopArtistsSitewideParseTest(unittest.TestCase):
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_maps_name_and_mbid(self):
+        c = self._client()
+        payload = _stats_payload(("Radiohead", "rh", 100), ("Muse", "mu", 50))
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_sitewide("all_time", 25)
+        self.assertEqual(out, [
+            {"name": "Radiohead", "mbid": "rh"},
+            {"name": "Muse", "mbid": "mu"},
+        ])
+
+    def test_missing_mbid_becomes_none(self):
+        c = self._client()
+        payload = _stats_payload(("NoMbid", "", 5))
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.top_artists_sitewide(),
+                             [{"name": "NoMbid", "mbid": None}])
+
+    def test_offset_and_limit_window(self):
+        c = self._client()
+        payload = _stats_payload(*[(n, n, 100 - i)
+                                   for i, n in enumerate("ABCDE")])
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_sitewide("all_time", limit=2, offset=1)
+        self.assertEqual([a["name"] for a in out], ["B", "C"])
+
+    def test_drops_nameless_and_nondict_entries(self):
+        c = self._client()
+        payload = {"payload": {"artists": [
+            {"artist_name": "Real", "artist_mbid": "r"},
+            {"artist_name": ""}, {"artist_mbid": "x"}, "garbage",
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_artists_sitewide()
+        self.assertEqual([a["name"] for a in out], ["Real"])
+
+    def test_unknown_range_falls_back_to_all_time(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return _stats_payload(("A", "a", 1))
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_artists_sitewide("nonsense", 25)
+        self.assertEqual(seen["params"]["range"], "all_time")
+
+    def test_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, [], {}, {"payload": {}},
+                        {"payload": {"artists": "x"}},
+                        {"payload": {"artists": [None, "x"]}}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.top_artists_sitewide(), [], payload)
+
+    def test_request_targets_stats_endpoint(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return _stats_payload()
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_artists_sitewide("year", limit=10, offset=5)
+        self.assertIn("/1/stats/sitewide/artists", seen["url"])
+        self.assertEqual(seen["params"]["range"], "year")
+        # Fetches offset+limit so the client-side slice has enough rows.
+        self.assertEqual(seen["params"]["count"], 15)
+
+
+# ---------------------------------------------------------------------------
+# import_listenbrainz_chart
+# ---------------------------------------------------------------------------
+
+
+class _FakeChartLB:
+    def __init__(self, artists=None):
+        self._artists = artists or []
+        self.calls = []
+
+    def top_artists_sitewide(self, range_="all_time", count=25, *, offset=0):
+        self.calls.append({"range": range_, "count": count, "offset": offset})
+        return [dict(a) for a in self._artists]
+
+
+class ImportChartTest(unittest.TestCase):
+    def _run(self, sources, **kwargs):
+        captured = {}
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            captured["kw"] = kw
+            return {"chart": kw.get("seed_value"), "requested": len(artists)}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            captured["result"] = sync.import_listenbrainz_chart(
+                sources, object(), **kwargs,
+            )
+        return captured
+
+    def test_feeds_chart_artists_with_range_label(self):
+        lb = _FakeChartLB([_a("Radiohead", "rh")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb),
+                        count=10, range_="year", offset=3)
+        self.assertEqual(lb.calls, [{"range": "year", "count": 10,
+                                     "offset": 3}])
+        self.assertEqual(cap["kw"]["seed_key"], "chart")
+        self.assertEqual(cap["kw"]["seed_value"], "year")
+        self.assertEqual([a["name"] for a in cap["artists"]], ["Radiohead"])
+
+    def test_absent_lb_source_yields_no_artists(self):
+        cap = self._run(SimpleNamespace(), count=5)
+        self.assertEqual(cap["artists"], [])
+
+
+# ---------------------------------------------------------------------------
 # import_listenbrainz_similar_from_library (seed-from-library)
 # ---------------------------------------------------------------------------
 

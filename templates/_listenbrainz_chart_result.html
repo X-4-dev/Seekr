@@ -1,0 +1,50 @@
+{% macro result_row(label, count, names) %}
+  {% if names %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for n in names %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+{% if error %}
+  <div class="error-box">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="lastfm-summary">
+    <p class="lead">ListenBrainz top artists (<strong>{{ summary.chart|replace('_', ' ') }}</strong>) —
+      {{ summary.requested }} artist{{ '' if summary.requested == 1 else 's' }} returned.</p>
+    <ul class="results">
+      {{ result_row("Added", summary.added, summary.added_names) }}
+      {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
+      {{ result_row("Not found on any source (skipped)", summary.no_mbid, summary.no_mbid_names) }}
+      {% if summary.failed %}
+      <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
+      {% endif %}
+    </ul>
+    {% if summary.popular_albums_marked is defined %}
+    <ul class="results">
+      <li class="result"><span class="rname">Popular albums marked wanted (top {{ summary.popular_top_n }} tracks)</span><strong>{{ summary.popular_albums_marked }}</strong></li>
+      <li class="result"><span class="rname">Top tracks already owned</span><strong>{{ summary.popular_tracks_owned }}</strong></li>
+      <li class="result"><span class="rname">Top tracks not matched to an album</span><strong>{{ summary.popular_tracks_unmatched }}</strong></li>
+      {{ result_row("No popularity data (nothing marked)", summary.popular_no_data, summary.popular_no_data_names) }}
+    </ul>
+    {% endif %}
+    {% if summary.added %}
+    <p><a href="/ui">View your library →</a></p>
+    {% endif %}
+    {% if summary.errors %}
+    <details>
+      <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+{% endif %}

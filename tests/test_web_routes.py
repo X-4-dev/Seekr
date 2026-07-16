@@ -1219,6 +1219,157 @@ class LastfmImportRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListenBrainzChartImportRouteTest(_RouteFixture):
+    """POST /ui/listenbrainz-chart runs the sitewide top-artists import as a
+    background task, mirroring the Last.fm-tag route (seeded by a time range)."""
+
+    _SUMMARY = {
+        "chart": "all_time", "requested": 2, "added": 1, "already_existing": 1,
+        "no_mbid": 0, "failed": 0, "errors": [], "resync_existing": False,
+        "added_names": ["A"], "already_existing_names": ["B"],
+        "no_mbid_names": [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        web._lb_chart_import_state = {
+            "range": None, "summary": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_import_and_status_shows_result(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_chart",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/listenbrainz-chart", headers=_HEADERS,
+                data={"range": "year", "count": "5"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Importing", r.text)
+        imp.assert_called_once()
+        # count is the 3rd positional arg; range_ rides through as a kwarg.
+        self.assertEqual(imp.call_args.args[2], 5)
+        self.assertEqual(imp.call_args.kwargs["range_"], "year")
+        self.assertFalse(web._lb_chart_import_lock.locked())
+        r2 = self.client.get(
+            "/ui/partials/listenbrainz-chart-status", headers=_HEADERS,
+        )
+        self.assertNotIn("Importing", r2.text)
+
+    def test_unknown_range_falls_back(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_chart",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-chart", headers=_HEADERS,
+                data={"range": "nonsense"},
+            )
+        self.assertEqual(imp.call_args.kwargs["range_"], "all_time")
+
+    def test_skip_forwarded_as_offset_and_scope_flags(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_chart",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-chart", headers=_HEADERS,
+                data={"range": "all_time", "skip": "40",
+                      "want_scope": "popular", "popular_top_n": "5"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["offset"], 40)
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 5)
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_chart",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/listenbrainz-chart", headers=_HEADERS,
+                data={"range": "all_time"},
+            )
+        self.assertFalse(web._lb_chart_import_lock.locked())
+        r = self.client.get(
+            "/ui/partials/listenbrainz-chart-status", headers=_HEADERS,
+        )
+        self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListenBrainzLibraryImportRouteTest(_RouteFixture):
+    """POST /ui/listenbrainz-library runs the seed-from-library import as a
+    background task (no seed artist — the seeds are the artists you own)."""
+
+    _SUMMARY = {
+        "library": "3 artists", "requested": 1, "added": 1,
+        "already_existing": 0, "no_mbid": 0, "failed": 0, "errors": [],
+        "resync_existing": False, "added_names": ["A"],
+        "already_existing_names": [], "no_mbid_names": [],
+        "seeds_considered": 3, "seeds_used": 2, "candidates": 1,
+    }
+
+    def setUp(self):
+        super().setUp()
+        web._lb_library_import_state = {"summary": None, "error": None}
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_import_and_forwards_params(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_similar_from_library",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/listenbrainz-library", headers=_HEADERS,
+                data={"per_seed": "8", "max_seeds": "50",
+                      "want_scope": "popular", "popular_top_n": "5"},
+            )
+        self.assertEqual(r.status_code, 200)
+        imp.assert_called_once()
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["per_seed"], 8)
+        self.assertEqual(kw["max_seeds"], 50)
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 5)
+        self.assertFalse(web._lb_library_import_lock.locked())
+
+    def test_blank_max_seeds_means_all(self):
+        # The form's Seed-limit field is optional; absent/0 -> None (every
+        # owned artist is a seed).
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_similar_from_library",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-library", headers=_HEADERS, data={},
+            )
+        self.assertIsNone(imp.call_args.kwargs["max_seeds"])
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_similar_from_library",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/listenbrainz-library", headers=_HEADERS, data={},
+            )
+        self.assertFalse(web._lb_library_import_lock.locked())
+        r = self.client.get(
+            "/ui/partials/listenbrainz-library-status", headers=_HEADERS,
+        )
+        self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     """POST /ui/spotify mirrors the Last.fm importer shell: background task,
     module-global lock/state, polled status partial. import_spotify_playlist
@@ -2682,9 +2833,12 @@ class AuditionTest(_MusicRootFixture):
         # The audition player lives inside the tracks panel now — no
         # separate listen button even when streaming is available.
         self._enable()
-        self._listen_album()
+        album_id = self._listen_album()
         r = self.client.get(f"/ui/artists/{self.aid}", headers=_HEADERS)
-        self.assertNotIn("/listen", r.text)
+        # Match the per-album listen endpoint precisely rather than a bare
+        # "/listen" — the "ListenBrainz" nav link (/ui/listenbrainz) also
+        # contains that substring.
+        self.assertNotIn(f"/albums/{album_id}/listen", r.text)
         self.assertIn("/tracks", r.text)
 
     # --- stream endpoint ----------------------------------------------------
@@ -3455,7 +3609,7 @@ class UsersGroupAccessTest(_RouteFixture):
         # (prefilled from SEEKR_POPULAR_TRACKS_DEFAULT, built-in 10) render on
         # every add/import surface.
         for path in ("/ui/add", "/ui/lastfm", "/ui/lastfm-similar",
-                     "/ui/spotify"):
+                     "/ui/listenbrainz", "/ui/spotify"):
             with self.subTest(path=path):
                 r = self.client.get(path)
                 self.assertIn('name="want_scope"', r.text)

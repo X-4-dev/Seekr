@@ -63,6 +63,7 @@ from sync import (
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
     import_lastfm_tag,
+    import_listenbrainz_chart,
     import_listenbrainz_similar_from_library,
     parse_duration,
     summarize_sync_reports,
@@ -278,6 +279,11 @@ _SESSION_SECRET = _load_or_create_session_secret()
 
 MonitorMode = Literal["all", "selected", "none"]
 WantScope = Literal["all", "popular", "none"]
+# ListenBrainz sitewide-stats time windows (see sources.listenbrainz).
+ListenBrainzRange = Literal[
+    "this_week", "this_month", "this_year",
+    "week", "month", "quarter", "year", "half_yearly", "all_time",
+]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
 
 
@@ -378,6 +384,23 @@ class ListenBrainzLibraryImportRequest(BaseModel):
     """
     per_seed: int = Field(5, ge=1, le=100)
     max_seeds: Optional[int] = Field(None, ge=1, le=100000)
+    monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    resync_existing: bool = False
+
+
+class ListenBrainzChartImportRequest(BaseModel):
+    """Import the most-scrobbled artists sitewide on ListenBrainz.
+
+    `range` selects the time window (default all-time); `count` artists are
+    added, skipping the first `offset` in the ranking (so a caller can reach
+    lesser-known artists further down). `monitor_mode` / `want_scope` /
+    `popular_top_n` / `resync_existing` behave as on the other artist imports.
+    """
+    range: ListenBrainzRange = "all_time"
+    count: int = Field(25, ge=1, le=1000)
+    offset: int = Field(0, ge=0, le=999)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
@@ -1023,6 +1046,27 @@ def import_listenbrainz_library_endpoint(body: ListenBrainzLibraryImportRequest)
         sources, db,
         per_seed=body.per_seed,
         max_seeds=body.max_seeds,
+        monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
+        resync_existing=body.resync_existing,
+    )
+
+
+@app.post("/import/listenbrainz-chart")
+def import_listenbrainz_chart_endpoint(body: ListenBrainzChartImportRequest):
+    """Add the `count` most-scrobbled artists sitewide on ListenBrainz for the
+    given time `range`, skipping the first `offset`.
+
+    Returns the import summary (added / already existing / not found / failed,
+    plus the popular-want stats under `want_scope="popular"`). Runs
+    synchronously — each added artist gets a full initial sync — so keep
+    `count` modest (default 25).
+    """
+    return import_listenbrainz_chart(
+        sources, db, body.count,
+        range_=body.range,
+        offset=body.offset,
         monitor_mode=body.monitor_mode,
         want_scope=body.want_scope,
         popular_top_n=body.popular_top_n,

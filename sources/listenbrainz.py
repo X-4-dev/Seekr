@@ -47,6 +47,15 @@ DEFAULT_SIMILAR_ALGORITHM = (
 # Statistics/popularity pages cap at 1000; a single request fetches a window.
 MAX_LIMIT = 1000
 
+# Time windows the sitewide statistics endpoint accepts. `all_time` is the
+# broadest (and the safe default); the rest narrow the ranking to recent
+# listening. Anything outside this set is coerced to `all_time`.
+SITEWIDE_RANGES = (
+    "this_week", "this_month", "this_year",
+    "week", "month", "quarter", "year", "half_yearly", "all_time",
+)
+DEFAULT_SITEWIDE_RANGE = "all_time"
+
 # LB asks for polite use and signals headroom via X-RateLimit-* headers. A
 # modest floor keeps us well-behaved even if a caller loops artists; the lane
 # system carries it for consistency with the other clients. Discovery makes
@@ -128,6 +137,57 @@ class ListenBrainzClient(BaseClient):
             if len(out) >= max(1, int(limit)):
                 break
         return out
+
+    def top_artists_sitewide(
+        self, range_: str = DEFAULT_SITEWIDE_RANGE, limit: int = 25,
+        *, offset: int = 0,
+    ) -> list[dict]:
+        """Return the most-scrobbled artists sitewide, most popular first.
+
+        Backed by GET /1/stats/sitewide/artists, whose ``payload.artists`` is a
+        ranking of ``{artist_name, artist_mbid, listen_count}``. Each entry is
+        mapped to ``{"name": str, "mbid": str | None}`` — the shape
+        ``_import_artist_list`` consumes. ListenBrainz leaves ``artist_mbid``
+        empty for some entries; those come back with ``mbid=None`` and are the
+        caller's to resolve by name.
+
+        ``range_`` selects the time window (see ``SITEWIDE_RANGES``); an
+        unknown value falls back to ``all_time``. As with the Last.fm importers,
+        the request fetches ``offset + limit`` artists (capped at ``MAX_LIMIT``,
+        the top the endpoint computes) and this returns the slice
+        ``[offset : offset + limit]`` — a large offset can therefore yield fewer
+        than ``limit`` artists, or none. Returns ``[]`` on any failure or a
+        response without a usable ``payload.artists`` array.
+        """
+        if range_ not in SITEWIDE_RANGES:
+            range_ = DEFAULT_SITEWIDE_RANGE
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        fetch = min(offset + limit, MAX_LIMIT)
+
+        data = self.get_json(
+            f"{API_BASE}/1/stats/sitewide/artists",
+            params={"count": fetch, "range": range_},
+        )
+        if not isinstance(data, dict):
+            return []
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return []
+        artists = payload.get("artists")
+        if not isinstance(artists, list):
+            return []
+
+        out: list[dict] = []
+        for item in artists:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("artist_name") or "").strip()
+            if not name:
+                continue
+            mbid = (item.get("artist_mbid") or "").strip() or None
+            out.append({"name": name, "mbid": mbid})
+        return out[offset : offset + limit]
 
     def similar_artists(
         self, mbid: str, limit: int = 25, *, offset: int = 0,

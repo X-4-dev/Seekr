@@ -265,6 +265,11 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/lastfm-similar"),           # Similar-artists page
     _compile("POST", r"/ui/lastfm-similar"),          # Similar-artists: submit
     _compile("GET", r"/ui/partials/lastfm-similar-status"),  # Similar: status poll
+    _compile("POST", r"/ui/listenbrainz-library"),    # Similar: seed-from-library submit
+    _compile("GET", r"/ui/partials/listenbrainz-library-status"),  # ...status poll
+    _compile("GET", r"/ui/listenbrainz"),             # ListenBrainz discovery page
+    _compile("POST", r"/ui/listenbrainz-chart"),      # ListenBrainz top-artists submit
+    _compile("GET", r"/ui/partials/listenbrainz-chart-status"),  # ...status poll
     _compile("GET", r"/ui/spotify"),                  # Spotify playlist page
     _compile("POST", r"/ui/spotify"),                 # Spotify: submit
     _compile("GET", r"/ui/partials/spotify-status"),  # Spotify: status poll
