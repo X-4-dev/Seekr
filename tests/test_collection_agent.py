@@ -71,6 +71,15 @@ class CollectionAgentTest(unittest.TestCase):
         r = self._read(self._TRACK, headers={"X-API-Key": "nope"})
         self.assertEqual(r.status_code, 403)
 
+    def test_non_ascii_key_forbidden_not_500(self):
+        # compare_digest on str raises TypeError for non-ASCII; the auth check
+        # must compare bytes so a stray header value 403s instead of 500ing.
+        r = self.client.get(
+            f"/read?path={self._TRACK}",
+            headers={b"X-API-Key": "caf\xe9".encode("latin-1")},
+        )
+        self.assertEqual(r.status_code, 403)
+
     def test_fails_closed_without_configured_key(self):
         os.environ["SEEKR_COLLECTION_KEY"] = ""
         r = self.client.get(f"/read?path={self._TRACK}",

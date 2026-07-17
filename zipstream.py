@@ -78,12 +78,18 @@ def zip_stream(
                 log.warning(
                     "skipping unreadable file %s: %s", member.relpath, exc)
                 continue
-            # ZIP can't represent timestamps before 1980; clamp so a stray
-            # mtime (an odd manifest value, a pre-1980 file) can't 500 a
-            # download.
-            dt = time.localtime(member.mtime)[:6]
+            # ZIP timestamps only span 1980–2107; clamp both ends (and swallow
+            # a localtime failure on an absurd value) so a stray mtime — an odd
+            # manifest value, a pre-1980 or far-future file — can't abort the
+            # archive mid-stream with a struct/overflow error.
+            try:
+                dt = time.localtime(member.mtime)[:6]
+            except (OverflowError, OSError, ValueError):
+                dt = (1980, 1, 1, 0, 0, 0)
             if dt[0] < 1980:
                 dt = (1980, 1, 1, 0, 0, 0)
+            elif dt[0] > 2107:
+                dt = (2107, 12, 31, 23, 59, 59)
             info = zipfile.ZipInfo(member.arcname, date_time=dt)
             info.compress_type = zipfile.ZIP_STORED
             # Match a regular file's mode bits (rw-r--r--) so extractors don't

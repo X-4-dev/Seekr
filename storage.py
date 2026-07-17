@@ -349,6 +349,12 @@ class RemoteStorage:
     def open(
         self, relpath: str, offset: int = 0, length: Optional[int] = None
     ) -> Iterator[bytes]:
+        # A zero-length read (a zero-size manifest entry) needs no request —
+        # and must not make one: "bytes=0--1" is malformed, so the agent would
+        # ignore it and stream the whole file against a declared length of 0.
+        # Local storage yields no bytes here; match it.
+        if length == 0:
+            return iter(())
         headers = {}
         if self._key:
             headers["X-API-Key"] = self._key

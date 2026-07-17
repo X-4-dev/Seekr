@@ -72,6 +72,22 @@ class ZipStreamTest(unittest.TestCase):
             self.assertEqual(zf.namelist(), ["a.mp3"])
             self.assertEqual(zf.getinfo("a.mp3").date_time[0], 1980)
 
+    def test_far_future_mtime_clamped_not_crashed(self):
+        # ZIP timestamps top out at 2107; a bogus future mtime (broken FS
+        # clock, corrupt manifest) must clamp rather than abort the archive
+        # with a struct error. 2^40 also overflows localtime on some platforms,
+        # which must likewise be swallowed.
+        blobs = {"a.mp3": b"x", "b.mp3": b"y"}
+        members = [
+            _member("a.mp3", b"x", mtime=8_000_000_000.0),   # year ~2223
+            _member("b.mp3", b"y", mtime=float(2 ** 40)),    # localtime error
+        ]
+        blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertEqual(zf.namelist(), ["a.mp3", "b.mp3"])
+            self.assertEqual(zf.getinfo("a.mp3").date_time[0], 2107)
+            self.assertEqual(zf.getinfo("b.mp3").date_time[0], 1980)
+
     def test_empty_members_yield_valid_empty_zip(self):
         blob = b"".join(zipstream.zip_stream([], _opener({})))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:

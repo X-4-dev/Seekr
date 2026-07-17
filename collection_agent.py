@@ -78,7 +78,10 @@ def _auth_error(provided: Optional[str]) -> Optional[Response]:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content=b"collection key not configured",
         )
-    if not (provided and secrets.compare_digest(provided, key)):
+    # Compare as bytes: compare_digest on str raises TypeError for non-ASCII,
+    # so a stray header (or a non-ASCII configured key) would 500 instead of 403.
+    if not (provided and secrets.compare_digest(
+            provided.encode("utf-8"), key.encode("utf-8"))):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     return None
 

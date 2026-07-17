@@ -131,6 +131,14 @@ class RemoteOpenTest(_DBBase):
         list(rs.open("a/b.flac", 0, 10))
         self.assertEqual(self.fake.calls[-1]["headers"]["Range"], "bytes=0-9")
 
+    def test_open_zero_length_yields_nothing_without_a_request(self):
+        # A zero-size manifest entry needs no bytes; a request would carry the
+        # malformed "bytes=0--1" and stream the whole file against a declared
+        # Content-Length of 0.
+        rs = self._remote()
+        self.assertEqual(b"".join(rs.open("a/b.flac", 0, 0)), b"")
+        self.assertEqual(self.fake.calls, [])
+
     def test_open_offset_only_open_ended_range(self):
         rs = self._remote()
         list(rs.open("a/b.flac", 7, None))

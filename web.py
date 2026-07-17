@@ -1765,7 +1765,7 @@ def _download_summary(members: list[storage.Member]) -> tuple[int, int]:
 
 
 def _stash_plan(
-    app, kind: str, target_id: int, members: list[tuple[str, Path]],
+    app, kind: str, target_id: int, members: list[storage.Member],
     token: Optional[str] = None,
 ) -> str:
     """Cache a resolved member list and return its token (fresh unless given).
@@ -1793,7 +1793,7 @@ def _stash_plan(
 
 def _load_plan(
     app, token: Optional[str], kind: str, target_id: int, *, consume: bool
-) -> Optional[list[tuple[str, Path]]]:
+) -> Optional[list[storage.Member]]:
     """The member list stashed under `token` iff it exists, is fresh, and
     matches the kind/target; None on any miss (the caller walks fresh). With
     `consume` the entry is popped (one-shot, for the single ZIP download);
@@ -1819,14 +1819,14 @@ def _load_plan(
 
 def _take_plan(
     app, token: Optional[str], kind: str, target_id: int
-) -> Optional[list[tuple[str, Path]]]:
+) -> Optional[list[storage.Member]]:
     """Pop and return the member list for `token` (see _load_plan)."""
     return _load_plan(app, token, kind, target_id, consume=True)
 
 
 def _peek_plan(
     app, token: Optional[str], kind: str, target_id: int
-) -> Optional[list[tuple[str, Path]]]:
+) -> Optional[list[storage.Member]]:
     """Like _take_plan but leaves the plan in place and slides its TTL, for
     the per-file requests of an unzipped download (see _load_plan)."""
     return _load_plan(app, token, kind, target_id, consume=False)
@@ -1847,7 +1847,7 @@ def _download_confirm(
     download_url: str,
     files_url: Optional[str],
     album_count: int,
-    members: list[tuple[str, Path]],
+    members: list[storage.Member],
     download_label: str = "ZIP",
 ) -> Response:
     """Render the size-confirmation modal fragment for a pending download.
