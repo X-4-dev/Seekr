@@ -2124,29 +2124,17 @@ def _want_albums_containing_tracks(
     return stats
 
 
-def _enrich_artist_genres(
-    sources: SourceRegistry, db: Database, artist_id: int,
-) -> dict:
-    """Fill in ListenBrainz genre tags for an artist's **unowned** albums.
+def _genre_gap_release_groups(db: Database, artist_id: int) -> dict[int, str]:
+    """One artist's genre-fillable albums: unowned, untagged, and carrying a
+    MusicBrainz release-group id — keyed ``{album_id: rg_mbid}``.
 
-    Only unowned albums that have no genres yet are touched: owned albums
-    carry authoritative genres read from their own file tags at scan time,
-    and an unowned album that was already tagged (a scan, an earlier
-    enrichment, or a manual POST /albums/{id}/genres) keeps what it has — LB
-    tags must never clobber either. The gap this fills is wanted-but-unowned
-    albums, which have no genres until they're downloaded and scanned.
-    Collects those albums' release-group mbids, fetches their tags in one
-    batched call (``release_group_tags``), and writes the ones that came back
-    through the bulk genre path (``set_album_genres_bulk`` — which
-    normalizes, dedups, and refreshes the materialized ``artist_genres``).
-    ``getattr``-guarded on the LB source; returns ``{"albums_tagged": n}``
-    (0 when LB is absent, the artist has no untagged unowned release-groups,
-    or nothing came back)."""
-    lb = getattr(sources, "listenbrainz", None)
-    if lb is None:
-        return {"albums_tagged": 0}
-
-    rg_by_album: dict[int, str] = {}
+    Owned albums carry authoritative genres read from their file tags at
+    scan time; an unowned album that was already tagged (a scan, a manual
+    POST /albums/{id}/genres, an earlier enrichment) keeps what it has — LB
+    tags never overwrite either. This is the gather half of the enrichment;
+    ``_apply_genre_tags`` fetches and writes, batched across every artist of
+    an import run rather than once per artist."""
+    out: dict[int, str] = {}
     for al in db.get_albums_for_artist(artist_id):
         if al.get("owned"):
             continue
@@ -2155,11 +2143,25 @@ def _enrich_artist_genres(
             continue
         if db.get_genres_for_album(al["id"]):
             continue  # already tagged — fill gaps only, never overwrite
-        rg_by_album[al["id"]] = rg
-    if not rg_by_album:
-        return {"albums_tagged": 0}
+        out[al["id"]] = rg
+    return out
 
-    tags = lb.release_group_tags(list(rg_by_album.values()))
+
+def _apply_genre_tags(
+    sources: SourceRegistry, db: Database, rg_by_album: dict[int, str],
+) -> int:
+    """Fetch LB genre tags for every release-group in `rg_by_album` and write
+    the hits through the bulk genre path. Returns how many albums landed.
+
+    One ``release_group_tags`` call covers the gaps of the *whole import run*
+    (the client packs TAGS_BATCH=50 mbids per request), and one
+    ``set_album_genres_bulk`` commits them in a single transaction — which
+    also refreshes the materialized ``artist_genres`` per affected artist.
+    ``getattr``-guarded on the LB source like the rest of the LB paths."""
+    lb = getattr(sources, "listenbrainz", None)
+    if lb is None or not rg_by_album:
+        return 0
+    tags = lb.release_group_tags(sorted(set(rg_by_album.values())))
     items = [
         (album_id, tags[rg])
         for album_id, rg in rg_by_album.items()
@@ -2167,7 +2169,7 @@ def _enrich_artist_genres(
     ]
     if items:
         db.set_album_genres_bulk(items)
-    return {"albums_tagged": len(items)}
+    return len(items)
 
 
 def _import_artist_list(
@@ -2412,23 +2414,25 @@ def _import_artist_list(
                 log.exception(
                     "per-artist import hook failed for %s", artist["name"]
                 )
-        # Opt-in genre enrichment: fill LB tags onto this artist's unowned
-        # albums (see _enrich_artist_genres). Runs after wanting so the wanted
-        # albums exist; failures are non-fatal (the artist landed fine).
+        # Opt-in genre enrichment, gather half: note which of this artist's
+        # albums could take LB tags (runs after wanting/hook so re-synced
+        # albums are seen). The fetch+write happens once, after the pool —
+        # batched across every artist instead of one LB call per artist.
         if fetch_genres:
             try:
                 result = {
                     **result,
-                    "genres": _enrich_artist_genres(
-                        sources, db, result["artist_id"]
+                    "genre_gaps": _genre_gap_release_groups(
+                        db, result["artist_id"]
                     ),
                 }
             except Exception:
                 log.exception(
-                    "genre enrichment failed for %s", artist["name"]
+                    "genre-gap scan failed for %s", artist["name"]
                 )
         return result
 
+    genre_gaps: dict[int, str] = {}
     with ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="lastfm",
     ) as ex:
@@ -2465,9 +2469,17 @@ def _import_artist_list(
                 if popular["top_tracks_found"] == 0:
                     summary["popular_no_data"] += 1
                     summary["popular_no_data_names"].append(artist["name"])
-            genres = result.get("genres")
-            if genres:
-                summary["genres_albums_tagged"] += genres["albums_tagged"]
+            gaps = result.get("genre_gaps")
+            if gaps:
+                genre_gaps.update(gaps)
+
+    if fetch_genres:
+        try:
+            summary["genres_albums_tagged"] = _apply_genre_tags(
+                sources, db, genre_gaps,
+            )
+        except Exception:
+            log.exception("genre enrichment failed")
 
     # Futures complete out of order; present each bucket alphabetically.
     summary["added_names"].sort()

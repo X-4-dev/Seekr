@@ -1127,63 +1127,92 @@ class _FakeTagsLB:
         return {rg: list(g) for rg, g in self._by_rg.items() if rg in want}
 
 
-class EnrichArtistGenresTest(unittest.TestCase):
-    def test_only_unowned_albums_enriched(self):
-        # Owned album (rg2) must NOT be touched — its scanned genres are
-        # authoritative and would be clobbered by set_album_genres_bulk.
-        db = _FakeGenresDb([
-            _album(1, "rg1", owned=0),
-            _album(2, "rg2", owned=1),
-        ])
+class GenreGapReleaseGroupsTest(unittest.TestCase):
+    def test_only_unowned_untagged_albums_with_rg(self):
+        # Owned albums keep their scanned genres; already-tagged unowned
+        # albums keep what they have (fill gaps only); no-rg rows can't be
+        # looked up at all.
+        db = _FakeGenresDb(
+            [_album(1, "rg1"), _album(2, "rg2", owned=1), _album(3, ""),
+             _album(4, "rg4")],
+            genres={4: [{"name": "curated"}]},
+        )
+        self.assertEqual(sync._genre_gap_release_groups(db, 7), {1: "rg1"})
+
+    def test_no_gaps_returns_empty(self):
+        db = _FakeGenresDb([_album(1, "rg", owned=1)])
+        self.assertEqual(sync._genre_gap_release_groups(db, 7), {})
+
+
+class ApplyGenreTagsTest(unittest.TestCase):
+    def test_one_fetch_covers_every_artists_gaps(self):
+        # The whole point of the split: gaps from many artists ride in ONE
+        # release_group_tags call (which batches 50 mbids per request), not
+        # one call per artist.
+        db = _FakeGenresDb([])
         lb = _FakeTagsLB({"rg1": ["rock"], "rg2": ["pop"]})
-        stats = sync._enrich_artist_genres(
-            SimpleNamespace(listenbrainz=lb), db, 7,
+        n = sync._apply_genre_tags(
+            SimpleNamespace(listenbrainz=lb), db,
+            {1: "rg1", 2: "rg2", 3: "rg-miss"},
         )
-        # Only rg1 was even queried, and only album 1 was written.
-        self.assertEqual(lb.calls[0]["mbids"], ["rg1"])
-        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
-        self.assertEqual(stats, {"albums_tagged": 1})
+        self.assertEqual(len(lb.calls), 1)
+        self.assertEqual(sorted(lb.calls[0]["mbids"]),
+                         ["rg-miss", "rg1", "rg2"])
+        self.assertEqual(db.bulk_calls, [[(1, ["rock"]), (2, ["pop"])]])
+        self.assertEqual(n, 2)
 
-    def test_only_albums_with_returned_tags_written(self):
-        db = _FakeGenresDb([_album(1, "rg1"), _album(2, "rg2")])
-        lb = _FakeTagsLB({"rg1": ["rock"]})  # rg2 has no tags
-        stats = sync._enrich_artist_genres(
-            SimpleNamespace(listenbrainz=lb), db, 7,
+    def test_absent_lb_or_empty_map_noop(self):
+        db = _FakeGenresDb([])
+        self.assertEqual(
+            sync._apply_genre_tags(SimpleNamespace(), db, {1: "rg"}), 0,
         )
-        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
-        self.assertEqual(stats["albums_tagged"], 1)
-
-    def test_no_unowned_release_groups_noop(self):
-        db = _FakeGenresDb([_album(1, "", owned=0), _album(2, "rg", owned=1)])
-        lb = _FakeTagsLB({"rg": ["x"]})
-        stats = sync._enrich_artist_genres(
-            SimpleNamespace(listenbrainz=lb), db, 7,
+        lb = _FakeTagsLB({})
+        self.assertEqual(
+            sync._apply_genre_tags(SimpleNamespace(listenbrainz=lb), db, {}),
+            0,
         )
         self.assertEqual(lb.calls, [])
-        self.assertEqual(db.bulk_calls, [])
-        self.assertEqual(stats["albums_tagged"], 0)
 
-    def test_absent_lb_source_noop(self):
-        db = _FakeGenresDb([_album(1, "rg1")])
-        stats = sync._enrich_artist_genres(SimpleNamespace(), db, 7)
-        self.assertEqual(db.bulk_calls, [])
-        self.assertEqual(stats["albums_tagged"], 0)
 
-    def test_skips_albums_that_already_have_genres(self):
-        # Fill-gaps only: an unowned album tagged earlier (a scan, a manual
-        # POST /albums/{id}/genres, a prior enrichment) keeps its genres —
-        # LB tags never overwrite.
-        db = _FakeGenresDb(
-            [_album(1, "rg1"), _album(2, "rg2")],
-            genres={2: [{"name": "curated"}]},
-        )
-        lb = _FakeTagsLB({"rg1": ["rock"], "rg2": ["pop"]})
-        stats = sync._enrich_artist_genres(
-            SimpleNamespace(listenbrainz=lb), db, 7,
-        )
-        self.assertEqual(lb.calls[0]["mbids"], ["rg1"])
-        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
-        self.assertEqual(stats, {"albums_tagged": 1})
+class ImportGenreBatchingTest(unittest.TestCase):
+    def test_one_metadata_fetch_for_whole_import(self):
+        lb = _FakeTagsLB({"rg-a": ["rock"], "rg-b": ["pop"]})
+        albums = {101: [_album(1, "rg-a")], 102: [_album(2, "rg-b")]}
+
+        class _Db:
+            def __init__(self):
+                self.bulk_calls = []
+
+            def get_albums_for_artist(self, artist_id):
+                return [dict(a) for a in albums[artist_id]]
+
+            def get_genres_for_album(self, album_id):
+                return []
+
+            def set_album_genres_bulk(self, items):
+                self.bulk_calls.append(sorted(items))
+                return []
+
+        db = _Db()
+        ids = iter([101, 102])
+
+        def _fake_add(sources_, db_, **kw):
+            return {"status": "ok", "artist_id": next(ids)}
+
+        sources = SimpleNamespace(listenbrainz=lb)
+        with patch.object(sync, "add_and_sync_artist",
+                          side_effect=_fake_add):
+            summary = sync._import_artist_list(
+                sources, db,
+                [{"name": "A", "mbid": "ma"}, {"name": "B", "mbid": "mb"}],
+                seed_key="tag", seed_value="t",
+                monitor_mode="none", want_scope="none",
+                max_workers=1, fetch_genres=True,
+            )
+        self.assertEqual(len(lb.calls), 1)
+        self.assertEqual(sorted(lb.calls[0]["mbids"]), ["rg-a", "rg-b"])
+        self.assertEqual(db.bulk_calls, [[(1, ["rock"]), (2, ["pop"])]])
+        self.assertEqual(summary["genres_albums_tagged"], 2)
 
 
 # ---------------------------------------------------------------------------
