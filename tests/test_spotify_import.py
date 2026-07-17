@@ -233,15 +233,20 @@ class ImportSpotifyTracksModeTest(unittest.TestCase):
                     "tracks_unmatched": 0, "albums_marked": 1,
                     "unmatched": []}
 
+        db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist",
                           side_effect=_fake_exists), \
              patch.object(sync, "_want_albums_containing_tracks",
                           side_effect=_fake_match):
             summary = sync.import_spotify_playlist(
-                _sources(tracks), _FakeDb(), _PID, mode="tracks",
+                _sources(tracks), db, _PID, mode="tracks",
             )
         self.assertEqual(hooked, [7])
         self.assertEqual(summary["already_existing"], 1)
+        # The existing artist may sit at 'selected'/'none', where track-level
+        # wants are invisible — the hook must re-assert monitor-all before
+        # matching, like the other want scopes do.
+        self.assertEqual(db.monitor_calls, [(7, "all")])
 
     def test_unmatched_titles_listed_with_artist(self):
         tracks = [(["A"], "Rare B-side")]

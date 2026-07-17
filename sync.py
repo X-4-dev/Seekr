@@ -2019,6 +2019,12 @@ def import_spotify_playlist(
     }
 
     def _hook(artist: dict, result: dict) -> None:
+        # Track-level wants only surface for monitored albums (the Wanted
+        # page requires monitored=1). A fresh add was monitor-all, but an
+        # artist that already existed may sit at 'selected'/'none' — without
+        # this re-assert its matched albums count as matched yet are never
+        # marked. Same re-affirm _want_all_unowned/_want_popular_unowned do.
+        db.set_monitor_mode(result["artist_id"], "all")
         stats = _want_albums_containing_tracks(
             sources, db, result["artist_id"], artist["track_titles"],
         )

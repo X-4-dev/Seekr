@@ -230,6 +230,19 @@ class SessionCacheTest(_ClientFixture):
         self.client._write_cache(session)
         self.assertEqual(self.client._load_cached_session(), session)
 
+    def test_failed_write_cleans_up_its_temp_file(self):
+        # A failed atomic write (disk full, permissions) must not strand the
+        # mkstemp file in the shared cache dir — and must stay non-fatal.
+        with patch.object(spotify_scrape.os, "replace",
+                          side_effect=OSError("disk full")):
+            self.client._write_cache(_session())
+        self.assertFalse(self.cache_path.exists())
+        self.assertEqual(
+            [p.name for p in self.cache_path.parent.iterdir()
+             if p.suffix == ".tmp"],
+            [],
+        )
+
     def test_playlist_name_strips_title_suffix(self):
         # Both observed title formats reduce to the bare playlist name.
         for title in ("Deep Focus - playlist by Spotify | Spotify",

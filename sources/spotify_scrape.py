@@ -276,6 +276,7 @@ class SpotifyScrapeClient:
     def _write_cache(self, session: dict) -> None:
         """Atomic write (tmp + replace) so a crash mid-write can't leave a
         half-JSON cache that poisons the next import."""
+        tmp = None
         try:
             fd, tmp = tempfile.mkstemp(
                 dir=str(self._cache_path.parent), suffix=".tmp"
@@ -283,11 +284,20 @@ class SpotifyScrapeClient:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(session, f)
             os.replace(tmp, self._cache_path)
+            tmp = None  # renamed away; nothing to clean up
         except OSError:
             log.warning(
                 "could not persist Spotify session cache to %s",
                 self._cache_path, exc_info=True,
             )
+        finally:
+            # A failed write (disk full, permissions) must not strand the
+            # mkstemp file in the shared cache dir.
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _query(self, session: dict, uri: str, offset: int, limit: int) -> dict:
         """One page of playlist contents. Raises _AuthExpired on 401/403 so
