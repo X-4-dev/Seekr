@@ -1232,7 +1232,7 @@ class ListenBrainzChartImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        web._lb_chart_import_state = {
+        web._lb_chart_panel.state = {
             "range": None, "summary": None, "error": None,
         }
 
@@ -1329,7 +1329,7 @@ class ListenBrainzFreshImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        web._lb_fresh_import_state = {
+        web._lb_fresh_panel.state = {
             "days": None, "summary": None, "error": None,
         }
 
@@ -1398,7 +1398,7 @@ class ListenBrainzLibraryImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        web._lb_library_import_state = {"summary": None, "error": None}
+        web._lb_library_panel.state = {"summary": None, "error": None}
 
     def _no_csrf(self):
         return patch.multiple(

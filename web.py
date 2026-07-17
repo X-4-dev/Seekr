@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
+from collections.abc import Callable
 from typing import Optional
 
 from fastapi import (
@@ -202,21 +203,122 @@ _lastfm_similar_import_state: dict = {
     "seed_artist": None, "summary": None, "error": None,
 }
 
+class _ImportPanel:
+    """Lock + last-run state + render bundle for one background importer.
+
+    Every importer panel follows the same choreography: the POST handler
+    validates its form and calls start(), which refuses to double-start
+    (non-blocking lock acquire), runs the import in a background task that
+    stores its outcome and releases the lock; the GET partial polls every 2s
+    while running (204 mid-run so htmx skips the swap) and renders the
+    stored outcome once idle. Handlers keep their bespoke form parsing —
+    this class owns everything after validation.
+
+    Like the module-level dicts it replaces, `state` is replaced wholesale
+    (never mutated) so readers always see a consistent snapshot.
+
+    `extra_ctx` maps template variable -> state key for panel-specific
+    context (e.g. the chart panel renders `chart_range` from state["range"]).
+    """
+
+    def __init__(self, template: str,
+                 extra_ctx: Optional[dict[str, str]] = None):
+        self.lock = threading.Lock()
+        self.state: dict = {"summary": None, "error": None}
+        self._template = template
+        self._extra_ctx = extra_ctx or {}
+
+    def _extra(self, state: dict) -> dict:
+        return {var: state.get(key)
+                for var, key in self._extra_ctx.items()}
+
+    def _render(self, request: Request, *, running: bool,
+                summary: Optional[dict] = None,
+                error: Optional[str] = None, **extra) -> Response:
+        return templates.TemplateResponse(
+            request, self._template,
+            _ctx(request, running=running, summary=summary, error=error,
+                 **extra),
+        )
+
+    def error_response(self, request: Request, msg: str) -> Response:
+        """A rejected submit (stale CSRF, bad input): show the error while
+        reporting the real lock state, so a running panel keeps polling."""
+        running = self.lock.locked()
+        state = self.state
+        return self._render(request, running=running, error=msg,
+                            **self._extra(state))
+
+    def poll_response(self, request: Request, poll: int) -> Response:
+        # Lock first, then state: read the other way around, a run finishing
+        # between the two reads would render idle with the stale pre-run
+        # state (blank summary) and, with no poll attribute on the idle
+        # panel, the finished result would never appear without a reload.
+        running = self.lock.locked()
+        state = self.state
+        if poll and running:
+            # Mid-run 2s poll with nothing new to say. 204 makes htmx skip
+            # the swap, so the aria-live region isn't re-announced (and the
+            # pulse animation isn't restarted) every 2s for the length of
+            # the run — the panel only changes at start and finish.
+            return Response(status_code=204)
+        return self._render(
+            request, running=running,
+            # While running, the state holds no outcome yet; gate anyway so
+            # a stale read can't flash the previous run's result mid-import.
+            summary=None if running else state.get("summary"),
+            error=None if running else state.get("error"),
+            **self._extra(state),
+        )
+
+    def start(self, background_tasks: BackgroundTasks, request: Request,
+              run_state: dict, job: Callable[[], dict], fail_log: str,
+              friendly_error: Optional[
+                  Callable[[Exception], Optional[str]]] = None) -> Response:
+        """Begin a run, or show the already-running panel if one is active.
+
+        `friendly_error` maps an expected exception to a user-facing message
+        (logged at WARNING, not as a traceback); return None to fall through
+        to the generic failed-run handling. The Spotify importer uses it for
+        SpotifyScrapeError."""
+        if not self.lock.acquire(blocking=False):
+            # An import is already running; show its status and keep polling.
+            return self._render(request, running=True,
+                                **self._extra(self.state))
+        self.state = {**run_state, "summary": None, "error": None}
+
+        def _run() -> None:
+            try:
+                summary = job()
+                self.state = {**run_state, "summary": summary, "error": None}
+            except Exception as exc:
+                msg = friendly_error(exc) if friendly_error else None
+                if msg is not None:
+                    log.warning("%s: %s", fail_log, exc)
+                else:
+                    log.exception(fail_log)
+                    msg = "Import failed — check the server logs."
+                self.state = {**run_state, "summary": None, "error": msg}
+            finally:
+                self.lock.release()
+
+        background_tasks.add_task(_run)
+        return self._render(request, running=True, **self._extra(run_state))
+
+
 # Seed-from-library importer (ListenBrainz similarity over the artists you
-# already own). Its own lock/state so it can run independently of — and its
-# status panel not clobber — the seed-by-name similar importer above.
-_lb_library_import_lock = threading.Lock()
-_lb_library_import_state: dict = {"summary": None, "error": None}
-
-# ListenBrainz sitewide top-artists (chart) importer — its own lock/state, one
-# running job at a time, same contract as the importers above.
-_lb_chart_import_lock = threading.Lock()
-_lb_chart_import_state: dict = {"range": None, "summary": None, "error": None}
-
-# ListenBrainz fresh-releases importer — its own lock/state (shares the
-# ListenBrainz page with the chart importer, but runs independently).
-_lb_fresh_import_lock = threading.Lock()
-_lb_fresh_import_state: dict = {"days": None, "summary": None, "error": None}
+# already own), the ListenBrainz sitewide chart importer, and the
+# fresh-releases importer — one panel each, so any pair can run
+# independently without clobbering the other's status panel.
+_lb_library_panel = _ImportPanel("_listenbrainz_library_status.html")
+_lb_chart_panel = _ImportPanel("_listenbrainz_chart_status.html",
+                               extra_ctx={"chart_range": "range"})
+_lb_fresh_panel = _ImportPanel("_listenbrainz_fresh_status.html",
+                               extra_ctx={"fresh_days": "days"})
+# The Lock objects under their historical names — tests hold these.
+_lb_library_import_lock = _lb_library_panel.lock
+_lb_chart_import_lock = _lb_chart_panel.lock
+_lb_fresh_import_lock = _lb_fresh_panel.lock
 
 # Spotify playlist importer — same single-running-job-per-kind contract as
 # the two Last.fm importers above, under its own lock/state.
@@ -1173,21 +1275,6 @@ def partial_lastfm_similar_status(request: Request, poll: int = 0):
 # ---------------------------------------------------------------------------
 
 
-def _lb_library_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the seed-from-library status panel — the swap target shared by
-    the form POST, the page-load probe, and the 2s poll while a run is active."""
-    return templates.TemplateResponse(
-        request, "_listenbrainz_library_status.html",
-        _ctx(request, running=running, summary=summary, error=error),
-    )
-
-
 @router.post("/ui/listenbrainz-library", include_in_schema=False)
 def listenbrainz_library_import(
     request: Request,
@@ -1204,12 +1291,9 @@ def listenbrainz_library_import(
     """Start a seed-from-library import in the background and return the polling
     panel. Mirrors lastfm_similar_import but takes no seed artist — the seeds
     are the artists you already own."""
-    global _lb_library_import_state
-
     if not _csrf_value_ok(request, csrf):
-        return _lb_library_status_response(
-            request, running=_lb_library_import_lock.locked(),
-            error="Session expired — reload and try again.",
+        return _lb_library_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     # Only admins choose the monitor mode (see add_artist); pin it otherwise.
@@ -1225,58 +1309,27 @@ def listenbrainz_library_import(
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
-    if not _lb_library_import_lock.acquire(blocking=False):
-        # An import is already running; show its status and keep polling.
-        return _lb_library_status_response(request, running=True)
-
-    _lb_library_import_state = {"summary": None, "error": None}
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _lb_library_import_state
-        try:
-            summary = import_listenbrainz_similar_from_library(
-                sources, db,
-                per_seed=per_seed,
-                max_seeds=max_seeds_val,
-                monitor_mode=monitor_mode,
-                want_scope=want_scope,
-                popular_top_n=popular_top_n,
-                resync_existing=resync,
-                fetch_genres=genres,
-            )
-            _lb_library_import_state = {"summary": summary, "error": None}
-        except Exception:
-            log.exception("ListenBrainz seed-from-library import failed")
-            _lb_library_import_state = {
-                "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _lb_library_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _lb_library_status_response(request, running=True)
+    return _lb_library_panel.start(
+        background_tasks, request, {},
+        job=lambda: import_listenbrainz_similar_from_library(
+            sources, db,
+            per_seed=per_seed,
+            max_seeds=max_seeds_val,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope,
+            popular_top_n=popular_top_n,
+            resync_existing=resync,
+            fetch_genres=genres,
+        ),
+        fail_log="ListenBrainz seed-from-library import failed",
+    )
 
 
 @router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
 def partial_lb_library_status(request: Request, poll: int = 0):
-    # Lock first, then state: read the other way around, a run finishing
-    # between the two reads would render idle with the stale pre-run state
-    # (blank summary) and, with no poll attribute on the idle panel, the
-    # finished result would never appear without a manual reload.
-    running = _lb_library_import_lock.locked()
-    state = _lb_library_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
-        return Response(status_code=204)
-    return _lb_library_status_response(
-        request,
-        running=running,
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
+    return _lb_library_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------
@@ -1300,23 +1353,6 @@ def listenbrainz_page(request: Request):
     )
 
 
-def _lb_chart_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    range_: Optional[str] = None,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the chart-import status panel — the swap target shared by the
-    form POST, the page-load probe, and the 2s poll while a run is active."""
-    return templates.TemplateResponse(
-        request, "_listenbrainz_chart_status.html",
-        _ctx(request, running=running, chart_range=range_, summary=summary,
-             error=error),
-    )
-
-
 @router.post("/ui/listenbrainz-chart", include_in_schema=False)
 def listenbrainz_chart_import(
     request: Request,
@@ -1333,13 +1369,9 @@ def listenbrainz_chart_import(
 ):
     """Start a sitewide top-artists import in the background and return the
     polling panel. Mirrors lastfm_import, seeded by a time range."""
-    global _lb_chart_import_state
-
     if not _csrf_value_ok(request, csrf):
-        return _lb_chart_status_response(
-            request, running=_lb_chart_import_lock.locked(),
-            range_=_lb_chart_import_state.get("range"),
-            error="Session expired — reload and try again.",
+        return _lb_chart_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     # Unknown range coerces to the source default (the client guards too).
@@ -1358,77 +1390,26 @@ def listenbrainz_chart_import(
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
-    if not _lb_chart_import_lock.acquire(blocking=False):
-        # An import is already running; show its status and keep polling.
-        return _lb_chart_status_response(
-            request, running=True,
-            range_=_lb_chart_import_state.get("range"),
-        )
-
-    _lb_chart_import_state = {"range": range, "summary": None, "error": None}
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _lb_chart_import_state
-        try:
-            summary = import_listenbrainz_chart(
-                sources, db, count,
-                range_=range,
-                offset=skip,
-                monitor_mode=monitor_mode,
-                want_scope=want_scope, popular_top_n=popular_top_n,
-                resync_existing=resync,
-                fetch_genres=genres,
-            )
-            _lb_chart_import_state = {
-                "range": range, "summary": summary, "error": None,
-            }
-        except Exception:
-            log.exception("ListenBrainz chart import failed for %r", range)
-            _lb_chart_import_state = {
-                "range": range, "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _lb_chart_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _lb_chart_status_response(request, running=True, range_=range)
+    return _lb_chart_panel.start(
+        background_tasks, request, {"range": range},
+        job=lambda: import_listenbrainz_chart(
+            sources, db, count,
+            range_=range,
+            offset=skip,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope, popular_top_n=popular_top_n,
+            resync_existing=resync,
+            fetch_genres=genres,
+        ),
+        fail_log=f"ListenBrainz chart import failed for {range!r}",
+    )
 
 
 @router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
 def partial_lb_chart_status(request: Request, poll: int = 0):
-    # Lock first, then state (see partial_lb_library_status).
-    running = _lb_chart_import_lock.locked()
-    state = _lb_chart_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
-        return Response(status_code=204)
-    return _lb_chart_status_response(
-        request,
-        running=running,
-        range_=state.get("range"),
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
-
-
-def _lb_fresh_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    days: Optional[int] = None,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the fresh-releases status panel — the swap target shared by the
-    form POST, the page-load probe, and the 2s poll while a run is active."""
-    return templates.TemplateResponse(
-        request, "_listenbrainz_fresh_status.html",
-        _ctx(request, running=running, fresh_days=days, summary=summary,
-             error=error),
-    )
+    return _lb_chart_panel.poll_response(request, poll)
 
 
 @router.post("/ui/listenbrainz-fresh", include_in_schema=False)
@@ -1447,13 +1428,9 @@ def listenbrainz_fresh_import(
 ):
     """Start a fresh-releases import in the background and return the polling
     panel. Release-centric: the artist hook wants the specific new albums."""
-    global _lb_fresh_import_state
-
     if not _csrf_value_ok(request, csrf):
-        return _lb_fresh_status_response(
-            request, running=_lb_fresh_import_lock.locked(),
-            days=_lb_fresh_import_state.get("days"),
-            error="Session expired — reload and try again.",
+        return _lb_fresh_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     if sort not in FRESH_SORTS:
@@ -1474,57 +1451,25 @@ def listenbrainz_fresh_import(
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
-    if not _lb_fresh_import_lock.acquire(blocking=False):
-        return _lb_fresh_status_response(
-            request, running=True, days=_lb_fresh_import_state.get("days"),
-        )
-
-    _lb_fresh_import_state = {"days": days, "summary": None, "error": None}
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _lb_fresh_import_state
-        try:
-            summary = import_listenbrainz_fresh(
-                sources, db,
-                days=days, sort=sort, past=True, future=future_flag,
-                monitor_mode=monitor_mode,
-                want_scope=want_scope, popular_top_n=popular_top_n,
-                resync_existing=resync,
-                fetch_genres=genres,
-            )
-            _lb_fresh_import_state = {
-                "days": days, "summary": summary, "error": None,
-            }
-        except Exception:
-            log.exception("ListenBrainz fresh-releases import failed")
-            _lb_fresh_import_state = {
-                "days": days, "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _lb_fresh_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _lb_fresh_status_response(request, running=True, days=days)
+    return _lb_fresh_panel.start(
+        background_tasks, request, {"days": days},
+        job=lambda: import_listenbrainz_fresh(
+            sources, db,
+            days=days, sort=sort, past=True, future=future_flag,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope, popular_top_n=popular_top_n,
+            resync_existing=resync,
+            fetch_genres=genres,
+        ),
+        fail_log="ListenBrainz fresh-releases import failed",
+    )
 
 
 @router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
 def partial_lb_fresh_status(request: Request, poll: int = 0):
-    # Lock first, then state (see partial_lb_library_status).
-    running = _lb_fresh_import_lock.locked()
-    state = _lb_fresh_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
-        return Response(status_code=204)
-    return _lb_fresh_status_response(
-        request,
-        running=running,
-        days=state.get("days"),
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
+    return _lb_fresh_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------
