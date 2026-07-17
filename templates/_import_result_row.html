@@ -1,0 +1,18 @@
+{# Shared row macro for every importer result panel (Last.fm, ListenBrainz,
+   Spotify): a labeled count that expands into the per-artist name list when
+   one was collected. Pull it in with
+   {% from "_import_result_row.html" import result_row %} #}
+{% macro result_row(label, count, names) %}
+  {% if names %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for n in names %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}

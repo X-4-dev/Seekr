@@ -1000,8 +1000,9 @@ def lastfm_import(
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
 def partial_lastfm_status(request: Request, poll: int = 0):
-    state = _lastfm_import_state
+    # Lock first, then state (see partial_lb_library_status).
     running = _lastfm_import_lock.locked()
+    state = _lastfm_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say. 204 makes htmx skip the
         # swap, so the aria-live region isn't re-announced (and the pulse
@@ -1148,8 +1149,9 @@ def lastfm_similar_import(
 
 @router.get("/ui/partials/lastfm-similar-status", include_in_schema=False)
 def partial_lastfm_similar_status(request: Request, poll: int = 0):
-    state = _lastfm_similar_import_state
+    # Lock first, then state (see partial_lb_library_status).
     running = _lastfm_similar_import_lock.locked()
+    state = _lastfm_similar_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
         return Response(status_code=204)
@@ -1260,8 +1262,12 @@ def listenbrainz_library_import(
 
 @router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
 def partial_lb_library_status(request: Request, poll: int = 0):
-    state = _lb_library_import_state
+    # Lock first, then state: read the other way around, a run finishing
+    # between the two reads would render idle with the stale pre-run state
+    # (blank summary) and, with no poll attribute on the idle panel, the
+    # finished result would never appear without a manual reload.
     running = _lb_library_import_lock.locked()
+    state = _lb_library_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
         return Response(status_code=204)
@@ -1393,8 +1399,9 @@ def listenbrainz_chart_import(
 
 @router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
 def partial_lb_chart_status(request: Request, poll: int = 0):
-    state = _lb_chart_import_state
+    # Lock first, then state (see partial_lb_library_status).
     running = _lb_chart_import_lock.locked()
+    state = _lb_chart_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
         return Response(status_code=204)
@@ -1451,9 +1458,10 @@ def listenbrainz_fresh_import(
 
     if sort not in FRESH_SORTS:
         sort = DEFAULT_FRESH_SORT
-    # Only admins choose the monitor mode; the importer pins it to "all"
-    # internally anyway (release-centric), so this only affects nothing here —
-    # kept for symmetry / future use.
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    # Under the default "all" the fresh hook re-asserts monitor-all and wants
+    # the fresh release-groups; a non-"all" mode leaves them unmonitored (and
+    # unmarked), matching the other importers' contract.
     if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
         monitor_mode = "all"
     # Fresh imports default to want_scope "none" (only the fresh release-groups
@@ -1504,8 +1512,9 @@ def listenbrainz_fresh_import(
 
 @router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
 def partial_lb_fresh_status(request: Request, poll: int = 0):
-    state = _lb_fresh_import_state
+    # Lock first, then state (see partial_lb_library_status).
     running = _lb_fresh_import_lock.locked()
+    state = _lb_fresh_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
         return Response(status_code=204)
@@ -1649,8 +1658,9 @@ def spotify_import(
 
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
 def partial_spotify_status(request: Request, poll: int = 0):
-    state = _spotify_import_state
+    # Lock first, then state (see partial_lb_library_status).
     running = _spotify_import_lock.locked()
+    state = _spotify_import_state
     if poll and running:
         # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
         return Response(status_code=204)

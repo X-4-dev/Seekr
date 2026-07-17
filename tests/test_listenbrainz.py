@@ -347,6 +347,18 @@ class MergeSimilarListsTest(unittest.TestCase):
         )
         self.assertEqual([a["name"] for a in out], ["Slowdive", "Ride"])
 
+    def test_dedups_name_only_entry_against_mbid_entry(self):
+        # Last.fm often omits the mbid; the same artist arriving from LB
+        # *with* one must still collapse to a single entry (either identity
+        # key matching counts as the same artist — see _artist_keys).
+        out = sync._merge_similar_lists(
+            [_a("Boards of Canada")],
+            [_a("Boards of Canada", "boc"), _a("Ride", "r")],
+            10,
+        )
+        self.assertEqual([a["name"] for a in out],
+                         ["Boards of Canada", "Ride"])
+
     def test_caps_at_limit(self):
         out = sync._merge_similar_lists(
             [_a("A", "a"), _a("B", "b")], [_a("C", "c"), _a("D", "d")], 3,
@@ -450,6 +462,26 @@ class ImportSimilarUnionTest(unittest.TestCase):
                                        count=10, include_listenbrainz=False)
         self.assertEqual(lb.calls, [])
         self.assertEqual([a["name"] for a in captured["artists"]], ["Muse"])
+
+    def test_seed_resolution_strips_disambiguation(self):
+        # The LB seed resolve must normalize like the shared resolve chain:
+        # a Discogs-style "(2)" suffix would otherwise mis-resolve.
+        names = []
+
+        class _CapturingResolver:
+            def resolve_artist(self, name):
+                names.append(name)
+                return "m"
+
+        sources = SimpleNamespace(
+            lastfm=_FakeSimilarLastfm([]),
+            musicbrainz=_CapturingResolver(),
+            listenbrainz=_FakeSimilarLB([]),
+        )
+        with patch.object(sync, "_import_artist_list", return_value={}):
+            sync.import_lastfm_similar(sources, object(), "Dubstar (2)",
+                                       count=5)
+        self.assertEqual(names, ["Dubstar"])
 
     def test_seed_mbid_bypasses_resolution(self):
         lb = _FakeSimilarLB([_a("Nirvana", "nv")])
@@ -716,11 +748,13 @@ class FreshReleasesParseTest(unittest.TestCase):
 
 
 class _FakeAlbumsDb:
-    """Records set_album_wanted calls over a fixed album roster."""
+    """Records set_album_wanted / set_monitor_mode calls over a fixed album
+    roster (mutable, so a fake sync_artist can add rows mid-test)."""
 
     def __init__(self, albums):
         self._albums = albums
         self.wanted_calls = []
+        self.monitor_calls = []
 
     def get_albums_for_artist(self, artist_id):
         return [dict(a) for a in self._albums]
@@ -730,6 +764,9 @@ class _FakeAlbumsDb:
         for a in self._albums:
             if a["id"] == album_id:
                 a["wanted"] = 1 if wanted else 0
+
+    def set_monitor_mode(self, artist_id, monitor_mode):
+        self.monitor_calls.append((artist_id, monitor_mode))
 
 
 def _album(album_id, rg, *, owned=0, monitored=1, wanted=0):
@@ -768,6 +805,22 @@ class WantReleaseGroupsTest(unittest.TestCase):
         self.assertEqual(stats, {"albums_marked": 0, "releases_matched": 0,
                                  "releases_unmatched": 0})
 
+    def test_duplicate_rows_prefer_flippable(self):
+        # Pre-dedup remnants: two rows share one release-group; the
+        # unmonitored one sorting first must not shadow the eligible one.
+        db = _FakeAlbumsDb([_album(1, "rg", monitored=0), _album(2, "rg")])
+        stats = sync._want_release_groups(db, 1, ["rg"])
+        self.assertEqual(db.wanted_calls, [(2, True)])
+        self.assertEqual(stats["albums_marked"], 1)
+
+    def test_duplicate_rows_owned_wins(self):
+        # If any duplicate row is owned we already have the release — the
+        # unowned twin must not be marked wanted.
+        db = _FakeAlbumsDb([_album(1, "rg"), _album(2, "rg", owned=1)])
+        stats = sync._want_release_groups(db, 1, ["rg"])
+        self.assertEqual(db.wanted_calls, [])
+        self.assertEqual(stats["releases_matched"], 1)
+
 
 class _FakeFreshLB:
     def __init__(self, releases=None):
@@ -787,7 +840,7 @@ def _rel(name, rg, mbid=None):
 
 
 class ImportFreshTest(unittest.TestCase):
-    def _run(self, sources, db=None, **kwargs):
+    def _run(self, sources, db=None, hook_status="ok", **kwargs):
         captured = {}
         db = db if db is not None else _FakeAlbumsDb([])
 
@@ -799,7 +852,7 @@ class ImportFreshTest(unittest.TestCase):
             hook = kw.get("per_artist_hook")
             if hook:
                 for i, a in enumerate(artists):
-                    hook(a, {"artist_id": 100 + i, "status": "ok"})
+                    hook(a, {"artist_id": 100 + i, "status": hook_status})
             return {"fresh": kw.get("seed_value"), "requested": len(artists),
                     "added": len(artists)}
 
@@ -859,6 +912,52 @@ class ImportFreshTest(unittest.TestCase):
         cap = self._run(SimpleNamespace(listenbrainz=lb), fetch_genres=True)
         self.assertTrue(cap["kw"]["fetch_genres"])
 
+    def test_hook_reasserts_monitor_all(self):
+        # An artist already in the library may sit at 'selected'/'none';
+        # under the default monitor-all the hook re-asserts it (like
+        # _want_all_unowned does) so the fresh albums qualify for wanting.
+        lb = _FakeFreshLB([_rel("A", "rg1", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg1")])
+        self._run(SimpleNamespace(listenbrainz=lb), db=db)
+        self.assertEqual(db.monitor_calls, [(100, "all")])
+
+    def test_monitor_mode_honored_and_skips_reassert(self):
+        # monitor_mode is part of the endpoint contract; a non-"all" mode
+        # must reach _import_artist_list and suppress the hook's re-assert.
+        lb = _FakeFreshLB([_rel("A", "rg1", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg1")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), db=db,
+                        monitor_mode="none")
+        self.assertEqual(cap["kw"]["monitor_mode"], "none")
+        self.assertEqual(db.monitor_calls, [])
+
+    def test_existing_artist_resyncs_when_fresh_release_missing(self):
+        # Without resync_existing, an existing artist's last sync predates
+        # the fresh release, so its album row is missing: the hook re-syncs
+        # that one artist and retries, landing the new album on Wanted.
+        lb = _FakeFreshLB([_rel("A", "rg-new", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg-old")])  # rg-new not synced yet
+
+        def _fake_sync(sources_, db_, artist_id):
+            db._albums.append(_album(2, "rg-new"))
+
+        with patch.object(sync, "sync_artist", side_effect=_fake_sync):
+            cap = self._run(SimpleNamespace(listenbrainz=lb), db=db,
+                            hook_status="exists")
+        self.assertIn((2, True), db.wanted_calls)
+        self.assertEqual(cap["result"]["fresh_albums_marked"], 1)
+        self.assertEqual(cap["result"]["fresh_releases_unmatched"], 0)
+
+    def test_no_hook_resync_when_resync_existing_already_on(self):
+        # resync_existing=True already refreshed the discography before the
+        # hook ran; a second sync per artist would double the cost.
+        lb = _FakeFreshLB([_rel("A", "rg-new", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg-old")])
+        with patch.object(sync, "sync_artist") as ss:
+            self._run(SimpleNamespace(listenbrainz=lb), db=db,
+                      hook_status="exists", resync_existing=True)
+        ss.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # release_group_tags parsing (Phase 5 genres)
@@ -900,6 +999,16 @@ class ReleaseGroupTagsParseTest(unittest.TestCase):
                                 artist_tags=[_tag("pop", 9, "g-pop")])}
         with patch.object(c, "get_json", return_value=payload):
             self.assertEqual(c.release_group_tags(["rg1"]), {"rg1": ["pop"]})
+
+    def test_falls_back_to_artist_when_rg_tags_all_freeform(self):
+        # A non-empty release-group list that genres_only filters away
+        # entirely must still fall back to the artist's canonical genres.
+        c = self._client()
+        payload = {"rg1": _meta(rg_tags=[_tag("seen live", 12)],
+                                artist_tags=[_tag("shoegaze", 40, "g-sg")])}
+        with patch.object(c, "get_json", return_value=payload):
+            self.assertEqual(c.release_group_tags(["rg1"]),
+                             {"rg1": ["shoegaze"]})
 
     def test_genre_mbid_filter_default(self):
         c = self._client()
@@ -987,12 +1096,16 @@ class ReleaseGroupTagsParseTest(unittest.TestCase):
 
 
 class _FakeGenresDb:
-    def __init__(self, albums):
+    def __init__(self, albums, genres=None):
         self._albums = albums
+        self._genres = genres or {}  # album_id -> existing genre rows
         self.bulk_calls = []
 
     def get_albums_for_artist(self, artist_id):
         return [dict(a) for a in self._albums]
+
+    def get_genres_for_album(self, album_id):
+        return list(self._genres.get(album_id, []))
 
     def set_album_genres_bulk(self, items):
         self.bulk_calls.append(list(items))
@@ -1051,6 +1164,22 @@ class EnrichArtistGenresTest(unittest.TestCase):
         stats = sync._enrich_artist_genres(SimpleNamespace(), db, 7)
         self.assertEqual(db.bulk_calls, [])
         self.assertEqual(stats["albums_tagged"], 0)
+
+    def test_skips_albums_that_already_have_genres(self):
+        # Fill-gaps only: an unowned album tagged earlier (a scan, a manual
+        # POST /albums/{id}/genres, a prior enrichment) keeps its genres —
+        # LB tags never overwrite.
+        db = _FakeGenresDb(
+            [_album(1, "rg1"), _album(2, "rg2")],
+            genres={2: [{"name": "curated"}]},
+        )
+        lb = _FakeTagsLB({"rg1": ["rock"], "rg2": ["pop"]})
+        stats = sync._enrich_artist_genres(
+            SimpleNamespace(listenbrainz=lb), db, 7,
+        )
+        self.assertEqual(lb.calls[0]["mbids"], ["rg1"])
+        self.assertEqual(db.bulk_calls, [[(1, ["rock"])]])
+        self.assertEqual(stats, {"albums_tagged": 1})
 
 
 # ---------------------------------------------------------------------------
@@ -1129,6 +1258,19 @@ class ImportFromLibraryTest(unittest.TestCase):
         ])
         lb = _FakeLibrarySimilarLB({
             "s": [_a("Muse", "mu"), _a("ride"), _a("Nirvana", "nv")],
+        })
+        cap = self._run(db, lb, per_seed=10)
+        self.assertEqual([a["name"] for a in cap["artists"]], ["Nirvana"])
+
+    def test_drops_mbid_neighbour_matching_owned_name_only_row(self):
+        # Ride is owned without an mb_id; the same artist arriving from LB
+        # *with* an mbid must still be recognized as owned (either identity
+        # key matching counts — see _artist_keys) and not re-added.
+        db = _FakeLibraryDb([
+            _lib_row("Seed", "s", 1), _lib_row("Ride", None, 2),
+        ])
+        lb = _FakeLibrarySimilarLB({
+            "s": [_a("Ride", "ride-mbid"), _a("Nirvana", "nv")],
         })
         cap = self._run(db, lb, per_seed=10)
         self.assertEqual([a["name"] for a in cap["artists"]], ["Nirvana"])

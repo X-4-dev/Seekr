@@ -1,17 +1,4 @@
-{% macro result_row(label, count, names) %}
-  {% if names %}
-  <li class="result">
-    <details class="result-names">
-      <summary><span class="rname">{{ label }}</span><strong>{{ count }}</strong></summary>
-      <ul class="result-artists">
-        {% for n in names %}<li>{{ n }}</li>{% endfor %}
-      </ul>
-    </details>
-  </li>
-  {% else %}
-  <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
-  {% endif %}
-{% endmacro %}
+{% from "_import_result_row.html" import result_row %}
 {% if error %}
   <div class="error-box">{{ error }}</div>
 {% elif summary is not none %}

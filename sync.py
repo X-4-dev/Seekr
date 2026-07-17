@@ -1398,6 +1398,23 @@ def import_listenbrainz_chart(
 # ---------------------------------------------------------------------------
 
 
+def _artist_keys(name: str, mbid: Optional[str]) -> set[str]:
+    """Both identity keys for a discovered/owned artist: the lowercased
+    MusicBrainz id (when present) and the casefolded name. Importers that
+    dedup artists treat two entries as the same artist when *any* key matches,
+    so a provider that omits the mbid (Last.fm often does) still collides with
+    the same artist carried with an mbid elsewhere — and with a library row
+    that has a name but no mb_id."""
+    keys: set[str] = set()
+    n = (name or "").strip()
+    if n:
+        keys.add(f"name:{n.casefold()}")
+    m = (mbid or "").strip().lower()
+    if m:
+        keys.add(m)
+    return keys
+
+
 def _want_release_groups(
     db: Database, artist_id: int, rg_mbids: Iterable[str],
 ) -> dict:
@@ -1415,11 +1432,29 @@ def _want_release_groups(
         return {"albums_marked": 0, "releases_matched": 0,
                 "releases_unmatched": 0}
 
+    def _rank(al: dict) -> int:
+        # Among duplicate rows for one release-group (pre-dedup remnants the
+        # m015 aliases haven't absorbed), prefer the most authoritative: an
+        # owned row means we already have the release, a wanted row means
+        # it's already queued, a monitored row is one the flip below can act
+        # on. Without this, an ineligible duplicate that happens to sort
+        # first would shadow a flippable one.
+        if al.get("owned"):
+            return 3
+        if al.get("wanted"):
+            return 2
+        if al.get("monitored"):
+            return 1
+        return 0
+
     by_rg: dict[str, dict] = {}
     for al in db.get_albums_for_artist(artist_id):
         rg = (al.get("mb_release_group_id") or "").strip()
-        if rg:
-            by_rg.setdefault(rg, al)
+        if not rg:
+            continue
+        cur = by_rg.get(rg)
+        if cur is None or _rank(al) > _rank(cur):
+            by_rg[rg] = al
 
     marked = matched = 0
     for rg in wanted:
@@ -1458,11 +1493,15 @@ def import_listenbrainz_fresh(
     groups the releases by artist, adds each artist through the shared importer,
     and — via a ``per_artist_hook`` — marks wanted exactly the release-groups
     that appeared in the feed for that artist (not the whole discography). This
-    is the release-centric shape used by the Spotify tracks importer: the
-    artist is monitored ``all`` so the new albums qualify as wanted, and
-    `want_scope` defaults to ``none`` so the hook alone decides what lands on
-    the Wanted page (set it to ``all``/``popular`` to *also* want the broader
-    discography).
+    is the release-centric shape used by the Spotify tracks importer: under
+    `monitor_mode` ``all`` (the default) the hook re-asserts monitor-all on
+    each artist so the new albums qualify as wanted — including artists
+    already in the library — and, when an existing artist's fresh release has
+    no album row yet (its last sync predates the release), re-syncs that one
+    artist and retries. `want_scope` defaults to ``none`` so the hook alone
+    decides what lands on the Wanted page (set it to ``all``/``popular`` to
+    *also* want the broader discography). With a non-``all`` monitor mode the
+    fresh albums stay unmonitored and are matched but not marked.
 
     ``getattr``-guarded on the ListenBrainz source (a partial registry yields
     no releases). The summary is the ``_import_artist_list`` shape (seed label
@@ -1503,9 +1542,39 @@ def import_listenbrainz_fresh(
     }
 
     def _hook(artist: dict, result: dict) -> None:
+        artist_id = result["artist_id"]
+        # The flip below only touches monitored albums. A freshly added
+        # artist already carries this import's monitor mode, but one that was
+        # already in the library keeps whatever mode it had — so under
+        # monitor-all (the default), re-assert it first, exactly as
+        # _want_all_unowned/_want_popular_unowned do on the other importers.
+        if monitor_mode == "all":
+            db.set_monitor_mode(artist_id, "all")
         stats = _want_release_groups(
-            db, result["artist_id"], artist["release_group_mbids"],
+            db, artist_id, artist["release_group_mbids"],
         )
+        if (
+            monitor_mode == "all"
+            and stats["releases_unmatched"]
+            and result.get("status") == "exists"
+            and not resync_existing
+        ):
+            # A just-released album usually postdates an existing artist's
+            # last sync, so its album row doesn't exist yet (add_and_sync
+            # skips the sync for existing artists). Refresh this one
+            # artist's discography and retry — without it the fresh import
+            # silently no-ops for exactly the artists the user already
+            # follows. resync_existing=True already synced before the hook.
+            try:
+                sync_artist(sources, db, artist_id)
+            except Exception:
+                log.exception(
+                    "fresh-release re-sync failed for %s", artist["name"],
+                )
+            else:
+                stats = _want_release_groups(
+                    db, artist_id, artist["release_group_mbids"],
+                )
         with tally_lock:
             fresh_tally["fresh_albums_marked"] += stats["albums_marked"]
             fresh_tally["fresh_releases_matched"] += stats["releases_matched"]
@@ -1516,10 +1585,12 @@ def import_listenbrainz_fresh(
     summary = _import_artist_list(
         sources, db, artist_dicts,
         seed_key="fresh", seed_value=f"{days}d",
-        # Release-centric: monitor everything so the new albums qualify as
-        # wanted, and let the hook (not a whole/popular pass) do the wanting
-        # unless the caller explicitly widened want_scope.
-        monitor_mode="all",
+        # Release-centric: under the default monitor-all the hook (not a
+        # whole/popular pass) does the wanting unless the caller widened
+        # want_scope. A non-"all" mode is honored — but then the fresh
+        # albums stay unmonitored and the hook matches without marking,
+        # leaving the wanted choice to the user like the other importers.
+        monitor_mode=monitor_mode,
         want_scope=want_scope,
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
@@ -1537,8 +1608,9 @@ def _merge_similar_lists(
 ) -> list[dict]:
     """Interleave two ranked ``[{name, mbid}]`` similar-artist lists into one
     deduped list of at most `limit` artists, drawing fairly from both (primary
-    first at each rank). Dedup keys on the MusicBrainz id when present, else the
-    casefolded name, so the same artist surfaced by both providers is added
+    first at each rank). Dedup matches on *either* identity key — MusicBrainz
+    id or casefolded name (see ``_artist_keys``) — so the same artist surfaced
+    by Last.fm without an mbid and by ListenBrainz with one is still added
     once. With an empty `secondary` the result is `primary` (deduped, capped),
     which keeps the Last.fm-only path unchanged.
     """
@@ -1553,11 +1625,10 @@ def _merge_similar_lists(
             name = (a.get("name") or "").strip()
             if not name:
                 continue
-            mbid = (a.get("mbid") or "").strip().lower()
-            key = mbid or f"name:{name.casefold()}"
-            if key in seen:
+            keys = _artist_keys(name, a.get("mbid"))
+            if keys & seen:
                 continue
-            seen.add(key)
+            seen |= keys
             out.append(a)
             if len(out) >= limit:
                 return out
@@ -1621,8 +1692,13 @@ def import_lastfm_similar(
     if include_listenbrainz:
         mbid = seed_mbid
         if not mbid:
+            # Same normalization as the shared resolve chain in
+            # _import_artist_list: a disambiguated seed like "Bush (UK)"
+            # would otherwise resolve to MB's best guess for the raw string.
             try:
-                mbid = sources.musicbrainz.resolve_artist(seed_artist)
+                mbid = sources.musicbrainz.resolve_artist(
+                    strip_disambiguation(seed_artist)
+                )
             except Exception:
                 log.exception(
                     "MB resolve for LB-similar seed %r failed", seed_artist,
@@ -1690,17 +1766,13 @@ def import_listenbrainz_similar_from_library(
     if max_seeds is not None:
         seeds = seeds[: max(0, int(max_seeds))]
 
-    # Every artist already owned, keyed the same way neighbours are (mbid when
-    # present, else casefolded name), so a neighbour already in the library —
-    # by either identity — is skipped rather than re-added.
+    # Every artist already owned, under both identity keys (mbid and name —
+    # see _artist_keys), so a neighbour already in the library by *either*
+    # identity is skipped rather than re-added: a neighbour arriving with an
+    # mbid must still collide with a library row that has only a name.
     owned: set[str] = set()
     for a in library:
-        mbid = (a.get("mb_id") or "").strip().lower()
-        if mbid:
-            owned.add(mbid)
-        name = (a.get("name") or "").strip()
-        if name:
-            owned.add(f"name:{name.casefold()}")
+        owned |= _artist_keys(a.get("name") or "", a.get("mb_id"))
 
     candidates: list[dict] = []
     seen: set[str] = set()
@@ -1713,11 +1785,10 @@ def import_listenbrainz_similar_from_library(
             name = (a.get("name") or "").strip()
             if not name:
                 continue
-            mbid = (a.get("mbid") or "").strip().lower()
-            key = mbid or f"name:{name.casefold()}"
-            if key in seen or key in owned:
+            keys = _artist_keys(name, a.get("mbid"))
+            if keys & seen or keys & owned:
                 continue
-            seen.add(key)
+            seen |= keys
             candidates.append(a)
 
     summary = _import_artist_list(
@@ -2054,16 +2125,19 @@ def _enrich_artist_genres(
 ) -> dict:
     """Fill in ListenBrainz genre tags for an artist's **unowned** albums.
 
-    Only unowned albums are touched: owned albums carry authoritative genres
-    read from their own file tags at scan time, which LB tags must never
-    clobber — the gap this fills is wanted-but-unowned albums, which have no
-    genres until they're downloaded and scanned. Collects those albums'
-    release-group mbids, fetches their tags in one batched call
-    (``release_group_tags``), and writes the ones that came back through the
-    bulk genre path (``set_album_genres_bulk`` — which normalizes, dedups, and
-    refreshes the materialized ``artist_genres``). ``getattr``-guarded on the
-    LB source; returns ``{"albums_tagged": n}`` (0 when LB is absent, the
-    artist has no unowned release-groups, or nothing came back)."""
+    Only unowned albums that have no genres yet are touched: owned albums
+    carry authoritative genres read from their own file tags at scan time,
+    and an unowned album that was already tagged (a scan, an earlier
+    enrichment, or a manual POST /albums/{id}/genres) keeps what it has — LB
+    tags must never clobber either. The gap this fills is wanted-but-unowned
+    albums, which have no genres until they're downloaded and scanned.
+    Collects those albums' release-group mbids, fetches their tags in one
+    batched call (``release_group_tags``), and writes the ones that came back
+    through the bulk genre path (``set_album_genres_bulk`` — which
+    normalizes, dedups, and refreshes the materialized ``artist_genres``).
+    ``getattr``-guarded on the LB source; returns ``{"albums_tagged": n}``
+    (0 when LB is absent, the artist has no untagged unowned release-groups,
+    or nothing came back)."""
     lb = getattr(sources, "listenbrainz", None)
     if lb is None:
         return {"albums_tagged": 0}
@@ -2073,12 +2147,15 @@ def _enrich_artist_genres(
         if al.get("owned"):
             continue
         rg = (al.get("mb_release_group_id") or "").strip()
-        if rg:
-            rg_by_album[al["id"]] = rg
+        if not rg:
+            continue
+        if db.get_genres_for_album(al["id"]):
+            continue  # already tagged — fill gaps only, never overwrite
+        rg_by_album[al["id"]] = rg
     if not rg_by_album:
         return {"albums_tagged": 0}
 
-    tags = lb.release_group_tags(list(set(rg_by_album.values())))
+    tags = lb.release_group_tags(list(rg_by_album.values()))
     items = [
         (album_id, tags[rg])
         for album_id, rg in rg_by_album.items()
@@ -2385,7 +2462,7 @@ def _import_artist_list(
                     summary["popular_no_data"] += 1
                     summary["popular_no_data_names"].append(artist["name"])
             genres = result.get("genres")
-            if fetch_genres and genres:
+            if genres:
                 summary["genres_albums_tagged"] += genres["albums_tagged"]
 
     # Futures complete out of order; present each bucket alphabetically.

@@ -278,7 +278,8 @@ class ListenBrainzClient(BaseClient):
         which returns a dict keyed by release-group mbid; under each, ``.tag``
         holds ``release_group`` (album-specific) and ``artist`` (artist-level)
         tag lists. For each release-group the album-specific tags are preferred,
-        falling back to the artist's when the album has none. Tags are ordered
+        falling back to the artist's when the album yields none usable (missing,
+        empty, or filtered away by ``genres_only``). Tags are ordered
         by descending vote ``count`` and case-folded-deduped.
 
         With ``genres_only`` (the default) only tags carrying a ``genre_mbid``
@@ -317,36 +318,39 @@ class ListenBrainzClient(BaseClient):
 
     @staticmethod
     def _extract_genres(entry: object, genres_only: bool) -> list[str]:
-        """Pull the ordered genre list out of one metadata entry (album tags
-        preferred over artist tags; genre_mbid-only when `genres_only`)."""
+        """Pull the ordered genre list out of one metadata entry: the album's
+        own tags when they yield usable genres, else the artist's
+        (genre_mbid-only when `genres_only`). The fallback fires not just
+        when the album has no tag list, but also when it has one that the
+        `genres_only` filter empties (all freeform, e.g. "seen live")."""
         if not isinstance(entry, dict):
             return []
         tagblock = entry.get("tag")
         if not isinstance(tagblock, dict):
             return []
-        rg_tags = tagblock.get("release_group")
-        chosen = rg_tags if isinstance(rg_tags, list) and rg_tags else (
-            tagblock.get("artist")
-        )
-        if not isinstance(chosen, list):
-            return []
-        entries = [t for t in chosen if isinstance(t, dict)]
-        entries.sort(key=lambda t: t.get("count") or 0, reverse=True)
 
-        names: list[str] = []
-        seen: set[str] = set()
-        for t in entries:
-            if genres_only and not (t.get("genre_mbid") or "").strip():
-                continue
-            name = (t.get("tag") or "").strip()
-            if not name:
-                continue
-            key = name.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            names.append(name)
-        return names
+        def _names(tags: object) -> list[str]:
+            if not isinstance(tags, list):
+                return []
+            entries = [t for t in tags if isinstance(t, dict)]
+            entries.sort(key=lambda t: t.get("count") or 0, reverse=True)
+            names: list[str] = []
+            seen: set[str] = set()
+            for t in entries:
+                if genres_only and not (t.get("genre_mbid") or "").strip():
+                    continue
+                name = (t.get("tag") or "").strip()
+                if not name:
+                    continue
+                key = name.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                names.append(name)
+            return names
+
+        return (_names(tagblock.get("release_group"))
+                or _names(tagblock.get("artist")))
 
     def similar_artists(
         self, mbid: str, limit: int = 25, *, offset: int = 0,
