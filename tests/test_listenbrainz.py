@@ -679,7 +679,8 @@ class FreshReleasesParseTest(unittest.TestCase):
         with patch.object(c, "get_json", return_value=payload):
             out = c.fresh_releases(7)
         self.assertEqual(out, [{
-            "name": "Radiohead", "mbid": "rh", "release_group_mbid": "rg1",
+            "name": "Radiohead", "mbid": "rh", "artist_mbids": ["rh"],
+            "release_group_mbid": "rg1",
             "release_name": "OK Computer", "release_date": "2026-07-01",
             "tags": ["rock", "alternative"],
         }])
@@ -690,7 +691,21 @@ class FreshReleasesParseTest(unittest.TestCase):
         with patch.object(c, "get_json", return_value=payload):
             out = c.fresh_releases()
         self.assertEqual(out[0]["mbid"], None)
+        self.assertEqual(out[0]["artist_mbids"], [])
         self.assertEqual(out[0]["tags"], [])
+
+    def test_multi_artist_credit_keeps_all_mbids(self):
+        # A joint credit carries every credited mbid; `mbid` anchors on the
+        # first *usable* one, and non-string junk in the list is dropped
+        # rather than crashing the mapping.
+        c = self._client()
+        payload = _fresh_payload(
+            _release("A & B", "rg1", [None, " a ", "b"]),
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.fresh_releases()
+        self.assertEqual(out[0]["mbid"], "a")
+        self.assertEqual(out[0]["artist_mbids"], ["a", "b"])
 
     def test_drops_releases_without_name_or_rg(self):
         c = self._client()
@@ -838,8 +853,11 @@ class _FakeFreshLB:
         return [dict(r) for r in self._releases]
 
 
-def _rel(name, rg, mbid=None):
-    return {"name": name, "mbid": mbid, "release_group_mbid": rg,
+def _rel(name, rg, mbid=None, mbids=None):
+    if mbids is None:
+        mbids = [mbid] if mbid else []
+    return {"name": name, "mbid": mbid, "artist_mbids": mbids,
+            "release_group_mbid": rg,
             "release_name": "", "release_date": "", "tags": []}
 
 
@@ -951,6 +969,72 @@ class ImportFreshTest(unittest.TestCase):
         self.assertIn((2, True), db.wanted_calls)
         self.assertEqual(cap["result"]["fresh_albums_marked"], 1)
         self.assertEqual(cap["result"]["fresh_releases_unmatched"], 0)
+
+    def test_joint_credit_resolves_canonical_name_for_new_artist(self):
+        # A release credited "A & B" anchors on A's mbid; a new artist row
+        # must not be created under the joint credit — the canonical name
+        # comes from one MB lookup.
+        lb = _FakeFreshLB([_rel("A & B", "rg1", "a", mbids=["a", "b"])])
+        mb_calls = []
+
+        class _FakeMB:
+            def get(self, path, params=None):
+                mb_calls.append(path)
+                return {"name": "Artist A"}
+
+        class _NoMatchDb(_FakeAlbumsDb):
+            def find_artist_by_any_cross_ref(self, **kw):
+                return None
+
+        cap = self._run(
+            SimpleNamespace(listenbrainz=lb, musicbrainz=_FakeMB()),
+            db=_NoMatchDb([]),
+        )
+        self.assertEqual(mb_calls, ["/artist/a"])
+        self.assertEqual(cap["artists"][0]["name"], "Artist A")
+        self.assertNotIn("joint_credit", cap["artists"][0])
+
+    def test_joint_credit_prefers_solo_release_name_over_mb_lookup(self):
+        # A solo-credited release elsewhere in the feed already names the
+        # artist canonically — no MB call needed.
+        lb = _FakeFreshLB([
+            _rel("A & B", "rg1", "a", mbids=["a", "b"]),
+            _rel("Artist A", "rg2", "a"),
+        ])
+
+        class _FakeMB:
+            def get(self, path, params=None):  # pragma: no cover
+                raise AssertionError("MB lookup should not run")
+
+        cap = self._run(SimpleNamespace(listenbrainz=lb, musicbrainz=_FakeMB()))
+        self.assertEqual(cap["artists"][0]["name"], "Artist A")
+        self.assertEqual(cap["artists"][0]["release_group_mbids"],
+                         ["rg1", "rg2"])
+
+    def test_joint_credit_skips_lookup_for_existing_artist(self):
+        # The add path dedups on mbid, so an existing artist keeps its stored
+        # name — the MB lookup would be a wasted rate-limited call.
+        lb = _FakeFreshLB([_rel("A & B", "rg1", "a", mbids=["a", "b"])])
+
+        class _FakeMB:
+            def get(self, path, params=None):  # pragma: no cover
+                raise AssertionError("MB lookup should not run")
+
+        class _MatchDb(_FakeAlbumsDb):
+            def find_artist_by_any_cross_ref(self, **kw):
+                return {"id": 7}
+
+        cap = self._run(
+            SimpleNamespace(listenbrainz=lb, musicbrainz=_FakeMB()),
+            db=_MatchDb([]),
+        )
+        self.assertEqual(cap["artists"][0]["name"], "A & B")
+
+    def test_joint_credit_without_mb_source_keeps_credit_name(self):
+        lb = _FakeFreshLB([_rel("A & B", "rg1", "a", mbids=["a", "b"])])
+        cap = self._run(SimpleNamespace(listenbrainz=lb))
+        self.assertEqual(cap["artists"][0]["name"], "A & B")
+        self.assertNotIn("joint_credit", cap["artists"][0])
 
     def test_no_hook_resync_when_resync_existing_already_on(self):
         # resync_existing=True already refreshed the discography before the

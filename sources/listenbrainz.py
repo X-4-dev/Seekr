@@ -212,13 +212,17 @@ class ListenBrainzClient(BaseClient):
         whose ``payload.releases`` lists releases across all of ListenBrainz for
         a ``days``-wide window. Each usable release is mapped to one dict::
 
-            {"name": artist_credit_name, "mbid": artist_mbids[0] | None,
+            {"name": artist_credit_name, "mbid": first usable mbid | None,
+             "artist_mbids": [every usable credited mbid],
              "release_group_mbid": str, "release_name": str,
              "release_date": str, "tags": list[str]}
 
         keyed the way ``_import_artist_list`` and the fresh-releases importer
         expect (``name``/``mbid`` for the artist, ``release_group_mbid`` for the
-        album to want). Releases without both an artist name and a
+        album to want). ``name`` is the release's *credit* string — for a
+        multi-artist release ("A & B") it names the whole credit, not the
+        anchor artist; ``artist_mbids`` (all credited mbids) lets the importer
+        detect that case. Releases without both an artist name and a
         release-group mbid are dropped (nothing to add or want). ``sort`` picks
         the ordering (see ``FRESH_SORTS``; unknown → chronological); ``past`` /
         ``future`` include already-out / upcoming releases. Returns ``[]`` on
@@ -254,13 +258,15 @@ class ListenBrainzClient(BaseClient):
             if not name or not rg:
                 continue
             mbids = r.get("artist_mbids")
-            mbid = None
-            if isinstance(mbids, list) and mbids:
-                mbid = (mbids[0] or "").strip() or None
+            clean_mbids = [
+                s for m in (mbids if isinstance(mbids, list) else [])
+                if isinstance(m, str) and (s := m.strip())
+            ]
             tags = r.get("release_tags")
             out.append({
                 "name": name,
-                "mbid": mbid,
+                "mbid": clean_mbids[0] if clean_mbids else None,
+                "artist_mbids": clean_mbids,
                 "release_group_mbid": rg,
                 "release_name": (r.get("release_name") or "").strip(),
                 "release_date": (r.get("release_date") or "").strip(),

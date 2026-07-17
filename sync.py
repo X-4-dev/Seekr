@@ -1530,13 +1530,50 @@ def import_listenbrainz_fresh(
         if not name or not rg:
             continue
         mbid = (r.get("mbid") or "").strip() or None
+        # A multi-artist release carries the *joint* credit string ("A & B")
+        # as its name while anchoring on the first credited mbid; flag it so
+        # the artist row isn't created under the joint credit (see below).
+        joint = len(r.get("artist_mbids") or ()) > 1
         key = (mbid or "").lower() or f"name:{name.casefold()}"
         entry = by_key.setdefault(
-            key, {"name": name, "mbid": mbid, "release_group_mbids": []},
+            key, {"name": name, "mbid": mbid, "release_group_mbids": [],
+                  "joint_credit": joint},
         )
+        if not joint and entry["joint_credit"]:
+            # A solo-credited release elsewhere in the feed names this artist
+            # canonically; prefer it over a joint credit seen first.
+            entry["name"] = name
+            entry["joint_credit"] = False
         if rg not in entry["release_group_mbids"]:
             entry["release_group_mbids"].append(rg)
     artist_dicts = list(by_key.values())
+
+    # Entries only ever seen under a joint credit would create a NEW artist
+    # row named "A & B" while holding A's mbid and discography. Resolve the
+    # anchor artist's canonical name with one MB lookup — best-effort (the
+    # credit name stands on any failure), and skipped when the artist already
+    # exists (dedup is by mbid, so the stored name wins anyway).
+    mb = getattr(sources, "musicbrainz", None)
+    for entry in artist_dicts:
+        if not entry.pop("joint_credit", False):
+            continue
+        if mb is None or not entry["mbid"]:
+            continue
+        try:
+            if db.find_artist_by_any_cross_ref(mb_id=entry["mbid"]):
+                continue
+        except Exception:
+            pass  # conflicting/absent lookup — fall through to the MB name
+        try:
+            data = mb.get(f"/artist/{entry['mbid']}")
+            canonical = (data.get("name") or "").strip() \
+                if isinstance(data, dict) else ""
+        except Exception:
+            log.exception(
+                "MB canonical-name lookup failed for %s", entry["mbid"])
+            canonical = ""
+        if canonical:
+            entry["name"] = canonical
 
     tally_lock = threading.Lock()
     fresh_tally = {
