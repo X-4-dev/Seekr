@@ -1456,7 +1456,8 @@ def _want_release_groups(
         if cur is None or _rank(al) > _rank(cur):
             by_rg[rg] = al
 
-    marked = matched = 0
+    matched = 0
+    to_flip: list[int] = []
     for rg in wanted:
         al = by_rg.get(rg)
         if not al:
@@ -1465,9 +1466,12 @@ def _want_release_groups(
         if al.get("owned"):
             continue
         if not al.get("wanted") and al.get("monitored"):
-            db.set_album_wanted(al["id"], True)
-            marked += 1
-    return {"albums_marked": marked, "releases_matched": matched,
+            to_flip.append(al["id"])
+    if to_flip:
+        # One transaction for the batch — a wide fresh import flips many
+        # albums and per-row transactions cost a WAL fsync each.
+        db.set_albums_wanted_bulk(to_flip, True)
+    return {"albums_marked": len(to_flip), "releases_matched": matched,
             "releases_unmatched": len(wanted) - matched}
 
 

@@ -765,6 +765,10 @@ class _FakeAlbumsDb:
             if a["id"] == album_id:
                 a["wanted"] = 1 if wanted else 0
 
+    def set_albums_wanted_bulk(self, album_ids, wanted):
+        for aid in album_ids:
+            self.set_album_wanted(aid, wanted)
+
     def set_monitor_mode(self, artist_id, monitor_mode):
         self.monitor_calls.append((artist_id, monitor_mode))
 

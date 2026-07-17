@@ -1332,6 +1332,24 @@ class Database:
                 (1 if wanted else 0, _now(), album_id),
             )
 
+    def set_albums_wanted_bulk(self, album_ids: list[int], wanted: bool) -> None:
+        """set_album_wanted for many albums in one write transaction.
+
+        The release-centric importers flip batches of albums; doing that one
+        album per transaction costs a WAL fsync each (~3 ms), which adds up
+        on a wide fresh-releases import (see set_album_genres_bulk for the
+        same reasoning). Ids that don't exist are silently ignored by the
+        UPDATE — the batch is never aborted."""
+        if not album_ids:
+            return
+        now = _now()
+        flag = 1 if wanted else 0
+        with self._tx() as conn:
+            conn.executemany(
+                "UPDATE albums SET wanted = ?, updated_at = ? WHERE id = ?",
+                [(flag, now, aid) for aid in album_ids],
+            )
+
     def reorder_wanted_artists(self, ordered_artist_ids: list[int]) -> None:
         """Set the manual Wanted-queue order from a full, top-to-bottom list of
         artist ids. Each artist gets ``priority`` = its 1-based position, so the

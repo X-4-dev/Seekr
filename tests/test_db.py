@@ -740,6 +740,15 @@ class WantedAndHydrationTest(_DBFixture):
         all_wanted = self.db.get_all_wanted_missing()
         self.assertEqual([a["title"] for a in all_wanted], ["Wanted One"])
 
+    def test_set_albums_wanted_bulk(self):
+        rows = self.db.get_albums_for_artist(self.aid)
+        ids = [r["id"] for r in rows]
+        # One transaction for the batch; a missing id must not abort it.
+        self.db.set_albums_wanted_bulk(ids + [999999], True)
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.assertTrue(all(r["wanted"] for r in rows))
+        self.db.set_albums_wanted_bulk([], True)  # empty batch is a no-op
+
     def test_set_wanted_for_artist_marks_all_missing(self):
         self.db.set_wanted_for_artist(self.aid, True)
         all_wanted = self.db.get_all_wanted_missing()
