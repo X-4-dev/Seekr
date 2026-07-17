@@ -1096,8 +1096,8 @@ class LastfmImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        # Job state is module-global (web.py); reset between tests.
-        web._lastfm_import_state = {
+        # Job state lives on the panel (web.py); reset between tests.
+        web._lastfm_panel.state = {
             "tag": None, "summary": None, "error": None,
         }
 
@@ -1469,8 +1469,8 @@ class SpotifyImportRouteTest(_RouteFixture):
 
     def setUp(self):
         super().setUp()
-        # Job state is module-global (web.py); reset between tests.
-        web._spotify_import_state = {
+        # Job state lives on the panel (web.py); reset between tests.
+        web._spotify_panel.state = {
             "playlist": None, "summary": None, "error": None,
         }
 

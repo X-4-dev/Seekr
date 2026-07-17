@@ -186,22 +186,10 @@ def _clamp_popular_top_n(value: int) -> Optional[int]:
     the unposted-field default 0) means 'use the setting default' (None)."""
     return value if 1 <= value <= 100 else None
 
-# Last.fm tag-import job state. Module-level (like _DUMMY_HASH) rather
-# than app.state: only the routes below touch it, so keeping it here avoids
-# a wiring dependency on main.py — the status route can never 500 because a
-# main.py from a different version didn't populate app.state. The lock marks
-# "running"; the dict holds the latest run's outcome and is replaced
-# wholesale (never mutated) so readers always see a consistent snapshot.
-_lastfm_import_lock = threading.Lock()
-_lastfm_import_state: dict = {"tag": None, "summary": None, "error": None}
-
-# Separate lock/state for the similar-artists importer so a tag import and a
-# similar import can run back-to-back without clobbering each other's status
-# panel (same single-running-job-per-kind contract as the tag importer above).
-_lastfm_similar_import_lock = threading.Lock()
-_lastfm_similar_import_state: dict = {
-    "seed_artist": None, "summary": None, "error": None,
-}
+# Importer job state is module-level (like _DUMMY_HASH) rather than
+# app.state: only the routes below touch it, so keeping it here avoids a
+# wiring dependency on main.py — a status route can never 500 because a
+# main.py from a different version didn't populate app.state.
 
 class _ImportPanel:
     """Lock + last-run state + render bundle for one background importer.
@@ -306,24 +294,27 @@ class _ImportPanel:
         return self._render(request, running=True, **self._extra(run_state))
 
 
-# Seed-from-library importer (ListenBrainz similarity over the artists you
-# already own), the ListenBrainz sitewide chart importer, and the
-# fresh-releases importer — one panel each, so any pair can run
-# independently without clobbering the other's status panel.
+# One panel per importer — each with its own lock, so any pair can run
+# independently without clobbering the other's status panel (the same
+# single-running-job-per-kind contract the hand-rolled quartets enforced).
+_lastfm_panel = _ImportPanel("_lastfm_status.html",
+                             extra_ctx={"tag": "tag"})
+_lastfm_similar_panel = _ImportPanel("_lastfm_similar_status.html",
+                                     extra_ctx={"seed_artist": "seed_artist"})
 _lb_library_panel = _ImportPanel("_listenbrainz_library_status.html")
 _lb_chart_panel = _ImportPanel("_listenbrainz_chart_status.html",
                                extra_ctx={"chart_range": "range"})
 _lb_fresh_panel = _ImportPanel("_listenbrainz_fresh_status.html",
                                extra_ctx={"fresh_days": "days"})
+_spotify_panel = _ImportPanel("_spotify_status.html",
+                              extra_ctx={"playlist": "playlist"})
 # The Lock objects under their historical names — tests hold these.
+_lastfm_import_lock = _lastfm_panel.lock
+_lastfm_similar_import_lock = _lastfm_similar_panel.lock
 _lb_library_import_lock = _lb_library_panel.lock
 _lb_chart_import_lock = _lb_chart_panel.lock
 _lb_fresh_import_lock = _lb_fresh_panel.lock
-
-# Spotify playlist importer — same single-running-job-per-kind contract as
-# the two Last.fm importers above, under its own lock/state.
-_spotify_import_lock = threading.Lock()
-_spotify_import_state: dict = {"playlist": None, "summary": None, "error": None}
+_spotify_import_lock = _spotify_panel.lock
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -991,22 +982,6 @@ def lastfm_page(request: Request):
     )
 
 
-def _lastfm_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    tag: Optional[str] = None,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the import-status panel — the swap target shared by the form
-    POST, the page-load probe, and the 2s poll while a run is active."""
-    return templates.TemplateResponse(
-        request, "_lastfm_status.html",
-        _ctx(request, running=running, tag=tag, summary=summary, error=error),
-    )
-
-
 @router.post("/ui/lastfm", include_in_schema=False)
 def lastfm_import(
     request: Request,
@@ -1024,23 +999,16 @@ def lastfm_import(
 
     The import itself (add + initial sync per artist) runs for minutes on
     larger counts — far past browser/proxy timeouts — so it runs as a
-    background task guarded by lastfm_import_lock, with the outcome parked
-    in app.state.lastfm_import for the status partial. Mirrors the full-sync
+    background task guarded by the panel lock, with the outcome parked in
+    the panel state for the status partial. Mirrors the full-sync
     start/poll pattern.
     """
-    global _lastfm_import_state
-
     # Posted from a plain form, so the token rides in a hidden field. A bad
     # token renders the status panel with an error rather than silently
     # doing nothing (the form target is the result panel, not a redirect).
     if not _csrf_value_ok(request, csrf):
-        # Report the real lock state so a rejected submit during a running
-        # import shows the error *and* keeps the running panel polling,
-        # instead of silently dropping the run from view.
-        return _lastfm_status_response(
-            request, running=_lastfm_import_lock.locked(),
-            tag=_lastfm_import_state.get("tag"),
-            error="Session expired — reload and try again.",
+        return _lastfm_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     tag = tag.strip()
@@ -1058,68 +1026,26 @@ def lastfm_import(
     # Unchecked checkboxes aren't posted at all; a checked one sends "on".
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     if not tag:
-        return _lastfm_status_response(
-            request, running=_lastfm_import_lock.locked(),
-            tag=_lastfm_import_state.get("tag"),
-            error="Enter a tag to import.",
-        )
+        return _lastfm_panel.error_response(request, "Enter a tag to import.")
 
-    if not _lastfm_import_lock.acquire(blocking=False):
-        # An import is already running; show its status and keep polling.
-        return _lastfm_status_response(
-            request, running=True, tag=_lastfm_import_state.get("tag"),
-        )
-
-    _lastfm_import_state = {"tag": tag, "summary": None, "error": None}
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _lastfm_import_state
-        try:
-            summary = import_lastfm_tag(
-                sources, db, tag, count,
-                monitor_mode=monitor_mode,
-                offset=skip,
-                want_scope=want_scope, popular_top_n=popular_top_n,
-                resync_existing=resync,
-            )
-            _lastfm_import_state = {
-                "tag": tag, "summary": summary, "error": None,
-            }
-        except Exception:
-            log.exception("Last.fm tag import failed for %r", tag)
-            _lastfm_import_state = {
-                "tag": tag, "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _lastfm_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _lastfm_status_response(request, running=True, tag=tag)
+    return _lastfm_panel.start(
+        background_tasks, request, {"tag": tag},
+        job=lambda: import_lastfm_tag(
+            sources, db, tag, count,
+            monitor_mode=monitor_mode,
+            offset=skip,
+            want_scope=want_scope, popular_top_n=popular_top_n,
+            resync_existing=resync,
+        ),
+        fail_log=f"Last.fm tag import failed for {tag!r}",
+    )
 
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
 def partial_lastfm_status(request: Request, poll: int = 0):
-    # Lock first, then state (see partial_lb_library_status).
-    running = _lastfm_import_lock.locked()
-    state = _lastfm_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say. 204 makes htmx skip the
-        # swap, so the aria-live region isn't re-announced (and the pulse
-        # animation isn't restarted) every 2s for the length of the run —
-        # the panel only changes at start and finish.
-        return Response(status_code=204)
-    return _lastfm_status_response(
-        request,
-        running=running,
-        tag=state.get("tag"),
-        # While running, the state holds no outcome yet; gate anyway so a
-        # stale read can't flash the previous run's result mid-import.
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
+    return _lastfm_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------
@@ -1141,23 +1067,6 @@ def lastfm_similar_page(request: Request):
     )
 
 
-def _lastfm_similar_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    seed_artist: Optional[str] = None,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the similar-import status panel — the swap target shared by the
-    form POST, the page-load probe, and the 2s poll while a run is active."""
-    return templates.TemplateResponse(
-        request, "_lastfm_similar_status.html",
-        _ctx(request, running=running, seed_artist=seed_artist,
-             summary=summary, error=error),
-    )
-
-
 @router.post("/ui/lastfm-similar", include_in_schema=False)
 def lastfm_similar_import(
     request: Request,
@@ -1174,13 +1083,9 @@ def lastfm_similar_import(
 ):
     """Start a similar-artists import in the background and return the polling
     panel. Mirrors lastfm_import, seeded by an artist name."""
-    global _lastfm_similar_import_state
-
     if not _csrf_value_ok(request, csrf):
-        return _lastfm_similar_status_response(
-            request, running=_lastfm_similar_import_lock.locked(),
-            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
-            error="Session expired — reload and try again.",
+        return _lastfm_similar_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     artist = artist.strip()
@@ -1201,69 +1106,29 @@ def lastfm_similar_import(
         "on", "true", "1", "yes",
     )
     if not artist:
-        return _lastfm_similar_status_response(
-            request, running=_lastfm_similar_import_lock.locked(),
-            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
-            error="Enter an artist to import.",
+        return _lastfm_similar_panel.error_response(
+            request, "Enter an artist to import.",
         )
 
-    if not _lastfm_similar_import_lock.acquire(blocking=False):
-        # An import is already running; show its status and keep polling.
-        return _lastfm_similar_status_response(
-            request, running=True,
-            seed_artist=_lastfm_similar_import_state.get("seed_artist"),
-        )
-
-    _lastfm_similar_import_state = {
-        "seed_artist": artist, "summary": None, "error": None,
-    }
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _lastfm_similar_import_state
-        try:
-            summary = import_lastfm_similar(
-                sources, db, artist, count,
-                monitor_mode=monitor_mode,
-                offset=skip,
-                want_scope=want_scope, popular_top_n=popular_top_n,
-                resync_existing=resync,
-                include_listenbrainz=include_lb,
-            )
-            _lastfm_similar_import_state = {
-                "seed_artist": artist, "summary": summary, "error": None,
-            }
-        except Exception:
-            log.exception("Last.fm similar import failed for %r", artist)
-            _lastfm_similar_import_state = {
-                "seed_artist": artist, "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _lastfm_similar_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _lastfm_similar_status_response(
-        request, running=True, seed_artist=artist,
+    return _lastfm_similar_panel.start(
+        background_tasks, request, {"seed_artist": artist},
+        job=lambda: import_lastfm_similar(
+            sources, db, artist, count,
+            monitor_mode=monitor_mode,
+            offset=skip,
+            want_scope=want_scope, popular_top_n=popular_top_n,
+            resync_existing=resync,
+            include_listenbrainz=include_lb,
+        ),
+        fail_log=f"Last.fm similar import failed for {artist!r}",
     )
 
 
 @router.get("/ui/partials/lastfm-similar-status", include_in_schema=False)
 def partial_lastfm_similar_status(request: Request, poll: int = 0):
-    # Lock first, then state (see partial_lb_library_status).
-    running = _lastfm_similar_import_lock.locked()
-    state = _lastfm_similar_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
-        return Response(status_code=204)
-    return _lastfm_similar_status_response(
-        request,
-        running=running,
-        seed_artist=state.get("seed_artist"),
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
+    return _lastfm_similar_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------
@@ -1493,24 +1358,6 @@ def spotify_page(request: Request):
     )
 
 
-def _spotify_status_response(
-    request: Request,
-    *,
-    running: bool = False,
-    playlist: Optional[str] = None,
-    summary: Optional[dict] = None,
-    error: Optional[str] = None,
-) -> Response:
-    """Render the playlist-import status panel — the swap target shared by
-    the form POST, the page-load probe, and the 2s poll while a run is
-    active."""
-    return templates.TemplateResponse(
-        request, "_spotify_status.html",
-        _ctx(request, running=running, playlist=playlist,
-             summary=summary, error=error),
-    )
-
-
 @router.post("/ui/spotify", include_in_schema=False)
 def spotify_import(
     request: Request,
@@ -1527,13 +1374,9 @@ def spotify_import(
 
     Mirrors lastfm_import. The playlist reference is validated up front so a
     junk URL never launches the capture browser."""
-    global _spotify_import_state
-
     if not _csrf_value_ok(request, csrf):
-        return _spotify_status_response(
-            request, running=_spotify_import_lock.locked(),
-            playlist=_spotify_import_state.get("playlist"),
-            error="Session expired — reload and try again.",
+        return _spotify_panel.error_response(
+            request, "Session expired — reload and try again.",
         )
 
     if mode not in ("artists", "tracks"):
@@ -1554,68 +1397,33 @@ def spotify_import(
 
     pid = spotify_scrape.parse_playlist_id(playlist)
     if pid is None:
-        return _spotify_status_response(
-            request, running=_spotify_import_lock.locked(),
-            playlist=_spotify_import_state.get("playlist"),
-            error="That doesn't look like a Spotify playlist URL or id.",
+        return _spotify_panel.error_response(
+            request,
+            "That doesn't look like a Spotify playlist URL or id.",
         )
 
-    if not _spotify_import_lock.acquire(blocking=False):
-        # An import is already running; show its status and keep polling.
-        return _spotify_status_response(
-            request, running=True,
-            playlist=_spotify_import_state.get("playlist"),
-        )
-
-    _spotify_import_state = {"playlist": pid, "summary": None, "error": None}
     sources = request.app.state.sources
     db = request.app.state.db
-
-    def _run() -> None:
-        global _spotify_import_state
-        try:
-            summary = import_spotify_playlist(
-                sources, db, pid,
-                mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
-                monitor_mode=monitor_mode, resync_existing=resync,
-            )
-            _spotify_import_state = {
-                "playlist": pid, "summary": summary, "error": None,
-            }
-        except spotify_scrape.SpotifyScrapeError as exc:
-            log.warning("Spotify playlist import failed for %r: %s", pid, exc)
-            _spotify_import_state = {
-                "playlist": pid, "summary": None,
-                "error": f"Couldn't read the playlist — {exc}",
-            }
-        except Exception:
-            log.exception("Spotify playlist import failed for %r", pid)
-            _spotify_import_state = {
-                "playlist": pid, "summary": None,
-                "error": "Import failed — check the server logs.",
-            }
-        finally:
-            _spotify_import_lock.release()
-
-    background_tasks.add_task(_run)
-    return _spotify_status_response(request, running=True, playlist=pid)
+    return _spotify_panel.start(
+        background_tasks, request, {"playlist": pid},
+        job=lambda: import_spotify_playlist(
+            sources, db, pid,
+            mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
+            monitor_mode=monitor_mode, resync_existing=resync,
+        ),
+        fail_log=f"Spotify playlist import failed for {pid!r}",
+        # SpotifyScrapeError is an expected outcome (bad/private playlist,
+        # capture failure): user-facing message + WARNING, not a traceback.
+        friendly_error=lambda exc: (
+            f"Couldn't read the playlist — {exc}"
+            if isinstance(exc, spotify_scrape.SpotifyScrapeError) else None
+        ),
+    )
 
 
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
 def partial_spotify_status(request: Request, poll: int = 0):
-    # Lock first, then state (see partial_lb_library_status).
-    running = _spotify_import_lock.locked()
-    state = _spotify_import_state
-    if poll and running:
-        # Mid-run 2s poll with nothing new to say; 204 makes htmx skip the swap.
-        return Response(status_code=204)
-    return _spotify_status_response(
-        request,
-        running=running,
-        playlist=state.get("playlist"),
-        summary=None if running else state.get("summary"),
-        error=None if running else state.get("error"),
-    )
+    return _spotify_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------
