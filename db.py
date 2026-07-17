@@ -2290,6 +2290,24 @@ class Database:
                     return v
             return survivor.get(field)
 
+        # The survivor MUST keep the cluster's on-disk path or the merged
+        # (owned) row would point at nothing — orphaning the library link and
+        # every download/audition of it. choose_survivor prefers an owned row
+        # but ignores whether it carries a path, so an owned-but-pathless
+        # survivor (owned via the web UI / API) can outrank an owned victim
+        # that was scan-owned WITH a path. owned_conflict guarantees at most one
+        # distinct owned path in the cluster, so carry that single path onto the
+        # survivor: its own when set, else the victim that holds it (whose file
+        # manifest is moved too so remote-collection listings survive).
+        merged_path = survivor.get("path")
+        path_victim = None
+        if not merged_path:
+            for v in victims:
+                if v.get("path"):
+                    merged_path = v["path"]
+                    path_victim = v
+                    break
+
         conn.execute(
             """
             UPDATE albums SET
@@ -2302,6 +2320,7 @@ class Database:
                 monitored           = ?,
                 wanted              = ?,
                 monitor_override    = ?,
+                path                = ?,
                 discogs_master_id   = ?,
                 mb_release_group_id = ?,
                 deezer_album_id     = ?,
@@ -2319,6 +2338,7 @@ class Database:
                 1 if any(a.get("monitored") for a in members) else 0,
                 1 if any(a.get("wanted") for a in members) else 0,
                 1 if any(a.get("monitor_override") for a in members) else 0,
+                merged_path,
                 first("discogs_master_id"),
                 first("mb_release_group_id"),
                 first("deezer_album_id"),
@@ -2329,6 +2349,20 @@ class Database:
 
         victim_ids = [v["id"] for v in victims]
         placeholders = ",".join("?" * len(victim_ids))
+
+        # When the survivor adopts a victim's on-disk path, move that victim's
+        # file manifest too (its rows otherwise cascade away on delete, leaving
+        # a remote-collection listing empty until the next full scan). PK
+        # (album_id, relpath) — OR IGNORE keeps any rows the survivor already
+        # had. Only the path-owning victim can carry a manifest worth adopting.
+        if path_victim is not None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO album_files (album_id, relpath, size, mtime)
+                SELECT ?, relpath, size, mtime FROM album_files WHERE album_id = ?
+                """,
+                (survivor["id"], path_victim["id"]),
+            )
 
         # Union the victims' genres onto the survivor before they cascade away.
         conn.execute(

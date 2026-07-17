@@ -260,6 +260,36 @@ class DedupeArtistTest(_DBFixture):
         self.assertEqual(albums[0]["id"], dz_id)
         self.assertEqual(albums[0]["path"], "/music/sta")
 
+    def test_owned_pathless_survivor_adopts_owned_victims_path(self):
+        # An owned-but-pathless survivor (owned via the web UI) outranks an
+        # owned victim that has a scan-reported path. The merged row must keep
+        # that path or its on-disk files are orphaned — owned with nowhere to
+        # download from.
+        self._setup_pair()
+        mb_id = self._id_by_title("Splitting The Atom")       # priority 1 -> survivor
+        dz_id = self._id_by_title("Splitting The Atom EP")    # priority 2 -> victim
+        with self.db._tx() as conn:
+            # Survivor owned but path NULL; victim owned WITH a path + manifest.
+            conn.execute("UPDATE albums SET owned = 1 WHERE id = ?", (mb_id,))
+            conn.execute(
+                "UPDATE albums SET owned = 1, path = ? WHERE id = ?",
+                ("Massive Attack/Splitting The Atom", dz_id),
+            )
+        self.db.set_album_files_bulk([(dz_id, [("01 track.flac", 100, 1.0)])])
+        self.db.dedupe_artist(self.aid)
+        albums = self._albums()
+        self.assertEqual(len(albums), 1)
+        survivor = albums[0]
+        self.assertEqual(survivor["id"], mb_id)               # priority won
+        self.assertEqual(survivor["path"],
+                         "Massive Attack/Splitting The Atom")  # path carried
+        # The victim's file manifest moved onto the survivor (remote listings
+        # keep working without a rescan).
+        self.assertEqual(
+            [f["relpath"] for f in self.db.get_album_files(survivor["id"])],
+            ["01 track.flac"],
+        )
+
     def test_both_owned_distinct_paths_skipped(self):
         self._setup_pair()
         for title, path in [("Splitting The Atom", "/m/a"),
