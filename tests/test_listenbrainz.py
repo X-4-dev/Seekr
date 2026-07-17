@@ -1233,6 +1233,11 @@ class _FakeLibraryDb:
     def get_artists(self, *, cross_ref=False, with_genres=True, **kw):
         return [dict(a) for a in self._artists]
 
+    def get_setting(self, key):
+        # No DB overrides: the parallel seed gather sizes its worker pool
+        # via default_parallel_artists(db) -> settings.resolve(db, ...).
+        return None
+
 
 class _FakeLibrarySimilarLB:
     """Similar-artists source keyed per seed mbid (unlike _FakeSimilarLB,
@@ -1279,7 +1284,8 @@ class ImportFromLibraryTest(unittest.TestCase):
             "a": [_a("Nirvana", "nv")], "c": [_a("Muse", "mu")],
         })
         cap = self._run(db, lb, per_seed=5)
-        self.assertEqual([c["mbid"] for c in lb.calls], ["a", "c"])
+        # Gathering may run in parallel, so compare the call set, not order.
+        self.assertEqual(sorted(c["mbid"] for c in lb.calls), ["a", "c"])
         self.assertEqual(sorted(a["name"] for a in cap["artists"]),
                          ["Muse", "Nirvana"])
 
@@ -1294,6 +1300,21 @@ class ImportFromLibraryTest(unittest.TestCase):
         })
         cap = self._run(db, lb, per_seed=10)
         self.assertEqual([a["name"] for a in cap["artists"]], ["Nirvana"])
+
+    def test_candidate_order_follows_seed_order(self):
+        # Gathering may run in parallel, but candidates must come out in
+        # seed order (dedup depends on a stable first-seen winner).
+        db = _FakeLibraryDb([
+            _lib_row("A", "a", 1), _lib_row("B", "b", 2),
+            _lib_row("C", "c", 3),
+        ])
+        lb = _FakeLibrarySimilarLB({
+            "a": [_a("N1", "n1")], "b": [_a("N2", "n2")],
+            "c": [_a("N1", "n1"), _a("N3", "n3")],  # dup of A's neighbour
+        })
+        cap = self._run(db, lb, per_seed=5)
+        self.assertEqual([a["name"] for a in cap["artists"]],
+                         ["N1", "N2", "N3"])
 
     def test_drops_mbid_neighbour_matching_owned_name_only_row(self):
         # Ride is owned without an mb_id; the same artist arriving from LB
@@ -1324,8 +1345,8 @@ class ImportFromLibraryTest(unittest.TestCase):
             "a": [_a("N1", "n1")], "b": [_a("N2", "n2")], "c": [_a("N3", "n3")],
         })
         cap = self._run(db, lb, per_seed=5, max_seeds=2)
-        # Name-sorted seeds, first two only.
-        self.assertEqual([c["mbid"] for c in lb.calls], ["a", "b"])
+        # Name-sorted seeds, first two only (call order may be parallel).
+        self.assertEqual(sorted(c["mbid"] for c in lb.calls), ["a", "b"])
         self.assertEqual(cap["result"]["seeds_considered"], 2)
 
     def test_passes_scope_kwargs_to_import_artist_list(self):

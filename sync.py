@@ -1778,22 +1778,39 @@ def import_listenbrainz_similar_from_library(
     for a in library:
         owned |= _artist_keys(a.get("name") or "", a.get("mb_id"))
 
+    # Gather each seed's neighbours in parallel — one blocking Labs call per
+    # seed is the dominant cost on a large library, and the lane-pooled
+    # client already serializes per-IP pacing. ex.map returns results in
+    # seed order, so the dedup below stays deterministic regardless of
+    # completion order.
     candidates: list[dict] = []
     seen: set[str] = set()
     seeds_used = 0
-    for seed in seeds:
-        neighbours = _listenbrainz_similar(sources, seed["mb_id"], per_seed, 0)
-        if neighbours:
-            seeds_used += 1
-        for a in neighbours:
-            name = (a.get("name") or "").strip()
-            if not name:
-                continue
-            keys = _artist_keys(name, a.get("mbid"))
-            if keys & seen or keys & owned:
-                continue
-            seen |= keys
-            candidates.append(a)
+    if seeds:
+        workers = _clamp_workers(
+            min(len(seeds), default_parallel_artists(db))
+        )
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="lb-seed",
+        ) as ex:
+            neighbour_lists = list(ex.map(
+                lambda s: _listenbrainz_similar(
+                    sources, s["mb_id"], per_seed, 0,
+                ),
+                seeds,
+            ))
+        for neighbours in neighbour_lists:
+            if neighbours:
+                seeds_used += 1
+            for a in neighbours:
+                name = (a.get("name") or "").strip()
+                if not name:
+                    continue
+                keys = _artist_keys(name, a.get("mbid"))
+                if keys & seen or keys & owned:
+                    continue
+                seen |= keys
+                candidates.append(a)
 
     summary = _import_artist_list(
         sources, db, candidates,
