@@ -53,6 +53,7 @@ from webauth import (
     valid_name,
     valid_username,
 )
+from sources.listenbrainz import FRESH_SORTS, MAX_FRESH_DAYS, SITEWIDE_RANGES
 from sync import (
     SourceRegistry,
     add_and_sync_artist,
@@ -280,15 +281,11 @@ _SESSION_SECRET = _load_or_create_session_secret()
 
 MonitorMode = Literal["all", "selected", "none"]
 WantScope = Literal["all", "popular", "none"]
-# ListenBrainz sitewide-stats time windows (see sources.listenbrainz).
-ListenBrainzRange = Literal[
-    "this_week", "this_month", "this_year",
-    "week", "month", "quarter", "year", "half_yearly", "all_time",
-]
-# ListenBrainz fresh-releases orderings (see sources.listenbrainz).
-ListenBrainzFreshSort = Literal[
-    "release_date", "artist_credit_name", "release_name", "confidence",
-]
+# ListenBrainz sitewide-stats time windows and fresh-releases orderings —
+# derived from the source module's tuples so the API's accepted values can't
+# drift from what the client accepts (a test pins the equality).
+ListenBrainzRange = Literal[*SITEWIDE_RANGES]
+ListenBrainzFreshSort = Literal[*FRESH_SORTS]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
 
 
@@ -430,7 +427,7 @@ class ListenBrainzFreshImportRequest(BaseModel):
     discography of each artist. `resync_existing` refreshes discographies of
     artists already in the library.
     """
-    days: int = Field(7, ge=1, le=90)
+    days: int = Field(7, ge=1, le=MAX_FRESH_DAYS)
     sort: ListenBrainzFreshSort = "release_date"
     past: bool = True
     future: bool = False

@@ -84,7 +84,7 @@
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <label class="field field-narrow" title="How many days back to look for releases">
     <span>Days</span>
-    <input type="number" name="days" value="7" min="1" max="90">
+    <input type="number" name="days" value="7" min="1" max="{{ lb_fresh_max }}">
   </label>
   <label class="field" title="How the fresh-releases feed is ordered">
     <span>Sort</span>

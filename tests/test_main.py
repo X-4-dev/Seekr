@@ -303,6 +303,24 @@ class AddArtistWantScopeTest(_MainFixture):
                 self._body(want="popular", popular_top_n=bad)
 
 
+class ListenBrainzConstantSyncTest(unittest.TestCase):
+    def test_literals_derive_from_source_tuples(self):
+        # The API's accepted values must be THE tuples the source client
+        # accepts — a hand-copied Literal drifts when LB adds a range.
+        from typing import get_args
+
+        from sources.listenbrainz import (
+            FRESH_SORTS, MAX_FRESH_DAYS, SITEWIDE_RANGES,
+        )
+        self.assertEqual(set(get_args(main.ListenBrainzRange)),
+                         set(SITEWIDE_RANGES))
+        self.assertEqual(set(get_args(main.ListenBrainzFreshSort)),
+                         set(FRESH_SORTS))
+        field = main.ListenBrainzFreshImportRequest.model_fields["days"]
+        les = [m.le for m in field.metadata if hasattr(m, "le")]
+        self.assertEqual(les, [MAX_FRESH_DAYS])
+
+
 class LastfmImportEndpointsTest(_MainFixture):
     """The JSON import endpoints forward want_scope/popular_top_n."""
 

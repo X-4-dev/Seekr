@@ -63,6 +63,7 @@ from sources.listenbrainz import (
     DEFAULT_FRESH_SORT,
     DEFAULT_SITEWIDE_RANGE,
     FRESH_SORTS,
+    MAX_FRESH_DAYS,
     SITEWIDE_RANGES,
 )
 from sync import (
@@ -1214,7 +1215,8 @@ def listenbrainz_page(request: Request):
         _ctx(request, nav_active="listenbrainz", monitor_modes=_MONITOR_MODES,
              popular_default=_popular_default(request.app.state.db),
              lb_ranges=SITEWIDE_RANGES, lb_range_default=DEFAULT_SITEWIDE_RANGE,
-             lb_sorts=FRESH_SORTS, lb_sort_default=DEFAULT_FRESH_SORT),
+             lb_sorts=FRESH_SORTS, lb_sort_default=DEFAULT_FRESH_SORT,
+             lb_fresh_max=MAX_FRESH_DAYS),
     )
 
 
@@ -1311,7 +1313,7 @@ def listenbrainz_fresh_import(
     if want_scope not in _WANT_SCOPES:
         want_scope = "none"
     popular_top_n = _clamp_popular_top_n(popular_top_n)
-    days = max(1, min(days, 90))
+    days = max(1, min(days, MAX_FRESH_DAYS))
     future_flag = future.strip().lower() in ("on", "true", "1", "yes")
     resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
     genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
