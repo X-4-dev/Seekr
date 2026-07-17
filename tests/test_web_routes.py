@@ -148,6 +148,26 @@ class MiddlewareTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIn("/login", r.headers["location"])
 
+    def test_non_ascii_api_key_denied_not_500(self):
+        # Header values can carry latin-1 bytes; the key comparison must deny
+        # them, not crash the middleware with a TypeError.
+        r = self.client.get(
+            "/artists",
+            headers={b"X-API-Key": "caf\xe9".encode("latin-1")},
+        )
+        self.assertEqual(r.status_code, 403)
+
+
+class CsrfValueTest(unittest.TestCase):
+    def test_non_ascii_token_fails_not_raises(self):
+        # The token is caller-supplied (form field / X-CSRF-Token header);
+        # compare_digest on str raises TypeError for non-ASCII, which would
+        # turn every CSRF rejection of such a value into a 500.
+        req = SimpleNamespace(session={"csrf": "expected-token"})
+        self.assertFalse(web._csrf_value_ok(req, "caf\xe9"))
+        self.assertFalse(web._csrf_value_ok(req, "wrong"))
+        self.assertTrue(web._csrf_value_ok(req, "expected-token"))
+
 
 class JsonRouteTest(_RouteFixture):
     def test_artist_crud_roundtrip(self):

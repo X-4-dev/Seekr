@@ -346,7 +346,11 @@ def _ui_enabled(db) -> bool:
 
 def _csrf_value_ok(request: Request, token: str) -> bool:
     expected = request.session.get("csrf", "")
-    return bool(expected) and secrets.compare_digest(token or "", expected)
+    # Compare as bytes: compare_digest on str raises TypeError for non-ASCII,
+    # and the token is caller-supplied — a stray value must fail, not 500.
+    return bool(expected) and secrets.compare_digest(
+        (token or "").encode("utf-8"), expected.encode("utf-8")
+    )
 
 
 def _csrf_header_ok(request: Request) -> bool:

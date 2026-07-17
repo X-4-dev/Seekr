@@ -176,6 +176,12 @@ class HelperTest(unittest.TestCase):
         self.assertFalse(key_ok(_KEY, "wrong"))
         self.assertFalse(key_ok("", ""))  # no key configured -> never ok
 
+    def test_key_ok_non_ascii_denies_not_raises(self):
+        # Header values can carry latin-1 bytes; compare_digest on str raises
+        # TypeError for non-ASCII, which would 500 the auth middleware.
+        self.assertFalse(key_ok(_KEY, "caf\xe9"))
+        self.assertTrue(key_ok("caf\xe9", "caf\xe9"))  # non-ASCII key still works
+
     def test_is_ui_path(self):
         self.assertTrue(is_ui_path("/"))
         self.assertTrue(is_ui_path("/ui"))

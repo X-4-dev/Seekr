@@ -356,7 +356,11 @@ def key_ok(api_key: str, provided: str) -> bool:
     as the open-API fallback in auth_outcome, not here."""
     if not api_key:
         return False
-    return secrets.compare_digest(provided, api_key)
+    # Compare as bytes: compare_digest on str raises TypeError for non-ASCII,
+    # so a stray header value would 500 the middleware instead of denying.
+    return secrets.compare_digest(
+        provided.encode("utf-8"), api_key.encode("utf-8")
+    )
 
 
 def auth_outcome(
