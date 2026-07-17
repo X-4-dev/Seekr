@@ -598,7 +598,12 @@ async def lifespan(app: FastAPI):
     # Prune download-activity rows past the retention window. IP/User-Agent are
     # PII, so this bounds how long they're kept; done at startup (cheap, once)
     # rather than on a timer. Non-fatal — a failure just leaves old rows.
+    # Also close out rows a crash left in 'started' — this process is the only
+    # writer (single worker), so nothing can still be streaming at startup.
     try:
+        _stale = db.abort_stale_download_logs()
+        if _stale:
+            log.info("closed %d stale in-flight download-log row(s)", _stale)
         _days = settings_catalog.resolve_typed(db, "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS")
         _pruned = db.prune_download_log(_days if _days is not None else 0)
         if _pruned:

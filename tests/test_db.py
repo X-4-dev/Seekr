@@ -1605,6 +1605,38 @@ class DownloadLogTest(_DBFixture):
         self.assertEqual(row["download_count"], 3)
         self.assertEqual(row["total_bytes"], 150)
 
+    def test_ip_summary_keeps_deleted_users_separate(self):
+        # Deleted accounts land with user_id NULL (FK SET NULL); their
+        # histories must not fuse into one rollup row — that would combine
+        # two users' IP sets into a false account-sharing flag under one
+        # arbitrary name.
+        u1 = self.db.create_user("erin", "h", "user", "Erin")
+        u2 = self.db.create_user("finn", "h", "user", "Finn")
+        self._start(user_id=u1, username="Erin", ip="10.0.0.1")
+        self._start(user_id=u2, username="Finn", ip="10.0.0.2")
+        self.db.delete_user(u1)
+        self.db.delete_user(u2)
+        summary = self.db.download_log_ip_summary()
+        by_name = {s["username"]: s for s in summary}
+        self.assertEqual(sorted(by_name), ["Erin", "Finn"])
+        self.assertEqual(by_name["Erin"]["distinct_ips"], 1)
+        self.assertEqual(by_name["Finn"]["distinct_ips"], 1)
+
+    def test_abort_stale_download_logs_closes_started_rows(self):
+        # A crash mid-stream leaves the row 'started' forever; the startup
+        # sweep closes it out as aborted. Finished rows are untouched.
+        stale = self._start()
+        done = self._start()
+        self.db.finish_download_log(done, 42, "completed")
+        self.assertEqual(self.db.abort_stale_download_logs(), 1)
+        rows = {r["id"]: r for r in self.db.list_download_log()}
+        self.assertEqual(rows[stale]["status"], "aborted")
+        self.assertIsNotNone(rows[stale]["finished_at"])
+        self.assertEqual(rows[done]["status"], "completed")
+        self.assertEqual(rows[done]["bytes_sent"], 42)
+        # Idempotent: nothing left to close.
+        self.assertEqual(self.db.abort_stale_download_logs(), 0)
+
     def test_history_survives_user_deletion(self):
         uid = self.db.create_user("dave", "h", "user", "Dave")
         self._start(user_id=uid, username="Dave")

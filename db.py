@@ -2011,7 +2011,13 @@ class Database:
     ) -> list[dict]:
         """Per-account rollup for spotting account sharing: distinct IP count,
         download count, and total bytes delivered, busiest accounts first.
-        Restricted to rows started at or after `since` when given."""
+        Restricted to rows started at or after `since` when given.
+
+        Rows with a NULL user_id (deleted accounts — FK SET NULL — and keyless
+        API callers) are grouped by their username snapshot rather than fused
+        into one bucket: merging two deleted users' histories would combine
+        their IP sets into a single row under one arbitrary name — a false
+        account-sharing flag."""
         where = "WHERE started_at >= ?" if since is not None else ""
         params: list = [since] if since is not None else []
         with self._ro() as conn:
@@ -2025,12 +2031,32 @@ class Database:
                     COALESCE(SUM(bytes_sent), 0) AS total_bytes
                 FROM download_log
                 {where}
-                GROUP BY user_id
+                GROUP BY user_id,
+                         CASE WHEN user_id IS NULL THEN username ELSE '' END
                 ORDER BY distinct_ips DESC, total_bytes DESC
                 """,
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def abort_stale_download_logs(self) -> int:
+        """Close out rows left in 'started' by a crash or restart; return the
+        count. A stream's finish callback never ran, so the row would show as
+        in-flight forever. Safe to call at startup only: seekr runs a single
+        worker (Dockerfile pins --workers 1), so a fresh process can have no
+        live streams — anything still 'started' is from a dead one. bytes_sent
+        keeps its last recorded value (0 — per-chunk counts are only written
+        at finish)."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE download_log
+                SET status = 'aborted', finished_at = ?
+                WHERE status = 'started'
+                """,
+                (_now(),),
+            )
+            return cur.rowcount
 
     def prune_download_log(self, days: int) -> int:
         """Delete download rows started more than `days` ago; return the count
