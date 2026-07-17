@@ -277,7 +277,12 @@ def stats(
             "reachable": True,
             "error": "Soularr returned a non-JSON stats body",
         }
-    return {"configured": True, "reachable": True, "ok": True, **payload}
+    # seekr's transport envelope is authoritative and must win over any
+    # same-named key in Soularr's body — spread the payload FIRST, then set
+    # our fields, so a stray {"reachable": false} / {"ok": false} in the stats
+    # body can't make the UI render an error state on a healthy fetch. Mirrors
+    # annotate_status, which sets configured/reachable after copying payload.
+    return {**payload, "configured": True, "reachable": True, "ok": True}
 
 
 #: SSE frame the client listens for to stop reconnecting. EventSource cannot

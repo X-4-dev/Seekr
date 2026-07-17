@@ -250,6 +250,20 @@ class StatsTest(unittest.TestCase):
         self.assertTrue(result["exists"])
         self.assertEqual(result["totals"]["runs"], 5)
 
+    def test_transport_envelope_wins_over_upstream_body(self):
+        # A stray reachable/ok/configured key in Soularr's stats body must not
+        # clobber seekr's transport envelope (which reflects the real fetch),
+        # or the UI would render an error state on a healthy 200.
+        payload = {"exists": True, "reachable": False, "ok": False,
+                   "configured": False, "totals": {}, "quality": [],
+                   "peers": [], "failures": []}
+        http = _FakeHttp(_FakeResponse(200, payload))
+        result = downloader.stats(_BASE, "k", http=http)
+        self.assertTrue(result["reachable"])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["configured"])
+        self.assertTrue(result["exists"])  # non-envelope payload still flows
+
     def test_exists_false_passes_through(self):
         payload = {"exists": False, "totals": {}, "runs": [], "quality": [],
                    "peers": [], "failures": []}
