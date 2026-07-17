@@ -3289,6 +3289,8 @@ def settings_page(request: Request):
     overridden here (stored in the DB, winning over the environment);
     secrets are masked server-side and stay env-only, so a raw secret
     never reaches the browser."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     return templates.TemplateResponse(
         request, "settings.html",
         _ctx(
@@ -3305,6 +3307,8 @@ async def settings_save(request: Request):
     anything is written, so a failed save writes nothing; a blank field
     deletes the override (revert to env/default). Returns the re-rendered
     section partial, with inline per-field errors on failure."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     form = await request.form()
     title = form.get("section", "")
     spec = _find_section(title)
@@ -3354,6 +3358,8 @@ async def settings_save(request: Request):
 def settings_reset(request: Request, name: str = Form(...)):
     """Drop one key's DB override, reverting it to env/default, and
     re-render the section it lives in."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     try:
@@ -3378,6 +3384,8 @@ def settings_restart(request: Request, background_tasks: BackgroundTasks):
     brings it back with the new config. Outside Docker this just stops the
     process — the button's hx-confirm says so. The returned panel polls
     /health and reloads once the server is back."""
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_header_ok(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
 

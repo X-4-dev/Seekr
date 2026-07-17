@@ -2229,6 +2229,22 @@ class GenreRouteTest(_RouteFixture):
         self.assertIn("active-filters", r.text)
 
 
+class SettingsAdminRecheckTest(unittest.TestCase):
+    """Defense in depth: even if the middleware allowlist were bypassed, the
+    settings handlers themselves refuse a non-admin session role — the same
+    re-check contract the /ui/users handlers follow."""
+
+    def test_handlers_refuse_non_admin_session_directly(self):
+        import asyncio
+        req = SimpleNamespace(session={"role": "user"})
+        self.assertEqual(web.settings_page(req).status_code, 403)
+        self.assertEqual(asyncio.run(web.settings_save(req)).status_code, 403)
+        self.assertEqual(
+            web.settings_reset(req, name="SEEKR_ART_CACHE").status_code, 403)
+        self.assertEqual(
+            web.settings_restart(req, background_tasks=None).status_code, 403)
+
+
 class SettingsPageTest(_RouteFixture):
     def test_settings_page_lists_catalog_variables(self):
         r = self.client.get("/ui/settings", headers=_HEADERS)
