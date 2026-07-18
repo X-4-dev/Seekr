@@ -365,6 +365,8 @@ class CanAccessRoleTest(unittest.TestCase):
             ("POST", "/downloader/run"),
             ("GET", "/ui/downloader"),
             ("POST", "/ui/downloader/run"),
+            ("POST", "/ui/listenbrainz-genres"),
+            ("GET", "/ui/partials/listenbrainz-genres-status"),
         ]
         for method, path in denied:
             with self.subTest(path=path):

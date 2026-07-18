@@ -1,0 +1,28 @@
+{% if error %}
+  <div class="error-box">{{ error }}</div>
+{% elif summary is not none %}
+  <div class="lastfm-summary">
+    <p class="lead">Backfill complete — <strong>{{ summary.albums_tagged }}</strong>
+      album{{ '' if summary.albums_tagged == 1 else 's' }} tagged
+      across {{ summary.release_groups }} release-group{{ '' if summary.release_groups == 1 else 's' }}.</p>
+    <ul class="results">
+      <li class="result"><span class="rname">Albums considered</span><strong>{{ summary.albums_considered }}</strong></li>
+      <li class="result"><span class="rname">Albums tagged</span><strong>{{ summary.albums_tagged }}</strong></li>
+      {% if summary.overwrite_owned %}
+      <li class="result"><span class="rname">Owned albums overwritten</span><strong>{{ summary.owned_overwritten }}</strong></li>
+      {% endif %}
+    </ul>
+    {% if summary.albums_tagged %}
+    <p><a href="/ui/genres">Browse genres →</a></p>
+    {% endif %}
+    {% if summary.errors %}
+    <details>
+      <summary>{{ summary.errors|length }} error{{ '' if summary.errors|length == 1 else 's' }}</summary>
+      <ul>
+        {% for e in summary.errors[:10] %}<li>{{ e }}</li>{% endfor %}
+        {% if summary.errors|length > 10 %}<li class="muted">…and {{ summary.errors|length - 10 }} more — see the server logs.</li>{% endif %}
+      </ul>
+    </details>
+    {% endif %}
+  </div>
+{% endif %}

@@ -1451,6 +1451,65 @@ class ListenBrainzLibraryImportRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListenBrainzGenreBackfillRouteTest(_RouteFixture):
+    """POST /ui/listenbrainz-genres runs the backfill as a background task
+    (admin-only)."""
+
+    _SUMMARY = {
+        "albums_considered": 3, "release_groups": 2, "chunks": 1,
+        "albums_tagged": 2, "owned_overwritten": 1, "overwrite_owned": True,
+        "errors": [],
+    }
+
+    def setUp(self):
+        super().setUp()
+        web._lb_genres_import_state = {
+            "summary": None, "error": None, "progress": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_backfill_and_forwards_params(self):
+        with self._no_csrf(), \
+             patch.object(web, "enrich_library_genres",
+                          return_value=self._SUMMARY) as e:
+            r = self.client.post(
+                "/ui/listenbrainz-genres", headers=_HEADERS,
+                data={"limit": "500", "overwrite_owned": "on"},
+            )
+        self.assertEqual(r.status_code, 200)
+        e.assert_called_once()
+        kw = e.call_args.kwargs
+        self.assertEqual(kw["limit"], 500)
+        self.assertTrue(kw["overwrite_owned"])
+        self.assertFalse(web._lb_genres_import_lock.locked())
+
+    def test_blank_limit_means_all(self):
+        with self._no_csrf(), \
+             patch.object(web, "enrich_library_genres",
+                          return_value=self._SUMMARY) as e:
+            self.client.post("/ui/listenbrainz-genres", headers=_HEADERS, data={})
+        self.assertIsNone(e.call_args.kwargs["limit"])
+        self.assertFalse(e.call_args.kwargs["overwrite_owned"])
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "enrich_library_genres",
+                          side_effect=RuntimeError("boom")):
+            self.client.post("/ui/listenbrainz-genres", headers=_HEADERS, data={})
+        self.assertFalse(web._lb_genres_import_lock.locked())
+        r = self.client.get(
+            "/ui/partials/listenbrainz-genres-status", headers=_HEADERS,
+        )
+        self.assertIn("failed", r.text.lower())
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     """POST /ui/spotify mirrors the Last.fm importer shell: background task,
     module-global lock/state, polled status partial. import_spotify_playlist
