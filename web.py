@@ -46,7 +46,12 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.templating import Jinja2Templates
 
 import art_cache
@@ -2395,6 +2400,7 @@ def artist_detail(
             # unfiltered list, so ?owned=missing doesn't hide the discography
             # download button) — no second full album query needed.
             has_downloadable=downloads_enabled and has_downloadable,
+            popular_default=_popular_default(db),
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
             **_artist_sync_ctx(artist),
@@ -2539,6 +2545,40 @@ def mark_all_wanted(
     return _albums_fragment(
         request, db, artist, sort, direction, owned, rtype, tracks
     )
+
+
+@router.post("/ui/artists/{artist_id}/wanted-popular", include_in_schema=False)
+def mark_popular_wanted(
+    request: Request,
+    artist_id: int,
+    popular_top_n: int = Form(0),
+    sort: str = Form("year"),
+    direction: str = Form("asc", alias="dir"),
+    owned: str = Form("all"),
+    rtype: str = Form("all"),
+    tracks: str = Form("none"),
+):
+    """The artist-page face of the importers' want_scope=popular: mark only
+    the albums carrying the artist's top-N tracks. The stats land in an
+    out-of-band status line because the no-popularity-data outcome marks
+    nothing — a bare table swap would look like the button did nothing."""
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    stats = want_popular_for_artist(
+        request.app.state.sources, db, artist_id,
+        top_n=_clamp_popular_top_n(popular_top_n),
+    )
+    fragment = _albums_fragment(
+        request, db, artist, sort, direction, owned, rtype, tracks
+    )
+    status_html = templates.env.get_template(
+        "_popular_want_status.html"
+    ).render({"artist": artist, "stats": stats})
+    return HTMLResponse(fragment.body.decode("utf-8") + status_html)
 
 
 @router.post("/ui/artists/{artist_id}/unwanted", include_in_schema=False)

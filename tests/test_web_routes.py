@@ -776,6 +776,74 @@ class UiPostTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(len(self.db.get_all_wanted_missing()), 1)
 
+    # The artist-page "Want popular" button. The marking itself
+    # (want_popular_for_artist) is unit-tested in test_popular_want.py, so
+    # these mock it and cover the route wiring: delegation, top-N clamping,
+    # and the out-of-band status line.
+
+    def test_want_popular_delegates_and_reports(self):
+        aid = self._artist("A")
+        stats = {"tracks_matched": 2, "tracks_owned": 1, "tracks_unmatched": 1,
+                 "albums_marked": 2, "unmatched": ["B-side"],
+                 "top_tracks_found": 5, "popularity_source": "lastfm"}
+        with self._no_csrf(), \
+             patch.object(web, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            r = self.client.post(
+                f"/ui/artists/{aid}/wanted-popular", headers=_HEADERS,
+                data={"popular_top_n": "5"},
+            )
+        self.assertEqual(r.status_code, 200)
+        popular.assert_called_once()
+        self.assertEqual(popular.call_args.kwargs["top_n"], 5)
+        self.assertIn("Marked 2 albums from 5 top tracks (lastfm)", r.text)
+        self.assertIn("1 already owned", r.text)
+        self.assertIn("1 unmatched", r.text)
+        self.assertIn("hx-swap-oob", r.text)
+
+    def test_want_popular_no_data_reports_nothing_marked(self):
+        aid = self._artist("A")
+        stats = {"tracks_matched": 0, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 0, "unmatched": [], "top_tracks_found": 0,
+                 "popularity_source": None}
+        with self._no_csrf(), \
+             patch.object(web, "want_popular_for_artist", return_value=stats):
+            r = self.client.post(
+                f"/ui/artists/{aid}/wanted-popular", headers=_HEADERS, data={},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("No popularity data found", r.text)
+
+    def test_want_popular_top_n_out_of_range_becomes_default(self):
+        aid = self._artist("A")
+        stats = {"tracks_matched": 0, "tracks_owned": 0, "tracks_unmatched": 0,
+                 "albums_marked": 0, "unmatched": [], "top_tracks_found": 0,
+                 "popularity_source": None}
+        with self._no_csrf(), \
+             patch.object(web, "want_popular_for_artist",
+                          return_value=stats) as popular:
+            self.client.post(
+                f"/ui/artists/{aid}/wanted-popular", headers=_HEADERS,
+                data={"popular_top_n": "500"},
+            )
+        # Out-of-range N -> None -> sync resolves the setting default.
+        self.assertIsNone(popular.call_args.kwargs["top_n"])
+
+    def test_want_popular_404_unknown_artist(self):
+        with self._no_csrf(), \
+             patch.object(web, "want_popular_for_artist") as popular:
+            r = self.client.post(
+                "/ui/artists/999/wanted-popular", headers=_HEADERS, data={},
+            )
+        self.assertEqual(r.status_code, 404)
+        popular.assert_not_called()
+
+    def test_want_popular_403_without_csrf(self):
+        r = self.client.post(
+            "/ui/artists/1/wanted-popular", headers=_HEADERS, data={},
+        )
+        self.assertEqual(r.status_code, 403)
+
     def _wanted_album(self, artist="A"):
         aid = self._artist(artist)
         self.db.upsert_albums(aid, [{
@@ -3680,6 +3748,8 @@ class UsersGroupAccessTest(_RouteFixture):
         self.assertIn("Animals", r.text)          # owned
         self.assertIn("The Wall", r.text)          # missing -> visible to users
         self.assertIn("Want all missing", r.text)  # marking wanted is allowed
+        self.assertIn("Want popular", r.text)      # same can_want gate
+        self.assertIn('name="popular_top_n"', r.text)
         self.assertNotIn("Un-want all", r.text)    # un-want is admin only
         self.assertNotIn("Sync now", r.text)
         self.assertNotIn('name="monitor_mode"', r.text)

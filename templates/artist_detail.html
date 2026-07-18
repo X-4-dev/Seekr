@@ -88,6 +88,18 @@
           hx-post="/ui/artists/{{ artist.id }}/wanted"
           hx-target="#albums-wrap" hx-swap="innerHTML"
           hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want all missing</button>
+  {# The importers' want_scope=popular, as a per-artist action: mark only
+     the albums carrying the top-N tracks. Same number-input pairing as the
+     importer forms; the outcome lands in #popular-want-status below. #}
+  <label class="inline-control"
+         title="How many top tracks decide 'popular' — their albums are marked wanted">Top tracks
+    <input type="number" id="popular-top-n" name="popular_top_n"
+           value="{{ popular_default }}" min="1" max="100">
+  </label>
+  <button class="ghost"
+          hx-post="/ui/artists/{{ artist.id }}/wanted-popular"
+          hx-target="#albums-wrap" hx-swap="innerHTML"
+          hx-include="#popular-top-n, #owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want popular</button>
   {% endif %}
   {% if can_unwant %}
   <button class="ghost"
@@ -113,6 +125,15 @@
           hx-target="#modal" hx-swap="innerHTML">Download ZIP</button>
   {% endif %}
 </div>
+
+{% if can_want %}
+{# Want-popular outcome. Same stable-live-region shape as the sync panel:
+   the inner div is replaced by the response's oob swap, so aria-live sits
+   on the wrapper. #}
+<div aria-live="polite">
+  <div id="popular-want-status"></div>
+</div>
+{% endif %}
 
 {% if is_admin %}
 {# Stable live region: the inner #artist-sync-status is swapped by the
