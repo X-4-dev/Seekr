@@ -1,0 +1,106 @@
+"""
+Check framework for the seekr-diag sweeps (db / files / doctor).
+
+A check is a named function taking a context mapping and returning a
+CheckResult — build one with the ok / warn / fail / skip helpers. Checks
+register into a Registry with role tags; Registry.run filters by role,
+converts an exception inside any check into a FAIL (one broken probe never
+aborts the sweep), and preserves registration order. exit_code is non-zero
+iff any FAIL — WARN stays 0 so a cron wrapper only pages on real trouble.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Mapping, Optional, Sequence
+
+ROLES = ("server", "agent")
+
+OK = "OK"
+WARN = "WARN"
+FAIL = "FAIL"
+SKIP = "SKIP"
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str
+    summary: str
+    details: list[str] = field(default_factory=list)
+
+
+def ok(summary: str, details: Optional[Iterable[str]] = None) -> CheckResult:
+    return CheckResult("", OK, summary, list(details or []))
+
+
+def warn(summary: str, details: Optional[Iterable[str]] = None) -> CheckResult:
+    return CheckResult("", WARN, summary, list(details or []))
+
+
+def fail(summary: str, details: Optional[Iterable[str]] = None) -> CheckResult:
+    return CheckResult("", FAIL, summary, list(details or []))
+
+
+def skip(summary: str, details: Optional[Iterable[str]] = None) -> CheckResult:
+    return CheckResult("", SKIP, summary, list(details or []))
+
+
+@dataclass
+class _Check:
+    name: str
+    roles: tuple[str, ...]
+    fn: Callable[[Mapping], CheckResult]
+
+
+class Registry:
+    """Ordered collection of checks for one sweep."""
+
+    def __init__(self) -> None:
+        self._checks: list[_Check] = []
+
+    def check(self, name: str, roles: Sequence[str] = ROLES):
+        """Decorator: register `fn` as a check named `name` for `roles`."""
+
+        def decorator(fn: Callable[[Mapping], CheckResult]):
+            self._checks.append(_Check(name, tuple(roles), fn))
+            return fn
+
+        return decorator
+
+    def run(self, role: Optional[str], ctx: Mapping) -> list[CheckResult]:
+        """Run every check applicable to `role` (None = all), in order."""
+        results: list[CheckResult] = []
+        for check in self._checks:
+            if role is not None and role not in check.roles:
+                continue
+            try:
+                result = check.fn(ctx)
+            except Exception as exc:  # one broken probe must not end the sweep
+                result = fail(f"{type(exc).__name__}: {exc}")
+            result.name = check.name
+            results.append(result)
+        return results
+
+
+def exit_code(results: Iterable[CheckResult]) -> int:
+    return 1 if any(r.status == FAIL for r in results) else 0
+
+
+def render_json(results: Iterable[CheckResult]) -> str:
+    return json.dumps(
+        [{"name": r.name, "status": r.status, "summary": r.summary,
+          "details": r.details}
+         for r in results],
+        indent=2,
+    )
+
+
+def render_text(results: Iterable[CheckResult]) -> str:
+    lines = []
+    for r in results:
+        lines.append(f"[{r.status:>4}] {r.name}: {r.summary}")
+        for detail in r.details:
+            lines.append(f"       - {detail}")
+    return "\n".join(lines)
