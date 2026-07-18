@@ -1,0 +1,24 @@
+{# Owned artists similar to the one on this page, in similarity order. Swapped
+   into #related-artists on load. Renders nothing when the list is empty so an
+   artist with no owned neighbours shows no empty section. #}
+{% if related %}
+<section class="related">
+  <h2 class="related__heading">Related Artists</h2>
+  <ul class="related__list">
+    {% for r in related %}
+    <li class="related__item">
+      <a href="/ui/artists/{{ r.id }}" class="related__link">
+        <span class="related__art">
+          {% if r.thumb %}
+          <img src="/ui/art/artist/{{ r.id }}/thumb" alt="" loading="lazy"
+               onerror="this.remove()">
+          {% endif %}
+          <span class="related__monogram" aria-hidden="true">{{ r.name[0]|upper if r.name else '·' }}</span>
+        </span>
+        <span class="related__name">{{ r.name }}</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}

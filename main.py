@@ -58,6 +58,7 @@ from sync import (
     SourceRegistry,
     add_and_sync_artist,
     backfill_discogs_ids,
+    backfill_similar_graph,
     build_sources_from_env,
     default_parallel_artists,
     fetch_tracks_for_single_album,
@@ -438,6 +439,18 @@ class ListenBrainzFreshImportRequest(BaseModel):
     # Fill LB genre tags onto each artist's unowned albums (see the library
     # request above). Off by default.
     fetch_genres: bool = False
+
+
+class SimilarBackfillRequest(BaseModel):
+    """Populate/refresh persisted similar-artist edges for one batch of
+    artists whose edges are missing or stale.
+
+    `batch` caps how many artists this call processes (the host-side driver
+    loops until `remaining` reaches 0). `ttl_days` overrides
+    SEEKR_SIMILAR_TTL_DAYS for what counts as stale — omit to use the setting.
+    """
+    batch: int = Field(200, ge=1, le=5000)
+    ttl_days: Optional[int] = Field(None, ge=0, le=3650)
 
 
 class AlbumGenresRequest(BaseModel):
@@ -1136,6 +1149,22 @@ def import_listenbrainz_fresh_endpoint(body: ListenBrainzFreshImportRequest):
         popular_top_n=body.popular_top_n,
         resync_existing=body.resync_existing,
         fetch_genres=body.fetch_genres,
+    )
+
+
+@app.post("/import/similar-backfill")
+def similar_backfill_endpoint(body: SimilarBackfillRequest):
+    """Populate/refresh persisted similar-artist edges for one batch of stale
+    artists, so the Related Artists and Recommendations lists have data.
+
+    Fetches each artist's Last.fm + ListenBrainz similar artists in parallel
+    and stores them. Resumable: returns `{processed, stored, remaining}`; call
+    repeatedly (see diagnostics/backfill_similar.py) until `remaining` is 0 to
+    fill the whole library. The on-sync hook keeps edges fresh thereafter.
+    Honours SEEKR_BUILD_SIMILAR_GRAPH (a disabled graph does no work).
+    """
+    return backfill_similar_graph(
+        sources, db, batch=body.batch, ttl_days=body.ttl_days,
     )
 
 

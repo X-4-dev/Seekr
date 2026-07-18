@@ -1,0 +1,49 @@
+{# One page of discovery rows, plus a self-replacing "Load more" sentinel.
+   Emits only <li>s so it drops straight into <ul id="rec-list"> both for the
+   first page (included by recommendations.html) and for each later page
+   (returned by /ui/partials/recommendations). The sentinel <li> targets
+   itself with outerHTML, so clicking it swaps in the next page's rows plus a
+   fresh sentinel — and simply vanishes once the list is exhausted. #}
+{% for r in recs %}
+<li class="rec">
+  <div class="rec__body">
+    <span class="rec__name">{{ r.name }}</span>
+    <span class="rec__count" title="How many of your artists list this one as related">
+      {{ r.pointed_by }} of your artist{{ '' if r.pointed_by == 1 else 's' }}
+    </span>
+    {% if r.mbid %}
+    <a class="rec__ext" href="https://musicbrainz.org/artist/{{ r.mbid }}"
+       target="_blank" rel="noopener">MusicBrainz ↗</a>
+    {% endif %}
+  </div>
+  {% if can_add %}
+  {% if r.mbid %}
+  {# Add via the shared Add pipeline, anchored on the MusicBrainz id, marking
+     the popular releases wanted (the same default the similar-artist importer
+     uses). Reuses the singleton #add-status panel — one add runs at a time. #}
+  <form hx-post="/ui/add" hx-target="#add-status" hx-swap="outerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="source" value="musicbrainz">
+    <input type="hidden" name="source_artist_id" value="{{ r.mbid }}">
+    <input type="hidden" name="name" value="{{ r.name }}">
+    <input type="hidden" name="monitor_mode" value="all">
+    <input type="hidden" name="want_scope" value="popular">
+    <input type="hidden" name="popular_top_n" value="{{ popular_default }}">
+    <button type="submit" class="ghost">Add</button>
+  </form>
+  {% else %}
+  {# No MusicBrainz id from the sources for this one — send the user to the Add
+     search rather than guessing an id. #}
+  <a class="button-link ghost" href="/ui/add">Find &amp; add</a>
+  {% endif %}
+  {% endif %}
+</li>
+{% endfor %}
+
+{% if has_more %}
+<li id="rec-more" class="rec-more">
+  <button class="ghost" type="button"
+          hx-get="/ui/partials/recommendations?offset={{ next_offset }}"
+          hx-target="#rec-more" hx-swap="outerHTML">Load more</button>
+</li>
+{% endif %}

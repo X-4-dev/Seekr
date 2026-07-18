@@ -710,6 +710,58 @@ def _warm_art_for_artist(db: Database, artist_id: int) -> None:
                  fetched, artist["name"])
 
 
+def fetch_similar_for_artist(
+    sources: SourceRegistry, artist: Mapping, count: int,
+) -> list[dict]:
+    """The merged Last.fm + ListenBrainz similar-artist list for one library
+    artist, best first — the same union the similar-artist importers use, but
+    fetch-only (no adds). Last.fm is seeded by name, ListenBrainz by the
+    artist's stored MusicBrainz id (skipped when absent). Returns ranked
+    ``[{name, mbid}]``; every source failing degrades to an empty list."""
+    name = (artist.get("name") or "").strip()
+    if not name:
+        return []
+    try:
+        lastfm_artists = sources.lastfm.similar_artists(name, count)
+    except Exception:
+        log.exception("Last.fm similar_artists failed for %r", name)
+        lastfm_artists = []
+    mbid = (artist.get("mb_id") or "").strip() or None
+    lb_artists = _listenbrainz_similar(sources, mbid, count, 0)
+    return _merge_similar_lists(lastfm_artists, lb_artists, count)
+
+
+def _refresh_similar_safe(
+    sources: SourceRegistry, db: Database, artist_id: int,
+) -> int:
+    """Refresh one artist's persisted similar-artist edges after a sync so the
+    Related Artists lists stay current. Returns the number of edges stored.
+
+    Gated by SEEKR_BUILD_SIMILAR_GRAPH (default on) and best-effort: a fetch
+    failure must never block the synced_at stamp, so it logs and returns 0.
+    Skips artists whose edges are still fresh (younger than
+    SEEKR_SIMILAR_TTL_DAYS), so a re-sync inside the window costs no API calls.
+    An artist the sources return nothing for stores no rows and so is retried
+    on the next sync — acceptable since a genuinely edge-less artist is rare.
+    """
+    if not settings.resolve_typed(db, "SEEKR_BUILD_SIMILAR_GRAPH"):
+        return 0
+    try:
+        ttl_days = settings.resolve_typed(db, "SEEKR_SIMILAR_TTL_DAYS")
+        if not db.artist_similar_stale(artist_id, ttl_days):
+            return 0
+        artist = db.get_artist(artist_id)
+        if not artist:
+            return 0
+        count = settings.resolve_typed(db, "SEEKR_SIMILAR_COUNT")
+        neighbors = fetch_similar_for_artist(sources, artist, count)
+        db.replace_artist_similar(artist_id, neighbors)
+        return len(neighbors)
+    except Exception:
+        log.exception("similar-graph refresh failed for artist %d", artist_id)
+        return 0
+
+
 def sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -825,6 +877,12 @@ def sync_artist(
         _warm_art_for_artist(db, artist_id)
     except Exception:
         log.exception("art cache warming failed for %s", artist["name"])
+
+    # ----- Related-artists edges -----
+    # Refresh this artist's persisted Last.fm+ListenBrainz similarity so the
+    # Related Artists lists stay current; independent of track completeness
+    # and, like art warming, best-effort (never blocks the synced_at stamp).
+    _refresh_similar_safe(sources, db, artist_id)
 
     if fully_complete and not report.errors:
         db.update_artist_synced_at(artist_id)
@@ -1863,6 +1921,61 @@ def import_listenbrainz_similar_from_library(
     summary["seeds_used"] = seeds_used
     summary["candidates"] = len(candidates)
     return summary
+
+
+def backfill_similar_graph(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    batch: int = 200,
+    ttl_days: Optional[int] = None,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Populate/refresh similar-artist edges for one batch of artists whose
+    edges are missing or older than `ttl_days`, fetching in parallel.
+
+    Resumable: each call takes the next `batch` stale artists (ordered by id)
+    and, because a successful refresh stamps fetched_at, later calls skip them
+    until they age out again — so a host-side driver can loop until
+    ``remaining == 0`` to fill the whole library over many calls without
+    re-doing work. Returns ``{processed, stored, remaining}`` where remaining
+    is the stale count *after* this batch.
+
+    `ttl_days` defaults to SEEKR_SIMILAR_TTL_DAYS. The SEEKR_BUILD_SIMILAR_GRAPH
+    gate is honoured: a disabled graph does no work and reports the count of
+    artists with no edges at all (ttl 0)."""
+    if not settings.resolve_typed(db, "SEEKR_BUILD_SIMILAR_GRAPH"):
+        return {
+            "processed": 0, "stored": 0,
+            "remaining": db.count_artists_needing_similar(0),
+        }
+    if ttl_days is None:
+        ttl_days = settings.resolve_typed(db, "SEEKR_SIMILAR_TTL_DAYS")
+    count = settings.resolve_typed(db, "SEEKR_SIMILAR_COUNT")
+    todo = db.artists_needing_similar(ttl_days, max(1, int(batch)))
+
+    processed = 0
+    stored = 0
+    if todo:
+        # Fetch is the dominant cost and the source clients pace themselves
+        # per proxy lane, so gather in parallel; the per-artist DB write
+        # serializes on the write lock, which is cheap.
+        workers = _clamp_workers(min(len(todo), default_parallel_artists(db)))
+
+        def _one(artist: dict) -> int:
+            neighbors = fetch_similar_for_artist(sources, artist, count)
+            db.replace_artist_similar(artist["id"], neighbors)
+            return len(neighbors)
+
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="similar-backfill",
+        ) as ex:
+            results = list(ex.map(_one, todo))
+        processed = len(todo)
+        stored = sum(results)
+
+    remaining = db.count_artists_needing_similar(ttl_days)
+    return {"processed": processed, "stored": stored, "remaining": remaining}
 
 
 # ---------------------------------------------------------------------------

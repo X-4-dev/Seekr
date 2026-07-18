@@ -1949,3 +1949,120 @@ tr.is-disabled:hover { opacity: 1; }
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* ---------- Related artists (artist page) ---------- */
+
+.related {
+  margin-top: 2rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line-soft);
+}
+.related__heading {
+  font-size: 1rem;
+  letter-spacing: 0.02em;
+  margin: 0 0 0.85rem;
+  color: var(--fg-dim);
+}
+.related__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.related__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  text-decoration: none;
+  color: var(--fg-dim);
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  padding: 0.28rem 0.75rem 0.28rem 0.3rem;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+.related__link:hover {
+  border-color: var(--gold);
+  color: var(--fg);
+  background: var(--panel-2);
+}
+.related__art {
+  position: relative;
+  width: 1.7rem;
+  height: 1.7rem;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--raise);
+}
+.related__art img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 1;
+}
+.related__monogram {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--serif, var(--sans));
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.related__name { font-size: 0.9rem; }
+
+/* ---------- Discover / recommendations page ---------- */
+
+.rec-list {
+  list-style: none;
+  margin: 1.25rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.rec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 0.9rem;
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+}
+.rec__body {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.7rem;
+  min-width: 0;
+}
+.rec__name {
+  font-weight: 600;
+  color: var(--fg);
+}
+.rec__count {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.rec__ext {
+  font-size: 0.72rem;
+  color: var(--muted);
+  text-decoration: none;
+}
+.rec__ext:hover { color: var(--gold); }
+.rec form { margin: 0; flex: 0 0 auto; }
+.rec-more {
+  list-style: none;
+  display: flex;
+  justify-content: center;
+  padding: 0.6rem 0;
+}

@@ -1650,6 +1650,186 @@ class Database:
         self._genre_cache = None
         return missing
 
+    # ------------------------------------------------------------------
+    # Related artists (artist_similar edges)
+    #
+    # Persisted Last.fm+ListenBrainz similarity, one row per (artist ->
+    # ranked neighbour). Ownership of a neighbour is resolved at query time
+    # against the artists table using the same identity rule sync dedups on:
+    # a MusicBrainz-id match OR a folded-name match (neighbor_norm vs
+    # artists.normalized_name, both produced by matching.normalize_title).
+    # ------------------------------------------------------------------
+
+    def replace_artist_similar(
+        self, artist_id: int, neighbors: list[dict],
+    ) -> None:
+        """Replace one artist's similar-artist edges with `neighbors`, a
+        ranked ``[{name, mbid}]`` list (best first). Wholesale delete+insert
+        in one transaction, stamping fetched_at now; rank is the list
+        position. Blank-named entries are dropped. An empty list clears the
+        artist's edges (and still stamps nothing — the row simply disappears,
+        so the artist reads as un-fetched again)."""
+        now = _now()
+        rows: list[tuple] = []
+        rank = 0
+        for n in neighbors:
+            name = (n.get("name") or "").strip()
+            if not name:
+                continue
+            mbid = (n.get("mbid") or "").strip() or None
+            rows.append(
+                (artist_id, name, normalize_title(name) or "", mbid, rank, now)
+            )
+            rank += 1
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM artist_similar WHERE artist_id = ?", (artist_id,)
+            )
+            if rows:
+                conn.executemany(
+                    """
+                    INSERT INTO artist_similar
+                        (artist_id, neighbor_name, neighbor_norm,
+                         neighbor_mbid, rank, fetched_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+
+    def get_owned_related(
+        self, artist_id: int, limit: int = 60,
+    ) -> list[dict]:
+        """Related artists this artist points at that are in the library, in
+        similarity order. A neighbour is owned when its mbid matches an
+        artist's mb_id or its folded name matches normalized_name. The artist
+        itself is excluded, and each owned neighbour appears once (at its best
+        rank). Returns rows with id, name, thumb."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id AS id, a.name AS name, a.thumb AS thumb,
+                       MIN(s.rank) AS rank
+                FROM artist_similar s
+                JOIN artists a
+                  ON (s.neighbor_mbid IS NOT NULL AND s.neighbor_mbid <> ''
+                      AND a.mb_id = s.neighbor_mbid)
+                  OR (s.neighbor_norm <> ''
+                      AND a.normalized_name = s.neighbor_norm)
+                WHERE s.artist_id = ? AND a.id <> ?
+                GROUP BY a.id
+                ORDER BY rank ASC, a.name COLLATE NOCASE
+                LIMIT ?
+                """,
+                (artist_id, artist_id, max(1, int(limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_unowned_recommendations(
+        self, limit: int = 100, offset: int = 0,
+    ) -> list[dict]:
+        """Library-wide discovery: neighbours no owned artist matches, ranked
+        by how many distinct owned artists point at them (pointed_by), then by
+        best rank. The same neighbour surfaced from many artists collapses to
+        one row, grouped by mbid when present else folded name. Returns rows
+        with name, mbid, pointed_by."""
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT MIN(s.neighbor_name) AS name,
+                       MAX(NULLIF(s.neighbor_mbid, '')) AS mbid,
+                       COUNT(DISTINCT s.artist_id) AS pointed_by,
+                       MIN(s.rank) AS best_rank
+                FROM (
+                    SELECT artist_id, neighbor_name, neighbor_norm,
+                           neighbor_mbid, rank,
+                           COALESCE(NULLIF(neighbor_mbid, ''), neighbor_norm)
+                               AS grp
+                    FROM artist_similar
+                ) s
+                WHERE s.grp <> ''
+                  AND NOT EXISTS (
+                        SELECT 1 FROM artists a
+                        WHERE (s.neighbor_mbid IS NOT NULL
+                               AND s.neighbor_mbid <> ''
+                               AND a.mb_id = s.neighbor_mbid)
+                           OR (s.neighbor_norm <> ''
+                               AND a.normalized_name = s.neighbor_norm)
+                  )
+                GROUP BY s.grp
+                ORDER BY pointed_by DESC, best_rank ASC, name COLLATE NOCASE
+                LIMIT ? OFFSET ?
+                """,
+                (max(1, int(limit)), max(0, int(offset))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def artist_similar_stale(self, artist_id: int, ttl_days: int) -> bool:
+        """True when the artist has no edges yet, or its newest edge is older
+        than ttl_days (so a refresh should fetch). ttl_days <= 0 disables the
+        age check — only a total absence of edges counts as stale."""
+        with self._ro() as conn:
+            row = conn.execute(
+                "SELECT MAX(fetched_at) AS newest FROM artist_similar "
+                "WHERE artist_id = ?",
+                (artist_id,),
+            ).fetchone()
+        newest = row["newest"] if row else None
+        if not newest:
+            return True
+        if ttl_days <= 0:
+            return False
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=ttl_days)
+        ).isoformat()
+        return newest < cutoff
+
+    def artists_needing_similar(
+        self, ttl_days: int, limit: int,
+    ) -> list[dict]:
+        """The next batch of artists whose similar edges are missing or older
+        than ttl_days, ordered by id (stable for a resumable backfill).
+        Returns id, name, mb_id."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
+        ).isoformat()
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id AS id, a.name AS name, a.mb_id AS mb_id
+                FROM artists a
+                LEFT JOIN (
+                    SELECT artist_id, MAX(fetched_at) AS newest
+                    FROM artist_similar GROUP BY artist_id
+                ) s ON s.artist_id = a.id
+                WHERE s.newest IS NULL OR (? > 0 AND s.newest < ?)
+                ORDER BY a.id
+                LIMIT ?
+                """,
+                (ttl_days, cutoff, max(1, int(limit))),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_artists_needing_similar(self, ttl_days: int) -> int:
+        """How many artists still have missing/stale similar edges — the
+        backfill's remaining count."""
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
+        ).isoformat()
+        with self._ro() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS n
+                FROM artists a
+                LEFT JOIN (
+                    SELECT artist_id, MAX(fetched_at) AS newest
+                    FROM artist_similar GROUP BY artist_id
+                ) s ON s.artist_id = a.id
+                WHERE s.newest IS NULL OR (? > 0 AND s.newest < ?)
+                """,
+                (ttl_days, cutoff),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
     def set_album_files_bulk(
         self, items: list[tuple[int, list[tuple[str, int, float]]]],
     ) -> list[int]:

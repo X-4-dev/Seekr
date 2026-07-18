@@ -175,6 +175,11 @@ _MONITOR_MODES = ("all", "selected", "none")
 # the albums containing the artist's top-N most-streamed tracks, or nothing.
 _WANT_SCOPES = ("all", "popular", "none")
 
+# Related-artists lists: how many owned neighbours to show on an artist page,
+# and the page size for the discovery (recommendations) list.
+_RELATED_OWNED_LIMIT = 60
+_RECOMMENDATIONS_PAGE = 60
+
 
 def _popular_default(db) -> int:
     """Resolved SEEKR_POPULAR_TRACKS_DEFAULT — prefills the top-N number
@@ -398,6 +403,7 @@ def _caps(request: Request) -> dict:
         "can_spotify": member,
         "can_wanted": member,
         "can_imports": member,
+        "can_recommendations": member,
         "show_all_albums": member,
         # admin only
         "can_own": admin,
@@ -2314,6 +2320,68 @@ def artist_albums(
         owned = "owned"
     return _albums_fragment(
         request, db, artist, sort, direction, owned, rtype, tracks
+    )
+
+
+@router.get("/ui/artists/{artist_id}/related", include_in_schema=False)
+def artist_related(request: Request, artist_id: int):
+    """The owned artists similar to this one (Last.fm + ListenBrainz), as the
+    lazy-loaded 'Related Artists' section. Reads only persisted edges, so it's
+    a cheap DB query — the empty case (no owned neighbour, or the artist's
+    edges haven't been fetched yet) renders nothing."""
+    db = request.app.state.db
+    if db.get_artist(artist_id) is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    related = db.get_owned_related(artist_id, limit=_RELATED_OWNED_LIMIT)
+    return templates.TemplateResponse(
+        request, "_related_owned.html", _ctx(request, related=related),
+    )
+
+
+@router.get("/ui/recommendations", include_in_schema=False)
+def recommendations_page(request: Request):
+    """Discovery: artists your library repeatedly points at but you don't own,
+    ranked by how many of your artists list them as related. Each row can be
+    added straight into the library (reusing the Add pipeline + status panel)."""
+    db = request.app.state.db
+    recs = db.get_unowned_recommendations(
+        limit=_RECOMMENDATIONS_PAGE, offset=0,
+    )
+    return templates.TemplateResponse(
+        request, "recommendations.html",
+        _ctx(
+            request,
+            nav_active="recommendations",
+            recs=recs,
+            next_offset=_RECOMMENDATIONS_PAGE,
+            has_more=len(recs) == _RECOMMENDATIONS_PAGE,
+            monitor_modes=_MONITOR_MODES,
+            popular_default=_popular_default(db),
+            # Shared add-status panel state, rendered inline like the Add page
+            # so a revisit mid-add shows the running import.
+            **_add_status_ctx(),
+        ),
+    )
+
+
+@router.get("/ui/partials/recommendations", include_in_schema=False)
+def recommendations_rows(request: Request, offset: int = 0):
+    """Pagination fragment for the discovery page — the next page of rows plus
+    a fresh Load-more button (or nothing when the list is exhausted)."""
+    db = request.app.state.db
+    offset = max(0, offset)
+    recs = db.get_unowned_recommendations(
+        limit=_RECOMMENDATIONS_PAGE, offset=offset,
+    )
+    return templates.TemplateResponse(
+        request, "_recommendations_rows.html",
+        _ctx(
+            request,
+            recs=recs,
+            next_offset=offset + _RECOMMENDATIONS_PAGE,
+            has_more=len(recs) == _RECOMMENDATIONS_PAGE,
+            popular_default=_popular_default(db),
+        ),
     )
 
 

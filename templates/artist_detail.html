@@ -125,4 +125,12 @@
 <div id="albums-wrap">
   {% include "_albums_table.html" %}
 </div>
+
+{# Related artists you own, similar to this one. Lazy-loaded after first paint
+   (hx-trigger=load) so the albums table never waits on it; the fragment
+   renders nothing when no owned artist is related, keeping the page clean for
+   the common case. #}
+<div id="related-artists"
+     hx-get="/ui/artists/{{ artist.id }}/related"
+     hx-trigger="load" hx-swap="innerHTML"></div>
 {% endblock %}

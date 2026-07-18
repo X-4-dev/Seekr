@@ -154,6 +154,35 @@ SECTIONS = (
                 value_type="int", min_value=1, max_value=100,
                 default="10",
             ),
+            Setting(
+                "SEEKR_BUILD_SIMILAR_GRAPH", KIND_PLAIN, "on",
+                "After a sync, store each artist's Last.fm + ListenBrainz "
+                "similar-artists list so the artist page can show Related "
+                "Artists you own and the Recommendations page can rank ones "
+                "you don't. Off leaves those lists empty and skips the fetch.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
+                "SEEKR_SIMILAR_TTL_DAYS", KIND_PLAIN, "30",
+                "How long stored similar-artist edges stay fresh. A sync or "
+                "backfill re-fetches an artist's related artists only once "
+                "they are older than this, so re-syncs inside the window cost "
+                "no extra API calls.",
+                editable=True,
+                value_type="int", min_value=1, max_value=3650,
+                default="30",
+            ),
+            Setting(
+                "SEEKR_SIMILAR_COUNT", KIND_PLAIN, "40",
+                "How many related artists to store per artist. Larger gives "
+                "richer Related Artists and Recommendations lists at the cost "
+                "of a bit more work during the initial backfill.",
+                editable=True,
+                value_type="int", min_value=1, max_value=100,
+                default="40",
+            ),
         ),
     },
     {

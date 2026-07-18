@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Discover — seekr{% endblock %}
+{% block content %}
+<p class="eyebrow">Discover</p>
+<h1>Recommended artists</h1>
+<p class="lead">Artists your library keeps pointing at but you don't own yet,
+  ranked by how many of your artists list them as related (Last.fm + ListenBrainz
+  similarity). The more of your artists point at someone, the higher they sit.
+  Add one and seekr pulls it in, marking its popular releases wanted.</p>
+
+{# Shared add-status panel — each row's Add button swaps its outcome in here,
+   and it polls itself while an add runs (one add at a time). The aria-live
+   wrapper sits outside the swapped node so transitions are announced. #}
+<div aria-live="polite">
+  {% include "_add_status.html" %}
+</div>
+
+{% if recs %}
+<ul id="rec-list" class="rec-list">
+  {% include "_recommendations_rows.html" %}
+</ul>
+{% else %}
+<p class="muted">No recommendations yet. Once your artists' related-artist lists
+  are built (they fill in as artists sync, or run the similar-graph backfill),
+  the ones you don't own will surface here.</p>
+{% endif %}
+{% endblock %}

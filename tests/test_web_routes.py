@@ -4119,5 +4119,92 @@ class RedactUrlTest(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RelatedArtistsRouteTest(_RouteFixture):
+    def test_related_fragment_lists_owned_neighbour(self):
+        seed = self._artist("Radiohead", sid="1", mb_id="mbid-radiohead")
+        owned = self._artist("Thom Yorke", sid="2", mb_id="mbid-thom")
+        self.db.replace_artist_similar(seed, [
+            {"name": "Thom Yorke", "mbid": "mbid-thom"},
+            {"name": "Unowned Neighbour", "mbid": "mbid-x"},
+        ])
+        r = self.client.get(f"/ui/artists/{seed}/related", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Thom Yorke", r.text)
+        self.assertIn(f"/ui/artists/{owned}", r.text)
+        # Only owned neighbours appear.
+        self.assertNotIn("Unowned Neighbour", r.text)
+
+    def test_related_fragment_empty_when_none(self):
+        seed = self._artist("Solo", sid="1")
+        r = self.client.get(f"/ui/artists/{seed}/related", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Related Artists", r.text)
+
+    def test_related_fragment_404_for_unknown_artist(self):
+        r = self.client.get("/ui/artists/999999/related", headers=_HEADERS)
+        self.assertEqual(r.status_code, 404)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RecommendationsRouteTest(_RouteFixture):
+    def _seed_recommendation(self):
+        # Two owned artists both point at one unowned neighbour.
+        a1 = self._artist("A1", sid="1", mb_id="mbid-a1")
+        a2 = self._artist("A2", sid="2", mb_id="mbid-a2")
+        for a in (a1, a2):
+            self.db.replace_artist_similar(a, [
+                {"name": "Rising Star", "mbid": "mbid-rising"},
+            ])
+
+    def test_page_lists_recommendation(self):
+        self._seed_recommendation()
+        r = self.client.get("/ui/recommendations", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Rising Star", r.text)
+        self.assertIn("2 of your artists", r.text)
+
+    def test_partial_pagination(self):
+        self._seed_recommendation()
+        r = self.client.get(
+            "/ui/partials/recommendations?offset=0", headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Rising Star", r.text)
+
+    def test_empty_state(self):
+        r = self.client.get("/ui/recommendations", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("No recommendations yet", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class SimilarBackfillEndpointTest(_RouteFixture):
+    def test_passes_batch_and_ttl(self):
+        with patch.object(
+            main, "backfill_similar_graph",
+            return_value={"processed": 3, "stored": 9, "remaining": 0},
+        ) as bf:
+            r = self.client.post(
+                "/import/similar-backfill", headers=_HEADERS,
+                json={"batch": 50, "ttl_days": 7},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["processed"], 3)
+        self.assertEqual(bf.call_args.kwargs["batch"], 50)
+        self.assertEqual(bf.call_args.kwargs["ttl_days"], 7)
+
+    def test_defaults(self):
+        with patch.object(
+            main, "backfill_similar_graph",
+            return_value={"processed": 0, "stored": 0, "remaining": 0},
+        ) as bf:
+            self.client.post(
+                "/import/similar-backfill", headers=_HEADERS, json={},
+            )
+        self.assertEqual(bf.call_args.kwargs["batch"], 200)
+        self.assertIsNone(bf.call_args.kwargs["ttl_days"])
+
+
 if __name__ == "__main__":
     unittest.main()

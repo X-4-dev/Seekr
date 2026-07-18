@@ -233,6 +233,7 @@ _DOWNLOADER_ALLOW = [
     _compile("GET", r"/ui/genres"),                   # Browse-by-genre subpage
     _compile("GET", r"/ui/artists/{id}"),             # Artist page
     _compile("GET", r"/ui/artists/{id}/albums"),      # Album table fragment
+    _compile("GET", r"/ui/artists/{id}/related"),     # Related-artists (owned) fragment
     _compile("GET", r"/ui/albums/{id}/tracks"),       # Track listing / audition
     _compile("GET", r"/ui/albums/{id}/stream"),       # Audition audio stream
     _compile("GET", r"/ui/albums/{id}/download"),     # Per-album ZIP
@@ -281,6 +282,8 @@ _USER_EXTRA_ALLOW = [
     _compile("POST", r"/ui/wanted/reorder"),          # Drag-reorder the queue
     _compile("GET", r"/ui/imports"),                  # Import activity page
     _compile("GET", r"/ui/partials/import-activity"), # Import activity: poll
+    _compile("GET", r"/ui/recommendations"),          # Related-artists discovery page
+    _compile("GET", r"/ui/partials/recommendations"), # Recommendations: pagination
 ]
 _USER_ALLOW = _DOWNLOADER_ALLOW + _USER_EXTRA_ALLOW
 

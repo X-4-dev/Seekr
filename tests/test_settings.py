@@ -43,6 +43,8 @@ class CatalogTest(unittest.TestCase):
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
                 "SEEKR_DEDUPE_ALBUMS", "SEEKR_POPULAR_TRACKS_DEFAULT",
+                "SEEKR_BUILD_SIMILAR_GRAPH", "SEEKR_SIMILAR_TTL_DAYS",
+                "SEEKR_SIMILAR_COUNT",
                 "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
                 "SEEKR_COLLECTION_MODE", "SEEKR_COLLECTION_URL",
             ]),

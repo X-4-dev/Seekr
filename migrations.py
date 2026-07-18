@@ -687,6 +687,52 @@ def _m017_album_files(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 018: related-artists similarity edges (the Related Artists feature)
+#
+# Last.fm and ListenBrainz both expose a per-artist "similar artists" ranking,
+# which sync unions into one list. Until now those edges were used only to seed
+# imports and then discarded. This table persists them so the artist page can
+# list the related artists you *own* (join to artists) and a discovery page can
+# rank the related artists you *don't* own by how many of your artists point at
+# them — without re-hitting the rate-limited APIs on every view.
+#
+#   one row per (owned source artist -> ranked neighbour)
+#
+# The neighbour is stored by name (+ its normalized form, matching
+# artists.normalized_name so ownership can be resolved by a case/accent-folded
+# name match) and its MusicBrainz id when the source supplied one (Last.fm often
+# omits it). `rank` is the 0-based position in the merged similar list, which
+# already encodes similarity ordering — no score is stored. A refresh replaces
+# an artist's rows wholesale (delete + insert), like the other materialized
+# tables. The FK cascades: dropping an artist clears its edges.
+# ---------------------------------------------------------------------------
+
+
+def _m018_artist_similar(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS artist_similar (
+            artist_id     INTEGER NOT NULL
+                REFERENCES artists(id) ON DELETE CASCADE,
+            neighbor_name TEXT    NOT NULL,
+            neighbor_norm TEXT    NOT NULL DEFAULT '' COLLATE NOCASE,
+            neighbor_mbid TEXT,
+            rank          INTEGER NOT NULL,
+            fetched_at    TEXT    NOT NULL,
+            PRIMARY KEY (artist_id, rank)
+        );
+
+        -- Ownership resolution + discovery aggregation lookups (neighbour ->
+        -- matching owned artist by mbid or folded name).
+        CREATE INDEX IF NOT EXISTS idx_artist_similar_mbid
+            ON artist_similar(neighbor_mbid);
+        CREATE INDEX IF NOT EXISTS idx_artist_similar_norm
+            ON artist_similar(neighbor_norm);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -705,6 +751,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("015_album_aliases", _m015_album_aliases, False),
     ("016_users_disabled", _m016_users_disabled, False),
     ("017_album_files", _m017_album_files, False),
+    ("018_artist_similar", _m018_artist_similar, False),
 ]
 
 

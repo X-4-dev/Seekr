@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import art_cache
+import settings as settings_module
 import sync
 from db import Database
 from sync import (
@@ -160,13 +161,37 @@ class _FakeDeezer:
 
 
 class _FakeLastfm:
-    def __init__(self, bio=None):
+    def __init__(self, bio=None, similar=None):
         self._bio = bio
+        # similar: ranked list[dict] {name, mbid} the sync/related paths read.
+        self._similar = similar or []
         self.calls: list[dict] = []
+        self.similar_calls: list[dict] = []
 
     def artist_bio(self, *, mbid=None, name=None):
         self.calls.append({"mbid": mbid, "name": name})
         return self._bio
+
+    def similar_artists(self, name, count=25, *, offset=0):
+        self.similar_calls.append(
+            {"name": name, "count": count, "offset": offset}
+        )
+        return list(self._similar)[offset:offset + count]
+
+
+class _FakeListenBrainz:
+    """Minimal ListenBrainz stand-in for the similar-artist union."""
+
+    def __init__(self, similar_map=None):
+        # similar_map: {seed_mbid -> list[dict] {name, mbid}}
+        self._similar_map = similar_map or {}
+        self.similar_calls: list[dict] = []
+
+    def similar_artists(self, mbid, count=25, *, offset=0):
+        self.similar_calls.append(
+            {"mbid": mbid, "count": count, "offset": offset}
+        )
+        return list(self._similar_map.get(mbid, []))[offset:offset + count]
 
 
 class _FakeRegistry:
@@ -174,11 +199,14 @@ class _FakeRegistry:
     same priority/ordered_sources surface sync.py consults."""
 
     def __init__(self, *, discogs=None, musicbrainz=None, deezer=None,
-                 lastfm=None, order=("discogs", "musicbrainz", "deezer")):
+                 lastfm=None, listenbrainz=None,
+                 order=("discogs", "musicbrainz", "deezer")):
         self.discogs = discogs or _FakeDiscogs()
         self.musicbrainz = musicbrainz or _FakeMB()
         self.deezer = deezer or _FakeDeezer()
         self.lastfm = lastfm or _FakeLastfm()
+        # None models a partial registry (sync.py getattr-guards it).
+        self.listenbrainz = listenbrainz
         self._order = list(order)
 
     def priority(self, source):
@@ -1134,6 +1162,133 @@ class WarmArtForArtistTest(_SyncDBFixture):
             report = sync.sync_artist(reg, self.db, aid)
         self.assertEqual(report.errors, [])
         self.assertIsNotNone(self.db.get_artist(aid)["synced_at"])
+
+
+class FetchSimilarForArtistTest(unittest.TestCase):
+    def test_merges_lastfm_and_listenbrainz(self):
+        reg = _FakeRegistry(
+            lastfm=_FakeLastfm(similar=[{"name": "LF1", "mbid": None}]),
+            listenbrainz=_FakeListenBrainz(
+                similar_map={"seed-mbid": [{"name": "LB1", "mbid": "m-lb1"}]}
+            ),
+        )
+        out = sync.fetch_similar_for_artist(
+            reg, {"name": "Seed", "mb_id": "seed-mbid"}, count=10,
+        )
+        names = [a["name"] for a in out]
+        self.assertIn("LF1", names)
+        self.assertIn("LB1", names)
+
+    def test_no_mbid_skips_listenbrainz(self):
+        lb = _FakeListenBrainz(similar_map={"x": [{"name": "LB1", "mbid": "m"}]})
+        reg = _FakeRegistry(
+            lastfm=_FakeLastfm(similar=[{"name": "LF1", "mbid": None}]),
+            listenbrainz=lb,
+        )
+        out = sync.fetch_similar_for_artist(
+            reg, {"name": "Seed", "mb_id": None}, count=10,
+        )
+        self.assertEqual([a["name"] for a in out], ["LF1"])
+        self.assertEqual(lb.similar_calls, [])  # never seeded without an mbid
+
+    def test_lastfm_failure_degrades(self):
+        class _Boom(_FakeLastfm):
+            def similar_artists(self, *a, **k):
+                raise RuntimeError("lastfm boom")
+
+        reg = _FakeRegistry(lastfm=_Boom())
+        out = sync.fetch_similar_for_artist(
+            reg, {"name": "Seed", "mb_id": None}, count=10,
+        )
+        self.assertEqual(out, [])
+
+
+class RefreshSimilarSafeTest(_SyncDBFixture):
+    def _artist(self, name="Seed", mb_id="seed-mbid"):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=mb_id or name,
+            name=name, mb_id=mb_id,
+        )
+        return aid
+
+    def test_stores_edges(self):
+        aid = self._artist()
+        reg = _FakeRegistry(
+            lastfm=_FakeLastfm(similar=[{"name": "N1", "mbid": None}]),
+            listenbrainz=_FakeListenBrainz(
+                similar_map={"seed-mbid": [{"name": "N2", "mbid": "m2"}]}
+            ),
+        )
+        stored = sync._refresh_similar_safe(reg, self.db, aid)
+        self.assertEqual(stored, 2)
+        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+
+    def test_noop_when_disabled(self):
+        aid = self._artist()
+        self.db.set_setting(settings_module.db_key("SEEKR_BUILD_SIMILAR_GRAPH"), "0")
+        reg = _FakeRegistry(lastfm=_FakeLastfm(similar=[{"name": "N1", "mbid": None}]))
+        self.assertEqual(sync._refresh_similar_safe(reg, self.db, aid), 0)
+        self.assertTrue(self.db.artist_similar_stale(aid, ttl_days=30))
+
+    def test_noop_when_fresh(self):
+        aid = self._artist()
+        self.db.replace_artist_similar(aid, [{"name": "Existing", "mbid": None}])
+        lf = _FakeLastfm(similar=[{"name": "New", "mbid": None}])
+        reg = _FakeRegistry(lastfm=lf)
+        # Fresh edges (ttl default 30) -> skip the fetch entirely.
+        self.assertEqual(sync._refresh_similar_safe(reg, self.db, aid), 0)
+        self.assertEqual(lf.similar_calls, [])
+
+
+class BackfillSimilarGraphTest(_SyncDBFixture):
+    def _artist(self, name, mb_id):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=mb_id, name=name, mb_id=mb_id,
+        )
+        return aid
+
+    def test_processes_and_is_resumable(self):
+        self._artist("A1", "m-a1")
+        self._artist("A2", "m-a2")
+        reg = _FakeRegistry(
+            lastfm=_FakeLastfm(similar=[{"name": "N", "mbid": None}]),
+        )
+        first = sync.backfill_similar_graph(reg, self.db, batch=1)
+        self.assertEqual(first["processed"], 1)
+        self.assertEqual(first["remaining"], 1)
+        second = sync.backfill_similar_graph(reg, self.db, batch=10)
+        self.assertEqual(second["processed"], 1)
+        self.assertEqual(second["remaining"], 0)
+        # A third pass has nothing left to do.
+        third = sync.backfill_similar_graph(reg, self.db, batch=10)
+        self.assertEqual(third["processed"], 0)
+        self.assertEqual(third["remaining"], 0)
+
+    def test_disabled_gate_does_no_work(self):
+        self._artist("A1", "m-a1")
+        self.db.set_setting(settings_module.db_key("SEEKR_BUILD_SIMILAR_GRAPH"), "0")
+        reg = _FakeRegistry(lastfm=_FakeLastfm(similar=[{"name": "N", "mbid": None}]))
+        result = sync.backfill_similar_graph(reg, self.db, batch=10)
+        self.assertEqual(result["processed"], 0)
+
+
+class SyncArtistSimilarHookTest(_SyncDBFixture):
+    def test_sync_populates_similar_edges(self):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="10", name="Test",
+            discogs_id=10, mb_id="seed-mbid", monitor_mode="all",
+        )
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                albums=[(RemoteAlbum("Alpha", 2000, "Album",
+                                     source_album_id="100"), 100)],
+                tracks={100: [RemoteTrack(1, 1, "Song A")]},
+            ),
+            lastfm=_FakeLastfm(similar=[{"name": "Neighbour", "mbid": None}]),
+        )
+        sync.sync_artist(reg, self.db, aid)
+        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
 
 
 if __name__ == "__main__":

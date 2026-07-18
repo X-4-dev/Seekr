@@ -22,6 +22,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [CLI reference](#cli-reference)
 - [API reference](#api-reference)
 - [Importers](#importers)
+- [Related artists & discovery](#related-artists--discovery)
 - [Artwork & biographies](#artwork--biographies)
 - [Downloading your albums](#downloading-your-albums)
 - [Auditioning owned albums](#auditioning-owned-albums)
@@ -94,7 +95,7 @@ Login establishes a signed-cookie session, which also authorises JSON API calls 
 Three permission groups exist:
 
 - **admin** — full access (everything below).
-- **user** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm** (tag and similar), and **Wanted** pages (including removing wanted releases and reordering the queue). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
+- **user** — browse the whole library, mark albums/artists wanted, and use the **Add**, **Last.fm** (tag and similar), **Discover**, and **Wanted** pages (including removing wanted releases and reordering the queue). They can't mark ownership, un-want from an artist page, change an artist's monitoring (the monitor control is hidden on Add/Last.fm too), run a sync, or reach Settings/Users.
 - **downloader** — restricted to the Library and artist pages, sees only *owned* albums there, and can audition their tracks in the browser, download per-track, and use the per-album and full-discography ZIP downloads. Can't reach the **Download log** (that's admin-only).
 
 Every page, control, and mutation outside a group's remit is hidden in the UI **and** refused by the server (`webauth.can_access` is the allowlist the middleware enforces).
@@ -102,11 +103,12 @@ Every page, control, and mutation outside a group's remit is hidden in the UI **
 | Page | Path | What it does |
 |---|---|---|
 | **Library** | `/ui` | Paged, A–Z jump-rail listing of monitored artists with images. Infinite-scroll (HTMX), search box, and a **Genres** tab that opens a genre picker; picking a genre filters the library to it. |
-| **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort, owned-filter, and release-type-filter controls (the type dropdown lists only the types actually present on this artist, in canonical order). Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. For an **owned** album whose files are mounted, the "tracks" panel becomes an **audition player** — click any track to play it in the browser, with auto-advance and album-to-album chaining, plus a per-track download alongside the whole-album ZIP (see [Auditioning owned albums](#auditioning-owned-albums)). |
+| **Artist detail** | `/ui/artists/{id}` | Hero image + biography, genre tags (linking into the filtered library), and the album table with sort, owned-filter, and release-type-filter controls (the type dropdown lists only the types actually present on this artist, in canonical order). Inline actions: toggle owned/wanted per album, want-all, change monitor mode, fetch a track listing on demand, re-sync the artist, delete, and (when enabled) ZIP downloads. Below the discography, a **Related Artists** strip lists the artists *you own* that Last.fm/ListenBrainz consider similar, each linking to its page (see [Related artists & discovery](#related-artists--discovery)). For an **owned** album whose files are mounted, the "tracks" panel becomes an **audition player** — click any track to play it in the browser, with auto-advance and album-to-album chaining, plus a per-track download alongside the whole-album ZIP (see [Auditioning owned albums](#auditioning-owned-albums)). |
 | **Add** | `/ui/add` | Discogs artist search → add + initial sync (runs in the background with a live status panel). A **Want** dropdown chooses what to mark wanted on add: nothing, the whole discography, or *popular releases only* (the albums holding the artist's top tracks — see `SEEKR_POPULAR_TRACKS_DEFAULT`). |
 | **Last.fm tag** | `/ui/lastfm` | Import the top artists of a Last.fm tag (background job + polling status panel). Shares the Add page's monitor-mode and **Want** scope controls, plus a **Skip** offset to page past artists already imported from earlier runs. |
 | **Last.fm similar** | `/ui/lastfm-similar` | Import the artists Last.fm considers **similar** to a seed artist you name — same background job, monitor-mode, Want scope, and Skip offset as the tag importer (see [Last.fm tag importer](#lastfm-tag-importer)). |
 | **Spotify** | `/ui/spotify` | Import a **public Spotify playlist** — no Spotify account or API key needed (see [Spotify playlist importer](#spotify-playlist-importer)). Two modes: add every credited artist, or track-level (add primary artists and mark only the albums containing the playlist's tracks wanted). |
+| **Discover** | `/ui/recommendations` | Artists your library keeps pointing at but you don't own yet, ranked by how many of your artists list them as related (Last.fm + ListenBrainz similarity). One-click **Add** pulls a recommendation into the library (marking its popular releases wanted), reusing the Add page's background job. See [Related artists & discovery](#related-artists--discovery). |
 | **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. Artist groups can be **dragged into a manual order**; that order is persisted and drives the order the downloader works the queue (it flows through `GET /wanted` — see [Step 6](#step-6--the-wanted-list)). Un-reordered artists stay in date-added (FIFO) order behind any you've ranked. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
 | **Downloader** | `/ui/downloader` | *(admin only)* Status and control for a [Soularr](#downloader-soularr) downloader on the tailnet: live admitted/transferring/pending counts and a Run / Pause / Resume control. Liveness is read from Soularr's heartbeat (a stale one shows as **Down**), so a crashed daemon can't masquerade as running. |
@@ -124,7 +126,7 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 
 Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Settings fall into three buckets:
 
-- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), `SEEKR_MUSIC_ROOT`, `SEEKR_DEDUPE_ALBUMS`, `SEEKR_POPULAR_TRACKS_DEFAULT`, and `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`.
+- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), `SEEKR_MUSIC_ROOT`, `SEEKR_DEDUPE_ALBUMS`, `SEEKR_POPULAR_TRACKS_DEFAULT`, the related-artists knobs (`SEEKR_BUILD_SIMILAR_GRAPH`, `SEEKR_SIMILAR_TTL_DAYS`, `SEEKR_SIMILAR_COUNT`), and `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`.
 - **Restart-required** — baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts). These are flagged "applies after restart" on the page, which offers a restart button.
 - **Env-only** — sensitive values (tokens, keys, passwords, secrets, and `PROXY_URL`) are never editable from the browser and render masked.
 
@@ -137,6 +139,9 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
 | `SEEKR_DEDUPE_ALBUMS` | No | When on (default), a post-sync pass merges albums that are the same release spelled differently across sources (e.g. "Splitting The Atom" vs "Splitting The Atom EP") once their tracklists prove identical, and remembers the merged-away title so a later sync doesn't re-create it. Set to `0` to leave such duplicates as separate rows. Applies live. |
 | `SEEKR_POPULAR_TRACKS_DEFAULT` | No | Default top-track count for the "popular releases only" want scope on the Add and Last.fm (tag/similar) importers: the albums containing the artist's N most-streamed tracks (Last.fm, Deezer fallback) are marked wanted. Range 1–100. Default: `10`. Applies live. |
+| `SEEKR_BUILD_SIMILAR_GRAPH` | No | When on (default), each artist sync stores that artist's Last.fm + ListenBrainz similar-artists list, powering the artist page's **Related Artists** strip and the **Discover** page. Set to `0` to skip the fetch and leave those lists empty. Applies live. See [Related artists & discovery](#related-artists--discovery). |
+| `SEEKR_SIMILAR_TTL_DAYS` | No | How long stored similar-artist edges stay fresh: a sync or backfill re-fetches an artist's related artists only once they're older than this, so re-syncs inside the window cost no extra API calls. Range 1–3650. Default: `30`. Applies live. |
+| `SEEKR_SIMILAR_COUNT` | No | How many related artists to store per artist. Larger gives richer Related Artists / Discover lists at the cost of a bit more work during the initial backfill. Range 1–100. Default: `40`. Applies live. |
 | `SEEKR_GENRE_MIN_SHARE` | No | Minimum fraction (0–1) of an artist's genre-tagged albums a genre must appear on to count as that artist's genre — drives the displayed tags, the genre filter, and the genres-page counts alike. Raise toward `0.5` for core-only genres. The aggregation is materialized into the `artist_genres` table and rebuilt automatically when this (or any other genre knob) changes, so an edit shows up on the next page load with no re-scan. Default: `0.30`. |
 | `SEEKR_GENRE_MIN_ALBUMS_FOR_AGG` | No | Small-catalog fallback: artists with this many or fewer genre-tagged albums keep all their genres (too little to aggregate). Default: `2`. |
 | `SEEKR_GENRE_MAX_PER_ARTIST` | No | Hard cap on genres shown per artist — of those clearing the share rule, only the top N by popularity (album count) are kept. Default: `5`. |
@@ -677,6 +682,20 @@ curl -X POST http://localhost:8000/import/lastfm-similar \
 
 `skip` (default `0`) pages past the first N results — handy for pulling a second batch from the same tag/seed without re-importing the ones you already have. Both endpoints run the work synchronously in the request and return the same `{requested, added, already_existing, no_mbid, failed}` summary (the similar import also echoes the resolved `seed_artist`).
 
+### Related-artists backfill
+
+```bash
+# Build/refresh the persisted similar-artist edges for one batch of stale
+# artists (those with missing or aged-out edges). Resumable — call repeatedly
+# until "remaining" is 0. See Related artists & discovery for the driver script.
+curl -X POST http://localhost:8000/import/similar-backfill \
+  -H "Content-Type: application/json" \
+  -d '{"batch": 200}'
+# => {"processed": 200, "stored": 7431, "remaining": 1840}
+```
+
+`batch` (default `200`, max `5000`) caps how many artists this call processes; optional `ttl_days` overrides `SEEKR_SIMILAR_TTL_DAYS` for what counts as stale (`0` forces a full re-fetch). Honours `SEEKR_BUILD_SIMILAR_GRAPH` — a disabled graph does no work and just reports the current `remaining`. The [`diagnostics/backfill_similar.py`](#related-artists--discovery) driver loops this until the whole library is filled.
+
 ### Users
 
 Account and permission-group management — the JSON counterpart of the admin-only Users page, used by the `seekr user` CLI. Roles are `admin` (full access), `user` (browse + mark wanted + Add/Last.fm/Wanted), and `downloader` (Library + owned-album downloads only); see [Web UI](#web-ui) for the full breakdown. Passwords must be at least 8 characters and are never returned (responses omit the hash).
@@ -857,6 +876,38 @@ Two modes, chosen per import:
 - **Track-level** — only each track's *primary* artist is added, and instead of wanting whole discographies, seekr matches each playlist track title against the artist's synced albums and marks just the best containing album wanted (studio releases beat live albums and compilations; already-owned albums satisfy the track and mark nothing). Titles that don't match anything are counted and listed in the result panel.
 
 Matching is exact (accent/punctuation-folded) rather than fuzzy, so a remaster suffix or retitled edit can land in the unmatched list — visible, never silently wrong. Playlists are read up to 2000 tracks; longer ones are truncated and flagged. The Spotify requests are deliberately few (one page per 100 tracks) and never go through the rotating proxy, since the anonymous session is tied to the IP that captured it.
+
+---
+
+## Related artists & discovery
+
+Last.fm and ListenBrainz each publish a per-artist "similar artists" ranking. seekr merges the two into one deduplicated list (Last.fm seeded by name, ListenBrainz by MusicBrainz id) and **persists** it, so it can surface related artists in two places without re-hitting the rate-limited APIs on every page view:
+
+- **Related Artists** on the artist page — the artists *you already own* that are similar to the one you're viewing, in similarity order, each linking to its page. This is the default, read-only surface (visible to every role that can see artist pages).
+- **Discover** (`/ui/recommendations`, admin/user) — the flip side: artists your library keeps pointing at but you **don't** own, ranked by how many of your artists list them as related ("your library most points at these"). Each row has a one-click **Add** that runs the normal add-and-sync and marks the artist's popular releases wanted.
+
+### How the edges get built
+
+Similarity is stored in an `artist_similar` table, one row per *(your artist → ranked neighbour)*. Whether a neighbour is one you own is resolved at query time (by MusicBrainz id or folded name), so the lists stay correct as you add and remove artists — no rebuild needed.
+
+Edges are populated two ways, both gated by `SEEKR_BUILD_SIMILAR_GRAPH` (on by default):
+
+- **On sync** — every artist sync refreshes that artist's edges if they're missing or older than `SEEKR_SIMILAR_TTL_DAYS` (default 30). So a normal full sync warms the whole graph as a side effect, and steady-state syncing keeps it current for free.
+- **Backfill** — to fill an existing library up front (rather than waiting for the next full sync), run the host-side driver, which loops `POST /import/similar-backfill` in resumable batches until every artist is covered:
+
+  ```bash
+  # Fill the whole library (uses SEEKR_URL / SEEKR_API_KEY, like the other host tools)
+  python -m diagnostics.backfill_similar
+
+  # Bigger batches, a single batch, or force a full re-fetch regardless of age
+  python -m diagnostics.backfill_similar --batch 500
+  python -m diagnostics.backfill_similar --once
+  python -m diagnostics.backfill_similar --ttl-days 0
+  ```
+
+  Each batch fetches `SEEKR_SIMILAR_COUNT` (default 40) neighbours per artist through the same rate-limited source clients as sync, so a large library takes a while — watch progress with `docker logs -f seekr`. It's idempotent and safe to interrupt; a re-run resumes where it left off.
+
+Turning `SEEKR_BUILD_SIMILAR_GRAPH` off stops the fetching and leaves both lists empty (existing edges are kept, just not refreshed).
 
 ---
 
@@ -1200,7 +1251,8 @@ There's no separate config to back up — settings live in environment variables
 │   ├── diagnose_resolution.py# Collection folders bound to the wrong same-named artist
 │   ├── diagnose_proxy.py #   Raw proxy stickiness / rotation / idle behaviour
 │   ├── diagnose_sync.py  #   Reproduce a real sync's HTTP through the proxy
-│   └── dedupe_albums.py  #   One-time cross-source duplicate cleanup (see Diagnostics)
+│   ├── dedupe_albums.py  #   One-time cross-source duplicate cleanup (see Diagnostics)
+│   └── backfill_similar.py# Fill the related-artists similarity graph (needs a running server)
 │
 ├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
 │                         #   Self-contained: includes the HTTP client,
@@ -1228,7 +1280,7 @@ There's no separate config to back up — settings live in environment variables
 
 ## Diagnostics
 
-`diagnostics/` holds five standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>` (or `python -m diagnostics.<script>`). The ones that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
+`diagnostics/` holds six standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>` (or `python -m diagnostics.<script>`). The ones that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
 
 | Script | Purpose | Needs |
 |---|---|---|
@@ -1237,6 +1289,7 @@ There's no separate config to back up — settings live in environment variables
 | `diagnose_proxy.py` | Raw proxy behaviour for the per-lane rate-limit model — `sticky`, `rotate`, `concurrent`, `idle`, `all`. Instruments urllib3's connection creation to tell genuine connection *reuse* from a silent *reconnect*. Self-contained (only `requests`/`urllib3`). | `PROXY_URL` / `PROXY_IP_COUNT`. |
 | `diagnose_sync.py` | Reproduce a real sync's HTTP through the proxy — for "a plain GET passes the proxy but an actual sync fails". Drives the **real** source clients against live artists, so request shapes, auth, keep-alive, the rate limiter, the retry budget, and the 429 re-GET match production. Reuses `diagnose_proxy`'s connection counter. No DB needed. | `PROXY_URL` plus the source env vars; subcommands `discogs` / `musicbrainz` / `deezer` / `sync` / `retry` / `all`. |
 | `dedupe_albums.py` | **One-time** cross-source duplicate cleanup — finds every album pair that is the same release under differently-spelled titles with identical tracklists and merges each cluster into one canonical row (recording aliases so a later sync won't re-create them). Dry-run by default; `--apply` performs the merges (irreversible — back up first), `--artist <id>` scopes to one. Uses the same `db.Database.dedupe_artist` logic as the live post-sync hook, so it can't disagree with it. Only needed to clean up history predating `SEEKR_DEDUPE_ALBUMS`. | The seekr DB. |
+| `backfill_similar.py` | Fill the [related-artists](#related-artists--discovery) similarity graph for the whole library up front, instead of waiting for the next full sync to warm it. Loops `POST /import/similar-backfill` in resumable batches until every artist's edges are stored. `--batch N`, `--once`, `--ttl-days D` (0 = re-fetch all). Pure HTTP client — the running server does the rate-limited fetching. | A running seekr server (`SEEKR_URL` / `SEEKR_API_KEY`). |
 
 ```bash
 # Examples (run from the repo root)
@@ -1244,6 +1297,7 @@ python diagnostics/diagnose_albums.py survey
 python diagnostics/diagnose_proxy.py concurrent
 python diagnostics/diagnose_sync.py all
 python -m diagnostics.dedupe_albums            # dry run; add --apply to merge
+python -m diagnostics.backfill_similar         # fill the related-artists graph
 
 # Inside the container (the scripts aren't baked in — copy them first)
 docker cp diagnostics seekr:/app/diagnostics
