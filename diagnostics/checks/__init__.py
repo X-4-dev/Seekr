@@ -121,6 +121,21 @@ def sweep_main(registry: Registry, argv: Optional[list[str]], prog: str,
 
     role = os.environ.get("SEEKR_DIAG_ROLE") or None
     ctx = ctx_factory() if ctx_factory else {}
-    results = registry.run(role=role, ctx=ctx)
+    try:
+        results = registry.run(role=role, ctx=ctx)
+    finally:
+        close_ctx(ctx)
     print(render_json(results) if args.json else render_text(results))
     return exit_code(results)
+
+
+def close_ctx(ctx: Mapping) -> None:
+    """Release any closeable resource a ctx_factory opened (today: the db
+    sweep's read-only connection — leaving it open keeps the file locked
+    on Windows)."""
+    conn = ctx.get("conn") if hasattr(ctx, "get") else None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
