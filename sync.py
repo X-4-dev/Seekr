@@ -2079,17 +2079,15 @@ GENRE_CHUNK = TAGS_BATCH  # release-group mbids per ListenBrainz metadata call
 
 def _write_genres_for_rg_map(
     sources: SourceRegistry, db: Database, rg_by_album: dict[int, str],
-    tags: Optional[dict] = None,
 ) -> int:
-    """Fetch (unless `tags` supplied) and write ListenBrainz genres for a
+    """Fetch and write ListenBrainz genres for a
     ``{album_id: release_group_mbid}`` map, via ``set_album_genres_bulk``. Only
     albums whose release-group returned genres are written. Returns the number
     of albums written. ``getattr``-guarded on the LB source (0 when absent)."""
     lb = getattr(sources, "listenbrainz", None)
     if lb is None or not rg_by_album:
         return 0
-    if tags is None:
-        tags = lb.release_group_tags(list(set(rg_by_album.values())))
+    tags = lb.release_group_tags(list(set(rg_by_album.values())))
     items = [
         (album_id, tags[rg])
         for album_id, rg in rg_by_album.items()

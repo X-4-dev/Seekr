@@ -1606,8 +1606,12 @@ def listenbrainz_genres_import(
 
 @router.get("/ui/partials/listenbrainz-genres-status", include_in_schema=False)
 def partial_lb_genres_status(request: Request, poll: int = 0):
-    state = _lb_genres_import_state
+    # Lock before state: the job writes its final state and only then releases,
+    # so a not-running read here guarantees the state read below is the final
+    # summary/error — the reverse order can catch a finishing job and render a
+    # blank, no-longer-polling panel.
     running = _lb_genres_import_lock.locked()
+    state = _lb_genres_import_state
     return _lb_genres_status_response(
         request,
         running=running,
