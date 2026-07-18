@@ -1102,6 +1102,41 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def albums_needing_genres(
+        self, limit: Optional[int] = None, *, include_owned: bool = False,
+    ) -> list[dict]:
+        """Albums that are candidates for the ListenBrainz genre backfill.
+
+        Default: unowned albums that have a release-group mbid and no genres
+        yet — the gap the backfill fills. With ``include_owned`` also every
+        owned album that has a release-group mbid, regardless of existing
+        genres (they are to be overwritten). Each row is
+        ``{album_id, mb_release_group_id, owned}``, id-ordered so ``limit``
+        yields a stable, resumable window. Read-only.
+        """
+        if include_owned:
+            where = (
+                "mb_release_group_id IS NOT NULL AND mb_release_group_id != '' "
+                "AND (owned = 1 OR NOT EXISTS "
+                "(SELECT 1 FROM album_genres g WHERE g.album_id = albums.id))"
+            )
+        else:
+            where = (
+                "owned = 0 AND mb_release_group_id IS NOT NULL "
+                "AND mb_release_group_id != '' AND NOT EXISTS "
+                "(SELECT 1 FROM album_genres g WHERE g.album_id = albums.id)"
+            )
+        sql = (
+            "SELECT id AS album_id, mb_release_group_id, owned "
+            f"FROM albums WHERE {where} ORDER BY id"
+        )
+        params: list = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
     # Track-fetch scopes. Maps a scope name to the SQL predicate selecting
     # which albums are candidates for track fetching:
     #   missing -> monitored, unowned albums (the historic default; owned

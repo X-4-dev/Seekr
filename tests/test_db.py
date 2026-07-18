@@ -1625,5 +1625,46 @@ class DownloadLogTest(_DBFixture):
         self.assertEqual(len(self.db.list_download_log()), 1)
 
 
+class AlbumsNeedingGenresTest(_DBFixture):
+    """albums_needing_genres: candidate selection for the LB genre backfill."""
+
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test Artist",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Unowned NoGenre", 2001, mb_release_group_id="rg-a"),
+            _album_record("Unowned Genred", 2002, mb_release_group_id="rg-b"),
+            _album_record("Unowned NoRG", 2003),
+            _album_record("Owned Genred", 2004, mb_release_group_id="rg-c"),
+        ])
+        self.al = {a["title"]: a for a in self.db.get_albums_for_artist(self.aid)}
+        # One unowned album already has genres (Phase 5 can genre unowned rows).
+        self.db.set_album_genres(self.al["Unowned Genred"]["id"], ["rock"])
+        # One owned album with scanned genres.
+        self.db.set_owned(self.al["Owned Genred"]["id"], True)
+        self.db.set_album_genres(self.al["Owned Genred"]["id"], ["scanned"])
+
+    def test_default_is_unowned_ungenred_with_rg(self):
+        rows = self.db.albums_needing_genres()
+        self.assertEqual({r["album_id"] for r in rows},
+                         {self.al["Unowned NoGenre"]["id"]})
+        self.assertEqual(rows[0]["mb_release_group_id"], "rg-a")
+        self.assertEqual(rows[0]["owned"], 0)
+
+    def test_include_owned_adds_owned_regardless_of_genres(self):
+        rows = self.db.albums_needing_genres(include_owned=True)
+        self.assertEqual({r["album_id"] for r in rows}, {
+            self.al["Unowned NoGenre"]["id"],
+            self.al["Owned Genred"]["id"],
+        })
+
+    def test_limit_windows_by_id(self):
+        rows = self.db.albums_needing_genres(include_owned=True, limit=1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["album_id"], self.al["Unowned NoGenre"]["id"])
+
+
 if __name__ == "__main__":
     unittest.main()
