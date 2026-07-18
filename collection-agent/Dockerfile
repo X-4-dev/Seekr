@@ -30,14 +30,23 @@ COPY collection_agent.py pathsafe.py ./
 COPY seekr /usr/local/bin/seekr
 COPY collection-agent/run.sh ./
 
-RUN sed -i 's/\r$//' run.sh /usr/local/bin/seekr \
-    && chmod +x run.sh /usr/local/bin/seekr
+# Diagnostics suite (`docker exec collection-agent seekr-diag …`) with the
+# real matching.py it imports — copied from the repo root, not hand-copied,
+# so it can't drift the way the CLI's embedded matcher can.
+COPY matching.py ./
+COPY diagnostics/ ./diagnostics/
+COPY diagnostics/seekr-diag /usr/local/bin/seekr-diag
+
+RUN sed -i 's/\r$//' run.sh /usr/local/bin/seekr /usr/local/bin/seekr-diag \
+    && chmod +x run.sh /usr/local/bin/seekr /usr/local/bin/seekr-diag
 
 # Byte-serving agent (proxied by the Seekr server over the tailnet).
 EXPOSE 8266
 
 ENV PYTHONUNBUFFERED=1
 ENV IN_DOCKER=Yes
+# Gates which seekr-diag commands this image offers (see diagnostics/cli.py).
+ENV SEEKR_DIAG_ROLE=agent
 # The collection mount the agent serves and the CLI scans. Both default here so
 # `seekr scan` needs no path argument inside the container.
 ENV SEEKR_COLLECTION_ROOT=/music

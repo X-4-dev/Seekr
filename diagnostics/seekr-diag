@@ -1,0 +1,6 @@
+#!/bin/sh
+# seekr-diag — umbrella entry point for the in-image diagnostics suite.
+# Installed to /usr/local/bin in both the server and collection-agent images;
+# PYTHONPATH is pinned to /app so it works from any working directory.
+export PYTHONPATH="/app${PYTHONPATH:+:$PYTHONPATH}"
+exec python -m diagnostics.cli "$@"

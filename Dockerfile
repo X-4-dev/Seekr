@@ -63,11 +63,22 @@ COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/
 
-# Environment.
+# Diagnostics suite (`docker exec seekr seekr-diag …`) plus the one
+# operational tool that needs the DB file (seekr-diag dedupe). The other
+# tools/ scripts are host-side API drivers and stay out of the image.
+COPY --chown=seekr:seekr diagnostics/ ./diagnostics/
+COPY --chown=seekr:seekr tools/__init__.py tools/dedupe_albums.py ./tools/
+COPY diagnostics/seekr-diag /usr/local/bin/seekr-diag
+RUN sed -i 's/\r$//' /usr/local/bin/seekr-diag \
+ && chmod +x /usr/local/bin/seekr-diag
+
+# Environment. SEEKR_DIAG_ROLE gates which seekr-diag commands this image
+# offers (see diagnostics/cli.py).
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    SEEKR_DB_PATH=/data/seekr.db
+    SEEKR_DB_PATH=/data/seekr.db \
+    SEEKR_DIAG_ROLE=server
 
 # Drop privileges before exposing anything network-facing.
 USER seekr

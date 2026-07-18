@@ -65,6 +65,24 @@ docker exec -it collection-agent seekr scan --incremental
 docker exec -it collection-agent seekr scan
 ```
 
+## Diagnostics
+
+The image bundles the [`seekr-diag`](../README.md#diagnostics) suite with
+`SEEKR_DIAG_ROLE=agent`, so the collection-side diagnostics run next to the
+files:
+
+```sh
+docker exec collection-agent seekr-diag doctor      # mount, server reach + key, mutagen, /data, disk
+docker exec collection-agent seekr-diag files       # zero-byte audio, audio-less album folders, root junk
+docker exec collection-agent seekr-diag resolution  # folders the scan binds to the wrong artist
+```
+
+`resolution` needs the monitored-library data the server holds; it fetches it
+automatically over the server API using the same `SEEKR_URL` / `SEEKR_API_KEY`
+the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
+`dedupe`) are refused here with a pointer to run them in the seekr container;
+`seekr-diag --help` lists what's available.
+
 ## Environment
 
 | Variable | Default | Purpose |

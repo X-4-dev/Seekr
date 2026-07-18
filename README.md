@@ -1293,13 +1293,19 @@ There's no separate config to back up — settings live in environment variables
 │   ├── deezer.py         #   Deezer client (releases + artist images)
 │   └── lastfm.py         #   Last.fm client (tag → top artists; artist bios)
 │
-├── diagnostics/          # Standalone dev/ops diagnostics (NOT in the image)
+├── diagnostics/          # Diagnostics suite — shipped in BOTH images as `seekr-diag`
+│   ├── cli.py            #   The seekr-diag dispatcher (role-gated command table)
 │   ├── diagnose_albums.py#   Why a multi-source album merge failed (needs DB)
 │   ├── diagnose_resolution.py# Collection folders bound to the wrong same-named artist
 │   ├── diagnose_proxy.py #   Raw proxy stickiness / rotation / idle behaviour
 │   ├── diagnose_sync.py  #   Reproduce a real sync's HTTP through the proxy
-│   ├── dedupe_albums.py  #   One-time cross-source duplicate cleanup (see Diagnostics)
-│   └── backfill_similar.py# Fill the related-artists similarity graph (needs a running server)
+│   ├── seekr-diag        #   /usr/local/bin shim installed by both Dockerfiles
+│   └── checks/           #   Check framework + db / files / doctor sweeps
+│
+├── tools/                # Host-side one-shot operational tools (see tools/README.md)
+│   ├── dedupe_albums.py  #   One-time cross-source duplicate cleanup (also in-image: seekr-diag dedupe)
+│   ├── backfill_similar.py# Fill the related-artists similarity graph (needs a running server)
+│   └── import_listenbrainz.py# One-off ListenBrainz top-albums chart import (needs a running server)
 │
 ├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
 │                         #   Self-contained: includes the HTTP client,
@@ -1327,28 +1333,52 @@ There's no separate config to back up — settings live in environment variables
 
 ## Diagnostics
 
-`diagnostics/` holds six standalone troubleshooting scripts. They are **dev/ops tools, not part of the runtime image** — the Dockerfile deliberately doesn't copy them, so the production container stays minimal. Run them from the repo root; each is launched directly with `python diagnostics/<script>.py <subcommand>` (or `python -m diagnostics.<script>`). The ones that import seekr's own modules add the repo root to `sys.path` themselves, so they work from any working directory (and from inside the container if you copy them in with `docker cp`).
+The diagnostics suite ships **inside both Docker images** behind one umbrella command, `seekr-diag`, so a production problem can be diagnosed where the data lives:
+
+```bash
+docker exec seekr seekr-diag doctor              # server container
+docker exec collection-agent seekr-diag doctor   # collection-agent container (remote mode)
+seekr-diag --help                                # lists the commands available in that container
+```
+
+Each image sets `SEEKR_DIAG_ROLE`, and the dispatcher only offers the commands that can work there:
+
+| Command | What it does | server | agent |
+|---|---|:-:|:-:|
+| `doctor` | Quick health sweep (seconds): DB reachability, config smells, one ping per source through the real clients, proxy echo, art cache, collection mode/mount — or, on the agent: `/music` mount, server reachability + API-key validity, mutagen, `/data` writability, disk space. Points at the deep command to run next. | ✓ | ✓ |
+| `db` | Deep **read-only** DB integrity sweep: `integrity_check`/`foreign_key_check`, migration level, genre-aggregation drift, stale wanted albums (search black hole), admin-lockout and alias-shadow smells. | ✓ | |
+| `files` | Collection sweep: zero-byte/unstattable audio, album folders without audio, junk at the root; on the server it also diffs the m017 file manifests against disk. | ✓ | ✓ |
+| `resolution` | Which folders the scan would bind to the **wrong same-named artist**. On the agent it fetches DB-side data over the server API automatically (`--via db\|api` to force). | ✓ | ✓ |
+| `albums` | Why a multi-source album merge failed (`survey` / `artist <id>` / `mb-probe`). | ✓ | |
+| `proxy` | Raw proxy stickiness / rotation / idle behaviour (`sticky` / `rotate` / `concurrent` / `idle` / `all`). | ✓ | |
+| `sync` | Reproduce a real sync's HTTP through the proxy with the real source clients. | ✓ | |
+| `dedupe` | The one *mutating* command: one-time cross-source duplicate-album merge ([tools/dedupe_albums.py](tools/README.md)). Dry-run by default; `--apply` is irreversible — back up first. | ✓ | |
+
+Sweep commands (`doctor` / `db` / `files`) take `--json` for machine-readable output and exit non-zero only when something is a hard FAIL, so they can sit in cron. Everything except `dedupe --apply` is read-only (`mode=ro` — a diagnostic can never take the server's writer lock).
+
+The suite also runs from a host checkout (`python -m diagnostics.cli <command>`, or each script directly with `python diagnostics/<script>.py <subcommand>`); with no `SEEKR_DIAG_ROLE` set, every command is available. The one-shot **operational** scripts (state-changing imports/backfills) are not diagnostics and live in [`tools/`](tools/README.md).
+
+Per-script details for the four standalone diagnostics:
 
 | Script | Purpose | Needs |
 |---|---|---|
 | `diagnose_albums.py` | Why a multi-source album merge failed — `survey` finds artists whose album rows are missing a cross-source ID the artist row has; `artist <id>` re-pulls from MB/Discogs and diffs against the DB; `mb-probe` checks a raw MusicBrainz response. | The seekr DB (`SEEKR_DB_PATH`, else `./seekr.db`); the `artist`/`mb-probe` subcommands also read the same `DISCOGS_TOKEN` / `MB_TOKEN` / `USER_AGENT` env vars sync.py uses. |
-| `diagnose_resolution.py` | Which collection folders the scan would bind to the **wrong same-named artist** (or fail to match). Reproduces `seekr scan`'s folder→artist binding offline and uses the files' MusicBrainz tags as ground truth to classify each miss (misrouted / missing / discography gap / unmonitored / ambiguous). Read-only. | The seekr DB and the on-disk, beets-tagged library. |
+| `diagnose_resolution.py` | Which collection folders the scan would bind to the **wrong same-named artist** (or fail to match). Reproduces `seekr scan`'s folder→artist binding offline and uses the files' MusicBrainz tags as ground truth to classify each miss (misrouted / missing / discography gap / unmonitored / ambiguous). Read-only. | The on-disk, beets-tagged library, plus DB-side data from either the seekr DB directly or a running server's API (`SEEKR_URL` / `SEEKR_API_KEY`; auto-selected, `--via db\|api` to force). |
 | `diagnose_proxy.py` | Raw proxy behaviour for the per-lane rate-limit model — `sticky`, `rotate`, `concurrent`, `idle`, `all`. Instruments urllib3's connection creation to tell genuine connection *reuse* from a silent *reconnect*. Self-contained (only `requests`/`urllib3`). | `PROXY_URL` / `PROXY_IP_COUNT`. |
 | `diagnose_sync.py` | Reproduce a real sync's HTTP through the proxy — for "a plain GET passes the proxy but an actual sync fails". Drives the **real** source clients against live artists, so request shapes, auth, keep-alive, the rate limiter, the retry budget, and the 429 re-GET match production. Reuses `diagnose_proxy`'s connection counter. No DB needed. | `PROXY_URL` plus the source env vars; subcommands `discogs` / `musicbrainz` / `deezer` / `sync` / `retry` / `all`. |
-| `dedupe_albums.py` | **One-time** cross-source duplicate cleanup — finds every album pair that is the same release under differently-spelled titles with identical tracklists and merges each cluster into one canonical row (recording aliases so a later sync won't re-create them). Dry-run by default; `--apply` performs the merges (irreversible — back up first), `--artist <id>` scopes to one. Uses the same `db.Database.dedupe_artist` logic as the live post-sync hook, so it can't disagree with it. Only needed to clean up history predating `SEEKR_DEDUPE_ALBUMS`. | The seekr DB. |
-| `backfill_similar.py` | Fill the [related-artists](#related-artists--discovery) similarity graph for the whole library up front, instead of waiting for the next full sync to warm it. Loops `POST /import/similar-backfill` in resumable batches until every artist's edges are stored. `--batch N`, `--once`, `--ttl-days D` (0 = re-fetch all). Pure HTTP client — the running server does the rate-limited fetching. | A running seekr server (`SEEKR_URL` / `SEEKR_API_KEY`). |
-
 ```bash
-# Examples (run from the repo root)
-python diagnostics/diagnose_albums.py survey
-python diagnostics/diagnose_proxy.py concurrent
-python diagnostics/diagnose_sync.py all
-python -m tools.dedupe_albums            # dry run; add --apply to merge
-python -m tools.backfill_similar         # fill the related-artists graph
+# Inside the containers
+docker exec seekr seekr-diag doctor
+docker exec seekr seekr-diag db --json
+docker exec seekr seekr-diag albums survey
+docker exec seekr seekr-diag proxy concurrent
+docker exec seekr seekr-diag dedupe            # dry run; add --apply to merge
+docker exec collection-agent seekr-diag resolution
 
-# Inside the container (the scripts aren't baked in — copy them first)
-docker cp diagnostics seekr:/app/diagnostics
-docker exec seekr python /app/diagnostics/diagnose_albums.py survey
+# From a host checkout (role-ungated)
+python -m diagnostics.cli doctor
+python diagnostics/diagnose_sync.py all
+python -m tools.backfill_similar               # operational tool, not a diagnostic
 ```
 
 ---
