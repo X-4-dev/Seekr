@@ -12,9 +12,14 @@ the folder can latch onto the wrong row — so an album that is genuinely owned
 under the *correct* row reads back as "not-in-discography", and an artist whose
 only monitored row is a same-named impostor never matches at all.
 
-This script reproduces that folder→artist binding offline against the live DB +
-the on-disk library, lists every album folder the scan would fail to match, and
-classifies WHY. It changes nothing.
+This script reproduces that folder→artist binding offline against the monitored
+library + the on-disk collection, lists every album folder the scan would fail
+to match, and classifies WHY. It changes nothing.
+
+DB-side data comes through a provider: the DB file directly when present
+(server image / host checkout), or the Seekr server's HTTP API (SEEKR_URL /
+SEEKR_API_KEY) on the collection agent, where the library is local but the DB
+is not. `--via db|api` overrides the auto-selection.
 
 Ground truth comes from beets tags. The collection is beets-managed with a
 predictable layout (mirrors `seekr import-collection`):
@@ -267,26 +272,24 @@ def _folder_tag_ids(album_dirs: list[Path]) -> list[str]:
 
 
 # --- DB access --------------------------------------------------------------
-class _DB:
-    """Read-only views of the live DB, mirroring the caches the scan builds
-    from GET /artists (by_name / by_mb / by_discogs / by_deezer) plus lazy
-    per-artist discography lookups."""
+class ResolutionProvider:
+    """Read-only views of the monitored library, mirroring the caches the
+    scan builds from GET /artists (by_name / by_mb / by_discogs / by_deezer)
+    plus lazy per-artist discography lookups.
 
-    def __init__(self, path: str):
-        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        self.conn.row_factory = sqlite3.Row
-        self.by_name: dict[str, list[sqlite3.Row]] = defaultdict(list)
-        self.by_mb: dict[str, sqlite3.Row] = {}
-        self.by_discogs: dict[int, sqlite3.Row] = {}
-        self.by_deezer: dict[int, sqlite3.Row] = {}
-        self.artist: dict[int, sqlite3.Row] = {}
+    Two implementations share this surface so a resolution run classifies
+    folders identically on either side of the tailnet: SqliteProvider reads
+    the DB file directly (server image / host checkout); ApiProvider fetches
+    the same data over the Seekr HTTP API (collection agent). Artist and
+    album records are mappings with the same keys in both."""
+
+    def _index_artists(self, rows) -> None:
+        self.by_name = defaultdict(list)
+        self.by_mb = {}
+        self.by_discogs = {}
+        self.by_deezer = {}
+        self.artist = {}
         self._albums_cache: dict[int, list[dict]] = {}
-        self._load_artists()
-
-    def _load_artists(self) -> None:
-        rows = self.conn.execute(
-            "SELECT id, name, mb_id, discogs_id, deezer_id FROM artists"
-        ).fetchall()
         for r in rows:
             self.artist[r["id"]] = r
             self.by_name[artist_lookup_key(r["name"])].append(r)
@@ -301,25 +304,27 @@ class _DB:
         cached = self._albums_cache.get(artist_id)
         if cached is None:
             cached = [
-                {"title": r["title"], "year": r["year"], "owned": r["owned"],
+                {"title": r["title"], "year": r["year"],
+                 "owned": int(r["owned"] or 0),
                  "mb_release_group_id": r["mb_release_group_id"]}
-                for r in self.conn.execute(
-                    "SELECT title, year, owned, mb_release_group_id "
-                    "FROM albums WHERE artist_id=?",
-                    (artist_id,),
-                )
+                for r in self._fetch_albums(artist_id)
             ]
             self._albums_cache[artist_id] = cached
         return cached
 
-    def rows_for_tag_ids(self, tag_ids: list[str],
-                         credit: str) -> list[sqlite3.Row]:
+    def _fetch_albums(self, artist_id: int):
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+    def rows_for_tag_ids(self, tag_ids: list[str], credit: str) -> list:
         """Map raw artist-id tags to monitored DB rows, the way the scan's
         tag-resolution does. MB UUIDs are globally unique so a hit is taken as-is;
         numeric (Discogs/Deezer) ids are name-validated against the folder credit
         because the two id spaces overlap and a bare numeric routinely collides
         with an unrelated artist (mirrors the scan's _cache_hit_for_tag_id fix)."""
-        out: list[sqlite3.Row] = []
+        out: list = []
         seen: set[int] = set()
         for tid in tag_ids:
             cls = _classify_id(tid)
@@ -338,17 +343,87 @@ class _DB:
         return out
 
 
-def _resolve_db_path() -> str:
-    path = os.environ.get("SEEKR_DB_PATH", "seekr.db")
-    if not os.path.exists(path):
-        print(f"error: DB not found at {path}", file=sys.stderr)
-        print(
-            "hint: set SEEKR_DB_PATH to your seekr.db "
-            "(in Docker usually /data/seekr.db inside the container)",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    return path
+class SqliteProvider(ResolutionProvider):
+    """Direct read-only DB access (file: URI, mode=ro)."""
+
+    def __init__(self, path: str):
+        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.conn.row_factory = sqlite3.Row
+        self._index_artists(self.conn.execute(
+            "SELECT id, name, mb_id, discogs_id, deezer_id FROM artists"
+        ).fetchall())
+
+    def _fetch_albums(self, artist_id: int):
+        return self.conn.execute(
+            "SELECT title, year, owned, mb_release_group_id "
+            "FROM albums WHERE artist_id=?", (artist_id,))
+
+    def close(self) -> None:
+        self.conn.close()
+
+
+class ApiProvider(ResolutionProvider):
+    """The same data over the Seekr HTTP API — how the collection agent
+    (library but no DB file) runs this diagnostic. Uses the slim /artists
+    shape the scan CLI uses; albums are fetched lazily per artist, which is
+    the same N+1 pattern `seekr scan` already tolerates over the tailnet."""
+
+    def __init__(self, base_url: str, api_key: str = ""):
+        self._base = base_url.rstrip("/")
+        self._headers = {"X-API-Key": api_key} if api_key else {}
+        self._index_artists(self._get_json("/artists?slim=true"))
+
+    def _get_json(self, path: str):
+        import json
+        import urllib.request
+
+        request = urllib.request.Request(self._base + path,
+                                         headers=self._headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.loads(response.read())
+
+    def _fetch_albums(self, artist_id: int):
+        return self._get_json(f"/artists/{artist_id}/albums")
+
+
+# Legacy alias: older tests/scripts construct the direct-DB flavor as _DB.
+_DB = SqliteProvider
+
+
+class ProviderUnavailable(Exception):
+    """Neither a DB file nor a server URL is available (or the forced --via
+    choice lacks its prerequisite)."""
+
+
+def provider_class_for(via: Optional[str], db_path: str,
+                       api_url: Optional[str]) -> type:
+    """Pick the data layer: explicit --via wins; otherwise a DB file on disk
+    means direct sqlite, else a configured SEEKR_URL means the API."""
+    if via == "db":
+        if not os.path.exists(db_path):
+            raise ProviderUnavailable(
+                f"--via db but no DB file at {db_path} (set SEEKR_DB_PATH)")
+        return SqliteProvider
+    if via == "api":
+        if not api_url:
+            raise ProviderUnavailable("--via api but SEEKR_URL is unset")
+        return ApiProvider
+    if os.path.exists(db_path):
+        return SqliteProvider
+    if api_url:
+        return ApiProvider
+    raise ProviderUnavailable(
+        f"no DB file at {db_path} and SEEKR_URL is unset — set SEEKR_DB_PATH "
+        f"(direct) or SEEKR_URL/SEEKR_API_KEY (via the server API)")
+
+
+def select_provider(via: Optional[str], db_path: str,
+                    api_url: Optional[str],
+                    api_key: str) -> ResolutionProvider:
+    cls = provider_class_for(via, db_path, api_url)
+    if cls is SqliteProvider:
+        return SqliteProvider(db_path)
+    return ApiProvider(api_url or "", api_key)
 
 
 def _resolve_root(arg: Optional[str]) -> Path:
@@ -553,10 +628,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                          f"(repeatable): {', '.join(_ORDER)}")
     ap.add_argument("--quiet", action="store_true",
                     help="print only the summary counts, not each folder")
+    ap.add_argument("--via", choices=("db", "api"), default=None,
+                    help="data source: 'db' reads SEEKR_DB_PATH directly, "
+                         "'api' fetches from a Seekr server (SEEKR_URL / "
+                         "SEEKR_API_KEY). Default: db file if present, "
+                         "else the API — the agent container lands on api.")
     args = ap.parse_args(argv)
 
     root = _resolve_root(args.root)
-    db = _DB(_resolve_db_path())
+    try:
+        db = select_provider(
+            via=args.via,
+            db_path=os.environ.get("SEEKR_DB_PATH", "seekr.db"),
+            api_url=os.environ.get("SEEKR_URL") or None,
+            api_key=os.environ.get("SEEKR_API_KEY", ""),
+        )
+    except ProviderUnavailable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     read_tags = not args.no_tags
     if read_tags and not _HAVE_MUTAGEN:
         print("warning: mutagen not installed — running in --no-tags mode "
