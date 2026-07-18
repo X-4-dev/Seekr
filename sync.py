@@ -33,7 +33,7 @@ from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.lastfm import LastfmClient
-from sources.listenbrainz import ListenBrainzClient
+from sources.listenbrainz import ListenBrainzClient, TAGS_BATCH
 from sources.musicbrainz import MusicBrainzClient
 from sources.spotify_scrape import SpotifyScrapeClient
 
@@ -2358,6 +2358,97 @@ def _apply_genre_tags(
     if items:
         db.set_album_genres_bulk(items)
     return len(items)
+
+
+GENRE_CHUNK = TAGS_BATCH  # release-group mbids per ListenBrainz metadata call
+
+
+def enrich_library_genres(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    limit: Optional[int] = None,
+    overwrite_owned: bool = False,
+    progress: Optional[Callable[[int, int, int], None]] = None,
+    max_workers: Optional[int] = None,
+) -> dict:
+    """Backfill ListenBrainz genre tags across the library.
+
+    Selects candidate albums (unowned + ungenred + release-group-mbid'd; plus,
+    with ``overwrite_owned``, every owned album with a release-group mbid),
+    groups them by release-group, and fetches tags in parallel chunks of
+    ``GENRE_CHUNK`` — one ListenBrainz request per chunk on a bounded pool. All
+    DB writes happen on this (single) thread as each chunk completes, so there
+    are no concurrent SQLite writers. An album is written only when its
+    release-group returned genres, so an LB-empty owned album keeps its file
+    genres. ``progress(done_chunks, total_chunks, albums_tagged)`` is invoked
+    from this single-threaded loop after each chunk.
+
+    Returns ``{albums_considered, release_groups, chunks, albums_tagged,
+    owned_overwritten, overwrite_owned, errors}``.
+    """
+    lb = getattr(sources, "listenbrainz", None)
+    rows = db.albums_needing_genres(limit, include_owned=overwrite_owned)
+
+    albums_by_rg: dict[str, list[int]] = {}
+    owned_by_album: dict[int, int] = {}
+    for r in rows:
+        rg = (r["mb_release_group_id"] or "").strip()
+        if not rg:
+            continue
+        albums_by_rg.setdefault(rg, []).append(r["album_id"])
+        owned_by_album[r["album_id"]] = r["owned"]
+
+    rgs = list(albums_by_rg)
+    chunks = [rgs[i : i + GENRE_CHUNK] for i in range(0, len(rgs), GENRE_CHUNK)]
+
+    summary = {
+        "albums_considered": len(rows),
+        "release_groups": len(rgs),
+        "chunks": len(chunks),
+        "albums_tagged": 0,
+        "owned_overwritten": 0,
+        "overwrite_owned": overwrite_owned,
+        "errors": [],
+    }
+    if lb is None or not chunks:
+        return summary
+
+    workers = _clamp_workers(
+        max_workers if max_workers is not None
+        else min(len(chunks), default_parallel_artists(db))
+    )
+
+    done = 0
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="lbgenres",
+    ) as ex:
+        futures = {ex.submit(lb.release_group_tags, c): c for c in chunks}
+        for fut in as_completed(futures):
+            chunk = futures[fut]
+            try:
+                tags = fut.result()
+            except Exception as exc:
+                summary["errors"].append(str(exc))
+                log.exception("genre backfill chunk failed")
+                tags = {}
+            items: list = []
+            for rg in chunk:
+                genres = tags.get(rg)
+                if not genres:
+                    continue
+                for album_id in albums_by_rg.get(rg, ()):
+                    items.append((album_id, genres))
+            if items:
+                db.set_album_genres_bulk(items)
+                summary["albums_tagged"] += len(items)
+                summary["owned_overwritten"] += sum(
+                    1 for aid, _ in items if owned_by_album.get(aid)
+                )
+            done += 1
+            if progress:
+                progress(done, len(chunks), summary["albums_tagged"])
+    return summary
 
 
 def _import_artist_list(

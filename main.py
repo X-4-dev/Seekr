@@ -61,6 +61,7 @@ from sync import (
     backfill_similar_graph,
     build_sources_from_env,
     default_parallel_artists,
+    enrich_library_genres,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
@@ -455,6 +456,19 @@ class SimilarBackfillRequest(BaseModel):
     batch: int = Field(200, ge=1, le=5000)
     ttl_days: Optional[int] = Field(None, ge=0, le=3650)
     after_id: int = Field(0, ge=0)
+
+
+class ListenBrainzGenreBackfillRequest(BaseModel):
+    """Backfill ListenBrainz genre tags across the library.
+
+    Fills genres onto unowned albums that have a release-group mbid and no
+    genres yet. `limit` caps how many albums are considered this run (the pass
+    is idempotent/resumable — re-run to continue). `overwrite_owned` also
+    rewrites owned albums' genres with ListenBrainz's (only when LB has genres
+    for the album), replacing the genres read from your files.
+    """
+    limit: Optional[int] = Field(None, ge=1)
+    overwrite_owned: bool = False
 
 
 class AlbumGenresRequest(BaseModel):
@@ -1172,6 +1186,21 @@ def similar_backfill_endpoint(body: SimilarBackfillRequest):
     return backfill_similar_graph(
         sources, db,
         batch=body.batch, ttl_days=body.ttl_days, after_id=body.after_id,
+    )
+
+
+@app.post("/import/listenbrainz-genres")
+def import_listenbrainz_genres_endpoint(body: ListenBrainzGenreBackfillRequest):
+    """Backfill ListenBrainz genre tags across the library.
+
+    Runs synchronously and returns the summary (albums_considered /
+    release_groups / chunks / albums_tagged / owned_overwritten / errors). On a
+    large library this is very long — use `limit` to run it in chunks (it is
+    idempotent, so re-running continues where it left off). The interactive,
+    progress-reporting version is the admin panel on /ui/listenbrainz.
+    """
+    return enrich_library_genres(
+        sources, db, limit=body.limit, overwrite_owned=body.overwrite_owned,
     )
 
 

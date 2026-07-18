@@ -1300,6 +1300,115 @@ class ImportGenreBatchingTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# enrich_library_genres (library-wide genre backfill)
+# ---------------------------------------------------------------------------
+
+
+class _FakeLibraryGenresDb:
+    def __init__(self, rows):
+        self._rows = rows          # [{album_id, mb_release_group_id, owned}]
+        self.bulk_calls = []
+        self.needing_calls = []
+
+    def albums_needing_genres(self, limit=None, *, include_owned=False):
+        self.needing_calls.append({"limit": limit, "include_owned": include_owned})
+        return [dict(r) for r in self._rows]
+
+    def set_album_genres_bulk(self, items):
+        self.bulk_calls.append(list(items))
+        return []
+
+
+class _FakeRGTagsLB:
+    def __init__(self, by_rg, boom=None):
+        self.by_rg = by_rg          # {rg: [genres]}
+        self.boom = boom            # rg that raises when present in a chunk
+        self.calls = []
+
+    def release_group_tags(self, mbids, *, genres_only=True):
+        self.calls.append(list(mbids))
+        if self.boom is not None and self.boom in mbids:
+            raise RuntimeError("chunk failed")
+        want = set(mbids)
+        return {rg: list(g) for rg, g in self.by_rg.items() if rg in want}
+
+
+def _need(album_id, rg, owned=0):
+    return {"album_id": album_id, "mb_release_group_id": rg, "owned": owned}
+
+
+class EnrichLibraryGenresTest(unittest.TestCase):
+    def test_groups_writes_and_summary(self):
+        db = _FakeLibraryGenresDb([
+            _need(1, "rg-a"), _need(2, "rg-a"),   # two albums share a RG
+            _need(3, "rg-b"), _need(4, "rg-c"),   # rg-c has no tags
+        ])
+        lb = _FakeRGTagsLB({"rg-a": ["rock"], "rg-b": ["jazz"]})
+        summary = sync.enrich_library_genres(
+            SimpleNamespace(listenbrainz=lb), db, max_workers=2,
+        )
+        written = {aid: g for call in db.bulk_calls for (aid, g) in call}
+        self.assertEqual(written, {1: ["rock"], 2: ["rock"], 3: ["jazz"]})
+        self.assertEqual(summary["albums_considered"], 4)
+        self.assertEqual(summary["release_groups"], 3)
+        self.assertEqual(summary["albums_tagged"], 3)
+        self.assertEqual(summary["owned_overwritten"], 0)
+        self.assertFalse(summary["overwrite_owned"])
+
+    def test_overwrite_owned_passes_flag_and_tallies(self):
+        db = _FakeLibraryGenresDb([_need(1, "rg-a", owned=1), _need(2, "rg-b")])
+        lb = _FakeRGTagsLB({"rg-a": ["rock"], "rg-b": ["jazz"]})
+        summary = sync.enrich_library_genres(
+            SimpleNamespace(listenbrainz=lb), db,
+            overwrite_owned=True, max_workers=2,
+        )
+        self.assertTrue(db.needing_calls[0]["include_owned"])
+        self.assertEqual(summary["albums_tagged"], 2)
+        self.assertEqual(summary["owned_overwritten"], 1)  # only album 1 owned
+
+    def test_chunks_at_genre_chunk(self):
+        rows = [_need(i, f"rg-{i}") for i in range(3)]
+        db = _FakeLibraryGenresDb(rows)
+        lb = _FakeRGTagsLB({})   # no tags; we only count requests
+        with patch.object(sync, "GENRE_CHUNK", 1):
+            summary = sync.enrich_library_genres(
+                SimpleNamespace(listenbrainz=lb), db, max_workers=1,
+            )
+        self.assertEqual(len(lb.calls), 3)       # one request per RG
+        self.assertEqual(summary["chunks"], 3)
+
+    def test_progress_callback(self):
+        rows = [_need(i, f"rg-{i}") for i in range(3)]
+        db = _FakeLibraryGenresDb(rows)
+        lb = _FakeRGTagsLB({"rg-0": ["a"], "rg-1": ["b"], "rg-2": ["c"]})
+        seen = []
+        with patch.object(sync, "GENRE_CHUNK", 1):
+            summary = sync.enrich_library_genres(
+                SimpleNamespace(listenbrainz=lb), db, max_workers=1,
+                progress=lambda done, total, tagged: seen.append((done, total, tagged)),
+            )
+        self.assertEqual(seen[-1], (3, 3, 3))    # final: all chunks done
+        self.assertEqual(summary["albums_tagged"], 3)
+
+    def test_failed_chunk_tallied_others_land(self):
+        db = _FakeLibraryGenresDb([_need(1, "good"), _need(2, "BOOM")])
+        lb = _FakeRGTagsLB({"good": ["rock"]}, boom="BOOM")
+        with patch.object(sync, "GENRE_CHUNK", 1):
+            summary = sync.enrich_library_genres(
+                SimpleNamespace(listenbrainz=lb), db, max_workers=1,
+            )
+        self.assertEqual(summary["albums_tagged"], 1)   # good chunk still wrote
+        self.assertEqual(len(summary["errors"]), 1)
+
+    def test_absent_lb_source_noop(self):
+        db = _FakeLibraryGenresDb([_need(1, "rg-a")])
+        summary = sync.enrich_library_genres(SimpleNamespace(), db, max_workers=2)
+        self.assertEqual(db.bulk_calls, [])
+        self.assertEqual(summary["albums_tagged"], 0)
+        self.assertEqual(summary["release_groups"], 1)  # grouping still reported
+
+
+# ---------------------------------------------------------------------------
 # import_listenbrainz_similar_from_library (seed-from-library)
 # ---------------------------------------------------------------------------
 

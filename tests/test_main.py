@@ -360,6 +360,16 @@ class LastfmImportEndpointsTest(_MainFixture):
         with self.assertRaises(ValidationError):
             main.LastfmSimilarImportRequest(artist="x", popular_top_n=101)
 
+    def test_genre_backfill_endpoint_forwards_params(self):
+        with patch.object(main, "enrich_library_genres",
+                          return_value={"albums_tagged": 5}) as e:
+            res = main.import_listenbrainz_genres_endpoint(
+                main.ListenBrainzGenreBackfillRequest(limit=100, overwrite_owned=True))
+        self.assertEqual(res["albums_tagged"], 5)
+        kw = e.call_args.kwargs
+        self.assertEqual(kw["limit"], 100)
+        self.assertTrue(kw["overwrite_owned"])
+
 
 class SyncSingleTest(_MainFixture):
     def test_404(self):

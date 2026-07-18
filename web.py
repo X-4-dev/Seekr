@@ -69,6 +69,7 @@ from sources.listenbrainz import (
 from sync import (
     add_and_sync_artist,
     default_parallel_artists,
+    enrich_library_genres,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
     import_lastfm_similar,
@@ -321,6 +322,13 @@ _lb_library_import_lock = _lb_library_panel.lock
 _lb_chart_import_lock = _lb_chart_panel.lock
 _lb_fresh_import_lock = _lb_fresh_panel.lock
 _spotify_import_lock = _spotify_panel.lock
+
+# ListenBrainz library-wide genre backfill — admin-only, one job at a time.
+# progress holds {done, total, albums_tagged} while running.
+_lb_genres_import_lock = threading.Lock()
+_lb_genres_import_state: dict = {
+    "summary": None, "error": None, "progress": None,
+}
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -1347,6 +1355,101 @@ def listenbrainz_fresh_import(
 @router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
 def partial_lb_fresh_status(request: Request, poll: int = 0):
     return _lb_fresh_panel.poll_response(request, poll)
+
+
+def _lb_genres_status_response(
+    request: Request,
+    *,
+    running: bool = False,
+    progress: Optional[dict] = None,
+    summary: Optional[dict] = None,
+    error: Optional[str] = None,
+) -> Response:
+    """Render the genre-backfill status panel (admin-only surface)."""
+    return templates.TemplateResponse(
+        request, "_listenbrainz_genres_status.html",
+        _ctx(request, running=running, progress=progress, summary=summary,
+             error=error),
+    )
+
+
+@router.post("/ui/listenbrainz-genres", include_in_schema=False)
+def listenbrainz_genres_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    limit: int = Form(0),
+    overwrite_owned: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start the library-wide genre backfill in the background. Admin-only."""
+    global _lb_genres_import_state
+
+    if not _is_admin(request):
+        return _lb_genres_status_response(
+            request, running=_lb_genres_import_lock.locked(),
+            error="Admins only.",
+        )
+    if not _csrf_value_ok(request, csrf):
+        return _lb_genres_status_response(
+            request, running=_lb_genres_import_lock.locked(),
+            error="Session expired — reload and try again.",
+        )
+
+    limit_val = None if limit <= 0 else limit
+    overwrite = overwrite_owned.strip().lower() in ("on", "true", "1", "yes")
+
+    if not _lb_genres_import_lock.acquire(blocking=False):
+        return _lb_genres_status_response(request, running=True)
+
+    _lb_genres_import_state = {"summary": None, "error": None, "progress": None}
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _progress(done: int, total: int, tagged: int) -> None:
+        global _lb_genres_import_state
+        _lb_genres_import_state = {
+            "summary": None, "error": None,
+            "progress": {"done": done, "total": total, "albums_tagged": tagged},
+        }
+
+    def _run() -> None:
+        global _lb_genres_import_state
+        try:
+            summary = enrich_library_genres(
+                sources, db, limit=limit_val, overwrite_owned=overwrite,
+                progress=_progress,
+            )
+            _lb_genres_import_state = {
+                "summary": summary, "error": None, "progress": None,
+            }
+        except Exception:
+            log.exception("ListenBrainz genre backfill failed")
+            _lb_genres_import_state = {
+                "summary": None, "progress": None,
+                "error": "Backfill failed — check the server logs.",
+            }
+        finally:
+            _lb_genres_import_lock.release()
+
+    background_tasks.add_task(_run)
+    return _lb_genres_status_response(request, running=True)
+
+
+@router.get("/ui/partials/listenbrainz-genres-status", include_in_schema=False)
+def partial_lb_genres_status(request: Request, poll: int = 0):
+    # Lock before state: the job writes its final state and only then releases,
+    # so a not-running read here guarantees the state read below is the final
+    # summary/error — the reverse order can catch a finishing job and render a
+    # blank, no-longer-polling panel.
+    running = _lb_genres_import_lock.locked()
+    state = _lb_genres_import_state
+    return _lb_genres_status_response(
+        request,
+        running=running,
+        progress=state.get("progress") if running else None,
+        summary=None if running else state.get("summary"),
+        error=None if running else state.get("error"),
+    )
 
 
 # ---------------------------------------------------------------------------
