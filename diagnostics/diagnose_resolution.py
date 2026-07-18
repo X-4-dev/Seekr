@@ -539,7 +539,7 @@ _ORDER = [
 ]
 
 
-def main() -> None:
+def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Enumerate collection folders the scan resolves to the "
                     "wrong artist (or can't match). Read-only.",
@@ -553,7 +553,7 @@ def main() -> None:
                          f"(repeatable): {', '.join(_ORDER)}")
     ap.add_argument("--quiet", action="store_true",
                     help="print only the summary counts, not each folder")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     root = _resolve_root(args.root)
     db = _DB(_resolve_db_path())
@@ -595,7 +595,8 @@ def main() -> None:
         print("\n(ran without tag identity; NEEDS_TAGS entries can be split into "
               "MISROUTED_ARTIST vs MISSING_ARTIST by installing mutagen and "
               "re-running without --no-tags)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

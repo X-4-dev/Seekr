@@ -104,3 +104,23 @@ def render_text(results: Iterable[CheckResult]) -> str:
         for detail in r.details:
             lines.append(f"       - {detail}")
     return "\n".join(lines)
+
+
+def sweep_main(registry: Registry, argv: Optional[list[str]], prog: str,
+               description: str,
+               ctx_factory: Optional[Callable[[], Mapping]] = None) -> int:
+    """Shared argparse main for a sweep module: --json output, role from
+    SEEKR_DIAG_ROLE, exit 1 iff any FAIL."""
+    import argparse
+    import os
+
+    ap = argparse.ArgumentParser(prog=prog, description=description)
+    ap.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    role = os.environ.get("SEEKR_DIAG_ROLE") or None
+    ctx = ctx_factory() if ctx_factory else {}
+    results = registry.run(role=role, ctx=ctx)
+    print(render_json(results) if args.json else render_text(results))
+    return exit_code(results)

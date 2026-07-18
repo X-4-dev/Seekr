@@ -84,8 +84,13 @@ from sources.discogs import DiscogsError
 from sources.musicbrainz import MusicBrainzError
 
 # Reuse the proxy diagnostic's physical-connection counter and cred masker so
-# the two tools stay consistent.
-from diagnose_proxy import _ConnTracker, _mask_proxy
+# the two tools stay consistent. Package import first (seekr-diag dispatch);
+# bare-module fallback for direct `python diagnostics/diagnose_sync.py` runs,
+# where the script's own dir is sys.path[0].
+try:
+    from diagnostics.diagnose_proxy import _ConnTracker, _mask_proxy
+except ImportError:
+    from diagnose_proxy import _ConnTracker, _mask_proxy
 
 # Default test artists: large, well-known discographies that exist on all three
 # sources, so pagination actually spans multiple pages (real stickiness stress).

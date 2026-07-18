@@ -73,7 +73,7 @@ def _print_plan(artist_id: int, plan: dict) -> None:
         print(f"      merge [{v['id']}] {v['title']!r} ({v['source']})")
 
 
-def main() -> None:
+def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(
         description="Merge cross-source duplicate albums with identical "
                     "tracklists. Dry run by default.",
@@ -90,7 +90,7 @@ def main() -> None:
         "--quiet", action="store_true",
         help="print only the final summary, not each merge plan",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     db = _db()
     artist_ids = _artist_ids(db, args.artist)
@@ -125,7 +125,8 @@ def main() -> None:
     )
     if not args.apply and total_removed:
         print("Re-run with --apply to perform these merges.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
