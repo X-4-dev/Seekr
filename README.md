@@ -695,7 +695,7 @@ curl -X POST http://localhost:8000/import/similar-backfill \
 # => {"processed": 200, "stored": 7431, "remaining": 1840, "last_id": 245}
 ```
 
-`batch` (default `200`, max `5000`) caps how many artists this call processes; optional `ttl_days` overrides `SEEKR_SIMILAR_TTL_DAYS` for what counts as stale (`0` forces a full re-fetch); `after_id` (default `0`) is a resume cursor — only artists with a larger id are considered, and the response's `last_id` is what you pass as the next call's `after_id` so consecutive batches always advance (essential with `ttl_days: 0`, where a just-refetched artist still counts as stale). Honours `SEEKR_BUILD_SIMILAR_GRAPH` — a disabled graph does no work and just reports the current `remaining`. The [`diagnostics/backfill_similar.py`](#related-artists--discovery) driver loops this until the whole library is filled.
+`batch` (default `200`, max `5000`) caps how many artists this call processes; optional `ttl_days` overrides `SEEKR_SIMILAR_TTL_DAYS` for what counts as stale (`0` forces a full re-fetch); `after_id` (default `0`) is a resume cursor — only artists with a larger id are considered, and the response's `last_id` is what you pass as the next call's `after_id` so consecutive batches always advance (essential with `ttl_days: 0`, where a just-refetched artist still counts as stale). Honours `SEEKR_BUILD_SIMILAR_GRAPH` — a disabled graph does no work and just reports the current `remaining`. The [`tools/backfill_similar.py`](#related-artists--discovery) driver loops this until the whole library is filled.
 
 ### ListenBrainz import
 
@@ -944,12 +944,12 @@ Edges are populated two ways, both gated by `SEEKR_BUILD_SIMILAR_GRAPH` (on by d
 
   ```bash
   # Fill the whole library (uses SEEKR_URL / SEEKR_API_KEY, like the other host tools)
-  python -m diagnostics.backfill_similar
+  python -m tools.backfill_similar
 
   # Bigger batches, a single batch, or force a full re-fetch regardless of age
-  python -m diagnostics.backfill_similar --batch 500
-  python -m diagnostics.backfill_similar --once
-  python -m diagnostics.backfill_similar --ttl-days 0
+  python -m tools.backfill_similar --batch 500
+  python -m tools.backfill_similar --once
+  python -m tools.backfill_similar --ttl-days 0
   ```
 
   Each batch fetches `SEEKR_SIMILAR_COUNT` (default 40) neighbours per artist through the same rate-limited source clients as sync, so a large library takes a while — watch progress with `docker logs -f seekr`. It's idempotent and safe to interrupt; a re-run resumes where it left off.
@@ -1239,7 +1239,7 @@ This only happens with name-based addition (the CLI `add` command or `POST /arti
 Every request except `/health` and the docs paths needs `X-API-Key: <value>`. Don't forget to set `SEEKR_API_KEY` in your CLI environment as well as the server's `.env`.
 
 **Albums showing up twice for the same release**
-The sync-time deduplicator matches by normalised title, and the post-sync dedupe pass (`SEEKR_DEDUPE_ALBUMS`, on by default) additionally merges differently-titled rows whose *tracklists* are identical. What survives as two rows is a genuine edition difference — "Dummy" vs "Dummy: Deluxe Edition" with extra tracks — because the tracklists differ. To clean up duplicates that predate the dedupe pass, run `python -m diagnostics.dedupe_albums` (dry-run) then `--apply` (see [Diagnostics](#diagnostics)); true edition differences still need manual DB cleanup if you want them collapsed.
+The sync-time deduplicator matches by normalised title, and the post-sync dedupe pass (`SEEKR_DEDUPE_ALBUMS`, on by default) additionally merges differently-titled rows whose *tracklists* are identical. What survives as two rows is a genuine edition difference — "Dummy" vs "Dummy: Deluxe Edition" with extra tracks — because the tracklists differ. To clean up duplicates that predate the dedupe pass, run `python -m tools.dedupe_albums` (dry-run) then `--apply` (see [Diagnostics](#diagnostics)); true edition differences still need manual DB cleanup if you want them collapsed.
 
 **No download links appear in the web UI**
 Download links only show for albums that are both **owned** and **located**. Check, in order: (1) `SEEKR_MUSIC_ROOT` is set to the container-side mount path (e.g. `/music`) — if it's blank, every link is hidden; (2) the `/music` volume is actually mounted (`docker exec seekr ls /music` should list your library — recreate the container with `docker compose up -d` after editing the volume); (3) you've run a full, non-`--incremental` `seekr scan` since enabling the feature, so the server has learned each album's path. Manual owns carry no path until a scan finds them on disk.
@@ -1343,8 +1343,8 @@ There's no separate config to back up — settings live in environment variables
 python diagnostics/diagnose_albums.py survey
 python diagnostics/diagnose_proxy.py concurrent
 python diagnostics/diagnose_sync.py all
-python -m diagnostics.dedupe_albums            # dry run; add --apply to merge
-python -m diagnostics.backfill_similar         # fill the related-artists graph
+python -m tools.dedupe_albums            # dry run; add --apply to merge
+python -m tools.backfill_similar         # fill the related-artists graph
 
 # Inside the container (the scripts aren't baked in — copy them first)
 docker cp diagnostics seekr:/app/diagnostics

@@ -1177,7 +1177,7 @@ def similar_backfill_endpoint(body: SimilarBackfillRequest):
 
     Fetches each artist's Last.fm + ListenBrainz similar artists in parallel
     and stores them. Resumable: returns `{processed, stored, remaining,
-    last_id}`; call repeatedly (see diagnostics/backfill_similar.py), passing
+    last_id}`; call repeatedly (see tools/backfill_similar.py), passing
     each response's `last_id` as the next call's `after_id`, until `remaining`
     is 0 or a batch processes nothing. The on-sync hook keeps edges fresh
     thereafter. Honours SEEKR_BUILD_SIMILAR_GRAPH (a disabled graph does no
