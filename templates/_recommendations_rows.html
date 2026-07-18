@@ -9,7 +9,7 @@
   <div class="rec__body">
     <span class="rec__name">{{ r.name }}</span>
     <span class="rec__count" title="How many of your artists list this one as related">
-      {{ r.pointed_by }} of your artist{{ '' if r.pointed_by == 1 else 's' }}
+      {{ r.pointed_by }} of your artists
     </span>
     {% if r.mbid %}
     <a class="rec__ext" href="https://musicbrainz.org/artist/{{ r.mbid }}"

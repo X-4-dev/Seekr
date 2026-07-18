@@ -6,8 +6,10 @@ Seekr's on-sync hook keeps each artist's Last.fm + ListenBrainz similar-artist
 edges fresh as artists are synced, but a library that predates the feature (or
 one whose edges have aged past SEEKR_SIMILAR_TTL_DAYS) needs a one-time fill.
 The server does the work in resumable batches — each call fetches the next
-`--batch` stale artists and returns how many remain — so this script just loops
-the endpoint, printing progress, until `remaining` reaches 0.
+`--batch` stale artists past a resume cursor (`after_id`, fed from the previous
+response's `last_id`) and returns how many remain — so this script just loops
+the endpoint, printing progress, until nothing stale is left or the cursor has
+swept the whole library.
 
 It talks to a *running* Seekr server over its HTTP API; the server stays the
 sole DB writer and owns rate-limited source access. It never imports db.py/sync.py.
@@ -83,8 +85,9 @@ def _session(api_key: str) -> requests.Session:
 
 def _run_batch(
     s: requests.Session, base_url: str, batch: int, ttl_days: Optional[int],
+    after_id: int,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {"batch": batch}
+    payload: dict[str, Any] = {"batch": batch, "after_id": after_id}
     if ttl_days is not None:
         payload["ttl_days"] = ttl_days
     # A batch fetches `batch` artists through the rate-limited proxy, so give
@@ -129,9 +132,12 @@ def main() -> None:
 
     total_processed = 0
     total_stored = 0
+    after_id = 0
     try:
         while True:
-            result = _run_batch(s, base_url, args.batch, args.ttl_days)
+            result = _run_batch(
+                s, base_url, args.batch, args.ttl_days, after_id,
+            )
             processed = int(result.get("processed", 0))
             stored = int(result.get("stored", 0))
             remaining = int(result.get("remaining", 0))
@@ -142,14 +148,22 @@ def main() -> None:
                     f"(cumulative processed {total_processed})")
             if args.once:
                 break
+            if processed == 0:
+                # The cursor is exhausted (every artist past after_id was
+                # fresh) — or, if nothing was processed at all, the server's
+                # SEEKR_BUILD_SIMILAR_GRAPH gate is off.
+                if total_processed == 0:
+                    _stderr("no artists processed — stopping "
+                            "(is SEEKR_BUILD_SIMILAR_GRAPH enabled?)")
+                break
             if remaining <= 0:
                 break
-            if processed == 0:
-                # Nothing left to do that the server will act on (e.g. the
-                # SEEKR_BUILD_SIMILAR_GRAPH gate is off). Stop rather than spin.
-                _stderr("no artists processed this batch — stopping "
-                        "(is SEEKR_BUILD_SIMILAR_GRAPH enabled?)")
-                break
+            # Advance the resume cursor so the next batch starts past this
+            # one — required for --ttl-days 0, where a just-refetched artist
+            # still counts as stale and would otherwise be re-selected.
+            last_id = result.get("last_id")
+            if last_id is not None:
+                after_id = int(last_id)
             if args.sleep > 0:
                 time.sleep(args.sleep)
     finally:

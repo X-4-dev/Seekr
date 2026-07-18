@@ -705,7 +705,11 @@ def _m017_album_files(conn: sqlite3.Connection) -> None:
 # omits it). `rank` is the 0-based position in the merged similar list, which
 # already encodes similarity ordering — no score is stored. A refresh replaces
 # an artist's rows wholesale (delete + insert), like the other materialized
-# tables. The FK cascades: dropping an artist clears its edges.
+# tables; a fetch that yields nothing instead keeps any existing rows (with
+# fetched_at re-stamped) or writes a single blank marker row, so the attempt
+# is recorded and the artist isn't re-fetched until the TTL lapses (see
+# Database.replace_artist_similar). The FK cascades: dropping an artist
+# clears its edges.
 # ---------------------------------------------------------------------------
 
 

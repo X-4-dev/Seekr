@@ -84,23 +84,45 @@ class ReplaceArtistSimilarTest(_DBFixture):
             )]
         self.assertEqual(names, ["B", "C"])
 
-    def test_blank_names_dropped_and_empty_clears(self):
+    def test_blank_names_dropped_and_empty_keeps_edges(self):
         aid = self._artist("Radiohead")
         self.db.replace_artist_similar(aid, [
             {"name": "  ", "mbid": None},   # dropped
             {"name": "Real", "mbid": None},
         ])
 
-        def _count():
+        def _names():
             with self.db._ro() as conn:
-                return conn.execute(
-                    "SELECT COUNT(*) AS c FROM artist_similar WHERE artist_id=?",
-                    (aid,),
-                ).fetchone()["c"]
+                return [r["neighbor_name"] for r in conn.execute(
+                    "SELECT neighbor_name FROM artist_similar "
+                    "WHERE artist_id=? ORDER BY rank", (aid,),
+                )]
 
-        self.assertEqual(_count(), 1)  # blank dropped, "Real" kept
+        self.assertEqual(_names(), ["Real"])  # blank dropped, "Real" kept
+        # An empty fetch (source outage / no data) keeps the existing edges
+        # rather than wiping them, and still counts as a fresh fetch.
         self.db.replace_artist_similar(aid, [])
-        self.assertEqual(_count(), 0)  # empty list clears the artist's edges
+        self.assertEqual(_names(), ["Real"])
+        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+
+    def test_empty_on_unfetched_artist_stamps_invisible_marker(self):
+        # "Fetched, sources have nothing" is remembered (the artist reads
+        # fresh, so backfill/sync don't retry it every pass), but the marker
+        # never leaks into the related/recommendation lists.
+        aid = self._artist("Obscure")
+        self.db.replace_artist_similar(aid, [])
+        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+        self.assertEqual(self.db.count_artists_needing_similar(30), 0)
+        self.assertEqual(self.db.get_owned_related(aid), [])
+        self.assertEqual(self.db.get_unowned_recommendations(), [])
+        # A later successful fetch supersedes the marker.
+        self.db.replace_artist_similar(aid, [{"name": "Found", "mbid": None}])
+        with self.db._ro() as conn:
+            names = [r["neighbor_name"] for r in conn.execute(
+                "SELECT neighbor_name FROM artist_similar WHERE artist_id=?",
+                (aid,),
+            )]
+        self.assertEqual(names, ["Found"])
 
 
 class OwnedRelatedTest(_DBFixture):
@@ -194,10 +216,16 @@ class StalenessAndBackfillHelpersTest(_DBFixture):
         self.db.replace_artist_similar(aid, [{"name": "X", "mbid": None}])
         self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
 
-    def test_ttl_zero_never_ages_out(self):
+    def test_ttl_zero_forces_stale(self):
+        # ttl 0 is the documented force-refresh mode: fresh edges still stale.
         aid = self._artist("A")
         self.db.replace_artist_similar(aid, [{"name": "X", "mbid": None}])
-        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=0))
+        self.assertTrue(self.db.artist_similar_stale(aid, ttl_days=0))
+        self.assertEqual(
+            [r["id"] for r in self.db.artists_needing_similar(0, limit=10)],
+            [aid],
+        )
+        self.assertEqual(self.db.count_artists_needing_similar(0), 1)
 
     def test_needing_and_count(self):
         a1 = self._artist("A1")
@@ -206,6 +234,12 @@ class StalenessAndBackfillHelpersTest(_DBFixture):
         self.db.replace_artist_similar(a1, [{"name": "X", "mbid": None}])
         self.assertEqual(self.db.count_artists_needing_similar(30), 1)
         need = self.db.artists_needing_similar(30, limit=10)
+        self.assertEqual([r["id"] for r in need], [a2])
+
+    def test_needing_respects_after_id_cursor(self):
+        a1 = self._artist("A1")
+        a2 = self._artist("A2")
+        need = self.db.artists_needing_similar(30, limit=10, after_id=a1)
         self.assertEqual([r["id"] for r in need], [a2])
 
 

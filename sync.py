@@ -741,8 +741,9 @@ def _refresh_similar_safe(
     failure must never block the synced_at stamp, so it logs and returns 0.
     Skips artists whose edges are still fresh (younger than
     SEEKR_SIMILAR_TTL_DAYS), so a re-sync inside the window costs no API calls.
-    An artist the sources return nothing for stores no rows and so is retried
-    on the next sync — acceptable since a genuinely edge-less artist is rare.
+    An artist the sources return nothing for keeps any edges it already had
+    and is stamped as fetched either way (see replace_artist_similar), so it
+    isn't re-fetched every sync — it ages out with the TTL like any other.
     """
     if not settings.resolve_typed(db, "SEEKR_BUILD_SIMILAR_GRAPH"):
         return 0
@@ -1929,30 +1930,39 @@ def backfill_similar_graph(
     *,
     batch: int = 200,
     ttl_days: Optional[int] = None,
+    after_id: int = 0,
     max_workers: Optional[int] = None,
 ) -> dict:
     """Populate/refresh similar-artist edges for one batch of artists whose
     edges are missing or older than `ttl_days`, fetching in parallel.
 
-    Resumable: each call takes the next `batch` stale artists (ordered by id)
-    and, because a successful refresh stamps fetched_at, later calls skip them
-    until they age out again — so a host-side driver can loop until
-    ``remaining == 0`` to fill the whole library over many calls without
-    re-doing work. Returns ``{processed, stored, remaining}`` where remaining
-    is the stale count *after* this batch.
+    Resumable: each call takes the next `batch` stale artists with id above
+    `after_id` (ordered by id) and every processed artist is stamped as
+    fetched — even one the sources return nothing for — so a host-side driver
+    loops to fill the whole library without re-doing work: feed each call the
+    previous response's ``last_id`` and stop when ``remaining`` reaches 0 or
+    a batch processes nothing (cursor exhausted). Returns
+    ``{processed, stored, remaining, last_id}`` where remaining is the stale
+    count *after* this batch and last_id is the highest artist id processed
+    (None when the batch was empty).
 
-    `ttl_days` defaults to SEEKR_SIMILAR_TTL_DAYS. The SEEKR_BUILD_SIMILAR_GRAPH
-    gate is honoured: a disabled graph does no work and reports the count of
-    artists with no edges at all (ttl 0)."""
+    `ttl_days` defaults to SEEKR_SIMILAR_TTL_DAYS; 0 forces a re-fetch of
+    every artist regardless of age (the cursor is what makes that sweep
+    terminate — a just-refetched artist still counts as "stale" under ttl 0).
+    The SEEKR_BUILD_SIMILAR_GRAPH gate is honoured: a disabled graph does no
+    work and just reports the current remaining count."""
+    if ttl_days is None:
+        ttl_days = settings.resolve_typed(db, "SEEKR_SIMILAR_TTL_DAYS")
     if not settings.resolve_typed(db, "SEEKR_BUILD_SIMILAR_GRAPH"):
         return {
             "processed": 0, "stored": 0,
-            "remaining": db.count_artists_needing_similar(0),
+            "remaining": db.count_artists_needing_similar(ttl_days),
+            "last_id": None,
         }
-    if ttl_days is None:
-        ttl_days = settings.resolve_typed(db, "SEEKR_SIMILAR_TTL_DAYS")
     count = settings.resolve_typed(db, "SEEKR_SIMILAR_COUNT")
-    todo = db.artists_needing_similar(ttl_days, max(1, int(batch)))
+    todo = db.artists_needing_similar(
+        ttl_days, max(1, int(batch)), after_id=max(0, int(after_id)),
+    )
 
     processed = 0
     stored = 0
@@ -1975,7 +1985,12 @@ def backfill_similar_graph(
         stored = sum(results)
 
     remaining = db.count_artists_needing_similar(ttl_days)
-    return {"processed": processed, "stored": stored, "remaining": remaining}
+    return {
+        "processed": processed,
+        "stored": stored,
+        "remaining": remaining,
+        "last_id": todo[-1]["id"] if todo else None,
+    }
 
 
 # ---------------------------------------------------------------------------

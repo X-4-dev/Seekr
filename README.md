@@ -691,10 +691,10 @@ curl -X POST http://localhost:8000/import/lastfm-similar \
 curl -X POST http://localhost:8000/import/similar-backfill \
   -H "Content-Type: application/json" \
   -d '{"batch": 200}'
-# => {"processed": 200, "stored": 7431, "remaining": 1840}
+# => {"processed": 200, "stored": 7431, "remaining": 1840, "last_id": 245}
 ```
 
-`batch` (default `200`, max `5000`) caps how many artists this call processes; optional `ttl_days` overrides `SEEKR_SIMILAR_TTL_DAYS` for what counts as stale (`0` forces a full re-fetch). Honours `SEEKR_BUILD_SIMILAR_GRAPH` — a disabled graph does no work and just reports the current `remaining`. The [`diagnostics/backfill_similar.py`](#related-artists--discovery) driver loops this until the whole library is filled.
+`batch` (default `200`, max `5000`) caps how many artists this call processes; optional `ttl_days` overrides `SEEKR_SIMILAR_TTL_DAYS` for what counts as stale (`0` forces a full re-fetch); `after_id` (default `0`) is a resume cursor — only artists with a larger id are considered, and the response's `last_id` is what you pass as the next call's `after_id` so consecutive batches always advance (essential with `ttl_days: 0`, where a just-refetched artist still counts as stale). Honours `SEEKR_BUILD_SIMILAR_GRAPH` — a disabled graph does no work and just reports the current `remaining`. The [`diagnostics/backfill_similar.py`](#related-artists--discovery) driver loops this until the whole library is filled.
 
 ### Users
 

@@ -1239,6 +1239,18 @@ class RefreshSimilarSafeTest(_SyncDBFixture):
         self.assertEqual(sync._refresh_similar_safe(reg, self.db, aid), 0)
         self.assertEqual(lf.similar_calls, [])
 
+    def test_empty_fetch_stamps_so_next_sync_skips(self):
+        # An artist the sources have nothing for is still marked as fetched,
+        # so it isn't re-fetched on every subsequent sync inside the TTL.
+        aid = self._artist()
+        lf = _FakeLastfm(similar=[])
+        reg = _FakeRegistry(lastfm=lf)
+        self.assertEqual(sync._refresh_similar_safe(reg, self.db, aid), 0)
+        self.assertEqual(len(lf.similar_calls), 1)
+        self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+        sync._refresh_similar_safe(reg, self.db, aid)
+        self.assertEqual(len(lf.similar_calls), 1)  # second sync: no fetch
+
 
 class BackfillSimilarGraphTest(_SyncDBFixture):
     def _artist(self, name, mb_id):
@@ -1256,6 +1268,7 @@ class BackfillSimilarGraphTest(_SyncDBFixture):
         first = sync.backfill_similar_graph(reg, self.db, batch=1)
         self.assertEqual(first["processed"], 1)
         self.assertEqual(first["remaining"], 1)
+        self.assertIsNotNone(first["last_id"])
         second = sync.backfill_similar_graph(reg, self.db, batch=10)
         self.assertEqual(second["processed"], 1)
         self.assertEqual(second["remaining"], 0)
@@ -1263,6 +1276,41 @@ class BackfillSimilarGraphTest(_SyncDBFixture):
         third = sync.backfill_similar_graph(reg, self.db, batch=10)
         self.assertEqual(third["processed"], 0)
         self.assertEqual(third["remaining"], 0)
+        self.assertIsNone(third["last_id"])
+
+    def test_zero_yield_artists_are_stamped_so_backfill_terminates(self):
+        # Sources with nothing for these artists must not leave them "stale"
+        # forever — that would make the driver loop re-fetch them endlessly.
+        self._artist("A1", "m-a1")
+        self._artist("A2", "m-a2")
+        reg = _FakeRegistry(lastfm=_FakeLastfm(similar=[]))
+        result = sync.backfill_similar_graph(reg, self.db, batch=10)
+        self.assertEqual(result["processed"], 2)
+        self.assertEqual(result["stored"], 0)
+        self.assertEqual(result["remaining"], 0)
+
+    def test_ttl_zero_forces_refetch_and_cursor_advances(self):
+        a1 = self._artist("A1", "m-a1")
+        a2 = self._artist("A2", "m-a2")
+        reg = _FakeRegistry(
+            lastfm=_FakeLastfm(similar=[{"name": "N", "mbid": None}]),
+        )
+        # Fill everything, then force a re-fetch with ttl 0: fresh edges must
+        # not exempt an artist, and after_id must page past processed ids
+        # (under ttl 0 everything stays "stale", so only the cursor advances).
+        sync.backfill_similar_graph(reg, self.db, batch=10)
+        first = sync.backfill_similar_graph(reg, self.db, batch=1, ttl_days=0)
+        self.assertEqual(first["processed"], 1)
+        self.assertEqual(first["last_id"], a1)
+        second = sync.backfill_similar_graph(
+            reg, self.db, batch=1, ttl_days=0, after_id=first["last_id"],
+        )
+        self.assertEqual(second["processed"], 1)
+        self.assertEqual(second["last_id"], a2)
+        third = sync.backfill_similar_graph(
+            reg, self.db, batch=1, ttl_days=0, after_id=second["last_id"],
+        )
+        self.assertEqual(third["processed"], 0)  # cursor exhausted
 
     def test_disabled_gate_does_no_work(self):
         self._artist("A1", "m-a1")

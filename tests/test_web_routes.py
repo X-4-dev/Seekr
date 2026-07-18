@@ -4180,30 +4180,34 @@ class RecommendationsRouteTest(_RouteFixture):
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SimilarBackfillEndpointTest(_RouteFixture):
-    def test_passes_batch_and_ttl(self):
+    def test_passes_batch_ttl_and_cursor(self):
         with patch.object(
             main, "backfill_similar_graph",
-            return_value={"processed": 3, "stored": 9, "remaining": 0},
+            return_value={"processed": 3, "stored": 9, "remaining": 0,
+                          "last_id": 12},
         ) as bf:
             r = self.client.post(
                 "/import/similar-backfill", headers=_HEADERS,
-                json={"batch": 50, "ttl_days": 7},
+                json={"batch": 50, "ttl_days": 7, "after_id": 12},
             )
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["processed"], 3)
         self.assertEqual(bf.call_args.kwargs["batch"], 50)
         self.assertEqual(bf.call_args.kwargs["ttl_days"], 7)
+        self.assertEqual(bf.call_args.kwargs["after_id"], 12)
 
     def test_defaults(self):
         with patch.object(
             main, "backfill_similar_graph",
-            return_value={"processed": 0, "stored": 0, "remaining": 0},
+            return_value={"processed": 0, "stored": 0, "remaining": 0,
+                          "last_id": None},
         ) as bf:
             self.client.post(
                 "/import/similar-backfill", headers=_HEADERS, json={},
             )
         self.assertEqual(bf.call_args.kwargs["batch"], 200)
         self.assertIsNone(bf.call_args.kwargs["ttl_days"])
+        self.assertEqual(bf.call_args.kwargs["after_id"], 0)
 
 
 if __name__ == "__main__":

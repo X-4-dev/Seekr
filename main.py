@@ -447,10 +447,14 @@ class SimilarBackfillRequest(BaseModel):
 
     `batch` caps how many artists this call processes (the host-side driver
     loops until `remaining` reaches 0). `ttl_days` overrides
-    SEEKR_SIMILAR_TTL_DAYS for what counts as stale — omit to use the setting.
+    SEEKR_SIMILAR_TTL_DAYS for what counts as stale — omit to use the setting,
+    0 forces a re-fetch of everything. `after_id` is the resume cursor: only
+    artists with a larger id are considered, and the response's `last_id` is
+    what the driver feeds back here so consecutive batches always advance.
     """
     batch: int = Field(200, ge=1, le=5000)
     ttl_days: Optional[int] = Field(None, ge=0, le=3650)
+    after_id: int = Field(0, ge=0)
 
 
 class AlbumGenresRequest(BaseModel):
@@ -1158,13 +1162,16 @@ def similar_backfill_endpoint(body: SimilarBackfillRequest):
     artists, so the Related Artists and Recommendations lists have data.
 
     Fetches each artist's Last.fm + ListenBrainz similar artists in parallel
-    and stores them. Resumable: returns `{processed, stored, remaining}`; call
-    repeatedly (see diagnostics/backfill_similar.py) until `remaining` is 0 to
-    fill the whole library. The on-sync hook keeps edges fresh thereafter.
-    Honours SEEKR_BUILD_SIMILAR_GRAPH (a disabled graph does no work).
+    and stores them. Resumable: returns `{processed, stored, remaining,
+    last_id}`; call repeatedly (see diagnostics/backfill_similar.py), passing
+    each response's `last_id` as the next call's `after_id`, until `remaining`
+    is 0 or a batch processes nothing. The on-sync hook keeps edges fresh
+    thereafter. Honours SEEKR_BUILD_SIMILAR_GRAPH (a disabled graph does no
+    work).
     """
     return backfill_similar_graph(
-        sources, db, batch=body.batch, ttl_days=body.ttl_days,
+        sources, db,
+        batch=body.batch, ttl_days=body.ttl_days, after_id=body.after_id,
     )
 
 

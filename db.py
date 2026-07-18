@@ -1666,9 +1666,16 @@ class Database:
         """Replace one artist's similar-artist edges with `neighbors`, a
         ranked ``[{name, mbid}]`` list (best first). Wholesale delete+insert
         in one transaction, stamping fetched_at now; rank is the list
-        position. Blank-named entries are dropped. An empty list clears the
-        artist's edges (and still stamps nothing — the row simply disappears,
-        so the artist reads as un-fetched again)."""
+        position. Blank-named entries are dropped.
+
+        An empty list records the fetch without destroying data: existing
+        edges are kept (stale similarity beats an empty strip when a source
+        is down) with their fetched_at re-stamped, and an artist with no
+        edges at all gets a single blank marker row — invisible to every
+        reader (no mbid, empty norm) — so "fetched, sources have nothing"
+        is remembered. Either way the artist reads as fresh until the TTL
+        lapses; without the stamp, backfill and every sync would re-fetch
+        such artists forever."""
         now = _now()
         rows: list[tuple] = []
         rank = 0
@@ -1682,10 +1689,11 @@ class Database:
             )
             rank += 1
         with self._tx() as conn:
-            conn.execute(
-                "DELETE FROM artist_similar WHERE artist_id = ?", (artist_id,)
-            )
             if rows:
+                conn.execute(
+                    "DELETE FROM artist_similar WHERE artist_id = ?",
+                    (artist_id,),
+                )
                 conn.executemany(
                     """
                     INSERT INTO artist_similar
@@ -1695,6 +1703,22 @@ class Database:
                     """,
                     rows,
                 )
+            else:
+                cur = conn.execute(
+                    "UPDATE artist_similar SET fetched_at = ? "
+                    "WHERE artist_id = ?",
+                    (now, artist_id),
+                )
+                if cur.rowcount == 0:
+                    conn.execute(
+                        """
+                        INSERT INTO artist_similar
+                            (artist_id, neighbor_name, neighbor_norm,
+                             neighbor_mbid, rank, fetched_at)
+                        VALUES (?, '', '', NULL, 0, ?)
+                        """,
+                        (artist_id, now),
+                    )
 
     def get_owned_related(
         self, artist_id: int, limit: int = 60,
@@ -1765,8 +1789,9 @@ class Database:
 
     def artist_similar_stale(self, artist_id: int, ttl_days: int) -> bool:
         """True when the artist has no edges yet, or its newest edge is older
-        than ttl_days (so a refresh should fetch). ttl_days <= 0 disables the
-        age check — only a total absence of edges counts as stale."""
+        than ttl_days (so a refresh should fetch). ttl_days <= 0 treats every
+        artist as stale — the force-refresh convention the backfill endpoint
+        documents."""
         with self._ro() as conn:
             row = conn.execute(
                 "SELECT MAX(fetched_at) AS newest FROM artist_similar "
@@ -1774,21 +1799,23 @@ class Database:
                 (artist_id,),
             ).fetchone()
         newest = row["newest"] if row else None
-        if not newest:
+        if not newest or ttl_days <= 0:
             return True
-        if ttl_days <= 0:
-            return False
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=ttl_days)
         ).isoformat()
         return newest < cutoff
 
     def artists_needing_similar(
-        self, ttl_days: int, limit: int,
+        self, ttl_days: int, limit: int, after_id: int = 0,
     ) -> list[dict]:
         """The next batch of artists whose similar edges are missing or older
-        than ttl_days, ordered by id (stable for a resumable backfill).
-        Returns id, name, mb_id."""
+        than ttl_days, ordered by id. ttl_days <= 0 makes every artist stale
+        (the cutoff collapses to now), i.e. a forced full re-fetch. `after_id`
+        is a resume cursor — only artists with a larger id are considered —
+        so a caller looping in batches always advances even when a batch's
+        artists don't leave the stale set (ttl 0 re-fetches keep everything
+        "stale" by definition). Returns id, name, mb_id."""
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
         ).isoformat()
@@ -1801,17 +1828,18 @@ class Database:
                     SELECT artist_id, MAX(fetched_at) AS newest
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
-                WHERE s.newest IS NULL OR (? > 0 AND s.newest < ?)
+                WHERE a.id > ? AND (s.newest IS NULL OR s.newest < ?)
                 ORDER BY a.id
                 LIMIT ?
                 """,
-                (ttl_days, cutoff, max(1, int(limit))),
+                (max(0, int(after_id)), cutoff, max(1, int(limit))),
             ).fetchall()
         return [dict(r) for r in rows]
 
     def count_artists_needing_similar(self, ttl_days: int) -> int:
         """How many artists still have missing/stale similar edges — the
-        backfill's remaining count."""
+        backfill's remaining count. As above, ttl_days <= 0 counts every
+        artist."""
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=max(0, ttl_days))
         ).isoformat()
@@ -1824,9 +1852,9 @@ class Database:
                     SELECT artist_id, MAX(fetched_at) AS newest
                     FROM artist_similar GROUP BY artist_id
                 ) s ON s.artist_id = a.id
-                WHERE s.newest IS NULL OR (? > 0 AND s.newest < ?)
+                WHERE s.newest IS NULL OR s.newest < ?
                 """,
-                (ttl_days, cutoff),
+                (cutoff,),
             ).fetchone()
         return int(row["n"]) if row else 0
 
