@@ -51,7 +51,9 @@
     <h2>Recent downloads</h2>
   </header>
   <div class="table-scroll">
-  <table class="albums">
+  {# 8 columns: the shared 460px floor crushes them to multi-line cells, so
+     this one opts into a wider minimum and scrolls instead. #}
+  <table class="albums albums--wide">
     <thead>
       <tr>
         <th>When (UTC)</th>

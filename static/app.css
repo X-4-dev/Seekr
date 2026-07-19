@@ -313,6 +313,13 @@ code {
   background: rgba(230, 169, 60, 0.10);
   box-shadow: inset 0 0 0 1px rgba(230, 169, 60, 0.25);
 }
+/* .active out-specifies the generic summary:focus-visible, which would leave
+   the *current* section's dropdown with no focus ring at all. Restate it here
+   at matching specificity, after .active, so focus always wins. */
+.nav-group > summary:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
 .nav-group__menu {
   position: absolute;
   top: calc(100% + 0.45rem);
@@ -415,7 +422,11 @@ select {
   color: var(--fg);
   transition: border-color 0.15s, box-shadow 0.15s;
 }
-input:focus, select:focus, button:focus-visible, a:focus-visible {
+/* <summary> is focusable but matches none of the element selectors below, so
+   every disclosure (nav dropdowns, the import error lists) fell back to the
+   UA's default outline instead of the gold ring. */
+input:focus, select:focus, button:focus-visible, a:focus-visible,
+summary:focus-visible {
   outline: none;
   border-color: var(--gold);
   box-shadow: var(--ring);
@@ -912,7 +923,22 @@ a.genre-chip { text-decoration: none; }
   overflow: hidden;
   max-width: 100%;
 }
-.artist-row .genre-tag { white-space: nowrap; }
+/* At a ~247px grid column, two genre names plus the counter don't fit, and a
+   bare overflow:hidden cut the strip mid-glyph — including the "+N" chip,
+   which is the one part that must stay readable: it's the only signal that
+   more genres exist. Pin the counter, let the names ellipsis instead. */
+.artist-row .genre-tag {
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Genres arrive share-ordered, so the first is the most representative one:
+   hold it at natural width (capped, so it can't eat the whole strip) and let
+   the second absorb the squeeze. Shrinking both equally made a readable
+   "Alternative Rock" into "Alternat…" for no gain. */
+.artist-row .genre-tag:first-child { flex-shrink: 0; max-width: 62%; }
+.artist-row .genre-tag.more { flex: 0 0 auto; }
 
 /* Card-catalog drawer divider: a full-width letter band that opens each run
    of a new initial as the index streams in. The big Fraunces letter is the
@@ -1208,6 +1234,11 @@ a.genre-chip { text-decoration: none; }
   overflow: hidden;
   background: var(--panel);
 }
+/* The 460px floor above suits the 4-column album/stats tables. Wider audit
+   tables (the 8-column download log) need a bigger minimum or they collapse
+   to multi-line cells inside .table-scroll — scrolling AND crushing, the
+   worst of both. Must follow .albums: same specificity, so order decides. */
+.albums--wide { min-width: 820px; }
 .albums thead th {
   font-family: var(--mono);
   color: var(--muted);
@@ -1651,6 +1682,17 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 }
 
 /* ---------- Responsive ---------- */
+
+/* Sticky only while the bar is a single row. Bisected against the admin nav
+   (the widest), it goes one-row at >=871px; below that it wraps to 2 rows
+   (~137px) and to 3 (~174px) at phone width, which sticky would cost the
+   viewport permanently on every scroll. Below the wrap point let it scroll
+   away instead — one flick back to the top. Narrower roles (no Admin menu)
+   wrap lower still, so they just go static a little early: the safe way to
+   be wrong, since a static bar never steals space. */
+@media (max-width: 870px) {
+  .topbar { position: static; }
+}
 
 @media (max-width: 620px) {
   .hero { grid-template-columns: 1fr; text-align: left; }
