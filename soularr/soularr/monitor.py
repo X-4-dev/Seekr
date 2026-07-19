@@ -101,11 +101,11 @@ def classify_album_state(album_entry):
 def _release_album_load(album_entry):
     """
     Decrement user_load for each username this album reserved at enqueue time
-    (stored as reserved_users by enqueue_plan), exactly once per reservation.
-    Called whenever an album leaves grab_list so a long-running windowed/daemon
-    stream doesn't see user_load grow monotonically and skew least-loaded peer
-    selection. A one-shot batch run never set reserved_users (and exits anyway),
-    so this is a no-op there.
+    (stored as reserved_users by enqueue_plan and find_download), exactly once
+    per reservation. Called whenever an album leaves grab_list so a long-running
+    windowed/daemon stream doesn't see user_load grow monotonically and skew
+    least-loaded peer selection. An entry without reserved_users (a resumed
+    album persisted by an older version) is a no-op.
     """
     reserved = album_entry.get("reserved_users")
     if not reserved:
@@ -339,6 +339,39 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         )
         return True
 
+    def _rejection_already_noted(entry, username):
+        """
+        True when `username`'s refusal of THIS album has already been counted.
+
+        The tally feeds a GLOBAL auto-block (ignored_users, persisted to
+        rejected_users.txt) that skips the peer for every album, so it must count
+        one refusal per album+peer — not one per rejected file. A peer whose
+        upload queue is full typically rejects several of an album's tracks at
+        once, frequently within a single poll cycle: counting each file separately
+        let one album alone trip max_user_rejections and sideline an otherwise-good
+        peer. (Observed in production: two tracks of the same album rejected in the
+        same second were counted as rejections 4/5 and 5/5, banning the peer — back
+        when the ban was also permanent; it now decays via
+        rejection_ban_decay_hours.)
+
+        The marker is recorded on the album entry, so it also survives being
+        persisted to grab_list.json and reloaded — a peer that refuses the same
+        album across poll cycles is still counted once for that album.
+
+        Legacy: before album-level tracking the marker lived on each file as
+        "rejection_noted". Seed from any such flags so an album already in flight
+        across an upgrade isn't re-counted once.
+        """
+        noted = entry.get("noted_rejections")
+        if noted is None:
+            noted = []
+            for tracked in entry.get("files", []):
+                previous = tracked.get("username")
+                if tracked.get("rejection_noted") and previous and previous not in noted:
+                    noted.append(previous)
+            entry["noted_rejections"] = noted
+        return username in noted
+
     def handle_rejected(file, problems):
         """
         On any rejection, increments the rejecting user's rejection count and
@@ -348,21 +381,21 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
         If other files in the album are still InProgress or Queued at the time
         of the rejection, the album deletion is deferred: those transfers are
         allowed to complete or fail on their own rather than being cancelled
-        mid-download. The user-blocking logic runs only on the first detection
-        (tracked via rejection_noted on the grab_list file entry). Once all
-        files have reached terminal states, the album is cleaned up.
+        mid-download. The user-blocking logic runs at most once per album+peer
+        (see _rejection_already_noted), no matter how many of the album's files
+        that peer rejects. Once all files have reached terminal states, the album
+        is cleaned up.
 
         Returns True if the album was deleted; False if deletion was deferred.
         """
         rejecting_user = file["username"]
-        # Find this file's grab_list entry so we can track whether the
-        # rejection has already been noted (counted) on a previous cycle.
-        download_file = next(
-            (f for f in grab_list[album_id]["files"] if f["filename"] == file["filename"]),
-            None
-        )
-        already_noted = download_file is not None and download_file.get("rejection_noted")
+        entry = grab_list[album_id]
+        already_noted = _rejection_already_noted(entry, rejecting_user)
         if not already_noted:
+            # Mark before counting so every later rejected file of this album
+            # from the same peer — including ones in this same poll cycle — is
+            # recognised as the same refusal.
+            entry["noted_rejections"].append(rejecting_user)
             # First detection: record the rejection count and apply user blocking.
             # Drop rejections that have aged out of the decay window, then record
             # this one. The effective tally is the number of recent timestamps.
@@ -380,13 +413,21 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
             if rejection_count >= soularr.max_user_rejections:
                 if rejecting_user not in soularr.ignored_users:
                     soularr.ignored_users.append(rejecting_user)
-                    soularr.save_rejected_users(
-                        soularr.rejected_users_path,
-                        soularr.load_rejected_users(soularr.rejected_users_path) + [rejecting_user]
-                    )
+                    # Stamp the ban with its start time so it decays
+                    # (rejection_ban_decay_hours) instead of lasting forever.
+                    # Reload first so a ban recorded by another process — and any
+                    # ban that has since decayed — is reconciled, not clobbered.
+                    bans = soularr.load_rejected_users(
+                        soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+                    bans[rejecting_user] = datetime.now().strftime(
+                        soularr.REJECTED_USER_TS_FORMAT)
+                    soularr.save_rejected_users(soularr.rejected_users_path, bans)
+                    decay = soularr.rejection_ban_decay_hours
                     logger.warning(
                         f"User {rejecting_user} has been auto-added to ignored_users "
-                        f"after {rejection_count} rejected download(s)"
+                        f"after {rejection_count} rejected download(s); "
+                        + (f"the ban lifts after {decay}h" if decay and decay > 0
+                           else "the ban is permanent (rejection_ban_decay_hours = 0)")
                     )
         # Check whether any file is still actively transferring. If so, defer
         # the album deletion so in-flight tracks can complete or fail on their
@@ -406,8 +447,6 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
             for f in grab_list[album_id]["files"]
         )
         if still_active:
-            if download_file is not None:
-                download_file["rejection_noted"] = True
             return False
         delete_album("Rejected download, re-queuing for next search run:", block_users=[rejecting_user])
         return True

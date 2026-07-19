@@ -23,7 +23,7 @@ class TestReleaseAlbumLoad:
         assert s.user_load["v"] == 0
 
     def test_noop_without_reserved_users(self, s):
-        # Batch-path entries never carry reserved_users -> load untouched.
+        # Entries persisted by older versions carry no reserved_users -> load untouched.
         s.user_load = {"u": 2}
         s._release_album_load({"files": []})
         assert s.user_load["u"] == 2

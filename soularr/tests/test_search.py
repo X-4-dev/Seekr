@@ -512,6 +512,20 @@ class TestTryEnqueue:
         assert ok is True
         assert info["ratio"] == 0.77
 
+    def test_reserved_users_surfaced_to_match_info(self, s, monkeypatch):
+        # The user_load reservation is reported via match_info so find_download
+        # can store it on the grab entry for later release (_release_album_load).
+        directory = {"files": [{"filename": "song.flac"}]}
+        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "remote\\dir"))
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["dir"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        info = {}
+        ok, _ = s.try_enqueue(self._album(), [{"title": "t"}], results, "flac", match_info=info)
+        assert ok is True
+        assert info["reserved_users"] == ["u"]
+
     def test_blocked_peer_skipped(self, s, monkeypatch):
         # Peer "u" is temporarily blocked for album 1 -> never even matched.
         s.enable_download_blocklist = True
@@ -669,6 +683,21 @@ class TestTryMultiEnqueue:
         # (0.9*2 + 0.6*1) / 3 = 0.8, not the flat-mean 0.75.
         assert info["ratio"] == pytest.approx(0.8)
 
+    def test_reserved_users_one_per_disk(self, s, monkeypatch):
+        # One user_load reservation per disk (a peer serving both disks appears
+        # twice), mirroring the per-disk increments, so release is symmetric.
+        directory = {"files": [{"filename": "song.flac"}]}
+        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "d"))
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        info = {}
+        ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
+        assert ok is True
+        assert info["reserved_users"] == ["u", "u"]
+        assert s.user_load["u"] == 2
+
     def test_disk_without_candidate_fails(self, s, monkeypatch):
         # No candidate for any disk.
         monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (False, {}, ""))
@@ -770,6 +799,23 @@ class TestFindDownload:
         s.find_download(self._album(), grab)
         assert grab[1]["track_count"] == 1
         assert grab[1]["match_ratio"] is None
+
+    def test_grab_entry_carries_reserved_users(self, s, monkeypatch):
+        # The batch grab entry stores the enqueue-time reservation so
+        # _release_album_load can decrement user_load when the album leaves the
+        # grab list (a long-lived daemon on the batch path leaks load otherwise).
+        s.allowed_filetypes = ["flac"]
+        s.search_cache = {1: {"u": {"flac": ["d"]}}}
+
+        def fake_enqueue(album, all_tracks, results, ft, prefilter=False, match_info=None):
+            if match_info is not None:
+                match_info["reserved_users"] = ["u"]
+            return True, [{"f": 1}]
+
+        monkeypatch.setattr(s, "try_enqueue", fake_enqueue)
+        grab = {}
+        assert s.find_download(self._album(), grab) is True
+        assert grab[1]["reserved_users"] == ["u"]
 
     def _album_outcomes(self, s):
         import sqlite3

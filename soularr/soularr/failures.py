@@ -69,6 +69,27 @@ def account_failed_album(album):
             _delete_and_record([album])
 
 
+def clear_search_denylist_entry(album_id):
+    """
+    Success-side denylist clearing: drop an album's accumulated search-failure
+    tally the moment it is successfully downloaded (imported or parked for
+    review). Historically update_denylist_from_results cleared successes at the
+    end of a cycle from grab_list — but import threads now remove their album
+    from grab_list as soon as the import finishes (Phase 4.8), so a success no
+    longer reaches that call and its stale failure count would linger until
+    decay, penalising the album if it is ever re-wanted. Thread-safe (called
+    from concurrent import threads); a no-op when the denylist is disabled or
+    the album has no entry.
+    """
+    if not soularr.enable_search_denylist:
+        return
+    with soularr.search_failure_lock:
+        denylist = soularr.load_search_denylist(soularr.denylist_file_path, soularr.denylist_decay_hours)
+        if str(album_id) in denylist:
+            soularr.update_search_denylist(denylist, album_id, True)
+            soularr.save_search_denylist(soularr.denylist_file_path, denylist)
+
+
 def _delete_and_record(albums):
     """
     Shared purge tail: DELETE each album from Seekr's wanted list and append the

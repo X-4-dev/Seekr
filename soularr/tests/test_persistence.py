@@ -264,17 +264,70 @@ class TestAtomicWrite:
 # --------------------------------------------------------------------------- #
 class TestRejectedUsers:
     def test_load_missing_returns_empty(self, s, tmp_path):
-        assert s.load_rejected_users(str(tmp_path / "none.txt")) == []
+        assert s.load_rejected_users(str(tmp_path / "none.txt")) == {}
 
     def test_roundtrip(self, s, tmp_path):
+        # A bare list is accepted and stamped, so a caller that only knows who to
+        # ban stays simple; it reloads as a {username: banned_at} mapping.
         path = str(tmp_path / "ru.txt")
         s.save_rejected_users(path, ["alice", "bob"])
-        assert s.load_rejected_users(path) == ["alice", "bob"]
+        loaded = s.load_rejected_users(path)
+        assert sorted(loaded) == ["alice", "bob"]
+        assert all(ts for ts in loaded.values())
+
+    def test_roundtrip_preserves_ban_timestamps(self, s, tmp_path):
+        path = str(tmp_path / "ru.txt")
+        s.save_rejected_users(path, {"alice": _ts(hours_ago=3)})
+        assert s.load_rejected_users(path)["alice"] == _ts(hours_ago=3)
 
     def test_load_skips_blank_lines(self, s, tmp_path):
         path = tmp_path / "ru.txt"
         path.write_text("alice\n\n  \nbob\n")
-        assert s.load_rejected_users(str(path)) == ["alice", "bob"]
+        assert sorted(s.load_rejected_users(str(path))) == ["alice", "bob"]
+
+    def test_expired_ban_dropped(self, s, tmp_path):
+        # A ban older than the decay window releases the peer.
+        path = str(tmp_path / "ru.txt")
+        s.save_rejected_users(path, {"alice": _ts(hours_ago=800),
+                                     "bob": _ts(hours_ago=10)})
+        assert sorted(s.load_rejected_users(path, decay_hours=720)) == ["bob"]
+
+    def test_zero_decay_keeps_bans_forever(self, s, tmp_path):
+        path = str(tmp_path / "ru.txt")
+        s.save_rejected_users(path, {"alice": _ts(hours_ago=100000)})
+        assert sorted(s.load_rejected_users(path, decay_hours=0)) == ["alice"]
+
+    def test_unparseable_timestamp_kept(self, s, tmp_path):
+        # Can't prove it's stale, so keep the ban rather than silently release.
+        path = tmp_path / "ru.txt"
+        path.write_text("alice\tnot-a-timestamp\n")
+        assert sorted(s.load_rejected_users(str(path), decay_hours=1)) == ["alice"]
+
+    def test_legacy_bare_username_stamped_and_persisted(self, s, tmp_path):
+        # Bans written before they carried a timestamp have no start time. They
+        # must be stamped AND the file rewritten — otherwise every load re-stamps
+        # "now" and the ban never decays.
+        path = tmp_path / "ru.txt"
+        path.write_text("alice\n")
+        loaded = s.load_rejected_users(str(path), decay_hours=720)
+        assert sorted(loaded) == ["alice"]
+        assert "\t" in path.read_text(), "legacy entry must be rewritten with a stamp"
+        assert s.load_rejected_users(str(path))["alice"] == loaded["alice"]
+
+    def test_legacy_stamp_is_a_real_start_time(self, s, tmp_path):
+        # The migrated stamp must be a genuine start time that decay acts on, not
+        # a placeholder that keeps the ban alive forever. (Asserted by parsing the
+        # stamp rather than by expiring a just-written ban, which would race the
+        # one-second resolution of the timestamp format.)
+        from datetime import datetime
+        path = tmp_path / "ru.txt"
+        path.write_text("alice\n")
+        stamped = s.load_rejected_users(str(path), decay_hours=720)["alice"]
+        age = (datetime.now()
+               - datetime.strptime(stamped, s.REJECTED_USER_TS_FORMAT)).total_seconds()
+        assert 0 <= age < 60, "legacy ban must be stamped with the current time"
+        # And the same entry is dropped by that window once the stamp is old.
+        assert s.prune_expired_bans({"alice": _ts(hours_ago=800)}, 720) == {}
 
 
 # --------------------------------------------------------------------------- #

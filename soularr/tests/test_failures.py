@@ -54,6 +54,40 @@ class TestUpdateDenylistFromResults:
 
 
 # --------------------------------------------------------------------------- #
+# clear_search_denylist_entry
+# --------------------------------------------------------------------------- #
+class TestClearSearchDenylistEntry:
+    def test_removes_entry_on_success(self, s):
+        s.enable_search_denylist = True
+        s.save_search_denylist(s.denylist_file_path,
+                               {"5": {"failures": 2, "last_attempt": "t", "album_id": 5}})
+        s.clear_search_denylist_entry(5)
+        assert s.load_search_denylist(s.denylist_file_path) == {}
+
+    def test_other_entries_untouched(self, s):
+        s.enable_search_denylist = True
+        s.save_search_denylist(s.denylist_file_path, {
+            "5": {"failures": 2, "last_attempt": "t", "album_id": 5},
+            "9": {"failures": 1, "last_attempt": "t", "album_id": 9},
+        })
+        s.clear_search_denylist_entry(5)
+        assert set(s.load_search_denylist(s.denylist_file_path)) == {"9"}
+
+    def test_noop_when_denylist_disabled(self, s):
+        import os
+        s.enable_search_denylist = False
+        s.clear_search_denylist_entry(5)
+        assert not os.path.exists(s.denylist_file_path)
+
+    def test_noop_when_album_absent(self, s):
+        # No entry for the album: nothing loaded, nothing written.
+        import os
+        s.enable_search_denylist = True
+        s.clear_search_denylist_entry(5)
+        assert not os.path.exists(s.denylist_file_path)
+
+
+# --------------------------------------------------------------------------- #
 # handle_search_failure
 # --------------------------------------------------------------------------- #
 class TestHandleSearchFailure:

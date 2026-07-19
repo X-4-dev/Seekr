@@ -313,6 +313,9 @@ def run_daemon():
         # long-lived daemon honours edits without a restart — as the old run-once
         # path did by relaunching each cycle.
         soularr.maybe_reload_config()
+        # Release peer auto-bans that have decayed since the last cycle (the
+        # in-memory ignored_users list is otherwise only built at startup).
+        soularr.refresh_ignored_users()
         try:
             # Clear the per-cycle failure record up front, then reconcile the
             # persisted in-flight list against slskd before resuming it.
@@ -327,7 +330,12 @@ def run_daemon():
             if soularr.has_pending_imports(in_flight):
                 soularr.stats_start_run()
             in_flight = soularr.recover_pending_imports(in_flight)
-            wanted = soularr.collect_wanted_records()
+            # Pause suspends admission of NEW albums. The windowed driver enforces
+            # that per poll, but the batch path (windowing off) admits everything
+            # up front with no pause check — so while paused don't fetch/search
+            # new wanted albums at all; in-flight downloads are still monitored to
+            # completion below, mirroring the windowed pause semantics.
+            wanted = [] if paused else soularr.collect_wanted_records()
             if len(wanted) > 0 or in_flight:
                 soularr.stats_start_run()
                 try:

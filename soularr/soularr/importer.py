@@ -260,6 +260,10 @@ def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     # are still attached from the last status poll). Runs on an import worker
     # thread; the recorder serialises its own writes.
     soularr.stats_record_grab(album_data, "imported")
+    # The download succeeded, so any accumulated search-failure tally is stale;
+    # clear it here because the album leaves grab_list before the end-of-cycle
+    # denylist reconciliation ever sees it.
+    soularr.clear_search_denylist_entry(album_data["album_id"])
     soularr.delete_from_wanted(album_data["album_id"])
 
 
@@ -284,6 +288,9 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
             f"Run `beet import` on it manually to finish tagging."
         )
         soularr.stats_record_grab(album_data, "needs_review")
+        # The download itself succeeded (only the autotag is pending), so the
+        # search-failure tally is stale — same clearing as a full import.
+        soularr.clear_search_denylist_entry(album_data["album_id"])
         soularr.delete_from_wanted(album_data["album_id"])
         return
     # outcome == "imported": beets moved+tagged the album into processed_dir. Only
@@ -299,6 +306,7 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
         f"({release_type}) -> {soularr.processed_dir}"
     )
     soularr.stats_record_grab(album_data, "imported")
+    soularr.clear_search_denylist_entry(album_data["album_id"])
     soularr.delete_from_wanted(album_data["album_id"])
 
 

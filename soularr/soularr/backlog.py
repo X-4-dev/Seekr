@@ -356,6 +356,10 @@ def _backlog_refresher(backlog, grab_list, no_match_ids, failed_grab, event, int
             soularr.maybe_reload_config()
         except Exception:
             logger.exception("Config reload check failed; will retry next interval.")
+        # Release peer auto-bans that have decayed. A continuous stream never runs
+        # the discrete loop, so without this a weeks-long session would hold every
+        # ban for its whole life regardless of the configured decay. Self-guarding.
+        soularr.refresh_ignored_users()
         # A continuous stream is one long stats run whose finish_run (where
         # retention is applied) fires only at shutdown, so bound the stats DB
         # here instead of letting it grow for the whole session. Independently

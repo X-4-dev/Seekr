@@ -97,7 +97,10 @@ def grab_most_wanted(albums, in_flight=None, continuous=False):
     # Search failures and no-matches are accounted for the instant they happen in
     # the search phase, so only genuine download failures remain to process here.
     if soularr.enable_search_denylist:
-        # Successful grabs always clear any prior search-failure denylist entry.
+        # Clear denylist entries for albums still in grab_list (deferred/queued).
+        # Fully-imported albums already cleared theirs at import time
+        # (clear_search_denylist_entry) — their import thread removed them from
+        # grab_list before this tail runs, so they are no longer visible here.
         # Download failures only count toward the album-level search denylist when
         # the per-peer download blocklist is off; with it on they were recorded as
         # album+peer blocks during monitoring and must not also penalise the album.

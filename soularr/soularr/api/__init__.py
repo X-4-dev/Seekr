@@ -291,8 +291,9 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
     (/api/run, /api/pause, /api/resume) that Seekr drives. With a key set, those
     requests must carry a matching ``X-API-Key`` header; with no key set they are
     refused (403) unless allow_open_control opts in — so an unconfigured instance on
-    a shared network can't be triggered by anyone. The read-only endpoints
-    (/api/status, /api/stats, log stream) stay open.
+    a shared network can't be triggered by anyone. /api/stats and the log stream
+    also require the key once one is configured; only /api/status stays open
+    (Seekr polls it keyless, and it carries no sensitive data).
     """
     app = Flask(__name__, static_folder=None, template_folder=None)
     app.config["CONFIG_DIR"] = config_dir
@@ -409,8 +410,8 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
     # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
-    # control.json (read by the daemon loop + windowed monitor). Auth-gated; the
-    # read-only endpoints above stay open for Seekr to poll.
+    # control.json (read by the daemon loop + windowed monitor). Auth-gated;
+    # /api/status above stays open for Seekr to poll keyless.
     @app.route("/api/run", methods=["POST"])
     def run_now():
         # "run now": write the command AND send SIGUSR1 to collapse the daemon's

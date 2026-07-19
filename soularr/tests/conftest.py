@@ -93,6 +93,9 @@ _DEFAULT_GLOBALS = {
     "folder_cache_ttl_hours": 24,
     "max_user_rejections": 3,
     "rejection_decay_hours": 168,
+    # Auto-ban decay mirrors production (30 days), so bans recorded during a test
+    # are still in force when it asserts on them.
+    "rejection_ban_decay_hours": 720,
     "allowed_filetypes": ["flac", "mp3"],
     "search_blacklist": [],
     "title_blacklist": [],

@@ -444,8 +444,14 @@ def try_enqueue(album, all_tracks, results, allowed_filetype, prefilter_dirs=Fal
             downloads = soularr.slskd_do_enqueue(username=username, files=files, file_dir=file_dir)
             if downloads is not None and len(downloads) > 0:
                 logger.info(f"Assigned to user: {username} (load now {soularr.user_load[username]})")
-                if match_info is not None and ratio is not None:
-                    match_info["ratio"] = ratio
+                if match_info is not None:
+                    if ratio is not None:
+                        match_info["ratio"] = ratio
+                    # Surface the user_load reservation so find_download can store
+                    # it on the grab entry and _release_album_load can release it
+                    # when the album leaves the grab list — without this a
+                    # long-lived daemon on the batch path accumulates load forever.
+                    match_info["reserved_users"] = [username]
                 return True, downloads
             else:
                 soularr._release_reservations([username])
@@ -557,10 +563,14 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
             soularr._release_reservations(reserved_users)
             return False, None
     if enqueued == total:
-        if match_info is not None and disk_ratios:
-            total_weight = sum(w for _, w in disk_ratios)
-            if total_weight:
-                match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
+        if match_info is not None:
+            if disk_ratios:
+                total_weight = sum(w for _, w in disk_ratios)
+                if total_weight:
+                    match_info["ratio"] = sum(r * w for r, w in disk_ratios) / total_weight
+            # One reservation per disk (a peer serving two disks appears twice),
+            # mirroring the per-disk user_load increments taken above.
+            match_info["reserved_users"] = list(reserved_users)
         return True, all_downloads
     else:
         if len(all_downloads) > 0:
@@ -615,6 +625,11 @@ def find_download(album, grab_list, results=None, record_outcome=True):
                 # match (None if matching was bypassed/unavailable).
                 "track_count": len(all_tracks),
                 "match_ratio": match_info.get("ratio"),
+                # The user_load reservation taken at enqueue time, released by
+                # _release_album_load when the album leaves the grab list. A
+                # one-shot batch run never reads it back, but a long-lived daemon
+                # on the batch path needs the release or user_load only ever grows.
+                "reserved_users": match_info.get("reserved_users", []),
             }
             return True
     logger.info(f"No valid match found for {album['title']} - {album['artistName']}")

@@ -159,6 +159,10 @@ max_concurrent_fetches = None
 directory_fetch_semaphore = None
 max_user_rejections = None
 rejection_decay_hours = None
+# How long (hours) an automatic peer ban lasts before the peer becomes eligible
+# again. The ban is global (that peer is skipped for every album), so without
+# decay a single bad spell wrote a peer off permanently. 0 = never decay.
+rejection_ban_decay_hours = None
 allowed_filetypes = []
 lock_file_path = None
 config_file_path = None

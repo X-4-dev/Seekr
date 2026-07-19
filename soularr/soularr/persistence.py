@@ -284,21 +284,111 @@ def block_album_user(blocklist, album_id, username, threshold=1):
         )
 
 
-def load_rejected_users(file_path):
+REJECTED_USER_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+
+def prune_expired_bans(bans, decay_hours):
+    """
+    Returns only the auto-bans whose banned_at falls within the decay window
+    (now - decay_hours). decay_hours <= 0 disables decay and keeps every ban
+    (the original permanent behaviour). An entry with an unparseable timestamp
+    is kept.
+
+    An auto-ban is the harshest action Soularr takes against a peer — it is
+    global (that peer is skipped for EVERY album), unlike the per album+peer
+    download blocklist. Decaying it means a peer that had a bad spell (a full
+    upload queue, a period offline) eventually gets another chance instead of
+    being written off for good. Mirrors prune_expired_download_blocks.
+    """
+    if not bans:
+        return {}
+    if decay_hours is None or decay_hours <= 0:
+        return bans
+    cutoff = datetime.now().timestamp() - (decay_hours * 3600)
+    kept = {}
+    expired = []
+    for username, banned_at in bans.items():
+        try:
+            when = datetime.strptime(banned_at, REJECTED_USER_TS_FORMAT).timestamp()
+        except (ValueError, TypeError):
+            # Unparseable/absent timestamp: keep it rather than guess it's stale.
+            kept[username] = banned_at
+            continue
+        if when >= cutoff:
+            kept[username] = banned_at
+        else:
+            expired.append(username)
+    if expired:
+        logger.info(
+            f"Rejected users: {len(expired)} auto-ban(s) aged out past {decay_hours}h "
+            f"— eligible for downloads again: {', '.join(sorted(expired))}"
+        )
+    return kept
+
+
+def load_rejected_users(file_path, decay_hours=0):
+    """
+    Load the auto-banned peers as {username: banned_at}, dropping bans that have
+    decayed past decay_hours.
+
+    The on-disk format is one ``username<TAB>banned_at`` line per ban, so the file
+    stays hand-editable: deleting a line releases that peer immediately, which is
+    the documented way to undo a ban early.
+
+    Migration: a legacy bare-username line (written before bans carried a
+    timestamp, when they were permanent) has no start time. It is stamped with the
+    current time and the file rewritten ONCE, so the ban decays from the upgrade
+    rather than lasting forever. The rewrite is what makes the stamp stick — a
+    failed write is harmless but leaves the entry to be re-stamped next load, i.e.
+    it falls back to the old never-decaying behaviour rather than losing the ban.
+    """
     if not os.path.exists(file_path):
-        return []
+        return {}
     try:
         with open(file_path, "r") as f:
-            return [line.strip() for line in f if line.strip()]
+            lines = [line.strip() for line in f if line.strip()]
     except IOError as ex:
         logger.warning(f"Error loading rejected users: {ex}")
-        return []
+        return {}
+    bans = {}
+    legacy = []
+    now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
+    for line in lines:
+        username, _, banned_at = line.partition("\t")
+        username = username.strip()
+        if not username:
+            continue
+        banned_at = banned_at.strip()
+        if not banned_at:
+            banned_at = now
+            legacy.append(username)
+        bans[username] = banned_at
+    if legacy:
+        logger.info(
+            f"Rejected users: {len(legacy)} legacy permanent ban(s) stamped with the "
+            f"current time and will now decay like any other auto-ban "
+            f"({', '.join(sorted(legacy))}). Delete a line from {file_path} to "
+            f"release a peer sooner."
+        )
+        save_rejected_users(file_path, bans)
+    return soularr.prune_expired_bans(bans, decay_hours)
 
 
-def save_rejected_users(file_path, users):
+def save_rejected_users(file_path, bans):
+    """
+    Persist auto-banned peers as ``username<TAB>banned_at`` lines.
+
+    Accepts the {username: banned_at} mapping load_rejected_users returns. A bare
+    iterable of usernames is also accepted and stamped with the current time, so a
+    caller that only knows *who* to ban doesn't have to build timestamps.
+    """
+    if not isinstance(bans, dict):
+        now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
+        bans = {username: now for username in bans}
+
     def _write(f):
-        for user in users:
-            f.write(f"{user}\n")
+        for username, banned_at in bans.items():
+            f.write(f"{username}\t{banned_at}\n")
     try:
         _atomic_write(file_path, _write)
     except OSError as ex:

@@ -213,13 +213,34 @@ def load_settings(cfg):
     # and overload slskd. Clamped to >= 1. Default 8.
     soularr.max_concurrent_fetches = max(1, cfg.getint("Slskd", "max_concurrent_fetches", fallback=8))
 
+    # How long (in hours) an automatic ban lasts before the peer is eligible again.
+    # Read before the ignored_users merge below, which applies it. The ban is
+    # global (that peer is skipped for every album), so without decay one bad spell
+    # wrote a peer off permanently. 0 disables decay (the original behaviour).
+    # Default 720 (30 days), matching the denylist/blocklist decay defaults.
+    #
+    # Interaction with rejection_decay_hours: that one bounds how long a single
+    # rejection counts toward the threshold, this one how long the resulting ban
+    # lasts. With the defaults (7-day tally window, 30-day ban) a peer's rejections
+    # have long since aged out by the time its ban lifts, so it resumes with a clean
+    # tally. Setting the ban shorter than the tally window instead means a released
+    # peer is still near the threshold and one more rejection re-bans it.
+    soularr.rejection_ban_decay_hours = cfg.getint(
+        "Search Settings", "rejection_ban_decay_hours", fallback=720)
     # Strip each entry (like every other comma-separated setting): "alice, bob"
     # must yield "bob", not " bob", which would never match a peer's username.
     raw_ignored = [u.strip() for u in cfg.get("Search Settings", "ignored_users", fallback="").split(",")]
-    persisted_rejected = soularr.load_rejected_users(soularr.rejected_users_path)
-    soularr.ignored_users = [u for u in list(set(raw_ignored + persisted_rejected)) if u]
+    persisted_rejected = soularr.load_rejected_users(
+        soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+    # dict.fromkeys dedupes while preserving order, so config-listed users come
+    # first and the merged list is stable run to run (a set() was not).
+    soularr.ignored_users = [
+        u for u in dict.fromkeys(raw_ignored + list(persisted_rejected)) if u
+    ]
     if persisted_rejected:
-        logger.info(f"Loaded {len(persisted_rejected)} previously rejected user(s): {persisted_rejected}")
+        logger.info(
+            f"Loaded {len(persisted_rejected)} previously rejected user(s): "
+            f"{sorted(persisted_rejected)}")
 
     soularr.max_user_rejections = cfg.getint("Search Settings", "max_user_rejections", fallback=3)
     # How long (in hours) a rejection counts toward max_user_rejections before it
@@ -378,6 +399,39 @@ def load_settings(cfg):
     # stream. 0 disables it (the daemon keeps Phase 3 discrete cycles). Floored at
     # 0. Default 1800 (30 min). Only takes effect in daemon mode with windowing on.
     soularr.wanted_refresh_interval = max(0, cfg.getint("Daemon", "wanted_refresh_interval", fallback=1800))
+
+
+def refresh_ignored_users():
+    """
+    Recompute soularr.ignored_users so auto-bans that have decayed are released
+    mid-run, without waiting for a restart.
+
+    ignored_users is a plain in-memory list built once at startup (load_settings),
+    and it is read on the hot candidate-selection path — so ban expiry can't be
+    evaluated per lookup. The long-lived daemon instead calls this on its periodic
+    maintenance tick: bans decay on a scale of days, so re-reading the small
+    rejected-users file every few minutes is free, and without it a daemon that
+    runs for weeks would never release an expired ban.
+
+    Rebuilt from the same two sources as startup — the config's ignored_users plus
+    the non-expired persisted bans — so a peer listed in config.ini stays ignored
+    forever (that is a manual, deliberate block) while only auto-bans decay.
+    Best-effort: never raises, so callers need no guard.
+    """
+    try:
+        if soularr.config is None:
+            return
+        raw_ignored = [
+            u.strip() for u in
+            soularr.config.get("Search Settings", "ignored_users", fallback="").split(",")
+        ]
+        bans = soularr.load_rejected_users(
+            soularr.rejected_users_path, soularr.rejection_ban_decay_hours)
+        soularr.ignored_users = [
+            u for u in dict.fromkeys(raw_ignored + list(bans)) if u
+        ]
+    except Exception:
+        logger.debug("Could not refresh ignored users", exc_info=True)
 
 
 def initialize_runtime_state(cfg):

@@ -439,6 +439,29 @@ class TestRunDaemon:
         assert s.pause_event.is_set()
         assert "paused" in states
 
+    def test_paused_cycle_skips_new_wanted_but_monitors_inflight(self, s, monkeypatch, _daemon_deps):
+        # Pause suspends admission of NEW albums on the batch path too: a paused
+        # cycle never fetches the wanted list (the batch path has no per-poll pause
+        # gate, so fetching would admit everything), yet still hands the in-flight
+        # downloads to the cycle so they are monitored to completion.
+        s.write_control(s.control_file_path, "pause", nonce=1)
+        fetched = []
+        monkeypatch.setattr(s, "collect_wanted_records",
+                            lambda: fetched.append(1) or [{"id": 1}])
+        monkeypatch.setattr(s, "reconcile_in_flight", lambda loaded: {7: {"title": "T"}})
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        calls = []
+
+        def fake_cycle(wanted, in_flight):
+            calls.append((list(wanted), dict(in_flight)))
+            return 0
+
+        monkeypatch.setattr(s, "run_grab_cycle", fake_cycle)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+        s.run_daemon()
+        assert fetched == []  # wanted list never fetched while paused
+        assert calls == [([], {7: {"title": "T"}})]  # in-flight still monitored
+
     def test_corrupt_control_does_not_kill_daemon(self, s, monkeypatch, _daemon_deps):
         # A half-written/corrupt control.json must be ignored, not crash the loop.
         with open(s.control_file_path, "w") as f:

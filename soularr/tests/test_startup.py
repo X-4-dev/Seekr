@@ -97,7 +97,7 @@ class TestMaybeReloadConfig:
         assert called == []   # file unchanged -> settings not re-applied
 
     def test_reapplies_settings_when_mtime_advances(self, s, monkeypatch, tmp_path):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg_file = tmp_path / "config.ini"
         cfg_file.write_text(self._MINIMAL.format(ratio="0.9"))
         s.config_file_path = str(cfg_file)
@@ -190,7 +190,7 @@ class TestLoadSettings:
         return cfg
 
     def test_loads_all_settings(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         s.load_settings(self._full_config())
         assert s.slskd_api_key == "key"
         assert s.delete_searches is False
@@ -208,7 +208,7 @@ class TestLoadSettings:
         assert s.extensions_whitelist == ["lrc", "nfo"]
 
     def test_ignored_users_dedup_with_persisted(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: ["charlie", "alice"])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {"charlie": "t", "alice": "t"})
         s.load_settings(self._full_config())
         assert set(s.ignored_users) == {"alice", "bob", "charlie"}
         assert "" not in s.ignored_users
@@ -216,14 +216,25 @@ class TestLoadSettings:
     def test_ignored_users_entries_stripped(self, s, monkeypatch):
         # "alice, bob" must yield "bob", not " bob" (which would never match a
         # peer's username, silently disabling the ignore).
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Search Settings"]["ignored_users"] = "alice, bob , charlie"
         s.load_settings(cfg)
         assert set(s.ignored_users) == {"alice", "bob", "charlie"}
 
+    def test_expired_ban_not_loaded_into_ignored_users(self, s):
+        # An auto-ban past its decay window must not be reapplied at startup.
+        from test_persistence import _ts
+        s.save_rejected_users(s.rejected_users_path, {"stale": _ts(hours_ago=800)})
+        cfg = self._full_config()
+        cfg["Search Settings"]["ignored_users"] = ""
+        cfg["Search Settings"]["rejection_ban_decay_hours"] = "720"
+        s.load_settings(cfg)
+        assert "stale" not in s.ignored_users
+
+
     def test_search_workers_clamped_to_one(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Search Settings"]["search_workers"] = "0"
         s.load_settings(cfg)
@@ -232,7 +243,7 @@ class TestLoadSettings:
     def test_daemon_poll_interval_floored_to_one(self, s, monkeypatch):
         # A 0 poll interval would busy-loop an idle daemon (hammering Seekr every
         # iteration since the interruptible sleep never waits for <= 0). Floor to 1.
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Daemon"] = {"daemon_poll_interval": "0"}
         s.load_settings(cfg)
@@ -241,12 +252,12 @@ class TestLoadSettings:
     def test_processed_dir_unset_is_none(self, s, monkeypatch):
         # Absent key -> None so the move-to-processed step stays a no-op (original
         # behaviour: finished albums remain in download_dir).
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         s.load_settings(self._full_config())
         assert s.processed_dir is None
 
     def test_processed_dir_loaded_when_set(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Slskd"]["processed_dir"] = "  /processed  "  # whitespace is stripped
         s.load_settings(cfg)
@@ -254,7 +265,7 @@ class TestLoadSettings:
 
     def test_processed_dir_blank_is_none(self, s, monkeypatch):
         # An empty/whitespace value is treated the same as unset.
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Slskd"]["processed_dir"] = "   "
         s.load_settings(cfg)
@@ -264,14 +275,14 @@ class TestLoadSettings:
     def test_import_defaults_when_section_absent(self, s, monkeypatch):
         # No [Import] section at all (existing users upgrading) must not crash and
         # must leave beets off with the documented defaults.
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         s.load_settings(self._full_config())
         assert s.use_beets is False
         assert s.needs_review_dir is None
         assert s.beets_config_dir == "/data/beets"
 
     def test_beets_enabled_with_both_dirs(self, s, monkeypatch):
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Slskd"]["processed_dir"] = "/processed"
         cfg["Import"] = {
@@ -287,7 +298,7 @@ class TestLoadSettings:
     def test_beets_falls_back_without_processed_dir(self, s, monkeypatch):
         # use_beets on but no processed_dir -> beets would have nowhere to file
         # matches, so it must fall back to the legacy tagger (use_beets forced off).
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()  # no processed_dir
         cfg["Import"] = {"use_beets": "True", "needs_review_dir": "/needs_review"}
         s.load_settings(cfg)
@@ -296,7 +307,7 @@ class TestLoadSettings:
     def test_beets_falls_back_without_needs_review_dir(self, s, monkeypatch):
         # use_beets on but no needs_review_dir -> unmatched albums would be lost, so
         # it must fall back to the legacy tagger (use_beets forced off).
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Slskd"]["processed_dir"] = "/processed"
         cfg["Import"] = {"use_beets": "True"}  # needs_review_dir missing
@@ -307,13 +318,60 @@ class TestLoadSettings:
         # A blank needs_review_dir is treated as unset (same as processed_dir), so an
         # otherwise-enabled beets config still falls back rather than parking albums
         # into an empty path.
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         cfg = self._full_config()
         cfg["Slskd"]["processed_dir"] = "/processed"
         cfg["Import"] = {"use_beets": "True", "needs_review_dir": "   "}
         s.load_settings(cfg)
         assert s.needs_review_dir is None
         assert s.use_beets is False
+
+
+# --------------------------------------------------------------------------- #
+# refresh_ignored_users
+# --------------------------------------------------------------------------- #
+class TestRefreshIgnoredUsers:
+    def _config(self, ignored=""):
+        import configparser
+        cfg = configparser.ConfigParser()
+        cfg["Search Settings"] = {"ignored_users": ignored}
+        return cfg
+
+    def test_releases_decayed_ban(self, s):
+        # ignored_users is built once at startup, so a long-lived daemon needs
+        # this to ever release a ban that has since decayed.
+        from test_persistence import _ts
+        s.config = self._config()
+        s.rejection_ban_decay_hours = 720
+        s.ignored_users = ["stale"]
+        s.save_rejected_users(s.rejected_users_path, {"stale": _ts(hours_ago=800)})
+        s.refresh_ignored_users()
+        assert "stale" not in s.ignored_users
+
+    def test_keeps_live_ban(self, s):
+        from test_persistence import _ts
+        s.config = self._config()
+        s.rejection_ban_decay_hours = 720
+        s.ignored_users = []
+        s.save_rejected_users(s.rejected_users_path, {"fresh": _ts(hours_ago=1)})
+        s.refresh_ignored_users()
+        assert "fresh" in s.ignored_users
+
+    def test_config_ignored_users_never_released(self, s):
+        # A peer listed in config.ini is a deliberate manual block: only auto-bans
+        # decay, so it must survive a refresh even with no persisted ban at all.
+        s.config = self._config(ignored="manual")
+        s.rejection_ban_decay_hours = 720
+        s.ignored_users = []
+        s.refresh_ignored_users()
+        assert s.ignored_users == ["manual"]
+
+    def test_never_raises_without_config(self, s):
+        # Called from daemon maintenance ticks, so it must be self-guarding.
+        s.config = None
+        s.ignored_users = ["keep"]
+        s.refresh_ignored_users()
+        assert s.ignored_users == ["keep"]
 
 
 # --------------------------------------------------------------------------- #

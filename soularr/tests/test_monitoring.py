@@ -208,7 +208,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         # Realistic rejection: 0 bytes transferred, not InProgress. This is the
         # end-to-end regression for the deferral bug — with the old
         # classify_album_state this album was treated as "not_started" and the
@@ -225,6 +225,34 @@ class TestMonitorDownloads:
         s.monitor_downloads(grab_list, failed)
         assert "baduser" in s.ignored_users
         assert 1 not in grab_list
+
+    def test_ban_is_persisted_with_a_decaying_timestamp(self, s, mock_slskd, monkeypatch):
+        # The ban must be stamped with its start time, or it can never decay —
+        # peers were previously written off permanently.
+        s.max_user_rejections = 1
+        s.rejection_ban_decay_hours = 720
+        s.ignored_users = []
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [{"username": "baduser", "id": "1", "filename": "f", "file_dir": "d",
+                       "status": {"state": "Completed, Rejected",
+                                  "bytesTransferred": 0, "averageSpeed": 0}}],
+        }}
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
+        s.monitor_downloads(grab_list, [])
+        bans = s.load_rejected_users(s.rejected_users_path, 720)
+        assert "baduser" in bans
+        # The stamp is a real start time (parsed, not just truthy), so the ban
+        # decays from it rather than lasting forever.
+        from datetime import datetime
+        age = (datetime.now() - datetime.strptime(
+            bans["baduser"], s.REJECTED_USER_TS_FORMAT)).total_seconds()
+        assert 0 <= age < 60
+        assert s.prune_expired_bans(bans, 720) == bans          # inside the window
+        assert s.prune_expired_bans({"baduser": "2020-01-01T00:00:00"}, 720) == {}
 
     def _status_by_id(self, mapping):
         """Return a get_download side_effect that maps file id -> status dict."""
@@ -525,7 +553,7 @@ class TestMonitorDownloads:
         monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
         monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         mock_slskd.transfers.get_download.return_value = {
             "state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}
         s.monitor_downloads(self._reject_grab_list(), [])
@@ -589,9 +617,107 @@ class TestMonitorDownloads:
         assert any_downloading is True
         # Rejection was noted for user-blocking purposes.
         assert len(s.user_rejections.get("u", [])) == 1
-        # The rejected file is marked so subsequent polls don't re-count the rejection.
-        rejected_file = next(f for f in grab_list[1]["files"] if f["filename"] == "fb")
-        assert rejected_file.get("rejection_noted") is True
+        # The peer is marked on the album so subsequent polls (and its other
+        # rejected tracks) don't re-count the same refusal.
+        assert grab_list[1]["noted_rejections"] == ["u"]
+
+    def test_multiple_rejected_files_count_as_one_rejection(self, s, mock_slskd, monkeypatch):
+        # Regression: the rejection tally feeds a PERMANENT auto-block, so a peer
+        # rejecting several of one album's tracks (a full upload queue commonly
+        # rejects them all in the same poll) must count as ONE refusal. Counting
+        # per-file let a single album trip max_user_rejections and ban a good peer
+        # — observed in production, where two tracks rejected in the same second
+        # were counted as rejections 4/5 and 5/5.
+        import threading
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        s.user_rejections = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        # One track still InProgress so the album is deferred (not deleted on the
+        # first rejected file), leaving the other three to be handled this cycle.
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("InProgress", 5, 100),
+            "b": ("Completed, Rejected", 0, 0),
+            "c": ("Completed, Rejected", 0, 0),
+            "d": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 100}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+                {"username": "u", "id": "c", "filename": "fc", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+                {"username": "u", "id": "d", "filename": "fd", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        s._poll_cycle(grab_list, [], [], threading.Lock())
+        assert len(s.user_rejections.get("u", [])) == 1
+        assert "u" not in s.ignored_users, "one album must not trip the permanent ban"
+
+    def test_distinct_peers_each_counted(self, s, mock_slskd, monkeypatch):
+        # Per-album dedup is per PEER: a multi-disk album whose two peers both
+        # reject records one rejection against each, not one for the album.
+        import threading
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        s.user_rejections = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("InProgress", 5, 100),
+            "b": ("Completed, Rejected", 0, 0),
+            "c": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "keeper", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 100}},
+                {"username": "u1", "id": "b", "filename": "fb", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+                {"username": "u2", "id": "c", "filename": "fc", "file_dir": "d",
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        s._poll_cycle(grab_list, [], [], threading.Lock())
+        assert len(s.user_rejections.get("u1", [])) == 1
+        assert len(s.user_rejections.get("u2", [])) == 1
+        assert sorted(grab_list[1]["noted_rejections"]) == ["u1", "u2"]
+
+    def test_legacy_rejection_noted_flag_not_recounted(self, s, mock_slskd, monkeypatch):
+        # An album already in flight across an upgrade carries the old per-file
+        # "rejection_noted" marker and no album-level list. Seed from it so the
+        # peer's already-counted refusal isn't counted a second time.
+        import threading
+        s.max_user_rejections = 3
+        s.ignored_users = []
+        s.user_rejections = {}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("InProgress", 5, 100),
+            "b": ("Completed, Rejected", 0, 0),
+        })
+        grab_list = {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "fa", "file_dir": "d",
+                 "status": {"state": "InProgress", "bytesTransferred": 5, "averageSpeed": 100}},
+                {"username": "u", "id": "b", "filename": "fb", "file_dir": "d",
+                 "rejection_noted": True,
+                 "status": {"state": "Completed, Rejected", "bytesTransferred": 0, "averageSpeed": 0}},
+            ],
+        }}
+        s._poll_cycle(grab_list, [], [], threading.Lock())
+        assert s.user_rejections.get("u", []) == []  # already counted pre-upgrade
+        assert grab_list[1]["noted_rejections"] == ["u"]
 
     def test_rejection_deferred_then_fires_once_all_terminal(self, s, mock_slskd, monkeypatch):
         # After a rejection is deferred (InProgress file was present), the album must
@@ -646,7 +772,7 @@ class TestMonitorDownloads:
         cancelled = []
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancelled.append(files))
         monkeypatch.setattr(s, "save_rejected_users", lambda p, u: None)
-        monkeypatch.setattr(s, "load_rejected_users", lambda p: [])
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
         mock_slskd.transfers.get_download.side_effect = self._status_by_id({
             "a": ("Completed, Succeeded", 10, 0),
             "b": ("Completed, Rejected", 0, 0),

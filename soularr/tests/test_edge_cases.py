@@ -215,7 +215,7 @@ def test_load_rejected_users_ioerror_returns_empty(s, monkeypatch, tmp_path):
     path = tmp_path / "ru.txt"
     path.write_text("u")
     monkeypatch.setattr("builtins.open", MagicMock(side_effect=IOError("locked")))
-    assert s.load_rejected_users(str(path)) == []
+    assert s.load_rejected_users(str(path)) == {}
 
 
 # --------------------------------------------------------------------------- #

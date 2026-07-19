@@ -230,11 +230,14 @@ title_blacklist =
 # Comma-separated SLSKD usernames to never download from.
 ignored_users =
 
-# Block a user after max_user_rejections rejected downloads. A rejection
+# Block a user after max_user_rejections rejected downloads (counted once per
+# album+peer, so one album's rejected tracks cost one rejection). A rejection
 # ages out after rejection_decay_hours hours. Blocked users are written to
-# rejected_users.txt and persist across runs.
+# rejected_users.txt and persist across runs, and the block itself lifts after
+# rejection_ban_decay_hours (0 = permanent).
 max_user_rejections = 3
 rejection_decay_hours = 168
+rejection_ban_decay_hours = 720
 
 # remove_wanted_on_failure: remove an album from Seekr's wanted list after
 # repeated failures (see max_search_failures / max_download_failures).
@@ -515,7 +518,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 |---|---|
 | `grab_list.json` | In-progress downloads. Persisted every poll cycle and resumed on restart. |
 | `folder_cache.json` | Cached peer directory listings. Entries expire per `folder_cache_ttl_hours` and are capped at `folder_cache_max_folders`. |
-| `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`. Loaded on startup and merged with `ignored_users` from config. |
+| `rejected_users.txt` | Users auto-blocked after exceeding `max_user_rejections`, one `username<TAB>banned_at` line each. Loaded on startup and merged with `ignored_users` from config; bans older than `rejection_ban_decay_hours` are ignored. Delete a line to release a peer early. |
 | `rejections.json` | Per-user rejection timestamps backing `max_user_rejections` / `rejection_decay_hours`. Entries age out automatically. |
 | `search_denylist.json` | Albums with too many search failures. Only consulted when `enable_search_denylist = true`. Entries age out after `denylist_decay_hours`. |
 | `download_blocklist.json` | Per-(album, peer) failed-transfer counts. Written when `enable_download_blocklist = true`. A peer is blocked for an album once it reaches `max_peer_download_failures` failures; blocks age out after `download_block_decay_hours`. |

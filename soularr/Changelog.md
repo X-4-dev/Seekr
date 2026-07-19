@@ -531,3 +531,53 @@ The file is divided into labelled sections: Matching & Filtering, Release Select
 **Changed:** New optional `processed_dir` config key (`[Slskd]`). When set, the final import step relocates the complete, tagged album folder out of `slskd_download_dir` into `processed_dir`. A same-volume move is atomic; a different volume falls back to copy+delete. The move is best-effort: failure logs and leaves the album in the download dir rather than failing an already-complete album. When `processed_dir` is unset, behaviour is identical to before.
 
 - **Docker:** add a volume for the processed dir (e.g. `- /path/to/processed:/processed`) whose container path matches `processed_dir`.
+
+---
+
+### Fix: Manual review pass (2026-07-19) — pause on the batch path, user_load release, denylist success-clearing
+
+**Problem:** Three defects found in a manual code review of the daemon-era code paths:
+
+1. **Pause ignored by the batch path.** The `pause` control suspends admission per poll in the *windowed* driver, but a daemon running the batch path (windowing off) fetched the wanted list and enqueued every album regardless — pause only changed the reported status.
+2. **`user_load` leak in a long-lived batch daemon.** Only `enqueue_plan` (windowed) recorded `reserved_users` on the grab entry; `find_download` (batch) did not, so the load reservations `try_enqueue`/`try_multi_enqueue` took were never released. In a long-lived discrete-batch daemon, `user_load` grew monotonically and permanently skewed least-loaded peer selection.
+3. **Successful imports stopped clearing the search denylist.** Since import threads remove their album from `grab_list` the moment the import finishes (Phase 4.8), the end-of-cycle `update_denylist_from_results(…, grab_list)` no longer sees successes — an album with an accumulated failure tally kept it after a successful download, penalising it if ever re-wanted.
+
+**Changed:**
+
+1. A paused discrete daemon cycle no longer fetches the wanted list (`wanted = []`); in-flight downloads are still reconciled and monitored to completion, mirroring the windowed pause semantics.
+2. `try_enqueue`/`try_multi_enqueue` report their reservations via `match_info["reserved_users"]` (one entry per disk on the multi path) and `find_download` stores them on the grab entry, so `_release_album_load` now releases batch-path reservations exactly like windowed ones.
+3. New `clear_search_denylist_entry(album_id)` (thread-safe, no-op when the denylist is off) is called from all three import success tails — music_tag import, beets import, and beets needs-review — so the failure tally is cleared the moment the download provably succeeded.
+
+- **Docker:** rebuild the soularr image to pick these up.
+
+---
+
+### Fix: Peer rejections counted per file instead of per album (2026-07-19)
+
+**Problem:** `handle_rejected` counted one rejection per rejected *file*. A peer with a full upload queue typically rejects several of an album's tracks at once, so a single album could contribute several rejections — often within one 5-second poll cycle. Because that tally feeds a **permanent** auto-block (`ignored_users`, persisted to `rejected_users.txt`, which has no decay), one album's refusal could ban an otherwise-good peer forever.
+
+Observed in the test-environment log: peer `amofra` refused a single album (Miles Davis — *The New Sounds*) and was charged five rejections across a few retry attempts — two of them **in the same second** (tracks 02 and 03, counted as rejections 4/5 and 5/5) — tripping `max_user_rejections` and permanently blacklisting it.
+
+The deferral marker (`rejection_noted`) was set on the individual file and only on the deferral path, so it deduplicated repeat polls of *the same file* but never the album's *other* rejected files.
+
+**Changed:** The marker moved to the album entry as `noted_rejections` (list of usernames), so a given peer's refusal of a given album is counted at most once no matter how many of its files that peer rejects, or across how many poll cycles. Distinct peers on a multi-disk album are still counted separately, and repeat offences on *different* albums still accumulate as before. The album-level list is persisted in `grab_list.json`, so the dedup survives a restart; a grab list written by an older version is migrated by seeding the list from any per-file `rejection_noted` flags, so an album in flight across the upgrade is not re-counted.
+
+**Operator note:** peers already wrongly banned by the old counting are still listed in `rejected_users.txt`. The ban-decay change below releases them automatically (their bans are stamped at the upgrade and expire after `rejection_ban_decay_hours`); delete a line by hand to release one sooner.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Behaviour: Automatic peer bans now decay (2026-07-19)
+
+**Problem:** Crossing `max_user_rejections` added a peer to `ignored_users` and wrote it to `rejected_users.txt`, which was reloaded at every startup with **no decay** — the ban was permanent. The rejection *tally* decayed (`rejection_decay_hours`), but the ban it produced never did, so the mechanism was a one-way ratchet: every bad spell a peer had (a full upload queue, a period offline) permanently shrank the pool of peers Soularr could ever download from. Unlike the per-album+peer download blocklist, this ban is global — the peer is skipped for *every* album.
+
+**Changed:** Bans carry their start time and expire after a new `[Search Settings] rejection_ban_decay_hours` (default 720 = 30 days; 0 keeps the old permanent behaviour).
+
+- `rejected_users.txt` gains a timestamp column: one `username<TAB>banned_at` line per ban. It stays plain text and hand-editable — deleting a line still releases a peer immediately.
+- Legacy bare-username lines (bans written before this change, whose start time is unknowable) are stamped with the current time and the file is rewritten once, so **existing permanent bans begin decaying from the upgrade** instead of lasting forever. The migration is logged with the affected usernames.
+- `refresh_ignored_users()` runs on the daemon's periodic maintenance tick (both the discrete loop and the continuous-mode refresher), so a long-lived daemon releases expired bans without a restart — `ignored_users` is otherwise only built at startup. Peers listed in config.ini's `ignored_users` are deliberate manual blocks and never decay.
+
+`rejection_decay_hours` and `rejection_ban_decay_hours` are complementary: the first bounds how long a single rejection counts toward the threshold, the second how long the resulting ban lasts. With the defaults (7-day tally window, 30-day ban) a released peer restarts with a clean tally.
+
+- **Docker:** rebuild the soularr image to pick this up.

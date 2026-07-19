@@ -427,6 +427,24 @@ class TestProcessCompletedAlbum:
         # On move failure it returns early and never deletes from wanted.
         assert deleted == []
 
+    def test_import_clears_search_denylist_entry(self, s, tmp_path, monkeypatch):
+        # A successful import must clear the album's accumulated search-failure
+        # tally: the import thread removes the album from grab_list before the
+        # end-of-cycle denylist reconciliation runs, so without import-time
+        # clearing a previously-denylisted album keeps a stale failure count.
+        s.slskd_download_dir = str(tmp_path)
+        s.enable_search_denylist = True
+        s.save_search_denylist(s.denylist_file_path,
+                               {"1": {"failures": 2, "last_attempt": "t", "album_id": 1}})
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        s.process_completed_album(_album_data(files), [])
+        assert s.load_search_denylist(s.denylist_file_path) == {}
+
 
 # --------------------------------------------------------------------------- #
 # process_completed_album — beets backend
