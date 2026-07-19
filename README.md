@@ -699,13 +699,20 @@ curl -X POST http://localhost:8000/import/similar-backfill \
 
 ### ListenBrainz import
 
-Four synchronous endpoints, all feeding the same add-and-sync path (see [ListenBrainz importers](#listenbrainz-importers) for the behaviour behind each). ListenBrainz needs no API key.
+Five synchronous endpoints, all feeding the same add-and-sync path (see [ListenBrainz importers](#listenbrainz-importers) for the behaviour behind each). ListenBrainz needs no API key.
 
 ```bash
-# Sitewide charts — the most-scrobbled artists over a time window.
+# Sitewide artist charts — the most-scrobbled artists over a time window.
 curl -X POST http://localhost:8000/import/listenbrainz-chart \
   -H "Content-Type: application/json" \
   -d '{"range": "month", "count": 25, "offset": 0, "want_scope": "popular"}'
+
+# Sitewide album charts — the most-listened albums over a time window, wanting
+# exactly those charting release-groups (`want_scope` defaults to "none": only
+# the charting albums are wanted, not each artist's whole discography).
+curl -X POST http://localhost:8000/import/listenbrainz-releases-chart \
+  -H "Content-Type: application/json" \
+  -d '{"range": "month", "count": 25, "offset": 0}'
 
 # Fresh releases — the artists behind newly-out/upcoming albums, wanting those
 # specific release-groups (`want_scope` defaults to "none": only the fresh
@@ -730,7 +737,7 @@ curl -X POST http://localhost:8000/import/listenbrainz-genres \
   -d '{"limit": 500, "overwrite_owned": false}'
 ```
 
-The chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, failed}` summary (plus per-importer extras — fresh-release match counts, seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
+The chart, album-chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, failed}` summary (plus per-importer extras — the album-chart and fresh imports add `feed_albums_marked` / `feed_releases_matched` / `feed_releases_unmatched`, similar adds seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
 
 ### Users
 
@@ -915,9 +922,10 @@ Matching is exact (accent/punctuation-folded) rather than fuzzy, so a remaster s
 
 ### ListenBrainz importers
 
-[ListenBrainz](https://listenbrainz.org/) is the open, MusicBrainz-native listening database. Because every artist it returns carries a MusicBrainz id, seekr anchors them straight on their MBID and feeds them through the normal add-and-sync path (the rare entry without one is resolved by name across MusicBrainz → Deezer → Discogs). No API key or account is needed. All four live on the **ListenBrainz** page (`/ui/listenbrainz`) as background jobs with polling status panels, and each has a synchronous JSON endpoint (see [ListenBrainz import](#listenbrainz-import)).
+[ListenBrainz](https://listenbrainz.org/) is the open, MusicBrainz-native listening database. Because every artist it returns carries a MusicBrainz id, seekr anchors them straight on their MBID and feeds them through the normal add-and-sync path (the rare entry without one is resolved by name across MusicBrainz → Deezer → Discogs). No API key or account is needed. All five live on the **ListenBrainz** page (`/ui/listenbrainz`) as background jobs with polling status panels, and each has a synchronous JSON endpoint (see [ListenBrainz import](#listenbrainz-import)).
 
-- **Sitewide charts** (`POST /import/listenbrainz-chart`) — the most-scrobbled artists across all of ListenBrainz over a time `range` (`week`, `month`, `year`, `all_time`, …). `count` artists are added, past an `offset` into the ranking so you can page down to lesser-known artists. Shares the Add page's monitor-mode / **Want** scope controls.
+- **Sitewide artist charts** (`POST /import/listenbrainz-chart`) — the most-scrobbled artists across all of ListenBrainz over a time `range` (`week`, `month`, `year`, `all_time`, …). `count` artists are added, past an `offset` into the ranking so you can page down to lesser-known artists. Artist-centric — the chart names no albums, so **Want** derives them (whole discography or the popular slice). Shares the Add page's monitor-mode / **Want** scope controls.
+- **Sitewide album charts** (`POST /import/listenbrainz-releases-chart`) — the most-*listened* albums across all of ListenBrainz over a time `range`, the album counterpart to the artist chart. `count` albums are imported past an `offset`; each album's artist is added as needed and, release-centric like fresh releases, `want_scope` defaults to `none` so **exactly those charting release-groups** are wanted (via a per-artist hook) — widen it to `all`/`popular` to also want each artist's broader catalogue.
 - **Fresh releases** (`POST /import/listenbrainz-fresh`) — the artists behind albums released (or upcoming) inside a `days` window, ordered by `sort` (`release_date`, `confidence`, …). Release-centric: `want_scope` defaults to `none`, so only the specific fresh release-groups are wanted (via a per-artist hook), not each artist's whole discography — widen it to `all`/`popular` to want the broader catalogue too. `past`/`future` toggle whether already-out and not-yet-released albums are included.
 - **Similar-from-library** (`POST /import/listenbrainz-similar-library`) — **seedless**: every artist you already own is a seed, and ListenBrainz's `per_seed` nearest neighbours to each are pulled, unioned, and added. `max_seeds` caps how many owned artists seed the run (blank = all). Use it to grow a library outward from what you already have, with no anchor to name.
 - **Genre backfill** *(admin only)* (`POST /import/listenbrainz-genres`) — fills ListenBrainz genre tags onto the library independently of any artist import. It targets **unowned albums that have a MusicBrainz release-group id and no genres yet** — the gap left by wanted-but-unowned albums added before genre enrichment existed, which otherwise stay untagged until they're downloaded and file-scanned. Albums are grouped by release-group and their tags fetched in parallel batches; the pass is **idempotent and resumable** (an already-genred album is skipped next run), so `limit` lets you work a huge library in windowed chunks. An opt-in **`overwrite_owned`** flag additionally replaces owned albums' file-scanned genres with ListenBrainz's — but only where ListenBrainz actually has genres for the album (an LB-empty album keeps its file genres), and note a later `seekr scan` re-reads the file tags, so that overwrite is not permanent. The admin panel on `/ui/listenbrainz` runs it in the background with a live "N albums, M/T batches" progress counter.

@@ -81,6 +81,7 @@ from sync import (
     import_lastfm_tag,
     import_listenbrainz_chart,
     import_listenbrainz_fresh,
+    import_listenbrainz_releases_chart,
     import_listenbrainz_similar_from_library,
     import_spotify_playlist,
     parse_duration,
@@ -316,6 +317,9 @@ _lastfm_similar_panel = _ImportPanel("_lastfm_similar_status.html",
 _lb_library_panel = _ImportPanel("_listenbrainz_library_status.html")
 _lb_chart_panel = _ImportPanel("_listenbrainz_chart_status.html",
                                extra_ctx={"chart_range": "range"})
+_lb_releases_chart_panel = _ImportPanel(
+    "_listenbrainz_releases_chart_status.html",
+    extra_ctx={"chart_range": "range"})
 _lb_fresh_panel = _ImportPanel("_listenbrainz_fresh_status.html",
                                extra_ctx={"fresh_days": "days"})
 _spotify_panel = _ImportPanel("_spotify_status.html",
@@ -325,6 +329,7 @@ _lastfm_import_lock = _lastfm_panel.lock
 _lastfm_similar_import_lock = _lastfm_similar_panel.lock
 _lb_library_import_lock = _lb_library_panel.lock
 _lb_chart_import_lock = _lb_chart_panel.lock
+_lb_releases_chart_import_lock = _lb_releases_chart_panel.lock
 _lb_fresh_import_lock = _lb_fresh_panel.lock
 _spotify_import_lock = _spotify_panel.lock
 
@@ -1300,6 +1305,72 @@ def listenbrainz_chart_import(
 @router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
 def partial_lb_chart_status(request: Request, poll: int = 0):
     return _lb_chart_panel.poll_response(request, poll)
+
+
+@router.post("/ui/listenbrainz-releases-chart", include_in_schema=False)
+def listenbrainz_releases_chart_import(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    range: str = Form(DEFAULT_SITEWIDE_RANGE),
+    count: int = Form(25),
+    skip: int = Form(0),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
+    resync_existing: str = Form(""),
+    fetch_genres: str = Form(""),
+    csrf: str = Form(""),
+):
+    """Start a sitewide top-albums import in the background and return the
+    polling panel. Release-centric: the artist hook wants the charting albums."""
+    if not _csrf_value_ok(request, csrf):
+        return _lb_releases_chart_panel.error_response(
+            request, "Session expired — reload and try again.",
+        )
+
+    # Unknown range coerces to the source default (the client guards too).
+    if range not in SITEWIDE_RANGES:
+        range = DEFAULT_SITEWIDE_RANGE
+    # Only admins choose the monitor mode (see add_artist); pin it otherwise.
+    # Under the default "all" the hook re-asserts monitor-all and wants the
+    # charting release-groups; a non-"all" mode leaves them unmonitored (and
+    # unmarked), matching the other importers' contract.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    # Album-chart imports default to want_scope "none" (only the charting
+    # release-groups are wanted, via the hook); a widened scope also wants the
+    # discography.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    popular_top_n = _clamp_popular_top_n(popular_top_n)
+    count = max(1, min(count, 1000))
+    # Skip the first N by listen count; capped at 999 so at least one album
+    # remains reachable under the source's rank-1000 ceiling.
+    skip = max(0, min(skip, 999))
+    resync = resync_existing.strip().lower() in ("on", "true", "1", "yes")
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+    return _lb_releases_chart_panel.start(
+        background_tasks, request, {"range": range},
+        job=lambda: import_listenbrainz_releases_chart(
+            sources, db, count,
+            range_=range,
+            offset=skip,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope, popular_top_n=popular_top_n,
+            resync_existing=resync,
+            fetch_genres=genres,
+        ),
+        fail_log=f"ListenBrainz album-chart import failed for {range!r}",
+    )
+
+
+@router.get("/ui/partials/listenbrainz-releases-chart-status",
+            include_in_schema=False)
+def partial_lb_releases_chart_status(request: Request, poll: int = 0):
+    return _lb_releases_chart_panel.poll_response(request, poll)
 
 
 @router.post("/ui/listenbrainz-fresh", include_in_schema=False)

@@ -68,6 +68,7 @@ from sync import (
     import_lastfm_tag,
     import_listenbrainz_chart,
     import_listenbrainz_fresh,
+    import_listenbrainz_releases_chart,
     import_listenbrainz_similar_from_library,
     parse_duration,
     summarize_sync_reports,
@@ -411,6 +412,30 @@ class ListenBrainzChartImportRequest(BaseModel):
     offset: int = Field(0, ge=0, le=999)
     monitor_mode: MonitorMode = "all"
     want_scope: WantScope = "all"
+    popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    resync_existing: bool = False
+    # Fill LB genre tags onto each artist's unowned albums (see the library
+    # request above). Off by default.
+    fetch_genres: bool = False
+
+
+class ListenBrainzReleasesChartImportRequest(BaseModel):
+    """Import the most-listened *albums* sitewide on ListenBrainz and want
+    exactly those charting albums.
+
+    The album counterpart to ``ListenBrainzChartImportRequest`` (which charts
+    artists). `range` selects the time window (default all-time); `count`
+    albums are imported, skipping the first `offset` in the ranking. Each
+    album's artist is added and only that charting album is marked wanted, so
+    `want_scope` defaults to 'none' (set it to 'all'/'popular' to *also* want
+    the broader discography). `monitor_mode` / `popular_top_n` /
+    `resync_existing` behave as on the other imports.
+    """
+    range: ListenBrainzRange = "all_time"
+    count: int = Field(25, ge=1, le=1000)
+    offset: int = Field(0, ge=0, le=999)
+    monitor_mode: MonitorMode = "all"
+    want_scope: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     resync_existing: bool = False
     # Fill LB genre tags onto each artist's unowned albums (see the library
@@ -1145,15 +1170,41 @@ def import_listenbrainz_chart_endpoint(body: ListenBrainzChartImportRequest):
     )
 
 
+@app.post("/import/listenbrainz-releases-chart")
+def import_listenbrainz_releases_chart_endpoint(
+    body: ListenBrainzReleasesChartImportRequest,
+):
+    """Import the `count` most-listened albums sitewide on ListenBrainz for the
+    given time `range` (skipping the first `offset`) and want those albums.
+
+    The album counterpart to `/import/listenbrainz-chart`. Returns the import
+    summary (added / already existing / not found / failed) plus the feed
+    counts: `releases` (charting-album artists), and how many of their
+    release-groups were `feed_albums_marked` / `feed_releases_matched` /
+    `feed_releases_unmatched`. Runs synchronously — each added artist gets a
+    full initial sync — so keep `count` modest (default 25).
+    """
+    return import_listenbrainz_releases_chart(
+        sources, db, body.count,
+        range_=body.range,
+        offset=body.offset,
+        monitor_mode=body.monitor_mode,
+        want_scope=body.want_scope,
+        popular_top_n=body.popular_top_n,
+        resync_existing=body.resync_existing,
+        fetch_genres=body.fetch_genres,
+    )
+
+
 @app.post("/import/listenbrainz-fresh")
 def import_listenbrainz_fresh_endpoint(body: ListenBrainzFreshImportRequest):
     """Import the artists behind ListenBrainz's fresh releases and mark those
     specific new albums wanted.
 
     Returns the import summary (added / already existing / not found / failed)
-    plus the fresh-releases counts: `releases` (feed artists), and how many of
-    their release-groups were `fresh_albums_marked` / `fresh_releases_matched` /
-    `fresh_releases_unmatched`. Runs synchronously — each added artist gets a
+    plus the feed counts: `releases` (feed artists), and how many of their
+    release-groups were `feed_albums_marked` / `feed_releases_matched` /
+    `feed_releases_unmatched`. Runs synchronously — each added artist gets a
     full initial sync — so keep the window (`days`) modest.
     """
     return import_listenbrainz_fresh(

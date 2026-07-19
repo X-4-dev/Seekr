@@ -596,6 +596,119 @@ class TopArtistsSitewideParseTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# top_release_groups_sitewide parsing
+# ---------------------------------------------------------------------------
+
+
+def _rg_stats_payload(*groups):
+    """A /1/stats/sitewide/release-groups response wrapping
+    (artist_name, artist_mbids, release_group_mbid, release_group_name)."""
+    return {"payload": {
+        "release_groups": [
+            {"artist_name": a, "artist_mbids": mbids,
+             "release_group_mbid": rg, "release_group_name": name,
+             "listen_count": 10}
+            for (a, mbids, rg, name) in groups
+        ],
+        "count": len(groups), "offset": 0, "range": "all_time",
+    }}
+
+
+class TopReleaseGroupsSitewideParseTest(unittest.TestCase):
+    def _client(self) -> ListenBrainzClient:
+        return ListenBrainzClient("ua")
+
+    def test_maps_to_fresh_release_shape(self):
+        c = self._client()
+        payload = _rg_stats_payload(
+            ("Radiohead", ["rh"], "rg1", "OK Computer"),
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_release_groups_sitewide("all_time", 25)
+        self.assertEqual(out, [{
+            "name": "Radiohead", "mbid": "rh", "artist_mbids": ["rh"],
+            "release_group_mbid": "rg1", "release_name": "OK Computer",
+            "release_date": "", "tags": [],
+        }])
+
+    def test_missing_mbids_become_none_and_empty(self):
+        c = self._client()
+        payload = _rg_stats_payload(("NoMbid", [], "rg9", "Album"))
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_release_groups_sitewide()
+        self.assertEqual(out[0]["mbid"], None)
+        self.assertEqual(out[0]["artist_mbids"], [])
+
+    def test_first_credited_mbid_anchors_multi_artist(self):
+        c = self._client()
+        payload = _rg_stats_payload(
+            ("A & B", ["a", "b"], "rg1", "Split"),
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_release_groups_sitewide()
+        self.assertEqual(out[0]["mbid"], "a")
+        self.assertEqual(out[0]["artist_mbids"], ["a", "b"])
+
+    def test_offset_and_limit_window(self):
+        c = self._client()
+        payload = _rg_stats_payload(
+            *[(n, [n], f"rg{n}", n) for n in "ABCDE"]
+        )
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_release_groups_sitewide("all_time", limit=2, offset=1)
+        self.assertEqual([r["name"] for r in out], ["B", "C"])
+
+    def test_drops_entries_missing_name_or_rg(self):
+        c = self._client()
+        payload = {"payload": {"release_groups": [
+            {"artist_name": "Real", "release_group_mbid": "rg1",
+             "release_group_name": "R"},
+            {"artist_name": "", "release_group_mbid": "rg2"},   # no name
+            {"artist_name": "NoRg", "release_group_mbid": ""},  # no rg
+            "garbage",
+        ]}}
+        with patch.object(c, "get_json", return_value=payload):
+            out = c.top_release_groups_sitewide()
+        self.assertEqual([r["name"] for r in out], ["Real"])
+
+    def test_unknown_range_falls_back_to_all_time(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["params"] = params
+            return _rg_stats_payload(("A", ["a"], "rg1", "X"))
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_release_groups_sitewide("nonsense", 25)
+        self.assertEqual(seen["params"]["range"], "all_time")
+
+    def test_malformed_response_returns_empty(self):
+        c = self._client()
+        for payload in (None, [], {}, {"payload": {}},
+                        {"payload": {"release_groups": "x"}},
+                        {"payload": {"release_groups": [None, "x"]}}):
+            with patch.object(c, "get_json", return_value=payload):
+                self.assertEqual(c.top_release_groups_sitewide(), [], payload)
+
+    def test_request_targets_release_groups_endpoint(self):
+        c = self._client()
+        seen = {}
+
+        def _capture(url, params=None, **kw):
+            seen["url"] = url
+            seen["params"] = params
+            return _rg_stats_payload()
+
+        with patch.object(c, "get_json", side_effect=_capture):
+            c.top_release_groups_sitewide("year", limit=10, offset=5)
+        self.assertIn("/1/stats/sitewide/release-groups", seen["url"])
+        self.assertEqual(seen["params"]["range"], "year")
+        # Fetches offset+limit so the client-side slice has enough rows.
+        self.assertEqual(seen["params"]["count"], 15)
+
+
+# ---------------------------------------------------------------------------
 # import_listenbrainz_chart
 # ---------------------------------------------------------------------------
 
@@ -890,8 +1003,8 @@ class ImportFreshTest(unittest.TestCase):
         cap = self._run(SimpleNamespace(listenbrainz=lb), db=db)
         # rg1 eligible -> marked; rg2 owned -> matched but not marked.
         self.assertEqual(db.wanted_calls, [(1, True)])
-        self.assertEqual(cap["result"]["fresh_albums_marked"], 1)
-        self.assertEqual(cap["result"]["fresh_releases_matched"], 2)
+        self.assertEqual(cap["result"]["feed_albums_marked"], 1)
+        self.assertEqual(cap["result"]["feed_releases_matched"], 2)
 
     def test_groups_releases_by_artist(self):
         lb = _FakeFreshLB([
@@ -967,8 +1080,8 @@ class ImportFreshTest(unittest.TestCase):
             cap = self._run(SimpleNamespace(listenbrainz=lb), db=db,
                             hook_status="exists")
         self.assertIn((2, True), db.wanted_calls)
-        self.assertEqual(cap["result"]["fresh_albums_marked"], 1)
-        self.assertEqual(cap["result"]["fresh_releases_unmatched"], 0)
+        self.assertEqual(cap["result"]["feed_albums_marked"], 1)
+        self.assertEqual(cap["result"]["feed_releases_unmatched"], 0)
 
     def test_joint_credit_resolves_canonical_name_for_new_artist(self):
         # A release credited "A & B" anchors on A's mbid; a new artist row
@@ -1045,6 +1158,87 @@ class ImportFreshTest(unittest.TestCase):
             self._run(SimpleNamespace(listenbrainz=lb), db=db,
                       hook_status="exists", resync_existing=True)
         ss.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# import_listenbrainz_releases_chart (sitewide album chart, release-centric)
+# ---------------------------------------------------------------------------
+
+
+class _FakeReleasesChartLB:
+    def __init__(self, releases=None):
+        self._releases = releases or []
+        self.calls = []
+
+    def top_release_groups_sitewide(self, range_="all_time", count=25,
+                                    *, offset=0):
+        self.calls.append({"range": range_, "count": count, "offset": offset})
+        return [dict(r) for r in self._releases]
+
+
+class ImportReleasesChartTest(unittest.TestCase):
+    """The album-chart wrapper shares _import_release_feed with the fresh
+    importer (covered above), so these only pin the wrapper: it pulls the
+    sitewide release-group chart with the right args, labels the seed, defaults
+    want_scope to none, and — end to end through the real feed machinery —
+    wants only the charting release-groups."""
+
+    def _run(self, sources, db=None, **kwargs):
+        captured = {}
+        db = db if db is not None else _FakeAlbumsDb([])
+
+        def _fake_import(sources_, db_, artists, **kw):
+            captured["artists"] = artists
+            captured["kw"] = kw
+            hook = kw.get("per_artist_hook")
+            if hook:
+                for i, a in enumerate(artists):
+                    hook(a, {"artist_id": 100 + i, "status": "ok"})
+            return {"albums_chart": kw.get("seed_value"),
+                    "requested": len(artists), "added": len(artists)}
+
+        with patch.object(sync, "_import_artist_list", side_effect=_fake_import):
+            captured["result"] = sync.import_listenbrainz_releases_chart(
+                sources, db, **kwargs,
+            )
+        return captured
+
+    def test_pulls_chart_with_args_and_labels_seed(self):
+        lb = _FakeReleasesChartLB([_rel("Radiohead", "rg1", "rh")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb),
+                        count=10, range_="year", offset=3)
+        self.assertEqual(lb.calls, [{"range": "year", "count": 10,
+                                     "offset": 3}])
+        self.assertEqual(cap["kw"]["seed_key"], "albums_chart")
+        self.assertEqual(cap["kw"]["seed_value"], "year")
+        # Release-centric wiring, like the fresh importer.
+        self.assertEqual(cap["kw"]["want_scope"], "none")
+        self.assertIsNotNone(cap["kw"]["per_artist_hook"])
+        self.assertEqual([a["name"] for a in cap["artists"]], ["Radiohead"])
+
+    def test_wants_only_the_charting_release_groups(self):
+        lb = _FakeReleasesChartLB([_rel("A", "rg1", "a")])
+        db = _FakeAlbumsDb([_album(1, "rg1"), _album(2, "rg-other")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), db=db)
+        # Only the charting rg1 is flipped; rg-other (not charting) is left be.
+        self.assertEqual(db.wanted_calls, [(1, True)])
+        self.assertEqual(cap["result"]["feed_albums_marked"], 1)
+
+    def test_want_scope_override_passes_through(self):
+        lb = _FakeReleasesChartLB([_rel("A", "rg1", "a")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), want_scope="all")
+        self.assertEqual(cap["kw"]["want_scope"], "all")
+        self.assertEqual(cap["result"]["want_scope"], "all")
+
+    def test_absent_lb_source_yields_no_artists(self):
+        cap = self._run(SimpleNamespace(), count=5)
+        self.assertEqual(cap["artists"], [])
+        self.assertEqual(cap["result"]["releases"], 0)
+
+    def test_fetch_genres_threads_through(self):
+        lb = _FakeReleasesChartLB([_rel("A", "rg1", "a")])
+        cap = self._run(SimpleNamespace(listenbrainz=lb), fetch_genres=True)
+        self.assertTrue(cap["kw"]["fetch_genres"])
 
 
 # ---------------------------------------------------------------------------
