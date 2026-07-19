@@ -1552,32 +1552,117 @@ def import_listenbrainz_fresh(
     """Import artists behind ListenBrainz's fresh releases and want those
     specific new albums.
 
-    Pulls the fresh-releases feed (``ListenBrainzClient.fresh_releases``),
-    groups the releases by artist, adds each artist through the shared importer,
-    and — via a ``per_artist_hook`` — marks wanted exactly the release-groups
-    that appeared in the feed for that artist (not the whole discography). This
-    is the release-centric shape used by the Spotify tracks importer: under
-    `monitor_mode` ``all`` (the default) the hook re-asserts monitor-all on
-    each artist so the new albums qualify as wanted — including artists
-    already in the library — and, when an existing artist's fresh release has
-    no album row yet (its last sync predates the release), re-syncs that one
-    artist and retries. `want_scope` defaults to ``none`` so the hook alone
-    decides what lands on the Wanted page (set it to ``all``/``popular`` to
-    *also* want the broader discography). With a non-``all`` monitor mode the
-    fresh albums stay unmonitored and are matched but not marked.
-
-    ``getattr``-guarded on the ListenBrainz source (a partial registry yields
-    no releases). The summary is the ``_import_artist_list`` shape (seed label
-    ``fresh`` = the window) plus ``releases`` (feed entries kept),
-    ``fresh_albums_marked`` / ``fresh_releases_matched`` /
-    ``fresh_releases_unmatched`` (summed over artists), and ``want_scope``.
+    Pulls the fresh-releases feed (``ListenBrainzClient.fresh_releases``) and
+    hands it to the shared ``_import_release_feed`` machinery, which adds each
+    artist and marks wanted exactly the release-groups that appeared in the feed
+    for that artist. ``getattr``-guarded on the ListenBrainz source (a partial
+    registry yields no releases). See ``_import_release_feed`` for the summary
+    shape; the seed label here is ``fresh`` = the window.
     """
     lb = getattr(sources, "listenbrainz", None)
     releases = (
         lb.fresh_releases(days, sort=sort, past=past, future=future)
         if lb else []
     )
+    return _import_release_feed(
+        sources, db, releases,
+        seed_key="fresh", seed_value=f"{days}d",
+        monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+        fetch_genres=fetch_genres,
+    )
 
+
+def import_listenbrainz_releases_chart(
+    sources: SourceRegistry,
+    db: Database,
+    count: int = 25,
+    *,
+    range_: str = "all_time",
+    offset: int = 0,
+    monitor_mode: str = "all",
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+    fetch_genres: bool = False,
+) -> dict:
+    """Import the `count` most-listened albums sitewide on ListenBrainz for the
+    `range_` time window (skipping the first `offset`) and want exactly those
+    charting albums.
+
+    The album counterpart to ``import_listenbrainz_chart`` (which charts
+    *artists* and can only derive albums after the fact). Pulls ListenBrainz's
+    sitewide release-group ranking (``top_release_groups_sitewide``) — which
+    names actual albums — and hands it to the shared ``_import_release_feed``
+    machinery: each album's artist is added, and only that charting album is
+    marked wanted. ``want_scope`` defaults to ``none`` so the chart alone
+    decides what lands on the Wanted page (widen it to ``all``/``popular`` to
+    *also* want each artist's broader discography).
+
+    ``getattr``-guarded on the ListenBrainz source (a partial registry yields no
+    albums). See ``_import_release_feed`` for the summary shape; the seed label
+    here is ``albums_chart`` = the time range.
+    """
+    lb = getattr(sources, "listenbrainz", None)
+    releases = (
+        lb.top_release_groups_sitewide(range_, count, offset=offset)
+        if lb else []
+    )
+    return _import_release_feed(
+        sources, db, releases,
+        seed_key="albums_chart", seed_value=range_,
+        monitor_mode=monitor_mode,
+        want_scope=want_scope,
+        popular_top_n=popular_top_n,
+        resync_existing=resync_existing,
+        max_workers=max_workers,
+        fetch_genres=fetch_genres,
+    )
+
+
+def _import_release_feed(
+    sources: SourceRegistry,
+    db: Database,
+    releases: list[dict],
+    *,
+    seed_key: str,
+    seed_value: str,
+    monitor_mode: str = "all",
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
+    resync_existing: bool = False,
+    max_workers: Optional[int] = None,
+    fetch_genres: bool = False,
+) -> dict:
+    """Add the artists behind a list of releases and want those specific albums.
+
+    The shared release-centric importer behind ``import_listenbrainz_fresh``
+    (fresh-releases feed) and ``import_listenbrainz_releases_chart`` (sitewide
+    album chart). `releases` is a flat list of release dicts in the shape both
+    ``ListenBrainzClient.fresh_releases`` and ``top_release_groups_sitewide``
+    emit (``{name, mbid, artist_mbids, release_group_mbid, ...}``).
+
+    Groups the releases by artist, adds each artist through the shared
+    ``_import_artist_list``, and — via a ``per_artist_hook`` — marks wanted
+    exactly the release-groups that appeared for that artist (not the whole
+    discography). Under `monitor_mode` ``all`` (the default) the hook re-asserts
+    monitor-all on each artist so the albums qualify as wanted — including
+    artists already in the library — and, when an existing artist's album has no
+    row yet (its last sync predates the release), re-syncs that one artist and
+    retries. `want_scope` defaults to ``none`` so the hook alone decides what
+    lands on the Wanted page (set it to ``all``/``popular`` to *also* want the
+    broader discography). With a non-``all`` monitor mode the albums stay
+    unmonitored and are matched but not marked.
+
+    The summary is the ``_import_artist_list`` shape (seed label
+    ``seed_key`` = ``seed_value``) plus ``releases`` (feed artists kept),
+    ``feed_albums_marked`` / ``feed_releases_matched`` /
+    ``feed_releases_unmatched`` (summed over artists), and ``want_scope``.
+    """
     # Group the flat release feed into one artist dict per artist, each
     # carrying the release-group mbids it contributed (order-preserving; dedup
     # on artist mbid when present, else casefolded name — matching how the
@@ -1635,10 +1720,10 @@ def import_listenbrainz_fresh(
             entry["name"] = canonical
 
     tally_lock = threading.Lock()
-    fresh_tally = {
-        "fresh_albums_marked": 0,
-        "fresh_releases_matched": 0,
-        "fresh_releases_unmatched": 0,
+    feed_tally = {
+        "feed_albums_marked": 0,
+        "feed_releases_matched": 0,
+        "feed_releases_unmatched": 0,
     }
 
     def _hook(artist: dict, result: dict) -> None:
@@ -1659,35 +1744,35 @@ def import_listenbrainz_fresh(
             and result.get("status") == "exists"
             and not resync_existing
         ):
-            # A just-released album usually postdates an existing artist's
-            # last sync, so its album row doesn't exist yet (add_and_sync
-            # skips the sync for existing artists). Refresh this one
-            # artist's discography and retry — without it the fresh import
+            # A charting/just-released album often postdates an existing
+            # artist's last sync, so its album row doesn't exist yet
+            # (add_and_sync skips the sync for existing artists). Refresh this
+            # one artist's discography and retry — without it the import
             # silently no-ops for exactly the artists the user already
             # follows. resync_existing=True already synced before the hook.
             try:
                 sync_artist(sources, db, artist_id)
             except Exception:
                 log.exception(
-                    "fresh-release re-sync failed for %s", artist["name"],
+                    "release-feed re-sync failed for %s", artist["name"],
                 )
             else:
                 stats = _want_release_groups(
                     db, artist_id, artist["release_group_mbids"],
                 )
         with tally_lock:
-            fresh_tally["fresh_albums_marked"] += stats["albums_marked"]
-            fresh_tally["fresh_releases_matched"] += stats["releases_matched"]
-            fresh_tally["fresh_releases_unmatched"] += (
+            feed_tally["feed_albums_marked"] += stats["albums_marked"]
+            feed_tally["feed_releases_matched"] += stats["releases_matched"]
+            feed_tally["feed_releases_unmatched"] += (
                 stats["releases_unmatched"]
             )
 
     summary = _import_artist_list(
         sources, db, artist_dicts,
-        seed_key="fresh", seed_value=f"{days}d",
+        seed_key=seed_key, seed_value=seed_value,
         # Release-centric: under the default monitor-all the hook (not a
         # whole/popular pass) does the wanting unless the caller widened
-        # want_scope. A non-"all" mode is honored — but then the fresh
+        # want_scope. A non-"all" mode is honored — but then the feed
         # albums stay unmonitored and the hook matches without marking,
         # leaving the wanted choice to the user like the other importers.
         monitor_mode=monitor_mode,
@@ -1699,7 +1784,7 @@ def import_listenbrainz_fresh(
         fetch_genres=fetch_genres,
     )
     summary.update(releases=len(artist_dicts), want_scope=want_scope)
-    summary.update(fresh_tally)
+    summary.update(feed_tally)
     return summary
 
 

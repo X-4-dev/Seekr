@@ -1403,6 +1403,92 @@ class ListenBrainzChartImportRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ListenBrainzReleasesChartImportRouteTest(_RouteFixture):
+    """POST /ui/listenbrainz-releases-chart runs the sitewide top-albums import
+    as a background task (release-centric: the hook wants the charting albums)."""
+
+    _SUMMARY = {
+        "albums_chart": "all_time", "requested": 1, "added": 1,
+        "already_existing": 0, "no_mbid": 0, "failed": 0, "errors": [],
+        "resync_existing": False, "added_names": ["A"],
+        "already_existing_names": [], "no_mbid_names": [],
+        "releases": 1, "feed_albums_marked": 1, "feed_releases_matched": 1,
+        "feed_releases_unmatched": 0, "want_scope": "none",
+    }
+
+    def setUp(self):
+        super().setUp()
+        web._lb_releases_chart_panel.state = {
+            "range": None, "summary": None, "error": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_start_runs_import_and_status_shows_result(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_releases_chart",
+                          return_value=self._SUMMARY) as imp:
+            r = self.client.post(
+                "/ui/listenbrainz-releases-chart", headers=_HEADERS,
+                data={"range": "year", "count": "5"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Importing", r.text)
+        imp.assert_called_once()
+        # count is the 3rd positional arg; range_ rides through as a kwarg.
+        self.assertEqual(imp.call_args.args[2], 5)
+        self.assertEqual(imp.call_args.kwargs["range_"], "year")
+        self.assertFalse(web._lb_releases_chart_import_lock.locked())
+        r2 = self.client.get(
+            "/ui/partials/listenbrainz-releases-chart-status", headers=_HEADERS,
+        )
+        self.assertNotIn("Importing", r2.text)
+
+    def test_skip_forwarded_and_scope_defaults_none(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_releases_chart",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-releases-chart", headers=_HEADERS,
+                data={"range": "all_time", "skip": "40"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["offset"], 40)
+        # Album chart defaults to wanting only the charting albums.
+        self.assertEqual(kw["want_scope"], "none")
+
+    def test_unknown_range_and_scope_fall_back(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_releases_chart",
+                          return_value=self._SUMMARY) as imp:
+            self.client.post(
+                "/ui/listenbrainz-releases-chart", headers=_HEADERS,
+                data={"range": "nonsense", "want_scope": "bogus"},
+            )
+        kw = imp.call_args.kwargs
+        self.assertEqual(kw["range_"], "all_time")
+        self.assertEqual(kw["want_scope"], "none")
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), \
+             patch.object(web, "import_listenbrainz_releases_chart",
+                          side_effect=RuntimeError("boom")):
+            self.client.post(
+                "/ui/listenbrainz-releases-chart", headers=_HEADERS, data={},
+            )
+        self.assertFalse(web._lb_releases_chart_import_lock.locked())
+        r = self.client.get(
+            "/ui/partials/listenbrainz-releases-chart-status", headers=_HEADERS,
+        )
+        self.assertIn("Import failed", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class ListenBrainzFreshImportRouteTest(_RouteFixture):
     """POST /ui/listenbrainz-fresh runs the fresh-releases import as a
     background task (release-centric: the hook wants the new albums)."""
@@ -1411,8 +1497,8 @@ class ListenBrainzFreshImportRouteTest(_RouteFixture):
         "fresh": "7d", "requested": 1, "added": 1, "already_existing": 0,
         "no_mbid": 0, "failed": 0, "errors": [], "resync_existing": False,
         "added_names": ["A"], "already_existing_names": [], "no_mbid_names": [],
-        "releases": 1, "fresh_albums_marked": 1, "fresh_releases_matched": 1,
-        "fresh_releases_unmatched": 0, "want_scope": "none",
+        "releases": 1, "feed_albums_marked": 1, "feed_releases_matched": 1,
+        "feed_releases_unmatched": 0, "want_scope": "none",
     }
 
     def setUp(self):

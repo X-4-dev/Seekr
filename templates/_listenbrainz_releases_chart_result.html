@@ -1,0 +1,4 @@
+{% from "_listenbrainz_feed_result.html" import feed_result %}
+{% set lead %}Top albums — {{ summary.releases if summary else 0 }}
+  artist{{ '' if summary and summary.releases == 1 else 's' }} behind the charting albums.{% endset %}
+{{ feed_result(summary, error, lead, "Charting albums marked wanted") }}

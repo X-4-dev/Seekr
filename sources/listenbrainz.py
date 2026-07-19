@@ -201,6 +201,82 @@ class ListenBrainzClient(BaseClient):
             out.append({"name": name, "mbid": mbid})
         return out[offset : offset + limit]
 
+    def top_release_groups_sitewide(
+        self, range_: str = DEFAULT_SITEWIDE_RANGE, limit: int = 25,
+        *, offset: int = 0,
+    ) -> list[dict]:
+        """Return the most-listened albums sitewide, most popular first.
+
+        Backed by GET /1/stats/sitewide/release-groups, whose
+        ``payload.release_groups`` ranks ``{release_group_name,
+        release_group_mbid, artist_name, artist_mbids, listen_count}``. Unlike
+        the artist chart, this names actual albums — each usable entry is mapped
+        to the **same dict shape ``fresh_releases`` emits** so it drops straight
+        into the shared release-feed importer::
+
+            {"name": artist_credit_name, "mbid": first credited mbid | None,
+             "artist_mbids": [every usable credited mbid],
+             "release_group_mbid": str, "release_name": release_group_name,
+             "release_date": "", "tags": []}
+
+        ``name`` is the release-group's *credit* string — for a multi-artist
+        album ("A & B") it names the whole credit, not the anchor artist;
+        ``artist_mbids`` (all credited mbids) lets the importer detect that case.
+        ``release_date``/``tags`` are empty because the stats chart doesn't carry
+        them (genres are fetched separately via ``release_group_tags``).
+        Release-groups without both an artist name and a release-group mbid are
+        dropped (nothing to add or want).
+
+        ``range_`` selects the time window (see ``SITEWIDE_RANGES``; unknown →
+        ``all_time``). As with ``top_artists_sitewide`` the request fetches
+        ``offset + limit`` entries (capped at ``MAX_LIMIT``) and this returns the
+        slice ``[offset : offset + limit]`` — a large offset can yield fewer than
+        ``limit``, or none. Returns ``[]`` on any failure or a response without a
+        usable ``payload.release_groups`` array.
+        """
+        if range_ not in SITEWIDE_RANGES:
+            range_ = DEFAULT_SITEWIDE_RANGE
+        limit = max(1, int(limit))
+        offset = max(0, int(offset))
+        fetch = min(offset + limit, MAX_LIMIT)
+
+        data = self.get_json(
+            f"{API_BASE}/1/stats/sitewide/release-groups",
+            params={"count": fetch, "range": range_},
+        )
+        if not isinstance(data, dict):
+            return []
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return []
+        groups = payload.get("release_groups")
+        if not isinstance(groups, list):
+            return []
+
+        out: list[dict] = []
+        for item in groups:
+            if not isinstance(item, dict):
+                continue
+            name = (item.get("artist_name") or "").strip()
+            rg = (item.get("release_group_mbid") or "").strip()
+            if not name or not rg:
+                continue
+            mbids = item.get("artist_mbids")
+            clean_mbids = [
+                s for m in (mbids if isinstance(mbids, list) else [])
+                if isinstance(m, str) and (s := m.strip())
+            ]
+            out.append({
+                "name": name,
+                "mbid": clean_mbids[0] if clean_mbids else None,
+                "artist_mbids": clean_mbids,
+                "release_group_mbid": rg,
+                "release_name": (item.get("release_group_name") or "").strip(),
+                "release_date": "",
+                "tags": [],
+            })
+        return out[offset : offset + limit]
+
     def fresh_releases(
         self, days: int = 7, *, sort: str = DEFAULT_FRESH_SORT,
         past: bool = True, future: bool = False,
