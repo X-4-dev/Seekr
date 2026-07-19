@@ -32,19 +32,34 @@
       {% if nav_active is defined %}
       <nav class="nav">
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
-        {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add</a>{% endif %}
-        {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm</a>{% endif %}
-        {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar</a>{% endif %}
-        {% if can_lastfm %}<a href="/ui/listenbrainz" class="{{ 'active' if nav_active == 'listenbrainz' else '' }}">ListenBrainz</a>{% endif %}
+        {# Every "get more music in" source sits behind one disclosure. Flat,
+           the admin row ran to 11 items, and .nav wraps rather than clipping —
+           so the extra rows lived inside the sticky topbar and ate viewport on
+           every scroll. Labels get more descriptive here than they were in the
+           row, since the menu has the width to spare. #}
+        {% if can_add or can_lastfm or can_spotify %}
+        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'spotify'] %}
+        <details class="nav-group">
+          <summary class="{{ 'active' if import_active else '' }}">Import</summary>
+          <div class="nav-group__menu">
+            {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add artist</a>{% endif %}
+            {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm tag</a>{% endif %}
+            {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar artists</a>{% endif %}
+            {% if can_lastfm %}<a href="/ui/listenbrainz" class="{{ 'active' if nav_active == 'listenbrainz' else '' }}">ListenBrainz</a>{% endif %}
+            {% if can_spotify %}<a href="/ui/spotify" class="{{ 'active' if nav_active == 'spotify' else '' }}">Spotify playlist</a>{% endif %}
+          </div>
+        </details>
+        {% endif %}
         {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
-        {% if can_spotify %}<a href="/ui/spotify" class="{{ 'active' if nav_active == 'spotify' else '' }}">Spotify</a>{% endif %}
         {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
-        {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Imports</a>{% endif %}
+        {# "Activity", not "Imports": this is the downloader's import *log*, and
+           sitting beside an Import menu the old label read as another source. #}
+        {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
         {% if is_admin %}
         {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log'] %}
-        <details class="nav-admin">
+        <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
-          <div class="nav-admin__menu">
+          <div class="nav-group__menu">
             <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
             <a href="/ui/downloader" class="{{ 'active' if nav_active == 'downloader' else '' }}">Downloader</a>
             <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
@@ -292,17 +307,32 @@
       });
     })();
 
-    // Admin dropdown: a native <details> disclosure. Close it when the user
-    // clicks anywhere outside it (native <details> only toggles on its own
-    // summary) and on Escape, so it behaves like a proper menu.
+    // Nav dropdowns (Import, Admin): native <details> disclosures. Close one
+    // when the user clicks anywhere outside it (native <details> only toggles
+    // on its own summary) and on Escape, so they behave like proper menus.
+    // Handles every .nav-group on the page — opening one closes the others,
+    // so two menus are never stacked open over each other.
     (function () {
-      var menu = document.querySelector(".nav-admin");
-      if (!menu) return;
+      var menus = Array.prototype.slice.call(
+        document.querySelectorAll(".nav-group"));
+      if (!menus.length) return;
+      function closeAll(except) {
+        menus.forEach(function (m) {
+          if (m !== except && m.open) m.open = false;
+        });
+      }
+      menus.forEach(function (m) {
+        m.addEventListener("toggle", function () {
+          if (m.open) closeAll(m);
+        });
+      });
       document.addEventListener("click", function (e) {
-        if (menu.open && !menu.contains(e.target)) menu.open = false;
+        menus.forEach(function (m) {
+          if (m.open && !m.contains(e.target)) m.open = false;
+        });
       });
       document.addEventListener("keydown", function (e) {
-        if (e.key === "Escape" && menu.open) menu.open = false;
+        if (e.key === "Escape") closeAll(null);
       });
     })();
 
