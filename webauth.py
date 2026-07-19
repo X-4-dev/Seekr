@@ -271,6 +271,8 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/listenbrainz"),             # ListenBrainz discovery page
     _compile("POST", r"/ui/listenbrainz-chart"),      # ListenBrainz top-artists submit
     _compile("GET", r"/ui/partials/listenbrainz-chart-status"),  # ...status poll
+    _compile("POST", r"/ui/listenbrainz-releases-chart"),  # ListenBrainz top-albums submit
+    _compile("GET", r"/ui/partials/listenbrainz-releases-chart-status"),  # ...status poll
     _compile("POST", r"/ui/listenbrainz-fresh"),      # ListenBrainz fresh-releases submit
     _compile("GET", r"/ui/partials/listenbrainz-fresh-status"),  # ...status poll
     _compile("GET", r"/ui/spotify"),                  # Spotify playlist page
