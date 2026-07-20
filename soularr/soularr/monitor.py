@@ -257,6 +257,23 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 size = file["size"]
                 data_dict = [{"filename": file["filename"], "size": size}]
                 logger.info(f"Requeueing file (attempt {attempt}/{max_retries}): {file['filename']}")
+                # Drop the failed transfer instead of just overwriting its id below,
+                # which left an orphaned row in slskd for every retry.
+                try:
+                    soularr.slskd.transfers.cancel_download(
+                        username=file["username"], id=download_file["id"], remove=True)
+                except Exception:
+                    logger.debug(
+                        f"Could not remove the failed transfer for {file['filename']} "
+                        f"before requeueing", exc_info=True)
+                # Clear the path the retry will write to. slskd renames rather than
+                # overwrites, so a leftover from the previous attempt would make the
+                # retry land as "<stem>_<ticks><ext>" -- surplus that parks the album
+                # once it reaches a staging folder. Scoped to this file's own name,
+                # so the album's sibling transfers are untouched.
+                soularr.remove_local_file_and_orphans(
+                    soularr.local_download_path(file),
+                    file["filename"].split("\\")[-1])
                 # keep_filenames: the album's other tracked transfers live in the
                 # same slskd directory, and slskd_do_enqueue's unrequested-file
                 # sweep would otherwise cancel-and-remove them all on every retry.

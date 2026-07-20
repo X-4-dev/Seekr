@@ -513,6 +513,70 @@ class TestMonitorDownloads:
         s.monitor_downloads(grab_list, [])
         assert seen_keeps and all(k == {"fa", "fb"} for k in seen_keeps)
 
+    def _retry_grab_list(self):
+        return {1: {
+            "title": "T", "artist": "A",
+            "files": [
+                {"username": "u", "id": "a", "filename": "d\\fa.flac", "file_dir": "d",
+                 "size": 10,
+                 "status": {"state": "Completed, Succeeded",
+                            "bytesTransferred": 10, "averageSpeed": 0}},
+                {"username": "u", "id": "b", "filename": "d\\fb.flac", "file_dir": "d",
+                 "size": 10,
+                 "status": {"state": "Completed, Errored",
+                            "bytesTransferred": 5, "averageSpeed": 0}},
+            ],
+        }}
+
+    def _drive_requeue(self, s, mock_slskd, monkeypatch, tmp_path, enqueue=None):
+        """Run monitor_downloads far enough to perform one requeue of file 'b'."""
+        clock = {"t": 1000.0}
+
+        def fake_time():
+            clock["t"] += 100
+            return clock["t"]
+
+        monkeypatch.setattr(s.time, "time", fake_time)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        monkeypatch.setattr(s, "cancel_and_delete", lambda files: None)
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            enqueue or (lambda *a, **k: [{"id": "newid"}]))
+        mock_slskd.transfers.get_download.side_effect = self._status_by_id({
+            "a": ("Completed, Succeeded", 10, 0),
+            "b": ("Completed, Errored", 5, 0),
+            "newid": ("Completed, Errored", 5, 0),
+        })
+        s.slskd_download_dir = str(tmp_path)
+        s.monitor_downloads(self._retry_grab_list(), [])
+
+    def test_requeue_cancels_the_failed_transfer(self, s, mock_slskd, monkeypatch, tmp_path):
+        # The old transfer id used to be overwritten in place, orphaning the failed
+        # row in slskd. Remove it so the retry is the only transfer for that file.
+        self._drive_requeue(s, mock_slskd, monkeypatch, tmp_path)
+        cancelled = [c.kwargs for c in mock_slskd.transfers.cancel_download.call_args_list]
+        assert any(c.get("id") == "b" and c.get("remove") is True for c in cancelled)
+
+    def test_requeue_clears_the_colliding_local_file(self, s, mock_slskd, monkeypatch, tmp_path):
+        # slskd renames rather than overwrites, so leaving the previous attempt's
+        # file at the destination makes the retry land as "<stem>_<ticks><ext>" --
+        # a surplus file that parks the album. Clear the path first.
+        src = tmp_path / "d"
+        src.mkdir()
+        (src / "fb.flac").write_text("partial")
+        (src / "fb_639193163838853764.flac").write_text("earlier collision")
+        (src / "fa.flac").write_text("sibling, must survive")
+        self._drive_requeue(s, mock_slskd, monkeypatch, tmp_path)
+        assert not (src / "fb.flac").exists()
+        assert not (src / "fb_639193163838853764.flac").exists()
+        # The album's other tracked file is untouched.
+        assert (src / "fa.flac").read_text() == "sibling, must survive"
+
+    def test_requeue_still_proceeds_when_nothing_to_clear(self, s, mock_slskd, monkeypatch, tmp_path):
+        enqueued = []
+        self._drive_requeue(s, mock_slskd, monkeypatch, tmp_path,
+                            enqueue=lambda *a, **k: enqueued.append(1) or [{"id": "newid"}])
+        assert enqueued
+
     def _reject_grab_list(self):
         return {1: {
             "title": "T", "artist": "A",

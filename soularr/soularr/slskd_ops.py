@@ -17,6 +17,42 @@ import soularr
 logger = logging.getLogger("soularr")
 
 
+def local_download_path(file):
+    """The local directory slskd downloads `file` into (its remote folder basename)."""
+    return os.path.join(soularr.slskd_download_dir, file["file_dir"].split("\\")[-1])
+
+
+def remove_local_file_and_orphans(folder, local_name):
+    """
+    Delete `folder/local_name` and every slskd write-conflict rename of it.
+
+    Deliberately narrow: only this one file's exact name and the
+    "<stem>_<ticks><ext>" variants of that same stem. Two different albums whose
+    remote folders share a basename map to the same local path, so anything broader
+    (an rmtree, a glob on the folder) could wipe a co-located album's files.
+
+    slskd renames rather than overwrites, so leaving these behind both poisons the
+    folder for a re-download and, once they reach a staging folder, parks the album.
+    Best-effort: returns the number of files removed and never raises.
+    """
+    removed = 0
+    local_file = os.path.join(folder, local_name)
+    if os.path.exists(local_file):
+        try:
+            os.remove(local_file)
+            removed += 1
+        except Exception:
+            logger.warning(f"Failed to delete file {local_file}", exc_info=True)
+    for orphan in soularr.find_renamed_orphans(folder, local_name):
+        try:
+            os.remove(orphan)
+            removed += 1
+            logger.info(f"Removed slskd-renamed orphan {orphan}")
+        except Exception:
+            logger.warning(f"Failed to delete orphan {orphan}", exc_info=True)
+    return removed
+
+
 def cancel_and_delete(files):
     affected_dirs = set()
     for file in files:
@@ -24,33 +60,10 @@ def cancel_and_delete(files):
             soularr.slskd.transfers.cancel_download(username=file["username"], id=file["id"], remove=True)
         except Exception:
             logger.warning(f"Failed to cancel download {file['filename']} for {file['username']}", exc_info=True)
-        delete_dir = file["file_dir"].split("\\")[-1]
-        delete_path = os.path.join(soularr.slskd_download_dir, delete_dir)
+        delete_path = soularr.local_download_path(file)
         affected_dirs.add(delete_path)
-        # Delete only the specific file we downloaded rather than rmtree-ing the
-        # whole directory. Two different albums whose remote folders share the
-        # same basename map to the same local path, so a blind rmtree could wipe
-        # a co-located album's files.
-        local_name = file["filename"].split("\\")[-1]
-        local_file = os.path.join(delete_path, local_name)
-        if os.path.exists(local_file):
-            try:
-                os.remove(local_file)
-            except Exception:
-                logger.warning(f"Failed to delete file {local_file}", exc_info=True)
-        # slskd renames on write-conflict rather than overwriting, so a failed grab
-        # can leave "<stem>_<ticks><ext>" orphans next to the tracked name. Deleting
-        # only the exact name left them behind forever and the folder stayed
-        # poisoned: the album is re-searched, re-downloaded into the same folder and
-        # collides again. Scoped to THIS file's stem so a co-located album (two
-        # remote folders sharing a basename map here, per the comment above) is never
-        # touched.
-        for orphan in soularr.find_renamed_orphans(delete_path, local_name):
-            try:
-                os.remove(orphan)
-                logger.info(f"Removed slskd-renamed orphan {orphan}")
-            except Exception:
-                logger.warning(f"Failed to delete orphan {orphan}", exc_info=True)
+        soularr.remove_local_file_and_orphans(
+            delete_path, file["filename"].split("\\")[-1])
     # Remove source directories that are now empty; leave non-empty ones
     # (partial downloads or a co-located album still occupying the folder).
     for delete_path in affected_dirs:
