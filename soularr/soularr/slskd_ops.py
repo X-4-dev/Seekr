@@ -31,12 +31,26 @@ def cancel_and_delete(files):
         # whole directory. Two different albums whose remote folders share the
         # same basename map to the same local path, so a blind rmtree could wipe
         # a co-located album's files.
-        local_file = os.path.join(delete_path, file["filename"].split("\\")[-1])
+        local_name = file["filename"].split("\\")[-1]
+        local_file = os.path.join(delete_path, local_name)
         if os.path.exists(local_file):
             try:
                 os.remove(local_file)
             except Exception:
                 logger.warning(f"Failed to delete file {local_file}", exc_info=True)
+        # slskd renames on write-conflict rather than overwriting, so a failed grab
+        # can leave "<stem>_<ticks><ext>" orphans next to the tracked name. Deleting
+        # only the exact name left them behind forever and the folder stayed
+        # poisoned: the album is re-searched, re-downloaded into the same folder and
+        # collides again. Scoped to THIS file's stem so a co-located album (two
+        # remote folders sharing a basename map here, per the comment above) is never
+        # touched.
+        for orphan in soularr.find_renamed_orphans(delete_path, local_name):
+            try:
+                os.remove(orphan)
+                logger.info(f"Removed slskd-renamed orphan {orphan}")
+            except Exception:
+                logger.warning(f"Failed to delete orphan {orphan}", exc_info=True)
     # Remove source directories that are now empty; leave non-empty ones
     # (partial downloads or a co-located album still occupying the folder).
     for delete_path in affected_dirs:

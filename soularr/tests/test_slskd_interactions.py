@@ -342,6 +342,44 @@ class TestCancelAndDelete:
         assert album_dir.exists()
         assert (album_dir / "other.flac").exists()
 
+    def test_removes_ticks_renamed_variants_of_tracked_files(self, s, mock_slskd, tmp_path):
+        # slskd renames on write-conflict instead of overwriting. Deleting only the
+        # exact tracked name left those orphans behind forever, so the folder stayed
+        # poisoned: the album is re-searched, re-downloaded into the same folder, and
+        # collides again. Clean up the album's OWN stems too.
+        s.slskd_download_dir = str(tmp_path)
+        album_dir = tmp_path / "AlbumFolder"
+        album_dir.mkdir()
+        (album_dir / "song.flac").write_text("data")
+        (album_dir / "song_639193163838853764.flac").write_text("orphan")
+        (album_dir / "song_639193163838853999.flac").write_text("orphan2")
+        files = [{
+            "username": "u", "id": "1",
+            "filename": "remote\\AlbumFolder\\song.flac",
+            "file_dir": "remote\\AlbumFolder",
+        }]
+        s.cancel_and_delete(files)
+        assert not album_dir.exists()   # all three gone, dir now empty and removed
+
+    def test_leaves_other_albums_ticks_variants_alone(self, s, mock_slskd, tmp_path):
+        # Two albums whose remote folders share a basename map to the same local dir,
+        # so the sweep must stay scoped to THIS album's stems.
+        s.slskd_download_dir = str(tmp_path)
+        album_dir = tmp_path / "AlbumFolder"
+        album_dir.mkdir()
+        (album_dir / "song.flac").write_text("data")
+        (album_dir / "song_639193163838853764.flac").write_text("orphan")
+        (album_dir / "other_639193163838853764.flac").write_text("co-located album")
+        files = [{
+            "username": "u", "id": "1",
+            "filename": "remote\\AlbumFolder\\song.flac",
+            "file_dir": "remote\\AlbumFolder",
+        }]
+        s.cancel_and_delete(files)
+        assert not (album_dir / "song.flac").exists()
+        assert not (album_dir / "song_639193163838853764.flac").exists()
+        assert (album_dir / "other_639193163838853764.flac").exists()
+
     def test_cancel_failure_is_swallowed(self, s, mock_slskd, tmp_path):
         s.slskd_download_dir = str(tmp_path)
         mock_slskd.transfers.cancel_download.side_effect = Exception("net")

@@ -34,12 +34,13 @@ import logging
 
 import soularr
 from soularr.beets_import import _AUDIO_EXTENSIONS
+from soularr.importer import TICKS_PATTERN
 
 logger = logging.getLogger("soularr")
 
-# slskd's write-conflict rename ("<stem>_<DateTime.Ticks><ext>", 18 digits today)
-# and the generic "<stem> (N)<ext>" copy suffix.
-_TICKS_SUFFIX_RE = re.compile(r"_\d{17,19}$")
+# slskd's write-conflict rename ("<stem>_<DateTime.Ticks><ext>", see importer) and
+# the generic "<stem> (N)<ext>" copy suffix.
+_TICKS_SUFFIX_RE = re.compile("_" + TICKS_PATTERN + "$")
 _COPY_SUFFIX_RE = re.compile(r" \(\d+\)$")
 
 _HASH_CHUNK = 1024 * 1024

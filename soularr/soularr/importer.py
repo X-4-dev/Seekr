@@ -17,8 +17,37 @@ logger = logging.getLogger("soularr")
 # "<stem>_<DateTime.Ticks><ext>" instead. Ticks are 100ns intervals since 0001-01-01,
 # so a present-day value is 18 digits (e.g. 639193163838853764 ~= 2025.6 years).
 # The 17-19 range tolerates the boundaries without matching an ordinary numeric
-# suffix a peer might use ("song_2020.flac", "track_01.flac").
-_TICKS_RE = re.compile(r"^(?P<stem>.+)_(?P<ticks>\d{17,19})(?P<ext>\.[^.]+)$")
+# suffix a peer might use ("song_2020.flac", "track_01.flac"). Canonical definition
+# for the whole package -- staging_guard builds its suffix-strip pattern from it.
+TICKS_PATTERN = r"\d{17,19}"
+_TICKS_RE = re.compile(r"^(?P<stem>.+)_(?P<ticks>" + TICKS_PATTERN + r")(?P<ext>\.[^.]+)$")
+
+
+def find_renamed_orphans(src_folder, filename):
+    """
+    Every slskd write-conflict rename of `filename` present in `src_folder`.
+
+    Used by failure cleanup, where the album is being abandoned wholesale, so all
+    variants of the tracked stem go regardless of size. Scoped to this one stem: two
+    remote folders sharing a basename map to the same local directory, so a broader
+    sweep could delete a co-located album's files.
+    """
+    stem, _, ext = filename.rpartition(".")
+    if not stem:
+        return []
+    ext = "." + ext
+    try:
+        names = os.listdir(src_folder)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        m = _TICKS_RE.match(name)
+        if m and m.group("stem") == stem and m.group("ext") == ext:
+            path = os.path.join(src_folder, name)
+            if os.path.isfile(path):
+                found.append(path)
+    return found
 
 
 def find_renamed_source(src_folder, filename, expected_size):
