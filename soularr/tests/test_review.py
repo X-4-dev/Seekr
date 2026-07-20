@@ -66,6 +66,33 @@ class TestResolveCandidates:
         assert resolved[0]["tag"] == "skip"
         assert resolved[1]["exists"] is False
 
+    def test_surfaces_collision_suffixed_siblings(self, tmp_path):
+        # When two albums sanitize to one folder name the second is parked as
+        # "<name> (2)" rather than replacing the first. Resolving strictly by the
+        # logged basename would leave that one sitting in the review queue forever,
+        # never offered for manual import.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        (review_dir / "A - One (2020)").mkdir()
+        (review_dir / "A - One (2020) (2)").mkdir()
+        resolved = review.resolve_candidates(
+            [("skip", "/downloads/A - One (2020)")], str(review_dir))
+        paths = [r["path"] for r in resolved if r["exists"]]
+        assert str(review_dir / "A - One (2020)") in paths
+        assert str(review_dir / "A - One (2020) (2)") in paths
+
+    def test_does_not_confuse_a_genuinely_different_album(self, tmp_path):
+        # "(2)" only counts as a collision suffix on the logged name itself -- an
+        # unrelated album that merely starts with it must not be swept in.
+        review_dir = tmp_path / "to_review"
+        review_dir.mkdir()
+        (review_dir / "A - One (2020)").mkdir()
+        (review_dir / "A - One (2020) Live").mkdir()
+        resolved = review.resolve_candidates(
+            [("skip", "/downloads/A - One (2020)")], str(review_dir))
+        paths = [r["path"] for r in resolved]
+        assert str(review_dir / "A - One (2020) Live") not in paths
+
 
 def _fake_importer(behavior):
     """Fake import_fn: for each folder, `behavior[basename]` is "import" (delete its

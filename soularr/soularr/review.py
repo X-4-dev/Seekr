@@ -42,6 +42,7 @@ import sys
 import json
 import logging
 import tempfile
+import itertools
 
 import soularr
 
@@ -112,6 +113,20 @@ def resolve_candidates(entries, needs_review_dir):
             "path": candidate,
             "exists": os.path.isdir(candidate),
         })
+        # When two albums sanitize to one folder name, the second is parked as
+        # "<name> (2)" rather than replacing the first (see _relocate_album_folder).
+        # Both were logged under the same basename, so surface the siblings too --
+        # otherwise they sit in the queue forever, never offered for import.
+        for n in itertools.count(2):
+            sibling = f"{candidate} ({n})"
+            if not os.path.isdir(sibling):
+                break
+            resolved.append({
+                "tag": tag,
+                "basename": f"{base} ({n})",
+                "path": sibling,
+                "exists": True,
+            })
     return resolved
 
 

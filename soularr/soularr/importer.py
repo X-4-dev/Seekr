@@ -143,6 +143,12 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     """
     rm_dirs = []
     moved_files_history = []
+    # Destination paths already claimed this run. Two tracked files landing on the
+    # same staging path would silently overwrite each other, and the completeness
+    # check below cannot see it -- both import_paths point at the one surviving file
+    # -- so the album would reach the tagger a track short and be parked for "missing
+    # tracks" with no error logged anywhere.
+    claimed_dsts = {}
 
     def _rollback():
         # Undo every move performed so far, drop the (now-empty) staging folder,
@@ -169,6 +175,17 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         if "disk_no" in file and "disk_count" in file and file["disk_count"] > 1:
             filename = f"Disk {file['disk_no']} - {filename}"
         dst_file = os.path.join(import_folder_fullpath, filename)
+        if dst_file in claimed_dsts:
+            logger.error(
+                f"Two tracked files stage to the same path for "
+                f"{album_data['artist']} - {album_data['title']}: "
+                f"{claimed_dsts[dst_file]} and {file['filename']} both map to "
+                f"{os.path.basename(dst_file)}. Staging would silently drop a track, "
+                f"so rolling back and failing the album for re-search."
+            )
+            _rollback()
+            return rm_dirs, False
+        claimed_dsts[dst_file] = file["filename"]
         file["import_path"] = dst_file
         try:
             shutil.move(src_file, dst_file)
@@ -268,11 +285,23 @@ def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
     dst = os.path.join(dest_dir, folder_name)
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        # shutil.move into an existing dir would nest the source inside it; replace
-        # a stale prior copy of the same album so the result is the canonical one.
+        # shutil.move into an existing dir would nest the source inside it, so a
+        # collision needs handling. It is NOT safe to replace what is already there:
+        # two releases whose titles sanitize to the same folder name collide here, as
+        # does the same album parked twice, and destroying the occupant loses an album
+        # outright -- parking is followed by delete_from_wanted, so a wiped review
+        # folder leaves the album in neither the library, the wanted list, nor review.
+        # Park alongside instead and let the operator reconcile the two.
         if os.path.exists(dst):
-            logger.warning(f"Replacing existing {purpose} album folder: {dst}")
-            shutil.rmtree(dst)
+            n = 2
+            while os.path.exists(f"{dst} ({n})"):
+                n += 1
+            dst = f"{dst} ({n})"
+            logger.warning(
+                "A %s album folder named %r already exists; parking this one at %s "
+                "instead of replacing it. Both need reconciling by hand.",
+                purpose, folder_name, dst,
+            )
         shutil.move(import_folder_fullpath, dst)
         return dst
     except Exception:
@@ -290,8 +319,16 @@ def move_album_to_processed(album_data, import_folder_fullpath):
     final folder path. Best-effort: the album is already complete and tagged, so
     a relocation failure logs and leaves the folder in place. Legacy (music_tag)
     path only — the beets path lets beets file the album into processed_dir itself.
+
+    With processed_dir unset the album still has to leave the staging area, which is
+    an internal working directory; it goes to download_dir/<folder name>, the
+    documented "keep finished albums in download_dir" location.
     """
-    return soularr._relocate_album_folder(import_folder_fullpath, soularr.processed_dir, "processed")
+    return soularr._relocate_album_folder(
+        import_folder_fullpath,
+        soularr.processed_dir or soularr.slskd_download_dir,
+        "processed",
+    )
 
 
 def park_album_for_review(album_data, import_folder_fullpath):
@@ -333,8 +370,18 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     if release_type and release_type != "Album":
         folder_name += f" [{release_type}]"
     import_folder_name = soularr.sanitize_folder_name(folder_name)
+    # Scoped by album id, because distinct Seekr albums can produce identical
+    # "Artist - Title (Year)" strings (duplicate release rows; titles that sanitize
+    # together). Sharing one staging folder mixes their tracks -- each album's own
+    # completeness check still passes, so both reach beets holding the union, and
+    # whichever parks first relocates the folder out from under the other.
+    #
+    # It is a PARENT directory rather than a suffix so the folder's basename is
+    # unchanged: beets logs that basename, soularr.review resolves against it, and the
+    # parked/processed folder inherits it.
+    album_scope = str(album_data.get("album_id") or "_")
     import_folder_fullpath = os.path.join(
-        soularr.slskd_download_dir, STAGING_SUBDIR, import_folder_name)
+        soularr.slskd_download_dir, STAGING_SUBDIR, album_scope, import_folder_name)
     # An import interrupted before this change staged into the old location
     # (download_dir/<name>). Its path is journaled in grab_list.json, so honour it on
     # a recovery pass rather than staging into an empty new folder and concluding a
@@ -368,11 +415,20 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     # Tag + file the staged album. beets (when enabled) autotags against MusicBrainz
     # and moves the album into processed_dir itself; the legacy path writes basic
     # tags and moves the folder. A hard beets failure raises out of here so the
-    # album stays journaled "importing" for recover_pending_imports.
+    # album stays journaled "importing" for recover_pending_imports — which is why
+    # the scope-dir cleanup below only runs once the tail has returned.
     if soularr.use_beets:
         soularr._import_with_beets(album_data, import_folder_fullpath, release_type)
     else:
         soularr._import_with_music_tag(album_data, import_folder_fullpath, release_type)
+    # The per-album scope dir is empty once the tail relocated the album folder out.
+    # Best-effort and non-recursive, so it is a no-op if anything was left behind.
+    scope_dir = os.path.dirname(import_folder_fullpath)
+    if os.path.basename(os.path.dirname(scope_dir)) == STAGING_SUBDIR:
+        try:
+            os.rmdir(scope_dir)
+        except OSError:
+            pass
 
 
 def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
@@ -413,10 +469,24 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     is the to-do queue, not the wanted list. A hard beets failure (RuntimeError) is
     left to propagate so the album stays journaled "importing" and is retried.
     """
+    # Files a prior interrupted run's beets import already moved into the library are
+    # exempt from the completeness check, so this album can legitimately reach beets
+    # SHORT. beets weights missing_tracks at 99.0, which alone is enough to park it --
+    # and a manual `beet import` on the remainder will hit the same wall. Say so
+    # explicitly rather than leaving the operator hunting for absent tracks.
+    consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
     outcome = soularr.beets_import_album(import_folder_fullpath)
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
         album_data["import_folder"] = parked
+        if consumed:
+            logger.warning(
+                f"Parked album is PARTIAL: {len(consumed)} of "
+                f"{len(album_data['files'])} track(s) were already imported into the "
+                f"beets library by an earlier interrupted run, so only the remainder "
+                f"is at {parked}. beets will report missing tracks; reconcile against "
+                f"the library rather than re-downloading."
+            )
         logger.warning(
             f"Needs review (no confident MusicBrainz match): {album_data['artist']} - "
             f"{album_data['title']} ({release_type}) parked at {parked}. "
