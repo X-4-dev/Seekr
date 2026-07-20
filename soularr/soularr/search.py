@@ -500,6 +500,11 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
     # Users reserved (user_load incremented) during assignment. Released if the
     # album fails to enqueue fully so a rolled-back album doesn't inflate load.
     reserved_users = []
+    # (username, file_dir) already assigned to an earlier disk. Each disk is matched
+    # independently, so two disks can resolve to the SAME peer folder -- the same
+    # physical files would be enqueued twice and staged as "Disk 1 - x.flac" AND
+    # "Disk 2 - x.flac", surplus that parks the whole album in needs-review.
+    claimed_sources = set()
     for disk in split_release:
         disk_candidates = soularr._collect_candidates(album, disk["tracks"], results, allowed_filetype, prefilter_dirs)
         if not disk_candidates:
@@ -514,11 +519,27 @@ def try_multi_enqueue(album, results, allowed_filetype, prefilter_dirs=False, ma
                 -results[c[0]].get("uploadSpeed", 0),
                 c[0],
             ))
-            username, directory, file_dir, ratio = disk_candidates[0]
-            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
-            reserved_users.append(username)
-            if ratio is not None:
-                disk_ratios.append((ratio, len(disk["tracks"])))
+            # Skip sources an earlier disk already claimed; fall through to this
+            # disk's next-best candidate instead.
+            pick = next((c for c in disk_candidates
+                         if (c[0], c[2]) not in claimed_sources), None)
+            if pick is not None:
+                username, directory, file_dir, ratio = pick
+                claimed_sources.add((username, file_dir))
+                soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+                reserved_users.append(username)
+                if ratio is not None:
+                    disk_ratios.append((ratio, len(disk["tracks"])))
+        # Released outside the lock: _release_reservations takes enqueue_lock itself
+        # and it is not reentrant.
+        if pick is None:
+            logger.info(
+                f"Disk {disk['disk_no']}: every candidate is already assigned to "
+                f"another disk of this release; failing the album rather than "
+                f"downloading the same folder twice."
+            )
+            soularr._release_reservations(reserved_users)
+            return False, None
         directory = soularr.download_filter(allowed_filetype, directory)
         disk["source"] = (username, directory, file_dir)
         logger.info(
@@ -805,6 +826,9 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
     reserved_users = []
     disk_ratios = []
     sources = []
+    # See try_multi_enqueue: two disks resolving to the same (peer, folder) would
+    # enqueue the same physical files twice and stage them as surplus tracks.
+    claimed_sources = set()
     for disk in disks:
         disk_candidates = list(disk["candidates"])
         if not disk_candidates:
@@ -817,11 +841,25 @@ def _enqueue_multi(album, disks, allowed_filetype, match_info):
                 -c[4],
                 c[0],
             ))
-            username, directory, file_dir, ratio, _speed, _free = disk_candidates[0]
-            soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
-            reserved_users.append(username)
-            if ratio is not None:
-                disk_ratios.append((ratio, len(disk["tracks"])))
+            pick = next((c for c in disk_candidates
+                         if (c[0], c[2]) not in claimed_sources), None)
+            if pick is not None:
+                username, directory, file_dir, ratio, _speed, _free = pick
+                claimed_sources.add((username, file_dir))
+                soularr.user_load[username] = soularr.user_load.get(username, 0) + 1
+                reserved_users.append(username)
+                if ratio is not None:
+                    disk_ratios.append((ratio, len(disk["tracks"])))
+        # Released outside the lock: _release_reservations takes enqueue_lock itself
+        # and it is not reentrant.
+        if pick is None:
+            logger.info(
+                f"Disk {disk['disk_no']}: every candidate is already assigned to "
+                f"another disk of this release; failing the album rather than "
+                f"downloading the same folder twice."
+            )
+            soularr._release_reservations(reserved_users)
+            return False, None, []
         directory = soularr.download_filter(allowed_filetype, directory)
         sources.append((disk, username, directory, file_dir))
         logger.info(

@@ -59,6 +59,10 @@ needs_review_dir = None
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
 beets_config_dir = None
+# Where the staging guard quarantines surplus audio removed from a staged album
+# before the import runs (quarantine, not delete, so a wrong call is recoverable).
+# Empty = log-only: surplus is detected and reported but nothing is moved.
+dupe_quarantine_dir = ""
 slskd_host_url = None
 seekr_host_url = None
 # Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
@@ -343,6 +347,7 @@ from soularr.matching import *  # noqa: E402,F401,F403
 from soularr.slskd_ops import *  # noqa: E402,F401,F403
 from soularr.importer import *  # noqa: E402,F401,F403
 from soularr.beets_import import *  # noqa: E402,F401,F403
+from soularr.staging_guard import *  # noqa: E402,F401,F403
 from soularr.search import *  # noqa: E402,F401,F403
 from soularr.failures import *  # noqa: E402,F401,F403
 from soularr.monitor import *  # noqa: E402,F401,F403

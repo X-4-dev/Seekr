@@ -5,6 +5,15 @@ from unittest.mock import MagicMock
 import pytest
 
 
+def _staging(tmp_path, name="Artist - Album (2020)", album_id=1):
+    """
+    Where process_completed_album stages an album: below the download dir (so a peer
+    folder, always a direct child, can never resolve onto it) and scoped by album id
+    (so two albums with the same sanitized name never share a folder).
+    """
+    return tmp_path / ".staging" / str(album_id) / name
+
+
 def _album_data(files, **extra):
     return {
         "album_id": 1,
@@ -155,6 +164,29 @@ class TestMoveFiles:
         # First file rolled back to source.
         assert (src_dir / "a.flac").exists()
 
+    def test_colliding_destination_names_fail_the_album(self, s, tmp_path):
+        # Two tracked files landing on the SAME staging path silently overwrite each
+        # other. The completeness check cannot see it -- both import_paths point at
+        # the one surviving file -- so the album reaches beets a track short and is
+        # parked for "missing tracks" with no error anywhere. Fail it instead, so it
+        # is re-searched rather than permanently incomplete.
+        s.slskd_download_dir = str(tmp_path)
+        for d in ("D1", "D2"):
+            p = tmp_path / d
+            p.mkdir()
+            (p / "01 track.flac").write_text(d)
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [
+            {"file_dir": "r\\D1", "filename": "r\\D1\\01 track.flac", "size": 2},
+            {"file_dir": "r\\D2", "filename": "r\\D2\\01 track.flac", "size": 2},
+        ]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+
     def test_idempotent_resume_skips_already_staged(self, s, tmp_path):
         # Phase 4.8: re-running an import interrupted mid-move — one file already
         # staged at dst (source gone), one still at source — completes without error
@@ -193,6 +225,142 @@ class TestMoveFiles:
         rm_dirs, ok = s.move_files_to_import_folder(_album_data(files), str(import_folder), failed_grab)
         assert ok is False
         assert len(failed_grab) == 1
+
+
+# --------------------------------------------------------------------------- #
+# find_renamed_source — slskd's write-conflict rename
+#
+# When the destination path already exists, slskd (C#) writes
+# <stem>_<DateTime.Ticks><ext> instead of overwriting. Soularr looks for the exact
+# remote basename, so those files were invisible: the album failed with "Source
+# file missing", was re-searched, re-downloaded into the same folder, and collided
+# again — a self-amplifying loop that litters the folder with orphans.
+# --------------------------------------------------------------------------- #
+TICKS = "639193163838853764"   # real value observed on disk: .NET DateTime.Ticks
+
+
+class TestFindRenamedSource:
+    def test_finds_single_ticks_variant_at_expected_size(self, s, tmp_path):
+        (tmp_path / f"song_{TICKS}.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) == \
+            str(tmp_path / f"song_{TICKS}.flac")
+
+    def test_returns_none_when_no_variant(self, s, tmp_path):
+        (tmp_path / "other.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_returns_none_when_size_mismatch(self, s, tmp_path):
+        # A wrong-size candidate is a partial/different encode, not our file.
+        (tmp_path / f"song_{TICKS}.flac").write_text("XX")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_returns_none_when_ambiguous(self, s, tmp_path):
+        # Two same-size candidates: we cannot tell which is the real one, so refuse.
+        (tmp_path / f"song_{TICKS}.flac").write_text("data")
+        (tmp_path / "song_639193163838853999.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_different_stem(self, s, tmp_path):
+        (tmp_path / f"another_{TICKS}.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_different_extension(self, s, tmp_path):
+        (tmp_path / f"song_{TICKS}.mp3").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_short_numeric_suffix(self, s, tmp_path):
+        # A track legitimately named "song_2020.flac" is not a ticks rename.
+        (tmp_path / "song_2020.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_missing_folder_is_none(self, s, tmp_path):
+        assert s.find_renamed_source(str(tmp_path / "nope"), "song.flac", 4) is None
+
+
+class TestMoveFilesAdoptsRenamed:
+    def test_adopts_ticks_renamed_source(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        # slskd renamed it on write-conflict; the plain name does not exist.
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is True
+        assert failed_grab == []
+        # Staged under the EXPECTED name, so beets sees a clean tracklist.
+        assert (import_folder / "song.flac").read_text() == "data"
+        assert not (src_dir / f"song_{TICKS}.flac").exists()
+
+    def test_adopts_renamed_source_for_multi_disc(self, s, tmp_path):
+        # The staging name carries a "Disk N - " prefix, but the SOURCE file does not.
+        # Looking up the variant by the prefixed name would never match.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+            "disk_no": 2, "disk_count": 2,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is True
+        assert failed_grab == []
+        assert (import_folder / "Disk 2 - song.flac").read_text() == "data"
+
+    def test_ambiguous_variant_still_fails_album(self, s, tmp_path):
+        # Conservative: when we cannot identify the file, behave exactly as before.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        (src_dir / "song_639193163838853999.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+
+    def test_already_staged_check_wins_over_adoption(self, s, tmp_path):
+        # A valid already-staged copy at dst short-circuits before adoption, so an
+        # interrupted-import resume never re-moves a stray variant over the good file.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("junk")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        (import_folder / "song.flac").write_text("data")
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), [])
+        assert ok is True
+        assert (import_folder / "song.flac").read_text() == "data"
 
 
 # --------------------------------------------------------------------------- #
@@ -259,23 +427,30 @@ class TestCleanupSourceDirs:
 # move_album_to_processed
 # --------------------------------------------------------------------------- #
 class TestMoveAlbumToProcessed:
-    def _staged(self, tmp_path):
-        staged = tmp_path / "download" / "Artist - Album (2020)"
+    def _staged(self, s, tmp_path):
+        # Always point the download dir at tmp_path: with processed_dir unset the
+        # album is relocated there, and a test must never write outside tmp_path.
+        s.slskd_download_dir = str(tmp_path)
+        staged = tmp_path / ".staging" / "1" / "Artist - Album (2020)"
         staged.mkdir(parents=True)
         (staged / "song.flac").write_text("data")
         return staged
 
-    def test_noop_when_unset(self, s, tmp_path):
+    def test_unset_processed_dir_relocates_into_download_dir(self, s, tmp_path):
+        # The staging area is an internal working directory, so the album leaves it
+        # even with processed_dir unset -- landing in download_dir/<folder name>, the
+        # documented "keep finished albums in download_dir" location.
         s.processed_dir = None
-        staged = self._staged(tmp_path)
+        staged = self._staged(s, tmp_path)
         result = s.move_album_to_processed(_album_data([]), str(staged))
-        assert result == str(staged)
-        assert staged.exists()
+        assert result == str(tmp_path / "Artist - Album (2020)")
+        assert (tmp_path / "Artist - Album (2020)" / "song.flac").exists()
+        assert not staged.exists()
 
     def test_moves_folder(self, s, tmp_path):
         processed = tmp_path / "processed"
         s.processed_dir = str(processed)
-        staged = self._staged(tmp_path)
+        staged = self._staged(s, tmp_path)
         result = s.move_album_to_processed(_album_data([]), str(staged))
         final = processed / "Artist - Album (2020)"
         assert result == str(final)
@@ -285,31 +460,53 @@ class TestMoveAlbumToProcessed:
     def test_creates_processed_dir(self, s, tmp_path):
         processed = tmp_path / "nested" / "processed"
         s.processed_dir = str(processed)
-        staged = self._staged(tmp_path)
+        staged = self._staged(s, tmp_path)
         result = s.move_album_to_processed(_album_data([]), str(staged))
         assert result == str(processed / "Artist - Album (2020)")
         assert processed.is_dir()
 
-    def test_replaces_existing_destination(self, s, tmp_path):
+    def test_existing_destination_is_parked_alongside_not_replaced(self, s, tmp_path):
+        # A folder of the same name already exists in processed_dir. It cannot be
+        # assumed to be a stale copy of the SAME album -- two releases can sanitize to
+        # one folder name -- so it is kept and the incoming album parked beside it.
         processed = tmp_path / "processed"
         s.processed_dir = str(processed)
-        # A stale prior copy of the same album already exists in processed_dir.
-        stale = processed / "Artist - Album (2020)"
-        stale.mkdir(parents=True)
-        (stale / "old.flac").write_text("old")
-        staged = self._staged(tmp_path)
+        occupied = processed / "Artist - Album (2020)"
+        occupied.mkdir(parents=True)
+        (occupied / "old.flac").write_text("old")
+        staged = self._staged(s, tmp_path)
         result = s.move_album_to_processed(_album_data([]), str(staged))
-        final = processed / "Artist - Album (2020)"
-        assert result == str(final)
-        # New canonical copy replaces the stale one (no nesting, old file gone).
-        assert (final / "song.flac").exists()
-        assert not (final / "old.flac").exists()
-        assert not (final / "Artist - Album (2020)").exists()
+        # The occupant survives untouched.
+        assert (occupied / "old.flac").read_text() == "old"
+        # The incoming album lands beside it, not nested inside it.
+        assert result == str(processed / "Artist - Album (2020) (2)")
+        assert (processed / "Artist - Album (2020) (2)" / "song.flac").exists()
+        assert not (occupied / "Artist - Album (2020)").exists()
+
+    def test_existing_destination_album_is_never_destroyed(self, s, tmp_path, monkeypatch):
+        # Two albums whose titles sanitize to the same folder name (or the same album
+        # parked twice) collided here: the second rmtree'd the first. For the review
+        # queue that is silent data loss -- park_album_for_review is followed by
+        # delete_from_wanted, so the destroyed album is in neither the library, the
+        # wanted list, nor review. It also looks exactly like "missing tracks" when
+        # the survivor is the shorter release.
+        s.needs_review_dir = str(tmp_path / "review")
+        existing = tmp_path / "review" / "Artist - Album (2020)"
+        existing.mkdir(parents=True)
+        (existing / "01 first album track.flac").write_text("original")
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
+        (staging / "01 second album track.flac").write_text("incoming")
+        final = s.park_album_for_review(_album_data([]), str(staging))
+        # Nothing from the album already parked may be lost.
+        assert (existing / "01 first album track.flac").read_text() == "original"
+        # The incoming album is still parked somewhere, not dropped.
+        assert os.path.isfile(os.path.join(final, "01 second album track.flac"))
 
     def test_failure_leaves_folder_in_place(self, s, tmp_path, monkeypatch):
         processed = tmp_path / "processed"
         s.processed_dir = str(processed)
-        staged = self._staged(tmp_path)
+        staged = self._staged(s, tmp_path)
         monkeypatch.setattr(s.shutil, "move",
                             MagicMock(side_effect=OSError("cross-device fail")))
         result = s.move_album_to_processed(_album_data([]), str(staged))
@@ -375,6 +572,130 @@ class TestProcessCompletedAlbum:
         assert expected.exists()
         assert (expected / "song.flac").exists()
         assert deleted == [1]
+
+    def test_staging_folder_is_not_reachable_as_a_source_folder(self, s, tmp_path, monkeypatch):
+        # src_folder is always download_dir/<one remote basename>. Staging must never
+        # sit at that same depth, or a peer folder named "Artist - Album (Year)" --
+        # the exact convention peers use -- resolves onto another album's staging dir.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac",
+                  "size": 4}]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        # Capture the STAGING path: import_folder is rewritten to the album's final
+        # home by the time process_completed_album returns.
+        seen = {}
+        monkeypatch.setattr(s, "sweep_staging_folder",
+                            lambda ad, folder, q: seen.setdefault("staging", folder)
+                            and None or ([], []))
+        s.process_completed_album(_album_data(files), [])
+        assert os.path.dirname(seen["staging"]) != str(tmp_path), (
+            "staging folder is a direct child of the download dir, so a peer folder "
+            "of the same name resolves onto it")
+
+    def test_another_albums_import_cannot_steal_from_staging(self, s, tmp_path, monkeypatch):
+        # Regression for "Completeness check failed: 1 of N". Album Q matched a peer
+        # folder whose basename equals album P's staging folder name; Q's import then
+        # moved files straight out of P's staging folder mid-import, and P failed
+        # completeness for exactly the stolen track.
+        s.slskd_download_dir = str(tmp_path)
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+
+        p_src = tmp_path / "PeerFolder"
+        p_src.mkdir()
+        for n in ("01 one.flac", "02 two.flac", "03 three.flac"):
+            (p_src / n).write_text("data")
+        p_files = [{"file_dir": "r\\PeerFolder",
+                    "filename": f"r\\PeerFolder\\{n}", "size": 4}
+                   for n in ("01 one.flac", "02 two.flac", "03 three.flac")]
+        album_p = _album_data(p_files)
+
+        # Q's remote folder basename is exactly P's staging folder name.
+        p_staging_name = s.sanitize_folder_name("Artist - Album (2020)")
+        q_files = [{"file_dir": f"r\\{p_staging_name}",
+                    "filename": f"r\\{p_staging_name}\\02 two.flac", "size": 4}]
+        album_q = {"album_id": 2, "title": "Two", "artist": "Artist", "year": "2020",
+                   "files": q_files}
+
+        # Force the interleaving the threaded importer produces: Q imports after P has
+        # staged its files but before P's completeness check.
+        real_move = s.importer.shutil.move
+        state = {"fired": False}
+
+        def hooked_move(src, dst):
+            result = real_move(src, dst)
+            if not state["fired"] and os.path.basename(dst).startswith("03"):
+                state["fired"] = True
+                q_staging = tmp_path / "qstage"
+                q_staging.mkdir(exist_ok=True)
+                s.move_files_to_import_folder(album_q, str(q_staging), [])
+            return result
+
+        monkeypatch.setattr(s.importer.shutil, "move", hooked_move)
+        failed = []
+        s.process_completed_album(album_p, failed)
+        assert state["fired"], "the interleaved import never ran"
+        # P must still have all three tracks staged.
+        assert failed == []
+        for n in ("01 one.flac", "02 two.flac", "03 three.flac"):
+            assert os.path.isfile(os.path.join(album_p["import_folder"], n)), \
+                f"{n} was stolen out of P's staging folder"
+
+    def test_two_albums_with_the_same_name_do_not_share_a_staging_folder(
+            self, s, tmp_path, monkeypatch):
+        # Distinct Seekr albums can produce identical "Artist - Title (Year)" strings
+        # (duplicate release rows; titles that sanitize together). Sharing one staging
+        # folder mixes their tracks: each album's own completeness check still passes,
+        # so both are handed to beets a folder holding the union -- and whichever
+        # parks first relocates the folder out from under the other.
+        s.slskd_download_dir = str(tmp_path)
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        staged = []
+        monkeypatch.setattr(s, "sweep_staging_folder",
+                            lambda ad, folder, q: staged.append((ad["album_id"], folder))
+                            or ([], []))
+        for album_id, track in ((1, "a.flac"), (2, "b.flac")):
+            src = tmp_path / f"Src{album_id}"
+            src.mkdir()
+            (src / track).write_text("data")
+            files = [{"file_dir": f"r\\Src{album_id}",
+                      "filename": f"r\\Src{album_id}\\{track}", "size": 4}]
+            s.process_completed_album(_album_data(files, album_id=album_id), [])
+        assert len(staged) == 2
+        assert staged[0][1] != staged[1][1], "both albums staged into one folder"
+
+    def test_sweeps_orphan_from_staging_before_import(self, s, tmp_path, monkeypatch):
+        # Residue left in the staging folder by a rolled-back earlier attempt (whose
+        # rmdir found the folder non-empty) must not reach the tagger/beets -- one
+        # surplus file is enough to park the whole album.
+        s.slskd_download_dir = str(tmp_path)
+        s.dupe_quarantine_dir = str(tmp_path / "dupes")
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
+        (staging / f"song_{TICKS}.flac").write_text("orphan")
+        src = tmp_path / "SrcFolder"
+        src.mkdir()
+        (src / "song.flac").write_text("data")
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        s.process_completed_album(_album_data(files), [])
+        # The real track survives into the album's final home; the orphan never got
+        # there, and is recoverable in quarantine.
+        final = tmp_path / "Artist - Album (2020)"
+        assert (final / "song.flac").exists()
+        assert not (final / f"song_{TICKS}.flac").exists()
+        assert (tmp_path / "dupes" / "Artist - Album (2020)" /
+                f"song_{TICKS}.flac").read_text() == "orphan"
 
     def test_relocates_to_processed_dir(self, s, tmp_path, monkeypatch):
         download = tmp_path / "download"
@@ -464,7 +785,7 @@ class TestProcessCompletedAlbumBeets:
         deleted, recorded = [], []
         monkeypatch.setattr(s, "delete_from_wanted", lambda aid: deleted.append(aid) or True)
         monkeypatch.setattr(s, "stats_record_grab", lambda ad, outcome: recorded.append(outcome))
-        staging = tmp_path / "Artist - Album (2020)"
+        staging = _staging(tmp_path)
         return files, staging, deleted, recorded
 
     def test_imported_moves_via_beets_and_deletes_wanted(self, s, tmp_path, monkeypatch):
@@ -557,15 +878,15 @@ class TestBeetsRecovery:
         assert deleted == [1]
         assert failed == []
         # the recreated (empty) staging folder is cleaned up again
-        assert not (tmp_path / "Artist - Album (2020)").exists()
+        assert not _staging(tmp_path).exists()
 
     def test_partially_consumed_album_retries_remainder(self, s, tmp_path, monkeypatch):
         # beet was killed mid-move: track 1 reached the library, track 2 is still
         # staged. Recovery must not roll back — the consumed file is skipped, beets
         # re-runs on the remainder, and a weak match parks it for review.
         deleted, recorded = self._setup(s, tmp_path, monkeypatch)
-        staging = tmp_path / "Artist - Album (2020)"
-        staging.mkdir()
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
         (staging / "02 track.flac").write_text("data")
         files = [
             {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
@@ -578,6 +899,52 @@ class TestBeetsRecovery:
         assert deleted == [1]
         parked = tmp_path / "review" / "Artist - Album (2020)"
         assert (parked / "02 track.flac").exists()
+
+    def test_partial_album_is_announced_when_parked(self, s, tmp_path, monkeypatch, caplog):
+        # Files a prior interrupted beets run already moved into the library are exempt
+        # from the completeness check, so the album can legitimately reach beets SHORT.
+        # missing_tracks is weighted 99.0, so it parks -- and a manual `beet import` on
+        # the remainder hits the same wall. Say so, rather than leaving the operator
+        # hunting for tracks that are already in the library.
+        deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
+        (staging / "02 track.flac").write_text("data")
+        files = [
+            {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
+            {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
+        ]
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        with caplog.at_level("WARNING", logger="soularr"):
+            s.process_completed_album(_album_data(files), [], recovering=True)
+        assert files[0].get("beets_consumed") is True
+        assert any("PARTIAL" in r.getMessage() and "1 of 2" in r.getMessage()
+                   for r in caplog.records), \
+            "parking a partial album gave the operator no warning"
+
+    def test_recovery_resumes_from_legacy_staging_folder(self, s, tmp_path, monkeypatch):
+        # An import interrupted BEFORE staging moved below the download dir left its
+        # files in the old location, with that path journaled in grab_list.json.
+        # Recovery must honour the journaled path; staging into an empty new folder
+        # would look like "a prior beets run consumed it" and drop the album from the
+        # wanted list, losing it.
+        deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        legacy = tmp_path / "Artist - Album (2020)"
+        legacy.mkdir()
+        (legacy / "02 track.flac").write_text("data")
+        files = [
+            {"file_dir": "r\\Src", "filename": "r\\Src\\01 track.flac"},
+            {"file_dir": "r\\Src", "filename": "r\\Src\\02 track.flac", "size": 4},
+        ]
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        album = _album_data(files)
+        album["import_folder"] = str(legacy)
+        s.process_completed_album(album, [], recovering=True)
+        # The staged track was found and carried through to review, not written off
+        # as consumed by a prior beets run.
+        assert files[1].get("beets_consumed") is not True
+        assert (tmp_path / "review" / "Artist - Album (2020)" / "02 track.flac").exists()
+        assert recorded == ["needs_review"]
 
     def test_fresh_import_missing_file_still_rolls_back(self, s, tmp_path, monkeypatch):
         # NOT recovering: a vanished source file on a normal run stays an anomaly —

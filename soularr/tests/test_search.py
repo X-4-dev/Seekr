@@ -624,31 +624,75 @@ class TestTryMultiEnqueue:
 
     def test_all_disks_enqueued(self, s, monkeypatch):
         directory = {"files": [{"filename": "song.flac"}]}
-        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "d"))
+        # Each disk matches its OWN remote folder, as a real multi-disc release does.
+        dirs = iter(["d1", "d2"])
+        monkeypatch.setattr(s, "check_for_match",
+                            lambda *a, **k: (True, directory, next(dirs)))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
                             lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
-        results = {"u": {"flac": ["d"]}}
+        results = {"u": {"flac": ["d1", "d2"]}}
         ok, downloads = s.try_multi_enqueue(self._album(), results, "flac")
         assert ok is True
         # Each download tagged with disk number/count.
         assert all("disk_no" in d for d in downloads)
+
+    def test_disk_cannot_claim_another_disks_source(self, s, monkeypatch):
+        # Each disk picks its peer folder independently. When two disks resolve to the
+        # SAME (user, folder) the same physical files are enqueued twice and staged as
+        # "Disk 1 - x.flac" AND "Disk 2 - x.flac" -- surplus files that park the album.
+        # With no alternative candidate the album must fail, not double-enqueue.
+        directory = {"files": [{"filename": "song.flac"}]}
+        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "d"))
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        enqueued = []
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: enqueued.append((username, file_dir))
+                            or [{"filename": "x", "id": "1"}])
+        results = {"u": {"flac": ["d"]}}
+        ok, _ = s.try_multi_enqueue(self._album(), results, "flac")
+        assert ok is False
+        assert enqueued == []
+
+    def test_disk_falls_back_to_unclaimed_candidate(self, s, monkeypatch):
+        # Disk 1 claims (u1, d); disk 2 must take the next candidate rather than
+        # re-claiming it, even though u1 would otherwise sort first.
+        directory = {"files": [{"filename": "song.flac"}]}
+
+        def fake_check(tracks, ft, file_dirs, username, title, *a, **k):
+            return True, directory, "d" if username == "u1" else "e"
+
+        monkeypatch.setattr(s, "check_for_match", fake_check)
+        monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
+        enqueued = []
+        monkeypatch.setattr(s, "slskd_do_enqueue",
+                            lambda username, files, file_dir: enqueued.append((username, file_dir))
+                            or [{"filename": "x", "id": "1"}])
+        results = {
+            "u1": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 999},
+            "u2": {"flac": ["e"], "hasFreeUploadSlot": True, "uploadSpeed": 1},
+        }
+        ok, _ = s.try_multi_enqueue(self._album(), results, "flac")
+        assert ok is True
+        assert sorted(enqueued) == [("u1", "d"), ("u2", "e")]
 
     def test_match_ratio_averaged_across_disks(self, s, monkeypatch):
         directory = {"files": [{"filename": "song.flac"}]}
         # One candidate per disk, with ratios 0.8 then 0.6 -> album ratio 0.7.
         ratios = iter([0.8, 0.6])
 
+        dirs = iter(["d1", "d2"])
+
         def fake_check(*a, match_out=None, **k):
             if match_out is not None:
                 match_out["ratio"] = next(ratios)
-            return True, directory, "d"
+            return True, directory, next(dirs)
 
         monkeypatch.setattr(s, "check_for_match", fake_check)
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
                             lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
-        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
         assert ok is True
@@ -666,17 +710,18 @@ class TestTryMultiEnqueue:
         }
         directory = {"files": [{"filename": "song.flac"}]}
         ratios = iter([0.9, 0.6])  # disk1 (2 trk) -> 0.9, disk2 (1 trk) -> 0.6
+        dirs = iter(["d1", "d2"])
 
         def fake_check(*a, match_out=None, **k):
             if match_out is not None:
                 match_out["ratio"] = next(ratios)
-            return True, directory, "d"
+            return True, directory, next(dirs)
 
         monkeypatch.setattr(s, "check_for_match", fake_check)
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
                             lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
-        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(album, results, "flac", match_info=info)
         assert ok is True
@@ -684,14 +729,17 @@ class TestTryMultiEnqueue:
         assert info["ratio"] == pytest.approx(0.8)
 
     def test_reserved_users_one_per_disk(self, s, monkeypatch):
-        # One user_load reservation per disk (a peer serving both disks appears
-        # twice), mirroring the per-disk increments, so release is symmetric.
+        # One user_load reservation per disk (a peer serving both disks -- from two
+        # different folders -- appears twice), mirroring the per-disk increments, so
+        # release is symmetric.
         directory = {"files": [{"filename": "song.flac"}]}
-        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "d"))
+        dirs = iter(["d1", "d2"])
+        monkeypatch.setattr(s, "check_for_match",
+                            lambda *a, **k: (True, directory, next(dirs)))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         monkeypatch.setattr(s, "slskd_do_enqueue",
                             lambda username, files, file_dir: [{"filename": "x", "id": "1"}])
-        results = {"u": {"flac": ["d"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
+        results = {"u": {"flac": ["d1", "d2"], "hasFreeUploadSlot": True, "uploadSpeed": 100}}
         info = {}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac", match_info=info)
         assert ok is True
@@ -708,7 +756,9 @@ class TestTryMultiEnqueue:
 
     def test_enqueue_failure_rolls_back(self, s, monkeypatch):
         directory = {"files": [{"filename": "song.flac"}]}
-        monkeypatch.setattr(s, "check_for_match", lambda *a, **k: (True, directory, "d"))
+        dirs = iter(["d1", "d2"])
+        monkeypatch.setattr(s, "check_for_match",
+                            lambda *a, **k: (True, directory, next(dirs)))
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
         cancel_called = []
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancel_called.append(files))
@@ -721,7 +771,7 @@ class TestTryMultiEnqueue:
             return [{"filename": "x", "id": "1"}] if calls["n"] == 1 else None
 
         monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
-        results = {"u": {"flac": ["d"]}}
+        results = {"u": {"flac": ["d1", "d2"]}}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac")
         assert ok is False
         assert cancel_called  # rolled back the first disk's download
@@ -735,6 +785,9 @@ class TestTryMultiEnqueue:
         monkeypatch.setattr(s, "cancel_and_delete", lambda files: cancel_called.append(files))
 
         calls = {"n": 0}
+        dirs = iter(["d1", "d2"])
+        monkeypatch.setattr(s, "check_for_match",
+                            lambda *a, **k: (True, directory, next(dirs)))
 
         def fake_enqueue(username, files, file_dir):
             calls["n"] += 1
@@ -743,7 +796,7 @@ class TestTryMultiEnqueue:
             raise Exception("network blip")
 
         monkeypatch.setattr(s, "slskd_do_enqueue", fake_enqueue)
-        results = {"u": {"flac": ["d"]}}
+        results = {"u": {"flac": ["d1", "d2"]}}
         ok, _ = s.try_multi_enqueue(self._album(), results, "flac")
         assert ok is False
         assert cancel_called
@@ -1356,8 +1409,10 @@ class TestEnqueuePlan:
         assert grab[1]["filetype"] == "mp3"
 
     def _disk(self, no, tracks):
+        # Same peer for both disks, but each disk in its OWN remote folder: two disks
+        # sharing one (peer, folder) would enqueue the same files twice.
         return {"disk_no": no, "disk_count": 2, "tracks": tracks,
-                "candidates": [("u", {"files": [{"filename": "s.flac"}]}, "d", 0.8, 0, False)]}
+                "candidates": [("u", {"files": [{"filename": "s.flac"}]}, f"d{no}", 0.8, 0, False)]}
 
     def test_multi_disk_success_records_all_reservations(self, s, monkeypatch):
         monkeypatch.setattr(s, "download_filter", lambda ft, d: d)
