@@ -196,6 +196,142 @@ class TestMoveFiles:
 
 
 # --------------------------------------------------------------------------- #
+# find_renamed_source — slskd's write-conflict rename
+#
+# When the destination path already exists, slskd (C#) writes
+# <stem>_<DateTime.Ticks><ext> instead of overwriting. Soularr looks for the exact
+# remote basename, so those files were invisible: the album failed with "Source
+# file missing", was re-searched, re-downloaded into the same folder, and collided
+# again — a self-amplifying loop that litters the folder with orphans.
+# --------------------------------------------------------------------------- #
+TICKS = "639193163838853764"   # real value observed on disk: .NET DateTime.Ticks
+
+
+class TestFindRenamedSource:
+    def test_finds_single_ticks_variant_at_expected_size(self, s, tmp_path):
+        (tmp_path / f"song_{TICKS}.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) == \
+            str(tmp_path / f"song_{TICKS}.flac")
+
+    def test_returns_none_when_no_variant(self, s, tmp_path):
+        (tmp_path / "other.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_returns_none_when_size_mismatch(self, s, tmp_path):
+        # A wrong-size candidate is a partial/different encode, not our file.
+        (tmp_path / f"song_{TICKS}.flac").write_text("XX")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_returns_none_when_ambiguous(self, s, tmp_path):
+        # Two same-size candidates: we cannot tell which is the real one, so refuse.
+        (tmp_path / f"song_{TICKS}.flac").write_text("data")
+        (tmp_path / "song_639193163838853999.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_different_stem(self, s, tmp_path):
+        (tmp_path / f"another_{TICKS}.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_different_extension(self, s, tmp_path):
+        (tmp_path / f"song_{TICKS}.mp3").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_ignores_short_numeric_suffix(self, s, tmp_path):
+        # A track legitimately named "song_2020.flac" is not a ticks rename.
+        (tmp_path / "song_2020.flac").write_text("data")
+        assert s.find_renamed_source(str(tmp_path), "song.flac", 4) is None
+
+    def test_missing_folder_is_none(self, s, tmp_path):
+        assert s.find_renamed_source(str(tmp_path / "nope"), "song.flac", 4) is None
+
+
+class TestMoveFilesAdoptsRenamed:
+    def test_adopts_ticks_renamed_source(self, s, tmp_path):
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        # slskd renamed it on write-conflict; the plain name does not exist.
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is True
+        assert failed_grab == []
+        # Staged under the EXPECTED name, so beets sees a clean tracklist.
+        assert (import_folder / "song.flac").read_text() == "data"
+        assert not (src_dir / f"song_{TICKS}.flac").exists()
+
+    def test_adopts_renamed_source_for_multi_disc(self, s, tmp_path):
+        # The staging name carries a "Disk N - " prefix, but the SOURCE file does not.
+        # Looking up the variant by the prefixed name would never match.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+            "disk_no": 2, "disk_count": 2,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is True
+        assert failed_grab == []
+        assert (import_folder / "Disk 2 - song.flac").read_text() == "data"
+
+    def test_ambiguous_variant_still_fails_album(self, s, tmp_path):
+        # Conservative: when we cannot identify the file, behave exactly as before.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("data")
+        (src_dir / "song_639193163838853999.flac").write_text("data")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        failed_grab = []
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), failed_grab)
+        assert ok is False
+        assert len(failed_grab) == 1
+
+    def test_already_staged_check_wins_over_adoption(self, s, tmp_path):
+        # A valid already-staged copy at dst short-circuits before adoption, so an
+        # interrupted-import resume never re-moves a stray variant over the good file.
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / f"song_{TICKS}.flac").write_text("junk")
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        (import_folder / "song.flac").write_text("data")
+        files = [{
+            "file_dir": "r\\SrcFolder",
+            "filename": "r\\SrcFolder\\song.flac",
+            "size": 4,
+        }]
+        rm_dirs, ok = s.move_files_to_import_folder(
+            _album_data(files), str(import_folder), [])
+        assert ok is True
+        assert (import_folder / "song.flac").read_text() == "data"
+
+
+# --------------------------------------------------------------------------- #
 # recover_pending_imports (Phase 4.8)
 # --------------------------------------------------------------------------- #
 class TestRecoverPendingImports:

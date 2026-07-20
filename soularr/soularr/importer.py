@@ -3,6 +3,7 @@ Import & post-download processing: staging completed albums into the import
 folder, tagging audio files, and rolling back on failure.
 """
 import os
+import re
 import shutil
 import logging
 
@@ -11,6 +12,59 @@ import music_tag
 import soularr
 
 logger = logging.getLogger("soularr")
+
+# slskd (C#) never overwrites: when the destination path already exists it writes
+# "<stem>_<DateTime.Ticks><ext>" instead. Ticks are 100ns intervals since 0001-01-01,
+# so a present-day value is 18 digits (e.g. 639193163838853764 ~= 2025.6 years).
+# The 17-19 range tolerates the boundaries without matching an ordinary numeric
+# suffix a peer might use ("song_2020.flac", "track_01.flac").
+_TICKS_RE = re.compile(r"^(?P<stem>.+)_(?P<ticks>\d{17,19})(?P<ext>\.[^.]+)$")
+
+
+def find_renamed_source(src_folder, filename, expected_size):
+    """
+    Locate a slskd write-conflict rename of `filename` inside `src_folder`.
+
+    Soularr addresses downloads by their exact remote basename, so a renamed file is
+    invisible to it: the album fails with "Source file missing", returns to the wanted
+    list, is re-downloaded into the same folder and collides again - a self-amplifying
+    loop that litters the folder with orphans and, once they reach a staging folder,
+    parks the album in needs-review (beets weights unmatched_tracks at 99.0).
+
+    Returns the full path of the ONE unambiguous candidate whose size matches
+    `expected_size`, else None. Deliberately conservative: zero candidates, more than
+    one, or an unknown expected size all yield None so the caller keeps its existing
+    rollback behaviour rather than staging a file we cannot positively identify.
+    """
+    if not expected_size:
+        return None
+    stem, _, ext = filename.rpartition(".")
+    if not stem:
+        return None
+    ext = "." + ext
+    try:
+        names = os.listdir(src_folder)
+    except OSError:
+        return None
+    matches = []
+    for name in names:
+        m = _TICKS_RE.match(name)
+        if not m or m.group("stem") != stem or m.group("ext") != ext:
+            continue
+        path = os.path.join(src_folder, name)
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) == expected_size:
+                matches.append(path)
+        except OSError:
+            continue
+    if len(matches) != 1:
+        if matches:
+            logger.warning(
+                "Multiple slskd-renamed candidates for %s in %s; cannot identify the "
+                "real file, leaving the album to fail for re-search.", filename, src_folder,
+            )
+        return None
+    return matches[0]
 
 
 def _failed_entry_from_album_data(album_data):
@@ -97,6 +151,22 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
                     f"(consumed by a prior beets import): {os.path.basename(dst_file)}"
                 )
                 file["beets_consumed"] = True
+                continue
+            # slskd renames on write-conflict rather than overwriting, so the file may
+            # be sitting right here as "<stem>_<ticks><ext>". Adopt it (under the
+            # EXPECTED name, so beets sees a clean tracklist) when it can be identified
+            # unambiguously; otherwise fall through to the rollback below unchanged.
+            # NB: look up by the SOURCE basename, not `filename` - the latter has
+            # already had the "Disk N - " staging prefix applied for multi-disc albums.
+            renamed = soularr.find_renamed_source(
+                src_folder, os.path.basename(src_file), file.get("size"))
+            if renamed is not None:
+                logger.info(
+                    "Adopting slskd-renamed source %s as %s",
+                    os.path.basename(renamed), filename,
+                )
+                shutil.move(renamed, dst_file)
+                moved_files_history.append((src_file, dst_file))
                 continue
             # Source file is missing even though the album was reported complete and
             # the destination isn't a valid already-staged copy. Staging would produce
