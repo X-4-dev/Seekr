@@ -19,6 +19,22 @@ logger = logging.getLogger("soularr")
 # The 17-19 range tolerates the boundaries without matching an ordinary numeric
 # suffix a peer might use ("song_2020.flac", "track_01.flac"). Canonical definition
 # for the whole package -- staging_guard builds its suffix-strip pattern from it.
+# Albums are staged one level BELOW the slskd download dir rather than beside the
+# peer folders in it.
+#
+# slskd downloads into download_dir/<last component of the remote folder>, and
+# Soularr names staging folders "Artist - Title (Year)" -- exactly the convention
+# Soulseek peers use for their own folders. While staging sat directly in
+# download_dir, a second album could legitimately match a peer folder whose basename
+# equalled a first album's STAGING folder; its import then moved files straight out
+# of that staging folder, and the first album failed its completeness check for
+# precisely the stolen track ("1 of N expected file(s) missing").
+#
+# A source folder is ALWAYS exactly one level under download_dir, so a staging path
+# two levels down cannot collide with one -- the fix is structural, not a guard.
+# Staying under download_dir keeps every move an intra-filesystem rename.
+STAGING_SUBDIR = ".staging"
+
 TICKS_PATTERN = r"\d{17,19}"
 _TICKS_RE = re.compile(r"^(?P<stem>.+)_(?P<ticks>" + TICKS_PATTERN + r")(?P<ext>\.[^.]+)$")
 
@@ -317,7 +333,19 @@ def process_completed_album(album_data, failed_grab, recovering=False):
     if release_type and release_type != "Album":
         folder_name += f" [{release_type}]"
     import_folder_name = soularr.sanitize_folder_name(folder_name)
-    import_folder_fullpath = os.path.join(soularr.slskd_download_dir, import_folder_name)
+    import_folder_fullpath = os.path.join(
+        soularr.slskd_download_dir, STAGING_SUBDIR, import_folder_name)
+    # An import interrupted before this change staged into the old location
+    # (download_dir/<name>). Its path is journaled in grab_list.json, so honour it on
+    # a recovery pass rather than staging into an empty new folder and concluding a
+    # prior beets run had already consumed the album -- which would drop it from the
+    # wanted list and lose it.
+    if recovering:
+        legacy = album_data.get("import_folder")
+        if (legacy and legacy != import_folder_fullpath
+                and os.path.isdir(legacy) and not os.path.isdir(import_folder_fullpath)):
+            logger.info("Resuming interrupted import from legacy staging folder %s", legacy)
+            import_folder_fullpath = legacy
     album_data["import_folder"] = import_folder_fullpath
     os.makedirs(import_folder_fullpath, exist_ok=True)
     rm_dirs, move_ok = soularr.move_files_to_import_folder(

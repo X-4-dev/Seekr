@@ -203,7 +203,11 @@ def main():
 
     roots = [soularr.needs_review_dir]
     if not args.needs_review_only:
+        # Both the peer folders and the staging area below them: sweep_folders only
+        # descends one level, and staged albums sit two levels under download_dir.
         roots.insert(0, soularr.slskd_download_dir)
+        roots.insert(1, os.path.join(soularr.slskd_download_dir,
+                                     soularr.importer.STAGING_SUBDIR))
     quarantine_dir = soularr.dupe_quarantine_dir or "/data/dupes"
 
     if args.clean:
