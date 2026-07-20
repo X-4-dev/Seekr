@@ -512,6 +512,29 @@ class TestProcessCompletedAlbum:
         assert (expected / "song.flac").exists()
         assert deleted == [1]
 
+    def test_sweeps_orphan_from_staging_before_import(self, s, tmp_path, monkeypatch):
+        # A slskd write-conflict orphan sitting in the staging folder (the source
+        # folder can BE the staging folder when basenames collide) must not reach
+        # the tagger/beets -- one surplus file is enough to park the whole album.
+        s.slskd_download_dir = str(tmp_path)
+        s.dupe_quarantine_dir = str(tmp_path / "dupes")
+        staging = tmp_path / "Artist - Album (2020)"
+        staging.mkdir()
+        (staging / "song.flac").write_text("data")
+        (staging / f"song_{TICKS}.flac").write_text("orphan")
+        files = [{
+            "file_dir": "r\\Artist - Album (2020)",
+            "filename": "r\\Artist - Album (2020)\\song.flac",
+            "size": 4,
+        }]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        monkeypatch.setattr(s, "delete_from_wanted", lambda aid: True)
+        s.process_completed_album(_album_data(files), [])
+        assert (staging / "song.flac").exists()
+        assert not (staging / f"song_{TICKS}.flac").exists()
+        assert (tmp_path / "dupes" / "Artist - Album (2020)" /
+                f"song_{TICKS}.flac").read_text() == "orphan"
+
     def test_relocates_to_processed_dir(self, s, tmp_path, monkeypatch):
         download = tmp_path / "download"
         download.mkdir()

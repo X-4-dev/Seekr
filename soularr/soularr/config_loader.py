@@ -150,6 +150,11 @@ def load_settings(cfg):
     _needs_review = cfg.get("Import", "needs_review_dir", fallback="").strip()
     soularr.needs_review_dir = _needs_review or None
     soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
+    # Where the staging guard puts surplus audio it removes before the import runs.
+    # Quarantine rather than delete, so a wrong call is always recoverable. Empty =
+    # log-only (surplus is detected and reported, but nothing is moved).
+    soularr.dupe_quarantine_dir = cfg.get(
+        "Import", "dupe_quarantine_dir", fallback="/data/dupes").strip()
     if soularr.use_beets:
         # beets needs somewhere to file matches (processed_dir) and somewhere to park
         # unmatched albums (needs_review_dir). Missing either would make the import

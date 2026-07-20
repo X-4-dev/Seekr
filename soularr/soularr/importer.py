@@ -300,6 +300,14 @@ def process_completed_album(album_data, failed_grab, recovering=False):
         soularr.stats_record_grab(album_data, "download_failed")
         return
     soularr.cleanup_source_dirs(rm_dirs, import_folder_fullpath)
+    # The staging folder is only guaranteed to CONTAIN every tracked file, never to
+    # contain nothing else (slskd write-conflict orphans, a co-located album sharing
+    # a folder basename, residue from a rolled-back attempt). One surplus audio file
+    # is enough to park the album in needs-review, so sweep the provably-redundant
+    # ones before the tagger runs. Best-effort by design: anything it isn't sure
+    # about is left alone and the album proceeds exactly as it would have.
+    soularr.sweep_staging_folder(
+        album_data, import_folder_fullpath, soularr.dupe_quarantine_dir)
     # Tag + file the staged album. beets (when enabled) autotags against MusicBrainz
     # and moves the album into processed_dir itself; the legacy path writes basic
     # tags and moves the folder. A hard beets failure raises out of here so the

@@ -30,6 +30,9 @@ _DEFAULT_GLOBALS = {
     "use_beets": False,
     "needs_review_dir": None,
     "beets_config_dir": "/data/beets",
+    # Staging-guard quarantine. Empty in the suite = log-only, so existing tests see
+    # the pre-guard behaviour byte-for-byte; guard tests set it explicitly.
+    "dupe_quarantine_dir": "",
     "slskd_host_url": "http://slskd:5030",
     "seekr_host_url": "http://seekr:8001",
     # Phase 1 outbound auth. Default None = no X-API-Key header, matching the
