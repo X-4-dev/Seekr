@@ -209,9 +209,13 @@ def review_queue_snapshot(review_dir):
     return result
 
 
-def _invoke_beets(folders, config_dir):
+def _invoke_beets(folders, config_dir, budget=None):
     """
     Run one `beet import -q` over `folders` and return the CompletedProcess.
+
+    `budget` further caps the timeout (seconds). The per-album retries that follow a
+    failed batch share one deadline, so their combined lock hold stays inside
+    BEET_BATCH_TIMEOUT_MAX instead of each claiming a fresh BEET_IMPORT_TIMEOUT.
 
     Raises RuntimeError for the two failures that are about the invocation itself
     rather than about any one album (`beet` missing, or the whole run hanging), so
@@ -224,6 +228,8 @@ def _invoke_beets(folders, config_dir):
     cmd = ["beet", "import", "-q", "-l", needs_review_log_path()] + list(folders)
     env = {**os.environ, "BEETSDIR": config_dir}
     timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
+    if budget is not None:
+        timeout = min(timeout, budget)
     try:
         return soularr.subprocess.run(
             cmd, env=env, capture_output=True, text=True, timeout=timeout,
@@ -266,8 +272,15 @@ def _run_beets_batch(entries, config_dir):
         # `beet` missing or the run hung: nothing distinguishes the albums, and
         # retrying them individually would just multiply the same wait. Fail them
         # all; they stay journaled "importing" and recovery re-drives them.
+        #
+        # Each entry gets its OWN exception object carrying the same message. Every
+        # owning thread re-raises its entry's error, and `raise` mutates
+        # __traceback__ on the object it is given — so sharing one instance across
+        # threads interleaves frames from unrelated imports into a single traceback,
+        # in exactly the log an operator reads when beets is down.
         for entry in entries:
-            entry.error = exc
+            entry.error = RuntimeError(str(exc))
+            entry.error.__cause__ = exc.__cause__
             entry.done.set()
         return
     _log_beets_output(result)
@@ -291,22 +304,47 @@ def _run_beets_batch(entries, config_dir):
         "beets: batch of %d exited %d; retrying each album individually so one "
         "failure doesn't fail the rest.", len(entries), result.returncode,
     )
+    # The retries run sequentially and still hold _beets_lock, so they share ONE
+    # deadline. Giving each a fresh BEET_IMPORT_TIMEOUT would let a batch of 8 hold
+    # the lock for 8x900s — twice BEET_BATCH_TIMEOUT_MAX, and precisely the wedge
+    # that cap exists to prevent.
+    deadline = soularr.time.time() + BEET_BATCH_TIMEOUT_MAX
     for entry in entries:
-        _run_beets_single(entry, config_dir)
+        _run_beets_single(entry, config_dir, deadline=deadline)
 
 
-def _run_beets_single(entry, config_dir):
+def _run_beets_single(entry, config_dir, deadline=None):
     """Import one album, resolving `entry`. Skips albums a prior (batched) run
-    already moved out of staging. Never raises."""
+    already moved out of staging. Never raises. `deadline` is an absolute epoch time
+    shared across a fallback's retries; past it, remaining albums fail unattempted
+    rather than extending the lock hold."""
     if not _audio_files_present(entry.folder):
-        logger.info(
-            "beets: %s already emptied by the batched run; treating as imported.",
-            entry.folder,
+        # beets moved this album's files out of staging during the batch run that
+        # then exited non-zero. Whether it imported cleanly or errored AFTER moving
+        # (e.g. failed the library write on a later disc) is not knowable from here,
+        # and an empty folder is the same signal either way — so it is accounted
+        # imported, as it would have been on the next start's recovery pass anyway.
+        # Logged at WARNING because that inference is the one place the batch's
+        # non-zero exit stops being visible to the operator.
+        logger.warning(
+            "beets: %s has no audio left after a batch run that exited non-zero; "
+            "its files were moved, so accounting it imported. Verify it landed "
+            "correctly if the batch error above names it.", entry.folder,
         )
         entry.done.set()
         return
+    budget = None
+    if deadline is not None:
+        budget = deadline - soularr.time.time()
+        if budget <= 0:
+            entry.error = RuntimeError(
+                f"beets import not attempted for {entry.folder}: the batch retry "
+                f"deadline ({BEET_BATCH_TIMEOUT_MAX}s) was exhausted by earlier albums"
+            )
+            entry.done.set()
+            return
     try:
-        result = _invoke_beets([entry.folder], config_dir)
+        result = _invoke_beets([entry.folder], config_dir, budget=budget)
     except RuntimeError as exc:
         entry.error = exc
         entry.done.set()
