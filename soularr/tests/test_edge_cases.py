@@ -1,6 +1,7 @@
 """Targeted tests for error-handling branches and rarely-hit edge cases."""
 import configparser
 import sys
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -274,8 +275,7 @@ def test_remove_completed_downloads_skips_global_sweep_when_albums_in_flight(s, 
     # may already have succeeded tracks in slskd; the blunt global sweep would wipe
     # them, so it must be skipped while anything remains in flight.
     from soularr.monitor import _remove_completed_downloads
-    threads = [object()]  # import_threads non-empty (truthy is all that's read)
-    _remove_completed_downloads(threads, grab_list={1: {"title": "T"}})
+    _remove_completed_downloads(1, grab_list={1: {"title": "T"}})
     assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
 
 
@@ -283,8 +283,75 @@ def test_remove_completed_downloads_runs_global_sweep_when_fully_drained(s, mock
     # No album left in flight: it's safe to mop up any leftover cancelled/errored
     # transfers with the global sweep.
     from soularr.monitor import _remove_completed_downloads
-    threads = [object()]
-    _remove_completed_downloads(threads, grab_list={})
+    _remove_completed_downloads(1, grab_list={})
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
+
+
+def test_remove_completed_downloads_skips_global_sweep_when_nothing_imported(s, mock_slskd):
+    # A run that imported nothing has no finished transfers of its own to mop up,
+    # and the sweep is blunt enough that it should not be run speculatively.
+    from soularr.monitor import _remove_completed_downloads
+    _remove_completed_downloads(0, grab_list={})
+    assert mock_slskd.transfers.remove_completed_downloads.call_count == 0
+
+
+# --------------------------------------------------------------------------- #
+# ImportThreads: "still running" vs "ever launched"
+# --------------------------------------------------------------------------- #
+def test_import_threads_prunes_finished_but_remembers_they_ran(s):
+    # A continuous daemon appends one worker per completed album and never exits,
+    # so the list has to be pruned — but the end-of-run slskd sweep asks "did this
+    # run import anything", which a pruned list can no longer answer. `launched`
+    # survives pruning so the sweep still fires.
+    import threading
+
+    tracker = s.ImportThreads()
+    assert tracker.launched == 0
+
+    done = threading.Event()
+    finished = threading.Thread(target=done.wait)
+    blocked = threading.Thread(target=done.wait)
+    for t in (finished, blocked):
+        tracker.append(t)
+        t.start()
+    assert tracker.launched == 2
+    assert tracker.prune_and_any_alive() is True
+    assert len(tracker) == 2
+
+    done.set()
+    for t in (finished, blocked):
+        t.join(timeout=5)
+    # Both finished: the list empties, but the run is still known to have imported.
+    assert tracker.prune_and_any_alive() is False
+    assert len(tracker) == 0
+    assert tracker.launched == 2
+
+
+def test_windowed_run_still_sweeps_slskd_after_its_imports_are_pruned(s, mock_slskd, monkeypatch):
+    # End-to-end guard for the above: the driver prunes finished import workers
+    # every poll, so by the time it exits the list is empty. The global sweep must
+    # still run — before ImportThreads it read the list and would have silently
+    # stopped firing.
+    from collections import deque
+
+    s.max_active_albums = 2
+    launched = []
+
+    def fake_poll(grab_list, failed_grab, import_threads, lock):
+        # Mimic _poll_cycle launching (and instantly finishing) one import.
+        if not launched:
+            t = threading.Thread(target=lambda: None)
+            t.start()
+            t.join()
+            import_threads.append(t)
+            launched.append(t)
+        return (False, set(), {})
+
+    monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+    monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+    monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+    s.monitor_downloads_windowed({}, deque(), [], [], set(), {})
     assert mock_slskd.transfers.remove_completed_downloads.call_count == 1
 
 

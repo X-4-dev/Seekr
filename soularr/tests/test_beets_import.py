@@ -18,12 +18,31 @@ def _make_staging(tmp_path, name="Artist - Album (2020)", audio="01 Song.flac"):
     return folder
 
 
+def _cmd_folders(cmd):
+    """The staging folders a fake `beet import` invocation was handed.
+
+    The wrapper builds ["beet", "import", "-q", "-l", <log>, *folders] and may pass
+    several folders in one call (group-commit batching), so everything after the
+    `-l <log>` pair is a folder.
+    """
+    return cmd[cmd.index("-l") + 2:]
+
+
+def _empty(folder):
+    """Simulate beets' `move: yes` on a confident match: audio leaves staging."""
+    for root, _dirs, names in os.walk(folder):
+        for n in names:
+            if n.endswith(".flac"):
+                os.remove(os.path.join(root, n))
+
+
 def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None):
     """Build a fake subprocess.run. Records the last call on `.calls`.
 
     empties=True simulates a confident beets import (move: yes) by deleting the
-    audio from the staging folder; empties=False leaves it (a skip). raises, when
-    set, is raised instead of returning (for timeout / FileNotFoundError paths).
+    audio from EVERY staging folder in the call; empties=False leaves it (a skip).
+    raises, when set, is raised instead of returning (for timeout /
+    FileNotFoundError paths).
     """
     calls = []
 
@@ -32,11 +51,8 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None)
         if raises is not None:
             raise raises
         if empties:
-            folder = cmd[-1]
-            for root, _dirs, names in os.walk(folder):
-                for n in names:
-                    if n.endswith(".flac"):
-                        os.remove(os.path.join(root, n))
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
         return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
     run.calls = calls
@@ -175,10 +191,8 @@ class TestConcurrency:
             # running" window open long enough for the other thread to overlap if
             # nothing serialises them.
             threading.Event().wait(0.05)
-            for root, _dirs, names in os.walk(cmd[-1]):
-                for n in names:
-                    if n.endswith(".flac"):
-                        os.remove(os.path.join(root, n))
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
             with guard:
                 state["active"] -= 1
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -195,6 +209,270 @@ class TestConcurrency:
             t.join()
         assert sorted(results) == ["imported", "imported"]
         assert state["max"] == 1
+
+
+class TestBatching:
+    """Group-commit batching: albums whose import threads are waiting on the beets
+    lock are coalesced into ONE `beet import` call, so the per-process startup cost
+    (interpreter + plugin imports) is paid once for the group instead of per album."""
+
+    @staticmethod
+    def _run_all(s, folders):
+        """Import every folder on its own thread; returns {folder_name: outcome}."""
+        import threading
+
+        out = {}
+        lock = threading.Lock()
+
+        def go(f):
+            r = s.beets_import_album(str(f))
+            with lock:
+                out[f.name] = r
+
+        threads = [threading.Thread(target=go, args=(f,)) for f in folders]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert not any(t.is_alive() for t in threads), "an import thread never finished"
+        return out
+
+    @staticmethod
+    def _gate(s, monkeypatch, on_call):
+        """Patch subprocess.run with a recording fake driven by `on_call(cmd)`."""
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return on_call(cmd) or SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(s.subprocess, "run", run)
+        return calls
+
+    def test_waiting_albums_are_coalesced_into_one_invocation(self, s, tmp_path, monkeypatch):
+        import threading
+
+        first_started = threading.Event()
+        release = threading.Event()
+        f1 = _make_staging(tmp_path, name="A - One (2020)")
+        f2 = _make_staging(tmp_path, name="B - Two (2020)")
+        f3 = _make_staging(tmp_path, name="C - Three (2020)")
+
+        def on_call(cmd):
+            if not first_started.is_set():
+                first_started.set()
+                # Hold the beets lock so f2 and f3 pile up behind it.
+                release.wait(5)
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
+
+        calls = self._gate(s, monkeypatch, on_call)
+
+        t1 = threading.Thread(target=lambda: s.beets_import_album(str(f1)))
+        t1.start()
+        assert first_started.wait(5)
+        rest = [threading.Thread(target=lambda f=f: s.beets_import_album(str(f)))
+                for f in (f2, f3)]
+        for t in rest:
+            t.start()
+        # Wait until both are queued behind the running import before releasing it,
+        # so the coalescing is deterministic rather than timing-dependent.
+        deadline = threading.Event()
+        while len(s.beets_import._batch_queue) < 2:
+            deadline.wait(0.01)
+        release.set()
+        for t in [t1] + rest:
+            t.join(timeout=10)
+
+        assert len(calls) == 2, "the two waiting albums should share one `beet` run"
+        assert _cmd_folders(calls[0]) == [str(f1)]
+        assert sorted(_cmd_folders(calls[1])) == sorted([str(f2), str(f3)])
+
+    def test_batched_albums_are_classified_individually(self, s, tmp_path, monkeypatch):
+        # One album matches, the other is skipped, in the SAME `beet` run: each must
+        # get its own outcome from its own staging folder.
+        good = _make_staging(tmp_path, name="Good - Album (2020)")
+        skipped = _make_staging(tmp_path, name="Skip - Album (2020)")
+        monkeypatch.setattr(s.beets_import, "BEETS_BATCH_MAX", 8)
+
+        def on_call(cmd):
+            for folder in _cmd_folders(cmd):
+                if folder == str(good):
+                    _empty(folder)
+
+        self._gate(s, monkeypatch, on_call)
+        out = self._run_all(s, [good, skipped])
+        assert out["Good - Album (2020)"] == "imported"
+        assert out["Skip - Album (2020)"] == "needs_review"
+
+    def test_batch_size_is_capped(self, s, tmp_path, monkeypatch):
+        import threading
+
+        monkeypatch.setattr(s.beets_import, "BEETS_BATCH_MAX", 2)
+        first_started = threading.Event()
+        release = threading.Event()
+        folders = [_make_staging(tmp_path, name=f"A{i} - Album (2020)") for i in range(5)]
+
+        def on_call(cmd):
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(5)
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
+
+        calls = self._gate(s, monkeypatch, on_call)
+        t0 = threading.Thread(target=lambda: s.beets_import_album(str(folders[0])))
+        t0.start()
+        assert first_started.wait(5)
+        rest = [threading.Thread(target=lambda f=f: s.beets_import_album(str(f)))
+                for f in folders[1:]]
+        for t in rest:
+            t.start()
+        waiter = threading.Event()
+        while len(s.beets_import._batch_queue) < 4:
+            waiter.wait(0.01)
+        release.set()
+        for t in [t0] + rest:
+            t.join(timeout=10)
+
+        assert all(len(_cmd_folders(c)) <= 2 for c in calls)
+        # Every album still got imported despite the cap forcing several runs.
+        assert sorted(f for c in calls for f in _cmd_folders(c)) == \
+            sorted(str(f) for f in folders)
+
+    def test_failed_batch_retries_each_album_individually(self, s, tmp_path, monkeypatch):
+        # `beet` exits non-zero if ANY album in the run errored — the healthy albums
+        # in that batch must not be failed with it.
+        import threading
+
+        first_started = threading.Event()
+        release = threading.Event()
+        f1 = _make_staging(tmp_path, name="A - One (2020)")
+        f2 = _make_staging(tmp_path, name="B - Two (2020)")
+        f3 = _make_staging(tmp_path, name="C - Bad (2020)")
+
+        def on_call(cmd):
+            folders = _cmd_folders(cmd)
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(5)
+                _empty(folders[0])
+                return None
+            if len(folders) > 1:
+                # The batched run: f2 imports, then f3 errors and beets bails out.
+                _empty(str(f2))
+                return SimpleNamespace(returncode=1, stdout="", stderr="bad album")
+            # Individual retry.
+            if folders == [str(f3)]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="bad album")
+            _empty(folders[0])
+            return None
+
+        calls = self._gate(s, monkeypatch, on_call)
+        results = {}
+        errors = {}
+
+        def go(f):
+            try:
+                results[f.name] = s.beets_import_album(str(f))
+            except RuntimeError as exc:
+                errors[f.name] = exc
+
+        t1 = threading.Thread(target=go, args=(f1,))
+        t1.start()
+        assert first_started.wait(5)
+        rest = [threading.Thread(target=go, args=(f,)) for f in (f2, f3)]
+        for t in rest:
+            t.start()
+        waiter = threading.Event()
+        while len(s.beets_import._batch_queue) < 2:
+            waiter.wait(0.01)
+        release.set()
+        for t in [t1] + rest:
+            t.join(timeout=10)
+
+        assert results["A - One (2020)"] == "imported"
+        # f2 was imported by the failed batch; its individual retry is a no-op
+        # (nothing left in staging) rather than a re-invocation.
+        assert results["B - Two (2020)"] == "imported"
+        assert "C - Bad (2020)" in errors and "exit 1" in str(errors["C - Bad (2020)"])
+        assert [str(f2)] not in [_cmd_folders(c) for c in calls], \
+            "an already-emptied folder should not be re-invoked on the fallback"
+
+    def test_beet_missing_fails_whole_batch_without_retry(self, s, tmp_path, monkeypatch):
+        # A missing `beet` binary is about the invocation, not any one album:
+        # retrying each individually would just repeat the same error N times.
+        f1 = _make_staging(tmp_path, name="A - One (2020)")
+        f2 = _make_staging(tmp_path, name="B - Two (2020)")
+        calls = self._gate(s, monkeypatch, lambda cmd: (_ for _ in ()).throw(FileNotFoundError()))
+        errors = []
+
+        def go(f):
+            try:
+                s.beets_import_album(str(f))
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        import threading
+        threads = [threading.Thread(target=go, args=(f,)) for f in (f1, f2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert len(errors) == 2
+        assert all("not installed" in e for e in errors)
+        # One invocation per batch — never a per-album retry storm.
+        assert len(calls) <= 2
+
+    def test_batch_timeout_scales_but_is_capped(self, s, tmp_path, monkeypatch):
+        # A hung `beet` holds the import lock for the whole timeout — nothing else
+        # imports — and fails every album in the batch together, so the linear
+        # scaling has to be bounded.
+        import threading
+
+        monkeypatch.setattr(s.beets_import, "BEETS_BATCH_MAX", 8)
+        monkeypatch.setattr(s.beets_import, "BEET_IMPORT_TIMEOUT", 900)
+        monkeypatch.setattr(s.beets_import, "BEET_BATCH_TIMEOUT_MAX", 3600)
+        first_started = threading.Event()
+        release = threading.Event()
+        folders = [_make_staging(tmp_path, name=f"A{i} - Album (2020)") for i in range(6)]
+        timeouts = []
+
+        def run(cmd, **kwargs):
+            timeouts.append((len(_cmd_folders(cmd)), kwargs["timeout"]))
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(5)
+            for folder in _cmd_folders(cmd):
+                _empty(folder)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(s.subprocess, "run", run)
+        t0 = threading.Thread(target=lambda: s.beets_import_album(str(folders[0])))
+        t0.start()
+        assert first_started.wait(5)
+        rest = [threading.Thread(target=lambda f=f: s.beets_import_album(str(f)))
+                for f in folders[1:]]
+        for t in rest:
+            t.start()
+        waiter = threading.Event()
+        while len(s.beets_import._batch_queue) < 5:
+            waiter.wait(0.01)
+        release.set()
+        for t in [t0] + rest:
+            t.join(timeout=10)
+
+        by_size = dict(timeouts)
+        assert by_size[1] == 900          # a lone album keeps the per-album budget
+        assert by_size[5] == 3600         # 5 * 900 = 4500 would exceed the cap
+        assert all(v <= 3600 for v in by_size.values())
+
+    def test_queue_is_drained_after_every_import(self, s, tmp_path, monkeypatch):
+        # A leaked queue entry would be re-imported by the next album's batch.
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(empties=True))
+        assert s.beets_import_album(str(folder)) == "imported"
+        assert s.beets_import._batch_queue == []
 
 
 class TestReviewQueueSnapshot:

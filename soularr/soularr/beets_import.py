@@ -32,6 +32,46 @@ logger = logging.getLogger("soularr")
 # process-wide anyway, so serialising costs no real throughput.
 _beets_lock = threading.Lock()
 
+# --- Group-commit batching -------------------------------------------------
+#
+# Because invocations are serialised, a burst of completed albums queues on
+# _beets_lock and drains one `beet` process at a time — and each process pays a
+# fixed startup cost (interpreter + plugin imports for musicbrainz/discogs/deezer/
+# scrub/duplicates) before it looks at a single file. `beet import` accepts many
+# paths in one call, so threads waiting on the lock are coalesced: whichever thread
+# next acquires the lock takes every album queued behind it (up to BEETS_BATCH_MAX)
+# and imports them in ONE process, paying that startup once for the group.
+#
+# Batching engages only under load, which is exactly when it is wanted: an album
+# arriving at an empty queue is a batch of one and is not delayed waiting for
+# company. Each album's outcome is still classified individually afterwards (by
+# whether audio remains in ITS staging folder), so grouping changes throughput, not
+# semantics — with one exception, handled in _run_beets_batch: `beet` exits non-zero
+# if ANY album in the run errored, so a failed batch is retried album-by-album
+# rather than failing albums that were fine.
+_batch_lock = threading.Lock()
+_batch_queue = []
+
+# Most albums a single `beet import` may be handed. Bounds both the blast radius of
+# a batch that has to be retried individually and the worst-case timeout below.
+BEETS_BATCH_MAX = 8
+
+
+class _PendingImport:
+    """One album waiting for (or being carried by) a batched `beet import` run.
+
+    `done` is set by whichever thread ran the batch containing this album; `error`
+    carries the RuntimeError that thread hit, to be re-raised on the owning thread
+    so the caller's contract is unchanged.
+    """
+
+    __slots__ = ("folder", "done", "error")
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.done = threading.Event()
+        self.error = None
+
 # Image-baked beets config (copied in by the Dockerfile). The wrapper seeds it into
 # beets_config_dir on demand so `beet` always runs against a configured dir even
 # when beets_config_dir was pointed away from the container's BEETSDIR env (which
@@ -50,7 +90,19 @@ _AUDIO_EXTENSIONS = frozenset({
 # ~1 req/s and beets fetches several candidate releases per album, so a large album
 # legitimately takes a while; this only guards against a genuinely hung import
 # blocking the import thread forever (a timeout is raised and recovery retries it).
+# A batched run scales this by the number of albums it carries, keeping the budget
+# "900s per album" however the albums are grouped — but capped (below), because the
+# scaling multiplies slack that was never needed.
 BEET_IMPORT_TIMEOUT = 900
+
+# Ceiling on a batched run's timeout, whatever its size. Scaling BEET_IMPORT_TIMEOUT
+# linearly would give a full batch two hours, and a hung `beet` holds the import lock
+# for that entire time — no album imports, and every album in the batch fails
+# together. This bounds that wedge to an hour while staying generous: a full batch
+# still gets ~450s/album against real imports observed at 3-189s. A batch that does
+# time out is journaled "importing" and re-driven on the next start, so the cost of
+# the cap being slightly too tight is a retry, not a lost album.
+BEET_BATCH_TIMEOUT_MAX = 3600
 
 
 def needs_review_log_path():
@@ -157,6 +209,117 @@ def review_queue_snapshot(review_dir):
     return result
 
 
+def _invoke_beets(folders, config_dir):
+    """
+    Run one `beet import -q` over `folders` and return the CompletedProcess.
+
+    Raises RuntimeError for the two failures that are about the invocation itself
+    rather than about any one album (`beet` missing, or the whole run hanging), so
+    the caller can apply them to every album in the batch without retrying.
+    """
+    # `-l` records WHY each album is left unimported (skip / duplicate / error) into
+    # the needs-review log, which the on-demand `soularr.review` tool later walks to
+    # drive a manual `beet import`. The CLI flag overrides config.yaml's `log:` so the
+    # location is guaranteed even against an already-seeded, unedited config.
+    cmd = ["beet", "import", "-q", "-l", needs_review_log_path()] + list(folders)
+    env = {**os.environ, "BEETSDIR": config_dir}
+    timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
+    try:
+        return soularr.subprocess.run(
+            cmd, env=env, capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        # `beet` binary missing (beets not installed in the image). A hard error:
+        # every album would fail identically, so surface it loudly via the caller.
+        raise RuntimeError("beets is not installed (`beet` not found on PATH)") from exc
+    except soularr.subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"beets import timed out after {timeout}s: {', '.join(folders)}"
+        ) from exc
+
+
+def _log_beets_output(result):
+    if result.stdout:
+        logger.debug("beets stdout: %s", result.stdout.strip())
+    if result.stderr:
+        logger.debug("beets stderr: %s", result.stderr.strip())
+
+
+def _run_beets_batch(entries, config_dir):
+    """
+    Import every album in `entries` and resolve each one (sets .error where it
+    failed, then .done). Never raises — a failure is recorded on the entries so it
+    surfaces on the owning import thread.
+
+    Called with _beets_lock held, so exactly one `beet` process runs at a time.
+    """
+    folders = [e.folder for e in entries]
+    if len(folders) > 1:
+        logger.info("beets: importing a batch of %d albums in one run", len(folders))
+    # One line per album regardless of grouping: this is the "album entered beets"
+    # marker, and log analysis keys off it.
+    for folder in folders:
+        logger.info("beets: importing %s", folder)
+    try:
+        result = _invoke_beets(folders, config_dir)
+    except RuntimeError as exc:
+        # `beet` missing or the run hung: nothing distinguishes the albums, and
+        # retrying them individually would just multiply the same wait. Fail them
+        # all; they stay journaled "importing" and recovery re-drives them.
+        for entry in entries:
+            entry.error = exc
+            entry.done.set()
+        return
+    _log_beets_output(result)
+    if result.returncode == 0:
+        for entry in entries:
+            entry.done.set()
+        return
+    if len(entries) == 1:
+        entries[0].error = RuntimeError(
+            f"beets import failed (exit {result.returncode}) for {folders[0]}: "
+            f"{(result.stderr or result.stdout or '').strip()[:500]}"
+        )
+        entries[0].done.set()
+        return
+    # `beet` exits non-zero if ANY album in the run errored, and stops walking at
+    # the failure — so the batch's other albums are either already imported or
+    # never looked at. Retry each on its own so one bad album can't fail albums
+    # that were fine; the per-album run's own already-imported check (no audio
+    # left in staging) makes the ones beets already moved a no-op.
+    logger.warning(
+        "beets: batch of %d exited %d; retrying each album individually so one "
+        "failure doesn't fail the rest.", len(entries), result.returncode,
+    )
+    for entry in entries:
+        _run_beets_single(entry, config_dir)
+
+
+def _run_beets_single(entry, config_dir):
+    """Import one album, resolving `entry`. Skips albums a prior (batched) run
+    already moved out of staging. Never raises."""
+    if not _audio_files_present(entry.folder):
+        logger.info(
+            "beets: %s already emptied by the batched run; treating as imported.",
+            entry.folder,
+        )
+        entry.done.set()
+        return
+    try:
+        result = _invoke_beets([entry.folder], config_dir)
+    except RuntimeError as exc:
+        entry.error = exc
+        entry.done.set()
+        return
+    _log_beets_output(result)
+    if result.returncode != 0:
+        entry.error = RuntimeError(
+            f"beets import failed (exit {result.returncode}) for {entry.folder}: "
+            f"{(result.stderr or result.stdout or '').strip()[:500]}"
+        )
+    entry.done.set()
+
+
 def beets_import_album(staging_folder):
     """
     Run `beet import -q` on `staging_folder` and classify the outcome.
@@ -175,6 +338,11 @@ def beets_import_album(staging_folder):
     Idempotent for import recovery: a missing staging folder, or one with no audio
     left, is treated as already-imported ("imported") — a prior interrupted run
     already moved the tracks — instead of re-invoking beets on nothing.
+
+    The `beet` run itself may be shared with other albums whose import threads are
+    waiting at the same time (see the batching notes at the top of this module).
+    That is invisible here: this album is still classified on its own staging folder
+    and still raises its own errors.
     """
     if not os.path.isdir(staging_folder) or not _audio_files_present(staging_folder):
         logger.info(
@@ -185,36 +353,41 @@ def beets_import_album(staging_folder):
 
     config_dir = soularr.beets_config_dir or "/data/beets"
     soularr._ensure_beets_config(config_dir)
-    # `-l` records WHY each album is left unimported (skip / duplicate / error) into
-    # the needs-review log, which the on-demand `soularr.review` tool later walks to
-    # drive a manual `beet import`. The CLI flag overrides config.yaml's `log:` so the
-    # location is guaranteed even against an already-seeded, unedited config.
-    cmd = ["beet", "import", "-q", "-l", needs_review_log_path(), staging_folder]
-    env = {**os.environ, "BEETSDIR": config_dir}
-    logger.info("beets: importing %s", staging_folder)
-    try:
-        with _beets_lock:
-            result = soularr.subprocess.run(
-                cmd, env=env, capture_output=True, text=True, timeout=BEET_IMPORT_TIMEOUT,
-            )
-    except FileNotFoundError as exc:
-        # `beet` binary missing (beets not installed in the image). A hard error:
-        # every album would fail identically, so surface it loudly via the caller.
-        raise RuntimeError("beets is not installed (`beet` not found on PATH)") from exc
-    except soularr.subprocess.TimeoutExpired as exc:
-        raise RuntimeError(
-            f"beets import timed out after {BEET_IMPORT_TIMEOUT}s: {staging_folder}"
-        ) from exc
 
-    if result.stdout:
-        logger.debug("beets stdout: %s", result.stdout.strip())
-    if result.stderr:
-        logger.debug("beets stderr: %s", result.stderr.strip())
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"beets import failed (exit {result.returncode}) for {staging_folder}: "
-            f"{(result.stderr or result.stdout or '').strip()[:500]}"
-        )
+    entry = _PendingImport(staging_folder)
+    with _batch_lock:
+        _batch_queue.append(entry)
+    # Loop because a queue deeper than BEETS_BATCH_MAX means the batch this thread
+    # takes may consist entirely of albums queued AHEAD of its own. Each pass either
+    # resolves this entry or removes BEETS_BATCH_MAX entries in front of it, so the
+    # queue is FIFO-drained and this terminates.
+    while not entry.done.is_set():
+        with _beets_lock:
+            with _batch_lock:
+                if entry.done.is_set():
+                    # Carried by a batch another thread ran while we waited for the
+                    # lock — it is already off the queue and resolved.
+                    batch = []
+                else:
+                    batch = _batch_queue[:BEETS_BATCH_MAX]
+                    del _batch_queue[:len(batch)]
+            if batch:
+                try:
+                    _run_beets_batch(batch, config_dir)
+                finally:
+                    # _run_beets_batch resolves every entry itself; this is the
+                    # backstop for an unexpected crash inside it. Entries are off
+                    # the queue by now, so an unresolved one would leave its owning
+                    # thread spinning on a batch it can never be handed again.
+                    for pending in batch:
+                        if not pending.done.is_set():
+                            pending.error = RuntimeError(
+                                f"beets import did not complete for {pending.folder} "
+                                f"(batch run aborted unexpectedly)"
+                            )
+                            pending.done.set()
+    if entry.error is not None:
+        raise entry.error
 
     # beets (move: yes) relocates a matched album's tracks out of staging. Audio
     # still present => it was skipped (quiet_fallback: skip) and needs review.

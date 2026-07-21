@@ -3287,6 +3287,11 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         "admitted": result.get("admitted"),
         "transferring": result.get("transferring"),
         "pending": result.get("pending"),
+        # Albums downloaded and now waiting on (or in) Soularr's beets import. They
+        # are deliberately NOT counted in `admitted` — that meters slskd occupancy
+        # and an importing album holds no slskd slot — so without this the tail would
+        # be invisible here. Absent on Soularr builds that predate the field.
+        "importing": result.get("importing"),
         "version": result.get("version"),
         "cycle": result.get("cycle"),
         "slskd_healthy": result.get("slskd_healthy"),
