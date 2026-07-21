@@ -143,6 +143,17 @@ def sweep_staging_folder(album_data, staging_folder, quarantine_dir):
         except OSError:
             continue
 
+    # Digests of KEPT files, computed at most once each. Several surplus files can
+    # collide on the same size (a multi-disc rip of identical-length tracks, or one
+    # track left behind by several rolled-back attempts), and without this the same
+    # kept track is re-hashed in full for every one of them.
+    kept_digests = {}
+
+    def _kept_digest(path):
+        if path not in kept_digests:
+            kept_digests[path] = _digest(path)
+        return kept_digests[path]
+
     for name in surplus:
         path = os.path.join(staging_folder, name)
         reason = None
@@ -156,7 +167,7 @@ def sweep_staging_folder(album_data, staging_folder, quarantine_dir):
             if size in kept_by_size:
                 digest = _digest(path)
                 if digest is not None and any(
-                    _digest(k) == digest for k in kept_by_size[size]
+                    _kept_digest(k) == digest for k in kept_by_size[size]
                 ):
                     reason = "byte-identical to a tracked track"
         if reason is None:
