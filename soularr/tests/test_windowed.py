@@ -1,5 +1,6 @@
 """Tests for the Phase 1 demand-driven download window: _release_album_load,
 the not-started grace, the windowed monitor driver, and the cli dispatch."""
+import time
 import threading
 from collections import deque
 
@@ -142,6 +143,45 @@ class TestResolveWindow:
 # --------------------------------------------------------------------------- #
 # monitor_downloads_windowed
 # --------------------------------------------------------------------------- #
+class TestImportingCounts:
+    """_importing_counts / _import_backlogged — the numbers the admit ceiling and
+    the import-backlog valve are computed from."""
+
+    def _grab(self, *entries):
+        return {i: e for i, e in enumerate(entries)}
+
+    def test_splits_journaled_from_active(self, s):
+        now = 1000.0
+        grab = self._grab(
+            {"files": []},                                                    # downloading
+            {"import_state": "importing", "import_started_at": now + 1},      # this run
+            {"import_state": "importing", "import_started_at": now - 1},      # residual
+            {"import_state": "importing"},                                    # unstamped
+        )
+        total, journaled, active = s._importing_counts(grab, now)
+        assert (total, journaled, active) == (4, 3, 1)
+
+    def test_stamp_exactly_at_run_start_counts_as_active(self, s):
+        # The boundary is >=, not >: an import launched in the same instant the run
+        # began is this run's work, not a residual.
+        now = 1000.0
+        grab = self._grab({"import_state": "importing", "import_started_at": now})
+        assert s._importing_counts(grab, now)[2] == 1
+
+    def test_backlogged_only_at_or_above_a_positive_ceiling(self, s):
+        assert s._import_backlogged(1, 2) is False
+        assert s._import_backlogged(2, 2) is True
+        assert s._import_backlogged(3, 2) is True
+
+    def test_ceiling_of_zero_is_never_backlogged(self, s):
+        # A live config reload can turn windowing off mid-run, making ceiling 0.
+        # `active >= 0` is vacuously true, which would log a nonsensical "backlog at
+        # 0 album(s) (>= the 0 admit ceiling)" and send an operator hunting a beets
+        # stall that does not exist.
+        assert s._import_backlogged(0, 0) is False
+        assert s._import_backlogged(5, 0) is False
+
+
 class TestMonitorDownloadsWindowed:
     def _albums(self, n):
         return [{"id": i, "title": f"T{i}", "artistName": "A",
@@ -249,6 +289,160 @@ class TestMonitorDownloadsWindowed:
         assert admitted == 0
         assert called["poll"] == 1          # one poll, then exit
         assert 7 in grab                    # left journaled for next-start recovery
+
+    def test_importing_albums_do_not_consume_ceiling_slots(self, s, monkeypatch):
+        # The admit ceiling caps what is admitted to SLSKD at once. An album
+        # journaled "importing" has already finished every one of its transfers and
+        # is waiting on the serialised beets tail, so it loads slskd not at all —
+        # counting it held a download slot for the whole import, and a burst of
+        # completions queued behind beets shrank the live window by exactly the
+        # number of albums waiting to be tagged.
+        s.max_active_albums = 2
+        albums = self._albums(2)
+        admit_batches = []
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            admit_batches.append([a["id"] for a in batch])
+            for a in batch:
+                grab_list[a["id"]] = {"files": [], "title": a["title"], "artist": "A"}
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            # Mimic _poll_cycle: importing albums are skipped, never removed here.
+            for aid in [k for k, v in grab_list.items()
+                        if v.get("import_state") != "importing"]:
+                del grab_list[aid]
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        # One album already occupying grab_list purely as an import in flight.
+        grab = {9: {"import_state": "importing", "files": [], "title": "imp", "artist": "A"}}
+        s.monitor_downloads_windowed(
+            grab, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        # The importing album does not eat a slot: the full ceiling of 2 is free.
+        assert admit_batches[0] == [0, 1]
+
+    def test_import_backlog_pauses_admission_at_the_ceiling(self, s, monkeypatch):
+        # Excluding importing albums from the ceiling removes the only thing that
+        # applied backpressure when the (serialised) beets tail stops draining, so
+        # the backlog itself is bounded: once it reaches a full window, admission
+        # pauses rather than downloading until the disk fills.
+        s.max_active_albums = 2
+        albums = self._albums(2)
+        admit_batches = []
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            admit_batches.append([a["id"] for a in batch])
+            for a in batch:
+                grab_list[a["id"]] = {"files": []}
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        # A wedged beets: the backlog already sits at the ceiling. The stamp has to
+        # be in the future because the driver captures run_started_at AFTER this
+        # fixture is built, and the valve is evaluated in the top-up before the first
+        # poll — so there is no "realistic past" value that reads as live here. The
+        # >= boundary itself is pinned directly in TestImportingCounts below.
+        launched_at = time.time() + 60
+        grab = {i: {"import_state": "importing", "files": [],
+                    "import_started_at": launched_at} for i in (8, 9)}
+        admitted = s.monitor_downloads_windowed(
+            grab, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        assert admit_batches == []   # nothing admitted while the tail is backlogged
+        assert admitted == 0
+
+    def test_orphaned_importing_residuals_do_not_engage_the_valve(self, s, monkeypatch):
+        # The valve meters imports actually in progress. An album left journaled
+        # "importing" by a failed startup recovery is owned by no thread and only
+        # clears on the next restart — counting it would let a few stale residuals
+        # silently stop admission for good. They are told apart by import_started_at:
+        # this run's launches stamp a time after the run began, residuals carry an
+        # older one (or none at all).
+        s.max_active_albums = 2
+        albums = self._albums(2)
+        admit_batches = []
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            admit_batches.append([a["id"] for a in batch])
+            for a in batch:
+                grab_list[a["id"]] = {"files": []}
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            for aid in [k for k, v in grab_list.items()
+                        if v.get("import_state") != "importing"]:
+                del grab_list[aid]
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        # Two residuals at the ceiling — one stamped by a long-past run, one from a
+        # version that never stamped at all. Neither is live work.
+        grab = {
+            8: {"import_state": "importing", "files": [], "import_started_at": 1.0},
+            9: {"import_state": "importing", "files": []},
+        }
+        s.monitor_downloads_windowed(
+            grab, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        # Admission proceeds: the residuals are not in-progress imports.
+        assert admit_batches[0] == [0, 1]
+
+    def test_tail_draining_mid_poll_does_not_abandon_the_backlog(self, s, monkeypatch):
+        # The valve is evaluated in the top-up, BEFORE the poll; the exit check runs
+        # after it. In the cycle where the import tail drains, the two disagree —
+        # and batching makes that cycle likely, because one `beet import` resolves
+        # every album it carries at once. Reusing the pre-poll value at the exit made
+        # the driver break with a non-empty backlog and a completely free window.
+        s.max_active_albums = 1
+        albums = self._albums(1)
+        admit_batches = []
+
+        def fake_refill(batch, grab_list, failed_grab, failed_search, no_match_ids, retries):
+            admit_batches.append([a["id"] for a in batch])
+            for a in batch:
+                grab_list[a["id"]] = {"files": []}
+            return len(batch)
+
+        def fake_poll(grab_list, failed_grab, import_threads, lock):
+            # The batch finishes: its import thread pops the album from grab_list
+            # partway through this very poll.
+            for aid in [k for k, v in grab_list.items()
+                        if v.get("import_state") == "importing"]:
+                del grab_list[aid]
+            return (False, set(), {})
+
+        monkeypatch.setattr(s, "_refill", fake_refill)
+        monkeypatch.setattr(s, "_poll_cycle", fake_poll)
+        monkeypatch.setattr(s, "_apply_not_started_grace", lambda *a, **k: None)
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+
+        # One importing album against a ceiling of 1 — the valve is engaged at the
+        # top-up, then the album drains during the poll.
+        grab = {9: {"import_state": "importing", "files": [],
+                    "import_started_at": time.time() + 60}}
+        admitted = s.monitor_downloads_windowed(
+            grab, deque(albums), [], [], set(), {a["id"]: a for a in albums}
+        )
+        # The freed window must be used, not abandoned.
+        assert admit_batches == [[0]], "backlog abandoned after the tail drained"
+        assert admitted == 1
 
     def test_transferring_target_gates_admission(self, s, monkeypatch):
         # Phase 4.1: with a ceiling of 4 and a transferring target of 2, admission

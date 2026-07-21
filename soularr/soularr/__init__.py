@@ -389,6 +389,8 @@ from soularr.monitor import (  # noqa: E402,F401
     _apply_not_started_grace,
     _resolve_window,
     _remove_album_downloads,
+    _importing_counts,
+    _import_backlogged,
 )
 from soularr.daemon import (  # noqa: E402,F401
     _interruptible_sleep,

@@ -83,6 +83,28 @@ class TestByteIdentical:
         assert (staging / "b.flac").exists()
 
 
+    def test_kept_files_are_hashed_at_most_once(self, s, tmp_path, monkeypatch):
+        # Several surplus files can collide on one kept file's size (identical-length
+        # tracks, or one track left behind by several rolled-back attempts). Hashing
+        # reads the whole file, so the kept track must not be re-read per candidate.
+        staging = tmp_path / "album"
+        staging.mkdir()
+        (staging / "01 song.flac").write_text("identical bytes")
+        for name in ("01 - song.flac", "01_song.flac", "01  song.flac"):
+            (staging / name).write_text("identical bytes")
+
+        digested = []
+        real = s.staging_guard._digest
+        monkeypatch.setattr(s.staging_guard, "_digest",
+                            lambda p: (digested.append(p), real(p))[1])
+
+        removed, left = s.sweep_staging_folder(
+            _album(staging, ["01 song.flac"]), str(staging), str(tmp_path / "dupes"))
+        assert len(removed) == 3
+        kept = os.path.join(str(staging), "01 song.flac")
+        assert digested.count(kept) == 1, "kept file re-hashed once per surplus candidate"
+
+
 class TestConservatism:
     def test_unrelated_extra_track_is_left_alone(self, s, tmp_path):
         staging = tmp_path / "album"

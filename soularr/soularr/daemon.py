@@ -271,6 +271,7 @@ def run_daemon():
     soularr.update_status(
         state="starting", slskd_healthy=False, version=soularr._resolve_version(),
         cycle=0, last_cycle_outcome=None, admitted=0, transferring=0, pending=0,
+        importing=0,
     )
     if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
         if soularr.shutdown_event.is_set():
@@ -356,7 +357,7 @@ def run_daemon():
                 logger.info("No wanted releases and nothing in flight; idling.")
                 soularr.update_status(
                     state="paused" if paused else "idle",
-                    admitted=0, transferring=0, pending=0,
+                    admitted=0, transferring=0, pending=0, importing=0,
                 )
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")

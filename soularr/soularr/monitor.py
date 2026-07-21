@@ -604,6 +604,45 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
     return any_downloading, read_failed_ids, state_by_id
 
 
+class ImportThreads:
+    """
+    The import worker threads a monitor run has launched.
+
+    Stands in for the plain list this used to be (_poll_cycle appends to it, the
+    join iterates it), but keeps apart two facts the list conflated: which threads
+    are still RUNNING, and whether this run ever launched one at all.
+
+    The distinction matters because the list has to be pruned. A continuous daemon
+    appends one thread per completed album and never exits, so an unpruned list
+    holds a Thread object per album for the process's entire life; and the exit
+    check walks it every 5s poll. But the end-of-run slskd sweep keys off "did this
+    run import anything" — read off the same list — so pruning it to empty would
+    silently disable that sweep. `launched` survives pruning and answers that
+    question on its own.
+    """
+
+    __slots__ = ("_threads", "launched")
+
+    def __init__(self):
+        self._threads = []
+        self.launched = 0
+
+    def append(self, thread):
+        self._threads.append(thread)
+        self.launched += 1
+
+    def prune_and_any_alive(self):
+        """Drop finished threads; True if any are still running."""
+        self._threads = [t for t in self._threads if t.is_alive()]
+        return bool(self._threads)
+
+    def __iter__(self):
+        return iter(self._threads)
+
+    def __len__(self):
+        return len(self._threads)
+
+
 def _join_import_threads(import_threads, timeout=None):
     """
     Join import workers before returning OR propagating an exception.
@@ -636,12 +675,13 @@ def _join_import_threads(import_threads, timeout=None):
     logger.info("All imports complete.")
 
 
-def _remove_completed_downloads(import_threads, grab_list=None):
+def _remove_completed_downloads(imports_ran, grab_list=None):
     """
     Best-effort bulk clear of finished transfers from slskd at a fully-drained exit.
 
-    Only runs the GLOBAL remove when no album is still in flight (grab_list empty or
-    not supplied). slskd's remove_completed_downloads deletes EVERY "Completed,
+    Only runs the GLOBAL remove when this run actually imported something
+    (`imports_ran`) AND no album is still in flight (grab_list empty or not
+    supplied). slskd's remove_completed_downloads deletes EVERY "Completed,
     Succeeded" transfer, including individual finished tracks of albums that are
     still downloading their remaining tracks — so it must never run mid-stream or on
     a shutdown that left in-flight albums in slskd to resume (their succeeded partial
@@ -649,9 +689,13 @@ def _remove_completed_downloads(import_threads, grab_list=None):
     Succeeded transfers of fully-imported albums are already cleared per-album by
     _remove_album_downloads as each import finishes; this just mops up any leftover
     cancelled/errored transfers once everything has drained.
+
+    `imports_ran` is a count/flag (ImportThreads.launched), NOT the live thread
+    list: by the time this is reached every import has been joined, so a list would
+    read as "nothing imported" the moment it is pruned.
     """
     logger.info("All downloads complete.")
-    if import_threads and not grab_list:
+    if imports_ran and not grab_list:
         try:
             soularr.slskd.transfers.remove_completed_downloads()
             logger.info("Removed completed downloads from SLSKD.")
@@ -696,7 +740,7 @@ def monitor_downloads(grab_list, failed_grab):
     # (deferred import journaling), so grab_list saves/iteration in this path must be
     # lock-aware too — use the locked save and snapshot keys under the lock below.
     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
-    import_threads = []
+    import_threads = ImportThreads()
     failed_grab_lock = threading.Lock()
     poll_count = 0
     shutting_down = False
@@ -717,6 +761,12 @@ def monitor_downloads(grab_list, failed_grab):
             any_downloading, read_failed_ids, _state = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
+            # Same reason as the trim above: a daemon batch run can sit here for
+            # hours, and every completed album adds an import worker to the list.
+            # Only finished threads are dropped, and the end-of-run slskd sweep
+            # reads ImportThreads.launched rather than the list, so this is purely
+            # a memory bound.
+            import_threads.prune_and_any_alive()
             # Refresh the status heartbeat each poll (a no-op outside daemon mode).
             # A daemon running the batch path can sit in this loop for hours; the
             # windowed driver publishes per-poll, and without this the heartbeat
@@ -756,7 +806,7 @@ def monitor_downloads(grab_list, failed_grab):
         # the process past shutdown_drain_seconds; otherwise wait for every import.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads, grab_list)
+    _remove_completed_downloads(import_threads.launched, grab_list)
 
 
 def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_ids,
@@ -840,6 +890,47 @@ def _apply_not_started_grace(grab_list, backlog_pending, failed_grab, no_match_i
             )
 
 
+def _importing_counts(grab_list, since):
+    """
+    (total, journaled_importing, active_importing), read atomically.
+
+    `journaled_importing` is every entry wearing the "importing" label; total minus
+    it is what still occupies an slskd slot, which is what the admit ceiling meters.
+
+    `active_importing` is the subset that is genuinely in progress, and is what the
+    backpressure valve meters. It excludes entries a PRIOR run left journaled: those
+    are owned by no thread and only clear on the next restart, so metering them would
+    let a handful of stale residuals stop admission for good. _poll_cycle stamps
+    import_started_at at launch and startup recovery re-drives prior-run entries
+    before this driver starts, so "stamped at or after this run began" is exactly the
+    live set. An entry orphaned by a crash WITHIN this run still counts, deliberately:
+    something is going wrong and backpressure is the right response.
+
+    Callers must re-read this whenever they need it rather than reusing an earlier
+    result — an import batch resolves all of its albums at once, so these counts can
+    go from "at the ceiling" to zero inside a single poll.
+    """
+    with soularr.grab_list_lock:
+        total = len(grab_list)
+        stamps = [
+            entry.get("import_started_at") or 0
+            for entry in grab_list.values()
+            if entry.get("import_state") == "importing"
+        ]
+    return total, len(stamps), sum(1 for stamp in stamps if stamp >= since)
+
+
+def _import_backlogged(active_importing, ceiling):
+    """
+    True when the import tail is at its bound and admission must pause.
+
+    `ceiling <= 0` means windowing is off (a live config reload can turn it off
+    mid-run), where `active_importing >= ceiling` would otherwise be vacuously true
+    and report a nonsensical "backlog at 0 albums (>= the 0 admit ceiling)".
+    """
+    return ceiling > 0 and active_importing >= ceiling
+
+
 def _resolve_window():
     """
     Resolve the windowed-admission control numbers (Phase 4.1).
@@ -907,7 +998,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     backlog = (backlog_pending if isinstance(backlog_pending, soularr.Backlog)
                else soularr.Backlog(backlog_pending))
     soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
-    import_threads = []
+    import_threads = ImportThreads()
     failed_grab_lock = threading.Lock()
     # Maps album_id -> retry count for albums reclaimed by the not-started grace and
     # re-queued; _refill reads it so the re-admitted plan carries the bumped count.
@@ -971,6 +1062,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     # lag — acceptable for a soft refill goal). Starts at 0 so the first cycle fills
     # up to the ceiling, then self-corrects as polls report real transferring counts.
     transferring = 0
+    # Latch so the import-backlog valve logs its transitions, not every 5s poll.
+    import_backlog_warned = False
+    # Separates imports THIS run launched from residuals a prior run left journaled
+    # (see the valve below). Read before the first poll so every launch this run
+    # stamps a later import_started_at.
+    run_started_at = time.time()
     try:
         while True:
             shutting_down = event.is_set()
@@ -1003,13 +1100,50 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # Admitted = albums already in grab_list PLUS admit tasks in flight
                 # (popped, not yet inserted/accounted), read atomically under the lock
                 # so the ceiling never over-admits while background enqueues run.
-                with soularr.grab_list_lock:
-                    admitted = len(grab_list) + pending_enqueues[0]
+                #
+                # Albums journaled "importing" are EXCLUDED: the ceiling caps what is
+                # admitted to slskd at once (downloading OR queued) — it is the
+                # anti-overwhelm backstop for slskd, and an importing album has already
+                # finished every one of its transfers. Its bytes are on disk and it is
+                # waiting on the (serialised) beets tail, contributing nothing to
+                # slskd's load. Counting it held a download slot for the whole import,
+                # so a burst of completions queued behind beets shrank the live window
+                # by exactly the number of albums waiting to be tagged.
+                #
+                # They are still BOUNDED (see _import_backlogged): excluding them
+                # outright would let downloads run away from a stalled/wedged beets and
+                # fill the disk, because nothing else applies backpressure once the
+                # import tail stops draining.
+                total, journaled_importing, importing = soularr._importing_counts(
+                    grab_list, run_started_at)
+                admitted = total - journaled_importing + pending_enqueues[0]
                 # Admit up to the ceiling, but only while fewer than `target` albums
                 # are actively transferring — so a window full of slow, queued-but-
                 # idle albums doesn't waste the ceiling on stalled slots.
                 ceiling_room = max(0, ceiling - admitted)
-                free = ceiling_room if transferring < target else 0
+                # Backpressure valve for the import tail. The beets import is
+                # serialised process-wide, so its throughput is independent of (and
+                # much lower than) the download rate; if it stalls entirely, nothing
+                # else would stop the window admitting forever. Admission pauses once
+                # the import backlog reaches a full window — deep enough that ordinary
+                # bursts never touch it, shallow enough that a wedged beets stops the
+                # downloads rather than the disk. A stop condition, not a per-cycle
+                # quota: below it the ceiling alone decides how many to admit.
+                import_backlogged = soularr._import_backlogged(importing, ceiling)
+                free = ceiling_room if (transferring < target and not import_backlogged) else 0
+                # Log the transitions only — this is evaluated every 5s poll.
+                if import_backlogged and not import_backlog_warned:
+                    logger.warning(
+                        "Import backlog at %d album(s) (>= the %d admit ceiling); "
+                        "pausing admission until beets drains it.", importing, ceiling,
+                    )
+                    import_backlog_warned = True
+                elif not import_backlogged and import_backlog_warned:
+                    logger.info(
+                        "Import backlog drained to %d album(s); resuming admission.",
+                        importing,
+                    )
+                    import_backlog_warned = False
                 if free > 0:
                     # popleft_batch pops up to `free` atomically, so a concurrent
                     # refresher remove can't race a separate len()/popleft().
@@ -1060,9 +1194,20 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             )
             # Phase 4.3: publish the live window counts + heartbeat (a no-op outside
             # daemon mode). Reflects this cycle's admitted/transferring/pending.
+            # `admitted` counts only albums still occupying an slskd slot, matching
+            # what the ceiling above meters, so a reader comparing it against
+            # max_admitted_albums sees the same number the driver decided on;
+            # `importing` reports the beets tail's backlog separately (its own bound
+            # is the same ceiling — see _import_backlogged). It is the JOURNALED
+            # count, not the active one: an album stuck in the tail is exactly what an
+            # operator needs to see, so residuals are shown rather than filtered out.
+            total_now, importing_now, active_importing_now = soularr._importing_counts(
+                grab_list, run_started_at)
+            admitted_now = total_now - importing_now
             soularr.update_status(
-                state="paused" if paused else "running", admitted=len(grab_list),
+                state="paused" if paused else "running", admitted=admitted_now,
                 transferring=transferring, pending=len(backlog),
+                importing=importing_now,
             )
             # Completed albums clear their own transfers from slskd as they import
             # (threaded_import -> _remove_album_downloads), so a continuous stream no
@@ -1088,8 +1233,9 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 # Phase 4.3: the bounded import drain runs in the finally below;
                 # surface "draining" (with the residual counts) while it does.
                 soularr.update_status(
-                    state="draining", admitted=len(grab_list),
+                    state="draining", admitted=admitted_now,
                     transferring=transferring, pending=len(backlog),
+                    importing=importing_now,
                 )
                 break
             # Exit when fully drained — unless in continuous mode, where the
@@ -1108,13 +1254,38 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 active = any(
                     e.get("import_state") != "importing" for e in grab_list.values()
                 )
+            # ...but an import thread THIS run launched is still real work in
+            # progress, and it will free window slots when it finishes. Keep polling
+            # for it, so the import-backlog valve below reads as a temporary pause
+            # rather than an empty window that exits with the backlog unadmitted.
+            # Prunes finished workers as it goes, so a continuous daemon doesn't
+            # accumulate a Thread object per completed album for its whole life
+            # (ImportThreads.launched, not the list, is what the end-of-run slskd
+            # sweep reads, so pruning can't silently disable it).
+            active = import_threads.prune_and_any_alive() or active
             # A non-empty backlog normally keeps a discrete cycle polling until it
             # drains — but while paused the backlog is never admitted, so it must not
             # wedge the cycle open. When paused, exit once in-flight work (active
             # grab_list + pending admit futures) finishes; the un-admitted backlog
             # stays wanted in Seekr and is re-fetched next cycle (and admitted once
             # resumed). Continuous mode never exits on drain regardless.
-            backlog_blocks_exit = bool(backlog) and not paused
+            #
+            # The import-backlog valve is the same kind of "admission is stopped"
+            # condition: with it engaged and no import thread left to drain it (only
+            # orphaned residuals that survived startup recovery), nothing this cycle
+            # can ever admit the backlog, so it must not hold the cycle open either.
+            #
+            # Re-evaluated from POST-poll counts, never from the top-up's
+            # `import_backlogged`. That was computed before the poll, and a batched
+            # `beet import` resolves every album it carries at once — so the very
+            # cycle in which the tail drains is one where the pre-poll value says
+            # "backlogged" while the window is now completely free. Reusing it there
+            # exits the cycle with the backlog unadmitted and nothing in flight.
+            exit_blocked_by_imports = soularr._import_backlogged(
+                active_importing_now, ceiling)
+            backlog_blocks_exit = (
+                bool(backlog) and not paused and not exit_blocked_by_imports
+            )
             if not continuous and not backlog_blocks_exit and not active and not admit_futures:
                 break
             poll_count += 1
@@ -1136,5 +1307,5 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
         # background and their albums resume via reconcile next start.
         drain = soularr.shutdown_drain_seconds if event.is_set() else None
         _join_import_threads(import_threads, timeout=drain)
-    _remove_completed_downloads(import_threads, grab_list)
+    _remove_completed_downloads(import_threads.launched, grab_list)
     return admitted_count
