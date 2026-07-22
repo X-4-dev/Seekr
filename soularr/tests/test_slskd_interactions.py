@@ -810,6 +810,15 @@ class TestSlskdDoEnqueue:
         assert [f["id"] for f in result] == ["id1", "id2", "id3"]
         mock_slskd.transfers.cancel_download.assert_not_called()
 
+    def test_empty_request_is_not_a_successful_enqueue(self, s, mock_slskd):
+        # download_filter can keep none of a candidate folder's files (its uniform
+        # filetype isn't the one being tried). "Whole requested set registered" is
+        # trivially true for an empty set, which would otherwise break out of the
+        # poll before slskd listed anything and dereference a missing directory.
+        mock_slskd.transfers.enqueue.return_value = True
+        assert s.slskd_do_enqueue("u", [], "dir") is None
+        mock_slskd.transfers.enqueue.assert_not_called()
+
     def test_partial_registration_abandons_and_cancels(self, s, mock_slskd):
         # Registration stalls with 1 of 3 registered: the grab is abandoned whole
         # rather than tracked short, and the stalled transfer is cancelled so it

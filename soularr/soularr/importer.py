@@ -10,6 +10,7 @@ import logging
 import music_tag
 
 import soularr
+from soularr.beets_import import _is_audio
 
 logger = logging.getLogger("soularr")
 
@@ -294,6 +295,12 @@ def _coverage_ok(album_data):
     folder will be short every time, so letting the counter creep up would just
     re-download it.
 
+    Only AUDIO files count towards coverage. With use_extension_whitelist on,
+    download_filter admits (and the album therefore tracks) whatever the operator
+    whitelisted alongside the music -- .cue, .log, cover art -- and counting those
+    would let a folder of 3 tracks and 2 sidecars pass for a 5-track release, which
+    is precisely the short album this check exists to catch.
+
     A track_count that is absent or non-positive means we have nothing to compare
     against (grab entries persisted before track_count was recorded, or a release
     with no track metadata); those pass, exactly as they did before this check.
@@ -301,10 +308,11 @@ def _coverage_ok(album_data):
     track_count = album_data.get("track_count")
     if not isinstance(track_count, int) or track_count <= 0:
         return True
-    tracked = len(album_data["files"])
+    audio = [f for f in album_data["files"] if _is_audio(f.get("filename", ""))]
+    tracked = len(audio)
     if tracked >= track_count:
         return True
-    peers = sorted({f["username"] for f in album_data["files"] if f.get("username")})
+    peers = sorted({f["username"] for f in audio if f.get("username")})
     logger.error(
         f"Coverage check failed for {album_data['artist']} - {album_data['title']}: "
         f"only {tracked} of the release's {track_count} track(s) were grabbed"

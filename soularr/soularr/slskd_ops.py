@@ -358,6 +358,14 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     """
     keep_filenames = keep_filenames or frozenset()
     downloads = []
+    if not files:
+        # Nothing to grab. Reachable when download_filter keeps none of a candidate
+        # folder's files (its uniform filetype isn't the one being tried), and the
+        # "whole requested set registered" test below is trivially true for an empty
+        # set — which would break out of the poll on the first pass, before slskd has
+        # listed anything, and dereference a directory that isn't there.
+        logger.debug(f"No files to enqueue for {username} (dir: {file_dir})")
+        return None
     try:
         enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
     except Exception:
@@ -405,7 +413,7 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
         seen = len(registered)
         if target_dir is not None:
             registered = {f["filename"] for f in target_dir["files"]} & requested_filenames
-        if len(registered) == len(requested_filenames):
+        if target_dir is not None and len(registered) == len(requested_filenames):
             break
         if len(registered) > seen:
             stalled = 0

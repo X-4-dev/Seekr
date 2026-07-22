@@ -308,11 +308,25 @@ class TestCoverageCheck:
         assert ok is True
         assert album_data["files"][0]["beets_consumed"] is True
 
+    def test_sidecars_do_not_count_towards_coverage(self, s):
+        # With use_extension_whitelist on, download_filter admits .cue/.log/art
+        # alongside the music and the album tracks them too. Counting those would
+        # let 3 tracks plus 2 sidecars pass for a 5-track release — the exact short
+        # album this check exists to catch.
+        album_data = _album_data(
+            [{"filename": f"d\\t{i}.flac", "file_dir": "d", "username": "peer"}
+             for i in range(3)]
+            + [{"filename": "d\\album.cue", "file_dir": "d", "username": "peer"},
+               {"filename": "d\\rip.log", "file_dir": "d", "username": "peer"}],
+            track_count=5,
+        )
+        assert s._coverage_ok(album_data) is False
+
     def test_coverage_ok_without_usernames_still_fails_the_album(self, s):
         # No peer to blame (older entries carry no username) — the album is still
         # short, so it must still fail; only the blocklisting is skipped.
         album_data = _album_data(
-            [{"filename": "a", "file_dir": "d"}], track_count=4)
+            [{"filename": "d\\a.flac", "file_dir": "d"}], track_count=4)
         assert s._coverage_ok(album_data) is False
 
 

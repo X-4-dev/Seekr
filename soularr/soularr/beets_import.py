@@ -86,6 +86,14 @@ _AUDIO_EXTENSIONS = frozenset({
     "wma", "ape", "wv", "aiff", "aif", "mpc", "dsf",
 })
 
+
+def _is_audio(name):
+    """True if `name` (a bare filename or a remote path) has an audio extension.
+    Lives here, beside the extension set, because callers across the import pipeline
+    need the same answer: the staging guard deciding what surplus can be swept, and
+    the coverage check deciding which tracked files count towards a release."""
+    return name.rsplit(".", 1)[-1].lower() in _AUDIO_EXTENSIONS if "." in name else False
+
 # Default ceiling (seconds) for a single `beet import`. MusicBrainz throttles to
 # ~1 req/s and beets fetches several candidate releases per album, so a large album
 # legitimately takes a while; this only guards against a genuinely hung import
