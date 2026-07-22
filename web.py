@@ -2386,7 +2386,7 @@ def album_stream(
     rng = _parse_range(request.headers.get("range"), size)
     if rng == "unsatisfiable":
         return Response(
-            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
             headers={"Content-Range": f"bytes */{size}"},
         )
     start, end = rng if rng else (0, size - 1)

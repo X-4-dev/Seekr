@@ -426,7 +426,15 @@ class TestMonitorDownloadsWindowed:
             for aid in [k for k, v in grab_list.items()
                         if v.get("import_state") == "importing"]:
                 del grab_list[aid]
-            return (False, set(), {})
+            # Whatever the freed window then admits completes on its next poll, so
+            # the driver can reach its exit. Without this the admitted album sits in
+            # grab_list forever, `active` never goes false, and the loop never ends —
+            # the test hung rather than failing.
+            for aid in [k for k, v in grab_list.items()
+                        if v.get("import_state") != "importing"]:
+                del grab_list[aid]
+                break
+            return (bool(grab_list), set(), {})
 
         monkeypatch.setattr(s, "_refill", fake_refill)
         monkeypatch.setattr(s, "_poll_cycle", fake_poll)
