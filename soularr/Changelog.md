@@ -581,3 +581,91 @@ The deferral marker (`rejection_noted`) was set on the individual file and only 
 `rejection_decay_hours` and `rejection_ban_decay_hours` are complementary: the first bounds how long a single rejection counts toward the threshold, the second how long the resulting ban lasts. With the defaults (7-day tally window, 30-day ban) a released peer restarts with a clean tally.
 
 - **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Fix: slskd write-conflict renames poisoned the download folder (2026-07-20)
+
+**Problem:** slskd (C#) never overwrites — when the destination path already exists it writes `<stem>_<DateTime.Ticks><ext>` instead. Soularr addresses downloads by their exact remote basename, so a renamed file was invisible to it: the album failed with "Source file missing", returned to the wanted list, was re-downloaded into the same folder and collided again. Each pass left another orphan behind, and once orphans reach a staging folder beets parks the whole album in needs-review (`unmatched_tracks` is weighted 99.0 against a 0.18 threshold, so **one** surplus file is enough). 401 stray files accumulated in the test environment alone.
+
+Several paths fed the loop, each fixed here:
+
+1. **The rename was never adopted.** `find_renamed_source()` now locates the single unambiguous ticks-renamed candidate at the expected size and stages it under the *expected* name, so beets sees a clean tracklist. Deliberately conservative: zero candidates, more than one, or a size mismatch all fall through to the existing rollback rather than staging a file that cannot be positively identified.
+2. **Failure cleanup left the orphans behind.** `cancel_and_delete` deleted only the exact tracked filename. `find_renamed_orphans()` now collects every variant of a tracked stem so an abandoned grab leaves the folder clean. Scoped to the tracked stem — never a glob — because two remote folders sharing a basename map to one local directory.
+3. **Per-file retries collided with their own previous attempt.** The retry re-enqueued without removing the failed slskd transfer (orphaning the row) or clearing the destination, so slskd renamed the retry — 146 times in one short test run. The retry now clears both first.
+4. **Two discs could claim the same peer folder.** Each disc of a multi-disc release selected its source independently with no cross-disc dedup, so the same physical files were enqueued twice and staged as both `Disk 1 - x.flac` and `Disk 2 - x.flac`. Both enqueue paths now track claimed `(username, file_dir)` pairs and fall through to a disc's next-best candidate.
+5. **Surplus audio reached beets at all.** A new pre-beets staging guard (`staging_guard.py`) removes provably-redundant surplus from a staged folder: a file whose name normalises onto a tracked track (the ticks rename) or whose bytes are identical to one. Anything else is logged and left in place, so the album behaves exactly as it did before. Surplus is **quarantined**, not deleted (`[Import] dupe_quarantine_dir`, default `/data/dupes`; set it empty for log-only mode).
+
+**New tool:** `python -m soularr.orphans` sweeps what is already on disk — orphans beside tracked files in the download dir, and albums already parked in `needs_review_dir` carrying the surplus that got them parked. `--needs-review-only` restricts it to the manual backlog so those albums can be cleaned and re-driven through `soularr.review`. Scanning is the default; `--clean` is required to move anything, and it quarantines rather than deletes.
+
+- **Docker:** rebuild the soularr image to pick these up.
+
+---
+
+### Fix: Staging moved below the download dir (2026-07-20)
+
+**Problem:** Root cause of 65 "Completeness check failed: 1 of N expected file(s) missing from staging folder" errors. slskd downloads into `download_dir/<remote folder basename>`, and Soularr staged albums into `download_dir/"Artist - Title (Year)"` — exactly the convention Soulseek peers use for their own folders. So a second album could legitimately match a peer folder whose basename equalled a *first* album's staging folder, and its import then moved files straight out of that staging folder. The first album failed completeness for precisely the stolen track, with no exception raised: the move genuinely succeeded, the file was simply gone from where the first album expected it.
+
+Confirmed on disk: one folder was simultaneously a real peer folder of 20 cleanly-named tracks *and* name-identical to that album's staging folder.
+
+**Changed:** Staging now sits at `<download_dir>/.staging/<album id>/<album>`. A source folder is always exactly one level under `download_dir`, so a deeper staging path cannot collide with one — structural, not another guard. Staying under `download_dir` keeps every move an intra-filesystem rename. The album-id level also stops two albums with the same sanitized name sharing one staging folder and mixing their tracks; it is a *parent* directory, so the basename beets logs, `soularr.review` resolves, and the parked folder inherits is unchanged.
+
+Recovery honours a journaled legacy staging path, so an import interrupted across this upgrade resumes from the old location instead of staging into an empty folder, concluding a prior beets run had consumed the album, and dropping it from the wanted list.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Fix: Paths that handed beets an incomplete album (2026-07-20)
+
+**Problem:** beets weights `missing_tracks` at 99.0, the same as `unmatched_tracks`, so an album arriving **short** parks just as readily as one arriving with surplus. Three further ways that happened, none of which logged anything:
+
+1. **`_relocate_album_folder` rmtree'd an existing destination folder.** Two releases can sanitize to one folder name (titles differing only in stripped characters, duplicate Seekr release rows), as can the same album parked twice. For the review queue that is silent data loss: parking is followed by `delete_from_wanted`, so a wiped folder leaves the album in neither the library, the wanted list, nor review — and if the survivor is the shorter release it reads as "missing tracks".
+2. **Two tracked files landing on the same staging path silently overwrote each other.** The completeness check cannot see it (both `import_path`s point at the one survivor), so the album reached beets a track short with no error.
+3. **Files consumed by a prior interrupted beets run are exempt from the completeness check**, so an album legitimately reaches beets short and parks. That is intended, but the operator was left hunting for tracks already in the library.
+
+**Changed:** Incoming albums now park alongside as `<name> (2)` and both are flagged for manual reconciliation; a staging-path collision fails the album for re-search instead of dropping a track; and parking a partial album says so explicitly. `soularr.review` surfaces `(N)` siblings, which resolving strictly by logged basename would have stranded in the queue forever. Albums also leave the internal staging area even with `processed_dir` unset, landing in `download_dir/<name>` as config.ini documents.
+
+- **Docker:** rebuild the soularr image to pick these up.
+
+---
+
+### Performance: Beets import tail no longer throttles downloads (2026-07-22)
+
+**Problem:** An album that finished downloading stayed in `grab_list` marked `import_state="importing"` until its beets import completed — and the admit ceiling counted it. Every `beet import` is serialised process-wide, so a burst of completions queued behind that lock shrank the live download window by exactly the number of albums waiting to be tagged. Measured against a real run: median 16s per import, p90 102s, max 189s, against bursts of 9 completions in five minutes.
+
+**Changed:** Two independent improvements.
+
+**Admission decoupled from the import tail.** The ceiling meters what is admitted to slskd at once; an importing album has finished every one of its transfers and loads slskd not at all, so it no longer consumes a slot. That removed the only thing applying backpressure when the import tail stops draining, so the backlog is now bounded instead: admission pauses once a full window's worth of imports are in flight, logged on transition. The valve counts only imports *this run* launched, so albums left journaled "importing" by a failed startup recovery — owned by no thread, cleared only on restart — cannot stop admission for good.
+
+**Beets invocations batched.** `beet import` accepts many paths, so threads waiting on the import lock are coalesced: whichever thread acquires it takes every album queued behind it (up to 8) and imports them in one process, paying the interpreter and plugin startup once for the group. Batching engages only under load — an album arriving at an empty queue is a batch of one and is not delayed waiting for company. Each album is still classified on its own staging folder and still raises its own errors. `beet` exits non-zero if *any* album in a run errored, so a failed batch is retried album-by-album rather than failing albums that were fine. A batched run's timeout is capped (`BEET_BATCH_TIMEOUT_MAX`), because a hung `beet` holds the lock for the whole timeout and linear scaling would give a full batch two hours of it.
+
+`status.json` now reports `importing` separately, and `admitted` matches what the ceiling meters — surfaced in Seekr's downloader panel, which would otherwise have shown albums vanishing while they were being tagged.
+
+**Operator note:** batching is covered against a faked `beet` only. That `beet import a b c` behaves per-album identically to three invocations under `quiet_fallback: skip` is not verified against the real binary, and wants one run in test-environment before production. The needs-review log is unaffected: it is parsed per line, one line per unimported album, and batching only produces fewer per-invocation session banners, which the parser already ignores.
+
+- **Docker:** rebuild the soularr image to pick this up.
+
+---
+
+### Fix: Short albums no longer reach beets as "missing tracks" (2026-07-23)
+
+**Problem:** Albums kept arriving at beets short of the release and parking in needs-review. That is the wrong queue: a short download needs no human metadata judgement, unlike a genuine tracklist disagreement. Three causes, none of which logged anything:
+
+1. **The enqueue silently truncated albums.** After `transfers.enqueue`, `slskd_do_enqueue` polled until *any* requested file appeared in slskd's download list, then tracked only the files present in that one snapshot. slskd registers a batch gradually and is slowest exactly when several albums are admitted at once, so a 12-file grab could be tracked as 3 files. Nothing downstream could tell: the truncated set became "the album", every tracked file arrived, the completeness check passed, and it reached beets nine tracks short — while the untracked remainder kept downloading into the same folder as surplus for the staging guard to sweep. Both callers accepted it on `len(downloads) > 0`.
+2. **Resource forks inflated a folder's track count.** `album_track_num` counted `._01 Song.flac` and `@eaDir` entries, which carry the audio extension of the file they shadow, but `download_filter` always strips them. A folder holding N-1 real tracks plus a fork therefore cleared `check_for_match`'s `count == len(tracks)` gate for an N-track release and enqueued N-1.
+3. **Nothing verified the tracked set covered the release.** The completeness check only proves every file *we tracked* arrived, so an album tracked short in the first place passed it cleanly.
+
+**Changed:**
+
+1. The poll now waits for the **whole** requested set. A grab whose registration stalls is abandoned and its transfers cancelled, so the caller falls through to the next candidate. The stall budget (`ENQUEUE_STALL_POLLS`, 15 polls ≈ 30s) is counted in polls rather than wall time and is reset only by a new high-water mark of registered files — so it bounds a *stalled* registration, not a large or slow one, and cannot be reset forever by a set that merely flaps as concurrent grabs cancel rows from the same folder.
+2. Resource forks are excluded from the count gate, so it counts what will actually be downloaded.
+3. A new coverage check in `move_files_to_import_folder` compares the tracked **audio** files against the release's `track_count`. A short album is rolled back and failed for re-search instead of staged, and its supplying peer is blocked for that album. Only audio counts, because with `use_extension_whitelist` on the album also tracks the `.cue`/`.log`/artwork `download_filter` admitted. Files a prior interrupted beets import consumed stay tracked, so recovery is unaffected.
+
+**Peer blocking is attribution-aware.** When a single peer supplied the album the block is recorded at the full threshold, because the condition is deterministic — that folder will be short every time, so letting the counter creep up would just re-download it. With several peers (the multi-disc path) we know only that the *album* is short, not which disc fell short, so each is charged one ordinary failure instead. Charging them all the full threshold would also have deleted the album outright: `count_blocked_peers` counts distinct peers *at* the threshold and the rolled-back album is in `failed_grab`, so a release sourced from `max_download_failures` peers would have crossed `purge_exhausted_download_albums`' give-up line on its first coverage failure.
+
+**A coverage-failed album's files are deleted.** `_rollback` puts staged files back where slskd left them, which is right for every other failure exit — those albums are retrying the *same* grab. A coverage failure is the one case where it is not: the album goes back for re-search from a *different* peer, so nothing ever claims those files again. Left in place they grow the download dir without bound and, because a remote folder maps to `download_dir/<its basename>` which the replacement peer's folder can share, sit on exactly the filenames the retry wants — so slskd write-conflict renames the real downloads and staging adopts the old short copies instead, reproducing the very short album the check prevents.
+
+**What "needs review" now means.** With a short download unable to reach the queue, an album parked there staged complete, and its log line says so: beets disagrees with our tracklist (a different pressing, or no confident release match). That is a metadata call for a human; a short download never was.
+
+- **Docker:** rebuild the soularr image to pick these up.

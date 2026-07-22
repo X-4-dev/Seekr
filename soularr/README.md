@@ -157,6 +157,12 @@ needs_review_dir = /needs_review
 # Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
 # db; seeded from the image on first boot and persisted on /data.
 beets_config_dir = /data/beets
+# Where the pre-import staging guard puts surplus audio it removes from a staged
+# album — moved, not deleted, so a wrong call is always recoverable; the folder is
+# yours to inspect and empty. Set empty to disable removal entirely (surplus is
+# still detected and logged). Docker: add a volume mount to keep it across
+# restarts. See "Import backend (beets)".
+dupe_quarantine_dir = /data/dupes
 
 [Slskd]
 api_key = your_slskd_api_key
@@ -402,6 +408,30 @@ A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treate
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
 
+**What never reaches review.** beets weights both `unmatched_tracks` and
+`missing_tracks` at 99.0 against a 0.18 threshold, so a single surplus file — or a
+single absent track — is enough to park an otherwise-fine album. Neither is a
+metadata question, so two guards keep them out of the queue:
+
+- **Surplus** is swept before beets runs. A staged file is removed only when it is
+  *provably* redundant — its name normalises onto a tracked track (slskd's
+  write-conflict rename) or its bytes are identical to one. Anything else is logged
+  and left in place, so the album behaves exactly as it would have. Removed files are
+  **moved** to `dupe_quarantine_dir` (default `/data/dupes`), never deleted, so a wrong
+  call is recoverable — the folder is yours to inspect and empty. Set it empty for
+  log-only mode: surplus is still detected and reported, but nothing is moved.
+- **Short albums** are rejected at staging. The tracked audio files must account for
+  the release's track count; if they don't, the album is rolled back, the peer that
+  supplied the short folder is blocked for it, and it returns to the wanted list to be
+  re-searched from someone else. Its downloaded files are deleted — the retry is going
+  to a different peer, and leaving them would sit on the filenames the replacement
+  wants, so slskd would rename the real downloads and staging would pick up the old
+  short copies again.
+
+So an album parked for review staged **complete**, and the log line says so. A
+"missing tracks" verdict there means beets disagrees with our tracklist — a different
+pressing, or no confident release match — which is a judgement call for you.
+
 **Manual review workflow.** When Soularr is **idle** (this is a separate `beet`
 process — running it during an active import can hit "database is locked" on the
 shared library), resolve the parked albums with the bundled reviewer:
@@ -419,6 +449,24 @@ and runs an **interactive** `beet import` on each against the container's beets 
 **you** delete `needs_review.log` when the session is done — the tool never deletes
 anything. (You can still run a bare `BEETSDIR=/data/beets beet import <folder>` by hand
 for a one-off.)
+
+**Cleaning up existing litter.** The guards above stop new surplus accumulating, but
+do nothing about what is already on disk — orphans beside tracked files in the
+download dir, and albums already parked in `needs_review_dir` carrying the surplus
+that got them parked. Sweep those with:
+
+```sh
+docker exec -it soularr python -m soularr.orphans            # scan only (default)
+docker exec -it soularr python -m soularr.orphans --clean    # quarantine what it finds
+docker exec -it soularr python -m soularr.orphans --clean --needs-review-only
+```
+
+With no tracked file set to compare against, it judges redundancy strictly within a
+folder: names that normalise to the same thing, or identical bytes. A lone
+ticks-renamed file is **not** redundant — it is the only copy of that track, and the
+import path adopts it anyway. The keeper is the cleanest name, then the oldest copy.
+`--clean` quarantines rather than deletes; `--needs-review-only` restricts it to the
+manual backlog so those albums can be cleaned and re-driven through `import-missing`.
 
 The queue is visible remotely: `GET /api/stats` includes a `review_dir` section
 listing the **live** contents of `needs_review_dir` (folder name, file/audio
@@ -531,6 +579,8 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
+| `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved, never deleted — inspect and empty it yourself. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
+| `beets/needs_review.log` | The needs-review queue index: one line per album beets left unimported (`skip` / `duplicate` / error), written via `beet -l`. Read by `import-missing`. Soularr never prunes it — **you** delete it when a review session is done. |
 
 ---
 
@@ -541,6 +591,8 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 The download blocklist blocks a peer for an album only after `max_peer_download_failures` failed transfers (default 3), and the album-level give-up backstop (`max_download_failures`) only triggers once downloads have failed from that many *distinct blocked peers*. If an album has only one seeder and that peer keeps failing, the distinct-peer threshold is never reached, so the album is re-searched and re-attempted every cycle until the block ages out after `download_block_decay_hours` (default 30 days). This is intentional — wasted work rather than data loss. To stop the retries sooner, lower `download_block_decay_hours`, or set `enable_download_blocklist = false` to fall back to the legacy search-denylist behaviour.
 
 If you set `download_block_decay_hours = 0` (never expire), `download_blocklist.json` grows with every distinct album+peer failure and is never pruned by success. Keep decay enabled unless you have a specific reason not to.
+
+A second cause looks similar but logs differently. If you see `Coverage check failed for … only N of the release's M track(s) were grabbed`, the album downloaded fine but the peer's folder didn't hold the whole release, so it was rolled back and sent for re-search rather than handed to the tagger short (see [Import backend (beets)](#import-backend-beets)). The supplying peer is blocked for that album — at the full threshold when one peer supplied it, since that folder will be short every time; one ordinary failure each when several did, because which disc fell short isn't knowable. An album whose only seeders all have partial copies will cycle until the blocks age out, the same trade as above.
 
 ### The first cycle always fails when starting fresh
 

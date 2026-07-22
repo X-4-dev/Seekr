@@ -12,7 +12,9 @@ pytest                       # run everything
 pytest --cov=soularr --cov-report=term-missing   # with coverage
 ```
 
-Coverage is ~98% of the `soularr` package.
+Coverage is ~91% of the `soularr` package (4,475 statements). `utils.py` is the
+weakest module at ~65% — most of its gap is Docker/TTY detection and logging
+setup that only runs in a real container.
 
 ## How it works
 
@@ -46,3 +48,15 @@ referencing them as `soularr.<name>`. The tests take advantage of that:
 | `test_utils.py` | docker detection, version checks, logging, the slskd proxy, env interpolation |
 | `test_startup.py` | arg parsing, config/settings loading, init, resume, `main` |
 | `test_edge_cases.py` | scattered error-handling branches |
+| `test_windowed.py` | the demand-driven download window: admission ceiling, transferring target, import-backlog valve, pooled enqueue, drain/exit |
+| `test_daemon.py` | daemon mode: signal handling, slskd health-wait, the cyclic loop |
+| `test_refresh.py` | continuous mid-cycle Seekr refresh: the thread-safe `Backlog` and the refresher thread |
+| `test_control.py` | the daemon control file (`control.json`): pause / resume / run-now |
+| `test_status.py` | daemon status reporting: atomic `write_status` and the `status.json` contents |
+| `test_api.py` | the API Flask app: log-path resolution and Seekr endpoints |
+| `test_stats.py` | the optional SQLite statistics capture (`stats.py`) |
+| `test_beets_import.py` | the optional beets backend: invocation, batching, outcome classification, review log |
+| `test_staging_guard.py` | the pre-beets surplus sweep (name-collision and byte-identical detection, quarantine) |
+| `test_review.py` | the on-demand needs-review importer (`python -m soularr.review`) |
+| `test_orphans.py` | the on-demand orphan/duplicate cleanup tool (`python -m soularr.orphans`) |
+| `test_per_artist_enqueue.py` | end-to-end per-artist (hybrid) mode against the real search/match path |
