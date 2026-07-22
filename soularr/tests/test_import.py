@@ -264,6 +264,60 @@ class TestCoverageCheck:
         # Rolled back: nothing left behind for the tagger to park.
         assert not import_folder.exists()
 
+    def test_short_album_discards_its_downloaded_files(self, s, tmp_path):
+        # The retry is deliberately going to a DIFFERENT peer, so these bytes are
+        # never wanted again. Leaving them behind grows the download dir without
+        # bound and — because a remote folder maps to download_dir/<its basename>,
+        # which the replacement peer's folder can share — parks the stale files on
+        # exactly the filenames the retry wants, so slskd renames the real downloads
+        # to "<stem>_<ticks><ext>" and staging adopts the old short copies instead.
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=5)
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is False
+        assert not (tmp_path / "SrcFolder" / "t0.flac").exists()
+        assert not (tmp_path / "SrcFolder" / "t1.flac").exists()
+        # Emptied, so the folder goes too.
+        assert not (tmp_path / "SrcFolder").exists()
+
+    def test_discard_also_removes_slskd_renamed_orphans(self, s, tmp_path):
+        # slskd write-conflict renames of a tracked file are that file, under
+        # another name; leaving them is exactly the poisoning this discard prevents.
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=5)
+        orphan = tmp_path / "SrcFolder" / f"t0_{TICKS}.flac"
+        orphan.write_text("d")
+        s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert not orphan.exists()
+
+    def test_discard_spares_a_co_located_album(self, s, tmp_path):
+        # Two remote folders sharing a basename map to ONE local directory, so the
+        # sweep must be per tracked name — never a glob over the folder.
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=5)
+        neighbour = tmp_path / "SrcFolder" / "someone-elses.flac"
+        neighbour.write_text("d")
+        s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert neighbour.exists()
+        # Folder still occupied, so it survives too.
+        assert (tmp_path / "SrcFolder").is_dir()
+
+    def test_move_failure_keeps_its_files(self, s, tmp_path, monkeypatch):
+        # Only the coverage exit discards. Every other failure is retrying the SAME
+        # grab, so its bytes are still good and must not be thrown away.
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=2)
+        real_move = s.shutil.move
+        calls = {"n": 0}
+
+        def flaky_move(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("disk error")
+            real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", flaky_move)
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is False
+        assert (tmp_path / "SrcFolder" / "t0.flac").exists()
+        assert (tmp_path / "SrcFolder" / "t1.flac").exists()
+
     def test_short_album_blocks_the_supplying_peer_at_threshold(self, s, tmp_path):
         # The condition is deterministic — that folder is short every time — so one
         # occurrence must exclude the peer outright rather than creeping the counter

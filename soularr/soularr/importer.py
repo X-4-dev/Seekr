@@ -138,7 +138,10 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     release's whole track count, so an album that was grabbed short — rather than one
     that lost files on the way here — is failed and re-searched instead of being
     staged and parked for review. This is the last point at which that is still
-    fixable by trying another peer.
+    fixable by trying another peer. Alone among the failure exits it also DELETES the
+    downloaded files (_discard_downloaded_sources): the retry is deliberately going
+    to a different peer, so these bytes are never wanted again and leaving them would
+    poison the folder the replacement downloads into.
 
     `recovering` marks a startup re-drive of an interrupted import (Phase 4.8). With
     the beets backend, a prior run may have gotten as far as `beet import` moving
@@ -280,8 +283,50 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     # read as a short grab -- those are legitimately absent and handled downstream.
     if not soularr._coverage_ok(album_data):
         _rollback()
+        soularr._discard_downloaded_sources(album_data)
         return rm_dirs, False
     return rm_dirs, True
+
+
+def _discard_downloaded_sources(album_data):
+    """
+    Delete the album's downloaded files from the slskd download dir. Called only
+    after a coverage rollback.
+
+    _rollback puts the staged files back where slskd left them, which is right for
+    every other failure exit: those albums are being retried and their bytes are
+    still good. A coverage failure is the one case where they are not -- the album
+    goes back for re-search from a DIFFERENT peer precisely because this folder is
+    not the whole release, so nothing will ever claim these files again (the grab
+    entry naming them is gone). Two things then go wrong if they stay:
+
+      - the download dir grows without bound, one short grab at a time; and
+      - a remote folder maps to download_dir/<its basename>, which the replacement
+        peer's folder can equally well share, so the stale files sit on exactly the
+        filenames the retry wants. slskd never overwrites -- it write-conflict
+        renames -- so the retry's real downloads land as "<stem>_<ticks><ext>" and
+        staging adopts the OLD short peer's copies instead, quietly reproducing the
+        short album this check exists to prevent.
+
+    Scoped exactly as cancel_and_delete's cleanup is: each tracked file by its own
+    basename plus that stem's ticks variants, never a glob, because two remote
+    folders sharing a basename map to one local directory and a co-located album's
+    files must survive. Best-effort; never raises.
+    """
+    folders = set()
+    for file in album_data["files"]:
+        folder = soularr.local_download_path(file)
+        folders.add(folder)
+        soularr.remove_local_file_and_orphans(
+            folder, file["filename"].split("\\")[-1])
+    # Drop folders this emptied; a non-empty one still holds a co-located album (or
+    # files no tracked name covers) and is left alone.
+    for folder in folders:
+        if os.path.isdir(folder):
+            try:
+                os.rmdir(folder)
+            except OSError:
+                pass
 
 
 def _coverage_ok(album_data):

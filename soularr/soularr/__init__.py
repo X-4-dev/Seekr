@@ -366,6 +366,7 @@ from soularr.importer import (  # noqa: E402,F401
     _failed_entry_from_album_data,
     _relocate_album_folder,
     _coverage_ok,
+    _discard_downloaded_sources,
     _import_with_music_tag,
     _import_with_beets,
 )
