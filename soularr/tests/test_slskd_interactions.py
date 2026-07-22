@@ -1,4 +1,5 @@
 """Tests for slskd interaction helpers."""
+import itertools
 import os
 import threading
 
@@ -777,14 +778,121 @@ class TestSlskdDoEnqueue:
         # Only the junk file is cancelled — never the tracked sibling.
         mock_slskd.transfers.cancel_download.assert_called_once_with(username="u", id="junk", remove=True)
 
-    def test_timeout_when_files_never_appear(self, s, mock_slskd, monkeypatch):
+    def test_timeout_when_files_never_appear(self, s, mock_slskd):
+        # Nothing ever registers, so the stall budget runs out and the enqueue is
+        # reported failed.
         mock_slskd.transfers.enqueue.return_value = True
         mock_slskd.transfers.get_downloads.return_value = {"directories": []}
-        # Make time advance past the deadline quickly.
-        times = iter([1000, 1000, 2000, 2000, 3000, 3000])
-        monkeypatch.setattr(s.time, "time", lambda: next(times, 9999))
         result = s.slskd_do_enqueue("u", [{"filename": "dir\\f.flac", "size": 1}], "dir")
         assert result is None
+
+    def _dir(self, *ids):
+        return {"directories": [{
+            "directory": "dir",
+            "files": [{"filename": f"dir\\t{i}.flac", "id": f"id{i}", "size": 100}
+                      for i in ids],
+        }]}
+
+    def _request(self, *ids):
+        return [{"filename": f"dir\\t{i}.flac", "size": 100} for i in ids]
+
+    def test_waits_for_the_whole_requested_set(self, s, mock_slskd):
+        # Regression: the poll used to break on the FIRST requested file to appear
+        # and track only what that snapshot held, silently dropping the rest. The
+        # truncated set then became "the album" — every tracked file arrived, the
+        # completeness check passed, and it reached beets short of the release.
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.side_effect = [
+            self._dir(1),          # slskd has registered one of the three so far
+            self._dir(1, 2),
+            self._dir(1, 2, 3),
+        ]
+        result = s.slskd_do_enqueue("u", self._request(1, 2, 3), "dir")
+        assert [f["id"] for f in result] == ["id1", "id2", "id3"]
+        mock_slskd.transfers.cancel_download.assert_not_called()
+
+    def test_empty_request_is_not_a_successful_enqueue(self, s, mock_slskd):
+        # download_filter can keep none of a candidate folder's files (its uniform
+        # filetype isn't the one being tried). "Whole requested set registered" is
+        # trivially true for an empty set, which would otherwise break out of the
+        # poll before slskd listed anything and dereference a missing directory.
+        mock_slskd.transfers.enqueue.return_value = True
+        assert s.slskd_do_enqueue("u", [], "dir") is None
+        mock_slskd.transfers.enqueue.assert_not_called()
+
+    def test_partial_registration_abandons_and_cancels(self, s, mock_slskd):
+        # Registration stalls with 1 of 3 registered: the grab is abandoned whole
+        # rather than tracked short, and the stalled transfer is cancelled so it
+        # can't keep filling the source folder for an album this peer isn't
+        # supplying any more.
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = self._dir(1)
+        result = s.slskd_do_enqueue("u", self._request(1, 2, 3), "dir")
+        assert result is None
+        mock_slskd.transfers.cancel_download.assert_called_once_with(
+            username="u", id="id1", remove=True)
+
+    def test_abandoned_grab_spares_keep_filenames(self, s, mock_slskd):
+        # Abandoning must not cancel another album's in-flight transfers sharing
+        # the folder — the same exemption the success-path sweep honours.
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.return_value = self._dir(1, 9)
+        result = s.slskd_do_enqueue(
+            "u", self._request(1, 2, 3), "dir", keep_filenames={"dir\\t9.flac"})
+        assert result is None
+        mock_slskd.transfers.cancel_download.assert_called_once_with(
+            username="u", id="id1", remove=True)
+
+    def test_progress_resets_the_stall_budget(self, s, mock_slskd):
+        # A large or slow-but-progressing registration must not be abandoned: the
+        # budget bounds a STALLED enqueue, not a legitimately long one. Each poll
+        # here registers one more file after a run of idle polls that on their own
+        # would exhaust the budget.
+        mock_slskd.transfers.enqueue.return_value = True
+        idle = [self._dir(1)] * s.ENQUEUE_STALL_POLLS
+        mock_slskd.transfers.get_downloads.side_effect = (
+            [self._dir(1)] + idle + [self._dir(1, 2)] + idle + [self._dir(1, 2, 3)]
+        )
+        result = s.slskd_do_enqueue("u", self._request(1, 2, 3), "dir")
+        assert [f["id"] for f in result] == ["id1", "id2", "id3"]
+
+    def test_flapping_registration_still_terminates(self, s, mock_slskd):
+        # Regression: `registered` is recomputed from a live slskd snapshot each
+        # poll and can SHRINK — a concurrent grab of the same peer folder
+        # cancel-and-removes rows from it. Treating "more than the previous poll" as
+        # progress let a set flapping between two sizes reset the stall budget
+        # forever, so the call never returned: it pinned an admit-pool worker and,
+        # through admit_pool.shutdown(wait=True), blocked shutdown permanently. Only
+        # a new HIGH-WATER mark may reset the budget.
+        mock_slskd.transfers.enqueue.return_value = True
+        polls = itertools.count()
+        # The flap can't run forever or a regression would hang the suite instead of
+        # failing it, so it gives up and registers everything after RELIEF polls —
+        # far more than the stall budget allows. A loop that terminates correctly
+        # never gets there; one that resets its budget on the flap does, and returns
+        # a tracked album instead of None.
+        relief = s.ENQUEUE_STALL_POLLS * 10
+
+        def flap(username=None):
+            n = next(polls)
+            if n >= relief:
+                return self._dir(1, 2, 3)
+            return self._dir(1) if n % 2 == 0 else self._dir()
+        mock_slskd.transfers.get_downloads.side_effect = flap
+        assert s.slskd_do_enqueue("u", self._request(1, 2, 3), "dir") is None
+        assert next(polls) < relief
+
+    def test_unreadable_slskd_cancels_what_had_registered(self, s, mock_slskd):
+        # Giving up because slskd went unreadable leaves the files that DID register
+        # every bit as untracked as a stalled registration does, and they keep
+        # downloading into a folder no album owns. Both exits must walk them back.
+        mock_slskd.transfers.enqueue.return_value = True
+        mock_slskd.transfers.get_downloads.side_effect = (
+            [self._dir(1)] + [RuntimeError("slskd down")] * (s.ENQUEUE_STALL_POLLS + 2)
+        )
+        assert s.slskd_do_enqueue("u", self._request(1, 2, 3), "dir") is None
+        mock_slskd.transfers.cancel_download.assert_called_once_with(
+            username="u", id="id1", remove=True)
 
 
 # --------------------------------------------------------------------------- #

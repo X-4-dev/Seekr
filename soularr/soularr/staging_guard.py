@@ -33,7 +33,7 @@ import hashlib
 import logging
 
 import soularr
-from soularr.beets_import import _AUDIO_EXTENSIONS
+from soularr.beets_import import _is_audio
 from soularr.importer import TICKS_PATTERN
 
 logger = logging.getLogger("soularr")
@@ -54,10 +54,6 @@ def _normalise(basename):
     stem = _TICKS_SUFFIX_RE.sub("", stem)
     stem = _COPY_SUFFIX_RE.sub("", stem)
     return stem + ("." + ext if ext else "")
-
-
-def _is_audio(name):
-    return name.rsplit(".", 1)[-1].lower() in _AUDIO_EXTENSIONS if "." in name else False
 
 
 def _digest(path):

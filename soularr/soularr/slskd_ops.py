@@ -16,6 +16,13 @@ import soularr
 
 logger = logging.getLogger("soularr")
 
+# Consecutive slskd_do_enqueue polls that may pass WITHOUT a newly registered file
+# before the grab is abandoned. Counted in polls rather than wall time so the budget
+# tracks observations of slskd, and reset by progress (a new high-water mark of
+# registered files) — this bounds a stalled registration, not a large or slow one.
+# At the 2s poll interval below, ~30s.
+ENQUEUE_STALL_POLLS = 15
+
 
 def local_download_path(file):
     """The local directory slskd downloads `file` into (its remote folder basename)."""
@@ -321,12 +328,28 @@ def check_for_match(tracks, allowed_filetype, file_dirs, username, album_title, 
     return False, {}, ""
 
 
+def _cancel_slskd_file(username, slskd_file, why):
+    """Cancel-and-remove one slskd transfer, best-effort. remove=True so it also
+    leaves slskd's Downloads page: these transfers are never tracked afterwards, so
+    this is the only chance to clean them up."""
+    logger.debug(f"Cancelling {why}: {slskd_file['filename']}")
+    try:
+        soularr.slskd.transfers.cancel_download(
+            username=username, id=slskd_file["id"], remove=True)
+    except Exception:
+        logger.debug(f"Could not cancel {why}: {slskd_file['filename']}", exc_info=True)
+
+
 def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     """
     Takes a list of files to download and returns a list of files that were successfully added to the download queue.
     It also adds to each file the details needed to track that specific file.
     After enqueue, any files SLSKD queued from the same directory that weren't in the requested
     list (e.g. .nfo, .jpg queued because SLSKD operates at directory level) are cancelled.
+
+    Returns None unless the WHOLE requested set was registered by slskd — a
+    partially-registered grab is abandoned (its transfers cancelled) so the caller
+    falls through to the next candidate. See the polling loop for why.
 
     keep_filenames: extra filenames exempt from that cancellation sweep. A
     single-file requeue (monitor.handle_failed_file) shares its directory with the
@@ -336,6 +359,14 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     """
     keep_filenames = keep_filenames or frozenset()
     downloads = []
+    if not files:
+        # Nothing to grab. Reachable when download_filter keeps none of a candidate
+        # folder's files (its uniform filetype isn't the one being tried), and the
+        # "whole requested set registered" test below is trivially true for an empty
+        # set — which would break out of the poll on the first pass, before slskd has
+        # listed anything, and dereference a directory that isn't there.
+        logger.debug(f"No files to enqueue for {username} (dir: {file_dir})")
+        return None
     try:
         enqueue = soularr.slskd.transfers.enqueue(username=username, files=files)
     except Exception:
@@ -348,17 +379,58 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     # single fixed sleep. Under parallel load slskd is slower to surface newly
     # enqueued downloads, and a one-shot sleep would frequently find nothing —
     # making a successful enqueue look like a failure and leaving the album
-    # un-tracked. Poll until our directory shows up with at least one requested
-    # file, or give up after a bounded wait.
-    deadline = time.time() + 30
+    # un-tracked.
+    #
+    # Wait for the WHOLE requested set, not merely the first file to show up.
+    # slskd registers a batch gradually and is slowest exactly when several albums
+    # are admitted at once, so breaking on the first sighting tracked only the files
+    # visible in that one snapshot and silently dropped the rest. Nothing downstream
+    # could tell: the truncated set became "the album", every tracked file arrived,
+    # the completeness check passed, and it reached the tagger several tracks short
+    # to be parked for "missing tracks" — while the untracked remainder kept
+    # downloading into the same folder as surplus for the staging guard to sweep.
+    #
+    # The stall budget is reset by every newly registered file, so this bounds a
+    # STALLED enqueue rather than a merely slow or large one: a grab that is still
+    # making progress is allowed to finish however long it legitimately takes.
+    stalled = 0
     target_dir = None
+    registered = set()
+    # High-water mark of registered files, and the ONLY thing that counts as
+    # progress. `registered` is recomputed from a live slskd snapshot every poll and
+    # can SHRINK: another grab of the same peer folder cancel-and-removes rows from
+    # it (two albums resolving to one folder is common enough that try_multi_enqueue
+    # carries a claimed_sources guard for it), and slskd drops transfers of its own
+    # accord. Resetting the budget on "more than the previous poll" therefore lets a
+    # set that merely flaps between two sizes reset it forever — an unbounded loop
+    # that pins an admit worker and, through admit_pool.shutdown(wait=True), blocks
+    # shutdown for good. Requiring a NEW high-water mark caps the resets at the size
+    # of the requested set, so the wait is provably finite while a genuinely
+    # progressing registration is still never cut short.
+    high_water = 0
+
+    def _abandon():
+        # Cancel everything we are walking away from, including any unrequested
+        # files slskd queued alongside. Left running they would keep filling the
+        # source folder for an album this peer is no longer supplying, with nothing
+        # tracking them — which is just as true when we give up because slskd went
+        # unreadable as when registration stalled, so both exits come through here.
+        for slskd_file in (target_dir or {}).get("files", []):
+            if slskd_file["filename"] not in keep_filenames:
+                _cancel_slskd_file(username, slskd_file, "abandoned transfer")
+
     while True:
         time.sleep(2)
         try:
             download_list = soularr.slskd.transfers.get_downloads(username=username)
         except Exception:
             logger.warning(f"Failed to get download status for {username} after enqueue", exc_info=True)
-            if time.time() > deadline:
+            stalled += 1
+            if stalled > ENQUEUE_STALL_POLLS:
+                # Anything the last readable poll saw registered is now untracked;
+                # walk it back rather than leaving it downloading into a folder no
+                # album owns.
+                _abandon()
                 return None
             continue
         target_dir = None
@@ -366,15 +438,29 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
             if directory["directory"] == file_dir:
                 target_dir = directory
                 break
-        if target_dir is not None and any(
-            f["filename"] in requested_filenames for f in target_dir["files"]
-        ):
+        if target_dir is not None:
+            registered = {f["filename"] for f in target_dir["files"]} & requested_filenames
+        if target_dir is not None and len(registered) == len(requested_filenames):
             break
-        if time.time() > deadline:
-            logger.warning(
-                f"Enqueued files for {username} did not appear in slskd downloads "
-                f"within timeout (dir: {file_dir}) — treating as failed enqueue."
-            )
+        if len(registered) > high_water:
+            high_water = len(registered)
+            stalled = 0
+            continue
+        stalled += 1
+        if stalled > ENQUEUE_STALL_POLLS:
+            if registered:
+                logger.warning(
+                    f"Only {len(registered)} of {len(requested_filenames)} enqueued file(s) "
+                    f"for {username} registered in slskd before registration stalled "
+                    f"(dir: {file_dir}). Abandoning the whole grab rather than tracking a "
+                    f"partial album that would import short."
+                )
+            else:
+                logger.warning(
+                    f"Enqueued files for {username} did not appear in slskd downloads "
+                    f"within timeout (dir: {file_dir}) — treating as failed enqueue."
+                )
+            _abandon()
             return None
     for slskd_file in target_dir["files"]:
         if slskd_file["filename"] in requested_filenames:
@@ -392,15 +478,7 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
             continue
         else:
             # SLSKD queued this file but we didn't request it — cancel it.
-            # remove=True so it's also dropped from slskd's Downloads page: we
-            # never track these files (no id is stored), so this is the only
-            # opportunity to clean them up; otherwise they'd linger as orphaned
-            # "Cancelled" rows forever.
-            logger.debug(f"Cancelling unrequested file: {slskd_file['filename']}")
-            try:
-                soularr.slskd.transfers.cancel_download(username=username, id=slskd_file["id"], remove=True)
-            except Exception:
-                logger.debug(f"Could not cancel unrequested file: {slskd_file['filename']}", exc_info=True)
+            _cancel_slskd_file(username, slskd_file, "unrequested file")
     return downloads
 
 

@@ -125,6 +125,15 @@ def album_track_num(directory):
     index = -1
     filetype = ""
     for file in files:
+        # Resource forks carry the audio extension of the file they shadow
+        # ("._01 Song.flac"), so counting them OVERSTATES the folder by exactly the
+        # number present. download_filter always strips them, so an N-track release
+        # would clear check_for_match's `count == len(tracks)` gate against a folder
+        # holding only N-1 real tracks and then enqueue N-1 -- an album short from
+        # the moment it was grabbed, and parked for "missing tracks" at the tagger.
+        # Count what will actually be downloaded.
+        if soularr.is_resource_fork(file["filename"]):
+            continue
         current_filetype = file["filename"].split(".")[-1].lower()
         if current_filetype in allowed_filetypes_no_attributes:
             new_index = allowed_filetypes_no_attributes.index(current_filetype)

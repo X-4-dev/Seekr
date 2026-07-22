@@ -160,6 +160,28 @@ class TestAlbumTrackNum:
         result = s.album_track_num(directory)
         assert result == {"count": 2, "filetype": "flac"}
 
+    def test_resource_forks_not_counted(self, s):
+        # Regression: forks carry the audio extension of the file they shadow, so
+        # counting them let a 3-track release clear check_for_match's
+        # `count == len(tracks)` gate against a folder holding only 2 real tracks --
+        # download_filter then stripped them and the album was grabbed short, to be
+        # parked for "missing tracks" at the tagger.
+        s.allowed_filetypes = ["flac"]
+        directory = {"files": [
+            {"filename": "a.flac"},
+            {"filename": "b.flac"},
+            {"filename": "._a.flac"},
+            {"filename": "@eaDir"},
+        ]}
+        result = s.album_track_num(directory)
+        assert result == {"count": 2, "filetype": "flac"}
+
+    def test_fork_only_folder_does_not_set_filetype(self, s):
+        # A folder of nothing but forks must look empty, not like a one-track album.
+        s.allowed_filetypes = ["flac"]
+        directory = {"files": [{"filename": "._ghost.flac"}]}
+        assert s.album_track_num(directory) == {"count": 0, "filetype": ""}
+
 
 # --------------------------------------------------------------------------- #
 # verify_filetype

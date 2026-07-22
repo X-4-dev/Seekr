@@ -251,7 +251,7 @@ def count_blocked_peers(blocklist, album_id, threshold=1):
     )
 
 
-def block_album_user(blocklist, album_id, username, threshold=1):
+def block_album_user(blocklist, album_id, username, threshold=1, failures=1):
     """
     Records a failed transfer of album_id from username, incrementing that
     album+peer pair's failure counter and (re)starting the decay window. The peer
@@ -259,15 +259,23 @@ def block_album_user(blocklist, album_id, username, threshold=1):
     (see is_album_user_blocked) — one failed transfer is no longer enough, so a
     transient blip doesn't lock out an otherwise-good peer. `threshold` is used only
     for the log message. Mutates blocklist.
+
+    `failures` is how many failures this one event counts for, and exists for
+    conditions that are DETERMINISTIC rather than transient — a peer whose folder
+    is short of the release tracklist will be short again on every retry, so
+    callers pass the threshold to exclude it from the album immediately instead of
+    re-downloading the same short folder until the counter creeps up.
     """
     key = _download_block_key(album_id, username)
     now = datetime.now().strftime(DOWNLOAD_BLOCK_TS_FORMAT)
+    # Tolerate an unset/garbage caller value (e.g. an unconfigured threshold passed
+    # straight through) rather than letting it corrupt the counter.
+    failures = failures if isinstance(failures, int) and failures > 1 else 1
     if key in blocklist:
-        failures = blocklist[key].get("failures", 1) + 1
+        failures = blocklist[key].get("failures", 1) + failures
         blocklist[key]["failures"] = failures
         blocklist[key]["blocked_at"] = now
     else:
-        failures = 1
         blocklist[key] = {
             "album_id": album_id, "username": username,
             "failures": failures, "blocked_at": now,
