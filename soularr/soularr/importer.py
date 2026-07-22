@@ -290,10 +290,22 @@ def _coverage_ok(album_data):
 
     A short album is a per-PEER problem -- that peer's folder simply doesn't hold the
     whole release -- so the supplying peers are blocked for this album before the
-    caller rolls back, and the album stays wanted for other peers. The block is
-    recorded at the full threshold because the condition is deterministic: the same
-    folder will be short every time, so letting the counter creep up would just
-    re-download it.
+    caller rolls back, and the album stays wanted for other peers. When ONE peer
+    supplied the album the block is recorded at the full threshold, because the
+    condition is deterministic: that folder will be short every time, so letting the
+    counter creep up would just re-download it.
+
+    That determinism is a claim about a SPECIFIC folder, so it can't be made when
+    several peers supplied the album (the multi-disc path): we know the album is
+    short, not which disc fell short, and the peers whose disc was complete have done
+    nothing wrong. Charging all of them the full threshold would also delete the
+    album outright — count_blocked_peers counts distinct peers AT the threshold, and
+    the rolled-back album is in failed_grab, so a release sourced from
+    max_download_failures peers (5 by default) crosses purge_exhausted_download_albums'
+    give-up line on its FIRST coverage failure and is dropped from the wanted list
+    instead of re-searched. Where attribution is ambiguous each peer is therefore
+    charged one ordinary failure, exactly as any other per-peer download failure is,
+    and a genuinely short peer still accumulates its way to a block.
 
     Only AUDIO files count towards coverage. With use_extension_whitelist on,
     download_filter admits (and the album therefore tracks) whatever the operator
@@ -321,11 +333,14 @@ def _coverage_ok(album_data):
         f"for re-search."
     )
     if peers and soularr.enable_download_blocklist:
+        # Full threshold only when the short folder is unambiguously identified —
+        # i.e. one supplying peer. See the docstring for why several peers are
+        # charged one failure each instead.
+        charge = soularr.max_peer_download_failures if len(peers) == 1 else 1
         for username in peers:
             soularr.block_album_user(
                 soularr.download_blocklist, album_data.get("album_id"), username,
-                soularr.max_peer_download_failures,
-                failures=soularr.max_peer_download_failures,
+                soularr.max_peer_download_failures, failures=charge,
             )
         soularr.save_download_blocklist(
             soularr.download_blocklist_path, soularr.download_blocklist)
@@ -566,9 +581,15 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
             # every track we wanted, and beets disagrees with our tracklist (a
             # different pressing, or no confident release match at all). That is a
             # metadata call for a human; a short download never was.
+            # Count AUDIO files, not tracked files: with use_extension_whitelist on
+            # the album also tracks the .cue/.log/artwork download_filter admitted,
+            # and calling those "track(s)" both overstates what was staged and — when
+            # track_count is absent — reports an inflated release size, in the one
+            # message whose whole job is to tell the operator what is actually there.
+            staged = sum(1 for f in album_data["files"] if _is_audio(f.get("filename", "")))
             logger.info(
-                f"Parked album staged COMPLETE: all {len(album_data['files'])} track(s) "
-                f"of the {album_data.get('track_count') or len(album_data['files'])}-track "
+                f"Parked album staged COMPLETE: all {staged} track(s) "
+                f"of the {album_data.get('track_count') or staged}-track "
                 f"release are present. If beets reports missing tracks it disagrees with "
                 f"our tracklist (different pressing / no confident release match) — "
                 f"review the metadata rather than re-downloading."

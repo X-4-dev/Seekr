@@ -1295,10 +1295,13 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     finally:
         # Phase 4.4: stop the admit pool and account for any in-flight admits before
         # joining imports. On graceful shutdown cancel admit tasks that haven't started
-        # (bounding the wait to the running ones, each capped by slskd_do_enqueue's own
-        # ~30s deadline); on a normal drain let every admit finish so no enqueued
-        # transfer is lost. Then record their outcomes (block) so grab_list.json
-        # reflects every admitted album.
+        # (bounding the wait to the running ones). slskd_do_enqueue no longer has a
+        # flat wall-clock deadline: it waits out ENQUEUE_STALL_POLLS idle polls and
+        # every newly registered file buys a fresh budget, so a running admit is
+        # bounded but can legitimately take minutes on a large grab before this
+        # returns. On a normal drain let every admit finish so no enqueued transfer
+        # is lost. Then record their outcomes (block) so grab_list.json reflects
+        # every admitted album.
         if admit_pool is not None:
             admit_pool.shutdown(wait=True, cancel_futures=event.is_set())
             _drain_admit_futures(block=True)

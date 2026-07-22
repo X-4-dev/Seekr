@@ -18,8 +18,9 @@ logger = logging.getLogger("soularr")
 
 # Consecutive slskd_do_enqueue polls that may pass WITHOUT a newly registered file
 # before the grab is abandoned. Counted in polls rather than wall time so the budget
-# tracks observations of slskd, and reset by any progress — this bounds a stalled
-# registration, not a large or slow one. At the 2s poll interval below, ~30s.
+# tracks observations of slskd, and reset by progress (a new high-water mark of
+# registered files) — this bounds a stalled registration, not a large or slow one.
+# At the 2s poll interval below, ~30s.
 ENQUEUE_STALL_POLLS = 15
 
 
@@ -395,6 +396,29 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
     stalled = 0
     target_dir = None
     registered = set()
+    # High-water mark of registered files, and the ONLY thing that counts as
+    # progress. `registered` is recomputed from a live slskd snapshot every poll and
+    # can SHRINK: another grab of the same peer folder cancel-and-removes rows from
+    # it (two albums resolving to one folder is common enough that try_multi_enqueue
+    # carries a claimed_sources guard for it), and slskd drops transfers of its own
+    # accord. Resetting the budget on "more than the previous poll" therefore lets a
+    # set that merely flaps between two sizes reset it forever — an unbounded loop
+    # that pins an admit worker and, through admit_pool.shutdown(wait=True), blocks
+    # shutdown for good. Requiring a NEW high-water mark caps the resets at the size
+    # of the requested set, so the wait is provably finite while a genuinely
+    # progressing registration is still never cut short.
+    high_water = 0
+
+    def _abandon():
+        # Cancel everything we are walking away from, including any unrequested
+        # files slskd queued alongside. Left running they would keep filling the
+        # source folder for an album this peer is no longer supplying, with nothing
+        # tracking them — which is just as true when we give up because slskd went
+        # unreadable as when registration stalled, so both exits come through here.
+        for slskd_file in (target_dir or {}).get("files", []):
+            if slskd_file["filename"] not in keep_filenames:
+                _cancel_slskd_file(username, slskd_file, "abandoned transfer")
+
     while True:
         time.sleep(2)
         try:
@@ -403,6 +427,10 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
             logger.warning(f"Failed to get download status for {username} after enqueue", exc_info=True)
             stalled += 1
             if stalled > ENQUEUE_STALL_POLLS:
+                # Anything the last readable poll saw registered is now untracked;
+                # walk it back rather than leaving it downloading into a folder no
+                # album owns.
+                _abandon()
                 return None
             continue
         target_dir = None
@@ -410,12 +438,12 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
             if directory["directory"] == file_dir:
                 target_dir = directory
                 break
-        seen = len(registered)
         if target_dir is not None:
             registered = {f["filename"] for f in target_dir["files"]} & requested_filenames
         if target_dir is not None and len(registered) == len(requested_filenames):
             break
-        if len(registered) > seen:
+        if len(registered) > high_water:
+            high_water = len(registered)
             stalled = 0
             continue
         stalled += 1
@@ -432,12 +460,7 @@ def slskd_do_enqueue(username, files, file_dir, keep_filenames=None):
                     f"Enqueued files for {username} did not appear in slskd downloads "
                     f"within timeout (dir: {file_dir}) — treating as failed enqueue."
                 )
-            # Cancel everything we are walking away from, including any unrequested
-            # files slskd queued alongside. Left running they would keep filling the
-            # source folder for an album this peer is no longer supplying.
-            for slskd_file in (target_dir or {}).get("files", []):
-                if slskd_file["filename"] not in keep_filenames:
-                    _cancel_slskd_file(username, slskd_file, "abandoned transfer")
+            _abandon()
             return None
     for slskd_file in target_dir["files"]:
         if slskd_file["filename"] in requested_filenames:

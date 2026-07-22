@@ -276,6 +276,28 @@ class TestCoverageCheck:
         s.move_files_to_import_folder(album_data, str(import_folder), [])
         assert s.is_album_user_blocked(s.download_blocklist, 1, "peer", 3) is True
 
+    def test_multi_peer_short_album_does_not_max_out_every_peer(self, s, tmp_path):
+        # Regression: a multi-disc album is sourced from several peers and we only
+        # know the ALBUM is short, not which disc fell short. Charging every peer the
+        # full threshold blamed peers whose disc was complete and — because
+        # count_blocked_peers counts distinct peers AT the threshold, and the
+        # rolled-back album lands in failed_grab — pushed the album past
+        # purge_exhausted_download_albums' give-up line on its FIRST coverage
+        # failure, deleting it from the wanted list instead of re-searching it.
+        s.enable_download_blocklist = True
+        s.max_peer_download_failures = 3
+        s.max_download_failures = 3
+        s.download_blocklist = {}
+        s.download_blocklist_path = str(tmp_path / "blocklist.json")
+        album_data, import_folder = self._staged(s, tmp_path, 3, track_count=9)
+        for file, peer in zip(album_data["files"], ("p1", "p2", "p3")):
+            file["username"] = peer
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is False
+        for peer in ("p1", "p2", "p3"):
+            assert s.is_album_user_blocked(s.download_blocklist, 1, peer, 3) is False
+        assert s.count_blocked_peers(s.download_blocklist, 1, 3) < s.max_download_failures
+
     def test_complete_album_stages(self, s, tmp_path):
         album_data, import_folder = self._staged(s, tmp_path, 5, track_count=5)
         _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
@@ -1024,6 +1046,26 @@ class TestBeetsRecovery:
         assert any("PARTIAL" in r.getMessage() and "1 of 2" in r.getMessage()
                    for r in caplog.records), \
             "parking a partial album gave the operator no warning"
+
+    def test_complete_parked_album_counts_only_audio(self, s, tmp_path, monkeypatch, caplog):
+        # The COMPLETE announcement exists to tell the operator exactly what is in
+        # the parked folder. With use_extension_whitelist on, the album also tracks
+        # the .cue/.log/artwork download_filter admitted, so counting tracked files
+        # would report a 3-track album as 5 tracks -- and, with no track_count on the
+        # entry, invent a 5-track release to match.
+        self._setup(s, tmp_path, monkeypatch)
+        src = tmp_path / "Src"
+        src.mkdir()
+        files = []
+        for name in ("01 a.flac", "02 b.flac", "03 c.flac", "album.cue", "rip.log"):
+            (src / name).write_text("d")
+            files.append({"file_dir": "r\\Src", "filename": "r\\Src\\" + name})
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        with caplog.at_level("INFO", logger="soularr"):
+            s.process_completed_album(_album_data(files), [])
+        complete = [r.getMessage() for r in caplog.records if "staged COMPLETE" in r.getMessage()]
+        assert complete, "a parked album with nothing consumed must be announced COMPLETE"
+        assert "all 3 track(s) of the 3-track release" in complete[0]
 
     def test_recovery_resumes_from_legacy_staging_folder(self, s, tmp_path, monkeypatch):
         # An import interrupted BEFORE staging moved below the download dir left its
