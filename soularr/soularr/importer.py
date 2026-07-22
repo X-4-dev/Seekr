@@ -133,6 +133,12 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
     handed here after every file reached "Completed, Succeeded", so a file missing
     now is an anomaly, not the normal case.
 
+    Coverage is enforced too (_coverage_ok): the tracked set must account for the
+    release's whole track count, so an album that was grabbed short — rather than one
+    that lost files on the way here — is failed and re-searched instead of being
+    staged and parked for review. This is the last point at which that is still
+    fixable by trying another peer.
+
     `recovering` marks a startup re-drive of an interrupted import (Phase 4.8). With
     the beets backend, a prior run may have gotten as far as `beet import` moving
     files out of staging into the library before the album was unjournaled — so on a
@@ -258,7 +264,64 @@ def move_files_to_import_folder(album_data, import_folder_fullpath, failed_grab,
         )
         _rollback()
         return rm_dirs, False
+    # Coverage check: the tracked set must cover the RELEASE, not merely be
+    # internally consistent. The check above only proves every file we tracked
+    # arrived -- if the album was tracked short in the first place (a partially
+    # registered enqueue, a folder whose count was inflated by resource forks) it
+    # passes cleanly and the album stages a few tracks light. The tagger then reports
+    # missing tracks and parks it for review, which is the wrong queue: nothing about
+    # a short download needs a human to look at metadata. Fail it here instead so it
+    # returns to the wanted list and is re-searched against a peer that has the whole
+    # release.
+    #
+    # Deliberately scoped to the TRACKED set, not the files on disk, so files a prior
+    # interrupted beets import already consumed (still tracked, exempt above) don't
+    # read as a short grab -- those are legitimately absent and handled downstream.
+    if not soularr._coverage_ok(album_data):
+        _rollback()
+        return rm_dirs, False
     return rm_dirs, True
+
+
+def _coverage_ok(album_data):
+    """
+    True unless the tracked file set is short of the release's track count.
+
+    A short album is a per-PEER problem -- that peer's folder simply doesn't hold the
+    whole release -- so the supplying peers are blocked for this album before the
+    caller rolls back, and the album stays wanted for other peers. The block is
+    recorded at the full threshold because the condition is deterministic: the same
+    folder will be short every time, so letting the counter creep up would just
+    re-download it.
+
+    A track_count that is absent or non-positive means we have nothing to compare
+    against (grab entries persisted before track_count was recorded, or a release
+    with no track metadata); those pass, exactly as they did before this check.
+    """
+    track_count = album_data.get("track_count")
+    if not isinstance(track_count, int) or track_count <= 0:
+        return True
+    tracked = len(album_data["files"])
+    if tracked >= track_count:
+        return True
+    peers = sorted({f["username"] for f in album_data["files"] if f.get("username")})
+    logger.error(
+        f"Coverage check failed for {album_data['artist']} - {album_data['title']}: "
+        f"only {tracked} of the release's {track_count} track(s) were grabbed"
+        f"{' from ' + ', '.join(peers) if peers else ''}. Staging this would hand the "
+        f"tagger a short album and park it for review, so rolling back and failing it "
+        f"for re-search."
+    )
+    if peers and soularr.enable_download_blocklist:
+        for username in peers:
+            soularr.block_album_user(
+                soularr.download_blocklist, album_data.get("album_id"), username,
+                soularr.max_peer_download_failures,
+                failures=soularr.max_peer_download_failures,
+            )
+        soularr.save_download_blocklist(
+            soularr.download_blocklist_path, soularr.download_blocklist)
+    return False
 
 
 def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
@@ -486,6 +549,21 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
                 f"beets library by an earlier interrupted run, so only the remainder "
                 f"is at {parked}. beets will report missing tracks; reconcile against "
                 f"the library rather than re-downloading."
+            )
+        else:
+            # Staging enforces coverage against the release tracklist (see
+            # _coverage_ok), so a short download can no longer reach this point --
+            # it is failed and re-searched instead of being parked. Say so, because
+            # it changes what a "missing tracks" verdict here MEANS: the album holds
+            # every track we wanted, and beets disagrees with our tracklist (a
+            # different pressing, or no confident release match at all). That is a
+            # metadata call for a human; a short download never was.
+            logger.info(
+                f"Parked album staged COMPLETE: all {len(album_data['files'])} track(s) "
+                f"of the {album_data.get('track_count') or len(album_data['files'])}-track "
+                f"release are present. If beets reports missing tracks it disagrees with "
+                f"our tracklist (different pressing / no confident release match) — "
+                f"review the metadata rather than re-downloading."
             )
         logger.warning(
             f"Needs review (no confident MusicBrainz match): {album_data['artist']} - "

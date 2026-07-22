@@ -228,6 +228,95 @@ class TestMoveFiles:
 
 
 # --------------------------------------------------------------------------- #
+# Coverage check — the tracked set must account for the whole release
+#
+# The completeness check only proves every file we TRACKED arrived. An album that
+# was grabbed short in the first place (a partially registered enqueue, a folder
+# whose count was inflated by resource forks) passes it cleanly and stages a few
+# tracks light, so the tagger reports missing tracks and parks it for review — the
+# wrong queue, since nothing about a short download needs a human to read metadata.
+# --------------------------------------------------------------------------- #
+class TestCoverageCheck:
+    def _staged(self, s, tmp_path, n_files, **extra):
+        """Stage `n_files` tracked files and return (album_data, import_folder)."""
+        s.slskd_download_dir = str(tmp_path)
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        import_folder = tmp_path / "import"
+        import_folder.mkdir()
+        files = []
+        for i in range(n_files):
+            (src_dir / f"t{i}.flac").write_text("d")
+            files.append({
+                "file_dir": "remote\\SrcFolder",
+                "filename": f"remote\\SrcFolder\\t{i}.flac",
+                "username": "peer",
+            })
+        return _album_data(files, **extra), import_folder
+
+    def test_short_album_fails_and_is_not_staged(self, s, tmp_path):
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=5)
+        failed_grab = []
+        _rm_dirs, ok = s.move_files_to_import_folder(
+            album_data, str(import_folder), failed_grab)
+        assert ok is False
+        assert failed_grab == [{"id": 1, "title": "Album", "artistName": "Artist"}]
+        # Rolled back: nothing left behind for the tagger to park.
+        assert not import_folder.exists()
+
+    def test_short_album_blocks_the_supplying_peer_at_threshold(self, s, tmp_path):
+        # The condition is deterministic — that folder is short every time — so one
+        # occurrence must exclude the peer outright rather than creeping the counter
+        # up while the same short folder is re-downloaded.
+        s.enable_download_blocklist = True
+        s.max_peer_download_failures = 3
+        s.download_blocklist = {}
+        s.download_blocklist_path = str(tmp_path / "blocklist.json")
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=5)
+        s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert s.is_album_user_blocked(s.download_blocklist, 1, "peer", 3) is True
+
+    def test_complete_album_stages(self, s, tmp_path):
+        album_data, import_folder = self._staged(s, tmp_path, 5, track_count=5)
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is True
+
+    def test_extra_tracks_stage(self, s, tmp_path):
+        # Bonus tracks / a longer pressing are not a short grab.
+        album_data, import_folder = self._staged(s, tmp_path, 7, track_count=5)
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is True
+
+    @pytest.mark.parametrize("track_count", [None, 0, "12"])
+    def test_unusable_track_count_is_exempt(self, s, tmp_path, track_count):
+        # Grab entries persisted before track_count was recorded, and releases with
+        # no track metadata, must behave exactly as they did before this check.
+        album_data, import_folder = self._staged(s, tmp_path, 2, track_count=track_count)
+        _rm_dirs, ok = s.move_files_to_import_folder(album_data, str(import_folder), [])
+        assert ok is True
+
+    def test_beets_consumed_album_is_not_a_short_grab(self, s, tmp_path):
+        # An interrupted beets run already moved some tracks into the library. They
+        # stay TRACKED (just absent from disk), so the release is still covered and
+        # the album must reach beets to be reconciled — not be re-searched, which
+        # would re-download what is already imported.
+        s.use_beets = True
+        album_data, import_folder = self._staged(s, tmp_path, 5, track_count=5)
+        os.remove(tmp_path / "SrcFolder" / "t0.flac")
+        _rm_dirs, ok = s.move_files_to_import_folder(
+            album_data, str(import_folder), [], recovering=True)
+        assert ok is True
+        assert album_data["files"][0]["beets_consumed"] is True
+
+    def test_coverage_ok_without_usernames_still_fails_the_album(self, s):
+        # No peer to blame (older entries carry no username) — the album is still
+        # short, so it must still fail; only the blocklisting is skipped.
+        album_data = _album_data(
+            [{"filename": "a", "file_dir": "d"}], track_count=4)
+        assert s._coverage_ok(album_data) is False
+
+
+# --------------------------------------------------------------------------- #
 # find_renamed_source — slskd's write-conflict rename
 #
 # When the destination path already exists, slskd (C#) writes
