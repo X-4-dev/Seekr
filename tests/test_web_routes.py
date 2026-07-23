@@ -1088,6 +1088,29 @@ class DownloaderUiTest(_RouteFixture):
         self.assertIn("17", r.text)         # pending count
         self.assertIn("abc1234", r.text)    # version
 
+    def test_importing_row_always_rendered(self):
+        # The beets import tail is a live gauge like its siblings: an empty tail
+        # must render 0, not vanish. Hiding the row on a falsy value made "nothing
+        # importing" indistinguishable from a Soularr build that never sends it.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        for value, shown in ((0, "0"), (4, "4")):
+            live = dict(self._LIVE, importing=value)
+            with self.subTest(importing=value):
+                with patch.object(web.downloader, "status", return_value=live):
+                    r = self.client.get(
+                        "/ui/partials/downloader-status", headers=_HEADERS)
+                self.assertIn(
+                    f">Importing</span><strong>{shown}</strong>", r.text)
+
+    def test_importing_row_shows_dash_when_not_reported(self):
+        # Soularr builds predating the field omit it entirely; the row stays put
+        # and reads '—', matching how admitted/transferring/pending degrade.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        self.assertNotIn("importing", self._LIVE)
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn(">Importing</span><strong>—</strong>", r.text)
+
     def test_stale_heartbeat_renders_as_down(self):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         stale = {"configured": True, "reachable": True, "exists": True,

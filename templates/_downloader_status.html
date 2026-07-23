@@ -34,11 +34,11 @@
       <li class="result"><span class="rname">Admitted</span><strong>{{ dl.admitted if dl.admitted is not none else '—' }}</strong></li>
       <li class="result"><span class="rname">Transferring</span><strong>{{ dl.transferring if dl.transferring is not none else '—' }}</strong></li>
       <li class="result"><span class="rname">Pending</span><strong>{{ dl.pending if dl.pending is not none else '—' }}</strong></li>
-      {# Only shown when Soularr reports it — older builds omit the field entirely,
-         and a permanent '—' would read as "broken" rather than "not sent". #}
-      {% if dl.importing is not none %}
-      <li class="result"><span class="rname">Importing</span><strong>{{ dl.importing }}</strong></li>
-      {% endif %}
+      {# Albums downloaded and waiting on (or in) the beets import. Always shown, on
+         the same terms as its siblings: 0 when the tail is empty, '—' only on older
+         Soularr builds that omit the field entirely. Hiding the row when absent made
+         a live-but-empty tail indistinguishable from a stale downloader build. #}
+      <li class="result"><span class="rname">Importing</span><strong>{{ dl.importing if dl.importing is not none else '—' }}</strong></li>
     </ul>
     {# Build the meta line from only the fields Soularr actually sent (any may
        be absent on an early/edge payload), joining with &middot; so the line
