@@ -1119,7 +1119,10 @@ class TestBeetsRecovery:
             s.process_completed_album(_album_data(files), [])
         complete = [r.getMessage() for r in caplog.records if "staged COMPLETE" in r.getMessage()]
         assert complete, "a parked album with nothing consumed must be announced COMPLETE"
-        assert "all 3 track(s) of the 3-track release" in complete[0]
+        # Only the 3 audio files count -- not the 5 tracked files (incl .cue/.log),
+        # and with no track_count on the entry the release size must not be inflated.
+        assert "3 track(s) we wanted (3 audio file(s) staged)" in complete[0]
+        assert "5" not in complete[0]
 
     def test_recovery_resumes_from_legacy_staging_folder(self, s, tmp_path, monkeypatch):
         # An import interrupted BEFORE staging moved below the download dir left its

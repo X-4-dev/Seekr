@@ -75,6 +75,37 @@ class TestAlbumMatch:
         slskd = [{"filename": "Track One.flac"}]
         assert s.album_match(wanted, slskd, "user", "flac", "Album") is False
 
+    def test_shared_file_cannot_cover_two_tracks(self, s):
+        # A short folder must not pass just because its file count equals the
+        # track count. Here "Song A.flac" matches BOTH wanted titles, while the
+        # second file is unrelated junk that matches neither -- so the release is
+        # genuinely missing "Song A Live", padded to the right count by a wrong
+        # file. Existence-matching (every wanted has SOME file >= threshold) wrongly
+        # accepts it because both wanted titles find "Song A.flac". A real check
+        # requires a DISTINCT file per wanted track, which this folder cannot supply.
+        s.minimum_match_ratio = 0.5
+        wanted = [{"title": "Song A"}, {"title": "Song A Live"}]
+        slskd = [
+            {"filename": "Song A.flac"},                   # matches both wanted
+            {"filename": "Zzzz Unrelated Recording.flac"},  # matches neither
+        ]
+        assert s.album_match(wanted, slskd, "user", "flac", "Album") is False
+
+    def test_distinct_assignment_needs_augmenting(self, s):
+        # A legitimate complete album must still match even when the greedy
+        # first-choice assignment collides and only a re-assignment (augmenting
+        # path) yields a full one-to-one cover. "Alpha" matches only its own file;
+        # "Alpha Two" matches both files. If "Alpha Two" greedily claims
+        # "Alpha.flac" first, a naive matcher would fail "Alpha"; proper maximum
+        # matching reassigns and still covers every track.
+        s.minimum_match_ratio = 0.5
+        wanted = [{"title": "Alpha Two"}, {"title": "Alpha"}]
+        slskd = [
+            {"filename": "Alpha.flac"},
+            {"filename": "Alpha Two.flac"},
+        ]
+        assert s.album_match(wanted, slskd, "user", "flac", "Album") is True
+
     def test_empty_wanted_returns_false(self, s):
         # len(counted) == 0 path -> never a successful match
         assert s.album_match([], [{"filename": "x.flac"}], "u", "flac", "A") is False

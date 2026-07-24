@@ -619,13 +619,14 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
                 f"the library rather than re-downloading."
             )
         else:
-            # Staging enforces coverage against the release tracklist (see
-            # _coverage_ok), so a short download can no longer reach this point --
-            # it is failed and re-searched instead of being parked. Say so, because
-            # it changes what a "missing tracks" verdict here MEANS: the album holds
-            # every track we wanted, and beets disagrees with our tracklist (a
+            # Matching admits a folder only when every wanted track can be paired
+            # with its OWN distinct file (album_match's one-to-one coverage gate),
+            # so a folder short of the release we asked for is rejected at selection
+            # and re-searched rather than grabbed. Say so, because it changes what a
+            # "missing tracks" verdict here MEANS: the album holds a distinct file
+            # for every track we wanted, and beets disagrees with our tracklist (a
             # different pressing, or no confident release match at all). That is a
-            # metadata call for a human; a short download never was.
+            # metadata call for a human; a short download never reaches here.
             # Count AUDIO files, not tracked files: with use_extension_whitelist on
             # the album also tracks the .cue/.log/artwork download_filter admitted,
             # and calling those "track(s)" both overstates what was staged and — when
@@ -633,11 +634,12 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
             # message whose whole job is to tell the operator what is actually there.
             staged = sum(1 for f in album_data["files"] if _is_audio(f.get("filename", "")))
             logger.info(
-                f"Parked album staged COMPLETE: all {staged} track(s) "
-                f"of the {album_data.get('track_count') or staged}-track "
-                f"release are present. If beets reports missing tracks it disagrees with "
-                f"our tracklist (different pressing / no confident release match) — "
-                f"review the metadata rather than re-downloading."
+                f"Parked album staged COMPLETE: a distinct file is present for every "
+                f"one of the {album_data.get('track_count') or staged} track(s) we "
+                f"wanted ({staged} audio file(s) staged). If beets reports missing "
+                f"tracks it disagrees with our tracklist (different pressing / no "
+                f"confident release match) — review the metadata rather than "
+                f"re-downloading."
             )
         logger.warning(
             f"Needs review (no confident MusicBrainz match): {album_data['artist']} - "

@@ -62,14 +62,32 @@ def _match_ratio(wanted_filename, prepended_filename, slskd_filename, full_match
 
 def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, match_out=None):
     """
-    Returns True if every wanted track matches a candidate file at or above
-    minimum_match_ratio. When match_out is a dict, the album's average per-track
-    match ratio is written to match_out["ratio"] on a successful match (used to
-    record match quality for the statistics page); it is left untouched on a miss.
+    Returns True only if every wanted track can be paired with its OWN DISTINCT
+    candidate file at or above minimum_match_ratio — i.e. the folder actually
+    contains a separate file for each track of the release, not merely enough
+    files to hit the count. When match_out is a dict, the album's average
+    per-track match ratio (over the chosen pairing) is written to
+    match_out["ratio"] on a successful match (used to record match quality for the
+    statistics page); it is left untouched on a miss.
+
+    Why the pairing must be one-to-one: scoring each wanted track against its
+    single best file independently lets ONE file satisfy several tracks. A folder
+    holding the right number of files but missing a track — padded by a duplicate
+    or an unrelated file — then passes as "complete", because every wanted title
+    finds some file above the threshold (often the same file twice). It reaches
+    beets a track short and parks in needs-review for "missing tracks", which no
+    downstream guard can catch: the tracked set equals the release's track count by
+    construction. Requiring a distinct file per track rejects that folder here, at
+    the only point another peer can still be tried.
+
+    Implemented as maximum bipartite matching (wanted tracks ↔ files, an edge when
+    the file matches the track at/above the threshold): the album matches iff every
+    wanted track can be assigned a distinct file. Maximum matching, not greedy
+    first-choice, so a legitimate album whose titles cross-match several files is
+    never rejected for a collision a re-assignment could resolve.
     """
     if not wanted_tracks:
         return False
-    total_match = 0.0
     extension = filetype.split(" ")[0].lower()
     # Match case-insensitively: a peer's casing of a title/filename ("THE LETTER"
     # vs "The Letter") carries no signal about whether the file is the wanted
@@ -88,22 +106,60 @@ def album_match(wanted_tracks, slskd_tracks, username, filetype, album_title, ma
         matcher = difflib.SequenceMatcher()
         matcher.set_seq2(filename)
         file_matchers.append((filename, matcher))
+    # Per wanted track: its best ratio over ALL files (the match-quality figure
+    # reported to the stats page, unchanged from before) and the set of files it
+    # matches at/above the threshold (its edges in the bipartite graph). A track
+    # whose best is below the threshold can never be covered, so the album is
+    # short — bail immediately, exactly as the old per-track early-out did.
+    total_match = 0.0
+    edges = []
     for wanted_track in wanted_tracks:
         wanted_filename = (wanted_track["title"] + "." + extension).lower()
         prepended_filename = album_title.lower() + " " + wanted_filename
         best_match = 0.0
-        for slskd_filename, matcher in file_matchers:
+        track_edges = []
+        for file_idx, (slskd_filename, matcher) in enumerate(file_matchers):
             ratio = soularr._match_ratio(wanted_filename, prepended_filename, slskd_filename, matcher)
             if ratio > best_match:
                 best_match = ratio
+            # `>= minimum` mirrors _match_ratio's own accept test, so a candidate
+            # landing exactly on the threshold isn't admitted there only to be
+            # dropped from the graph here.
+            if ratio >= soularr.minimum_match_ratio:
+                track_edges.append(file_idx)
         if best_match < soularr.minimum_match_ratio:
-            # Every wanted track must match, so one miss fails the album —
-            # no point scoring the remaining tracks. Uses the same `< minimum`
-            # boundary as _match_ratio's accept test (`ratio >= minimum`) so a
-            # best candidate landing exactly on the threshold isn't accepted
-            # there only to be rejected here.
             return False
         total_match += best_match
+        edges.append(track_edges)
+    # Distinct-coverage gate: every wanted track must be assignable to its OWN file
+    # via maximum bipartite matching (augmenting paths). file_owner[file_idx] is the
+    # wanted-track index currently holding that file, or -1. Maximum matching, not
+    # greedy, so a legitimate album whose titles cross-match several files is never
+    # rejected for a collision a re-assignment could resolve. Inputs are small (a
+    # release's tracks against one folder's files), so O(V*E) is ample.
+    #
+    # Decoupled from the ratio above on purpose: the gate decides only whether a
+    # one-to-one cover EXISTS; the reported ratio stays the average of each track's
+    # best file, so the stat is unchanged and independent of which equally-valid
+    # assignment the matching happens to settle on.
+    file_owner = [-1] * len(file_matchers)
+
+    def _assign(track_idx, visited):
+        for file_idx in edges[track_idx]:
+            if file_idx in visited:
+                continue
+            visited.add(file_idx)
+            if file_owner[file_idx] == -1 or _assign(file_owner[file_idx], visited):
+                file_owner[file_idx] = track_idx
+                return True
+        return False
+
+    for track_idx in range(len(wanted_tracks)):
+        if not _assign(track_idx, set()):
+            # This track cannot be given a file of its own without stealing one
+            # every alternative assignment also needs: the folder has no distinct
+            # file for it, so the release is genuinely short here.
+            return False
     average_ratio = total_match / len(wanted_tracks)
     logger.info(f"Found match from user: {username} for {len(wanted_tracks)} tracks! Track attributes: {filetype}")
     logger.info(f"Average sequence match ratio: {average_ratio}")
