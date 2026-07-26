@@ -27,7 +27,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
       <tbody>
         {% for a in resyncable %}
         <tr>
@@ -63,7 +63,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
       <tbody>
         {% for a in dead %}
         <tr>
@@ -93,7 +93,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th></th><th>Artist</th></tr></thead>
+      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th></tr></thead>
       <tbody>
         {% for a in phantom %}
         <tr>
@@ -120,7 +120,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th></th><th>Artist</th><th>Releases</th></tr></thead>
+      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Releases</th></tr></thead>
       <tbody>
         {% for a in shells %}
         <tr>
@@ -140,4 +140,36 @@
   </form>
   {% else %}<p class="muted">None.</p>{% endif %}
 </section>
+
+<script>
+  (function () {
+    // Each bucket list has a header "select all" checkbox that toggles every
+    // row checkbox in its own table; the header also reflects the rows'
+    // combined state (all / none / some -> indeterminate) as they change.
+    // Delegated so it survives any htmx re-render of the sections.
+    function rowsIn(table) {
+      return Array.prototype.slice.call(
+        table.querySelectorAll('input[type="checkbox"][name="ids"]'));
+    }
+    function syncHeader(table) {
+      var head = table.querySelector(".js-select-all");
+      if (!head) return;
+      var rows = rowsIn(table);
+      var checked = rows.filter(function (r) { return r.checked; }).length;
+      head.checked = rows.length > 0 && checked === rows.length;
+      head.indeterminate = checked > 0 && checked < rows.length;
+    }
+    document.addEventListener("change", function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      if (t.classList.contains("js-select-all")) {
+        var table = t.closest("table");
+        if (table) rowsIn(table).forEach(function (r) { r.checked = t.checked; });
+      } else if (t.type === "checkbox" && t.name === "ids") {
+        var owner = t.closest("table");
+        if (owner) syncHeader(owner);
+      }
+    });
+  })();
+</script>
 {% endblock %}
