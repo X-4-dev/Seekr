@@ -3925,6 +3925,30 @@ class RoleAccessTest(_RouteFixture):
         # rate-limited proxy, so the box must never ship pre-ticked.
         self.assertNotIn("checked", tag.group(0))
 
+    def test_sweep_running_copy_matches_mode(self):
+        # The running panel must not announce a re-sync for a want-only sweep.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+
+        def fake_run(sources, db, mode, ids):
+            return {"mode": mode, "processed": len(ids), "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
+             patch.object(web, "_run_empty_sweep", fake_run):
+            want = self.client.post(
+                "/ui/empty-artists/want-popular",
+                data={"csrf": "x", "ids": [aid]},
+            )
+            resync = self.client.post(
+                "/ui/empty-artists/want-popular",
+                data={"csrf": "x", "ids": [aid], "resync": "on"},
+            )
+        self.assertIn("Gathering popular releases", want.text)
+        self.assertNotIn("Re-syncing", want.text)
+        self.assertIn("Re-syncing discographies", resync.text)
+
     def test_sweep_status_blocked_for_downloader(self):
         self._login("dl", "dlpass1234")
         r = self.client.get("/ui/empty-artists/sweep-status", follow_redirects=False)

@@ -2716,7 +2716,7 @@ def _artist_sync_ctx(artist: dict) -> dict:
 # --- Empty-artist maintenance sweep -----------------------------------------
 # Reuses _artist_sync_lock (below) so it can never run concurrently with a
 # manual per-artist sync — both would contend for the shared proxy budget.
-_empty_sweep_state: dict = {"summary": None, "error": None}
+_empty_sweep_state: dict = {"summary": None, "error": None, "mode": None}
 
 
 def _run_empty_sweep(sources, db, mode: str, artist_ids: list[int]) -> dict:
@@ -2791,6 +2791,10 @@ def _empty_sweep_ctx(*, running: bool) -> dict:
         "running": running,
         "summary": None if running else state.get("summary"),
         "error": None if running else state.get("error"),
+        # Which sweep is in flight. Unlike summary/error this is NOT blanked
+        # while running — that is precisely when the panel needs it, to pick
+        # between the re-sync and want-only running copy.
+        "sweep_mode": state.get("mode"),
     }
 
 
@@ -2805,7 +2809,7 @@ def _start_empty_sweep(
     sources = request.app.state.sources
     db = request.app.state.db
     if _artist_sync_lock.acquire(blocking=False):
-        _empty_sweep_state = {"summary": None, "error": None}
+        _empty_sweep_state = {"summary": None, "error": None, "mode": mode}
         # Make the per-artist sync panel report the sweep rather than a stale
         # single-artist name while the shared lock is held.
         _artist_sync_state = {
@@ -2817,12 +2821,15 @@ def _start_empty_sweep(
             global _empty_sweep_state
             try:
                 summary = _run_empty_sweep(sources, db, mode, ids)
-                _empty_sweep_state = {"summary": summary, "error": None}
+                _empty_sweep_state = {
+                    "summary": summary, "error": None, "mode": mode,
+                }
             except Exception:
                 log.exception("empty-artist sweep crashed")
                 _empty_sweep_state = {
                     "summary": None,
                     "error": "Sweep failed — check the server logs.",
+                    "mode": mode,
                 }
             finally:
                 _artist_sync_lock.release()
