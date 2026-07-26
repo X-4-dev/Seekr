@@ -584,6 +584,19 @@ class TestVerdictPreflight:
         assert cmd == ["beet", "config", "-d"]
         assert kwargs["env"]["BEETSDIR"] == "/custom/beets"
 
+    def test_beets_import_album_runs_the_preflight(self, s, tmp_path, monkeypatch):
+        # The integration point itself: beets_import_album must call
+        # verdict_preflight (beside _ensure_beets_config), not just have it sitting
+        # unused. The autouse _skip_verdict_preflight fixture disables the preflight
+        # for every OTHER test in this file so it can't pollute their call-count
+        # assertions; this test explicitly re-enables it to prove the wiring exists.
+        self._reset(s, monkeypatch)
+        folder = _make_staging(tmp_path)
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(folder))
+        assert ["beet", "config", "-d"] in [cmd for cmd, _kwargs in fake.calls]
+
 
 class TestVerdictsLogPath:
     def test_sits_beside_the_needs_review_log(self, s, monkeypatch):
