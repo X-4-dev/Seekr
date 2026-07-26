@@ -247,6 +247,65 @@ def summarize_verdicts(verdicts, tags):
     }
 
 
+def run_summary(verdicts_path, log_path):
+    """Print the verdict summary. Returns a process exit code (always 0: an empty
+    or absent verdicts file is a valid answer, not an error).
+
+    Read-only and non-interactive — it never invokes `beet` and never touches the
+    review folder, so unlike run_review it is safe to run while Soularr is busy.
+    """
+    verdicts = load_verdicts(verdicts_path)
+    if not verdicts:
+        print(f"No verdicts recorded yet at {verdicts_path}.")
+        print(
+            "  If beets has been importing, the soularr_verdict plugin is probably "
+            "not enabled — check the WARNING in the Soularr log."
+        )
+        return 0
+
+    tags = {}
+    try:
+        with open(log_path, encoding="utf-8") as fh:
+            tags = {os.path.basename(os.path.normpath(path)): tag
+                    for tag, path in parse_review_log(fh.read())}
+    except OSError:
+        pass
+
+    summary = summarize_verdicts(verdicts, tags)
+    print(f"beets import verdicts — {summary['total']} album(s) recorded, "
+          f"from {verdicts_path}")
+    print(f"  Auto-imported: {summary['applied']} of {summary['total']} "
+          f"({summary['rate'] * 100:.1f}%)")
+
+    parked = summary["total"] - summary["applied"]
+    if not parked:
+        print("  Nothing parked.")
+        return 0
+
+    print(f"\n  Parked ({parked}), by cause:")
+    for name in VERDICT_CLASSES:
+        count = summary["classes"].get(name)
+        if not count:
+            continue
+        print(f"    {name:<15} {count:>4}  ({count / parked * 100:.0f}%)")
+
+    if summary["sources"]:
+        tally = ", ".join(f"{src} {n}" for src, n in summary["sources"].items())
+        print(f"\n  Best-candidate data source: {tally}")
+
+    print("\n  Per album:")
+    for album in summary["albums"]:
+        dist = "-" if album["distance"] is None else f"{album['distance']:.2f}"
+        top = ", ".join(f"{k} {v:.2f}" for k, v in album["penalties"][:2]) or "-"
+        print(f"    [{album['klass']:<13}] {album['folder']}")
+        print(f"        distance {dist}  source {album['data_source'] or '-'}  "
+              f"candidates {album['n_candidates']}  penalties: {top}")
+        if not album["read_album"]:
+            print("        beets read NO album tag from the files "
+                  "(the search query had nothing to go on)")
+    return 0
+
+
 def _folder_stats(folder):
     """(audio_files, total_files, total_bytes) under `folder`; best-effort (OS errors
     on individual files are ignored). Reuses the canonical audio-extension set."""
@@ -400,6 +459,11 @@ def main():
     soularr.setup_file_paths(args)
     cfg = soularr.load_and_validate_config()
     soularr.load_settings(cfg)
+    if getattr(args, "summary", False):
+        return run_summary(
+            verdicts_path=soularr.verdicts_log_path(),
+            log_path=soularr.needs_review_log_path(),
+        )
     return run_review(
         needs_review_dir=soularr.needs_review_dir,
         beets_config_dir=soularr.beets_config_dir or "/data/beets",

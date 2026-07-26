@@ -409,3 +409,74 @@ class TestSummarizeVerdicts:
         assert album["distance"] == 0.31
         assert album["data_source"] == "MusicBrainz"
         assert album["penalties"][0][0] == "missing_tracks"
+
+
+class TestRunSummary:
+    def test_absent_verdicts_file_reports_nothing_and_exits_zero(self, tmp_path, capsys):
+        rc = review.run_summary(
+            verdicts_path=str(tmp_path / "v.jsonl"),
+            log_path=str(tmp_path / "needs_review.log"),
+        )
+        assert rc == 0
+        assert "No verdicts recorded" in capsys.readouterr().out
+
+    def test_prints_the_auto_import_rate(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        _write_verdicts(v, [
+            _verdict(folder="a", action="apply"),
+            _verdict(folder="b", action="apply"),
+            _verdict(folder="c", action="skip"),
+            _verdict(folder="d", action="skip"),
+        ])
+        review.run_summary(str(v), str(tmp_path / "needs_review.log"))
+        out = capsys.readouterr().out
+        assert "2 of 4" in out
+        assert "50.0%" in out
+
+    def test_prints_each_class_present(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        _write_verdicts(v, [
+            _verdict(folder="b", action="skip", n_candidates=0),
+            _verdict(folder="c", action="skip", missing=1),
+        ])
+        review.run_summary(str(v), str(tmp_path / "needs_review.log"))
+        out = capsys.readouterr().out
+        assert "no_candidates" in out
+        assert "track_count" in out
+
+    def test_duplicate_tag_from_the_needs_review_log_is_applied(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        log = tmp_path / "needs_review.log"
+        _write_verdicts(v, [_verdict(folder="A - One (2020)", action="skip")])
+        log.write_text("duplicate-asis /downloads/.staging/1/A - One (2020)\n",
+                       encoding="utf-8")
+        review.run_summary(str(v), str(log))
+        assert "duplicate" in capsys.readouterr().out
+
+    def test_lists_each_parked_album_with_its_class(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        _write_verdicts(v, [_verdict(folder="A - One (2020)", action="skip", missing=1)])
+        review.run_summary(str(v), str(tmp_path / "needs_review.log"))
+        out = capsys.readouterr().out
+        assert "A - One (2020)" in out
+        assert "missing_tracks" in out
+
+    def test_missing_needs_review_log_is_not_fatal(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        _write_verdicts(v, [_verdict(action="skip")])
+        assert review.run_summary(str(v), str(tmp_path / "absent.log")) == 0
+
+
+class TestSummaryFlagRouting:
+    def test_summary_does_not_run_the_interactive_import(self, tmp_path, monkeypatch, capsys):
+        # --summary must never hand an album to beets, even with a full queue.
+        v = tmp_path / "v.jsonl"
+        log = tmp_path / "needs_review.log"
+        _write_verdicts(v, [_verdict(folder="A - One (2020)", action="skip")])
+        log.write_text("skip /downloads/.staging/1/A - One (2020)\n", encoding="utf-8")
+        called = []
+        monkeypatch.setattr(review, "_run_beet_import",
+                            lambda *a, **k: called.append(a))
+        review.run_summary(str(v), str(log))
+        assert called == []
+        assert "A - One (2020)" in capsys.readouterr().out
