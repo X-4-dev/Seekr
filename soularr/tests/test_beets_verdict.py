@@ -162,3 +162,88 @@ class TestBuildRecord:
         assert rec["action"] is None
         assert rec["rec"] is None
         assert rec["n_candidates"] == 0
+
+
+class TestAppendRecord:
+    def test_appends_one_json_line_per_call(self, tmp_path):
+        import json
+        path = str(tmp_path / "verdicts.jsonl")
+        soularr_verdict.append_record(path, {"folder": "A"}, 0)
+        soularr_verdict.append_record(path, {"folder": "B"}, 0)
+        lines = open(path, encoding="utf-8").read().splitlines()
+        assert [json.loads(line)["folder"] for line in lines] == ["A", "B"]
+
+    def test_creates_missing_parent_directory(self, tmp_path):
+        path = str(tmp_path / "nested" / "verdicts.jsonl")
+        soularr_verdict.append_record(path, {"folder": "A"}, 0)
+        assert os.path.isfile(path)
+
+    def test_rotates_past_max_bytes_keeping_one_generation(self, tmp_path):
+        path = str(tmp_path / "verdicts.jsonl")
+        soularr_verdict.append_record(path, {"folder": "first"}, 0)
+        # max_bytes below the existing size forces a rotation on the next append.
+        soularr_verdict.append_record(path, {"folder": "second"}, 1)
+        assert "first" in open(path + ".1", encoding="utf-8").read()
+        assert "second" in open(path, encoding="utf-8").read()
+        assert "first" not in open(path, encoding="utf-8").read()
+
+    def test_rotation_replaces_the_previous_generation(self, tmp_path):
+        path = str(tmp_path / "verdicts.jsonl")
+        soularr_verdict.append_record(path, {"folder": "one"}, 0)
+        soularr_verdict.append_record(path, {"folder": "two"}, 1)
+        soularr_verdict.append_record(path, {"folder": "three"}, 1)
+        assert "two" in open(path + ".1", encoding="utf-8").read()
+        assert not os.path.exists(path + ".2")
+
+    def test_max_bytes_zero_never_rotates(self, tmp_path):
+        path = str(tmp_path / "verdicts.jsonl")
+        for name in ("a", "b", "c"):
+            soularr_verdict.append_record(path, {"folder": name}, 0)
+        assert not os.path.exists(path + ".1")
+        assert len(open(path, encoding="utf-8").read().splitlines()) == 3
+
+
+class TestPlugin:
+    def _plugin(self, tmp_path, **cfg):
+        plugin = soularr_verdict.SoularrVerdictPlugin()
+        plugin.config.set({
+            "path": str(tmp_path / "verdicts.jsonl"),
+            "candidates": 3,
+            "max_bytes": 0,
+            **cfg,
+        })
+        return plugin
+
+    def test_records_an_album_task(self, tmp_path):
+        import json
+        plugin = self._plugin(tmp_path)
+        plugin.record_choice(session=None, task=_task(candidates=[_match()]))
+        line = open(tmp_path / "verdicts.jsonl", encoding="utf-8").read().strip()
+        assert json.loads(line)["folder"] == "Artist - Album (2020)"
+
+    def test_ignores_non_album_tasks(self, tmp_path):
+        plugin = self._plugin(tmp_path)
+        plugin.record_choice(session=None, task=SimpleNamespace(paths=[]))
+        assert not os.path.exists(tmp_path / "verdicts.jsonl")
+
+    def test_swallows_any_failure(self, tmp_path):
+        # A diagnostic must never be the reason an album fails to import.
+        plugin = self._plugin(tmp_path)
+
+        class Exploding:
+            paths = [b"/downloads/A - B (2020)"]
+            items = []
+
+            @property
+            def cur_album(self):
+                raise RuntimeError("boom")
+
+        plugin.record_choice(session=None, task=Exploding())  # must not raise
+
+    def test_registers_on_import_task_choice(self, tmp_path):
+        # Check `_raw_listeners`, not `listeners`: register_listener stores the
+        # raw callable in the former and a log-level-wrapping closure in the
+        # latter, so an identity check against `listeners` would never match.
+        plugin = self._plugin(tmp_path)
+        raw = soularr_verdict.BeetsPlugin._raw_listeners["import_task_choice"]
+        assert plugin.record_choice in raw

@@ -27,8 +27,12 @@ Config keys (all optional, under a top-level `soularr_verdict:` block):
     candidates  how many candidates to record per album (default 3)
     max_bytes   rotate to <path>.1 past this size, 0 disables (default 5000000)
 """
+import json
 import os
 from datetime import datetime
+
+import beets
+from beets.plugins import BeetsPlugin
 
 # Soularr stages albums into <download_dir>/.staging/<album_id>/<folder> (see
 # importer.STAGING_SUBDIR). Hard-coded rather than imported: this module cannot
@@ -131,3 +135,54 @@ def build_record(task, max_candidates=3, now=None):
         "n_candidates": len(candidates),
         "candidates": [_candidate_record(m) for m in candidates[:max_candidates]],
     }
+
+
+def default_path():
+    """<beets config dir>/verdicts.jsonl — beside needs_review.log and the beets
+    library, so telemetry lands on the same persistent /data mount."""
+    return os.path.join(beets.config.config_dir(), "verdicts.jsonl")
+
+
+def append_record(path, record, max_bytes):
+    """Append one JSON line, rotating to <path>.1 first if the file has grown past
+    max_bytes (0 disables). One generation is kept: this is telemetry and must not
+    grow without bound on a long-lived daemon, unlike needs_review.log, which is an
+    operator-owned work queue and is deliberately never pruned."""
+    if max_bytes and os.path.exists(path):
+        try:
+            if os.path.getsize(path) >= max_bytes:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class SoularrVerdictPlugin(BeetsPlugin):
+    def __init__(self):
+        super().__init__()
+        self.config.add({
+            "path": "",
+            "candidates": 3,
+            "max_bytes": 5000000,
+        })
+        self.register_listener("import_task_choice", self.record_choice)
+
+    def record_choice(self, session=None, task=None):
+        """Record one album task's verdict. Never raises: beets calls this from
+        inside the import pipeline, and a diagnostic must never be the reason an
+        album fails to import."""
+        try:
+            if task is None or not _is_album_task(task):
+                return
+            record = build_record(task, self.config["candidates"].get(int))
+            append_record(
+                self.config["path"].as_str() or default_path(),
+                record,
+                self.config["max_bytes"].get(int),
+            )
+        except Exception:
+            self._log.debug("verdict record failed", exc_info=True)
