@@ -130,6 +130,115 @@ def resolve_candidates(entries, needs_review_dir):
     return resolved
 
 
+# --------------------------------------------------------------------------- #
+# Verdict telemetry (--summary)
+#
+# The `soularr_verdict` beets plugin (soularr/beets/pluginpath/soularr_verdict.py)
+# records one JSON line per album beets decides on, INCLUDING the ones it imported
+# — those are the denominator for the auto-import rate. These helpers read that
+# back and partition the parked albums into the classes that want different fixes.
+# --------------------------------------------------------------------------- #
+
+# Classes a parked album falls into. Ordered by what they implicate, which is how
+# the summary prints them:
+#   no_candidates — beets found nothing at all: the search query was built from
+#                   the files' own tags, and Soularr writes none on the beets path
+#   track_count   — beets found the release and rejected it on track count: our
+#                   tracklist source and beets' disagree about the pressing
+#   distance      — beets found the release, counts agreed, per-track distance was
+#                   still too high: again the tags
+#   duplicate     — already in the beets library; not a metadata problem at all
+VERDICT_CLASSES = ("no_candidates", "track_count", "distance", "duplicate")
+
+
+def load_verdicts(path):
+    """Most recent verdict record per album folder, from `path` and its rotated
+    `.1` generation.
+
+    The rotated file is read FIRST so a live record always wins: an import
+    re-driven after a restart records the album again, and the later verdict is
+    the one that describes where it actually ended up. Malformed lines are
+    skipped rather than fatal — a container killed mid-append leaves a truncated
+    final line, and a diagnostic that refuses to parse is worse than a partial one.
+    """
+    verdicts = {}
+    for candidate in (path + ".1", path):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            folder = record.get("folder") if isinstance(record, dict) else None
+            if folder:
+                verdicts[folder] = record
+    return verdicts
+
+
+def classify_verdict(record, tag):
+    """Which failure class a parked album belongs to. `tag` is its needs_review.log
+    tag (or None) — beets resolves duplicates AFTER the import_task_choice event
+    the verdict is recorded on, so that decision is only visible in the log."""
+    if tag and tag.startswith("duplicate"):
+        return "duplicate"
+    candidates = record.get("candidates") or []
+    if not record.get("n_candidates") or not candidates:
+        return "no_candidates"
+    best = candidates[0]
+    if best.get("missing_tracks") or best.get("unmatched_tracks"):
+        return "track_count"
+    return "distance"
+
+
+def summarize_verdicts(verdicts, tags):
+    """Aggregate loaded verdicts into the summary payload.
+
+    `tags` maps folder basename -> needs_review.log tag. Returns the auto-import
+    rate, per-class counts over the albums beets did NOT import, a tally of the
+    data source each parked album's best candidate came from, and a per-album
+    detail list ordered by class then folder.
+    """
+    total = len(verdicts)
+    applied = sum(1 for r in verdicts.values() if r.get("action") == "apply")
+    classes = {name: 0 for name in VERDICT_CLASSES}
+    sources = {}
+    albums = []
+    for folder, record in verdicts.items():
+        if record.get("action") == "apply":
+            continue
+        klass = classify_verdict(record, tags.get(folder))
+        classes[klass] += 1
+        best = (record.get("candidates") or [{}])[0]
+        source = best.get("data_source")
+        if source:
+            sources[source] = sources.get(source, 0) + 1
+        albums.append({
+            "folder": folder,
+            "klass": klass,
+            "distance": best.get("distance"),
+            "data_source": source,
+            "penalties": best.get("penalties") or [],
+            "read_album": record.get("read_album") or "",
+            "n_candidates": record.get("n_candidates", 0),
+        })
+    albums.sort(key=lambda a: (VERDICT_CLASSES.index(a["klass"]), a["folder"]))
+    return {
+        "total": total,
+        "applied": applied,
+        "rate": (applied / total) if total else 0.0,
+        "classes": {k: v for k, v in classes.items() if v},
+        "sources": dict(sorted(sources.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "albums": albums,
+    }
+
+
 def _folder_stats(folder):
     """(audio_files, total_files, total_bytes) under `folder`; best-effort (OS errors
     on individual files are ignored). Reuses the canonical audio-extension set."""

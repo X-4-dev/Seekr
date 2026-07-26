@@ -6,6 +6,7 @@ whose fake simulates beets' effect on a folder (emptying its audio on an "import
 leaving it on a "skip"). The pure log-parsing / path-translation helpers are tested
 directly.
 """
+import json
 import os
 from types import SimpleNamespace
 
@@ -249,3 +250,147 @@ class TestDefaultImporter:
         # And it is cleaned up after the run — no temp files leaked in the container.
         overlay_path = cmd[cmd.index("-c") + 1]
         assert not os.path.exists(overlay_path)
+
+
+def _verdict(folder="A - One (2020)", action="skip", n_candidates=1,
+             missing=0, unmatched=0, distance=0.31, data_source="MusicBrainz",
+             ts="2026-07-26T10:00:00", read_album="One"):
+    candidates = []
+    if n_candidates:
+        candidates = [{
+            "data_source": data_source, "album_id": "id-1",
+            "artist": "A", "album": "One", "distance": distance,
+            "penalties": [["missing_tracks", 0.29]] if missing else [["track_title", 0.2]],
+            "missing_tracks": missing, "unmatched_tracks": unmatched,
+        }]
+    return {
+        "ts": ts, "path": f"/downloads/.staging/1/{folder}", "album_id": "1",
+        "folder": folder, "action": action, "rec": "medium",
+        "read_artist": "A", "read_album": read_album,
+        "n_items": 10, "n_candidates": n_candidates, "candidates": candidates,
+    }
+
+
+def _write_verdicts(path, records):
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+
+
+class TestLoadVerdicts:
+    def test_missing_file_is_an_empty_result(self, tmp_path):
+        assert review.load_verdicts(str(tmp_path / "nope.jsonl")) == {}
+
+    def test_keys_by_folder(self, tmp_path):
+        path = tmp_path / "v.jsonl"
+        _write_verdicts(path, [_verdict(folder="A - One (2020)"),
+                               _verdict(folder="B - Two (2019)")])
+        assert set(review.load_verdicts(str(path))) == {
+            "A - One (2020)", "B - Two (2019)"}
+
+    def test_last_record_wins_for_a_repeated_folder(self, tmp_path):
+        # An interrupted import is re-driven on the next start and re-records.
+        path = tmp_path / "v.jsonl"
+        _write_verdicts(path, [
+            _verdict(action="skip", ts="2026-07-26T10:00:00"),
+            _verdict(action="apply", ts="2026-07-26T11:00:00"),
+        ])
+        assert review.load_verdicts(str(path))["A - One (2020)"]["action"] == "apply"
+
+    def test_reads_the_rotated_generation_first(self, tmp_path):
+        path = tmp_path / "v.jsonl"
+        _write_verdicts(path.with_suffix(".jsonl.1"),
+                        [_verdict(folder="Old - Rotated (2001)")])
+        _write_verdicts(path, [_verdict(folder="A - One (2020)")])
+        loaded = review.load_verdicts(str(path))
+        assert set(loaded) == {"Old - Rotated (2001)", "A - One (2020)"}
+
+    def test_live_file_wins_over_the_rotated_one(self, tmp_path):
+        path = tmp_path / "v.jsonl"
+        _write_verdicts(path.with_suffix(".jsonl.1"), [_verdict(action="skip")])
+        _write_verdicts(path, [_verdict(action="apply")])
+        assert review.load_verdicts(str(path))["A - One (2020)"]["action"] == "apply"
+
+    def test_skips_malformed_lines(self, tmp_path):
+        # A container killed mid-append leaves a truncated final line.
+        path = tmp_path / "v.jsonl"
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(_verdict()) + "\n")
+            fh.write('{"folder": "B - Trunc')
+        assert set(review.load_verdicts(str(path))) == {"A - One (2020)"}
+
+    def test_skips_records_without_a_folder(self, tmp_path):
+        path = tmp_path / "v.jsonl"
+        _write_verdicts(path, [{"action": "skip"}, _verdict()])
+        assert set(review.load_verdicts(str(path))) == {"A - One (2020)"}
+
+
+class TestClassifyVerdict:
+    def test_no_candidates(self):
+        assert review.classify_verdict(_verdict(n_candidates=0), None) == "no_candidates"
+
+    def test_track_count_on_missing_tracks(self):
+        assert review.classify_verdict(_verdict(missing=1), None) == "track_count"
+
+    def test_track_count_on_unmatched_tracks(self):
+        assert review.classify_verdict(_verdict(unmatched=2), None) == "track_count"
+
+    def test_distance_when_the_counts_agree(self):
+        assert review.classify_verdict(_verdict(), None) == "distance"
+
+    def test_duplicate_tag_wins_over_the_verdict(self):
+        # The duplicate decision happens downstream of import_task_choice, so it
+        # is only visible in needs_review.log's tag.
+        assert review.classify_verdict(_verdict(), "duplicate-asis") == "duplicate"
+
+
+class TestSummarizeVerdicts:
+    def test_counts_the_auto_import_rate(self, tmp_path):
+        verdicts = {
+            "a": _verdict(folder="a", action="apply"),
+            "b": _verdict(folder="b", action="apply"),
+            "c": _verdict(folder="c", action="skip"),
+            "d": _verdict(folder="d", action="skip"),
+        }
+        summary = review.summarize_verdicts(verdicts, {})
+        assert summary["total"] == 4
+        assert summary["applied"] == 2
+        assert summary["rate"] == 0.5
+
+    def test_partitions_the_parked_albums(self, tmp_path):
+        verdicts = {
+            "a": _verdict(folder="a", action="apply"),
+            "b": _verdict(folder="b", action="skip", n_candidates=0),
+            "c": _verdict(folder="c", action="skip", missing=1),
+            "d": _verdict(folder="d", action="skip"),
+            "e": _verdict(folder="e", action="skip"),
+        }
+        summary = review.summarize_verdicts(verdicts, {"e": "duplicate-asis"})
+        assert summary["classes"] == {
+            "no_candidates": 1, "track_count": 1, "distance": 1, "duplicate": 1}
+
+    def test_tallies_best_candidate_data_sources(self):
+        verdicts = {
+            "a": _verdict(folder="a", action="skip", data_source="MusicBrainz"),
+            "b": _verdict(folder="b", action="skip", data_source="Deezer"),
+            "c": _verdict(folder="c", action="skip", data_source="Deezer"),
+            "d": _verdict(folder="d", action="skip", n_candidates=0),
+        }
+        assert review.summarize_verdicts(verdicts, {})["sources"] == {
+            "Deezer": 2, "MusicBrainz": 1}
+
+    def test_empty_input_reports_a_zero_rate_without_dividing(self):
+        summary = review.summarize_verdicts({}, {})
+        assert summary["total"] == 0
+        assert summary["rate"] == 0.0
+        assert summary["albums"] == []
+
+    def test_albums_carry_their_class_and_best_candidate(self):
+        verdicts = {"c": _verdict(folder="c", action="skip", missing=1,
+                                  distance=0.31, data_source="MusicBrainz")}
+        album = review.summarize_verdicts(verdicts, {})["albums"][0]
+        assert album["folder"] == "c"
+        assert album["klass"] == "track_count"
+        assert album["distance"] == 0.31
+        assert album["data_source"] == "MusicBrainz"
+        assert album["penalties"][0][0] == "missing_tracks"
