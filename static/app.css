@@ -478,6 +478,20 @@ select { cursor: pointer; }
   text-transform: none;
   color: var(--fg);
 }
+/* Sweep option toggle on the Empty Artists page: an inline checkbox + label
+   sharing the action row with the sweep/delete buttons. Deliberately not
+   .field-check — that class is scoped to .lastfm-form and its rules exist to
+   reach that form's flex-end baseline, which does not apply here. */
+.sweep-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-right: 0.9rem;
+  cursor: pointer;
+  font-size: 0.95rem;
+  color: var(--fg);
+}
+.sweep-option input, .sweep-option select { width: auto; margin: 0; }
 /* Divider between two importer panels sharing a page (e.g. seed-by-name and
    seed-from-library on the Similar page). Themed line, generous breathing room. */
 .section-rule {

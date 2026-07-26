@@ -3839,26 +3839,153 @@ class RoleAccessTest(_RouteFixture):
         # Default-deny allowlist bars the downloader before the route body.
         self.assertIn(r.status_code, (303, 403))
 
+    @staticmethod
+    def _sweep_stub(seen):
+        """Stand-in for _run_empty_sweep recording the two axes it was
+        started with, so route tests can assert on the wiring alone."""
+        def fake_run(sources, db, ids, *, resync, want_scope):
+            seen.append((resync, want_scope, list(ids)))
+            return {"resync": resync, "want_scope": want_scope,
+                    "processed": len(ids), "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+        return fake_run
+
+    def _post_sweep(self, path, seen, **fields):
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
+             patch.object(web, "_run_empty_sweep", self._sweep_stub(seen)):
+            return self.client.post(path, data={"csrf": "x", **fields})
+
     def test_sync_sweep_starts_and_reports_admin(self):
+        # The Re-syncable bucket has no controls: both axes are fixed.
         self._login("admin", "adminpass1")
         aid = self._artist("Ghost")
         seen = []
-
-        def fake_run(sources, db, mode, ids):
-            seen.append((mode, list(ids)))
-            return {"mode": mode, "processed": len(ids), "albums_synced": 0,
-                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
-                    "error_names": []}
-
-        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
-             patch.object(web, "_run_empty_sweep", fake_run):
-            r = self.client.post(
-                "/ui/empty-artists/sync-sweep",
-                data={"csrf": "x", "ids": [aid]},
-            )
+        r = self._post_sweep("/ui/empty-artists/sync-sweep", seen, ids=[aid])
         self.assertEqual(r.status_code, 200)
         # The BackgroundTask runs after the response is sent by TestClient.
-        self.assertEqual(seen, [("resync", [aid])])
+        self.assertEqual(seen, [(True, "popular", [aid])])
+
+    def test_want_defaults_to_popular_without_resync(self):
+        # The shells bucket is a cheap metadata pass by default: no discography
+        # pull and no whole-discography flood unless asked for.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep("/ui/empty-artists/want", seen, ids=[aid])
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(False, "popular", [aid])])
+
+    def test_want_resync_checkbox_opts_into_sync(self):
+        # Ticked, the shells sweep runs the same path as the Re-syncable
+        # bucket: sync_artist first, then the want step.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], resync="on")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(True, "popular", [aid])])
+
+    def test_want_scope_all_reaches_the_runner(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], want_scope="all")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(False, "all", [aid])])
+
+    def test_want_scope_and_resync_are_independent(self):
+        # The two controls are orthogonal — both set at once must both land.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen,
+            ids=[aid], want_scope="all", resync="on")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(True, "all", [aid])])
+
+    def test_unknown_want_scope_falls_back_to_popular(self):
+        # A stale form or hand-rolled POST must not flood the Wanted page;
+        # an unrecognised scope degrades to the cheaper one.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], want_scope="everything")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(False, "popular", [aid])])
+
+    def test_shells_bucket_offers_scope_dropdown_and_unticked_resync(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Shell")
+        # A shell: lists a release, owns none.
+        self.db.upsert_albums(aid, [{
+            "title": "Unowned", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Empty shells", r.text)
+        self.assertIn("Shell", r.text)
+        tag = re.search(r'<input[^>]*name="resync"[^>]*>', r.text)
+        self.assertIsNotNone(tag, "shells bucket has no resync checkbox")
+        self.assertIn('type="checkbox"', tag.group(0))
+        # Opt-in, not opt-out: a resync costs minutes per artist through the
+        # rate-limited proxy, so the box must never ship pre-ticked.
+        self.assertNotIn("checked", tag.group(0))
+        # The scope dropdown offers both scopes, defaulting to the cheaper.
+        select = re.search(
+            r'<select[^>]*name="want_scope"[^>]*>.*?</select>', r.text, re.S)
+        self.assertIsNotNone(select, "shells bucket has no want_scope select")
+        self.assertIn('<option value="popular" selected>', select.group(0))
+        self.assertIn('<option value="all">', select.group(0))
+
+    def test_sweep_running_copy_matches_both_axes(self):
+        # The running panel must describe the sweep actually in flight, not a
+        # hardcoded one — it once announced a re-sync for want-only runs.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        popular = self._post_sweep("/ui/empty-artists/want", seen, ids=[aid])
+        whole = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], want_scope="all")
+        resynced = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], resync="on")
+        both = self._post_sweep(
+            "/ui/empty-artists/want", seen,
+            ids=[aid], resync="on", want_scope="all")
+        self.assertIn("Gathering popular releases", popular.text)
+        self.assertNotIn("Re-syncing", popular.text)
+        self.assertIn("Marking every unowned release wanted", whole.text)
+        self.assertNotIn("popular", whole.text)
+        self.assertIn("Re-syncing discographies and gathering popular releases",
+                      resynced.text)
+        self.assertIn(
+            "Re-syncing discographies and marking every unowned release wanted",
+            both.text)
+
+    def test_finished_summary_drops_popularity_tally_for_all_scope(self):
+        # "N with no popularity data" means nothing when no popularity step
+        # ran, so the whole-discography summary must omit it.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], want_scope="all")
+        # TestClient has run the background sweep by now, so the status route
+        # renders the finished summary rather than the running panel.
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertIn("release", done.text)
+        self.assertNotIn("no popularity data", done.text)
+
+        self._post_sweep("/ui/empty-artists/want", seen, ids=[aid])
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertIn("no popularity data", done.text)
 
     def test_sweep_status_blocked_for_downloader(self):
         self._login("dl", "dlpass1234")
@@ -4533,6 +4660,16 @@ class EmptySweepRunnerTest(unittest.TestCase):
         aid, _ = db.add_artist(source="discogs", source_artist_id=name, name=name)
         return aid
 
+    def _album(self, db, aid, title, master_id):
+        db.upsert_albums(aid, [{
+            "title": title, "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": master_id,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return next(a["id"] for a in db.get_albums_for_artist(aid)
+                    if a["title"] == title)
+
     def test_resync_mode_calls_both_and_tallies(self):
         db = self._db()
         a1 = self._artist(db, "A1")
@@ -4553,7 +4690,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "sync_artist", fake_sync), \
              patch.object(web, "want_popular_for_artist", fake_want):
-            out = web._run_empty_sweep(None, db, "resync", [a1, a2])
+            out = web._run_empty_sweep(
+                None, db, [a1, a2], resync=True, want_scope="popular")
 
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_synced"], 6)
@@ -4572,7 +4710,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
             return {"albums_marked": 0, "top_tracks_found": 0}
 
         with patch.object(web, "want_popular_for_artist", fake_want):
-            out = web._run_empty_sweep(None, db, "want", [a1])
+            out = web._run_empty_sweep(
+                None, db, [a1], resync=False, want_scope="popular")
         self.assertEqual(out["processed"], 1)
         self.assertEqual(out["no_popularity"], 1)
         self.assertEqual(out["albums_wanted"], 0)
@@ -4588,11 +4727,90 @@ class EmptySweepRunnerTest(unittest.TestCase):
             return {"albums_marked": 1, "top_tracks_found": 3}
 
         with patch.object(web, "want_popular_for_artist", fake_want):
-            out = web._run_empty_sweep(None, db, "want", [a1, a2])
+            out = web._run_empty_sweep(
+                None, db, [a1, a2], resync=False, want_scope="popular")
         self.assertEqual(out["errors"], 1)
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_wanted"], 1)
         self.assertIn("A1", out["error_names"])
+
+    def test_all_scope_wants_whole_discography(self):
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        self._album(db, a1, "One", 1)
+        self._album(db, a1, "Two", 2)
+
+        called = []
+
+        def fake_want(sources, d, aid, top_n=None):
+            called.append(aid)
+            return {"albums_marked": 0, "top_tracks_found": 0}
+
+        with patch.object(web, "want_popular_for_artist", fake_want), \
+             patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
+            out = web._run_empty_sweep(
+                None, db, [a1], resync=False, want_scope="all")
+
+        # The whole-discography branch bypasses the popularity matcher.
+        self.assertEqual(called, [])
+        self.assertEqual(out["albums_wanted"], 2)
+        self.assertEqual(out["no_popularity"], 0)
+        self.assertTrue(all(a["wanted"] for a in db.get_albums_for_artist(a1)))
+
+    def test_all_scope_respects_monitor_mode(self):
+        # Unlike the importers, this sweep does not force monitor-all: an
+        # artist narrowed on purpose stays narrowed, and the tally says so.
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        self._album(db, a1, "One", 1)
+        db.set_monitor_mode(a1, "none")
+
+        with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
+            out = web._run_empty_sweep(
+                None, db, [a1], resync=False, want_scope="all")
+
+        self.assertEqual(out["albums_wanted"], 0)
+        self.assertFalse(any(a["wanted"] for a in db.get_albums_for_artist(a1)))
+        self.assertEqual(db.get_artist(a1)["monitor_mode"], "none")
+
+    def test_all_scope_counts_only_newly_wanted(self):
+        # albums_wanted means "newly put on the Wanted page", so an album
+        # already wanted must not be tallied again.
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        already = self._album(db, a1, "One", 1)
+        self._album(db, a1, "Two", 2)
+        db.set_album_wanted(already, True)
+
+        with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
+            out = web._run_empty_sweep(
+                None, db, [a1], resync=False, want_scope="all")
+
+        self.assertEqual(out["albums_wanted"], 1)
+
+    def test_resync_with_all_scope_syncs_before_wanting(self):
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        calls = []
+
+        class _Rep:
+            def __init__(self, n): self.albums_synced = n; self.errors = []
+
+        def fake_sync(sources, d, aid):
+            calls.append("sync")
+            # The sync is what discovers the release, so the want step must
+            # run after it to see anything at all.
+            self._album(db, a1, "Discovered", 1)
+            return _Rep(1)
+
+        with patch.object(web, "sync_artist", fake_sync), \
+             patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
+            out = web._run_empty_sweep(
+                None, db, [a1], resync=True, want_scope="all")
+
+        self.assertEqual(calls, ["sync"])
+        self.assertEqual(out["albums_synced"], 1)
+        self.assertEqual(out["albums_wanted"], 1)
 
 
 if __name__ == "__main__":
