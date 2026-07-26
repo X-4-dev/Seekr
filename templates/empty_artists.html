@@ -5,16 +5,18 @@
 <p class="lead">
   Artists carrying no useful albums, split by the remedy that fits. Re-syncable
   artists can have their discography pulled and their popular releases gathered;
-  phantoms have no source link to sync, so deletion is the only option; shells
-  already list releases but you own none.
+  dead-at-source artists were synced but the source returned nothing (a wrong or
+  empty link), so they can only be deleted; phantoms have no source link to sync,
+  so deletion is the only option; shells already list releases but you own none.
 </p>
 
 {% include "_empty_sweep_status.html" %}
 
 <section class="env-section">
   <header class="env-section__head"><h2>Re-syncable ({{ resyncable|length }})</h2></header>
-  <p class="muted">Zero albums, but linked to a source — a sync sweep pulls the
-    discography and marks the popular releases wanted.</p>
+  <p class="muted">Zero albums and linked to a source, but not yet successfully
+    synced — a sync sweep pulls the discography and marks the popular releases
+    wanted.</p>
   {% if resyncable %}
   {# Native action is the delete (plain POST -> 303 -> clean browser nav, the
      same convention as artist_detail/users delete). The sweep button carries
@@ -47,6 +49,38 @@
             hx-target="#empty-sweep-status" hx-swap="outerHTML">Sync sweep (selected)</button>
     <button type="submit" class="danger"
             onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+  </form>
+  {% else %}<p class="muted">None.</p>{% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head"><h2>Dead at source ({{ dead|length }})</h2></header>
+  <p class="muted">A completed sync returned no releases from the source — usually
+    a wrong or empty artist link (e.g. a name bound to the wrong MusicBrainz
+    entity). Re-syncing won't help; delete them.</p>
+  {% if dead %}
+  <form method="post" action="/ui/empty-artists/delete">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr><th></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <tbody>
+        {% for a in dead %}
+        <tr>
+          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td class="muted">
+            {% if a.discogs_id %}Discogs {% endif %}
+            {% if a.mb_id %}MusicBrainz {% endif %}
+            {% if a.deezer_id %}Deezer{% endif %}
+          </td>
+          <td class="muted">{{ a.synced_at or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <button type="submit" class="danger" onclick="return confirm('Delete the selected artists?')">Delete selected</button>
   </form>
   {% else %}<p class="muted">None.</p>{% endif %}
 </section>

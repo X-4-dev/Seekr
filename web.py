@@ -2763,6 +2763,7 @@ def empty_artists_page(request: Request):
             request,
             nav_active="empty-artists",
             resyncable=buckets["resyncable"],
+            dead=buckets["dead"],
             phantom=buckets["phantom"],
             shells=buckets["shells"],
             **_empty_sweep_ctx(running=_artist_sync_lock.locked()),

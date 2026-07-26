@@ -3879,6 +3879,15 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 303)
         self.assertIn("/ui", r.headers["location"])
 
+    def test_empty_artists_page_shows_dead_bucket(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Barker", sid="mb-barker", mb_id="mb-barker")
+        self.db.update_artist_synced_at(aid)   # completed sync, still 0 albums -> dead
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Dead at source", r.text)
+        self.assertIn("Barker", r.text)
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class UsersGroupAccessTest(_RouteFixture):
