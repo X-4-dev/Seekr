@@ -1740,6 +1740,20 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(ids("shells"), {shell})
         self.assertNotIn(normal, ids("resyncable") | ids("phantom") | ids("shells"))
 
+    def test_remove_artists_batch(self):
+        a = self._artist("A")
+        b = self._artist("B")
+        c = self._artist("C")
+        self.db.remove_artists([a, b])
+        remaining = {r["id"] for r in self.db.get_artists(limit=None, with_genres=False)}
+        self.assertEqual(remaining, {c})
+
+    def test_remove_artists_empty_noop(self):
+        a = self._artist("A")
+        self.db.remove_artists([])   # must not raise, must delete nothing
+        remaining = {r["id"] for r in self.db.get_artists(limit=None, with_genres=False)}
+        self.assertEqual(remaining, {a})
+
 
 if __name__ == "__main__":
     unittest.main()

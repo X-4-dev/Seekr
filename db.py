@@ -823,6 +823,23 @@ class Database:
         self._genre_cache = None
         self._stats_cache = None
 
+    def remove_artists(self, ids: list[int]) -> int:
+        """Delete many artists in one transaction (bulk-delete from the
+        empty-artists maintenance page). Same cascade + cache invalidation as
+        remove_artist, done once for the whole batch. Empty input is a no-op.
+        Returns the count requested."""
+        if not ids:
+            return 0
+        placeholders = ",".join("?" * len(ids))
+        with self._tx() as conn:
+            conn.execute(
+                f"DELETE FROM artists WHERE id IN ({placeholders})",
+                list(ids),
+            )
+        self._genre_cache = None
+        self._stats_cache = None
+        return len(ids)
+
     def update_artist_synced_at(self, artist_id: int) -> None:
         with self._tx() as conn:
             conn.execute(
