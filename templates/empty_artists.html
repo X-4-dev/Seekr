@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Empty artists — seekr{% endblock %}
+{% block content %}
+<h1>Empty artists</h1>
+<p class="lead">
+  Artists carrying no useful albums, split by the remedy that fits. Re-syncable
+  artists can have their discography pulled and their popular releases gathered;
+  phantoms have no source link to sync, so deletion is the only option; shells
+  already list releases but you own none.
+</p>
+
+{% include "_empty_sweep_status.html" %}
+
+<section class="env-section">
+  <header class="env-section__head"><h2>Re-syncable ({{ resyncable|length }})</h2></header>
+  <p class="muted">Zero albums, but linked to a source — a sync sweep pulls the
+    discography and marks the popular releases wanted.</p>
+  {% if resyncable %}
+  <form method="post" hx-post="/ui/empty-artists/sync-sweep"
+        hx-target="#empty-sweep-status" hx-swap="outerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr><th></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <tbody>
+        {% for a in resyncable %}
+        <tr>
+          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td class="muted">
+            {% if a.discogs_id %}Discogs {% endif %}
+            {% if a.mb_id %}MusicBrainz {% endif %}
+            {% if a.deezer_id %}Deezer{% endif %}
+          </td>
+          <td class="muted">{{ a.synced_at or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <button type="submit">Sync sweep (selected)</button>
+    <button type="submit" formaction="/ui/empty-artists/delete"
+            hx-post="/ui/empty-artists/delete" hx-target="body" class="danger">
+      Delete selected
+    </button>
+  </form>
+  {% else %}<p class="muted">None.</p>{% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head"><h2>Phantom ({{ phantom|length }})</h2></header>
+  <p class="muted">Zero albums and no source link — re-syncing can't help.</p>
+  {% if phantom %}
+  <form method="post" action="/ui/empty-artists/delete">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr><th></th><th>Artist</th></tr></thead>
+      <tbody>
+        {% for a in phantom %}
+        <tr>
+          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <button type="submit" class="danger">Delete selected</button>
+  </form>
+  {% else %}<p class="muted">None.</p>{% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head"><h2>Empty shells ({{ shells|length }})</h2></header>
+  <p class="muted">Has releases but you own none — gather the popular ones.</p>
+  {% if shells %}
+  <form method="post" hx-post="/ui/empty-artists/want-popular"
+        hx-target="#empty-sweep-status" hx-swap="outerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr><th></th><th>Artist</th><th>Releases</th></tr></thead>
+      <tbody>
+        {% for a in shells %}
+        <tr>
+          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
+          <td class="muted">{{ a.release_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <button type="submit">Mark popular wanted (selected)</button>
+    <button type="submit" formaction="/ui/empty-artists/delete" class="danger">
+      Delete selected
+    </button>
+  </form>
+  {% else %}<p class="muted">None.</p>{% endif %}
+</section>
+{% endblock %}

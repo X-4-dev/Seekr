@@ -2750,6 +2750,26 @@ def _run_empty_sweep(sources, db, mode: str, artist_ids: list[int]) -> dict:
     return summary
 
 
+@router.get("/ui/empty-artists", include_in_schema=False)
+def empty_artists_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    buckets = db.empty_artists()
+    return templates.TemplateResponse(
+        request,
+        "empty_artists.html",
+        _ctx(
+            request,
+            nav_active="empty-artists",
+            resyncable=buckets["resyncable"],
+            phantom=buckets["phantom"],
+            shells=buckets["shells"],
+            **_empty_sweep_ctx(running=_artist_sync_lock.locked()),
+        ),
+    )
+
+
 @router.post("/ui/empty-artists/delete", include_in_schema=False)
 def empty_artists_delete(
     request: Request,

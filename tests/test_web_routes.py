@@ -3865,6 +3865,20 @@ class RoleAccessTest(_RouteFixture):
         r = self.client.get("/ui/empty-artists/sweep-status", follow_redirects=False)
         self.assertIn(r.status_code, (303, 403))
 
+    def test_empty_artists_page_admin_200(self):
+        self._login("admin", "adminpass1")
+        self._artist("Ghost")  # a phantom (0 albums, no xref)
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Empty artists", r.text)
+        self.assertIn("Ghost", r.text)
+
+    def test_empty_artists_page_downloader_redirects(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/empty-artists", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/ui", r.headers["location"])
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class UsersGroupAccessTest(_RouteFixture):

@@ -56,7 +56,7 @@
            sitting beside an Import menu the old label read as another source. #}
         {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists'] %}
         <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
           <div class="nav-group__menu">
@@ -65,6 +65,7 @@
             <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
             <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
+            <a href="/ui/empty-artists" class="{{ 'active' if nav_active == 'empty-artists' else '' }}">Empty artists</a>
           </div>
         </details>
         {% endif %}
