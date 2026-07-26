@@ -697,10 +697,14 @@ class Database:
             a["owned_count"] = r["owned"] or 0
 
     def empty_artists(self) -> dict:
-        """Artists carrying no useful albums, split into three buckets:
+        """Artists carrying no useful albums, split into four buckets:
 
-        - resyncable: zero albums but at least one source cross-ref id
-          (discogs_id / mb_id / deezer_id) — a re-sync can pull a discography.
+        - resyncable: zero albums, at least one source cross-ref id
+          (discogs_id / mb_id / deezer_id), and never successfully synced
+          (synced_at IS NULL) — a re-sync can still pull a discography.
+        - dead: zero albums, has a cross-ref id, but a sync already completed
+          (synced_at IS NOT NULL) and the source returned nothing — usually a
+          wrong or empty artist link. Re-syncing can't help; delete only.
         - phantom: zero albums and no source id at all — re-sync can't help,
           only deletion.
         - shells: has releases but the collection owns none (owned_count == 0).
@@ -719,7 +723,7 @@ class Database:
             HAVING release_count = 0 OR owned_count = 0
             ORDER BY ar.name COLLATE NOCASE, ar.name
         """
-        out = {"resyncable": [], "phantom": [], "shells": []}
+        out = {"resyncable": [], "dead": [], "phantom": [], "shells": []}
         with self._ro() as conn:
             for r in conn.execute(sql).fetchall():
                 row = dict(r)
@@ -727,7 +731,12 @@ class Database:
                     has_xref = any(
                         row.get(k) for k in ("discogs_id", "mb_id", "deezer_id")
                     )
-                    out["resyncable" if has_xref else "phantom"].append(row)
+                    if not has_xref:
+                        out["phantom"].append(row)
+                    elif row["synced_at"]:
+                        out["dead"].append(row)
+                    else:
+                        out["resyncable"].append(row)
                 else:
                     out["shells"].append(row)
         return out

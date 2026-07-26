@@ -1738,7 +1738,10 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(ids("resyncable"), {resync})
         self.assertEqual(ids("phantom"), {phantom})
         self.assertEqual(ids("shells"), {shell})
-        self.assertNotIn(normal, ids("resyncable") | ids("phantom") | ids("shells"))
+        self.assertNotIn(
+            normal,
+            ids("resyncable") | ids("dead") | ids("phantom") | ids("shells"),
+        )
 
     def test_shell_with_xref_stays_in_shells(self):
         # A shell (has releases, owns none) that ALSO carries a source id must
@@ -1761,6 +1764,21 @@ class EmptyArtistsTest(_DBFixture):
         out = self.db.empty_artists()
         all_ids = {a["id"] for k in out for a in out[k]}
         self.assertNotIn(partial, all_ids)
+
+    def test_resyncable_splits_into_dead_on_synced_at(self):
+        # Zero-album artists with a cross-ref id split on synced_at: one that
+        # has never synced stays resyncable (a sweep may still populate it);
+        # one whose sync completed (synced_at set) but produced nothing is
+        # dead-at-source — a wrong/empty link that re-syncing can't fix.
+        never = self._artist("Never", mb_id="mb-never")   # synced_at NULL
+        swept = self._artist("Swept", mb_id="mb-swept")    # synced_at set
+        self.db.update_artist_synced_at(swept)
+        out = self.db.empty_artists()
+        ids = lambda k: {a["id"] for a in out[k]}
+        self.assertEqual(ids("resyncable"), {never})
+        self.assertEqual(ids("dead"), {swept})
+        self.assertNotIn(swept, ids("resyncable"))
+        self.assertNotIn(never, ids("dead"))
 
     def test_remove_artists_batch(self):
         a = self._artist("A")
