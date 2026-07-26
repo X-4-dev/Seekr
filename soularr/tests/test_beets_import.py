@@ -61,6 +61,15 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None)
     return run
 
 
+@pytest.fixture(autouse=True)
+def _skip_verdict_preflight(monkeypatch):
+    """The preflight is memoized per process, so its one subprocess would land in
+    whichever test ran first. Disable it by default; TestVerdictPreflight
+    re-enables it explicitly."""
+    import soularr
+    monkeypatch.setattr(soularr.beets_import, "_verdict_preflight_done", True)
+
+
 class TestBeetsImportAlbum:
     def test_confident_match_returns_imported(self, s, tmp_path, monkeypatch):
         folder = _make_staging(tmp_path)
@@ -517,3 +526,83 @@ class TestAudioDetection:
         (tmp_path / "notes.txt").write_text("x")
         (tmp_path / "cover.jpg").write_text("x")
         assert s._audio_files_present(str(tmp_path)) is False
+
+
+class TestVerdictPreflight:
+    """`beet config -d` prints a top-level `soularr_verdict:` key if and only if
+    the plugin actually loaded (a plugin's `config.add` defaults show up in the
+    dumped config). That makes it a functional check, not a guess at the plugins
+    list — which is what we want, because a plugin named but not importable would
+    otherwise read as enabled."""
+
+    def _reset(self, s, monkeypatch):
+        # The preflight is memoized to one subprocess per process lifetime.
+        monkeypatch.setattr(s.beets_import, "_verdict_preflight_done", False)
+
+    def test_warns_when_the_plugin_is_not_loaded(self, s, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(
+            s.subprocess, "run",
+            _fake_run(stdout="plugins:\n- musicbrainz\nlibrary: /data/x.db\n"),
+        )
+        with caplog.at_level("WARNING"):
+            s.verdict_preflight("/data/beets")
+        assert "soularr_verdict" in caplog.text
+        assert "pluginpath" in caplog.text
+
+    def test_silent_when_the_plugin_is_loaded(self, s, monkeypatch, caplog):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(
+            s.subprocess, "run",
+            _fake_run(stdout="soularr_verdict:\n    candidates: 3\n"),
+        )
+        with caplog.at_level("WARNING"):
+            s.verdict_preflight("/data/beets")
+        assert "soularr_verdict" not in caplog.text
+
+    def test_runs_at_most_once_per_process(self, s, monkeypatch):
+        self._reset(s, monkeypatch)
+        fake = _fake_run(stdout="soularr_verdict:\n")
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.verdict_preflight("/data/beets")
+        s.verdict_preflight("/data/beets")
+        assert len(fake.calls) == 1
+
+    def test_swallows_a_beet_failure(self, s, monkeypatch):
+        self._reset(s, monkeypatch)
+        monkeypatch.setattr(
+            s.subprocess, "run", _fake_run(raises=FileNotFoundError()),
+        )
+        s.verdict_preflight("/data/beets")  # must not raise
+
+    def test_passes_beetsdir_to_beet_config(self, s, monkeypatch):
+        self._reset(s, monkeypatch)
+        fake = _fake_run(stdout="soularr_verdict:\n")
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.verdict_preflight("/custom/beets")
+        cmd, kwargs = fake.calls[0]
+        assert cmd == ["beet", "config", "-d"]
+        assert kwargs["env"]["BEETSDIR"] == "/custom/beets"
+
+    def test_beets_import_album_runs_the_preflight(self, s, tmp_path, monkeypatch):
+        # The integration point itself: beets_import_album must call
+        # verdict_preflight (beside _ensure_beets_config), not just have it sitting
+        # unused. The autouse _skip_verdict_preflight fixture disables the preflight
+        # for every OTHER test in this file so it can't pollute their call-count
+        # assertions; this test explicitly re-enables it to prove the wiring exists.
+        self._reset(s, monkeypatch)
+        folder = _make_staging(tmp_path)
+        fake = _fake_run(empties=True)
+        monkeypatch.setattr(s.subprocess, "run", fake)
+        s.beets_import_album(str(folder))
+        assert ["beet", "config", "-d"] in [cmd for cmd, _kwargs in fake.calls]
+
+
+class TestVerdictsLogPath:
+    def test_sits_beside_the_needs_review_log(self, s, monkeypatch):
+        monkeypatch.setattr(s, "beets_config_dir", "/data/beets")
+        assert s.verdicts_log_path() == os.path.join("/data/beets", "verdicts.jsonl")
+
+    def test_falls_back_when_unset(self, s, monkeypatch):
+        monkeypatch.setattr(s, "beets_config_dir", None)
+        assert s.verdicts_log_path() == os.path.join("/data/beets", "verdicts.jsonl")

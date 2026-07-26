@@ -496,6 +496,42 @@ history alongside it.
 so beets imports are noticeably slower than the instant built-in tagger — fine for a
 background daemon, but a large backlog takes time to work through.
 
+#### Import verdict telemetry
+
+beets' import log tags every album it declines `skip`, which covers three very
+different problems: it found no candidate at all, it found the right release and
+rejected it over a track-count difference, or it found the right release and the
+per-track distance was still too high. The `soularr_verdict` beets plugin
+(`beets/pluginpath/soularr_verdict.py`) records what beets actually decided —
+what it read from the files' tags, what candidates it found, each candidate's
+distance and applied penalties — as one JSON line per album in
+`<beets_config_dir>/verdicts.jsonl`. Every album is recorded, including the ones
+that imported cleanly, because those are the denominator.
+
+Read it back with:
+
+    docker exec -it soularr import-missing --summary
+
+which prints the auto-import rate and partitions the parked albums into
+`no_candidates` / `track_count` / `distance` / `duplicate`, with each album's
+best-candidate distance, data source and top penalties. It is read-only and never
+invokes `beet`, so — unlike the interactive `import-missing` — it is safe to run
+while Soularr is busy.
+
+The file is rotated to `verdicts.jsonl.1` past 5 MB and one generation is kept.
+The plugin changes no matching behaviour and never raises into an import.
+
+**Existing installs need a one-time config edit.** `run.sh` seeds
+`beets/config.yaml` into `BEETSDIR` on first boot and never overwrites it
+afterwards, so a config seeded before this feature will not load the plugin. Add
+both lines to `<beets_config_dir>/config.yaml`:
+
+    pluginpath: [/app/beets/pluginpath]
+    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict
+
+Soularr checks this at the first beets import of each run and logs a WARNING
+naming these exact lines when the plugin is not loaded.
+
 ---
 
 ## Daemon Mode
@@ -581,6 +617,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `beets-import.log` | Beets import log. Only written when `use_beets = true`. |
 | `dupes/` | Surplus audio the pre-import staging guard removed from staged albums, one subfolder per album. Moved, never deleted — inspect and empty it yourself. Path set by `[Import] dupe_quarantine_dir` (default `/data/dupes`); set that empty to disable removal. |
 | `beets/needs_review.log` | The needs-review queue index: one line per album beets left unimported (`skip` / `duplicate` / error), written via `beet -l`. Read by `import-missing`. Soularr never prunes it — **you** delete it when a review session is done. |
+| `beets/verdicts.jsonl` | Import verdict telemetry: one JSON line per album beets decided on, written by the `soularr_verdict` plugin. Only written when `use_beets = true`. Rotated to `verdicts.jsonl.1` past 5 MB, one generation kept. Read by `import-missing --summary`. |
 
 ---
 

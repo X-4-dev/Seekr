@@ -65,6 +65,18 @@ def parse_args():
             "enabled via the DAEMON_MODE environment variable."
         ),
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only (`python -m soularr.review --summary` / "
+            "`import-missing --summary`): print the beets import verdict summary "
+            "— auto-import rate and the cause breakdown of the needs-review "
+            "queue — instead of running the interactive importer. Ignored by the "
+            "main run."
+        ),
+    )
     return parser.parse_args()
 
 

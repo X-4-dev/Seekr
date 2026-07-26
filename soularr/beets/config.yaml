@@ -18,7 +18,15 @@ directory: /processed
 # it survives container restarts; it is part of the backup surface.
 library: /data/musiclibrary.db
 
-plugins: scrub deezer musicbrainz discogs duplicates
+# Directory holding Soularr's own beets plugin(s). beets prepends every
+# pluginpath entry to `beetsplug.__path__`, so a bare module in here loads by
+# name. /app/beets is this repo's beets/ dir, copied in by the Dockerfile.
+pluginpath: [/app/beets/pluginpath]
+
+# soularr_verdict is diagnostics only: it records what beets decided about each
+# album (see beets/pluginpath/soularr_verdict.py) and changes no matching
+# behaviour. `python -m soularr.review --summary` reads its output back.
+plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict
 
 import:
   move: yes              # move files into `directory` (don't copy — source is the staging folder)
@@ -50,6 +58,13 @@ match:
         data_source: 0.2
         artist: 0.6
         tracks: 1.0
+        # NB: these two weights are INERT. beets' stock
+        # `max_rec: {missing_tracks: medium, unmatched_tracks: medium}` (which we
+        # do not override) already caps the recommendation below `strong` whenever
+        # either penalty applies, and `import.quiet` applies a match only on
+        # `strong` — so any missing or unmatched track is an unconditional park
+        # regardless of distance. Kept at 99.0 as a statement of intent; lowering
+        # them alone would change nothing.
         missing_tracks: 99.0
         unmatched_tracks: 99.0
         album: 1.0

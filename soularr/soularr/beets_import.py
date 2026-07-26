@@ -126,6 +126,64 @@ def needs_review_log_path():
     return os.path.join(soularr.beets_config_dir or "/data/beets", "needs_review.log")
 
 
+def verdicts_log_path():
+    """Path to the verdict-telemetry JSONL written by the `soularr_verdict` beets
+    plugin. Sits in the beets config dir beside needs_review.log and the beets
+    library, so it lands on the same persistent /data mount."""
+    return os.path.join(soularr.beets_config_dir or "/data/beets", "verdicts.jsonl")
+
+
+# One `beet config` subprocess per process lifetime, not per import.
+_verdict_preflight_done = False
+
+
+def verdict_preflight(config_dir):
+    """Warn once if the verdict-telemetry plugin is not actually loaded.
+
+    run.sh and _ensure_beets_config both refuse to overwrite an existing
+    /data/beets/config.yaml, so a deploy that predates the plugin keeps a config
+    with no `soularr_verdict` in it — and the failure is silent: beets imports
+    normally and simply records nothing.
+
+    The check is functional rather than a scan of the `plugins:` list: `beet
+    config -d` dumps the merged config INCLUDING each loaded plugin's registered
+    defaults, so a top-level `soularr_verdict:` key appears if and only if the
+    plugin was imported and instantiated. A plugin that is named but fails to
+    import therefore reads as missing, which is the honest answer.
+
+    Advisory only. Any failure to run `beet` is logged at debug and treated as
+    "can't tell" — the preflight never blocks an import and never raises.
+    """
+    global _verdict_preflight_done
+    if _verdict_preflight_done:
+        return
+    _verdict_preflight_done = True
+    try:
+        result = soularr.subprocess.run(
+            ["beet", "config", "-d"],
+            env={**os.environ, "BEETSDIR": config_dir},
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception:
+        logger.debug(
+            "beets: could not run `beet config -d` for the verdict preflight",
+            exc_info=True,
+        )
+        return
+    for line in (result.stdout or "").splitlines():
+        if line.startswith("soularr_verdict:"):
+            return
+    logger.warning(
+        "beets: import verdict telemetry is NOT active — %s/config.yaml does not "
+        "load the soularr_verdict plugin, so nothing is being recorded and "
+        "`python -m soularr.review --summary` will have no data. Add these two "
+        "lines to it:\n"
+        "    pluginpath: [/app/beets/pluginpath]\n"
+        "    plugins: scrub deezer musicbrainz discogs duplicates soularr_verdict",
+        config_dir,
+    )
+
+
 def _audio_files_present(folder):
     """True if any audio file (by extension) remains anywhere under `folder`."""
     for _root, _dirs, names in os.walk(folder):
@@ -399,6 +457,7 @@ def beets_import_album(staging_folder):
 
     config_dir = soularr.beets_config_dir or "/data/beets"
     soularr._ensure_beets_config(config_dir)
+    soularr.verdict_preflight(config_dir)
 
     entry = _PendingImport(staging_folder)
     with _batch_lock:
