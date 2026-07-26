@@ -696,6 +696,42 @@ class Database:
             a["release_count"] = r["releases"]
             a["owned_count"] = r["owned"] or 0
 
+    def empty_artists(self) -> dict:
+        """Artists carrying no useful albums, split into three buckets:
+
+        - resyncable: zero albums but at least one source cross-ref id
+          (discogs_id / mb_id / deezer_id) — a re-sync can pull a discography.
+        - phantom: zero albums and no source id at all — re-sync can't help,
+          only deletion.
+        - shells: has releases but the collection owns none (owned_count == 0).
+
+        Read-only; a full grouped scan of albums, run on demand from the
+        admin maintenance page.
+        """
+        sql = """
+            SELECT ar.id, ar.name, ar.discogs_id, ar.mb_id, ar.deezer_id,
+                   ar.synced_at,
+                   COUNT(al.id)               AS release_count,
+                   COALESCE(SUM(al.owned), 0) AS owned_count
+            FROM artists ar
+            LEFT JOIN albums al ON al.artist_id = ar.id
+            GROUP BY ar.id
+            HAVING release_count = 0 OR owned_count = 0
+            ORDER BY ar.name COLLATE NOCASE, ar.name
+        """
+        out = {"resyncable": [], "phantom": [], "shells": []}
+        with self._ro() as conn:
+            for r in conn.execute(sql).fetchall():
+                row = dict(r)
+                if row["release_count"] == 0:
+                    has_xref = any(
+                        row.get(k) for k in ("discogs_id", "mb_id", "deezer_id")
+                    )
+                    out["resyncable" if has_xref else "phantom"].append(row)
+                else:
+                    out["shells"].append(row)
+        return out
+
     def collection_stats(self) -> dict:
         """Headline tallies for the library masthead: total albums and owned
         albums (artist + genre counts are already to hand in the view).

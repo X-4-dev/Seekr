@@ -1707,5 +1707,39 @@ class AlbumsNeedingGenresTest(_DBFixture):
         self.assertEqual(rows[0]["album_id"], self.al["Unowned NoGenre"]["id"])
 
 
+class EmptyArtistsTest(_DBFixture):
+    """empty_artists(): buckets artists carrying no useful albums into
+    resyncable (no albums, has a cross-ref id), phantom (no albums, no
+    cross-ref id), and shells (has albums but owns none)."""
+
+    def _artist(self, name, **ids):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=name,  # unique per test artist
+            name=name, **ids,
+        )
+        return aid
+
+    def _album(self, aid, title, owned=False):
+        self.db.upsert_albums(aid, [_album_record(title)])
+        if owned:
+            alb = self.db.get_albums_for_artist(aid)
+            self.db.set_owned(alb[-1]["id"], True)
+
+    def test_buckets(self):
+        resync = self._artist("Resync", mb_id="mb-1")      # 0 albums, has an id
+        phantom = self._artist("Phantom")                   # 0 albums, no id
+        shell = self._artist("Shell")                        # albums, owns none
+        self._album(shell, "Unowned")
+        normal = self._artist("Normal")                      # owns an album -> excluded
+        self._album(normal, "Owned", owned=True)
+
+        out = self.db.empty_artists()
+        ids = lambda k: {a["id"] for a in out[k]}
+        self.assertEqual(ids("resyncable"), {resync})
+        self.assertEqual(ids("phantom"), {phantom})
+        self.assertEqual(ids("shells"), {shell})
+        self.assertNotIn(normal, ids("resyncable") | ids("phantom") | ids("shells"))
+
+
 if __name__ == "__main__":
     unittest.main()
