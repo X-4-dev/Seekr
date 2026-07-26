@@ -111,7 +111,9 @@
 
 <section class="env-section">
   <header class="env-section__head"><h2>Empty shells ({{ shells|length }})</h2></header>
-  <p class="muted">Has releases but you own none — gather the popular ones.</p>
+  <p class="muted">Has releases but you own none — gather the popular ones. Tick
+    <em>Resync discography first</em> to refresh the release list from the source
+    before gathering.</p>
   {% if shells %}
   {# Native action is the delete (plain POST -> 303 -> clean browser nav); the
      want-popular button carries its own hx-post for the partial swap. See the
@@ -132,6 +134,12 @@
       </tbody>
     </table>
     </div>
+    {# Sits inside this form, so htmx serialises it alongside the row ids —
+       no extra JS needed to get the flag onto the POST. #}
+    <label class="sweep-option" title="Pull each artist's discography from its source before marking popular releases wanted (spends extra source calls)">
+      <input type="checkbox" name="resync" value="on">
+      <span>Resync discography first</span>
+    </label>
     <button type="submit" formaction="/ui/empty-artists/want-popular"
             hx-post="/ui/empty-artists/want-popular"
             hx-target="#empty-sweep-status" hx-swap="outerHTML">Mark popular wanted (selected)</button>

@@ -3904,6 +3904,27 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(seen, [("resync", [aid])])
 
+    def test_shells_bucket_offers_unticked_resync_checkbox(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Shell")
+        # A shell: lists a release, owns none.
+        self.db.upsert_albums(aid, [{
+            "title": "Unowned", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Empty shells", r.text)
+        self.assertIn("Shell", r.text)
+        tag = re.search(r'<input[^>]*name="resync"[^>]*>', r.text)
+        self.assertIsNotNone(tag, "shells bucket has no resync checkbox")
+        self.assertIn('type="checkbox"', tag.group(0))
+        # Opt-in, not opt-out: a resync costs minutes per artist through the
+        # rate-limited proxy, so the box must never ship pre-ticked.
+        self.assertNotIn("checked", tag.group(0))
+
     def test_sweep_status_blocked_for_downloader(self):
         self._login("dl", "dlpass1234")
         r = self.client.get("/ui/empty-artists/sweep-status", follow_redirects=False)
