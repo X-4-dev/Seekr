@@ -4,22 +4,27 @@
 <div id="empty-sweep-status"{% if running %} hx-get="/ui/empty-artists/sweep-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if running %}
     <span class="badge running">Sweep running…</span>
-    {% if sweep_mode == 'resync' %}
-    <p class="muted">Re-syncing discographies and gathering popular releases.
+    {# Both axes are independent, so the copy is composed from both: the
+       re-sync clause leads when present, the want clause always follows. #}
+    <p class="muted">
+      {%- if sweep_resync %}
+        {%- if sweep_want_scope == 'all' %}Re-syncing discographies and marking every unowned release wanted.
+        {%- else %}Re-syncing discographies and gathering popular releases.{% endif %}
+      {%- else %}
+        {%- if sweep_want_scope == 'all' %}Marking every unowned release wanted.
+        {%- else %}Gathering popular releases.{% endif %}
+      {%- endif %}
       Safe to navigate away — the result will be waiting here when you come
       back.</p>
-    {% else %}
-    <p class="muted">Gathering popular releases. Safe to navigate away — the
-      result will be waiting here when you come back.</p>
-    {% endif %}
   {% elif error %}
     <div class="error-box">{{ error }}</div>
   {% elif summary %}
     <div class="notice">
       Processed {{ summary.processed }} artist{{ '' if summary.processed == 1 else 's' }}:
-      {% if summary.mode == 'resync' %}{{ summary.albums_synced }} releases synced, {% endif %}
-      {{ summary.albums_wanted }} popular release{{ '' if summary.albums_wanted == 1 else 's' }} marked wanted,
-      {{ summary.no_popularity }} with no popularity data,
+      {% if summary.resync %}{{ summary.albums_synced }} releases synced, {% endif %}
+      {{ summary.albums_wanted }} release{{ '' if summary.albums_wanted == 1 else 's' }} marked wanted,
+      {# Only the popular scope has a popularity step to come up empty. #}
+      {% if summary.want_scope == 'popular' %}{{ summary.no_popularity }} with no popularity data, {% endif %}
       {{ summary.errors }} error{{ '' if summary.errors == 1 else 's' }}.
     </div>
   {% endif %}
