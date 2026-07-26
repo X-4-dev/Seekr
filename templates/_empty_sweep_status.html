@@ -1,0 +1,21 @@
+{# Empty-artist sweep status panel — swap target for the sweep POSTs and its
+   own 2s poll while a run is active. Mirrors _lastfm_status.html: it re-fetches
+   itself while running and renders the last run's tallies once idle. #}
+<div id="empty-sweep-status"{% if running %} hx-get="/ui/empty-artists/sweep-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if running %}
+    {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
+    <span class="badge running">Sweep running…</span>
+    <p class="muted">Re-syncing and gathering popular releases. Safe to navigate
+      away — the result will be waiting here when you come back.</p>
+  {% elif error %}
+    <div class="error-box">{{ error }}</div>
+  {% elif summary %}
+    <div class="notice">
+      Processed {{ summary.processed }} artist{{ '' if summary.processed == 1 else 's' }}:
+      {% if summary.mode == 'resync' %}{{ summary.albums_synced }} releases synced, {% endif %}
+      {{ summary.albums_wanted }} popular release{{ '' if summary.albums_wanted == 1 else 's' }} marked wanted,
+      {{ summary.no_popularity }} with no popularity data,
+      {{ summary.errors }} error{{ '' if summary.errors == 1 else 's' }}.
+    </div>
+  {% endif %}
+</div>

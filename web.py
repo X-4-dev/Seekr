@@ -2764,6 +2764,96 @@ def empty_artists_delete(
     return RedirectResponse("/ui/empty-artists", status_code=_SEE_OTHER)
 
 
+def _empty_sweep_ctx(*, running: bool) -> dict:
+    state = _empty_sweep_state
+    return {
+        "running": running,
+        "summary": None if running else state.get("summary"),
+        "error": None if running else state.get("error"),
+    }
+
+
+def _start_empty_sweep(
+    request: Request, background_tasks: BackgroundTasks,
+    mode: str, ids: list[int],
+) -> Response:
+    """Start a sequential sweep over `ids`, or show the running panel if a
+    sync/sweep already holds _artist_sync_lock. Reusing that lock keeps the
+    sweep mutually exclusive with a manual per-artist sync."""
+    global _artist_sync_state, _empty_sweep_state
+    sources = request.app.state.sources
+    db = request.app.state.db
+    if _artist_sync_lock.acquire(blocking=False):
+        _empty_sweep_state = {"summary": None, "error": None}
+        # Make the per-artist sync panel report the sweep rather than a stale
+        # single-artist name while the shared lock is held.
+        _artist_sync_state = {
+            "artist_id": None, "name": "Empty-artist sweep",
+            "report": None, "error": None,
+        }
+
+        def _run() -> None:
+            global _empty_sweep_state
+            try:
+                summary = _run_empty_sweep(sources, db, mode, ids)
+                _empty_sweep_state = {"summary": summary, "error": None}
+            except Exception:
+                log.exception("empty-artist sweep crashed")
+                _empty_sweep_state = {
+                    "summary": None,
+                    "error": "Sweep failed — check the server logs.",
+                }
+            finally:
+                _artist_sync_lock.release()
+
+        background_tasks.add_task(_run)
+    return templates.TemplateResponse(
+        request, "_empty_sweep_status.html",
+        _ctx(request, **_empty_sweep_ctx(running=True)),
+    )
+
+
+@router.post("/ui/empty-artists/sync-sweep", include_in_schema=False)
+def empty_artists_sync_sweep(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    csrf: str = Form(""),
+    ids: list[int] = Form(default=[]),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _start_empty_sweep(request, background_tasks, "resync", ids)
+
+
+@router.post("/ui/empty-artists/want-popular", include_in_schema=False)
+def empty_artists_want_popular(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    csrf: str = Form(""),
+    ids: list[int] = Form(default=[]),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _start_empty_sweep(request, background_tasks, "want", ids)
+
+
+@router.get("/ui/empty-artists/sweep-status", include_in_schema=False)
+def empty_artists_sweep_status(request: Request, poll: int = 0):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    running = _artist_sync_lock.locked()
+    if poll and running:
+        return Response(status_code=204)
+    return templates.TemplateResponse(
+        request, "_empty_sweep_status.html",
+        _ctx(request, **_empty_sweep_ctx(running=running)),
+    )
+
+
 @router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
 def artist_sync_start(
     request: Request, artist_id: int, background_tasks: BackgroundTasks,

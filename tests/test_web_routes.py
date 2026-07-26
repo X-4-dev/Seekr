@@ -3839,6 +3839,32 @@ class RoleAccessTest(_RouteFixture):
         # Default-deny allowlist bars the downloader before the route body.
         self.assertIn(r.status_code, (303, 403))
 
+    def test_sync_sweep_starts_and_reports_admin(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+
+        def fake_run(sources, db, mode, ids):
+            seen.append((mode, list(ids)))
+            return {"mode": mode, "processed": len(ids), "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
+             patch.object(web, "_run_empty_sweep", fake_run):
+            r = self.client.post(
+                "/ui/empty-artists/sync-sweep",
+                data={"csrf": "x", "ids": [aid]},
+            )
+        self.assertEqual(r.status_code, 200)
+        # The BackgroundTask runs after the response is sent by TestClient.
+        self.assertEqual(seen, [("resync", [aid])])
+
+    def test_sweep_status_blocked_for_downloader(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.get("/ui/empty-artists/sweep-status", follow_redirects=False)
+        self.assertIn(r.status_code, (303, 403))
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class UsersGroupAccessTest(_RouteFixture):
