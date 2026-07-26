@@ -2750,6 +2750,20 @@ def _run_empty_sweep(sources, db, mode: str, artist_ids: list[int]) -> dict:
     return summary
 
 
+@router.post("/ui/empty-artists/delete", include_in_schema=False)
+def empty_artists_delete(
+    request: Request,
+    csrf: str = Form(""),
+    ids: list[int] = Form(default=[]),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    request.app.state.db.remove_artists(ids)
+    return RedirectResponse("/ui/empty-artists", status_code=_SEE_OTHER)
+
+
 @router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
 def artist_sync_start(
     request: Request, artist_id: int, background_tasks: BackgroundTasks,

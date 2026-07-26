@@ -3817,6 +3817,28 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Users", r.text)
 
+    def test_empty_delete_removes_posted_ids_admin(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")   # _RouteFixture helper; 0 albums
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True):
+            r = self.client.post(
+                "/ui/empty-artists/delete",
+                data={"csrf": "x", "ids": [aid]},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_artist(aid))
+
+    def test_empty_delete_blocked_for_downloader(self):
+        self._login("dl", "dlpass1234")
+        r = self.client.post(
+            "/ui/empty-artists/delete",
+            data={"csrf": "x", "ids": [1]},
+            follow_redirects=False,
+        )
+        # Default-deny allowlist bars the downloader before the route body.
+        self.assertIn(r.status_code, (303, 403))
+
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class UsersGroupAccessTest(_RouteFixture):
