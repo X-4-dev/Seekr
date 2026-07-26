@@ -16,8 +16,12 @@
   <p class="muted">Zero albums, but linked to a source — a sync sweep pulls the
     discography and marks the popular releases wanted.</p>
   {% if resyncable %}
-  <form method="post" hx-post="/ui/empty-artists/sync-sweep"
-        hx-target="#empty-sweep-status" hx-swap="outerHTML">
+  {# Native action is the delete (plain POST -> 303 -> clean browser nav, the
+     same convention as artist_detail/users delete). The sweep button carries
+     its own hx-post so htmx handles it as a partial swap; a delete instead
+     falls through to the form's native action rather than swapping a whole
+     redirected page into <body>. #}
+  <form method="post" action="/ui/empty-artists/delete">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
@@ -38,11 +42,11 @@
       </tbody>
     </table>
     </div>
-    <button type="submit">Sync sweep (selected)</button>
-    <button type="submit" formaction="/ui/empty-artists/delete"
-            hx-post="/ui/empty-artists/delete" hx-target="body" hx-confirm="Delete the selected artists?" class="danger">
-      Delete selected
-    </button>
+    <button type="submit" formaction="/ui/empty-artists/sync-sweep"
+            hx-post="/ui/empty-artists/sync-sweep"
+            hx-target="#empty-sweep-status" hx-swap="outerHTML">Sync sweep (selected)</button>
+    <button type="submit" class="danger"
+            onclick="return confirm('Delete the selected artists?')">Delete selected</button>
   </form>
   {% else %}<p class="muted">None.</p>{% endif %}
 </section>
@@ -75,8 +79,10 @@
   <header class="env-section__head"><h2>Empty shells ({{ shells|length }})</h2></header>
   <p class="muted">Has releases but you own none — gather the popular ones.</p>
   {% if shells %}
-  <form method="post" hx-post="/ui/empty-artists/want-popular"
-        hx-target="#empty-sweep-status" hx-swap="outerHTML">
+  {# Native action is the delete (plain POST -> 303 -> clean browser nav); the
+     want-popular button carries its own hx-post for the partial swap. See the
+     re-syncable form above for the rationale. #}
+  <form method="post" action="/ui/empty-artists/delete">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
@@ -92,11 +98,11 @@
       </tbody>
     </table>
     </div>
-    <button type="submit">Mark popular wanted (selected)</button>
-    <button type="submit" formaction="/ui/empty-artists/delete"
-            hx-post="/ui/empty-artists/delete" hx-target="body" hx-confirm="Delete the selected artists?" class="danger">
-      Delete selected
-    </button>
+    <button type="submit" formaction="/ui/empty-artists/want-popular"
+            hx-post="/ui/empty-artists/want-popular"
+            hx-target="#empty-sweep-status" hx-swap="outerHTML">Mark popular wanted (selected)</button>
+    <button type="submit" class="danger"
+            onclick="return confirm('Delete the selected artists?')">Delete selected</button>
   </form>
   {% else %}<p class="muted">None.</p>{% endif %}
 </section>

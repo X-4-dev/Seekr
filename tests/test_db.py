@@ -1740,6 +1740,28 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(ids("shells"), {shell})
         self.assertNotIn(normal, ids("resyncable") | ids("phantom") | ids("shells"))
 
+    def test_shell_with_xref_stays_in_shells(self):
+        # A shell (has releases, owns none) that ALSO carries a source id must
+        # land in shells, not resyncable: the release_count check takes
+        # precedence over the cross-ref check. Guards against a refactor that
+        # tests the xref first and misroutes shells into the resync sweep.
+        shell = self._artist("ShellWithId", mb_id="mb-9")
+        self._album(shell, "Unowned")
+        out = self.db.empty_artists()
+        ids = lambda k: {a["id"] for a in out[k]}
+        self.assertEqual(ids("shells"), {shell})
+        self.assertNotIn(shell, ids("resyncable"))
+
+    def test_partial_ownership_excluded(self):
+        # Owning even one of several albums makes an artist non-empty; it must
+        # appear in no bucket (owned_count > 0 fails the HAVING clause).
+        partial = self._artist("Partial")
+        self._album(partial, "Unowned")
+        self._album(partial, "Owned", owned=True)
+        out = self.db.empty_artists()
+        all_ids = {a["id"] for k in out for a in out[k]}
+        self.assertNotIn(partial, all_ids)
+
     def test_remove_artists_batch(self):
         a = self._artist("A")
         b = self._artist("B")
