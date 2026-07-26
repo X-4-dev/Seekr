@@ -93,7 +93,8 @@
     </table>
     </div>
     <button type="submit">Mark popular wanted (selected)</button>
-    <button type="submit" formaction="/ui/empty-artists/delete" class="danger">
+    <button type="submit" formaction="/ui/empty-artists/delete"
+            hx-post="/ui/empty-artists/delete" hx-target="body" class="danger">
       Delete selected
     </button>
   </form>
