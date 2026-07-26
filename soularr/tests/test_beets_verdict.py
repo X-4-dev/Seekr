@@ -1,0 +1,164 @@
+"""Tests for the beets verdict-telemetry plugin (beets/pluginpath/soularr_verdict.py).
+
+The plugin runs inside the `beet` process, so it lives outside the soularr package
+and imports nothing from it. Tests reach it by putting its pluginpath directory on
+sys.path and importing it as a top-level module, exactly as beets does (beets
+prepends every `pluginpath` entry to `beetsplug.__path__` and to sys.path).
+
+No real beets import session is ever constructed: `build_record` takes a
+task-shaped object, so SimpleNamespace fakes exercise it fully.
+"""
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+_PLUGINPATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "beets", "pluginpath",
+)
+sys.path.insert(0, _PLUGINPATH)
+
+import soularr_verdict  # noqa: E402
+
+
+class _Distance:
+    """Stands in for beets' Distance: a float-able object whose items() yields
+    (penalty_key, weighted_distance) pairs, largest first, zeroes excluded."""
+
+    def __init__(self, value, penalties=()):
+        self._value = value
+        self._penalties = list(penalties)
+
+    def __float__(self):
+        return self._value
+
+    def items(self):
+        return list(self._penalties)
+
+
+def _match(distance=0.02, penalties=(), missing=0, unmatched=0,
+           data_source="MusicBrainz", album_id="mb-1",
+           artist="Boards of Canada", album="Geogaddi"):
+    return SimpleNamespace(
+        info=SimpleNamespace(
+            data_source=data_source, album_id=album_id,
+            artist=artist, album=album,
+        ),
+        distance=_Distance(distance, penalties),
+        extra_tracks=[object()] * missing,
+        extra_items=[object()] * unmatched,
+    )
+
+
+def _task(paths=(b"/downloads/.staging/8412/Artist - Album (2020)",),
+          action="APPLY", rec="strong", cur_artist="Artist",
+          cur_album="Album", items=3, candidates=None):
+    return SimpleNamespace(
+        paths=list(paths),
+        choice_flag=SimpleNamespace(name=action),
+        rec=SimpleNamespace(name=rec),
+        cur_artist=cur_artist,
+        cur_album=cur_album,
+        items=[object()] * items,
+        candidates=list(candidates or []),
+    )
+
+
+class TestSplitStagingPath:
+    def test_extracts_album_id_and_folder_from_staging_path(self):
+        assert soularr_verdict._split_staging_path(
+            "/downloads/.staging/8412/Artist - Album (2020)"
+        ) == ("8412", "Artist - Album (2020)")
+
+    def test_legacy_path_without_staging_dir_has_no_album_id(self):
+        # Imports interrupted before the .staging/<id>/ change staged directly
+        # into download_dir/<name>; those must still record, just without an id.
+        assert soularr_verdict._split_staging_path(
+            "/downloads/Artist - Album (2020)"
+        ) == (None, "Artist - Album (2020)")
+
+    def test_tolerates_trailing_separator(self):
+        assert soularr_verdict._split_staging_path(
+            "/downloads/.staging/8412/Artist - Album (2020)/"
+        ) == ("8412", "Artist - Album (2020)")
+
+
+class TestIsAlbumTask:
+    def test_album_task_is_recognised(self):
+        assert soularr_verdict._is_album_task(_task()) is True
+
+    def test_singleton_and_sentinel_tasks_are_rejected(self):
+        # SingletonImportTask carries `item`, not `items`/`cur_album`;
+        # SentinelImportTask carries neither. Neither describes an album.
+        singleton = SimpleNamespace(paths=[b"/x/y.flac"], item=object())
+        sentinel = SimpleNamespace(paths=[])
+        assert soularr_verdict._is_album_task(singleton) is False
+        assert soularr_verdict._is_album_task(sentinel) is False
+
+
+class TestBuildRecord:
+    def test_applied_match_records_action_and_distance(self):
+        rec = soularr_verdict.build_record(
+            _task(candidates=[_match(distance=0.02)]))
+        assert rec["action"] == "apply"
+        assert rec["rec"] == "strong"
+        assert rec["n_candidates"] == 1
+        assert rec["candidates"][0]["distance"] == 0.02
+        assert rec["album_id"] == "8412"
+        assert rec["folder"] == "Artist - Album (2020)"
+        assert rec["n_items"] == 3
+
+    def test_bytes_paths_are_decoded(self):
+        rec = soularr_verdict.build_record(_task())
+        assert rec["path"] == "/downloads/.staging/8412/Artist - Album (2020)"
+
+    def test_skip_with_no_candidates(self):
+        rec = soularr_verdict.build_record(
+            _task(action="SKIP", rec="none", candidates=[]))
+        assert rec["action"] == "skip"
+        assert rec["n_candidates"] == 0
+        assert rec["candidates"] == []
+
+    def test_missing_and_unmatched_tracks_are_counted(self):
+        rec = soularr_verdict.build_record(_task(
+            action="SKIP", rec="medium",
+            candidates=[_match(distance=0.31,
+                               penalties=[("missing_tracks", 0.29),
+                                          ("track_title", 0.02)],
+                               missing=1)],
+        ))
+        best = rec["candidates"][0]
+        assert best["missing_tracks"] == 1
+        assert best["unmatched_tracks"] == 0
+        assert best["penalties"] == [["missing_tracks", 0.29], ["track_title", 0.02]]
+
+    def test_empty_tags_survive_as_empty_strings(self):
+        # The direct measurement of "beets had no tags to search on".
+        rec = soularr_verdict.build_record(
+            _task(cur_artist="", cur_album=None, candidates=[]))
+        assert rec["read_artist"] == ""
+        assert rec["read_album"] == ""
+
+    def test_candidates_are_truncated_in_order(self):
+        cands = [_match(album_id=f"mb-{i}", distance=i / 100) for i in range(5)]
+        rec = soularr_verdict.build_record(_task(candidates=cands), max_candidates=2)
+        assert rec["n_candidates"] == 5
+        assert [c["album_id"] for c in rec["candidates"]] == ["mb-0", "mb-1"]
+
+    def test_record_is_json_serialisable(self):
+        import json
+        rec = soularr_verdict.build_record(
+            _task(candidates=[_match(penalties=[("artist", 0.1)])]))
+        assert json.loads(json.dumps(rec))["folder"] == "Artist - Album (2020)"
+
+    def test_missing_attributes_do_not_raise(self):
+        # A future beets may drop or rename a field; a diagnostic must degrade,
+        # never fail an import.
+        bare = SimpleNamespace(paths=[b"/downloads/X - Y (2020)"],
+                               items=[], cur_album="Y")
+        rec = soularr_verdict.build_record(bare)
+        assert rec["action"] is None
+        assert rec["rec"] is None
+        assert rec["n_candidates"] == 0
