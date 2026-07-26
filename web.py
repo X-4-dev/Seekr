@@ -2713,6 +2713,43 @@ def _artist_sync_ctx(artist: dict) -> dict:
     }
 
 
+# --- Empty-artist maintenance sweep -----------------------------------------
+# Reuses _artist_sync_lock (below) so it can never run concurrently with a
+# manual per-artist sync — both would contend for the shared proxy budget.
+_empty_sweep_state: dict = {"summary": None, "error": None}
+
+
+def _run_empty_sweep(sources, db, mode: str, artist_ids: list[int]) -> dict:
+    """Loop the targeted artists sequentially. In "resync" mode each artist
+    is re-synced (pull discography) then has only its *popular* releases
+    marked wanted; in "want" mode only the want-popular step runs (shells
+    already have releases). A per-artist failure is tallied and skipped so
+    one bad artist never aborts the batch (mirrors sync_all_artists)."""
+    summary = {
+        "mode": mode, "processed": 0, "albums_synced": 0,
+        "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+        "error_names": [],
+    }
+    for aid in artist_ids:
+        artist = db.get_artist(aid)
+        name = artist["name"] if artist else str(aid)
+        try:
+            if mode == "resync":
+                report = sync_artist(sources, db, aid)
+                summary["albums_synced"] += report.albums_synced
+            stats = want_popular_for_artist(sources, db, aid)
+            summary["albums_wanted"] += stats.get("albums_marked", 0)
+            if not stats.get("top_tracks_found"):
+                summary["no_popularity"] += 1
+        except Exception:
+            log.exception("empty-artist sweep failed for %s", aid)
+            summary["errors"] += 1
+            if len(summary["error_names"]) < 20:
+                summary["error_names"].append(name)
+        summary["processed"] += 1
+    return summary
+
+
 @router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
 def artist_sync_start(
     request: Request, artist_id: int, background_tasks: BackgroundTasks,

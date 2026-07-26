@@ -20,6 +20,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -4446,6 +4447,81 @@ class SimilarBackfillEndpointTest(_RouteFixture):
         self.assertEqual(bf.call_args.kwargs["batch"], 200)
         self.assertIsNone(bf.call_args.kwargs["ttl_days"])
         self.assertEqual(bf.call_args.kwargs["after_id"], 0)
+
+
+class EmptySweepRunnerTest(unittest.TestCase):
+    def _db(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        db = Database(os.path.join(tmp, "t.db"))
+        db.init()
+        self.addCleanup(db.close)
+        return db
+
+    def _artist(self, db, name):
+        aid, _ = db.add_artist(source="discogs", source_artist_id=name, name=name)
+        return aid
+
+    def test_resync_mode_calls_both_and_tallies(self):
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        a2 = self._artist(db, "A2")
+
+        class _Rep:
+            def __init__(self, n): self.albums_synced = n; self.errors = []; self.artist_name = "x"
+
+        calls = []
+
+        def fake_sync(sources, d, aid):
+            calls.append(("sync", aid))
+            return _Rep(3)
+
+        def fake_want(sources, d, aid, top_n=None):
+            calls.append(("want", aid))
+            return {"albums_marked": 2, "top_tracks_found": 5}
+
+        with patch.object(web, "sync_artist", fake_sync), \
+             patch.object(web, "want_popular_for_artist", fake_want):
+            out = web._run_empty_sweep(None, db, "resync", [a1, a2])
+
+        self.assertEqual(out["processed"], 2)
+        self.assertEqual(out["albums_synced"], 6)
+        self.assertEqual(out["albums_wanted"], 4)
+        self.assertEqual(out["no_popularity"], 0)
+        self.assertEqual(out["errors"], 0)
+        # sync precedes want for each artist
+        self.assertEqual(calls[0], ("sync", a1))
+        self.assertEqual(calls[1], ("want", a1))
+
+    def test_want_mode_counts_no_popularity(self):
+        db = self._db()
+        a1 = self._artist(db, "A1")
+
+        def fake_want(sources, d, aid, top_n=None):
+            return {"albums_marked": 0, "top_tracks_found": 0}
+
+        with patch.object(web, "want_popular_for_artist", fake_want):
+            out = web._run_empty_sweep(None, db, "want", [a1])
+        self.assertEqual(out["processed"], 1)
+        self.assertEqual(out["no_popularity"], 1)
+        self.assertEqual(out["albums_wanted"], 0)
+
+    def test_one_artist_error_does_not_abort(self):
+        db = self._db()
+        a1 = self._artist(db, "A1")
+        a2 = self._artist(db, "A2")
+
+        def fake_want(sources, d, aid, top_n=None):
+            if aid == a1:
+                raise RuntimeError("boom")
+            return {"albums_marked": 1, "top_tracks_found": 3}
+
+        with patch.object(web, "want_popular_for_artist", fake_want):
+            out = web._run_empty_sweep(None, db, "want", [a1, a2])
+        self.assertEqual(out["errors"], 1)
+        self.assertEqual(out["processed"], 2)
+        self.assertEqual(out["albums_wanted"], 1)
+        self.assertIn("A1", out["error_names"])
 
 
 if __name__ == "__main__":
