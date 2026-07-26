@@ -358,6 +358,15 @@ class TestClassifyVerdict:
         # is only visible in needs_review.log's tag.
         assert review.classify_verdict(_verdict(), "duplicate-asis") == "duplicate"
 
+    def test_a_nonzero_count_with_no_recorded_candidates_is_no_candidates(self):
+        # `n_candidates` is the UNTRUNCATED count and `candidates` is capped at
+        # 3, so the two can legitimately disagree — but a record that names a
+        # count and carries no candidate to inspect tells us nothing more than
+        # "nothing to look at", and indexing [0] on it would raise.
+        record = _verdict(n_candidates=1)
+        record["candidates"] = []
+        assert review.classify_verdict(record, None) == "no_candidates"
+
 
 class TestSummarizeVerdicts:
     def test_counts_the_auto_import_rate(self, tmp_path):

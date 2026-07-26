@@ -12,8 +12,6 @@ import os
 import sys
 from types import SimpleNamespace
 
-import pytest
-
 _PLUGINPATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "beets", "pluginpath",
@@ -153,6 +151,14 @@ class TestBuildRecord:
             _task(candidates=[_match(penalties=[("artist", 0.1)])]))
         assert json.loads(json.dumps(rec))["folder"] == "Artist - Album (2020)"
 
+    def test_timestamp_is_recorded_in_the_documented_format(self):
+        # `ts` is what dates a verdict when two generations of the log are read
+        # back together, so its format is part of the on-disk contract.
+        from datetime import datetime
+        rec = soularr_verdict.build_record(
+            _task(), now=datetime(2026, 7, 26, 14, 2, 11))
+        assert rec["ts"] == "2026-07-26T14:02:11"
+
     def test_missing_attributes_do_not_raise(self):
         # A future beets may drop or rename a field; a diagnostic must degrade,
         # never fail an import.
@@ -194,6 +200,14 @@ class TestAppendRecord:
         soularr_verdict.append_record(path, {"folder": "three"}, 1)
         assert "two" in open(path + ".1", encoding="utf-8").read()
         assert not os.path.exists(path + ".2")
+
+    def test_rotation_enabled_on_a_not_yet_existing_file(self, tmp_path):
+        # The very first append of a fresh deploy runs with the default
+        # max_bytes; there is nothing to rotate yet and it must not trip on that.
+        path = str(tmp_path / "verdicts.jsonl")
+        soularr_verdict.append_record(path, {"folder": "first"}, 5000000)
+        assert "first" in open(path, encoding="utf-8").read()
+        assert not os.path.exists(path + ".1")
 
     def test_max_bytes_zero_never_rotates(self, tmp_path):
         path = str(tmp_path / "verdicts.jsonl")
