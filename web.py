@@ -2854,12 +2854,21 @@ def empty_artists_want_popular(
     background_tasks: BackgroundTasks,
     csrf: str = Form(""),
     ids: list[int] = Form(default=[]),
+    resync: str = Form(""),
 ):
+    """Mark the selected shells' popular releases wanted. The optional
+    `resync` checkbox promotes the run to a full re-sync first (the same path
+    as the Re-syncable bucket's sweep) — off by default because a discography
+    pull through the rate-limited proxy costs minutes per artist."""
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    return _start_empty_sweep(request, background_tasks, "want", ids)
+    # Same checkbox parse as the importers' resync_existing — an unticked box
+    # submits nothing at all, so the absent field must read as "no".
+    want_resync = resync.strip().lower() in ("on", "true", "1", "yes")
+    return _start_empty_sweep(
+        request, background_tasks, "resync" if want_resync else "want", ids)
 
 
 @router.get("/ui/empty-artists/sweep-status", include_in_schema=False)

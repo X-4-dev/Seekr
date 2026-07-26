@@ -3860,6 +3860,50 @@ class RoleAccessTest(_RouteFixture):
         # The BackgroundTask runs after the response is sent by TestClient.
         self.assertEqual(seen, [("resync", [aid])])
 
+    def test_want_popular_defaults_to_no_resync(self):
+        # The shells bucket is a cheap metadata pass by default: no discography
+        # pull unless the operator explicitly ticks the box.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+
+        def fake_run(sources, db, mode, ids):
+            seen.append((mode, list(ids)))
+            return {"mode": mode, "processed": len(ids), "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
+             patch.object(web, "_run_empty_sweep", fake_run):
+            r = self.client.post(
+                "/ui/empty-artists/want-popular",
+                data={"csrf": "x", "ids": [aid]},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [("want", [aid])])
+
+    def test_want_popular_resync_checkbox_opts_into_sync(self):
+        # Ticked, the shells sweep runs the same path as the Re-syncable
+        # bucket: sync_artist first, then want-popular.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+
+        def fake_run(sources, db, mode, ids):
+            seen.append((mode, list(ids)))
+            return {"mode": mode, "processed": len(ids), "albums_synced": 0,
+                    "albums_wanted": 0, "no_popularity": 0, "errors": 0,
+                    "error_names": []}
+
+        with patch.object(web, "_csrf_value_ok", lambda request, token: True), \
+             patch.object(web, "_run_empty_sweep", fake_run):
+            r = self.client.post(
+                "/ui/empty-artists/want-popular",
+                data={"csrf": "x", "ids": [aid], "resync": "on"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [("resync", [aid])])
+
     def test_sweep_status_blocked_for_downloader(self):
         self._login("dl", "dlpass1234")
         r = self.client.get("/ui/empty-artists/sweep-status", follow_redirects=False)
