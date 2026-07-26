@@ -247,3 +247,26 @@ class TestPlugin:
         plugin = self._plugin(tmp_path)
         raw = soularr_verdict.BeetsPlugin._raw_listeners["import_task_choice"]
         assert plugin.record_choice in raw
+
+
+class TestBakedConfig:
+    """The image-baked beets config must enable the plugin, and the pluginpath it
+    names must be the directory the plugin actually ships in. Getting either wrong
+    is silent: beets loads fine and simply records nothing."""
+
+    def _config_text(self):
+        path = os.path.join(os.path.dirname(_PLUGINPATH), "config.yaml")
+        return open(path, encoding="utf-8").read()
+
+    def test_plugin_is_listed(self):
+        plugins_line = next(
+            line for line in self._config_text().splitlines()
+            if line.startswith("plugins:")
+        )
+        assert "soularr_verdict" in plugins_line.split()
+
+    def test_pluginpath_points_at_the_shipped_directory(self):
+        assert "pluginpath: [/app/beets/pluginpath]" in self._config_text()
+        # /app/beets/ is `beets/` copied wholesale by the Dockerfile, so the
+        # in-image path resolves to this repo's beets/pluginpath.
+        assert os.path.isfile(os.path.join(_PLUGINPATH, "soularr_verdict.py"))
