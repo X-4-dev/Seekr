@@ -160,11 +160,19 @@ def load_verdicts(path):
     the one that describes where it actually ended up. Malformed lines are
     skipped rather than fatal — a container killed mid-append leaves a truncated
     final line, and a diagnostic that refuses to parse is worse than a partial one.
+
+    `errors="replace"` on the decode: a mid-append truncation can also cut a line
+    in the middle of a multi-byte UTF-8 character (a non-ASCII artist/album name).
+    Without it, decoding the whole file raises `UnicodeDecodeError` and every
+    record in the file is lost, not just the truncated line. Replacing the
+    unreadable bytes with U+FFFD instead confines the damage to that one line —
+    it becomes invalid JSON and is skipped below like any other malformed line —
+    while every complete line before and after it still loads.
     """
     verdicts = {}
     for candidate in (path + ".1", path):
         try:
-            with open(candidate, encoding="utf-8") as fh:
+            with open(candidate, encoding="utf-8", errors="replace") as fh:
                 lines = fh.read().splitlines()
         except OSError:
             continue

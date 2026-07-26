@@ -324,6 +324,21 @@ class TestLoadVerdicts:
         _write_verdicts(path, [{"action": "skip"}, _verdict()])
         assert set(review.load_verdicts(str(path))) == {"A - One (2020)"}
 
+    def test_skips_a_line_truncated_mid_multibyte_character(self, tmp_path):
+        # A container killed mid-append can truncate inside a multi-byte UTF-8
+        # character in a non-ASCII artist/album name (e.g. "Café"), not just at an
+        # ASCII byte boundary. That must not blow up decoding of the WHOLE file —
+        # only the truncated line should be lost.
+        path = tmp_path / "v.jsonl"
+        with open(path, "wb") as fh:
+            fh.write((json.dumps(_verdict()) + "\n").encode("utf-8"))
+            # "Café" ends with U+00E9, a 2-byte UTF-8 sequence (0xC3 0xA9). The
+            # partial line must END on that sequence so dropping its last byte
+            # leaves a dangling lead byte (0xC3) at end-of-file.
+            partial = '{"folder": "Café'.encode("utf-8")
+            fh.write(partial[:-1])
+        assert set(review.load_verdicts(str(path))) == {"A - One (2020)"}
+
 
 class TestClassifyVerdict:
     def test_no_candidates(self):
