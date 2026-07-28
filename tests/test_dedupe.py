@@ -487,6 +487,36 @@ class DedupeAcrossSameNamedArtistsTest(_DBFixture):
         plans = self.db.dedupe_artist(self.aid, across_same_named=True)
         self.assertEqual(len(plans), 1)
 
+    def test_an_unowned_cluster_stays_on_the_established_row(self):
+        # choose_survivor breaks ties on source_priority, and with the default
+        # discogs,musicbrainz,deezer a MusicBrainz album on a sparse new twin
+        # outranks a Deezer album on the established row. Left alone that moved
+        # 1,176 of 1,328 albums onto the twins — the duplicates collapse, but
+        # the catalogue scatters. Ownership is unaffected either way, so this is
+        # purely about keeping an artist's catalogue in one place.
+        self._seed(self.aid, "Filler One", source="deezer", priority=2)
+        self._seed(self.aid, "Filler Two", source="deezer", priority=2,
+                   tracks=("A", "B", "C", "D"))
+        self._seed(self.aid, "Mezzanine", source="deezer", priority=2)
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1)
+
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["survivor"]["artist_id"], self.aid)
+        self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
+
+    def test_an_owned_copy_still_wins_even_on_the_smaller_row(self):
+        # The owned row carries the on-disk path; losing it would orphan the
+        # library link. Owned must stay ahead of the catalogue preference.
+        self._seed(self.aid, "Filler", source="deezer", priority=2)
+        self._seed(self.aid, "Mezzanine", source="deezer", priority=2)
+        keep = self._seed(self.twin, "Mezzanine", source="musicbrainz",
+                          priority=1, owned=True)
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["survivor"]["id"], keep)
+        self.assertEqual(plans[0]["survivor"]["artist_id"], self.twin)
+
     def test_blank_normalized_name_never_groups(self):
         # A handful of production rows carry normalized_name = '' — grouping on
         # it would collapse them into one pseudo-artist.

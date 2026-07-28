@@ -144,6 +144,33 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _choose_survivor_keeping_catalogue(
+    group: list[dict], catalogue: dict[int, int],
+) -> dict:
+    """dedupe.choose_survivor, but a cluster spanning two artist rows stays on
+    whichever row holds the artist's catalogue.
+
+    choose_survivor breaks ties on source_priority. With the default
+    discogs,musicbrainz,deezer that lets a MusicBrainz album on a sparse,
+    freshly-added twin outrank a Deezer album on the established row — measured
+    on the operator's library, it moved 1,176 of 1,328 albums onto the twins.
+    The duplicates still collapse either way and ownership is unaffected, but
+    the artist's catalogue ends up split across two rows for no gain.
+
+    An owned copy still wins outright: it carries the on-disk path, and losing
+    that orphans the library link. Only when nothing in the cluster is owned
+    does the catalogue preference apply. `catalogue` is empty for the
+    single-artist case, which therefore behaves exactly as it always has.
+    """
+    artists = {a["artist_id"] for a in group}
+    if len(artists) < 2 or any(a.get("owned") for a in group):
+        return dedupe.choose_survivor(group)
+    # Most albums wins; oldest row breaks a tie, so the choice never depends on
+    # which of the twins happened to trigger this run.
+    home = min(artists, key=lambda i: (-catalogue.get(i, 0), i))
+    return dedupe.choose_survivor([a for a in group if a["artist_id"] == home])
+
+
 # Columns of the artists table — the allowlist for get_artists(columns=...),
 # which interpolates names into the SELECT. Callers pass literals, but
 # validating against this set keeps a typo (or any future caller) from
@@ -2745,9 +2772,20 @@ class Database:
                 """,
                 artist_ids,
             ).fetchall()
+            catalogue: dict[int, int] = {}
             if len(artist_ids) > 1:
                 album_rows = self._drop_unproven_partners(
                     conn, artist_id, album_rows)
+                # Full catalogue size per row (not just the track-synced albums
+                # above) — the tie-break below keeps a cluster on whichever row
+                # actually holds the artist's catalogue.
+                catalogue = {
+                    r["artist_id"]: r["n"] for r in conn.execute(
+                        f"SELECT artist_id, count(*) AS n FROM albums"
+                        f" WHERE artist_id IN ({ph}) GROUP BY artist_id",
+                        artist_ids,
+                    )
+                }
             if len(album_rows) < 2:
                 return []
             albums = {r["id"]: dict(r) for r in album_rows}
@@ -2777,7 +2815,7 @@ class Database:
                     [a["title"] for a in group],
                 )
                 continue
-            survivor = dedupe.choose_survivor(group)
+            survivor = _choose_survivor_keeping_catalogue(group, catalogue)
             victims = [a for a in group if a["id"] != survivor["id"]]
             plans.append({
                 "survivor": survivor,

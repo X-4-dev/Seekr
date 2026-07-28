@@ -145,6 +145,20 @@ SECTIONS = (
                 default="1",
             ),
             Setting(
+                "SEEKR_DEDUPE_ACROSS_SAME_NAMED", KIND_PLAIN, "on",
+                "Let that merge also collapse a release held under a "
+                "SAME-NAMED artist row. MusicBrainz carries duplicate entities "
+                "for one artist and the discovery importers add them by MBID, "
+                "so the same release ends up under two rows — one marked owned "
+                "by the scan, the other left unowned and re-wanted forever. A "
+                "row must share a 4+ track release before it is paired, so two "
+                "genuinely different same-named artists are not merged. Off "
+                "keeps the per-artist behaviour only.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
                 "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",
                 "Default top-track count for the 'popular releases only' "
                 "wanted scope when adding or importing artists: the albums "

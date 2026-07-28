@@ -657,17 +657,21 @@ def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
     must never block the synced_at stamp, so it logs and returns 0. Cheap when
     there's nothing to do — one tracks read per artist (see db.dedupe_artist).
 
-    Runs across same-named artist rows. Syncing a twin is precisely when its
-    copy of a release the other row already holds becomes visible, so this is
-    the moment to collapse it — otherwise the duplicate persists at owned = 0
-    and every artist-level want re-targets it. The victim's alias is recorded
-    under its own artist, so the twin's next sync redirects rather than
-    re-creating the row.
+    Runs across same-named artist rows unless SEEKR_DEDUPE_ACROSS_SAME_NAMED is
+    off. Syncing a twin is precisely when its copy of a release the other row
+    already holds becomes visible, so this is the moment to collapse it —
+    otherwise the duplicate persists at owned = 0 and every artist-level want
+    re-targets it. The victim's alias is recorded under its own artist, so the
+    twin's next sync redirects rather than re-creating the row. It has its own
+    switch because it deletes rows belonging to an artist this sync is not even
+    for, and that is worth being able to stop without also giving up the
+    per-artist dedup.
     """
     if not settings.resolve_typed(db, "SEEKR_DEDUPE_ALBUMS"):
         return 0
+    across = settings.resolve_typed(db, "SEEKR_DEDUPE_ACROSS_SAME_NAMED")
     try:
-        plans = db.dedupe_artist(artist_id, across_same_named=True)
+        plans = db.dedupe_artist(artist_id, across_same_named=across)
     except Exception:
         log.exception("album dedup failed for artist %d", artist_id)
         return 0
