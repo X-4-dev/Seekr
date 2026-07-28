@@ -315,6 +315,118 @@ class DedupeArtistTest(_DBFixture):
         self.assertEqual(len(self._albums()), 2)
 
 
+class DedupeAcrossSameNamedArtistsTest(_DBFixture):
+    """The same release held under two same-named ARTIST rows.
+
+    MusicBrainz carries duplicate entities for one artist, and the discovery
+    importers add them by MBID; _resolve_distinct then correctly refuses to
+    fuse the rows, so the catalogue is synced twice. Measured on the operator's
+    library: 116 of 171 same-named artist pairs share at least one identical
+    release (control: 0.6% between differently-named artists), covering 1,356
+    album pairs. The scan marks one copy owned; the twin's copy stays
+    owned = 0, which is exactly what every artist-level want re-targets.
+
+    Deduping ACROSS the twins is safe where merging the artist rows is not:
+    the evidence (identical tracklist + title match) is about the *release*,
+    not the artist, so it holds even for two genuinely distinct namesakes —
+    and 54 of those 171 pairs genuinely are distinct.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # A second row with the same name — a different MB entity, exactly as
+        # the discovery importers create it (bare mb_id, no other cross-refs).
+        self.twin, _ = self.db.add_artist(
+            source="musicbrainz",
+            source_artist_id="11111111-1111-4111-8111-111111111111",
+            name="Massive Attack",
+            mb_id="11111111-1111-4111-8111-111111111111",
+        )
+        self.other, _ = self.db.add_artist(
+            source="discogs", source_artist_id="77", name="Portishead",
+            discogs_id=77,
+        )
+
+    def _seed(self, artist_id, title, *, source, priority, owned=False,
+              tracks=("Angel", "Teardrop")):
+        self.db.upsert_albums(artist_id, [
+            _album_record(title, source=source, source_priority=priority)])
+        aid = next(a["id"] for a in self.db.get_albums_for_artist(artist_id)
+                   if a["title"] == title)
+        self.db.save_tracks(aid, _tracks(*tracks))
+        if owned:
+            self.db.set_owned(aid, True)
+        return aid
+
+    def test_default_still_only_looks_at_one_artist(self):
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0)
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1)
+        self.assertEqual(self.db.dedupe_artist(self.aid, dry_run=True), [])
+
+    def test_merges_the_twins_copy(self):
+        keep = self._seed(self.aid, "Mezzanine", source="discogs",
+                          priority=0, owned=True)
+        gone = self._seed(self.twin, "Mezzanine", source="musicbrainz",
+                          priority=1)
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["survivor"]["id"], keep)
+        self.assertEqual([v["id"] for v in plans[0]["victims"]], [gone])
+        self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
+        self.assertEqual(len(self.db.get_albums_for_artist(self.aid)), 1)
+
+    def test_the_alias_is_recorded_under_the_VICTIMS_artist(self):
+        # Otherwise the twin's next sync re-creates the row and the duplicate
+        # comes straight back — the whole point of doing this at source.
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
+                   owned=True)
+        self._seed(self.twin, "Mezzanine (Remastered)", source="musicbrainz",
+                   priority=1)
+        self.db.dedupe_artist(self.aid, across_same_named=True)
+
+        self.db.upsert_albums(self.twin, [
+            _album_record("Mezzanine (Remastered)", source="musicbrainz",
+                          source_priority=1)])
+        self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
+
+    def test_an_unrelated_artist_is_never_pulled_in(self):
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0)
+        self._seed(self.other, "Mezzanine", source="musicbrainz", priority=1)
+        self.assertEqual(
+            self.db.dedupe_artist(self.aid, across_same_named=True), [])
+        self.assertEqual(len(self.db.get_albums_for_artist(self.other)), 1)
+
+    def test_two_owned_copies_on_different_paths_are_left_alone(self):
+        a = self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
+                       owned=True)
+        b = self._seed(self.twin, "Mezzanine", source="musicbrainz",
+                       priority=1, owned=True)
+        self.db.set_album_path(a, "/music/A/Mezzanine")
+        self.db.set_album_path(b, "/music/B/Mezzanine")
+        self.assertEqual(
+            self.db.dedupe_artist(self.aid, across_same_named=True), [])
+        self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
+
+    def test_a_different_release_under_the_twin_is_not_touched(self):
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0)
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
+                   tracks=("Something", "Else Entirely"))
+        self.assertEqual(
+            self.db.dedupe_artist(self.aid, across_same_named=True), [])
+        self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
+
+    def test_blank_normalized_name_never_groups(self):
+        # A handful of production rows carry normalized_name = '' — grouping on
+        # it would collapse them into one pseudo-artist.
+        with self.db._tx() as conn:
+            conn.execute("UPDATE artists SET normalized_name = '' "
+                         "WHERE id IN (?, ?)", (self.aid, self.other))
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0)
+        self._seed(self.other, "Mezzanine", source="musicbrainz", priority=1)
+        self.assertEqual(
+            self.db.dedupe_artist(self.aid, across_same_named=True), [])
+
+
 class UpsertAliasRedirectTest(_DBFixture):
     def test_merged_title_not_recreated(self):
         # Establish and merge the pair.

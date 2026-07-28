@@ -2604,8 +2604,33 @@ class Database:
     # redirects it instead of re-creating the duplicate.
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _same_named_artist_ids(
+        conn: sqlite3.Connection, artist_id: int,
+    ) -> list[int]:
+        """`artist_id` plus every other row sharing its normalized name.
+
+        MusicBrainz carries duplicate entities for one artist and the discovery
+        importers add them by MBID, so a library accumulates same-named twins
+        whose catalogues overlap. Rows with a blank normalized_name are excluded
+        rather than collapsed into one pseudo-artist (a few production rows
+        predate the column being populated).
+        """
+        row = conn.execute(
+            "SELECT normalized_name FROM artists WHERE id = ?", (artist_id,),
+        ).fetchone()
+        if row is None or not (row["normalized_name"] or "").strip():
+            return [artist_id]
+        return [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM artists WHERE normalized_name = ?"
+                " ORDER BY id", (row["normalized_name"],),
+            )
+        ]
+
     def dedupe_artist(
         self, artist_id: int, *, dry_run: bool = False,
+        across_same_named: bool = False,
     ) -> list[dict]:
         """Find and (unless dry_run) merge same-release duplicate albums for
         one artist.
@@ -2618,14 +2643,29 @@ class Database:
 
         Safe to call after every track sync: when no cluster is found it does a
         single tracks read and returns ``[]``.
+
+        With ``across_same_named`` the candidate pool widens to every artist row
+        sharing this one's normalized name. That is what catches the same
+        release held under a same-named twin — the largest identified cause of
+        albums the collection owns still reading ``owned = 0``, and therefore of
+        albums being re-wanted and re-downloaded. It stays sound even when the
+        two rows are genuinely different artists, because the merge rule tests
+        the *release* (identical tracklist plus a title match), not the artist;
+        merging the artist rows themselves would not be sound, since a third of
+        same-named pairs share no release at all.
         """
         with self._ro() as conn:
+            artist_ids = (
+                self._same_named_artist_ids(conn, artist_id)
+                if across_same_named else [artist_id]
+            )
+            ph = ",".join("?" * len(artist_ids))
             album_rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM albums
-                WHERE artist_id = ? AND tracks_synced_at IS NOT NULL
+                WHERE artist_id IN ({ph}) AND tracks_synced_at IS NOT NULL
                 """,
-                (artist_id,),
+                artist_ids,
             ).fetchall()
             if len(album_rows) < 2:
                 return []
@@ -2669,11 +2709,15 @@ class Database:
 
         now = _now()
         with self._tx() as conn:
+            touched = {artist_id}
             for plan in plans:
                 self._merge_album_group(
-                    conn, artist_id, plan["survivor"], plan["victims"], now,
+                    conn, plan["survivor"], plan["victims"], now,
                 )
-            self._refresh_artist_genres_for(conn, artist_id)
+                touched.add(plan["survivor"]["artist_id"])
+                touched.update(v["artist_id"] for v in plan["victims"])
+            for aid in sorted(touched):
+                self._refresh_artist_genres_for(conn, aid)
         # Victims were deleted (their album_genres links cascaded away) and the
         # survivor absorbed their genres, so the per-genre artist tally and the
         # album count both moved — mirror remove_artist and drop both caches.
@@ -2684,7 +2728,6 @@ class Database:
     def _merge_album_group(
         self,
         conn: sqlite3.Connection,
-        artist_id: int,
         survivor: dict,
         victims: list[dict],
         now: str,
@@ -2696,7 +2739,12 @@ class Database:
         highest-priority source label, any owned/monitored/wanted flag, filled
         gaps in year/thumb, and every source cross-ref id and genre. Each
         victim's normalized title is recorded as an alias before the victim is
-        deleted (its tracks and genre links cascade away)."""
+        deleted (its tracks and genre links cascade away).
+
+        A victim may belong to a *different* artist row than the survivor when
+        the caller deduped across same-named twins, so each alias is written
+        under the victim's own artist_id — that is the artist whose next sync
+        would otherwise re-create the row, which would undo the merge."""
         members = [survivor, *victims]
 
         # Best source = lowest source_priority number; ties keep the survivor.
@@ -2812,7 +2860,7 @@ class Database:
                 DO UPDATE SET album_id = excluded.album_id,
                               created_at = excluded.created_at
             """,
-            [(artist_id, v["normalized_title"], survivor["id"], now)
+            [(v["artist_id"], v["normalized_title"], survivor["id"], now)
              for v in victims],
         )
         conn.execute(

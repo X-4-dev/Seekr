@@ -656,20 +656,30 @@ def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
     Gated by SEEKR_DEDUPE_ALBUMS (default on) and best-effort: a dedup failure
     must never block the synced_at stamp, so it logs and returns 0. Cheap when
     there's nothing to do — one tracks read per artist (see db.dedupe_artist).
+
+    Runs across same-named artist rows. Syncing a twin is precisely when its
+    copy of a release the other row already holds becomes visible, so this is
+    the moment to collapse it — otherwise the duplicate persists at owned = 0
+    and every artist-level want re-targets it. The victim's alias is recorded
+    under its own artist, so the twin's next sync redirects rather than
+    re-creating the row.
     """
     if not settings.resolve_typed(db, "SEEKR_DEDUPE_ALBUMS"):
         return 0
     try:
-        plans = db.dedupe_artist(artist_id)
+        plans = db.dedupe_artist(artist_id, across_same_named=True)
     except Exception:
         log.exception("album dedup failed for artist %d", artist_id)
         return 0
     removed = sum(len(p["victims"]) for p in plans)
     for p in plans:
+        # Name the artist each victim came from: a cross-twin merge deletes a
+        # row belonging to an artist this sync was not even for, and that must
+        # not be invisible in the log.
         log.info(
             "dedupe: merged %s into %r (artist %d)",
-            [v["title"] for v in p["victims"]],
-            p["survivor"]["title"], artist_id,
+            ["%r (artist %d)" % (v["title"], v["artist_id"]) for v in p["victims"]],
+            p["survivor"]["title"], p["survivor"]["artist_id"],
         )
     return removed
 
