@@ -2778,9 +2778,31 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
 # name like "Defeated"). Deliberately conservative: '/' is excluded (it
 # appears in names like "AC/DC"), as are "and"/"with"/"x" (too common
 # inside real artist names).
+# How a directory name splits into the artists it credits. Taggers are wildly
+# inconsistent here, and every separator missing from this set costs a whole
+# folder: the numeric tag naming one contributor is rejected by
+# _name_matches_credit, the scan falls through to a Discogs name search for the
+# full credit string, and that finds nothing.
+#
+# Two classes, deliberately treated differently:
+#   - punctuation that joins credits even written tight ("$uicideboy$, Germ");
+#   - symbols that join credits ONLY when spaced. The whitespace is the entire
+#     signal: beets rewrites a "/" credit to "_" on disk, so "Ben Sims _ Mark
+#     Broom" is two artists while "AC_DC" — its "AC/DC" — is one, and
+#     "Dev_Null" is one either way.
+#
+# They are applied in two passes, tightest first, because a separator word can
+# occur INSIDE one artist's name: "1 X 1 X" is a real artist, and the punctuation
+# pass isolates it from its credit list exactly where the word pass would shred
+# it. Whatever the cautious split recovers, the aggressive one can never take.
+_CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
 _COLLAB_SEP_RE = re.compile(
-    r"\s*[,;&×]\s*"
-    r"|\s+(?:feat|ft|featuring|vs)\.?\s+",
+    r"\s*[,;&×•]\s*"
+    r"|\s+w?[+/_]\s+"
+    # The tail absorbs the punctuation taggers hang off these words:
+    # "vs.", "V's", "Presents...".
+    r"|\s+(?:feat|ft|featuring|vs|versus|v|and|with|meets?|presents?|pres|x)"
+    r"\b\.{0,3}'?s?\s+",
     re.IGNORECASE,
 )
 
@@ -2799,10 +2821,11 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     """
     if _name_matches(api_name, dir_name):
         return True
-    parts = [p for p in _COLLAB_SEP_RE.split(dir_name) if p.strip()]
-    if len(parts) <= 1:
-        return False
-    return any(_name_matches(api_name, p) for p in parts)
+    for sep in (_CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+        parts = [p for p in sep.split(dir_name) if p.strip()]
+        if len(parts) > 1 and any(_name_matches(api_name, p) for p in parts):
+            return True
+    return False
 
 
 @dataclass(slots=True)

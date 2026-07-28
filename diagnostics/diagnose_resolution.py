@@ -119,9 +119,12 @@ _SKIP_FOLDER_KEYS = frozenset(
 
 # Separators that join multiple artists in a collaboration folder name — mirror
 # of seekr's _COLLAB_SEP_RE.
+_CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
 _COLLAB_SEP_RE = re.compile(
-    r"\s*[,;&×]\s*"
-    r"|\s+(?:feat|ft|featuring|vs)\.?\s+",
+    r"\s*[,;&×•]\s*"
+    r"|\s+w?[+/_]\s+"
+    r"|\s+(?:feat|ft|featuring|vs|versus|v|and|with|meets?|presents?|pres|x)"
+    r"\b\.{0,3}'?s?\s+",
     re.IGNORECASE,
 )
 
@@ -135,10 +138,13 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
         return False
     if artist_lookup_key(api_name) == artist_lookup_key(dir_name):
         return True
-    parts = [p for p in _COLLAB_SEP_RE.split(dir_name) if p.strip()]
-    if len(parts) <= 1:
-        return False
-    return any(artist_lookup_key(api_name) == artist_lookup_key(p) for p in parts)
+    for sep in (_CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+        parts = [p for p in sep.split(dir_name) if p.strip()]
+        if len(parts) > 1 and any(
+                artist_lookup_key(api_name) == artist_lookup_key(p)
+                for p in parts):
+            return True
+    return False
 
 
 def _classify_id(value: str) -> str:

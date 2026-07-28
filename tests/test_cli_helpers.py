@@ -474,6 +474,82 @@ class NameMatchesCreditTest(unittest.TestCase):
             cli._name_matches_credit("Some Other Artist", "$uicideboy$, Germ")
         )
 
+    def test_spaced_symbol_separators(self):
+        # beets rewrites a "/" credit to "_" on disk, and taggers use "+".
+        # Spaced, these join two artists.
+        for api, dirname in (
+            ("Ben Sims", "Ben Sims _ Mark Broom"),
+            ("Mark Broom", "Ben Sims _ Mark Broom"),
+            ("Aphex Twin", "Aphex Twin / Gavin Bryars"),
+            ("Clarky", "Clarky + Dillinja"),
+            ("Burn in Noise", "Burn In Noise • Altruism"),
+            ("Lethal One", "Chris Liberator & Sterling Moss w_ Lethal One"),
+        ):
+            with self.subTest(dirname):
+                self.assertTrue(cli._name_matches_credit(api, dirname))
+
+    def test_unspaced_symbol_is_part_of_the_name(self):
+        # The whitespace is what distinguishes a credit separator from a
+        # character inside one artist's name. "AC/DC" reaches the filesystem as
+        # "AC_DC", and "Dev_Null" is one artist either way.
+        self.assertFalse(cli._name_matches_credit("AC", "AC_DC"))
+        self.assertFalse(cli._name_matches_credit("DC", "AC_DC"))
+        self.assertFalse(cli._name_matches_credit("Dev", "Dev_Null"))
+
+    def test_word_separators(self):
+        for api, dirname in (
+            ("Augustus Pablo", "Augustus Pablo And Rockers All Stars"),
+            ("Kölsch", "Kölsch And Michael Mayer"),
+            ("Darren Styles", "Darren Styles x Stonebank"),
+            ("Dosem", "Dosem X Gouryella"),
+            ("Africa Express", "Africa Express Presents... Terry Riley"),
+            ("Altern 8", "Altern 8 V's Evelyn King"),
+            ("Massive Attack", "Massive Attack V Mad Professor"),
+            ("MC Tunes", "MC Tunes Versus 808 State"),
+            ("The Skatalites", "The Skatalites Meet King Tubby"),
+            ("Caroline Roxy",
+             "Hannah Laing x Marlon Hoffstadt with Caroline Roxy"),
+        ):
+            with self.subTest(dirname):
+                self.assertTrue(cli._name_matches_credit(api, dirname))
+
+    def test_separator_word_inside_a_name_is_not_a_split(self):
+        # The words only separate when they stand alone between credits.
+        self.assertFalse(
+            cli._name_matches_credit("Max", "Maxwell"))
+        self.assertFalse(
+            cli._name_matches_credit("Something", "Something Corporate"))
+
+    def test_name_containing_a_separator_word_survives_a_punctuation_split(self):
+        # A real artist is called "1 X 1 X". Splitting the credit on punctuation
+        # isolates it exactly; splitting the same string on " x " shreds it. Try
+        # the tight punctuation split first and stop as soon as it matches, so
+        # the aggressive pass can never take a name the cautious one recovered.
+        self.assertTrue(cli._name_matches_credit(
+            "1 X 1 X", "1 X 1 X, Aert, Amour Noir, Vendex"))
+        # The aggressive pass still runs when punctuation alone finds nothing.
+        self.assertTrue(cli._name_matches_credit(
+            "Augustus Pablo", "Augustus Pablo And Rockers All Stars"))
+
+    def test_diagnostic_copy_agrees_with_the_cli(self):
+        # diagnose_resolution.py hand-copies this matcher to reproduce the
+        # scan's binding offline; a drift there makes the diagnostic lie.
+        from diagnostics import diagnose_resolution as dr
+        for api, dirname in (
+            ("Ben Sims", "Ben Sims _ Mark Broom"),
+            ("AC", "AC_DC"),
+            ("AC", "AC/DC"),
+            ("Augustus Pablo", "Augustus Pablo And Rockers All Stars"),
+            ("Dosem", "Dosem X Gouryella"),
+            ("Portishead", "Portishead"),
+            ("Some Other Artist", "$uicideboy$, Germ"),
+            ("Max", "Maxwell"),
+        ):
+            with self.subTest(dirname):
+                self.assertEqual(
+                    dr._name_matches_credit(api, dirname),
+                    cli._name_matches_credit(api, dirname))
+
 
 def _ctx():
     """Minimal _CollectionCtx stand-in for the resolver helpers: they only
