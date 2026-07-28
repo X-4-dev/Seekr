@@ -2,17 +2,19 @@
 # scripts, README). Everything below is runtime/generated and must NOT be
 # committed — it includes downloaded (copyrighted) music.
 
-# Shared transfer dirs (downloaded audio, moved/imported albums, review queue).
-# All three live under a SINGLE parent (media/) that is bind-mounted once, so moves
-# between them are intra-mount renames instead of cross-mount (EXDEV) copies — the
-# recommended prod layout. Ignore contents but keep the dirs present via .gitkeep so
-# the bind mount resolves.
+# Shared transfer dirs (downloaded audio, moved/imported albums, review queue, and
+# albums beets refused as already-in-library). All live under a SINGLE parent
+# (media/) that is bind-mounted once, so moves between them are intra-mount renames
+# instead of cross-mount (EXDEV) copies — the recommended prod layout. Ignore
+# contents but keep the dirs present via .gitkeep so the bind mount resolves.
 media/slskd_downloads/*
 !media/slskd_downloads/.gitkeep
 media/completed/*
 !media/completed/.gitkeep
 media/to_review/*
 !media/to_review/.gitkeep
+media/duplicates/*
+!media/duplicates/.gitkeep
 
 # Build/run logs.
 build.log

@@ -97,7 +97,7 @@ test-environment/
 Generated at runtime (git-ignored; safe to delete when the stack is down):
 
 ```
-├── media/{slskd_downloads,completed,to_review}/   # downloaded / imported / review-queue audio
+├── media/{slskd_downloads,completed,to_review,duplicates}/  # downloaded / imported / review-queue / already-in-library audio
 ├── slskd/  (everything except slskd.yml)           # slskd's own db, logs, shares, state
 ├── soularr/ (everything except config.ini)         # stats.db, caches, logs, beets config, lock
 ├── agent-music/  (everything except .gitkeep)       # real music you serve via the §12 overlay
@@ -746,8 +746,8 @@ these manually. Items 1–3 are forced by this Windows test box.
    `SCRIPT_INTERVAL` are replicated from repo prod-intent files — confirm against the real prod
    soularr/slskd compose.
 8. **Transfer dirs on a SINGLE parent mount** — soularr mounts `./media` once and `config.ini`
-   points `download_dir`/`processed_dir`/`needs_review_dir` at the
-   `media/{slskd_downloads,completed,to_review}` subdirs. This is deliberate: with three
+   points `download_dir`/`processed_dir`/`needs_review_dir`/`duplicates_dir` at the
+   `media/{slskd_downloads,completed,to_review,duplicates}` subdirs. This is deliberate: with
    *separate* bind mounts (as prod currently has), a completed-album move between them is
    cross-mount, so `os.rename` fails `EXDEV` and `shutil.move` falls back to a full recursive
    byte copy+delete — profiled as ~50% of soularr's on-CPU time under download load (import
