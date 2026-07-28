@@ -151,9 +151,10 @@ SECTIONS = (
                 "for one artist and the discovery importers add them by MBID, "
                 "so the same release ends up under two rows — one marked owned "
                 "by the scan, the other left unowned and re-wanted forever. A "
-                "row must share a 4+ track release before it is paired, so two "
-                "genuinely different same-named artists are not merged. Off "
-                "keeps the per-artist behaviour only.",
+                "row must share a multi-track release before it is paired, so "
+                "two genuinely different same-named artists — who can each have "
+                "a single of the same name — are not merged. Off keeps the "
+                "per-artist behaviour only.",
                 editable=True,
                 value_type="bool",
                 default="1",

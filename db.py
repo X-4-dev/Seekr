@@ -2632,13 +2632,20 @@ class Database:
     # ------------------------------------------------------------------
 
     # A cross-row merge needs a shared release at least this deep to prove the
-    # two rows are one artist. A one-track release's signature is just the
-    # single's title, so the tracklist test degenerates and only the title gate
-    # is left — and two genuinely different same-named artists can each have a
-    # single of the same name. Measured on the operator's library: 11 same-named
-    # pairs share nothing but one-track singles, and 54 of 171 pairs are
-    # genuinely distinct artists.
-    _PAIR_PROOF_MIN_TRACKS = 4
+    # two rows are one artist. What it must exclude is the one-track release,
+    # whose signature is just the single's title: the tracklist test degenerates
+    # there and only the title gate is left, and two genuinely different
+    # same-named artists can each have a single of the same name. Measured on
+    # the operator's library: 11 same-named pairs share nothing but one-track
+    # singles, and 54 of 171 pairs are genuinely distinct artists.
+    #
+    # Two is the operator's setting. It keeps the pairs whose deepest shared
+    # release is 2-3 tracks (14 of them) — two tracks in the same order under
+    # the same normalized titles is still a real fingerprint, just a shorter
+    # one. Raising it to 4 drops those 14 pairs; the one-track exclusion, which
+    # is the part that actually guards against distinct namesakes, holds at any
+    # value above 1.
+    _PAIR_PROOF_MIN_TRACKS = 2
 
     @staticmethod
     def _same_named_artist_ids(

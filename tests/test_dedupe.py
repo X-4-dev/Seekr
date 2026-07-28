@@ -434,8 +434,20 @@ class DedupeAcrossSameNamedArtistsTest(_DBFixture):
             self.db.dedupe_artist(self.aid, across_same_named=True), [])
         self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
 
+    def test_a_two_track_shared_release_is_enough_to_pair(self):
+        # _PAIR_PROOF_MIN_TRACKS is 2: two tracks in the same order under the
+        # same normalized titles is a short fingerprint but still a real one.
+        # This is the band the threshold choice actually decides.
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
+                   owned=True, tracks=("Angel", "Teardrop"))
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
+                   tracks=("Angel", "Teardrop"))
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
+
     def test_one_deep_shared_release_unlocks_the_pair_including_its_singles(self):
-        # Once a 4+ track release proves the two rows are one artist, the
+        # Once a multi-track release proves the two rows are one artist, the
         # release-level rule is trustworthy for that pair's singles too.
         self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
                    owned=True, tracks=("Angel", "Risingson", "Teardrop", "Inertia"))
