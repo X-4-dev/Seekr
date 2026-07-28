@@ -48,6 +48,24 @@ class FindMatchingAlbumTest(unittest.TestCase):
             cli.find_matching_album("dummy!", None, cands)["title"], "Dummy",
         )
 
+    def test_substring_must_land_on_token_boundaries(self):
+        # Mirror of the matching.py guard — the CLI hand-copies this matcher and
+        # the two drift silently. See tests/test_matching.py for the rationale.
+        for local, candidate in (
+            ("Minstrel in the Gallery", "A"),
+            ("All We Know Is Falling", "Now"),
+            ("God Forgives, I Don't", "Go"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    cli.find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_short_title_still_matches_as_a_whole_token(self):
+        m = cli.find_matching_album(
+            "C.M.B. (Expanded Edition)", None, [{"title": "C.M.B."}])
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"], "C.M.B.")
+
     def test_substring_shortest_wins(self):
         cands = [
             {"title": "Greatest Hits Deluxe Edition", "year": None},
@@ -1200,6 +1218,183 @@ class MarkOwnedMultiContributorTest(unittest.TestCase):
             self.assertEqual(ctx.stats.get("albums_not_matched"), 1)
             self.assertEqual(
                 [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
+
+class SameNamedArtistBindingTest(unittest.TestCase):
+    """A folder name held by SEVERAL monitored rows must not bind to an
+    arbitrary one. MusicBrainz genuinely has multiple artists of the same name,
+    and the discovery importers mint a bare-MB twin alongside the established
+    row, so the index routinely holds 2-3 rows for one name. The files' own
+    artist-id tags say which one the folder belongs to; use them."""
+
+    UUID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    UUID_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    def _ctx(self, **caches):
+        return cli._CollectionCtx(
+            client=None, dry_run=False, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_deezer_tag_picks_the_twin_that_owns_the_catalogue(self):
+        # The real shape: an established row carrying the Deezer cross-ref, and
+        # a newer bare-MB twin of the same name. The files carry the numeric
+        # Deezer artist id, which names the established row.
+        established = cli.ArtistRecord(
+            artist_id=3137, name="Culture Shock", deezer_id=410770)
+        twin = cli.ArtistRecord(
+            artist_id=16089, name="Culture Shock", mb_id=self.UUID_B)
+        ctx = self._ctx(by_deezer={410770: established})
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(
+                ctx, "Culture Shock", [established, twin], ["410770"]),
+            [established])
+        self.assertEqual(ctx.stats.get("artists_same_named_narrowed_by_tag"), 1)
+
+    def test_mb_tag_picks_the_named_twin(self):
+        wrong = cli.ArtistRecord(artist_id=16732, name="Channel X",
+                                 mb_id=self.UUID_A)
+        right = cli.ArtistRecord(artist_id=16404, name="Channel X",
+                                 mb_id=self.UUID_B)
+        ctx = self._ctx(by_mb={self.UUID_A: wrong, self.UUID_B: right})
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(
+                ctx, "Channel X", [wrong, right], [self.UUID_B]),
+            [right])
+
+    def test_tags_naming_none_of_them_keeps_every_row(self):
+        # No evidence either way: search BOTH rather than guess one. The album
+        # matcher already owns under every artist that lists the release, so a
+        # superset is safe where an arbitrary pick is silently wrong.
+        a = cli.ArtistRecord(artist_id=1, name="Signs", mb_id=self.UUID_A)
+        b = cli.ArtistRecord(artist_id=2, name="Signs", mb_id=self.UUID_B)
+        ctx = self._ctx()
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(ctx, "Signs", [a, b], ["999999"]),
+            [a, b])
+        self.assertEqual(ctx.stats.get("artists_same_named_ambiguous"), 1)
+
+    def test_no_tags_keeps_every_row(self):
+        a = cli.ArtistRecord(artist_id=1, name="Signs", mb_id=self.UUID_A)
+        b = cli.ArtistRecord(artist_id=2, name="Signs", mb_id=self.UUID_B)
+        ctx = self._ctx()
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(ctx, "Signs", [a, b], []), [a, b])
+
+    def test_single_row_is_returned_untouched(self):
+        only = cli.ArtistRecord(artist_id=1, name="Portishead", deezer_id=7)
+        ctx = self._ctx(by_deezer={7: only})
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(ctx, "Portishead", [only], ["7"]),
+            [only])
+        # Not an ambiguity, so neither counter moves.
+        self.assertEqual(ctx.stats, {})
+
+    def test_tag_naming_a_differently_named_row_is_ignored(self):
+        # A numeric tag can collide across the Discogs/Deezer id spaces. Only
+        # rows already in the same-named set are eligible, so a collision onto
+        # an unrelated artist can never drag the folder off its name.
+        a = cli.ArtistRecord(artist_id=1, name="Signs", mb_id=self.UUID_A)
+        b = cli.ArtistRecord(artist_id=2, name="Signs", mb_id=self.UUID_B)
+        stranger = cli.ArtistRecord(artist_id=3, name="Someone Else",
+                                    discogs_id=555)
+        ctx = self._ctx(by_discogs={555: stranger})
+        self.assertEqual(
+            cli._narrow_same_named_by_tags(ctx, "Signs", [a, b], ["555"]),
+            [a, b])
+
+
+class SameNamedArtistScanTest(unittest.TestCase):
+    """End-to-end: the album lives under the established twin, but the /artists
+    list returns the bare twin last. Before the fix the last-wins name index
+    bound the folder to the empty twin and the album was reported 'no match'."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_unique_name_reads_no_tags_when_not_adding_artists(self):
+        # Narrowing is the only reason --no-add-artists needs artist tags, so a
+        # name only one row holds must not pay an ID3 parse per artist dir.
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([], [])), \
+             patch.object(cli, "_read_artist_dir_tag_ids",
+                          return_value=[]) as tags:
+            cli._run_scan(self.root, dry_run=False, add_artists=False)
+        tags.assert_not_called()
+
+    def test_twinned_name_reads_tags_even_when_not_adding_artists(self):
+        _music_tree(self.root, {"Culture Shock": ["Holiday (2015)"]})
+        fake = _FakeClient(
+            artists=[
+                {"id": 3137, "name": "Culture Shock", "deezer_id": 410770},
+                {"id": 16089, "name": "Culture Shock",
+                 "mb_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+            ],
+            albums_by_id={
+                3137: [{"id": 100, "title": "Holiday", "year": 2015,
+                        "owned": 0}],
+                16089: [],
+            },
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([], [])), \
+             patch.object(cli, "_read_artist_dir_tag_ids",
+                          return_value=["410770"]) as tags:
+            cli._run_scan(self.root, dry_run=False, add_artists=False)
+        tags.assert_called_once()
+        own = [pl for p, pl in fake.post_payloads if p == "/albums/own"]
+        self.assertEqual(own[0]["items"][0]["album_id"], 100)
+
+    def test_album_owned_under_the_twin_the_tags_name(self):
+        _music_tree(self.root, {"Culture Shock": ["Holiday (2015)"]})
+        fake = _FakeClient(
+            artists=[
+                {"id": 3137, "name": "Culture Shock", "deezer_id": 410770},
+                # Written last → wins the last-wins index today.
+                {"id": 16089, "name": "Culture Shock",
+                 "mb_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
+            ],
+            albums_by_id={
+                3137: [{"id": 100, "title": "Holiday", "year": 2015,
+                        "owned": 0}],
+                16089: [],
+            },
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_artist_dir_tag_ids",
+                          return_value=["410770"]), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([], [])):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        own = [pl for p, pl in fake.post_payloads if p == "/albums/own"]
+        self.assertEqual(
+            own, [{"items": [{"album_id": 100,
+                              "path": "Culture Shock/Holiday (2015)"}]}])
 
 
 if __name__ == "__main__":

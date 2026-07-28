@@ -29,12 +29,32 @@ YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 FUZZY_RATIO = 0.85
 MIN_FUZZY_LEN = 8
 
-# Roman numerals i–xii mapped to Arabic digits. Applied symmetrically to
-# both local and remote titles in fuzzy matching so "Step I" ↔ "Step 1".
-_ROMAN_MAP = {
+# Numbers written as anything other than digits, mapped to digits and applied
+# symmetrically to both titles ("Step I" ↔ "Step 1", "Volume One" ↔ "Volume 1").
+#
+# This is load-bearing for the fuzzy tier, not a convenience. That tier's only
+# protection against collapsing numbered siblings is _digit_multiset, which sees
+# DIGITS — so a sibling numbered in words or in a roman numeral outside this map
+# arrives with an empty multiset on both sides and is waved through on character
+# ratio alone. Measured on a real library: 4,216 sibling pairs were mutually
+# fuzzy-matchable that way ("Biophilia Remixes, Part Five" ↔ "… Part Seven",
+# ratio 0.909), and folding them also joined 619 groups that were one release
+# written both ways ("Anjunabeats, Volume One" ↔ "Anjunabeats Volume 1").
+#
+# Roman numerals are listed explicitly rather than parsed: a general parser
+# reads common English words as numerals ("MIX" = 1009), and album titles are
+# full of them.
+_NUMBER_MAP = {
     "i": "1", "ii": "2", "iii": "3", "iv": "4",
     "v": "5", "vi": "6", "vii": "7", "viii": "8",
     "ix": "9", "x": "10", "xi": "11", "xii": "12",
+    "xiii": "13", "xiv": "14", "xv": "15", "xvi": "16",
+    "xvii": "17", "xviii": "18", "xix": "19", "xx": "20",
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
 }
 
 # Words that taggers and Discogs add/omit inconsistently around part numbers.
@@ -136,12 +156,13 @@ def strip_disambiguation(name: str) -> str:
     return _DISAMBIG_SUFFIX_RE.sub("", name)
 
 
-def _fold_roman(norm: str) -> str:
-    """Replace standalone roman numeral tokens with Arabic equivalents.
+def _fold_numbers(norm: str) -> str:
+    """Replace standalone roman-numeral and number-word tokens with digits.
 
     Applied to already-normalized (casefolded, punct-stripped) strings.
-    Symmetrically maps both sides, so the DB never needs to change."""
-    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+    Symmetrically maps both sides, so the DB never needs to change. Whole
+    tokens only — "Someone" and "Mixtape" are untouched."""
+    return " ".join(_NUMBER_MAP.get(tok, tok) for tok in norm.split())
 
 
 def _digit_multiset(value: str) -> list[str]:
@@ -221,6 +242,64 @@ def normalize_genre(value: str) -> str:
 T = TypeVar("T", bound=dict)
 
 
+# Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
+# the format words taggers append ("EP", "LP", "Vol"); the rest are the English
+# function words a title can collapse to once punctuation is stripped — note
+# normalize_title rewrites "&" to "and", so a decorative "... & ..." becomes
+# exactly "and".
+_UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "no",
+}
+
+
+def _token_forms(raw: str, norm: str) -> tuple[str, ...]:
+    """Normalized forms of a title to compare on token boundaries.
+
+    ``normalize_title`` strips "_" with no replacement so that "4_00 AM" and
+    "4:00 AM" agree. On a split release the same "_" stands in for a "/" and
+    welds two words into one — "Plumpy Chunks_Electric Disco" becomes
+    "plumpy chunkselectric disco" — which hides the token boundary the substring
+    tier needs. So an underscored title is also offered with "_" as a separator.
+    Both forms are tried and either may match; the underscore is genuinely
+    ambiguous, exactly as ``artist_path_fold_key`` treats it for artist names.
+    """
+    if "_" not in raw:
+        return (norm,)
+    alt = normalize_title(raw.replace("_", " "))
+    return (norm,) if alt == norm else (norm, alt)
+
+
+def _contains_token_run(a_norm: str, b_norm: str) -> bool:
+    """True when one normalized title contains the other as a whole run of tokens.
+
+    The substring tier used a bare ``in``, which made any one- or two-character
+    album title a substring of nearly every folder name — a wildcard inside its
+    own artist's catalogue. Measured on a real library: "Now" matched "All We
+    Know Is Falling" (inside "know"), "Go" matched "God Forgives, I Don't",
+    "A" matched "Minstrel in the Gallery", and 55 such albums had already been
+    marked owned. That is doubly wrong: the real album stays unowned, and an
+    album the collection does not have looks owned, so it is never fetched.
+
+    The guard is token alignment rather than a minimum length, because short
+    titles are perfectly valid when they stand on their own — "C.M.B." really is
+    the album behind "C.M.B. (Expanded Edition)". Keep this in sync with the
+    hand-copied matcher in the ``seekr`` CLI.
+    """
+    a, b = a_norm.split(), b_norm.split()
+    if len(a) > len(b):
+        a, b = b, a
+    if not a:
+        return False
+    # A title that normalizes to a single throwaway word would still match
+    # anything containing that word ("A Song For Jeffrey" -> "A",
+    # "Armand Van Helden EP" -> "EP"). If the album really is titled "EP", its
+    # folder is "EP (year)" and the exact tier has already claimed it, so this
+    # only ever discards a wrong answer.
+    if len(a) == 1 and a[0] in _UNSPECIFIC_TOKENS:
+        return False
+    return any(b[i:i + len(a)] == a for i in range(len(b) - len(a) + 1))
+
+
 def find_matching_album(
     local_title: str,
     local_year: Optional[int],
@@ -234,7 +313,9 @@ def find_matching_album(
     Strategy (deterministic, in priority order):
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
-      3. Substring match (shortest title wins — most specific)
+      3. Substring match on TOKEN BOUNDARIES (shortest title wins — most
+         specific). Aligned to whole tokens so a one-character title is not a
+         substring of every folder name; see _contains_token_run.
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
          "Sunshine Part 3" ↔ "Sunshine 3")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
@@ -273,6 +354,9 @@ def find_matching_album(
             )
         return None
 
+    # Computed once: the substring tier compares every candidate against these.
+    local_forms = _token_forms(local_title, local_norm)
+
     exact_year: list[T] = []
     exact_title: list[T] = []
     substring: list[T] = []
@@ -295,7 +379,9 @@ def find_matching_album(
                 and abs(int(remote_year) - int(local_year)) <= YEAR_TOLERANCE
             ):
                 exact_year.append(candidate)
-        elif local_norm in remote_norm or remote_norm in local_norm:
+        elif any(_contains_token_run(a, b)
+                 for a in local_forms
+                 for b in _token_forms(title, remote_norm)):
             substring.append(candidate)
 
     if exact_year:
@@ -310,19 +396,19 @@ def find_matching_album(
     # Tier 4: roman numeral folding + noise-token tolerance.
     # "Step I" ↔ "Step 1" (roman) and "Sunshine Part 3" ↔ "Sunshine 3"
     # (noise token "part" dropped on one side) both land here.
-    roman_local = _fold_roman(local_norm)
-    local_tokens = roman_local.split()
+    folded_local = _fold_numbers(local_norm)
+    local_tokens = folded_local.split()
     tier4: list[T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        if roman_local == roman_remote:
+        if folded_local == folded_remote:
             tier4.append(candidate)
-        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+        elif _noise_token_equivalent(local_tokens, folded_remote.split()):
             tier4.append(candidate)
 
     if tier4:
@@ -354,19 +440,19 @@ def find_matching_album(
     # carries the same digit runs — the digit guard is what stops numbered
     # siblings ("Vol 1"/"Vol 2", "Step II"/"Step III") from collapsing. Short
     # titles are excluded: there one edit swings the ratio too far to trust.
-    local_digits = _digit_multiset(roman_local)
+    local_digits = _digit_multiset(folded_local)
     best_ratio = 0.0
     best: Optional[T] = None
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if len(folded_remote) < MIN_FUZZY_LEN or len(folded_local) < MIN_FUZZY_LEN:
             continue
-        if _digit_multiset(roman_remote) != local_digits:
+        if _digit_multiset(folded_remote) != local_digits:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio < FUZZY_RATIO:
             continue
         # Prefer the closest match; break ties by earliest year then shortest

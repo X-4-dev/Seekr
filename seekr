@@ -213,12 +213,28 @@ YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
 FUZZY_RATIO = 0.85
 MIN_FUZZY_LEN = 8
 
-# Roman numerals i–xii mapped to Arabic digits, applied symmetrically in
-# fuzzy matching so "Step I" ↔ "Step 1".
-_ROMAN_MAP = {
+# Numbers written as anything other than digits, mapped to digits and applied
+# symmetrically to both titles ("Step I" ↔ "Step 1", "Volume One" ↔ "Volume 1").
+#
+# Load-bearing for the fuzzy tier: its only protection against collapsing
+# numbered siblings is _digit_multiset, which sees DIGITS, so a sibling numbered
+# in words or in a roman numeral outside this map arrives with an empty multiset
+# on both sides and is waved through on character ratio alone. Measured on the
+# production snapshot: 4,216 sibling pairs were mutually fuzzy-matchable that way
+# ("Biophilia Remixes, Part Five" ↔ "… Part Seven", 0.909), and folding them also
+# joined 619 groups that were one release written both ways. Roman numerals are
+# listed rather than parsed — a general parser reads "MIX" as 1009.
+_NUMBER_MAP = {
     "i": "1", "ii": "2", "iii": "3", "iv": "4",
     "v": "5", "vi": "6", "vii": "7", "viii": "8",
     "ix": "9", "x": "10", "xi": "11", "xii": "12",
+    "xiii": "13", "xiv": "14", "xv": "15", "xvi": "16",
+    "xvii": "17", "xviii": "18", "xix": "19", "xx": "20",
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
 }
 
 # Words taggers/Discogs add or omit inconsistently around part numbers.
@@ -263,7 +279,7 @@ def normalize_title(value: str) -> str:
 _T = TypeVar("_T", bound=dict)
 
 
-# NOTE: _symbol_key, _fold_roman, _noise_token_equivalent, _digit_multiset and
+# NOTE: _symbol_key, _fold_numbers, _noise_token_equivalent, _digit_multiset and
 # find_matching_album below are a verbatim port of matching.py. The `seekr`
 # CLI ships standalone on the host (not in the server image), so it can't
 # import matching.py — keep the two copies in sync when either changes.
@@ -280,10 +296,11 @@ def _symbol_key(value: str) -> str:
     return value
 
 
-def _fold_roman(norm: str) -> str:
-    """Replace standalone roman numeral tokens with Arabic equivalents.
-    Applied to already-normalized strings; symmetric, so the DB is untouched."""
-    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+def _fold_numbers(norm: str) -> str:
+    """Replace standalone roman-numeral and number-word tokens with digits.
+    Applied to already-normalized strings; symmetric, so the DB is untouched.
+    Whole tokens only — "Someone" and "Mixtape" are untouched."""
+    return " ".join(_NUMBER_MAP.get(tok, tok) for tok in norm.split())
 
 
 def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
@@ -314,6 +331,65 @@ def _digit_multiset(value: str) -> list[str]:
     return sorted(_DIGIT_RUN_RE.findall(value))
 
 
+# Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
+# the format words taggers append ("EP", "LP", "Vol"); the rest are the English
+# function words a title can collapse to once punctuation is stripped — note
+# normalize_title rewrites "&" to "and", so a decorative "... & ..." becomes
+# exactly "and". Mirror of matching.py.
+_UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "no",
+}
+
+
+def _token_forms(raw: str, norm: str) -> tuple[str, ...]:
+    """Normalized forms of a title to compare on token boundaries.
+
+    ``normalize_title`` strips "_" with no replacement so that "4_00 AM" and
+    "4:00 AM" agree. On a split release the same "_" stands in for a "/" and
+    welds two words into one — "Plumpy Chunks_Electric Disco" becomes
+    "plumpy chunkselectric disco" — which hides the token boundary the substring
+    tier needs. So an underscored title is also offered with "_" as a separator.
+    Both forms are tried and either may match; the underscore is genuinely
+    ambiguous, exactly as ``artist_path_fold_key`` treats it for artist names.
+    Mirror of matching.py.
+    """
+    if "_" not in raw:
+        return (norm,)
+    alt = normalize_title(raw.replace("_", " "))
+    return (norm,) if alt == norm else (norm, alt)
+
+
+def _contains_token_run(a_norm: str, b_norm: str) -> bool:
+    """True when one normalized title contains the other as a whole run of tokens.
+
+    The substring tier used a bare ``in``, which made any one- or two-character
+    album title a substring of nearly every folder name — a wildcard inside its
+    own artist's catalogue. Measured on the production snapshot: "Now" matched
+    "All We Know Is Falling" (inside "know"), "Go" matched "God Forgives, I
+    Don't", "A" matched "Minstrel in the Gallery"; 63 folders bound this way and
+    55 were already marked owned. That is doubly wrong — the real album stays
+    unowned, and an album the collection does not have looks owned, so it is
+    never fetched.
+
+    The guard is token alignment rather than a minimum length, because short
+    titles are perfectly valid when they stand on their own — "C.M.B." really is
+    the album behind "C.M.B. (Expanded Edition)". Mirror of matching.py.
+    """
+    a, b = a_norm.split(), b_norm.split()
+    if len(a) > len(b):
+        a, b = b, a
+    if not a:
+        return False
+    # A title that normalizes to a single throwaway word would still match
+    # anything containing that word ("A Song For Jeffrey" -> "A",
+    # "Armand Van Helden EP" -> "EP"). If the album really is titled "EP", its
+    # folder is "EP (year)" and the exact tier has already claimed it, so this
+    # only ever discards a wrong answer.
+    if len(a) == 1 and a[0] in _UNSPECIFIC_TOKENS:
+        return False
+    return any(b[i:i + len(a)] == a for i in range(len(b) - len(a) + 1))
+
+
 def find_matching_album(
     local_title: str,
     local_year: Optional[int],
@@ -326,7 +402,9 @@ def find_matching_album(
     Strategy (deterministic, in priority order):
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
-      3. Substring match (shortest title wins — most specific)
+      3. Substring match on TOKEN BOUNDARIES (shortest title wins — most
+         specific). Aligned to whole tokens so a one-character title is not a
+         substring of every folder name; see _contains_token_run.
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
          "Sunshine Part 3" ↔ "Sunshine 3")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
@@ -363,6 +441,9 @@ def find_matching_album(
             )
         return None
 
+    # Computed once: the substring tier compares every candidate against these.
+    local_forms = _token_forms(local_title, local_norm)
+
     exact_year: list[_T] = []
     exact_title: list[_T] = []
     substring: list[_T] = []
@@ -385,7 +466,9 @@ def find_matching_album(
                 and abs(int(remote_year) - int(local_year)) <= YEAR_TOLERANCE
             ):
                 exact_year.append(candidate)
-        elif local_norm in remote_norm or remote_norm in local_norm:
+        elif any(_contains_token_run(a, b)
+                 for a in local_forms
+                 for b in _token_forms(title, remote_norm)):
             substring.append(candidate)
 
     if exact_year:
@@ -398,19 +481,19 @@ def find_matching_album(
         return min(substring, key=lambda c: len(c.get(title_key, "")))
 
     # Tier 4: roman numeral folding + noise-token tolerance.
-    roman_local = _fold_roman(local_norm)
-    local_tokens = roman_local.split()
+    folded_local = _fold_numbers(local_norm)
+    local_tokens = folded_local.split()
     tier4: list[_T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        if roman_local == roman_remote:
+        if folded_local == folded_remote:
             tier4.append(candidate)
-        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+        elif _noise_token_equivalent(local_tokens, folded_remote.split()):
             tier4.append(candidate)
 
     if tier4:
@@ -437,19 +520,19 @@ def find_matching_album(
 
     # Tier 6: fuzzy — typos/spelling drift, guarded by a digit-run match and a
     # minimum length so numbered siblings and short titles never collapse.
-    local_digits = _digit_multiset(roman_local)
+    local_digits = _digit_multiset(folded_local)
     best_ratio = 0.0
     best: Optional[_T] = None
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if len(folded_remote) < MIN_FUZZY_LEN or len(folded_local) < MIN_FUZZY_LEN:
             continue
-        if _digit_multiset(roman_remote) != local_digits:
+        if _digit_multiset(folded_remote) != local_digits:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio < FUZZY_RATIO:
             continue
         key = (ratio, -(candidate.get(year_key) or 9999),
@@ -522,8 +605,8 @@ def _classify_no_match(
             None, 0.0,
         )
 
-    roman_local = _fold_roman(local_norm)
-    local_digits = _digit_multiset(roman_local)
+    folded_local = _fold_numbers(local_norm)
+    local_digits = _digit_multiset(folded_local)
 
     # Nearest candidate by raw similarity, with no guards applied, so we can
     # explain *why* a near-identical title was still rejected.
@@ -535,15 +618,15 @@ def _classify_no_match(
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best = candidate
-            best_digits_match = _digit_multiset(roman_remote) == local_digits
-            best_remote_len = len(roman_remote)
+            best_digits_match = _digit_multiset(folded_remote) == local_digits
+            best_remote_len = len(folded_remote)
 
     if best is None:
         return NoMatchDiagnosis(
@@ -560,7 +643,7 @@ def _classify_no_match(
     # guard first and it gates the tier entirely, so attribute to length before
     # digits when both would fire — fixing the digits wouldn't help while a
     # title is still too short.
-    local_too_short = len(roman_local) < MIN_FUZZY_LEN
+    local_too_short = len(folded_local) < MIN_FUZZY_LEN
     remote_too_short = best_remote_len < MIN_FUZZY_LEN
     if best_ratio >= FUZZY_RATIO and (local_too_short or remote_too_short):
         if local_too_short and remote_too_short:
@@ -2234,16 +2317,33 @@ def _scan_one_artist_dir(
 
     rec = _lookup_artist_by_dir_name(ctx, artist_name)
     if rec is not None:
+        # A name can be held by several monitored rows; pick the one(s) the
+        # files' artist tags name rather than whichever the index happened to
+        # keep. Pure in-memory narrowing — it adds nothing and calls nothing.
+        same_named = ctx.monitored_by_name_all.get(
+            artist_lookup_key(rec.name), [rec])
+        # Tags cost an ID3 parse per artist dir, so read them only where they
+        # can change something: the Mode-A rebind (add_artists) or an actual
+        # same-name collision. A uniquely-named folder under --no-add-artists
+        # pays nothing, exactly as before.
+        tag_ids = (
+            _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
+            if ID3 is not None and (add_artists or len(same_named) > 1)
+            else []
+        )
+        bound = _narrow_same_named_by_tags(
+            ctx, artist_name, same_named, tag_ids)
         # Mode-A guard: a same-named row captures the folder by name and
         # otherwise ignores the files' authoritative MB album-artist tag. If
         # that tag names a *different* MB artist, rebind to it instead of
-        # force-fitting the folder under the wrong same-named row.
+        # force-fitting the folder under the wrong same-named row. Only when the
+        # binding is down to one row — with several still in play the tags have
+        # already had their say, and running this on an arbitrary member is the
+        # very arbitrariness the narrowing above removes.
         override = None
-        if add_artists and ID3 is not None:
-            tag_ids = _read_artist_dir_tag_ids(
-                changed_dirs, ID3, ID3NoHeaderError)
+        if add_artists and ID3 is not None and len(bound) == 1:
             override = _scan_tag_identity_override(
-                ctx, artist_name, rec, tag_ids)
+                ctx, artist_name, bound[0], tag_ids)
         if override and all(i == -1 for i in override):
             # Dry-run: every rebind target is a placeholder add, so there's no
             # real row to mark albums owned against — report and move on. (A
@@ -2255,7 +2355,8 @@ def _scan_one_artist_dir(
         # Drop any stray placeholder so a partial dry-run rebind (one sibling
         # already monitored, another a placeholder add) never reaches
         # GET /artists/-1/albums.
-        artist_ids = [i for i in override if i != -1] if override else [rec.artist_id]
+        artist_ids = ([i for i in override if i != -1] if override
+                      else [r.artist_id for r in bound])
     elif not add_artists:
         _bump(ctx, "artists_not_in_db")
         return contributions
@@ -2311,6 +2412,7 @@ def _run_scan(
     # monitored directories) and the cross-ref caches the import-collection
     # resolver uses for dedup when adding a missing artist.
     by_name: dict[str, ArtistRecord] = {}
+    by_name_all: dict[str, list[ArtistRecord]] = {}
     by_path_fold: dict[str, list[ArtistRecord]] = {}
     by_discogs: dict[int, ArtistRecord] = {}
     by_mb: dict[str, ArtistRecord] = {}
@@ -2320,6 +2422,7 @@ def _run_scan(
         if rec is None:
             continue
         by_name[artist_lookup_key(rec.name)] = rec
+        by_name_all.setdefault(artist_lookup_key(rec.name), []).append(rec)
         by_path_fold.setdefault(artist_path_fold_key(rec.name), []).append(rec)
         if rec.discogs_id is not None:
             by_discogs[rec.discogs_id] = rec
@@ -2338,6 +2441,7 @@ def _run_scan(
         stats_lock=threading.Lock(), unmatched=[],
         unmatched_lock=threading.Lock(),
         monitored_by_path_fold=by_path_fold,
+        monitored_by_name_all=by_name_all,
         music_root=music_root, diagnose=diagnose,
     )
 
@@ -2757,9 +2861,31 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
 # name like "Defeated"). Deliberately conservative: '/' is excluded (it
 # appears in names like "AC/DC"), as are "and"/"with"/"x" (too common
 # inside real artist names).
+# How a directory name splits into the artists it credits. Taggers are wildly
+# inconsistent here, and every separator missing from this set costs a whole
+# folder: the numeric tag naming one contributor is rejected by
+# _name_matches_credit, the scan falls through to a Discogs name search for the
+# full credit string, and that finds nothing.
+#
+# Two classes, deliberately treated differently:
+#   - punctuation that joins credits even written tight ("$uicideboy$, Germ");
+#   - symbols that join credits ONLY when spaced. The whitespace is the entire
+#     signal: beets rewrites a "/" credit to "_" on disk, so "Ben Sims _ Mark
+#     Broom" is two artists while "AC_DC" — its "AC/DC" — is one, and
+#     "Dev_Null" is one either way.
+#
+# They are applied in two passes, tightest first, because a separator word can
+# occur INSIDE one artist's name: "1 X 1 X" is a real artist, and the punctuation
+# pass isolates it from its credit list exactly where the word pass would shred
+# it. Whatever the cautious split recovers, the aggressive one can never take.
+_CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
 _COLLAB_SEP_RE = re.compile(
-    r"\s*[,;&×]\s*"
-    r"|\s+(?:feat|ft|featuring|vs)\.?\s+",
+    r"\s*[,;&×•]\s*"
+    r"|\s+w?[+/_]\s+"
+    # The tail absorbs the punctuation taggers hang off these words:
+    # "vs.", "V's", "Presents...".
+    r"|\s+(?:feat|ft|featuring|vs|versus|v|and|with|meets?|presents?|pres|x)"
+    r"\b\.{0,3}'?s?\s+",
     re.IGNORECASE,
 )
 
@@ -2778,10 +2904,11 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     """
     if _name_matches(api_name, dir_name):
         return True
-    parts = [p for p in _COLLAB_SEP_RE.split(dir_name) if p.strip()]
-    if len(parts) <= 1:
-        return False
-    return any(_name_matches(api_name, p) for p in parts)
+    for sep in (_CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+        parts = [p for p in sep.split(dir_name) if p.strip()]
+        if len(parts) > 1 and any(_name_matches(api_name, p) for p in parts):
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -3118,6 +3245,14 @@ class _CollectionCtx:
     # the same lock.
     monitored_by_path_fold: dict[str, list[ArtistRecord]] = field(
         default_factory=dict)
+    # Every row sharing a name key, not just the last one written. MusicBrainz
+    # genuinely holds several artists of one name, and the discovery importers
+    # mint a bare-MB twin beside the established row, so ~180 names in a real
+    # library map to 2-3 rows. monitored_by_name keeps the single-row fast path
+    # for callers that only need *an* artist; this is what the scan narrows with
+    # the files' own artist-id tags. Populated alongside it, under the same lock.
+    monitored_by_name_all: dict[str, list[ArtistRecord]] = field(
+        default_factory=dict)
     # Root the scan walks; album-dir paths are reported to the server
     # relative to this so the container-side SEEKR_MUSIC_ROOT can resolve
     # them. None disables path reporting.
@@ -3385,8 +3520,90 @@ def _register_in_cache(ctx: _CollectionCtx, rec: ArtistRecord) -> None:
     if rec.deezer_id is not None:
         ctx.monitored_by_deezer[rec.deezer_id] = rec
     ctx.monitored_by_name[artist_lookup_key(rec.name)] = rec
+    ctx.monitored_by_name_all.setdefault(
+        artist_lookup_key(rec.name), []).append(rec)
     ctx.monitored_by_path_fold.setdefault(
         artist_path_fold_key(rec.name), []).append(rec)
+
+
+def _rows_named_by_tag(
+    ctx: _CollectionCtx, tag_id: str,
+) -> list[ArtistRecord]:
+    """Monitored rows a raw artist tag id points at, across every namespace.
+
+    Unlike _cache_hit_for_tag_id this applies NO name check, because the only
+    caller intersects the result with a set of rows that already share the
+    folder's exact name — so a numeric id colliding across the Discogs and
+    Deezer spaces can never drag a folder onto an unrelated artist. It can at
+    worst pick the wrong one of two identically-named rows, which is what the
+    caller does arbitrarily today.
+    """
+    cls = _classify_id(tag_id)
+    if cls == "musicbrainz":
+        if tag_id in _VA_MB_UUIDS:
+            return []
+        rec = ctx.monitored_by_mb.get(tag_id)
+        return [rec] if rec is not None else []
+    if cls == "numeric":
+        n = int(tag_id)
+        return [r for r in (ctx.monitored_by_discogs.get(n),
+                            ctx.monitored_by_deezer.get(n)) if r is not None]
+    return []
+
+
+def _narrow_same_named_by_tags(
+    ctx: _CollectionCtx, artist_name: str,
+    recs: list[ArtistRecord], tag_ids: list[str],
+) -> list[ArtistRecord]:
+    """Pick which of several identically-named monitored rows a folder means.
+
+    The name index used to be last-wins, so a folder whose name several rows
+    share bound to whichever was written last — routinely the newer, near-empty
+    twin a discovery importer created, leaving the established row's copy of the
+    release unowned and re-wantable. The folder's own files know better: they
+    carry the artist id beets matched, and in a real library that id names the
+    correct row for essentially every such folder.
+
+    Entirely in-memory: it only intersects the tags against caches the scan has
+    already loaded, so disambiguating costs no upstream call. Rows outside
+    `recs` are never eligible, which bounds a wrong tag to picking the wrong
+    same-named row rather than an unrelated artist.
+
+    With no usable tag the set is returned WHOLE rather than narrowed to a
+    guess. _scan_mark_owned_for_dir already matches against every artist id it
+    is given and owns the release under each that lists it, so searching a
+    superset is safe where an arbitrary pick is silently wrong — the same
+    reasoning as the collaboration split. (The path-fold lookup refuses an
+    ambiguous match instead, because folding is lossy and can collapse two
+    genuinely different names; these rows share a name exactly.)
+    """
+    if len(recs) < 2:
+        return recs
+    eligible = {r.artist_id: r for r in recs}
+    named: list[ArtistRecord] = []
+    seen: set[int] = set()
+    for tag_id in tag_ids:
+        for hit in _rows_named_by_tag(ctx, tag_id):
+            if hit.artist_id in eligible and hit.artist_id not in seen:
+                seen.add(hit.artist_id)
+                named.append(eligible[hit.artist_id])
+    if named:
+        _bump(ctx, "artists_same_named_narrowed_by_tag")
+        log.info(
+            "artist dir %r is held by %d monitored rows (%s); its files' tags "
+            "name %s",
+            artist_name, len(recs), ", ".join(str(r.artist_id) for r in recs),
+            ", ".join(str(r.artist_id) for r in named),
+        )
+        return named
+    _bump(ctx, "artists_same_named_ambiguous")
+    log.warning(
+        "artist dir %r is held by %d monitored rows (%s) and its files carry "
+        "no tag naming any of them — searching all of them. Re-tag the folder "
+        "so its artist id resolves, or remove the duplicate rows.",
+        artist_name, len(recs), ", ".join(str(r.artist_id) for r in recs),
+    )
+    return recs
 
 
 def _lookup_artist_by_dir_name(
@@ -4072,6 +4289,7 @@ def _run_import_collection(
     try:
         by_discogs, by_mb, by_deezer = get_monitored_artists_by_cross_ref(c)
         by_name: dict[str, ArtistRecord] = {}
+        by_name_all: dict[str, list[ArtistRecord]] = {}
         by_path_fold: dict[str, list[ArtistRecord]] = {}
         seen: set[int] = set()
         for tbl in (by_discogs.values(), by_mb.values(), by_deezer.values()):
@@ -4080,6 +4298,8 @@ def _run_import_collection(
                     continue
                 seen.add(id(rec))
                 by_name[artist_lookup_key(rec.name)] = rec
+                by_name_all.setdefault(
+                    artist_lookup_key(rec.name), []).append(rec)
                 by_path_fold.setdefault(
                     artist_path_fold_key(rec.name), []).append(rec)
 
@@ -4090,6 +4310,7 @@ def _run_import_collection(
             monitored_by_deezer=by_deezer,
             monitored_by_name=by_name,
             monitored_by_path_fold=by_path_fold,
+            monitored_by_name_all=by_name_all,
             monitored_lock=threading.Lock(),
             stats={
                 "artists_added": 0,
