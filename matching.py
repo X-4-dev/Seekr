@@ -29,12 +29,32 @@ YEAR_DIR_RE = re.compile(r"^(.*?)\s*\((\d{4})\)\s*$")
 FUZZY_RATIO = 0.85
 MIN_FUZZY_LEN = 8
 
-# Roman numerals i–xii mapped to Arabic digits. Applied symmetrically to
-# both local and remote titles in fuzzy matching so "Step I" ↔ "Step 1".
-_ROMAN_MAP = {
+# Numbers written as anything other than digits, mapped to digits and applied
+# symmetrically to both titles ("Step I" ↔ "Step 1", "Volume One" ↔ "Volume 1").
+#
+# This is load-bearing for the fuzzy tier, not a convenience. That tier's only
+# protection against collapsing numbered siblings is _digit_multiset, which sees
+# DIGITS — so a sibling numbered in words or in a roman numeral outside this map
+# arrives with an empty multiset on both sides and is waved through on character
+# ratio alone. Measured on a real library: 4,216 sibling pairs were mutually
+# fuzzy-matchable that way ("Biophilia Remixes, Part Five" ↔ "… Part Seven",
+# ratio 0.909), and folding them also joined 619 groups that were one release
+# written both ways ("Anjunabeats, Volume One" ↔ "Anjunabeats Volume 1").
+#
+# Roman numerals are listed explicitly rather than parsed: a general parser
+# reads common English words as numerals ("MIX" = 1009), and album titles are
+# full of them.
+_NUMBER_MAP = {
     "i": "1", "ii": "2", "iii": "3", "iv": "4",
     "v": "5", "vi": "6", "vii": "7", "viii": "8",
     "ix": "9", "x": "10", "xi": "11", "xii": "12",
+    "xiii": "13", "xiv": "14", "xv": "15", "xvi": "16",
+    "xvii": "17", "xviii": "18", "xix": "19", "xx": "20",
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
 }
 
 # Words that taggers and Discogs add/omit inconsistently around part numbers.
@@ -136,12 +156,13 @@ def strip_disambiguation(name: str) -> str:
     return _DISAMBIG_SUFFIX_RE.sub("", name)
 
 
-def _fold_roman(norm: str) -> str:
-    """Replace standalone roman numeral tokens with Arabic equivalents.
+def _fold_numbers(norm: str) -> str:
+    """Replace standalone roman-numeral and number-word tokens with digits.
 
     Applied to already-normalized (casefolded, punct-stripped) strings.
-    Symmetrically maps both sides, so the DB never needs to change."""
-    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+    Symmetrically maps both sides, so the DB never needs to change. Whole
+    tokens only — "Someone" and "Mixtape" are untouched."""
+    return " ".join(_NUMBER_MAP.get(tok, tok) for tok in norm.split())
 
 
 def _digit_multiset(value: str) -> list[str]:
@@ -375,19 +396,19 @@ def find_matching_album(
     # Tier 4: roman numeral folding + noise-token tolerance.
     # "Step I" ↔ "Step 1" (roman) and "Sunshine Part 3" ↔ "Sunshine 3"
     # (noise token "part" dropped on one side) both land here.
-    roman_local = _fold_roman(local_norm)
-    local_tokens = roman_local.split()
+    folded_local = _fold_numbers(local_norm)
+    local_tokens = folded_local.split()
     tier4: list[T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        if roman_local == roman_remote:
+        if folded_local == folded_remote:
             tier4.append(candidate)
-        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+        elif _noise_token_equivalent(local_tokens, folded_remote.split()):
             tier4.append(candidate)
 
     if tier4:
@@ -419,19 +440,19 @@ def find_matching_album(
     # carries the same digit runs — the digit guard is what stops numbered
     # siblings ("Vol 1"/"Vol 2", "Step II"/"Step III") from collapsing. Short
     # titles are excluded: there one edit swings the ratio too far to trust.
-    local_digits = _digit_multiset(roman_local)
+    local_digits = _digit_multiset(folded_local)
     best_ratio = 0.0
     best: Optional[T] = None
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if len(folded_remote) < MIN_FUZZY_LEN or len(folded_local) < MIN_FUZZY_LEN:
             continue
-        if _digit_multiset(roman_remote) != local_digits:
+        if _digit_multiset(folded_remote) != local_digits:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio < FUZZY_RATIO:
             continue
         # Prefer the closest match; break ties by earliest year then shortest

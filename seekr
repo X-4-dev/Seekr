@@ -213,12 +213,28 @@ YEAR_TOLERANCE = 1  # ±1 year — reissues, vinyl/CD release date drift, etc.
 FUZZY_RATIO = 0.85
 MIN_FUZZY_LEN = 8
 
-# Roman numerals i–xii mapped to Arabic digits, applied symmetrically in
-# fuzzy matching so "Step I" ↔ "Step 1".
-_ROMAN_MAP = {
+# Numbers written as anything other than digits, mapped to digits and applied
+# symmetrically to both titles ("Step I" ↔ "Step 1", "Volume One" ↔ "Volume 1").
+#
+# Load-bearing for the fuzzy tier: its only protection against collapsing
+# numbered siblings is _digit_multiset, which sees DIGITS, so a sibling numbered
+# in words or in a roman numeral outside this map arrives with an empty multiset
+# on both sides and is waved through on character ratio alone. Measured on the
+# production snapshot: 4,216 sibling pairs were mutually fuzzy-matchable that way
+# ("Biophilia Remixes, Part Five" ↔ "… Part Seven", 0.909), and folding them also
+# joined 619 groups that were one release written both ways. Roman numerals are
+# listed rather than parsed — a general parser reads "MIX" as 1009.
+_NUMBER_MAP = {
     "i": "1", "ii": "2", "iii": "3", "iv": "4",
     "v": "5", "vi": "6", "vii": "7", "viii": "8",
     "ix": "9", "x": "10", "xi": "11", "xii": "12",
+    "xiii": "13", "xiv": "14", "xv": "15", "xvi": "16",
+    "xvii": "17", "xviii": "18", "xix": "19", "xx": "20",
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18",
+    "nineteen": "19", "twenty": "20",
 }
 
 # Words taggers/Discogs add or omit inconsistently around part numbers.
@@ -263,7 +279,7 @@ def normalize_title(value: str) -> str:
 _T = TypeVar("_T", bound=dict)
 
 
-# NOTE: _symbol_key, _fold_roman, _noise_token_equivalent, _digit_multiset and
+# NOTE: _symbol_key, _fold_numbers, _noise_token_equivalent, _digit_multiset and
 # find_matching_album below are a verbatim port of matching.py. The `seekr`
 # CLI ships standalone on the host (not in the server image), so it can't
 # import matching.py — keep the two copies in sync when either changes.
@@ -280,10 +296,11 @@ def _symbol_key(value: str) -> str:
     return value
 
 
-def _fold_roman(norm: str) -> str:
-    """Replace standalone roman numeral tokens with Arabic equivalents.
-    Applied to already-normalized strings; symmetric, so the DB is untouched."""
-    return " ".join(_ROMAN_MAP.get(tok, tok) for tok in norm.split())
+def _fold_numbers(norm: str) -> str:
+    """Replace standalone roman-numeral and number-word tokens with digits.
+    Applied to already-normalized strings; symmetric, so the DB is untouched.
+    Whole tokens only — "Someone" and "Mixtape" are untouched."""
+    return " ".join(_NUMBER_MAP.get(tok, tok) for tok in norm.split())
 
 
 def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
@@ -464,19 +481,19 @@ def find_matching_album(
         return min(substring, key=lambda c: len(c.get(title_key, "")))
 
     # Tier 4: roman numeral folding + noise-token tolerance.
-    roman_local = _fold_roman(local_norm)
-    local_tokens = roman_local.split()
+    folded_local = _fold_numbers(local_norm)
+    local_tokens = folded_local.split()
     tier4: list[_T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        if roman_local == roman_remote:
+        if folded_local == folded_remote:
             tier4.append(candidate)
-        elif _noise_token_equivalent(local_tokens, roman_remote.split()):
+        elif _noise_token_equivalent(local_tokens, folded_remote.split()):
             tier4.append(candidate)
 
     if tier4:
@@ -503,19 +520,19 @@ def find_matching_album(
 
     # Tier 6: fuzzy — typos/spelling drift, guarded by a digit-run match and a
     # minimum length so numbered siblings and short titles never collapse.
-    local_digits = _digit_multiset(roman_local)
+    local_digits = _digit_multiset(folded_local)
     best_ratio = 0.0
     best: Optional[_T] = None
     for candidate in candidates:
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if len(roman_remote) < MIN_FUZZY_LEN or len(roman_local) < MIN_FUZZY_LEN:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if len(folded_remote) < MIN_FUZZY_LEN or len(folded_local) < MIN_FUZZY_LEN:
             continue
-        if _digit_multiset(roman_remote) != local_digits:
+        if _digit_multiset(folded_remote) != local_digits:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio < FUZZY_RATIO:
             continue
         key = (ratio, -(candidate.get(year_key) or 9999),
@@ -588,8 +605,8 @@ def _classify_no_match(
             None, 0.0,
         )
 
-    roman_local = _fold_roman(local_norm)
-    local_digits = _digit_multiset(roman_local)
+    folded_local = _fold_numbers(local_norm)
+    local_digits = _digit_multiset(folded_local)
 
     # Nearest candidate by raw similarity, with no guards applied, so we can
     # explain *why* a near-identical title was still rejected.
@@ -601,15 +618,15 @@ def _classify_no_match(
         title = candidate.get(title_key)
         if not title:
             continue
-        roman_remote = _fold_roman(normalize_title(title))
-        if not roman_remote:
+        folded_remote = _fold_numbers(normalize_title(title))
+        if not folded_remote:
             continue
-        ratio = SequenceMatcher(None, roman_local, roman_remote).ratio()
+        ratio = SequenceMatcher(None, folded_local, folded_remote).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best = candidate
-            best_digits_match = _digit_multiset(roman_remote) == local_digits
-            best_remote_len = len(roman_remote)
+            best_digits_match = _digit_multiset(folded_remote) == local_digits
+            best_remote_len = len(folded_remote)
 
     if best is None:
         return NoMatchDiagnosis(
@@ -626,7 +643,7 @@ def _classify_no_match(
     # guard first and it gates the tier entirely, so attribute to length before
     # digits when both would fire — fixing the digits wouldn't help while a
     # title is still too short.
-    local_too_short = len(roman_local) < MIN_FUZZY_LEN
+    local_too_short = len(folded_local) < MIN_FUZZY_LEN
     remote_too_short = best_remote_len < MIN_FUZZY_LEN
     if best_ratio >= FUZZY_RATIO and (local_too_short or remote_too_short):
         if local_too_short and remote_too_short:
