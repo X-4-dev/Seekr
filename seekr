@@ -609,6 +609,35 @@ def artist_lookup_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold().strip()
 
 
+# Characters a tagger must replace to put an artist name on a filesystem. beets'
+# stock `replace:` rules cover path separators, the Windows-reserved set, and a
+# leading or trailing dot; every one of them becomes "_". The replacement is
+# lossy and not invertible — "_" could have been any of these, or a real
+# underscore — so matching folds them all, plus "_" itself, onto one placeholder
+# rather than trying to guess which character was lost.
+#
+# Interior dots are folded too. beets only replaces a *trailing* one, but that is
+# enough: "R.E.M." on disk is "R.E.M_", and only folding every dot makes the two
+# compare equal without special-casing position.
+_PATH_SANITISED_CHARS = '\\/<>:"?*|._'
+_PATH_FOLD_TABLE = {ord(ch): "_" for ch in _PATH_SANITISED_CHARS}
+
+
+def artist_path_fold_key(name: str) -> str:
+    """Lookup key tolerant of the character loss a filesystem forces on a name.
+
+    'R.E.M.' can't be a directory, so a tagger writes 'R.E.M_' — and no amount of
+    normalising makes those equal, which is why an artist like that is never
+    matched by name and its albums never get marked owned.
+
+    Strictly a FALLBACK for artist_lookup_key: folding is lossy, so it can map
+    two genuinely different artists ('AC/DC' and 'AC.DC') onto one key. Callers
+    must use it only when the exact key missed, and must refuse to guess when it
+    is ambiguous — see _lookup_artist_by_dir_name.
+    """
+    return artist_lookup_key(name).translate(_PATH_FOLD_TABLE)
+
+
 # ===========================================================================
 # § client — typed-failure HTTP wrapper around the seekr API
 #
@@ -2203,7 +2232,7 @@ def _scan_one_artist_dir(
             _bump(ctx, "artists_skipped_unchanged")
         return contributions
 
-    rec = ctx.monitored_by_name.get(artist_lookup_key(artist_name))
+    rec = _lookup_artist_by_dir_name(ctx, artist_name)
     if rec is not None:
         # Mode-A guard: a same-named row captures the folder by name and
         # otherwise ignores the files' authoritative MB album-artist tag. If
@@ -2282,6 +2311,7 @@ def _run_scan(
     # monitored directories) and the cross-ref caches the import-collection
     # resolver uses for dedup when adding a missing artist.
     by_name: dict[str, ArtistRecord] = {}
+    by_path_fold: dict[str, list[ArtistRecord]] = {}
     by_discogs: dict[int, ArtistRecord] = {}
     by_mb: dict[str, ArtistRecord] = {}
     by_deezer: dict[int, ArtistRecord] = {}
@@ -2290,6 +2320,7 @@ def _run_scan(
         if rec is None:
             continue
         by_name[artist_lookup_key(rec.name)] = rec
+        by_path_fold.setdefault(artist_path_fold_key(rec.name), []).append(rec)
         if rec.discogs_id is not None:
             by_discogs[rec.discogs_id] = rec
         if rec.mb_id:
@@ -2306,6 +2337,7 @@ def _run_scan(
         monitored_lock=threading.Lock(), stats=stats,
         stats_lock=threading.Lock(), unmatched=[],
         unmatched_lock=threading.Lock(),
+        monitored_by_path_fold=by_path_fold,
         music_root=music_root, diagnose=diagnose,
     )
 
@@ -3079,6 +3111,13 @@ class _CollectionCtx:
     stats_lock: threading.Lock
     unmatched: list[tuple[str, str, Optional[int]]]
     unmatched_lock: threading.Lock
+    # Fallback index for artist directories whose name the filesystem forced a
+    # tagger to alter (see artist_path_fold_key). Folding is lossy, so this maps
+    # a key to EVERY artist that folds onto it and the lookup refuses to guess
+    # when there is more than one. Populated alongside monitored_by_name, under
+    # the same lock.
+    monitored_by_path_fold: dict[str, list[ArtistRecord]] = field(
+        default_factory=dict)
     # Root the scan walks; album-dir paths are reported to the server
     # relative to this so the container-side SEEKR_MUSIC_ROOT can resolve
     # them. None disables path reporting.
@@ -3346,6 +3385,43 @@ def _register_in_cache(ctx: _CollectionCtx, rec: ArtistRecord) -> None:
     if rec.deezer_id is not None:
         ctx.monitored_by_deezer[rec.deezer_id] = rec
     ctx.monitored_by_name[artist_lookup_key(rec.name)] = rec
+    ctx.monitored_by_path_fold.setdefault(
+        artist_path_fold_key(rec.name), []).append(rec)
+
+
+def _lookup_artist_by_dir_name(
+    ctx: _CollectionCtx, artist_name: str,
+) -> Optional[ArtistRecord]:
+    """Find the monitored artist an artist DIRECTORY belongs to.
+
+    Exact name first. Only if that misses does the path fold run — an artist a
+    filesystem forced the tagger to rename ('R.E.M.' -> 'R.E.M_') has no exact
+    key and would otherwise never be found, taking its whole discography with it.
+
+    An ambiguous fold is refused rather than guessed: it means two real artists
+    differ only in characters the filesystem destroyed, and picking one would
+    mark albums owned under the wrong artist — silently, and in a way the next
+    scan would repeat. Better to leave the folder unmatched, where --diagnose
+    reports it.
+    """
+    rec = ctx.monitored_by_name.get(artist_lookup_key(artist_name))
+    if rec is not None:
+        return rec
+    folded = ctx.monitored_by_path_fold.get(artist_path_fold_key(artist_name))
+    if not folded:
+        return None
+    distinct = {r.artist_id: r for r in folded}
+    if len(distinct) > 1:
+        log.warning(
+            "artist dir %r folds onto %d monitored artists (%s) — refusing to "
+            "guess which one; rename the directory to disambiguate.",
+            artist_name, len(distinct),
+            ", ".join(sorted(r.name for r in distinct.values())),
+        )
+        _bump(ctx, "artists_ambiguous_path_fold")
+        return None
+    _bump(ctx, "artists_matched_via_path_fold")
+    return next(iter(distinct.values()))
 
 
 def _add_resolved_artist(
@@ -3996,6 +4072,7 @@ def _run_import_collection(
     try:
         by_discogs, by_mb, by_deezer = get_monitored_artists_by_cross_ref(c)
         by_name: dict[str, ArtistRecord] = {}
+        by_path_fold: dict[str, list[ArtistRecord]] = {}
         seen: set[int] = set()
         for tbl in (by_discogs.values(), by_mb.values(), by_deezer.values()):
             for rec in tbl:
@@ -4003,6 +4080,8 @@ def _run_import_collection(
                     continue
                 seen.add(id(rec))
                 by_name[artist_lookup_key(rec.name)] = rec
+                by_path_fold.setdefault(
+                    artist_path_fold_key(rec.name), []).append(rec)
 
         ctx = _CollectionCtx(
             client=c, dry_run=dry_run, monitor_mode=monitor_mode,
@@ -4010,6 +4089,7 @@ def _run_import_collection(
             monitored_by_mb=by_mb,
             monitored_by_deezer=by_deezer,
             monitored_by_name=by_name,
+            monitored_by_path_fold=by_path_fold,
             monitored_lock=threading.Lock(),
             stats={
                 "artists_added": 0,
