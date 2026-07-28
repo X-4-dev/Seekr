@@ -2234,16 +2234,33 @@ def _scan_one_artist_dir(
 
     rec = _lookup_artist_by_dir_name(ctx, artist_name)
     if rec is not None:
+        # A name can be held by several monitored rows; pick the one(s) the
+        # files' artist tags name rather than whichever the index happened to
+        # keep. Pure in-memory narrowing — it adds nothing and calls nothing.
+        same_named = ctx.monitored_by_name_all.get(
+            artist_lookup_key(rec.name), [rec])
+        # Tags cost an ID3 parse per artist dir, so read them only where they
+        # can change something: the Mode-A rebind (add_artists) or an actual
+        # same-name collision. A uniquely-named folder under --no-add-artists
+        # pays nothing, exactly as before.
+        tag_ids = (
+            _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
+            if ID3 is not None and (add_artists or len(same_named) > 1)
+            else []
+        )
+        bound = _narrow_same_named_by_tags(
+            ctx, artist_name, same_named, tag_ids)
         # Mode-A guard: a same-named row captures the folder by name and
         # otherwise ignores the files' authoritative MB album-artist tag. If
         # that tag names a *different* MB artist, rebind to it instead of
-        # force-fitting the folder under the wrong same-named row.
+        # force-fitting the folder under the wrong same-named row. Only when the
+        # binding is down to one row — with several still in play the tags have
+        # already had their say, and running this on an arbitrary member is the
+        # very arbitrariness the narrowing above removes.
         override = None
-        if add_artists and ID3 is not None:
-            tag_ids = _read_artist_dir_tag_ids(
-                changed_dirs, ID3, ID3NoHeaderError)
+        if add_artists and ID3 is not None and len(bound) == 1:
             override = _scan_tag_identity_override(
-                ctx, artist_name, rec, tag_ids)
+                ctx, artist_name, bound[0], tag_ids)
         if override and all(i == -1 for i in override):
             # Dry-run: every rebind target is a placeholder add, so there's no
             # real row to mark albums owned against — report and move on. (A
@@ -2255,7 +2272,8 @@ def _scan_one_artist_dir(
         # Drop any stray placeholder so a partial dry-run rebind (one sibling
         # already monitored, another a placeholder add) never reaches
         # GET /artists/-1/albums.
-        artist_ids = [i for i in override if i != -1] if override else [rec.artist_id]
+        artist_ids = ([i for i in override if i != -1] if override
+                      else [r.artist_id for r in bound])
     elif not add_artists:
         _bump(ctx, "artists_not_in_db")
         return contributions
@@ -2311,6 +2329,7 @@ def _run_scan(
     # monitored directories) and the cross-ref caches the import-collection
     # resolver uses for dedup when adding a missing artist.
     by_name: dict[str, ArtistRecord] = {}
+    by_name_all: dict[str, list[ArtistRecord]] = {}
     by_path_fold: dict[str, list[ArtistRecord]] = {}
     by_discogs: dict[int, ArtistRecord] = {}
     by_mb: dict[str, ArtistRecord] = {}
@@ -2320,6 +2339,7 @@ def _run_scan(
         if rec is None:
             continue
         by_name[artist_lookup_key(rec.name)] = rec
+        by_name_all.setdefault(artist_lookup_key(rec.name), []).append(rec)
         by_path_fold.setdefault(artist_path_fold_key(rec.name), []).append(rec)
         if rec.discogs_id is not None:
             by_discogs[rec.discogs_id] = rec
@@ -2338,6 +2358,7 @@ def _run_scan(
         stats_lock=threading.Lock(), unmatched=[],
         unmatched_lock=threading.Lock(),
         monitored_by_path_fold=by_path_fold,
+        monitored_by_name_all=by_name_all,
         music_root=music_root, diagnose=diagnose,
     )
 
@@ -3118,6 +3139,14 @@ class _CollectionCtx:
     # the same lock.
     monitored_by_path_fold: dict[str, list[ArtistRecord]] = field(
         default_factory=dict)
+    # Every row sharing a name key, not just the last one written. MusicBrainz
+    # genuinely holds several artists of one name, and the discovery importers
+    # mint a bare-MB twin beside the established row, so ~180 names in a real
+    # library map to 2-3 rows. monitored_by_name keeps the single-row fast path
+    # for callers that only need *an* artist; this is what the scan narrows with
+    # the files' own artist-id tags. Populated alongside it, under the same lock.
+    monitored_by_name_all: dict[str, list[ArtistRecord]] = field(
+        default_factory=dict)
     # Root the scan walks; album-dir paths are reported to the server
     # relative to this so the container-side SEEKR_MUSIC_ROOT can resolve
     # them. None disables path reporting.
@@ -3385,8 +3414,90 @@ def _register_in_cache(ctx: _CollectionCtx, rec: ArtistRecord) -> None:
     if rec.deezer_id is not None:
         ctx.monitored_by_deezer[rec.deezer_id] = rec
     ctx.monitored_by_name[artist_lookup_key(rec.name)] = rec
+    ctx.monitored_by_name_all.setdefault(
+        artist_lookup_key(rec.name), []).append(rec)
     ctx.monitored_by_path_fold.setdefault(
         artist_path_fold_key(rec.name), []).append(rec)
+
+
+def _rows_named_by_tag(
+    ctx: _CollectionCtx, tag_id: str,
+) -> list[ArtistRecord]:
+    """Monitored rows a raw artist tag id points at, across every namespace.
+
+    Unlike _cache_hit_for_tag_id this applies NO name check, because the only
+    caller intersects the result with a set of rows that already share the
+    folder's exact name — so a numeric id colliding across the Discogs and
+    Deezer spaces can never drag a folder onto an unrelated artist. It can at
+    worst pick the wrong one of two identically-named rows, which is what the
+    caller does arbitrarily today.
+    """
+    cls = _classify_id(tag_id)
+    if cls == "musicbrainz":
+        if tag_id in _VA_MB_UUIDS:
+            return []
+        rec = ctx.monitored_by_mb.get(tag_id)
+        return [rec] if rec is not None else []
+    if cls == "numeric":
+        n = int(tag_id)
+        return [r for r in (ctx.monitored_by_discogs.get(n),
+                            ctx.monitored_by_deezer.get(n)) if r is not None]
+    return []
+
+
+def _narrow_same_named_by_tags(
+    ctx: _CollectionCtx, artist_name: str,
+    recs: list[ArtistRecord], tag_ids: list[str],
+) -> list[ArtistRecord]:
+    """Pick which of several identically-named monitored rows a folder means.
+
+    The name index used to be last-wins, so a folder whose name several rows
+    share bound to whichever was written last — routinely the newer, near-empty
+    twin a discovery importer created, leaving the established row's copy of the
+    release unowned and re-wantable. The folder's own files know better: they
+    carry the artist id beets matched, and in a real library that id names the
+    correct row for essentially every such folder.
+
+    Entirely in-memory: it only intersects the tags against caches the scan has
+    already loaded, so disambiguating costs no upstream call. Rows outside
+    `recs` are never eligible, which bounds a wrong tag to picking the wrong
+    same-named row rather than an unrelated artist.
+
+    With no usable tag the set is returned WHOLE rather than narrowed to a
+    guess. _scan_mark_owned_for_dir already matches against every artist id it
+    is given and owns the release under each that lists it, so searching a
+    superset is safe where an arbitrary pick is silently wrong — the same
+    reasoning as the collaboration split. (The path-fold lookup refuses an
+    ambiguous match instead, because folding is lossy and can collapse two
+    genuinely different names; these rows share a name exactly.)
+    """
+    if len(recs) < 2:
+        return recs
+    eligible = {r.artist_id: r for r in recs}
+    named: list[ArtistRecord] = []
+    seen: set[int] = set()
+    for tag_id in tag_ids:
+        for hit in _rows_named_by_tag(ctx, tag_id):
+            if hit.artist_id in eligible and hit.artist_id not in seen:
+                seen.add(hit.artist_id)
+                named.append(eligible[hit.artist_id])
+    if named:
+        _bump(ctx, "artists_same_named_narrowed_by_tag")
+        log.info(
+            "artist dir %r is held by %d monitored rows (%s); its files' tags "
+            "name %s",
+            artist_name, len(recs), ", ".join(str(r.artist_id) for r in recs),
+            ", ".join(str(r.artist_id) for r in named),
+        )
+        return named
+    _bump(ctx, "artists_same_named_ambiguous")
+    log.warning(
+        "artist dir %r is held by %d monitored rows (%s) and its files carry "
+        "no tag naming any of them — searching all of them. Re-tag the folder "
+        "so its artist id resolves, or remove the duplicate rows.",
+        artist_name, len(recs), ", ".join(str(r.artist_id) for r in recs),
+    )
+    return recs
 
 
 def _lookup_artist_by_dir_name(
@@ -4072,6 +4183,7 @@ def _run_import_collection(
     try:
         by_discogs, by_mb, by_deezer = get_monitored_artists_by_cross_ref(c)
         by_name: dict[str, ArtistRecord] = {}
+        by_name_all: dict[str, list[ArtistRecord]] = {}
         by_path_fold: dict[str, list[ArtistRecord]] = {}
         seen: set[int] = set()
         for tbl in (by_discogs.values(), by_mb.values(), by_deezer.values()):
@@ -4080,6 +4192,8 @@ def _run_import_collection(
                     continue
                 seen.add(id(rec))
                 by_name[artist_lookup_key(rec.name)] = rec
+                by_name_all.setdefault(
+                    artist_lookup_key(rec.name), []).append(rec)
                 by_path_fold.setdefault(
                     artist_path_fold_key(rec.name), []).append(rec)
 
@@ -4090,6 +4204,7 @@ def _run_import_collection(
             monitored_by_deezer=by_deezer,
             monitored_by_name=by_name,
             monitored_by_path_fold=by_path_fold,
+            monitored_by_name_all=by_name_all,
             monitored_lock=threading.Lock(),
             stats={
                 "artists_added": 0,
