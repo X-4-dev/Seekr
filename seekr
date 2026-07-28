@@ -992,6 +992,13 @@ def fetch_mb_release(c: SeekrClient, mb_release_id: str) -> Any:
     return _fetch_source_artist(c, f"/sources/musicbrainz/releases/{mb_release_id}")
 
 
+def fetch_mb_release_group_xref(c: SeekrClient, release_group_id: str) -> Any:
+    """200 -> {id, title, deezer_album_id|None, discogs_master_id|None};
+    404 -> None; else _RequestFailed."""
+    return _fetch_source_artist(
+        c, f"/sources/musicbrainz/release-groups/{release_group_id}")
+
+
 def fetch_discogs_release(c: SeekrClient, discogs_release_id: int) -> Any:
     """200 -> {id, title, master_id|None}; 404 -> None; else _RequestFailed."""
     return _fetch_source_artist(c, f"/sources/discogs/releases/{discogs_release_id}")
@@ -1855,15 +1862,30 @@ def _scan_mark_owned_for_dir(
 
             matched = _match_album_by_tag_ids(ctx, album_meta, albums_by_artist[aid])
             matched_via_tag = matched is not None
+            # Release-group id to write back with the own, set only by the
+            # bridge — it is the only tier that had to resolve one, and a row
+            # bound any other way must not claim an id it never established.
+            resolved_rg: Optional[str] = None
             if matched is None:
                 matched = find_matching_album(title, year, albums_by_artist[aid])
+            if matched is None:
+                # Last tier, and the only one that costs an upstream call: the
+                # row was supplied by a source with no MusicBrainz id, so
+                # nothing above could bind it. See _match_album_via_xref.
+                bridged = _match_album_via_xref(
+                    ctx, album_meta, albums_by_artist[aid])
+                if bridged is not None:
+                    matched, resolved_rg = bridged
             if not matched:
                 continue
 
             if not dir_matched:
                 dir_matched = True
-                _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
-                      else "albums_matched_via_title")
+                if resolved_rg:
+                    _bump(ctx, "albums_matched_via_xref_bridge")
+                else:
+                    _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
+                          else "albums_matched_via_title")
 
             if sample is not None:
                 _set_album_genres(ctx, matched["id"], matched["title"], genres)
@@ -1900,6 +1922,7 @@ def _scan_mark_owned_for_dir(
             pending.append(_OwnWrite(
                 album_id=matched["id"], path=relpath,
                 kind="own", title=matched["title"], album_dir=album_dir,
+                mb_release_group_id=resolved_rg,
             ))
 
         if not dir_matched:
@@ -1942,6 +1965,12 @@ class _OwnWrite(NamedTuple):
     kind: str   # "own" (mark owned) or "path" (already-owned path backfill)
     title: str
     album_dir: Path
+    # Set only when the cross-namespace bridge resolved one (see
+    # _match_album_via_xref). Sent so the server can backfill the column the
+    # cheap id tier matches on, turning this run's upstream lookup into a
+    # permanent binding. None for every other tier — an album bound by title
+    # has established no such id and must not claim one.
+    mb_release_group_id: Optional[str] = None
 
 
 def _post_owned_batch(
@@ -1962,11 +1991,20 @@ def _post_owned_batch(
             log.info("updated path: %s — %s", artist_name, item.title)
             _bump(ctx, "albums_path_updated")
 
+    def _item(w: "_OwnWrite") -> dict:
+        """The bulk payload for one write. `mb_release_group_id` is omitted
+        rather than sent as null when the bridge didn't resolve one, so the
+        common request is byte-identical to what servers already accept."""
+        body = {"album_id": w.album_id, "path": w.path}
+        if w.mb_release_group_id:
+            body["mb_release_group_id"] = w.mb_release_group_id
+        return body
+
     matched: set[Path] = set()
     if not ctx.own_bulk_unsupported:
         res = ctx.client.post(
             "/albums/own",
-            {"items": [{"album_id": w.album_id, "path": w.path} for w in pending]},
+            {"items": [_item(w) for w in pending]},
             tolerate=(404, 405),
         )
         if not request_failed(res):
@@ -1989,9 +2027,11 @@ def _post_owned_batch(
         ctx.own_bulk_unsupported = True
 
     for item in pending:
+        single = _item(item)
+        single.pop("album_id")
         res = ctx.client.post(
             f"/albums/{item.album_id}/own",
-            {"path": item.path} if item.path else None,
+            single if (item.path or item.mb_release_group_id) else None,
         )
         if request_failed(res):
             log.error("failed: %s — %s (HTTP %d)",
@@ -3075,6 +3115,14 @@ class _CollectionCtx:
         field(default_factory=list)
     )
     no_match_diags_lock: threading.Lock = field(default_factory=threading.Lock)
+    # release-group id -> {"deezer_album_id", "discogs_master_id"} | None, for
+    # the cross-namespace bridge (_match_album_via_xref). Every entry costs an
+    # upstream MusicBrainz call at its per-IP rate floor, and a reissue-heavy
+    # artist repeats the same release group across folders, so the result is
+    # memoised for the run — including the negative one, which is what stops a
+    # release group with no links being looked up once per album that carries it.
+    xref_cache: dict[str, Optional[dict]] = field(default_factory=dict)
+    xref_cache_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:
@@ -3485,6 +3533,70 @@ def _resolve_album_tag_id(
         return None
 
     _bump(ctx, "album_tag_resolve_unknown_format")
+    return None
+
+
+def _release_group_xref(ctx: _CollectionCtx, rg_id: str) -> Optional[dict]:
+    """{deezer_album_id, discogs_master_id} for a release group, memoised.
+
+    Negative results are cached too: a release group with no external links
+    would otherwise be looked up once per album folder that carries it, and
+    those lookups are the expensive part of the bridge.
+    """
+    with ctx.xref_cache_lock:
+        if rg_id in ctx.xref_cache:
+            _bump(ctx, "album_xref_cache_hits")
+            return ctx.xref_cache[rg_id]
+    body = fetch_mb_release_group_xref(ctx.client, rg_id)
+    if request_failed(body):
+        _bump(ctx, "album_xref_api_failures")
+        # NOT cached: a 502 is about the request, not the release group, and
+        # the next album carrying it deserves a fresh attempt.
+        return None
+    result = body or None
+    with ctx.xref_cache_lock:
+        ctx.xref_cache[rg_id] = result
+    return result
+
+
+def _match_album_via_xref(
+    ctx: _CollectionCtx, album: AlbumMeta, candidates: list[dict],
+) -> Optional[tuple[dict, str]]:
+    """Third album-matching tier: bridge MusicBrainz ids to Deezer/Discogs ones.
+
+    Returns ``(candidate, release_group_id)`` — the id being the one the caller
+    should write back onto the row so the next scan binds on the cheap tier
+    instead of paying this lookup again — or None.
+
+    Why this tier exists: a collection folder's files carry ids from whichever
+    source *beets* matched, which is overwhelmingly MusicBrainz, while an album
+    row carries ids from whichever source *Seekr's sync* used. Half the library's
+    rows hold no MusicBrainz release-group id at all (they came from Deezer or
+    Discogs), so `_match_album_by_tag_ids` — which only ever compares like
+    namespaces — cannot bind them, and the folder falls through to title
+    matching. MusicBrainz records the links between the id spaces, so one lookup
+    per release group translates between them.
+
+    Deliberately the LAST tier: it is the only one that costs an upstream call,
+    at MusicBrainz's per-IP rate floor. It runs only when the free tiers have
+    already failed, and only for albums whose tags actually name a release group.
+    """
+    if not candidates or not album.mb_release_group_ids:
+        return None
+    for rg_id in album.mb_release_group_ids:
+        xref = _release_group_xref(ctx, rg_id)
+        if not xref:
+            continue
+        for key in ("deezer_album_id", "discogs_master_id"):
+            want = xref.get(key)
+            if want is None:
+                continue
+            for c in candidates:
+                # `is not None` matters: two rows that both lack an id must not
+                # compare equal, or the first candidate with a null would bind.
+                if c.get(key) is not None and c.get(key) == want:
+                    _bump(ctx, "albums_matched_via_xref")
+                    return c, rg_id
     return None
 
 

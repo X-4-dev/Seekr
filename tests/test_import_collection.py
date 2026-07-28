@@ -67,6 +67,95 @@ def _ctx(client, *, dry_run=False, monitor_mode="none", **caches):
     )
 
 
+RG = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+XREF_PATH = f"/sources/musicbrainz/release-groups/{RG}"
+
+
+def _album(**kw):
+    kw.setdefault("title", "Forever")
+    kw.setdefault("year", 2015)
+    kw.setdefault("path", "/music/Alesso/Forever (2015)")
+    return cli.AlbumMeta(**kw)
+
+
+class MatchAlbumViaXrefTest(unittest.TestCase):
+    """The cross-namespace bridge: the folder's files carry a MusicBrainz
+    release-group id, but the album row was supplied by Deezer or Discogs and
+    holds no MB id at all, so neither cheap id tier can bind them. One MB
+    lookup translates between the two id spaces.
+    """
+
+    def _run(self, candidates, *, xref=None, rgids=(RG,), client=None):
+        client = client or _FakeClient(get_map={XREF_PATH: xref})
+        ctx = _ctx(client)
+        got = cli._match_album_via_xref(
+            ctx, _album(mb_release_group_ids=list(rgids)), candidates)
+        return got, ctx, client
+
+    def test_binds_a_deezer_row_through_the_release_group(self):
+        cand = {"id": 7, "title": "Forever", "deezer_album_id": 8244766,
+                "discogs_master_id": None, "mb_release_group_id": None}
+        got, _ctx_, _ = self._run(
+            [cand], xref={"deezer_album_id": 8244766, "discogs_master_id": None})
+        self.assertEqual(got, (cand, RG))
+
+    def test_binds_a_discogs_row_through_the_release_group(self):
+        cand = {"id": 8, "title": "Forever", "deezer_album_id": None,
+                "discogs_master_id": 751852, "mb_release_group_id": None}
+        got, _ctx_, _ = self._run(
+            [cand], xref={"deezer_album_id": None, "discogs_master_id": 751852})
+        self.assertEqual(got, (cand, RG))
+
+    def test_no_match_when_the_ids_differ(self):
+        cand = {"id": 9, "title": "Forever", "deezer_album_id": 1,
+                "discogs_master_id": 2, "mb_release_group_id": None}
+        got, _ctx_, _ = self._run(
+            [cand], xref={"deezer_album_id": 999, "discogs_master_id": 888})
+        self.assertIsNone(got)
+
+    def test_a_release_group_with_no_links_is_not_a_match(self):
+        # Nulls on both sides must not compare equal — that would bind the
+        # first candidate that also happens to have no ids.
+        cand = {"id": 10, "title": "Forever", "deezer_album_id": None,
+                "discogs_master_id": None, "mb_release_group_id": None}
+        got, _ctx_, _ = self._run(
+            [cand], xref={"deezer_album_id": None, "discogs_master_id": None})
+        self.assertIsNone(got)
+
+    def test_no_lookup_without_a_release_group_id_in_the_tags(self):
+        client = _FakeClient(get_map={XREF_PATH: {"deezer_album_id": 1}})
+        got, _ctx_, client = self._run(
+            [{"id": 1, "deezer_album_id": 1}], rgids=(), client=client)
+        self.assertIsNone(got)
+
+    def test_an_upstream_failure_is_swallowed(self):
+        client = _FakeClient(get_map={XREF_PATH: cli._RequestFailed(502, "down")})
+        got, ctx, _ = self._run(
+            [{"id": 1, "deezer_album_id": 1, "discogs_master_id": None}],
+            client=client)
+        self.assertIsNone(got)
+        self.assertEqual(ctx.stats.get("album_xref_api_failures"), 1)
+
+    def test_the_lookup_is_cached_across_albums(self):
+        # Every album of a re-released artist can share a release group; paying
+        # MusicBrainz's per-IP floor twice for the same id is pure waste.
+        calls = []
+
+        class _Counting(_FakeClient):
+            def get(self, path, *, tolerate=(), **params):
+                calls.append(path)
+                return {"deezer_album_id": 8244766, "discogs_master_id": None}
+
+        client = _Counting()
+        ctx = _ctx(client)
+        cand = {"id": 7, "title": "Forever", "deezer_album_id": 8244766,
+                "discogs_master_id": None, "mb_release_group_id": None}
+        for _ in range(3):
+            cli._match_album_via_xref(
+                ctx, _album(mb_release_group_ids=[RG]), [cand])
+        self.assertEqual(len(calls), 1)
+
+
 class SearchArtistTest(unittest.TestCase):
     def _search(self, name, results):
         client = _FakeClient(get_map={"/artists/search": results})

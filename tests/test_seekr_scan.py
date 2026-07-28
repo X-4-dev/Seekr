@@ -189,6 +189,10 @@ class _FakeClient:
             return self._artists
         if path == "/artists/search":
             return self._search
+        if path.startswith("/sources/musicbrainz/release-groups/"):
+            # The cross-namespace bridge. Default None = "no such release
+            # group", so tests that don't opt in see the bridge decline.
+            return getattr(self, "xref", None)
         # /artists/{id}/albums
         aid = int(path.split("/")[2])
         return self._albums.get(aid, [])
@@ -330,6 +334,53 @@ class RunScanTest(unittest.TestCase):
              {"items": [{"album_id": 10,
                          "path": "Electric Light Orchestra/No Answer (1971)"}]}),
         ])
+
+    def test_xref_bridge_owns_a_deezer_row_and_backfills_the_release_group(self):
+        # The folder's files carry a MusicBrainz release-group id (beets matched
+        # MB), but the Seekr row came from Deezer and holds no MB id — so the
+        # cheap id tier can't bind it and the titles differ too much for the
+        # title tier. The bridge translates through MusicBrainz, and the own
+        # write carries the resolved id back so the next scan skips the lookup.
+        _music_tree(self.root, {"Alesso": ["Forever (2015)"]})
+        rg = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Alesso"}],
+            # Deezer lists the release under a different name entirely — the
+            # case the title tiers cannot bridge and the whole reason the id
+            # tiers exist (cf. "No Answer" vs "The Electric Light Orchestra").
+            albums_by_id={1: [{"id": 10, "title": "Sweet Escape",
+                               "year": 2015, "owned": 0,
+                               "mb_release_group_id": None,
+                               "deezer_album_id": 8244766}]},
+        )
+        fake.xref = {"deezer_album_id": 8244766, "discogs_master_id": None}
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([rg], [])):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
+            ("/albums/own",
+             {"items": [{"album_id": 10, "path": "Alesso/Forever (2015)",
+                         "mb_release_group_id": rg}]}),
+        ])
+
+    def test_a_title_match_does_not_carry_a_release_group_id(self):
+        # Only the bridge has something to write back. An album bound by title
+        # must not claim a release-group id it never resolved.
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"][0]
+        self.assertNotIn("mb_release_group_id", own[1]["items"][0])
 
     def test_compilation_album_skipped_by_tcmp_flag(self):
         # A compilation album (TCMP=1) under a non-bucket folder (e.g. a

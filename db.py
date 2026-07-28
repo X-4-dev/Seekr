@@ -1411,6 +1411,52 @@ class Database:
                 (path, _now(), album_id),
             )
 
+    def set_album_release_group_id(self, album_id: int, rg_id: str) -> bool:
+        """Backfill an album's MusicBrainz release-group id. Returns whether it
+        was written.
+
+        The scan's album matching binds on this column first, and half the
+        library's rows never get one — they were supplied by Deezer or Discogs,
+        which don't carry MB ids. Those rows can only be matched by folder
+        title, which fails often enough that they are effectively never marked
+        owned, and an unowned album is re-wanted by every artist-level sweep.
+        The scan resolves the link through MusicBrainz once and writes it here,
+        so the next scan binds on the id instead of paying that lookup again.
+
+        Refused in two cases, both of which would make things worse:
+
+        - The album already has a release-group id. That one came from its own
+          sync and is authoritative; this one is inferred from a folder's tags.
+          An inference must never overwrite a fact.
+        - Another album of the same artist already claims it. Two rows sharing a
+          release group makes the id tier ambiguous — it would bind whichever
+          the candidate query happened to return first, which is worse than
+          falling back to the title tier.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT artist_id, mb_release_group_id FROM albums WHERE id = ?",
+                (album_id,),
+            ).fetchone()
+            if row is None or row["mb_release_group_id"]:
+                return False
+            clash = conn.execute(
+                """
+                SELECT 1 FROM albums
+                WHERE artist_id = ? AND id != ? AND mb_release_group_id = ?
+                LIMIT 1
+                """,
+                (row["artist_id"], album_id, rg_id),
+            ).fetchone()
+            if clash:
+                return False
+            conn.execute(
+                "UPDATE albums SET mb_release_group_id = ?, updated_at = ? "
+                "WHERE id = ?",
+                (rg_id, _now(), album_id),
+            )
+        return True
+
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         with self._tx() as conn:
             conn.execute(
