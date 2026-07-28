@@ -1316,7 +1316,12 @@ def add_and_sync_artist(
             "tracks_fetched": 0,
             # Every cross-ref here was supplied by the caller, so this is a
             # fact-to-fact backfill: one id found the row, the others are what
-            # the same caller knows about the same artist.
+            # the same caller knows about the same artist. Note the clash guard
+            # inside set_artist_cross_refs cannot fire on this path —
+            # find_artist_by_any_cross_ref has already raised if the supplied
+            # ids point at different rows. It earns its keep below, where an id
+            # resolved by name can belong to a row other than the one the
+            # INSERT collided with.
             "cross_refs_written": _backfill_cross_refs(
                 db, existing["id"], name, "supplied cross-ref",
                 discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
