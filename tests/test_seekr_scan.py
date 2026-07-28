@@ -164,6 +164,47 @@ class ArtistLookupKeyTest(unittest.TestCase):
         self.assertEqual(cli.artist_lookup_key("  Björk "), cli.artist_lookup_key("björk"))
 
 
+class ArtistPathFoldKeyTest(unittest.TestCase):
+    """A tagger writing an artist to disk has to replace the characters a
+    filesystem won't take, so the directory name is lossy: 'R.E.M.' arrives as
+    'R.E.M_' and can never equal the stored name. This key folds every
+    replaceable character to one placeholder so both sides compare equal."""
+
+    def _same(self, a, b):
+        self.assertEqual(cli.artist_path_fold_key(a), cli.artist_path_fold_key(b))
+
+    def test_trailing_dot(self):
+        self._same("R.E.M_", "R.E.M.")
+
+    def test_slash(self):
+        self._same("AC_DC", "AC/DC")
+        self._same("GZA_Genius", "GZA/Genius")
+
+    def test_colon(self):
+        self._same("KAS_ST", "KAS:ST")
+        self._same("[_SITD_]", "[:SITD:]")
+
+    def test_question_mark_and_star(self):
+        self._same("Mr.What_", "Mr.What?")
+        self._same("_NSYNC", "*NSYNC")
+
+    def test_double_trailing_dot(self):
+        self._same("Fred again._", "Fred again..")
+
+    def test_still_casefolds_and_normalises(self):
+        self._same("  R.E.M_ ", "r.e.m.")
+
+    def test_distinct_names_stay_distinct(self):
+        self.assertNotEqual(cli.artist_path_fold_key("Portishead"),
+                            cli.artist_path_fold_key("Radiohead"))
+
+    def test_folding_does_not_erase_the_whole_name(self):
+        # A name that is ALL replaceable characters must not collapse to the
+        # same key as every other such name.
+        self.assertNotEqual(cli.artist_path_fold_key("..."),
+                            cli.artist_path_fold_key("...."))
+
+
 class _FakeClient:
     def __init__(
         self, artists, albums_by_id, *, post_ok=True,
@@ -189,6 +230,10 @@ class _FakeClient:
             return self._artists
         if path == "/artists/search":
             return self._search
+        if path.startswith("/sources/musicbrainz/release-groups/"):
+            # The cross-namespace bridge. Default None = "no such release
+            # group", so tests that don't opt in see the bridge decline.
+            return getattr(self, "xref", None)
         # /artists/{id}/albums
         aid = int(path.split("/")[2])
         return self._albums.get(aid, [])
@@ -330,6 +375,102 @@ class RunScanTest(unittest.TestCase):
              {"items": [{"album_id": 10,
                          "path": "Electric Light Orchestra/No Answer (1971)"}]}),
         ])
+
+    def test_xref_bridge_owns_a_deezer_row_and_backfills_the_release_group(self):
+        # The folder's files carry a MusicBrainz release-group id (beets matched
+        # MB), but the Seekr row came from Deezer and holds no MB id — so the
+        # cheap id tier can't bind it and the titles differ too much for the
+        # title tier. The bridge translates through MusicBrainz, and the own
+        # write carries the resolved id back so the next scan skips the lookup.
+        _music_tree(self.root, {"Alesso": ["Forever (2015)"]})
+        rg = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Alesso"}],
+            # Deezer lists the release under a different name entirely — the
+            # case the title tiers cannot bridge and the whole reason the id
+            # tiers exist (cf. "No Answer" vs "The Electric Light Orchestra").
+            albums_by_id={1: [{"id": 10, "title": "Sweet Escape",
+                               "year": 2015, "owned": 0,
+                               "mb_release_group_id": None,
+                               "deezer_album_id": 8244766}]},
+        )
+        fake.xref = {"deezer_album_id": 8244766, "discogs_master_id": None}
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([rg], [])):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
+            ("/albums/own",
+             {"items": [{"album_id": 10, "path": "Alesso/Forever (2015)",
+                         "mb_release_group_id": rg}]}),
+        ])
+
+    def test_a_title_match_does_not_carry_a_release_group_id(self):
+        # Only the bridge has something to write back. An album bound by title
+        # must not claim a release-group id it never resolved.
+        _music_tree(self.root, {"Portishead": ["Dummy (1994)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "Portishead"}],
+            albums_by_id={1: [{"id": 10, "title": "Dummy", "year": 1994,
+                               "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"][0]
+        self.assertNotIn("mb_release_group_id", own[1]["items"][0])
+
+    def test_sanitised_artist_dir_still_finds_the_artist(self):
+        # 'R.E.M.' cannot exist as a directory name on most filesystems, so the
+        # tagger wrote 'R.E.M_'. Exact-key lookup misses; the fold recovers it.
+        _music_tree(self.root, {"R.E.M_": ["Automatic for the People (1992)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "R.E.M."}],
+            albums_by_id={1: [{"id": 10, "title": "Automatic for the People",
+                               "year": 1992, "owned": 0}]},
+        )
+        with patch.object(cli, "client", return_value=fake):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own[0][1]["items"][0]["album_id"], 10)
+
+    def test_an_ambiguous_fold_is_refused_rather_than_guessed(self):
+        # 'AC_DC' folds the same as both 'AC/DC' and 'AC.DC'. Binding the
+        # folder to whichever the dict happened to keep would silently own an
+        # album under the wrong artist, so the fold declines and the folder is
+        # treated as an unknown artist.
+        _music_tree(self.root, {"AC_DC": ["Back in Black (1980)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "AC/DC"}, {"id": 2, "name": "AC.DC"}],
+            albums_by_id={
+                1: [{"id": 10, "title": "Back in Black", "year": 1980, "owned": 0}],
+                2: [{"id": 20, "title": "Back in Black", "year": 1980, "owned": 0}],
+            },
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False, add_artists=False)
+        self.assertEqual(
+            [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
+    def test_an_exact_name_match_is_never_displaced_by_a_fold(self):
+        # A folder that matches a real artist exactly must bind to that artist
+        # even when another artist's name folds onto the same key.
+        _music_tree(self.root, {"AC.DC": ["Demo (1999)"]})
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "AC/DC"}, {"id": 2, "name": "AC.DC"}],
+            albums_by_id={
+                1: [{"id": 10, "title": "Demo", "year": 1999, "owned": 0}],
+                2: [{"id": 20, "title": "Demo", "year": 1999, "owned": 0}],
+            },
+        )
+        with patch.object(cli, "client", return_value=fake):
+            cli._run_scan(self.root, dry_run=False)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own[0][1]["items"][0]["album_id"], 20)
 
     def test_compilation_album_skipped_by_tcmp_flag(self):
         # A compilation album (TCMP=1) under a non-bucket folder (e.g. a

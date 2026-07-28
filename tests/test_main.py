@@ -183,6 +183,20 @@ class AddArtistTest(_MainFixture):
             main.add_artist(self._body())
         self.assertEqual(cm.exception.status_code, 409)
 
+    def test_cross_ref_409_still_backfills_and_still_carries_the_artist_id(self):
+        # The 409 branch raises before the result dict is read, so the backfill
+        # is only ever a side effect here — and the scan's _add_resolved_artist
+        # parses artist_id out of this body, so its shape must not drift.
+        mb = "aabb1d9f-be12-45b3-a84d-a1fc3e8181fd"
+        existing = self._add_artist("DJ Tiësto", sid="6197", discogs_id=6197)
+        with self.assertRaises(HTTPException) as cm:
+            main.add_artist(self._body(
+                source="musicbrainz", source_artist_id=mb, name="Tiësto",
+                discogs_id=6197, mb_id=mb))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(cm.exception.detail["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], mb)
+
     def test_ok_path_triggers_sync(self):
         # The initial sync now runs inside sync.add_and_sync_artist, so patch
         # sync_artist where it's looked up (the sync module), not on main.
@@ -472,6 +486,149 @@ class SourceLookupTest(_MainFixture):
         with self.assertRaises(HTTPException) as cm:
             main.lookup_deezer_artist(7)
         self.assertEqual(cm.exception.status_code, 404)
+
+
+class MusicBrainzReleaseGroupXrefTest(_MainFixture):
+    """The cross-namespace bridge the scan uses when a collection folder's
+    MusicBrainz id can't match a Seekr row sourced from Deezer or Discogs.
+    MB carries the links; this exposes them as the ids Seekr stores."""
+
+    UUID = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+
+    def _rg(self, *urls):
+        return {
+            "id": self.UUID, "title": "Forever",
+            "relations": [{"type": "free streaming", "url": {"resource": u}}
+                          for u in urls],
+        }
+
+    def test_extracts_deezer_and_discogs_ids(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.deezer.com/album/8244766",
+            "https://www.discogs.com/master/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["deezer_album_id"], 8244766)
+        self.assertEqual(got["discogs_master_id"], 751852)
+        self.assertEqual(got["title"], "Forever")
+
+    def test_tolerates_locale_prefixes_and_slugs(self):
+        # MB stores whatever URL the editor pasted: Deezer localises the path
+        # and Discogs appends a title slug.
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.deezer.com/en/album/8244766",
+            "https://www.discogs.com/de/master/751852-Alesso-Forever",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["deezer_album_id"], 8244766)
+        self.assertEqual(got["discogs_master_id"], 751852)
+
+    def test_a_discogs_release_link_is_not_a_master(self):
+        # Seekr only stores masters; a /release/ link is a different id space
+        # and matching it against discogs_master_id would bind the wrong row.
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/release/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertIsNone(got["discogs_master_id"])
+
+    def test_no_links_yields_nulls_not_404(self):
+        # A release group with no external links is a valid answer: the bridge
+        # simply can't help this album. 404 would read as "bad id".
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg()))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertIsNone(got["deezer_album_id"])
+        self.assertIsNone(got["discogs_master_id"])
+
+    def test_invalid_uuid_400(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group("../etc/passwd")
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_unknown_release_group_404(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=None))
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_upstream_failure_502(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_raises=True))
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(cm.exception.status_code, 502)
+
+
+class ReleaseGroupBackfillTest(_MainFixture):
+    """The scan writes back the release-group id it had to resolve through the
+    bridge, so the next scan binds on the id tier directly instead of paying the
+    lookup again. Riding on the own POST it already sends keeps it free."""
+
+    RG = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+
+    def setUp(self):
+        super().setUp()
+        self.aid = self._add_artist(monitor_mode="all")
+        # Deezer-sourced rows: no mb_release_group_id, which is exactly the
+        # shape the bridge exists for (half the production library looks like
+        # this).
+        self.db.upsert_albums(self.aid, [
+            {"title": "Forever", "year": 2015, "thumb": None,
+             "release_type": "Album", "source": "deezer", "source_priority": 2,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": 8244766},
+            {"title": "Other", "year": 2016, "thumb": None,
+             "release_type": "Album", "source": "deezer", "source_priority": 2,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": 999},
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.album = next(a for a in rows if a["title"] == "Forever")
+        self.other = next(a for a in rows if a["title"] == "Other")
+
+    def test_own_persists_the_release_group_id(self):
+        main.mark_owned(self.album["id"],
+                        main.AlbumOwnRequest(mb_release_group_id=self.RG))
+        got = self.db.get_album(self.album["id"])
+        self.assertEqual(got["mb_release_group_id"], self.RG)
+        self.assertEqual(got["owned"], 1)
+
+    def test_bulk_own_persists_the_release_group_id(self):
+        main.mark_owned_bulk(main.AlbumOwnBulkRequest(items=[
+            main.AlbumOwnBulkItem(album_id=self.album["id"],
+                                  mb_release_group_id=self.RG),
+        ]))
+        self.assertEqual(
+            self.db.get_album(self.album["id"])["mb_release_group_id"], self.RG)
+
+    def test_an_existing_release_group_id_is_never_overwritten(self):
+        # The row's own sync-time id is authoritative; a bridge-resolved one is
+        # an inference. Never let the inference win.
+        self.db.set_album_release_group_id(self.album["id"], "aaaaaaaa-bbbb-"
+                                           "cccc-dddd-eeeeeeeeeeee")
+        main.mark_owned(self.album["id"],
+                        main.AlbumOwnRequest(mb_release_group_id=self.RG))
+        self.assertEqual(self.db.get_album(self.album["id"])["mb_release_group_id"],
+                         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+    def test_a_release_group_already_held_by_a_sibling_is_refused(self):
+        # Two rows of one artist claiming the same release group makes the id
+        # tier ambiguous — it would bind whichever the query returned first.
+        self.db.set_album_release_group_id(self.other["id"], self.RG)
+        ok = self.db.set_album_release_group_id(self.album["id"], self.RG)
+        self.assertFalse(ok)
+        self.assertIsNone(self.db.get_album(self.album["id"])["mb_release_group_id"])
+
+    def test_own_without_a_release_group_id_is_unchanged(self):
+        main.mark_owned(self.album["id"], main.AlbumOwnRequest(path="A/B (2015)"))
+        got = self.db.get_album(self.album["id"])
+        self.assertIsNone(got["mb_release_group_id"])
+        self.assertEqual(got["path"], "A/B (2015)")
+
+    def test_a_malformed_release_group_id_is_rejected(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.mark_owned(self.album["id"],
+                            main.AlbumOwnRequest(mb_release_group_id="not-a-uuid"))
+        self.assertEqual(cm.exception.status_code, 422)
 
 
 class AlbumEndpointsTest(_MainFixture):

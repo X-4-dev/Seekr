@@ -656,20 +656,34 @@ def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
     Gated by SEEKR_DEDUPE_ALBUMS (default on) and best-effort: a dedup failure
     must never block the synced_at stamp, so it logs and returns 0. Cheap when
     there's nothing to do — one tracks read per artist (see db.dedupe_artist).
+
+    Runs across same-named artist rows unless SEEKR_DEDUPE_ACROSS_SAME_NAMED is
+    off. Syncing a twin is precisely when its copy of a release the other row
+    already holds becomes visible, so this is the moment to collapse it —
+    otherwise the duplicate persists at owned = 0 and every artist-level want
+    re-targets it. The victim's alias is recorded under its own artist, so the
+    twin's next sync redirects rather than re-creating the row. It has its own
+    switch because it deletes rows belonging to an artist this sync is not even
+    for, and that is worth being able to stop without also giving up the
+    per-artist dedup.
     """
     if not settings.resolve_typed(db, "SEEKR_DEDUPE_ALBUMS"):
         return 0
+    across = settings.resolve_typed(db, "SEEKR_DEDUPE_ACROSS_SAME_NAMED")
     try:
-        plans = db.dedupe_artist(artist_id)
+        plans = db.dedupe_artist(artist_id, across_same_named=across)
     except Exception:
         log.exception("album dedup failed for artist %d", artist_id)
         return 0
     removed = sum(len(p["victims"]) for p in plans)
     for p in plans:
+        # Name the artist each victim came from: a cross-twin merge deletes a
+        # row belonging to an artist this sync was not even for, and that must
+        # not be invisible in the log.
         log.info(
             "dedupe: merged %s into %r (artist %d)",
-            [v["title"] for v in p["victims"]],
-            p["survivor"]["title"], artist_id,
+            ["%r (artist %d)" % (v["title"], v["artist_id"]) for v in p["victims"]],
+            p["survivor"]["title"], p["survivor"]["artist_id"],
         )
     return removed
 
@@ -1238,6 +1252,41 @@ def _resolve_distinct(
     return resolved
 
 
+def _backfill_cross_refs(
+    db: Database,
+    artist_id: int,
+    name: str,
+    via: str,
+    *,
+    discogs_id: Optional[int] = None,
+    mb_id: Optional[str] = None,
+    deezer_id: Optional[int] = None,
+) -> dict[str, bool]:
+    """Leave the cross-refs of a deduped add on the row it deduped into.
+
+    Without this the ids are simply dropped, so the caller re-resolves them
+    upstream on its next run and drops them again — see
+    db.set_artist_cross_refs for why a Discogs-anchored row never acquires an
+    mb_id on its own, and what that costs. The write is guarded there (never
+    overwrite, never steal another row's value); this only logs the outcome,
+    which is the sole record that an inferred id became a stored one.
+    """
+    written = db.set_artist_cross_refs(
+        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id)
+    filled = sorted(c for c, ok in written.items() if ok)
+    if filled:
+        log.info("backfilled %s onto existing artist %s (id=%d) via %s",
+                 ", ".join(filled), name, artist_id, via)
+    refused = sorted(c for c, ok in written.items() if not ok)
+    if refused:
+        # Usually just "the row already has one", which is the common and
+        # correct outcome — hence debug. set_artist_cross_refs logs the one
+        # case worth noticing (another row claims the value) at info.
+        log.debug("left %s alone on artist %s (id=%d) — already set, or "
+                  "claimed elsewhere", ", ".join(refused), name, artist_id)
+    return written
+
+
 def add_and_sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -1286,6 +1335,17 @@ def add_and_sync_artist(
             "artist_id": existing["id"],
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # Every cross-ref here was supplied by the caller, so this is a
+            # fact-to-fact backfill: one id found the row, the others are what
+            # the same caller knows about the same artist. Note the clash guard
+            # inside set_artist_cross_refs cannot fire on this path —
+            # find_artist_by_any_cross_ref has already raised if the supplied
+            # ids point at different rows. It earns its keep below, where an id
+            # resolved by name can belong to a row other than the one the
+            # INSERT collided with.
+            "cross_refs_written": _backfill_cross_refs(
+                db, existing["id"], name, "supplied cross-ref",
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
         }
 
     # If the caller didn't supply cross-refs for the other sources, fall back
@@ -1341,6 +1401,23 @@ def add_and_sync_artist(
             "artist_id": artist_id,
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # This row was found by a cross-ref index collision, and some of
+            # the ids that caused it were name-resolved just above rather than
+            # supplied — an inference. We persist it anyway, because it is the
+            # same inference this function already redraws identically on every
+            # call: storing it changes what the work costs and whether anyone
+            # can see it, not which row the caller ends up bound to. Hence the
+            # log line — it is the whole audit trail for a durable guess.
+            #
+            # What bounds the risk is _resolve_distinct above: when the row a
+            # name-resolved id belongs to carries a *different* mb_id, it drops
+            # the id and no collision happens at all. So this path is only ever
+            # reached for a row with no mb_id to contradict — which is exactly
+            # the row that can never defend itself against a later fusion, and
+            # the reason to give it one.
+            "cross_refs_written": _backfill_cross_refs(
+                db, artist_id, name, "dedup on add",
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
         }
 
     try:
@@ -1356,6 +1433,10 @@ def add_and_sync_artist(
         "artist_id": artist_id,
         "albums_synced": report.albums_synced,
         "tracks_fetched": report.tracks_fetched,
+        # A fresh row was inserted with these ids already on it, so there is
+        # nothing to backfill. Reported for a uniform shape across all three
+        # exits — callers can read the key without checking status first.
+        "cross_refs_written": {},
     }
 
 

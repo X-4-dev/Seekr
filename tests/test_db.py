@@ -243,6 +243,88 @@ class FindByCrossRefTest(_DBFixture):
         )
 
 
+class SetArtistCrossRefsTest(_DBFixture):
+    """Backfilling a cross-ref onto an artist row that lacks one.
+
+    A Discogs-sourced row stores Discogs' disambiguated name ("Dubstar (2)")
+    and carries no mb_id, so the scan can reach it by neither name, path fold
+    nor MB tag — it re-resolves the artist upstream on every run and the result
+    is thrown away. Persisting it makes the next scan bind on the tag, and
+    gives _resolve_distinct the mb_id it needs to refuse a same-named fusion.
+
+    The guards mirror set_album_release_group_id: never overwrite, never take
+    a value another row claims.
+    """
+
+    MB = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    OTHER_MB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    def _discogs_row(self, sid="6197", name="DJ Tiësto", **kw):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=sid, name=name,
+            discogs_id=int(sid), **kw)
+        return aid
+
+    def test_fills_a_null_column(self):
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": True})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.MB)
+
+    def test_fills_several_columns_at_once(self):
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB, deezer_id=434)
+        self.assertEqual(wrote, {"mb_id": True, "deezer_id": True})
+        row = self.db.get_artist(aid)
+        self.assertEqual(row["mb_id"], self.MB)
+        self.assertEqual(row["deezer_id"], 434)
+
+    def test_never_overwrites_a_column_that_is_already_set(self):
+        # The stored value came from the row's own anchor and is a fact; ours
+        # is inferred from a folder's tags. An inference must not win.
+        aid = self._discogs_row(mb_id=self.OTHER_MB)
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": False})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.OTHER_MB)
+
+    def test_refuses_a_value_another_row_claims(self):
+        # The cross-ref columns carry unique partial indexes, so writing this
+        # would raise; refusing keeps the caller's "ensure monitored" intact.
+        other = self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
+        aid = self._discogs_row()
+        with self.assertLogs("db", level="INFO") as caught:
+            wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": False})
+        self.assertIsNone(self.db.get_artist(aid)["mb_id"])
+        # Silent refusal here is undebuggable from a log — two rows resolving
+        # to one cross-ref is a real anomaly and must name the other row.
+        self.assertTrue(any("already claims it" in m and str(other) in m
+                            for m in caught.output), caught.output)
+
+    def test_writes_the_accepted_half_of_a_partial_refusal(self):
+        self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB, deezer_id=434)
+        self.assertEqual(wrote, {"mb_id": False, "deezer_id": True})
+        row = self.db.get_artist(aid)
+        self.assertIsNone(row["mb_id"])
+        self.assertEqual(row["deezer_id"], 434)
+
+    def test_a_value_the_row_already_holds_itself_is_a_no_op_not_a_clash(self):
+        aid = self._discogs_row(mb_id=self.MB)
+        self.assertEqual(self.db.set_artist_cross_refs(aid, mb_id=self.MB),
+                         {"mb_id": False})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.MB)
+
+    def test_nothing_supplied_writes_nothing(self):
+        aid = self._discogs_row()
+        self.assertEqual(self.db.set_artist_cross_refs(aid), {})
+
+    def test_unknown_artist_writes_nothing(self):
+        self.assertEqual(
+            self.db.set_artist_cross_refs(999999, mb_id=self.MB), {})
+
+
 class AlbumFilesManifestTest(_DBFixture):
     """The per-album file manifest (album_files) that backs remote-collection
     listings: bulk replace semantics, missing-id reporting, ordering, cascade."""

@@ -77,6 +77,26 @@ def parse_args():
             "main run."
         ),
     )
+    parser.add_argument(
+        "--divert-duplicates",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only: move albums the beets library ALREADY has out of "
+            "needs_review_dir into [Import] duplicates_dir. They are not metadata "
+            "problems and only bury the ones that are. Lists what it would move and "
+            "changes nothing without --apply. Ignored by the main run."
+        ),
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only: make --divert-duplicates actually move the folders "
+            "instead of listing them. Ignored by the main run."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -161,6 +181,12 @@ def load_settings(cfg):
     soularr.beets_config_dir = cfg.get("Import", "beets_config_dir", fallback="/data/beets").strip()
     _needs_review = cfg.get("Import", "needs_review_dir", fallback="").strip()
     soularr.needs_review_dir = _needs_review or None
+    # Albums beets refuses because the library already has them are NOT metadata
+    # problems, and left in needs_review_dir they swamp the queue that is. Optional
+    # on purpose: unset falls back to needs_review_dir (the behaviour before this
+    # key), so an existing config.ini keeps working instead of failing validation.
+    _duplicates = cfg.get("Import", "duplicates_dir", fallback="").strip()
+    soularr.duplicates_dir = _duplicates or None
     soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
     # Where the staging guard puts surplus audio it removes before the import runs.
     # Quarantine rather than delete, so a wrong call is always recoverable. Empty =
@@ -188,6 +214,16 @@ def load_settings(cfg):
                 "Beets import enabled: matches -> %s, unmatched -> %s (config dir %s)",
                 soularr.processed_dir, soularr.needs_review_dir, soularr.beets_config_dir,
             )
+            if soularr.duplicates_dir:
+                logger.info(
+                    "Albums already in the beets library -> %s", soularr.duplicates_dir)
+            else:
+                logger.warning(
+                    "[Import] duplicates_dir is not set: albums beets refuses because "
+                    "the library ALREADY has them will be parked in %s alongside real "
+                    "metadata problems. Set it to keep the review queue meaningful.",
+                    soularr.needs_review_dir,
+                )
 
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]

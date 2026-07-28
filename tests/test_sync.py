@@ -393,6 +393,123 @@ class AddAndSyncArtistFusionTest(_SyncDBFixture):
         self.assertEqual(result["artist_id"], owner)
 
 
+class AddAndSyncArtistCrossRefBackfillTest(_SyncDBFixture):
+    """An add that dedups into an existing row must leave the cross-refs it
+    resolved *on* that row, instead of discarding them and re-resolving them
+    on the next run.
+
+    The production shape is the `Tiësto` collection folder: Seekr holds row
+    'DJ Tiësto' (source=discogs, discogs 6197, deezer 434, mb_id NULL). The
+    folder matches it by no cheap tier, so every scan resolves the MB artist
+    from the file's tag, POSTs it, and the server name-resolves Discogs 6197
+    straight back onto the same row — three upstream calls, every run, for an
+    answer nothing keeps.
+    """
+
+    MB = "aabb1d9f-be12-45b3-a84d-a1fc3e8181fd"
+
+    def test_a_dedup_by_index_collision_backfills_the_missing_mb_id(self):
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, monitor_mode="all",
+        )
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(),
+            # The name search finds the same artist's Discogs id, so the INSERT
+            # collides with the unique partial index on discogs_id.
+            discogs=_FakeDiscogs(resolve_map={"Tiësto": 6197}),
+            deezer=_FakeDeezer(resolve_map={}),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], existing)
+        # discogs_id is reported but refused — the row already holds 6197,
+        # which is how the INSERT collided in the first place.
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": True, "discogs_id": False})
+        # The point of the exercise: the next scan binds on the tag.
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], self.MB)
+
+    def test_the_cross_ref_pre_check_path_backfills_too(self):
+        # Caller supplies deezer 434 (a fact from the file's tag), which finds
+        # the row before any name resolution runs; its mb_id is still missing.
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(), deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB, deezer_id=434)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["existed_by"], "cross_ref")
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": True, "deezer_id": False})
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], self.MB)
+
+    def test_an_existing_mb_id_is_left_alone(self):
+        # Reached via the pre-check: the caller supplies deezer 434, which
+        # finds the row outright. The row's own mb_id stands.
+        other = "99999999-9999-4999-8999-999999999999"
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, mb_id=other, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(), deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB, deezer_id=434)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": False, "deezer_id": False})
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], other)
+
+    def test_the_fusion_guard_keeps_the_collision_path_to_rows_without_an_mb_id(self):
+        # Not a backfill case, but the reason the collision path is safe to
+        # persist from: when the colliding row HAS an mb_id and it differs,
+        # _resolve_distinct drops the name-resolved id, no collision happens,
+        # and the artist lands as its own row. So the inference is only ever
+        # stored on a row that had no mb_id to contradict it.
+        other = "99999999-9999-4999-8999-999999999999"
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, mb_id=other, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(resolve_map={"Tiësto": 6197}),
+                            deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertNotEqual(result["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], other)
+
+    def test_a_fresh_add_reports_no_backfill(self):
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(albums=[
+                RemoteAlbum("Elements of Life", 2007, "Album",
+                            source_album_id="rg1")],
+                tracks={"rg1": [RemoteTrack(1, 1, "t")]}),
+            discogs=_FakeDiscogs(), deezer=_FakeDeezer(),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["cross_refs_written"], {})
+
+
 class SyncAllArtistsTest(_SyncDBFixture):
     def _seed(self):
         ids = {}

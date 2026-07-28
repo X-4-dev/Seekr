@@ -462,6 +462,24 @@ def move_album_to_processed(album_data, import_folder_fullpath):
     )
 
 
+def divert_duplicate_album(album_data, import_folder_fullpath):
+    """
+    Move an album beets refused as a duplicate out of the download dir into
+    duplicates_dir. Returns the final path.
+
+    Separate from park_album_for_review because the two are different problems: a
+    parked album needs a human to resolve its metadata, while this one is already in
+    the library and needs nothing except deleting once the operator trusts the call.
+    Mixing them buries the queue that does need work.
+
+    Falls back to needs_review_dir when duplicates_dir is unset — an install that
+    predates the key must keep the album somewhere rather than lose it.
+    """
+    destination = soularr.duplicates_dir or soularr.needs_review_dir
+    purpose = "duplicates" if soularr.duplicates_dir else "needs-review"
+    return soularr._relocate_album_folder(import_folder_fullpath, destination, purpose)
+
+
 def park_album_for_review(album_data, import_folder_fullpath):
     """
     Move a beets-unmatched album out of the download dir into needs_review_dir for a
@@ -607,6 +625,24 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # explicitly rather than leaving the operator hunting for absent tracks.
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
     outcome = soularr.beets_import_album(import_folder_fullpath)
+    if outcome == "duplicate":
+        # beets matched it confidently and then found the album already in its
+        # library, so it imported nothing. Not a metadata problem: it goes to
+        # duplicates_dir, NOT the review queue. Dropped from wanted like every other
+        # terminal outcome — we have the album, the download just told us so late.
+        diverted = soularr.divert_duplicate_album(album_data, import_folder_fullpath)
+        album_data["import_folder"] = diverted
+        logger.info(
+            f"Already in the beets library: {album_data['artist']} - "
+            f"{album_data['title']} ({release_type}) was downloaded but not imported; "
+            f"moved to {diverted}. Nothing to review — delete it once you have "
+            f"confirmed the library copy. Repeats here mean Seekr is re-wanting "
+            f"albums it already owns."
+        )
+        soularr.stats_record_grab(album_data, "duplicate")
+        soularr.clear_search_denylist_entry(album_data["album_id"])
+        soularr.delete_from_wanted(album_data["album_id"])
+        return
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
         album_data["import_folder"] = parked

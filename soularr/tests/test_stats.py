@@ -162,6 +162,26 @@ class TestCapture:
         assert run["bytes_downloaded"] == 300
 
 
+    def test_duplicate_outcome_is_recorded_without_a_run_column(self, s):
+        # An album beets refused because the library already has it is recorded
+        # under its own outcome so it can be queried, but has no runs rollup
+        # column. finish_run must ignore it rather than fail on the unknown key,
+        # and it must not be counted as anything it isn't.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "duplicate")
+        s.stats_finish_run()
+        s.stats_close()
+
+        run = s.stats_recent_runs(s.stats_db_path)[0]
+        assert run["imported_count"] == 1
+        assert run["needs_review_count"] == 0
+        # Not in the review queue: it needs no review.
+        assert s.stats_recent_review(s.stats_db_path) == []
+        assert s.stats_totals(s.stats_db_path)["needs_review"] == 0
+
+
 class TestReadApi:
     def test_totals_and_breakdowns(self, s):
         _recorder(s)

@@ -29,6 +29,9 @@ _DEFAULT_GLOBALS = {
     # legacy music_tag import path byte-for-byte; the beets tests set these explicitly.
     "use_beets": False,
     "needs_review_dir": None,
+    # Optional divert for albums beets refuses as already-in-library. None = fall
+    # back to needs_review_dir, which is what an install without the key does.
+    "duplicates_dir": None,
     "beets_config_dir": "/data/beets",
     # Staging-guard quarantine. Empty in the suite = log-only, so existing tests see
     # the pre-guard behaviour byte-for-byte; guard tests set it explicitly.

@@ -521,15 +521,23 @@ class AlbumOwnRequest(BaseModel):
     """Optional body for POST /albums/{id}/own. `path` is the album's
     directory relative to the music root, POSIX separators (e.g.
     'Pink Floyd/Animals (1977)'), as matched by `seekr scan` /
-    `import-collection`. Old clients POST with no body; that stays valid."""
+    `import-collection`. Old clients POST with no body; that stays valid.
+
+    `mb_release_group_id` backfills the column the scan's id tier matches on,
+    for a row that had none and could only be bound by resolving the link
+    through MusicBrainz. Writing it back turns that one-off lookup into a
+    permanent binding (see db.set_album_release_group_id for when it's
+    refused)."""
     path: Optional[str] = None
+    mb_release_group_id: Optional[str] = None
 
 
 class AlbumOwnBulkItem(BaseModel):
-    """One album in a bulk own request. `path` is optional and validated the
-    same way as the single endpoint's body."""
+    """One album in a bulk own request. `path` and `mb_release_group_id` are
+    optional and validated the same way as the single endpoint's body."""
     album_id: int
     path: Optional[str] = None
+    mb_release_group_id: Optional[str] = None
 
 
 class AlbumOwnBulkRequest(BaseModel):
@@ -613,6 +621,18 @@ def _validate_album_path(path: str) -> str:
     ):
         raise HTTPException(422, "invalid album path")
     return path.rstrip("/")
+
+
+def _validate_release_group_id(rg_id: str) -> str:
+    """Validate a scan-reported MusicBrainz release-group id before it's
+    persisted. The scan derives these from file tags and an upstream lookup —
+    both outside our control — and the column is a matching key, so a malformed
+    value would silently poison the id tier for that album rather than fail
+    loudly here."""
+    rg_id = rg_id.strip()
+    if not _MB_UUID_RE.match(rg_id):
+        raise HTTPException(422, "invalid MusicBrainz release group id")
+    return rg_id.lower()
 
 
 def _validate_album_files(
@@ -1457,6 +1477,62 @@ def lookup_musicbrainz_release(release_id: str):
     return {"id": body.get("id"), "title": title, "release_group_id": rg_id}
 
 
+# Cross-namespace bridge. A collection folder's files carry ids from whichever
+# source *beets* matched (overwhelmingly MusicBrainz), while an album row carries
+# ids from whichever source *Seekr's sync* used — and half of them hold no
+# MusicBrainz release-group id at all. When those namespaces don't meet, neither
+# id tier in the scan can bind the folder and the album is never marked owned.
+# MusicBrainz records the links between them as URL relationships, so one lookup
+# translates a release-group id into the Deezer / Discogs ids Seekr stores.
+#
+# The paths carry optional locale segments (deezer.com/en/album/123) and Discogs
+# appends a title slug (master/751852-Artist-Title), so both are matched loosely
+# up to the id. A Discogs *release* link is deliberately NOT accepted: Seekr
+# stores masters, and the two are different id spaces — treating one as the other
+# would bind an unrelated row.
+_DEEZER_ALBUM_URL_RE = re.compile(
+    r"deezer\.com/(?:[a-z]{2}/)?album/(\d+)", re.IGNORECASE)
+_DISCOGS_MASTER_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", re.IGNORECASE)
+
+
+@app.get("/sources/musicbrainz/release-groups/{release_group_id}")
+def lookup_musicbrainz_release_group(release_group_id: str):
+    if not _MB_UUID_RE.match(release_group_id):
+        raise HTTPException(400, "Invalid MusicBrainz release group id")
+    try:
+        body = sources.musicbrainz.get(
+            f"/release-group/{release_group_id}",
+            params={"inc": "url-rels"},
+        )
+    except Exception:
+        log.exception(
+            "MusicBrainz release-group lookup failed for id=%s", release_group_id)
+        raise HTTPException(502, "MusicBrainz release group lookup failed")
+    if not body:
+        raise HTTPException(404, "Release group not found on source")
+
+    deezer_id = discogs_id = None
+    for rel in body.get("relations") or []:
+        url = ((rel or {}).get("url") or {}).get("resource") or ""
+        if deezer_id is None:
+            m = _DEEZER_ALBUM_URL_RE.search(url)
+            if m:
+                deezer_id = int(m.group(1))
+        if discogs_id is None:
+            m = _DISCOGS_MASTER_URL_RE.search(url)
+            if m:
+                discogs_id = int(m.group(1))
+    # No links is a valid answer ("this release group can't be bridged"), not a
+    # missing release group — a 404 here would read as a bad id to the caller.
+    return {
+        "id": body.get("id") or release_group_id,
+        "title": body.get("title"),
+        "deezer_album_id": deezer_id,
+        "discogs_master_id": discogs_id,
+    }
+
+
 @app.get("/sources/discogs/releases/{release_id}")
 def lookup_discogs_release(release_id: int):
     try:
@@ -1525,6 +1601,14 @@ def mark_owned_bulk(body: AlbumOwnBulkRequest):
         for item in body.items
     ]
     missing = db.set_owned_bulk(items)
+    # Release-group backfills are applied after the own writes and one row at a
+    # time: each is independently refusable (already set, or claimed by a
+    # sibling), so folding them into the bulk own's single statement would
+    # either lose that check or make one refusal abort the batch.
+    for item in body.items:
+        if item.mb_release_group_id and item.album_id not in missing:
+            db.set_album_release_group_id(
+                item.album_id, _validate_release_group_id(item.mb_release_group_id))
     return {
         "status": "ok",
         "updated": len(items) - len(missing),
@@ -1538,6 +1622,14 @@ def mark_owned(album_id: int, body: Optional[AlbumOwnRequest] = None):
     if not album:
         raise HTTPException(404, "Album not found")
     path = _validate_album_path(body.path) if body and body.path else None
+    rg_id = (_validate_release_group_id(body.mb_release_group_id)
+             if body and body.mb_release_group_id else None)
+    # Applied on both branches: an already-owned album whose row still has no
+    # release-group id is exactly the row that will fail to bind on the NEXT
+    # scan, so skipping the backfill here would leave it paying the bridge
+    # lookup forever.
+    if rg_id:
+        db.set_album_release_group_id(album_id, rg_id)
     if album["owned"]:
         # The scan's already-owned branch re-POSTs only to report a new or
         # backfilled location; keep the status old clients expect.

@@ -295,6 +295,29 @@ class TestLoadSettings:
         assert s.needs_review_dir == "/needs_review"
         assert s.beets_config_dir == "/custom/beets"
 
+    def test_duplicates_dir_loaded_when_set(self, s, monkeypatch):
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {
+            "use_beets": "True",
+            "needs_review_dir": "/needs_review",
+            "duplicates_dir": "  /dupes  ",
+        }
+        s.load_settings(cfg)
+        assert s.duplicates_dir == "/dupes"
+
+    def test_duplicates_dir_unset_is_none_and_keeps_beets_on(self, s, monkeypatch):
+        # Optional, unlike the other two beets dirs: an install that predates the
+        # key must keep importing, with duplicates falling back to the review dir.
+        monkeypatch.setattr(s, "load_rejected_users", lambda p, decay_hours=0: {})
+        cfg = self._full_config()
+        cfg["Slskd"]["processed_dir"] = "/processed"
+        cfg["Import"] = {"use_beets": "True", "needs_review_dir": "/needs_review"}
+        s.load_settings(cfg)
+        assert s.duplicates_dir is None
+        assert s.use_beets is True
+
     def test_beets_falls_back_without_processed_dir(self, s, monkeypatch):
         # use_beets on but no processed_dir -> beets would have nowhere to file
         # matches, so it must fall back to the legacy tagger (use_beets forced off).

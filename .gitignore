@@ -39,3 +39,4 @@ htmlcov/
 *.swp
 *.swo
 .docs/
+beets-diagnostics/
