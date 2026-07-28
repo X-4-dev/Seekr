@@ -188,6 +188,30 @@ class FindMatchingAlbumTest(unittest.TestCase):
         m = find_matching_album("EP", 2001, [{"title": "EP", "year": 2001}])
         self.assertEqual(m["title"], "EP")
 
+    def test_underscore_separator_does_not_weld_tokens_together(self):
+        # normalize_title strips "_" with no replacement so that "4_00 AM"
+        # matches "4:00 AM" — but on a split release the same "_" stands in for
+        # a "/" and welds two words into one ("Plumpy Chunks_Electric Disco" ->
+        # "plumpy chunkselectric disco"), which defeats the token-boundary
+        # comparison. Measured: 28 real albums lost their match to this.
+        for local, candidate in (
+            ("Plumpy Chunks_Electric Disco", "Plumpy Chunks"),
+            ("Let Loose_Deluxe", "Let Loose"),
+            ("808_90", "90"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                m = find_matching_album(local, None, [{"title": candidate}])
+                self.assertIsNotNone(m)
+                self.assertEqual(m["title"], candidate)
+
+    def test_underscore_variant_does_not_reopen_the_wildcard(self):
+        # Splitting on "_" must not hand the guard back what it just took:
+        # a welded title still cannot match a throwaway token.
+        self.assertIsNone(
+            find_matching_album("Rez _ Cowgirl", None, [{"title": "A"}]))
+        self.assertIsNone(
+            find_matching_album("Some Album_Bonus", None, [{"title": "EP"}]))
+
     def test_multi_token_substring_still_matches(self):
         m = find_matching_album(
             "Greatest Hits Deluxe Edition", None, [{"title": "Greatest Hits"}])

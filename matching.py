@@ -231,6 +231,23 @@ _UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
 }
 
 
+def _token_forms(raw: str, norm: str) -> tuple[str, ...]:
+    """Normalized forms of a title to compare on token boundaries.
+
+    ``normalize_title`` strips "_" with no replacement so that "4_00 AM" and
+    "4:00 AM" agree. On a split release the same "_" stands in for a "/" and
+    welds two words into one — "Plumpy Chunks_Electric Disco" becomes
+    "plumpy chunkselectric disco" — which hides the token boundary the substring
+    tier needs. So an underscored title is also offered with "_" as a separator.
+    Both forms are tried and either may match; the underscore is genuinely
+    ambiguous, exactly as ``artist_path_fold_key`` treats it for artist names.
+    """
+    if "_" not in raw:
+        return (norm,)
+    alt = normalize_title(raw.replace("_", " "))
+    return (norm,) if alt == norm else (norm, alt)
+
+
 def _contains_token_run(a_norm: str, b_norm: str) -> bool:
     """True when one normalized title contains the other as a whole run of tokens.
 
@@ -316,6 +333,9 @@ def find_matching_album(
             )
         return None
 
+    # Computed once: the substring tier compares every candidate against these.
+    local_forms = _token_forms(local_title, local_norm)
+
     exact_year: list[T] = []
     exact_title: list[T] = []
     substring: list[T] = []
@@ -338,7 +358,9 @@ def find_matching_album(
                 and abs(int(remote_year) - int(local_year)) <= YEAR_TOLERANCE
             ):
                 exact_year.append(candidate)
-        elif _contains_token_run(local_norm, remote_norm):
+        elif any(_contains_token_run(a, b)
+                 for a in local_forms
+                 for b in _token_forms(title, remote_norm)):
             substring.append(candidate)
 
     if exact_year:
