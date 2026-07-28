@@ -1457,6 +1457,82 @@ class Database:
             )
         return True
 
+    # The cross-ref columns a backfill may touch, in the order they are
+    # reported. `source`/`source_artist_id` are the row's anchor and are
+    # deliberately not backfillable — changing them would change its identity.
+    _ARTIST_CROSS_REFS = ("mb_id", "discogs_id", "deezer_id")
+
+    def set_artist_cross_refs(
+        self,
+        artist_id: int,
+        *,
+        mb_id: Optional[str] = None,
+        discogs_id: Optional[int] = None,
+        deezer_id: Optional[int] = None,
+    ) -> dict[str, bool]:
+        """Backfill the cross-references an artist row is missing. Returns
+        {column: written} for each cross-ref supplied.
+
+        A row anchored on Discogs stores Discogs' *disambiguated* name —
+        "Dubstar (2)", "DJ Tiësto", "Fool's Garden" — and carries no mb_id. The
+        scan can reach such a row by none of its cheap tiers: the folder is
+        named from beets so the name misses, the difference isn't a
+        filesystem-replaced character so the path fold misses, there is no
+        mb_id for the MB tag to match, and `_cache_hit_for_tag_id`'s numeric
+        hit is rejected by the name guard. So it re-resolves the artist
+        upstream on every single scan and throws the answer away. Storing it
+        lets the next scan bind straight off the tag, and hands
+        `_resolve_distinct` the mb_id it needs to prove a same-named artist
+        distinct — a row without one can never be protected from fusion.
+
+        Refused in two cases, mirroring set_album_release_group_id:
+
+        - The column already holds a value. That one came from the row's own
+          anchor or sync and is a fact; this one is inferred from a folder's
+          tags. An inference must never overwrite a fact.
+        - Another artist row already claims the value. Each cross-ref column
+          carries a unique partial index, so writing it would raise — and the
+          caller only ever wanted "make sure this artist is monitored", which
+          is already true. Skip the column and keep the rest.
+        """
+        # Column names reach the SQL below by interpolation, so they are taken
+        # from _ARTIST_CROSS_REFS rather than from the argument names — the
+        # identifiers are then provably a fixed literal set, never caller data.
+        by_name = {"mb_id": mb_id, "discogs_id": discogs_id,
+                   "deezer_id": deezer_id}
+        supplied = {c: by_name[c] for c in self._ARTIST_CROSS_REFS
+                    if by_name[c] is not None}
+        if not supplied:
+            return {}
+
+        written = {k: False for k in supplied}
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT mb_id, discogs_id, deezer_id FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            if row is None:
+                return {}
+            staged: dict[str, Any] = {}
+            for col, val in supplied.items():
+                if row[col] is not None:
+                    continue
+                claimed = conn.execute(
+                    f"SELECT 1 FROM artists WHERE {col} = ? AND id != ? LIMIT 1",
+                    (val, artist_id),
+                ).fetchone()
+                if claimed:
+                    continue
+                staged[col] = val
+                written[col] = True
+            if staged:
+                assigns = ", ".join(f"{c} = ?" for c in staged)
+                conn.execute(
+                    f"UPDATE artists SET {assigns} WHERE id = ?",
+                    (*staged.values(), artist_id),
+                )
+        return written
+
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         with self._tx() as conn:
             conn.execute(

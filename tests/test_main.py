@@ -183,6 +183,20 @@ class AddArtistTest(_MainFixture):
             main.add_artist(self._body())
         self.assertEqual(cm.exception.status_code, 409)
 
+    def test_cross_ref_409_still_backfills_and_still_carries_the_artist_id(self):
+        # The 409 branch raises before the result dict is read, so the backfill
+        # is only ever a side effect here — and the scan's _add_resolved_artist
+        # parses artist_id out of this body, so its shape must not drift.
+        mb = "aabb1d9f-be12-45b3-a84d-a1fc3e8181fd"
+        existing = self._add_artist("DJ Tiësto", sid="6197", discogs_id=6197)
+        with self.assertRaises(HTTPException) as cm:
+            main.add_artist(self._body(
+                source="musicbrainz", source_artist_id=mb, name="Tiësto",
+                discogs_id=6197, mb_id=mb))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(cm.exception.detail["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], mb)
+
     def test_ok_path_triggers_sync(self):
         # The initial sync now runs inside sync.add_and_sync_artist, so patch
         # sync_artist where it's looked up (the sync module), not on main.
