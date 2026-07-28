@@ -1277,6 +1277,13 @@ def _backfill_cross_refs(
     if filled:
         log.info("backfilled %s onto existing artist %s (id=%d) via %s",
                  ", ".join(filled), name, artist_id, via)
+    refused = sorted(c for c, ok in written.items() if not ok)
+    if refused:
+        # Usually just "the row already has one", which is the common and
+        # correct outcome — hence debug. set_artist_cross_refs logs the one
+        # case worth noticing (another row claims the value) at info.
+        log.debug("left %s alone on artist %s (id=%d) — already set, or "
+                  "claimed elsewhere", ", ".join(refused), name, artist_id)
     return written
 
 

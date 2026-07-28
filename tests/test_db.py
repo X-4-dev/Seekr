@@ -290,11 +290,16 @@ class SetArtistCrossRefsTest(_DBFixture):
     def test_refuses_a_value_another_row_claims(self):
         # The cross-ref columns carry unique partial indexes, so writing this
         # would raise; refusing keeps the caller's "ensure monitored" intact.
-        self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
+        other = self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
         aid = self._discogs_row()
-        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        with self.assertLogs("db", level="INFO") as caught:
+            wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
         self.assertEqual(wrote, {"mb_id": False})
         self.assertIsNone(self.db.get_artist(aid)["mb_id"])
+        # Silent refusal here is undebuggable from a log — two rows resolving
+        # to one cross-ref is a real anomaly and must name the other row.
+        self.assertTrue(any("already claims it" in m and str(other) in m
+                            for m in caught.output), caught.output)
 
     def test_writes_the_accepted_half_of_a_partial_refusal(self):
         self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)

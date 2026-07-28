@@ -1545,10 +1545,17 @@ class Database:
                 if row[col] is not None:
                     continue
                 claimed = conn.execute(
-                    f"SELECT 1 FROM artists WHERE {col} = ? AND id != ? LIMIT 1",
+                    f"SELECT id FROM artists WHERE {col} = ? AND id != ? LIMIT 1",
                     (val, artist_id),
                 ).fetchone()
                 if claimed:
+                    # Two rows resolving to one cross-ref is a genuine data
+                    # anomaly and the likeliest reason a backfill "did nothing",
+                    # so say it at INFO rather than leaving it silent.
+                    log.info(
+                        "artist %d: not backfilling %s=%r — artist %d already "
+                        "claims it", artist_id, col, val, claimed["id"],
+                    )
                     continue
                 staged[col] = val
                 written[col] = True
