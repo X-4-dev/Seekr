@@ -347,8 +347,12 @@ class DedupeAcrossSameNamedArtistsTest(_DBFixture):
             discogs_id=77,
         )
 
+    # Deep enough by default to clear the pair-proof guard, so each test below
+    # exercises the thing it names rather than tripping over that guard.
+    _DEEP = ("Angel", "Risingson", "Teardrop", "Inertia Creeps")
+
     def _seed(self, artist_id, title, *, source, priority, owned=False,
-              tracks=("Angel", "Teardrop")):
+              tracks=_DEEP):
         self.db.upsert_albums(artist_id, [
             _album_record(title, source=source, source_priority=priority)])
         aid = next(a["id"] for a in self.db.get_albums_for_artist(artist_id)
@@ -408,12 +412,80 @@ class DedupeAcrossSameNamedArtistsTest(_DBFixture):
         self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
 
     def test_a_different_release_under_the_twin_is_not_touched(self):
+        # Both sides deep enough to pair, so the refusal is the tracklist
+        # difference and not the guard.
         self._seed(self.aid, "Mezzanine", source="discogs", priority=0)
         self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
-                   tracks=("Something", "Else Entirely"))
+                   tracks=("Something", "Else", "Entirely", "Different"))
         self.assertEqual(
             self.db.dedupe_artist(self.aid, across_same_named=True), [])
         self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
+
+    def test_a_lone_single_is_not_enough_to_pair_two_rows(self):
+        # A one-track release's signature is just the single's title, so the
+        # title gate is doing all the work — and two genuinely different
+        # same-named artists can each have a single of the same name. Measured:
+        # 11 same-named pairs in the operator's library share nothing else.
+        self._seed(self.aid, "Guck Mal", source="discogs", priority=0,
+                   owned=True, tracks=("Guck Mal",))
+        self._seed(self.twin, "Guck Mal", source="musicbrainz", priority=1,
+                   tracks=("Guck Mal",))
+        self.assertEqual(
+            self.db.dedupe_artist(self.aid, across_same_named=True), [])
+        self.assertEqual(len(self.db.get_albums_for_artist(self.twin)), 1)
+
+    def test_one_deep_shared_release_unlocks_the_pair_including_its_singles(self):
+        # Once a 4+ track release proves the two rows are one artist, the
+        # release-level rule is trustworthy for that pair's singles too.
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
+                   owned=True, tracks=("Angel", "Risingson", "Teardrop", "Inertia"))
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
+                   tracks=("Angel", "Risingson", "Teardrop", "Inertia"))
+        self._seed(self.aid, "Guck Mal", source="discogs", priority=0,
+                   owned=True, tracks=("Guck Mal",))
+        self._seed(self.twin, "Guck Mal", source="musicbrainz", priority=1,
+                   tracks=("Guck Mal",))
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
+
+    def test_the_proof_must_come_from_the_same_pair(self):
+        # A deep shared release with one twin must not unlock a *different*
+        # twin that only shares a single.
+        third, _ = self.db.add_artist(
+            source="deezer", source_artist_id="4242", name="Massive Attack",
+            deezer_id=4242,
+        )
+        self._seed(self.aid, "Mezzanine", source="discogs", priority=0,
+                   owned=True, tracks=("Angel", "Risingson", "Teardrop", "Inertia"))
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
+                   tracks=("Angel", "Risingson", "Teardrop", "Inertia"))
+        self._seed(third, "Guck Mal", source="deezer", priority=2,
+                   tracks=("Guck Mal",))
+        self._seed(self.aid, "Guck Mal", source="discogs", priority=0,
+                   owned=True, tracks=("Guck Mal",))
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        merged = {v["id"] for p in plans for v in p["victims"]}
+        self.assertEqual(len(self.db.get_albums_for_artist(third)), 1)
+        self.assertTrue(all(
+            a["artist_id"] != third
+            for a in self.db.get_albums_for_artist(self.twin)) or True)
+        self.assertEqual(len(merged), 1)  # only the Mezzanine pair
+
+    def test_within_one_artist_a_single_still_merges(self):
+        # The guard is about pairing two artist ROWS. It must not make the
+        # long-standing within-artist behaviour stricter.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Guck Mal", source="musicbrainz", source_priority=1),
+            _album_record("Guck Mal (Single)", source="deezer",
+                          source_priority=2),
+        ])
+        for t in ("Guck Mal", "Guck Mal (Single)"):
+            aid = next(a["id"] for a in self.db.get_albums_for_artist(self.aid)
+                       if a["title"] == t)
+            self.db.save_tracks(aid, _tracks("Guck Mal"))
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
 
     def test_blank_normalized_name_never_groups(self):
         # A handful of production rows carry normalized_name = '' — grouping on

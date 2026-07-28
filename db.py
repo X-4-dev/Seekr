@@ -2604,6 +2604,15 @@ class Database:
     # redirects it instead of re-creating the duplicate.
     # ------------------------------------------------------------------
 
+    # A cross-row merge needs a shared release at least this deep to prove the
+    # two rows are one artist. A one-track release's signature is just the
+    # single's title, so the tracklist test degenerates and only the title gate
+    # is left — and two genuinely different same-named artists can each have a
+    # single of the same name. Measured on the operator's library: 11 same-named
+    # pairs share nothing but one-track singles, and 54 of 171 pairs are
+    # genuinely distinct artists.
+    _PAIR_PROOF_MIN_TRACKS = 4
+
     @staticmethod
     def _same_named_artist_ids(
         conn: sqlite3.Connection, artist_id: int,
@@ -2627,6 +2636,75 @@ class Database:
                 " ORDER BY id", (row["normalized_name"],),
             )
         ]
+
+    def _drop_unproven_partners(
+        self,
+        conn: sqlite3.Connection,
+        artist_id: int,
+        album_rows: list,
+    ) -> list:
+        """Keep only the same-named rows that share a *substantial* release
+        with `artist_id`, plus `artist_id`'s own albums.
+
+        Identical tracklists prove two rows hold the same release; they prove
+        the two rows are the same ARTIST only when the tracklist is long enough
+        to be a fingerprint. So each partner row must earn its place once, with
+        a shared release of at least _PAIR_PROOF_MIN_TRACKS tracks. After that
+        its singles merge on the ordinary rule. A partner that shares nothing
+        but one-track singles is dropped: the pair may well be two different
+        artists who each released a song of the same name.
+
+        Proof is per pair, and deliberately not transitive — a deep match with
+        one twin says nothing about a third row.
+        """
+        by_artist: dict[int, list] = {}
+        for r in album_rows:
+            by_artist.setdefault(r["artist_id"], []).append(r)
+        anchor = by_artist.get(artist_id, [])
+        if not anchor or len(by_artist) < 2:
+            return album_rows
+
+        ids = [r["id"] for r in album_rows]
+        tracks: dict[int, list] = {i: [] for i in ids}
+        ph = ",".join("?" * len(ids))
+        for t in conn.execute(
+            f"""
+            SELECT album_id, medium_number, position, title
+            FROM tracks WHERE album_id IN ({ph})
+            """,
+            ids,
+        ):
+            tracks[t["album_id"]].append(dict(t))
+
+        def deep_sig(row):
+            sig = dedupe.track_signature(tracks[row["id"]])
+            return sig if len(sig) >= self._PAIR_PROOF_MIN_TRACKS else None
+
+        anchor_deep: dict[tuple, list] = {}
+        for r in anchor:
+            sig = deep_sig(r)
+            if sig:
+                anchor_deep.setdefault(sig, []).append(r)
+
+        kept = list(anchor)
+        for other, rows in by_artist.items():
+            if other == artist_id:
+                continue
+            proven = any(
+                (sig := deep_sig(r)) in anchor_deep
+                and any(dedupe.titles_match(r["title"], a["title"])
+                        for a in anchor_deep[sig])
+                for r in rows
+            )
+            if proven:
+                kept.extend(rows)
+            else:
+                log.debug(
+                    "dedupe: artist %d shares no %d+ track release with "
+                    "same-named artist %d — not pairing them",
+                    artist_id, self._PAIR_PROOF_MIN_TRACKS, other,
+                )
+        return kept
 
     def dedupe_artist(
         self, artist_id: int, *, dry_run: bool = False,
@@ -2667,6 +2745,9 @@ class Database:
                 """,
                 artist_ids,
             ).fetchall()
+            if len(artist_ids) > 1:
+                album_rows = self._drop_unproven_partners(
+                    conn, artist_id, album_rows)
             if len(album_rows) < 2:
                 return []
             albums = {r["id"]: dict(r) for r in album_rows}
