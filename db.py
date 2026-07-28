@@ -157,18 +157,28 @@ def _choose_survivor_keeping_catalogue(
     The duplicates still collapse either way and ownership is unaffected, but
     the artist's catalogue ends up split across two rows for no gain.
 
-    An owned copy still wins outright: it carries the on-disk path, and losing
-    that orphans the library link. Only when nothing in the cluster is owned
-    does the catalogue preference apply. `catalogue` is empty for the
-    single-artist case, which therefore behaves exactly as it always has.
+    An owned copy still outranks an unowned one: it carries the on-disk path,
+    and losing that orphans the library link. But when *every* copy is owned,
+    ownership no longer discriminates and the old rule falls through to
+    source_priority — which is how 'Culture Shock' moved 26 albums off its
+    established row (89 albums) onto its sparse twin (48). So narrow to the
+    owned copies first, then let the catalogue decide among them. Carrying the
+    path across is already handled by _merge_album_group, and owned_conflict
+    guarantees at most one distinct owned path per cluster.
+
+    `catalogue` is empty for the single-artist case, which therefore behaves
+    exactly as it always has.
     """
-    artists = {a["artist_id"] for a in group}
-    if len(artists) < 2 or any(a.get("owned") for a in group):
+    if len({a["artist_id"] for a in group}) < 2:
         return dedupe.choose_survivor(group)
+    pool = [a for a in group if a.get("owned")] or group
+    homes = {a["artist_id"] for a in pool}
+    if len(homes) < 2:
+        return dedupe.choose_survivor(pool)
     # Most albums wins; oldest row breaks a tie, so the choice never depends on
     # which of the twins happened to trigger this run.
-    home = min(artists, key=lambda i: (-catalogue.get(i, 0), i))
-    return dedupe.choose_survivor([a for a in group if a["artist_id"] == home])
+    home = min(homes, key=lambda i: (-catalogue.get(i, 0), i))
+    return dedupe.choose_survivor([a for a in pool if a["artist_id"] == home])
 
 
 # Columns of the artists table — the allowlist for get_artists(columns=...),

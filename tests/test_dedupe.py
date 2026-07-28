@@ -517,6 +517,24 @@ class DedupeAcrossSameNamedArtistsTest(_DBFixture):
         self.assertEqual(plans[0]["survivor"]["artist_id"], self.aid)
         self.assertEqual(self.db.get_albums_for_artist(self.twin), [])
 
+    def test_when_both_copies_are_owned_the_catalogue_still_decides(self):
+        # The owned flag exists to protect the on-disk path. When EVERY copy is
+        # owned it no longer discriminates, and deferring to source_priority
+        # sends the album to whichever row happens to be MusicBrainz-sourced —
+        # measured on 'Culture Shock', that moved 26 albums off the established
+        # row (89 albums) onto its sparse twin (48).
+        self._seed(self.aid, "Filler One", source="deezer", priority=2)
+        self._seed(self.aid, "Filler Two", source="deezer", priority=2,
+                   tracks=("A", "B", "C", "D"))
+        keep = self._seed(self.aid, "Mezzanine", source="deezer", priority=2,
+                          owned=True)
+        self._seed(self.twin, "Mezzanine", source="musicbrainz", priority=1,
+                   owned=True)
+        plans = self.db.dedupe_artist(self.aid, across_same_named=True)
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["survivor"]["id"], keep)
+        self.assertEqual(plans[0]["survivor"]["artist_id"], self.aid)
+
     def test_an_owned_copy_still_wins_even_on_the_smaller_row(self):
         # The owned row carries the on-disk path; losing it would orphan the
         # library link. Owned must stay ahead of the catalogue preference.
