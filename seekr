@@ -314,6 +314,47 @@ def _digit_multiset(value: str) -> list[str]:
     return sorted(_DIGIT_RUN_RE.findall(value))
 
 
+# Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
+# the format words taggers append ("EP", "LP", "Vol"); the rest are the English
+# function words a title can collapse to once punctuation is stripped — note
+# normalize_title rewrites "&" to "and", so a decorative "... & ..." becomes
+# exactly "and". Mirror of matching.py.
+_UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "no",
+}
+
+
+def _contains_token_run(a_norm: str, b_norm: str) -> bool:
+    """True when one normalized title contains the other as a whole run of tokens.
+
+    The substring tier used a bare ``in``, which made any one- or two-character
+    album title a substring of nearly every folder name — a wildcard inside its
+    own artist's catalogue. Measured on the production snapshot: "Now" matched
+    "All We Know Is Falling" (inside "know"), "Go" matched "God Forgives, I
+    Don't", "A" matched "Minstrel in the Gallery"; 63 folders bound this way and
+    55 were already marked owned. That is doubly wrong — the real album stays
+    unowned, and an album the collection does not have looks owned, so it is
+    never fetched.
+
+    The guard is token alignment rather than a minimum length, because short
+    titles are perfectly valid when they stand on their own — "C.M.B." really is
+    the album behind "C.M.B. (Expanded Edition)". Mirror of matching.py.
+    """
+    a, b = a_norm.split(), b_norm.split()
+    if len(a) > len(b):
+        a, b = b, a
+    if not a:
+        return False
+    # A title that normalizes to a single throwaway word would still match
+    # anything containing that word ("A Song For Jeffrey" -> "A",
+    # "Armand Van Helden EP" -> "EP"). If the album really is titled "EP", its
+    # folder is "EP (year)" and the exact tier has already claimed it, so this
+    # only ever discards a wrong answer.
+    if len(a) == 1 and a[0] in _UNSPECIFIC_TOKENS:
+        return False
+    return any(b[i:i + len(a)] == a for i in range(len(b) - len(a) + 1))
+
+
 def find_matching_album(
     local_title: str,
     local_year: Optional[int],
@@ -326,7 +367,9 @@ def find_matching_album(
     Strategy (deterministic, in priority order):
       1. Exact normalized-title match with year within tolerance
       2. Exact normalized-title match (year ignored)
-      3. Substring match (shortest title wins — most specific)
+      3. Substring match on TOKEN BOUNDARIES (shortest title wins — most
+         specific). Aligned to whole tokens so a one-character title is not a
+         substring of every folder name; see _contains_token_run.
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
          "Sunshine Part 3" ↔ "Sunshine 3")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
@@ -385,7 +428,7 @@ def find_matching_album(
                 and abs(int(remote_year) - int(local_year)) <= YEAR_TOLERANCE
             ):
                 exact_year.append(candidate)
-        elif local_norm in remote_norm or remote_norm in local_norm:
+        elif _contains_token_run(local_norm, remote_norm):
             substring.append(candidate)
 
     if exact_year:

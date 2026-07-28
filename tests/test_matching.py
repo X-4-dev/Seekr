@@ -120,6 +120,79 @@ class FindMatchingAlbumTest(unittest.TestCase):
         m = find_matching_album("Dummy", 1994, candidates)
         self.assertEqual(m["title"], "Dummy (Reissue)")
 
+    def test_substring_must_land_on_token_boundaries(self):
+        # A one- or two-character title is a substring of almost any folder
+        # name, which made short-titled albums act as a wildcard inside their
+        # own artist's catalogue. Measured on the production snapshot: 63 real
+        # folders matched a <=3-char title this way, 55 of them already owned.
+        for local, candidate in (
+            ("Minstrel in the Gallery", "A"),        # 'a' inside "gallery"
+            ("Diamond Star Halos (deluxe)", "X"),    # 'x' inside "deluxe"
+            ("All We Know Is Falling", "Now"),       # 'now' inside "know"
+            ("God Forgives, I Don't", "Go"),         # 'go' inside "god"
+            ("OCS: 35 Reasons Why Life Goes On", "C"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_short_title_still_matches_as_a_whole_token(self):
+        # The guard is about word boundaries, not length: a genuinely short
+        # album title still matches when it stands alone in the folder name.
+        for local, candidate in (
+            ("C.M.B. (Expanded Edition)", "C.M.B."),
+            ("R.I.B. (Rest In Beer)", "R.I.B."),
+            ("Si (deluxe edition)", "Si"),
+            ("Rez / Cowgirl (Atomic Hooligan Mix)", "Rez"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                m = find_matching_album(local, None, [{"title": candidate}])
+                self.assertIsNotNone(m)
+                self.assertEqual(m["title"], candidate)
+
+    def test_unspecific_guard_costs_a_real_match_and_that_is_the_trade(self):
+        # "A (40th Anniversary Edition)" IS Jethro Tull's album "A", and this
+        # refuses it — because it is indistinguishable from "A Song For
+        # Jeffrey" -> "A", which is wrong. The tie is broken toward refusing:
+        # a missed match leaves the album unowned and it gets re-fetched, which
+        # is visible and self-correcting, while a wrong match marks an album
+        # owned that the collection does not have, so it is never fetched and
+        # nothing ever reports it. A plain "A (1980)" folder is unaffected —
+        # YEAR_DIR_RE strips the year and the exact tier takes it.
+        self.assertIsNone(
+            find_matching_album("A (40th Anniversary Edition)", None,
+                                [{"title": "A"}]))
+        self.assertEqual(
+            find_matching_album("A", 1980, [{"title": "A", "year": 1980}])["title"],
+            "A")
+
+    def test_single_unspecific_token_is_not_a_substring_match(self):
+        # Token alignment alone still lets a title that normalizes to one
+        # throwaway word match anything containing that word: "A Song For
+        # Jeffrey" -> "A", "Armand Van Helden EP" -> "EP", "Orient & Occident"
+        # -> "... and ...". If the album really were titled "EP" the folder
+        # would be "EP (year)" and the exact tier would have taken it already.
+        for local, candidate in (
+            ("A Song For Jeffrey", "A"),
+            ("Armand Van Helden EP", "EP"),
+            ("The Time Frequency EP", "EP"),
+            ("Orient & Occident", "... and ..."),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_exact_match_on_an_unspecific_title_still_works(self):
+        # The guard is on the SUBSTRING tier only — an album genuinely titled
+        # "EP" still matches its own folder through the exact tier.
+        m = find_matching_album("EP", 2001, [{"title": "EP", "year": 2001}])
+        self.assertEqual(m["title"], "EP")
+
+    def test_multi_token_substring_still_matches(self):
+        m = find_matching_album(
+            "Greatest Hits Deluxe Edition", None, [{"title": "Greatest Hits"}])
+        self.assertEqual(m["title"], "Greatest Hits")
+
     def test_no_match_returns_none(self):
         self.assertIsNone(
             find_matching_album("Unrelated", None, [{"title": "Foo"}])

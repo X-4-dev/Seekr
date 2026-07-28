@@ -48,6 +48,24 @@ class FindMatchingAlbumTest(unittest.TestCase):
             cli.find_matching_album("dummy!", None, cands)["title"], "Dummy",
         )
 
+    def test_substring_must_land_on_token_boundaries(self):
+        # Mirror of the matching.py guard — the CLI hand-copies this matcher and
+        # the two drift silently. See tests/test_matching.py for the rationale.
+        for local, candidate in (
+            ("Minstrel in the Gallery", "A"),
+            ("All We Know Is Falling", "Now"),
+            ("God Forgives, I Don't", "Go"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    cli.find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_short_title_still_matches_as_a_whole_token(self):
+        m = cli.find_matching_album(
+            "C.M.B. (Expanded Edition)", None, [{"title": "C.M.B."}])
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"], "C.M.B.")
+
     def test_substring_shortest_wins(self):
         cands = [
             {"title": "Greatest Hits Deluxe Edition", "year": None},
