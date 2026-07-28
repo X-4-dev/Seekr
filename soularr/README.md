@@ -154,6 +154,11 @@ use_beets = false
 # Where beets parks unmatched albums. Required when use_beets is true. Docker: add
 # a volume mount at this path.
 needs_review_dir = /needs_review
+# Where albums beets refused because the library ALREADY has them are filed. Those
+# are not metadata problems and have nothing to review, so keeping them out of
+# needs_review_dir is what stops the review queue filling with work that does not
+# exist. Optional: unset falls back to needs_review_dir. Docker: add a volume mount.
+duplicates_dir = /duplicates
 # Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
 # db; seeded from the image on first boot and persisted on /data.
 beets_config_dir = /data/beets
@@ -396,13 +401,29 @@ renames the album into `processed_dir` itself.
 - **Confidently matches it** → beets tags and files it into `processed_dir`; Soularr
   records it `imported` and removes it from Seekr's wanted list (same as the
   built-in path).
-- **Can't confidently match it** (`quiet_fallback: skip`), or it's a **duplicate** →
-  beets leaves it untagged and records the reason (`skip` / `duplicate` / error) in
-  the needs-review log (`<beets_config_dir>/needs_review.log`, written via `beet`'s
-  `-l` flag — beets logs only unimported albums, never successful ones). Soularr moves
-  it to `needs_review_dir`, records it `needs_review`, and **still removes it from the
-  wanted list** — the download itself succeeded, so re-downloading can't improve the
-  match. The review folder is the to-do queue, not the wanted list.
+- **Can't confidently match it** (`quiet_fallback: skip`) → beets leaves it untagged
+  and records the reason in the needs-review log (`<beets_config_dir>/needs_review.log`,
+  written via `beet`'s `-l` flag — beets logs only unimported albums, never successful
+  ones). Soularr moves it to `needs_review_dir`, records it `needs_review`, and
+  **still removes it from the wanted list** — the download itself succeeded, so
+  re-downloading can't improve the match. The review folder is the to-do queue, not
+  the wanted list.
+- **Finds the album already in its library** → beets imports **nothing**. In quiet
+  mode it answers its own duplicate prompt with "Skip new", so no second copy is
+  written; the audio is simply left in staging, looking exactly like a weak match.
+  Soularr tells the two apart by the tag beets wrote for that run (`duplicate-*`
+  vs `skip`) and files this one in `duplicates_dir` instead, recording it
+  `duplicate`. There is nothing to review: you already have the album. Delete the
+  folder once you've confirmed the library copy.
+
+  Note the log tag reads `duplicate-keep` even though nothing was kept — beets logs
+  on the *match* choice before it consults the duplicate decision. Trust the
+  behaviour, not the word.
+
+  **Duplicates arriving steadily means something upstream is wrong**: Seekr is
+  marking albums wanted that it already owns, usually because its scan never bound
+  the collection folder to the artist. The download is pure waste. Check with
+  `seekr-diag albums` / `diagnose_resolution.py` on the artists that keep appearing.
 
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
@@ -449,6 +470,19 @@ and runs an **interactive** `beet import` on each against the container's beets 
 **you** delete `needs_review.log` when the session is done — the tool never deletes
 anything. (You can still run a bare `BEETSDIR=/data/beets beet import <folder>` by hand
 for a one-off.)
+
+**Clearing duplicates out of an existing queue.** New duplicates are diverted at
+import time, but a queue that predates `duplicates_dir` still holds them — and they
+can easily outnumber the real work. Move them out with:
+
+```sh
+docker exec -it soularr import-missing --divert-duplicates          # list only
+docker exec -it soularr import-missing --divert-duplicates --apply  # move them
+```
+
+It lists every folder still in `needs_review_dir` that beets tagged `duplicate-*`
+and moves nothing without `--apply`. A folder with no log entry is left alone —
+unknown is not duplicate. Nothing is ever deleted.
 
 **Cleaning up existing litter.** The guards above stop new surplus accumulating, but
 do nothing about what is already on disk — orphans beside tracked files in the
@@ -517,6 +551,17 @@ which prints the auto-import rate and partitions the parked albums into
 best-candidate distance, data source and top penalties. It is read-only and never
 invokes `beet`, so — unlike the interactive `import-missing` — it is safe to run
 while Soularr is busy.
+
+**Imported vs parked is decided by the log tag, not the verdict.** The plugin
+listens on `import_task_choice`, which beets fires *before* it resolves
+duplicates — so an album beets then refused as a duplicate is recorded
+`action=apply, rec=strong` and looks like a clean import. Any album named in
+`needs_review.log` was left unimported, whatever its verdict claims, and that is
+what the rate counts. The `duplicate` class is reachable only through the tag.
+
+Duplicates are excluded from the best-candidate data-source tally: they were
+matched perfectly and refused for an unrelated reason, so counting them there
+says nothing about metadata quality.
 
 The file is rotated to `verdicts.jsonl.1` past 5 MB and one generation is kept.
 The plugin changes no matching behaviour and never raises into an import.

@@ -995,6 +995,39 @@ class TestProcessCompletedAlbumBeets:
         assert not staging.exists()
         assert album["import_folder"] == str(parked)
 
+    def test_duplicate_diverts_to_duplicates_dir_and_deletes_wanted(
+            self, s, tmp_path, monkeypatch):
+        # The library already has this album: nothing to review and nothing to fix,
+        # so it must not land in the needs-review queue alongside real metadata
+        # problems. Still dropped from wanted — re-downloading cannot help.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.duplicates_dir = str(tmp_path / "dupes")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["duplicate"]
+        assert deleted == [1]
+        diverted = tmp_path / "dupes" / "Artist - Album (2020)"
+        assert (diverted / "song.flac").exists()
+        assert not (tmp_path / "review" / "Artist - Album (2020)").exists()
+        assert not staging.exists()
+        assert album["import_folder"] == str(diverted)
+
+    def test_duplicate_falls_back_to_the_review_dir_when_unconfigured(
+            self, s, tmp_path, monkeypatch):
+        # An existing install has no duplicates_dir in its config.ini. Losing the
+        # album would be far worse than filing it in the old place, so the divert
+        # degrades to the pre-change behaviour.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.duplicates_dir = None
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["duplicate"]
+        parked = tmp_path / "review" / "Artist - Album (2020)"
+        assert (parked / "song.flac").exists()
+        assert album["import_folder"] == str(parked)
+
     def test_hard_failure_propagates_and_keeps_wanted(self, s, tmp_path, monkeypatch):
         files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
 

@@ -55,6 +55,11 @@ use_beets = None
 # Directory where beets parks albums it can't confidently match (quiet_fallback:
 # skip). Required when use_beets is True.
 needs_review_dir = None
+# Directory for albums beets refused because the library ALREADY has them. Those
+# are not metadata problems and would otherwise swamp the needs-review queue with
+# work that doesn't exist. Optional: unset falls back to needs_review_dir, the
+# behaviour before this key existed.
+duplicates_dir = None
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
