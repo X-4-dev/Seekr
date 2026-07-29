@@ -603,10 +603,32 @@ class NameMatchesCreditTest(unittest.TestCase):
             ("A", "Side A"),
             ("A", "A EP"),
             ("Marquee", "Marquee EP"),
-            # tier 5: space fold
+            # tier 5: space fold, including the one real collision in the
+            # library — "Mrscruff" folds onto both "Mr. Scruff" and "Mrs Cruff"
             ("Balboa Fun Zone", "Balboa FunZone"),
             ("Fun Zone Extra", "Funzone"),
             ("Volume 12", "Volume 1 2"),
+            ("Mrscruff", "Mr. Scruff"),
+            ("Mrscruff", "Mrs Cruff"),
+            # tiers 1-3 and 6, and normalization: not what the tier-4/5 probe
+            # was about, but the copies drifted on exactly these once before
+            # (the CLI froze at 3 tiers while matching.py had grown to 5), and
+            # nothing else compares them.
+            ("Café Tacuba", "Cafe Tacuba"),
+            ("Ágætis byrjun", "Agaetis byrjun"),
+            ("Alpha & Omega", "Alpha and Omega"),
+            ("4_00 AM", "4:00 AM"),
+            ("C.M.B.", "C.M.B. (Expanded Edition)"),
+            ("Now", "All We Know Is Falling"),
+            ("A Song For Jeffrey", "A"),
+            ("Plumpy Chunks_Electric Disco", "Plumpy Chunks / Electric Disco"),
+            ("÷", "÷"),
+            ("+", "÷"),
+            ("Farewell Andromedia", "Farewell Andromeda"),
+            ("Fear", "Year"),
+            ("Sampler 05", "Sampler 5"),
+            ("Test Series Volume 00", "Test Series Volume 10"),
+            ("2007 Xmas Mix", "Justice XMAS Mix"),
         ):
             with self.subTest(f"{local!r} vs {remote!r}"):
                 cands = [{"title": remote, "year": 2000}]
@@ -614,6 +636,21 @@ class NameMatchesCreditTest(unittest.TestCase):
                     server_match(local, None, list(cands)) is None,
                     cli.find_matching_album(local, None, list(cands)) is None,
                 )
+
+    def test_title_normalization_copy_agrees_with_matching_py(self):
+        # normalize_title is the input to every tier, so a drift here moves
+        # every decision at once and the matcher corpus above would not
+        # necessarily show it.
+        from matching import normalize_title as server_norm
+        cli = _load_seekr_cli()
+        for raw in (
+            "Café Tacuba", "Ágætis byrjun", "Mötley Crüe", "Alpha & Omega",
+            "4_00 AM", "R.E.M.", "Plumpy Chunks_Electric Disco", "Ooh-La-La",
+            "Zig-Zague", "1980–1983", "Voulez‐vous", "Съёмки", "( )", "÷",
+            "ß und Œ", "Đorđe", "Þór", "ıstanbul",
+        ):
+            with self.subTest(raw):
+                self.assertEqual(server_norm(raw), cli.normalize_title(raw))
 
     def test_diagnostic_copy_agrees_with_the_cli(self):
         # diagnose_resolution.py hand-copies this matcher to reproduce the
