@@ -1,0 +1,29 @@
+{# Rows-only fragment: what the scroll sentinel appends, and what the full
+   table includes for its own first page. Deliberately shares _album_row.html
+   with the table so a row never renders two ways.
+
+   The sentinel is a <tbody>, not a <div>: this fragment's parent is a <table>,
+   and the HTML parser hoists a <div> between table sections out of the table
+   entirely — which would put it outside the scroll container and stop it ever
+   being "revealed". It replaces itself (hx-swap="outerHTML" + hx-target="this")
+   with the next page, whose own sentinel takes its place, until a page comes
+   back with has_more false and the chain simply ends. #}
+{% for album in albums %}
+  {% include "_album_row.html" %}
+{% endfor %}
+{% if has_more %}
+<tbody class="album-sentinel"
+       hx-get="/ui/artists/{{ artist.id }}/albums"
+       hx-vals='{"offset": {{ next_offset }}, "sort": "{{ sort }}", "dir": "{{ dir }}", "q": {{ q|tojson }}, "tracks": "{{ tracks }}"}'
+       hx-include="#owned-filter, #rtype-filter"
+       hx-trigger="revealed"
+       hx-swap="outerHTML"
+       hx-target="this">
+  <tr>
+    <td colspan="4">
+      <span class="load-sentinel__bar" aria-hidden="true"></span>
+      <span class="load-sentinel__text">loading more…</span>
+    </td>
+  </tr>
+</tbody>
+{% endif %}

@@ -455,6 +455,11 @@ _ALBUM_SORTS = {
     "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
 }
 _OWNED_FILTERS = ("all", "owned", "missing")
+# Rows per scroll-in page. Keeps the first paint small — unpaged, The Rolling
+# Stones' 2,125 releases rendered as 36,245 DOM nodes and 2.4 MB of HTML in
+# 4.9 s — while being enough that an ordinary discography arrives whole in one
+# or two pages.
+_ALBUM_PAGE = 100
 # Canonical display order for the release-type filter dropdown — the common
 # types first, then the rest. Only types actually present on the artist are
 # offered, so the menu never lists an option that filters to nothing.
@@ -605,27 +610,56 @@ def _albums_fragment(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
+    offset: int = 0,
 ) -> Response:
-    """Render just the albums table — the HTMX swap target shared by the
-    sort/filter controls, the expand-all-tracks toggle, and the monitor-mode
-    and want-all actions."""
-    page = _prepare_albums(db, artist["id"], sort, direction, owned, rtype)
+    """Render the albums table — the HTMX swap target shared by the sort
+    headers, the owned/type/title filters, the expand-all-tracks toggle, and
+    the monitor-mode and want-all actions.
+
+    offset 0 renders the whole table (chrome plus the first page); a positive
+    offset renders rows only, because that request comes from the scroll
+    sentinel appending to a table already on the page.
+    """
+    offset = max(0, offset)
+    page = _prepare_albums(
+        db, artist["id"], sort, direction, owned, rtype,
+        q=q, offset=offset, limit=_ALBUM_PAGE,
+    )
     return templates.TemplateResponse(
         request,
-        "_albums_table.html",
+        "_albums_page.html" if offset else "_albums_table.html",
         {
             "artist": artist,
-            "albums": page.albums,
-            "sort": page.sort,
-            "dir": page.direction,
-            "owned": page.owned,
-            "rtype": page.rtype,
-            "release_types": page.release_types,
+            **_albums_ctx(page, q, offset),
             "downloads_enabled": _downloads_enabled(request),
             **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
         },
     )
+
+
+def _albums_ctx(page: AlbumPage, q: str, offset: int) -> dict:
+    """The album-table template context derived from an :class:`AlbumPage`.
+
+    Shared by every site that renders the table or a page of it — the artist
+    page, the fragment endpoint, and the sync-status out-of-band refresh — so
+    the sentinel's `offset`/`has_more` and the filter's `q` can't be wired up
+    correctly in one place and forgotten in another.
+    """
+    return {
+        "albums": page.albums,
+        "sort": page.sort,
+        "dir": page.direction,
+        "owned": page.owned,
+        "rtype": page.rtype,
+        "release_types": page.release_types,
+        "q": q,
+        "offset": offset,
+        "total": page.total,
+        "has_more": page.has_more,
+        "next_offset": offset + len(page.albums),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2516,6 +2550,7 @@ def artist_detail(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
 ):
     db = request.app.state.db
     artist = db.get_artist(artist_id)
@@ -2526,7 +2561,9 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
-    page = _prepare_albums(db, artist_id, sort, direction, owned, rtype)
+    page = _prepare_albums(
+        db, artist_id, sort, direction, owned, rtype, q=q, limit=_ALBUM_PAGE,
+    )
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
         request,
@@ -2534,13 +2571,8 @@ def artist_detail(
         _ctx(
             request,
             nav_active="library",
-            albums=page.albums,
             genres=db.get_genres_for_artist(artist_id),
-            sort=page.sort,
-            dir=page.direction,
-            owned=page.owned,
-            rtype=page.rtype,
-            release_types=page.release_types,
+            **_albums_ctx(page, q, 0),
             **_tracks_ctx(db, page.albums, tracks),
             downloads_enabled=downloads_enabled,
             # has_downloadable comes from _prepare_albums (computed over the
@@ -2564,9 +2596,11 @@ def artist_albums(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
+    offset: int = 0,
 ):
-    """HTMX fragment behind the sort-header links, the owned/type filters and
-    the expand-all-tracks toggle."""
+    """HTMX fragment behind the sort-header links, the owned/type/title
+    filters, the expand-all-tracks toggle, and the scroll-in sentinel."""
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
@@ -2575,7 +2609,8 @@ def artist_albums(
     if not _is_member(request):
         owned = "owned"
     return _albums_fragment(
-        request, db, artist, sort, direction, owned, rtype, tracks
+        request, db, artist, sort, direction, owned, rtype, tracks,
+        q=q, offset=offset,
     )
 
 
@@ -3130,14 +3165,18 @@ def artist_sync_status(
     # sort/filter, carried by hx-include) so the new discography shows up
     # without a manual reload.
     if poll and _artist_sync_state.get("artist_id") == artist_id:
-        page = _prepare_albums(db, artist_id, sort, direction, owned, rtype)
+        # Paged like every other render of this table, so a sync that just
+        # pulled a 2,000-release discography refreshes one page rather than
+        # pushing all of it down an out-of-band swap.
+        page = _prepare_albums(
+            db, artist_id, sort, direction, owned, rtype, limit=_ALBUM_PAGE,
+        )
         # downloads_enabled + caps were previously omitted here, so the
         # refreshed table rendered without the download/admin row actions
         # until a manual reload.
         ctx.update(
-            refresh_albums=True, albums=page.albums,
-            sort=page.sort, dir=page.direction, owned=page.owned,
-            rtype=page.rtype, release_types=page.release_types,
+            refresh_albums=True,
+            **_albums_ctx(page, "", 0),
             downloads_enabled=_downloads_enabled(request),
             **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),

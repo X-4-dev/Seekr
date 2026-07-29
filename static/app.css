@@ -1492,6 +1492,44 @@ a.genre-chip { text-decoration: none; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* Scroll-in sentinel inside the album table. Reuses the library index's
+   hairline-sweep language (.load-sentinel__bar / __text) so both lists load the
+   same way; the wrapper is a <tbody> because the parser hoists a <div> between
+   table sections out of the table. */
+.album-sentinel td {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.85rem 0.7rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  border-bottom: 0;
+}
+/* Title filter, sized to sit in the control line with the two selects. */
+.album-filter__q {
+  width: 12rem;
+  padding: 0.35rem 0.55rem;
+  font-size: 0.9rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+}
+.album-filter__q::placeholder { color: var(--faint); }
+/* "Showing 100 of 2,125" — the only cue that more rows exist, since the
+   sentinel that fetches them is below the fold by definition. */
+.album-tally {
+  margin: 0 0 0.45rem;
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+/* The expand-all toggle joins the filter line instead of owning a row of its
+   own, and is pushed to the far end of it. */
+.album-filter .tracks-toggle-all { margin-left: auto; }
+
 /* Row-select column. Left to the table's auto layout a checkbox column takes
    a proportional share of the width like any other, pushing the first real
    column a third of the way across the table; pinned like td.year it hugs its

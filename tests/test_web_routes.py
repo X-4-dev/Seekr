@@ -4928,6 +4928,101 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class ArtistAlbumPagingTest(_RouteFixture):
+    """The artist album table pages via a revealed sentinel, the same idiom the
+    library index uses. Seeds more albums than one page holds so the sentinel
+    and the cap are both exercised."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Prolific")
+        self.db.upsert_albums(self.artist_id, [
+            {
+                "title": f"Release {i:03d}", "year": 1970 + i, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": i,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            }
+            for i in range(web._ALBUM_PAGE + 20)
+        ])
+
+    def _rows(self, text):
+        return text.count('class="album-group"')
+
+    def test_first_load_renders_the_table_chrome(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<table", r.text)
+
+    def test_first_page_is_capped(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(self._rows(r.text), web._ALBUM_PAGE)
+
+    def test_first_page_carries_a_sentinel(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertIn("album-sentinel", r.text)
+
+    def test_scroll_in_page_returns_rows_without_table_chrome(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset={web._ALBUM_PAGE}",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("<table", r.text)
+        self.assertEqual(self._rows(r.text), 20)
+
+    def test_last_page_has_no_sentinel(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset={web._ALBUM_PAGE}",
+            headers=_HEADERS,
+        )
+        self.assertNotIn("album-sentinel", r.text)
+
+    def test_sort_change_restarts_from_the_first_page(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?sort=title&dir=desc",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<table", r.text)
+        self.assertEqual(self._rows(r.text), web._ALBUM_PAGE)
+
+    def test_title_filter_narrows_the_table(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?q=Release+005",
+            headers=_HEADERS,
+        )
+        self.assertEqual(self._rows(r.text), 1)
+        self.assertIn("Release 005", r.text)
+
+    def test_title_filter_no_match_names_the_term(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?q=zzzznothing&owned=all",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("zzzznothing", r.text)
+
+    def test_negative_offset_does_not_error(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset=-5", headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+
+    def test_downloader_role_still_pinned_to_owned(self):
+        # The role gate must survive the paging rewrite: a downloader never
+        # sees an unowned release, whatever ?owned= the URL asks for.
+        with patch.object(web, "_is_member", return_value=False):
+            r = self.client.get(
+                f"/ui/artists/{self.artist_id}/albums?owned=all",
+                headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        # Nothing is owned in this fixture, so an owned-pinned view is empty.
+        self.assertEqual(self._rows(r.text), 0)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
 class SearchPartialTest(_RouteFixture):
     """GET /ui/partials/search — the topbar search fragment."""
 
