@@ -2756,17 +2756,20 @@ def _want_whole_discography(sources, db, artist_id: int, name: str) -> int:
 
 def _run_empty_sweep(
     sources, db, artist_ids: list[int], *, resync: bool, want_scope: str,
+    popular_top_n: int,
 ) -> dict:
     """Loop the targeted artists sequentially. With `resync` each artist is
     re-synced (pull discography) before the want step; `want_scope` picks
     what that step marks — "popular" for the albums holding their top tracks,
-    "all" for the whole unowned discography.
+    "all" for the whole unowned discography — and `popular_top_n` sizes that
+    top-tracks set (ignored by the "all" scope, which consults no popularity).
 
-    The two axes are independent, hence two keyword arguments rather than one
+    The axes are independent, hence separate keyword arguments rather than one
     mode string. A per-artist failure is tallied and skipped so one bad
     artist never aborts the batch (mirrors sync_all_artists)."""
     summary = {
         "resync": resync, "want_scope": want_scope,
+        "popular_top_n": popular_top_n,
         "processed": 0, "albums_synced": 0,
         "albums_wanted": 0, "no_popularity": 0, "errors": 0,
         "error_names": [],
@@ -2785,7 +2788,8 @@ def _run_empty_sweep(
                     sources, db, aid, name,
                 )
             else:
-                stats = want_popular_for_artist(sources, db, aid)
+                stats = want_popular_for_artist(
+                    sources, db, aid, top_n=popular_top_n)
                 summary["albums_wanted"] += stats.get("albums_marked", 0)
                 if not stats.get("top_tracks_found"):
                     summary["no_popularity"] += 1
@@ -2814,6 +2818,7 @@ def empty_artists_page(request: Request):
             dead=buckets["dead"],
             phantom=buckets["phantom"],
             shells=buckets["shells"],
+            popular_default=_popular_default(db),
             **_empty_sweep_ctx(running=_artist_sync_lock.locked()),
         ),
     )
@@ -2844,16 +2849,21 @@ def _empty_sweep_ctx(*, running: bool) -> dict:
         # the running copy for this combination of axes.
         "sweep_resync": state.get("resync"),
         "sweep_want_scope": state.get("want_scope"),
+        "sweep_top_n": state.get("popular_top_n"),
     }
 
 
 def _start_empty_sweep(
     request: Request, background_tasks: BackgroundTasks,
-    ids: list[int], *, resync: bool, want_scope: str,
+    ids: list[int], *, resync: bool, want_scope: str, popular_top_n: int,
 ) -> Response:
     """Start a sequential sweep over `ids`, or show the running panel if a
     sync/sweep already holds _artist_sync_lock. Reusing that lock keeps the
-    sweep mutually exclusive with a manual per-artist sync."""
+    sweep mutually exclusive with a manual per-artist sync.
+
+    `popular_top_n` is always a concrete number by the time it gets here —
+    callers resolve the setting default themselves — so the status panel can
+    name it whether or not the operator typed one."""
     global _artist_sync_state, _empty_sweep_state
     sources = request.app.state.sources
     db = request.app.state.db
@@ -2861,6 +2871,7 @@ def _start_empty_sweep(
         _empty_sweep_state = {
             "summary": None, "error": None,
             "resync": resync, "want_scope": want_scope,
+            "popular_top_n": popular_top_n,
         }
         # Make the per-artist sync panel report the sweep rather than a stale
         # single-artist name while the shared lock is held.
@@ -2874,10 +2885,12 @@ def _start_empty_sweep(
             try:
                 summary = _run_empty_sweep(
                     sources, db, ids, resync=resync, want_scope=want_scope,
+                    popular_top_n=popular_top_n,
                 )
                 _empty_sweep_state = {
                     "summary": summary, "error": None,
                     "resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                 }
             except Exception:
                 log.exception("empty-artist sweep crashed")
@@ -2885,6 +2898,7 @@ def _start_empty_sweep(
                     "summary": None,
                     "error": "Sweep failed — check the server logs.",
                     "resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                 }
             finally:
                 _artist_sync_lock.release()
@@ -2908,9 +2922,11 @@ def empty_artists_sync_sweep(
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     # The Re-syncable bucket's whole point is the discography pull, and it
-    # gathers popular releases after it — no controls, so both axes are fixed.
+    # gathers popular releases after it — no controls, so every axis is fixed
+    # and top-N stays on the resolved setting default.
     return _start_empty_sweep(
         request, background_tasks, ids, resync=True, want_scope="popular",
+        popular_top_n=_popular_default(request.app.state.db),
     )
 
 
@@ -2922,13 +2938,14 @@ def empty_artists_want(
     ids: list[int] = Form(default=[]),
     resync: str = Form(""),
     want_scope: str = Form("popular"),
+    popular_top_n: int = Form(0),
 ):
     """Add the selected shells' releases to the Wanted list. `want_scope`
     picks how much — their popular releases (default) or the whole unowned
-    discography — and the optional `resync` checkbox promotes the run to a
-    full re-sync first (the same path as the Re-syncable bucket's sweep), off
-    by default because a discography pull through the rate-limited proxy
-    costs minutes per artist."""
+    discography — `popular_top_n` sizes that popular set, and the optional
+    `resync` checkbox promotes the run to a full re-sync first (the same path
+    as the Re-syncable bucket's sweep), off by default because a discography
+    pull through the rate-limited proxy costs minutes per artist."""
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
@@ -2939,8 +2956,15 @@ def empty_artists_want(
     # A stale form or a hand-rolled POST falls back to the cheaper scope
     # rather than flooding the Wanted page off an unrecognised value.
     scope = want_scope if want_scope in _EMPTY_WANT_SCOPES else "popular"
+    # The importers' top-N convention: out of 1–100 (which includes the
+    # unposted-field 0, and the field IS unposted when the scope select
+    # disables it) means "use the setting default". Resolved here rather than
+    # down in want_popular_for_artist so the status panel can name the number.
+    top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(
+        request.app.state.db)
     return _start_empty_sweep(
         request, background_tasks, ids, resync=want_resync, want_scope=scope,
+        popular_top_n=top_n,
     )
 
 

@@ -3841,11 +3841,12 @@ class RoleAccessTest(_RouteFixture):
 
     @staticmethod
     def _sweep_stub(seen):
-        """Stand-in for _run_empty_sweep recording the two axes it was
-        started with, so route tests can assert on the wiring alone."""
-        def fake_run(sources, db, ids, *, resync, want_scope):
-            seen.append((resync, want_scope, list(ids)))
+        """Stand-in for _run_empty_sweep recording the axes it was started
+        with, so route tests can assert on the wiring alone."""
+        def fake_run(sources, db, ids, *, resync, want_scope, popular_top_n):
+            seen.append((resync, want_scope, list(ids), popular_top_n))
             return {"resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                     "processed": len(ids), "albums_synced": 0,
                     "albums_wanted": 0, "no_popularity": 0, "errors": 0,
                     "error_names": []}
@@ -3856,6 +3857,12 @@ class RoleAccessTest(_RouteFixture):
              patch.object(web, "_run_empty_sweep", self._sweep_stub(seen)):
             return self.client.post(path, data={"csrf": "x", **fields})
 
+    def _default_top_n(self):
+        """What the routes resolve when the form posts no usable top-N.
+        Read from the setting rather than hardcoded, so changing the default
+        doesn't silently rewrite what the assertions below mean."""
+        return web._popular_default(self.db)
+
     def test_sync_sweep_starts_and_reports_admin(self):
         # The Re-syncable bucket has no controls: both axes are fixed.
         self._login("admin", "adminpass1")
@@ -3864,7 +3871,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep("/ui/empty-artists/sync-sweep", seen, ids=[aid])
         self.assertEqual(r.status_code, 200)
         # The BackgroundTask runs after the response is sent by TestClient.
-        self.assertEqual(seen, [(True, "popular", [aid])])
+        self.assertEqual(seen, [(True, "popular", [aid], self._default_top_n())])
 
     def test_want_defaults_to_popular_without_resync(self):
         # The shells bucket is a cheap metadata pass by default: no discography
@@ -3874,7 +3881,7 @@ class RoleAccessTest(_RouteFixture):
         seen = []
         r = self._post_sweep("/ui/empty-artists/want", seen, ids=[aid])
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "popular", [aid])])
+        self.assertEqual(seen, [(False, "popular", [aid], self._default_top_n())])
 
     def test_want_resync_checkbox_opts_into_sync(self):
         # Ticked, the shells sweep runs the same path as the Re-syncable
@@ -3885,7 +3892,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], resync="on")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(True, "popular", [aid])])
+        self.assertEqual(seen, [(True, "popular", [aid], self._default_top_n())])
 
     def test_want_scope_all_reaches_the_runner(self):
         self._login("admin", "adminpass1")
@@ -3894,7 +3901,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], want_scope="all")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "all", [aid])])
+        self.assertEqual(seen, [(False, "all", [aid], self._default_top_n())])
 
     def test_want_scope_and_resync_are_independent(self):
         # The two controls are orthogonal — both set at once must both land.
@@ -3905,7 +3912,7 @@ class RoleAccessTest(_RouteFixture):
             "/ui/empty-artists/want", seen,
             ids=[aid], want_scope="all", resync="on")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(True, "all", [aid])])
+        self.assertEqual(seen, [(True, "all", [aid], self._default_top_n())])
 
     def test_unknown_want_scope_falls_back_to_popular(self):
         # A stale form or hand-rolled POST must not flood the Wanted page;
@@ -3916,7 +3923,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], want_scope="everything")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "popular", [aid])])
+        self.assertEqual(seen, [(False, "popular", [aid], self._default_top_n())])
 
     def test_shells_bucket_offers_scope_dropdown_and_unticked_resync(self):
         self._login("admin", "adminpass1")
@@ -3944,6 +3951,76 @@ class RoleAccessTest(_RouteFixture):
         self.assertIsNotNone(select, "shells bucket has no want_scope select")
         self.assertIn('<option value="popular" selected>', select.group(0))
         self.assertIn('<option value="all">', select.group(0))
+        # Top-N rides alongside, prefilled from the setting like the importers'.
+        num = re.search(r'<input[^>]*name="popular_top_n"[^>]*>', r.text, re.S)
+        self.assertIsNotNone(num, "shells bucket has no popular_top_n input")
+        self.assertIn('type="number"', num.group(0))
+        self.assertIn('min="1"', num.group(0))
+        self.assertIn('max="100"', num.group(0))
+        self.assertIn('value="%d"' % self._default_top_n(), num.group(0))
+
+    def test_buckets_render_collapsed_with_a_toggle_and_tally(self):
+        # Hundreds of rows per bucket: the page opens as headers, and every
+        # list — table and its action buttons — is behind its own toggle.
+        self._login("admin", "adminpass1")
+        self._artist("Ghost")   # phantom: 0 albums, no xref
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        section = re.search(
+            r'<section class="env-section bucket collapsed">'
+            r'(?:(?!</section>).)*?Phantom \(1\).*?</section>', r.text, re.S)
+        self.assertIsNotNone(section, "phantom bucket is not a collapsed bucket")
+        body = section.group(0)
+        self.assertIn('class="link bucket-toggle"', body)
+        self.assertIn('aria-expanded="false"', body)
+        # The tally is the only pre-expansion answer to "how many will Delete
+        # selected touch?", since every row ships checked.
+        self.assertIn("1 selected", body)
+        # The form sits inside the collapsible body, buttons included.
+        self.assertLess(body.index('class="bucket__body"'),
+                        body.index("Delete selected"))
+
+    def test_top_n_reaches_the_runner(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=25)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(False, "popular", [aid], 25)])
+        self.assertIn("top 25 tracks", r.text)
+
+    def test_out_of_range_top_n_falls_back_to_the_setting_default(self):
+        # The importers' convention: anything outside 1-100 means "use the
+        # default". 0 is what an absent field posts as — and the field IS
+        # absent whenever the scope select has disabled it.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        default = self._default_top_n()
+        for bad in (0, -5, 101):
+            seen = []
+            self._post_sweep(
+                "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=bad)
+            self.assertEqual(
+                seen, [(False, "popular", [aid], default)],
+                "top_n=%r should have degraded to the default" % bad)
+
+    def test_all_scope_summary_omits_the_top_n_sentence(self):
+        # Nothing consults popularity under the whole-discography scope, so
+        # reporting a top-N there would describe work that never happened.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        self._post_sweep(
+            "/ui/empty-artists/want", seen,
+            ids=[aid], want_scope="all", popular_top_n=25)
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertNotIn("top 25 tracks", done.text)
+
+        self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=25)
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertIn("top 25 tracks", done.text)
 
     def test_sweep_running_copy_matches_both_axes(self):
         # The running panel must describe the sweep actually in flight, not a
@@ -4014,6 +4091,33 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Dead at source", r.text)
         self.assertIn("Barker", r.text)
+
+    def test_last_synced_renders_a_date_not_a_raw_timestamp(self):
+        # The stored value is a full ISO timestamp; a column scanned for
+        # "when" shouldn't carry microseconds and a UTC offset.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Barker", sid="mb-barker", mb_id="mb-barker")
+        self.db.update_artist_synced_at(aid)
+        stored = self.db.get_artist(aid)["synced_at"]
+        r = self.client.get("/ui/empty-artists")
+        cell = re.search(r'<td class="muted date"[^>]*>([^<]*)</td>', r.text)
+        self.assertIsNotNone(cell, "no formatted last-synced cell")
+        self.assertEqual(cell.group(1).strip(), stored[:10])
+        # Exactly a date: four-digit year, two-digit month and day.
+        self.assertRegex(cell.group(1).strip(), r"^\d{4}-\d{2}-\d{2}$")
+        # The full timestamp survives as the cell's tooltip.
+        self.assertIn('title="%s"' % stored, r.text)
+
+    def test_never_synced_artist_shows_a_dash(self):
+        # Re-syncable artists have no sync to date — the slice must not run
+        # against None.
+        self._login("admin", "adminpass1")
+        self._artist("Ghost", sid="d-ghost", discogs_id="d-ghost")
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        cell = re.search(r'<td class="muted date"[^>]*>([^<]*)</td>', r.text)
+        self.assertIsNotNone(cell, "no last-synced cell")
+        self.assertEqual(cell.group(1).strip(), "—")
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -4685,13 +4789,14 @@ class EmptySweepRunnerTest(unittest.TestCase):
             return _Rep(3)
 
         def fake_want(sources, d, aid, top_n=None):
-            calls.append(("want", aid))
+            calls.append(("want", aid, top_n))
             return {"albums_marked": 2, "top_tracks_found": 5}
 
         with patch.object(web, "sync_artist", fake_sync), \
              patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1, a2], resync=True, want_scope="popular")
+                None, db, [a1, a2], resync=True, want_scope="popular",
+                popular_top_n=25)
 
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_synced"], 6)
@@ -4700,7 +4805,10 @@ class EmptySweepRunnerTest(unittest.TestCase):
         self.assertEqual(out["errors"], 0)
         # sync precedes want for each artist
         self.assertEqual(calls[0], ("sync", a1))
-        self.assertEqual(calls[1], ("want", a1))
+        # ...and the sweep's top-N reaches every want call, not just the first.
+        self.assertEqual(calls[1], ("want", a1, 25))
+        self.assertEqual(calls[3], ("want", a2, 25))
+        self.assertEqual(out["popular_top_n"], 25)
 
     def test_want_mode_counts_no_popularity(self):
         db = self._db()
@@ -4711,7 +4819,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="popular")
+                None, db, [a1], resync=False, want_scope="popular",
+                popular_top_n=10)
         self.assertEqual(out["processed"], 1)
         self.assertEqual(out["no_popularity"], 1)
         self.assertEqual(out["albums_wanted"], 0)
@@ -4728,7 +4837,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1, a2], resync=False, want_scope="popular")
+                None, db, [a1, a2], resync=False, want_scope="popular",
+                popular_top_n=10)
         self.assertEqual(out["errors"], 1)
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_wanted"], 1)
@@ -4749,7 +4859,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
         with patch.object(web, "want_popular_for_artist", fake_want), \
              patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         # The whole-discography branch bypasses the popularity matcher.
         self.assertEqual(called, [])
@@ -4767,7 +4878,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(out["albums_wanted"], 0)
         self.assertFalse(any(a["wanted"] for a in db.get_albums_for_artist(a1)))
@@ -4784,7 +4896,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(out["albums_wanted"], 1)
 
@@ -4806,7 +4919,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
         with patch.object(web, "sync_artist", fake_sync), \
              patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=True, want_scope="all")
+                None, db, [a1], resync=True, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(calls, ["sync"])
         self.assertEqual(out["albums_synced"], 1)

@@ -484,14 +484,38 @@ select { cursor: pointer; }
    reach that form's flex-end baseline, which does not apply here. */
 .sweep-option {
   display: inline-flex;
+  /* The base `label` rule is flex-column, and inline-flex alone does not undo
+     it — so these read as a caption stacked over its control while the
+     checkbox option beside them stayed on one line. Three different vertical
+     alignments in one row; the row only looks deliberate when every option
+     runs horizontally. */
+  flex-direction: row;
   align-items: center;
   gap: 0.5rem;
-  margin-right: 0.9rem;
   cursor: pointer;
   font-size: 0.95rem;
   color: var(--fg);
 }
 .sweep-option input, .sweep-option select { width: auto; margin: 0; }
+.sweep-option input[type="number"] { width: 5.5rem; }
+/* Top-N has no say under the "whole discography" scope, so it greys out
+   rather than sitting there looking live. */
+.sweep-option.disabled { opacity: 0.45; cursor: default; }
+/* The action row those options share with the sweep/delete buttons. As bare
+   inline siblings they sat on a text baseline, so options of differing
+   heights left the buttons floating at their own level. One flex line centres
+   everything and takes over the spacing — which is why .sweep-option no
+   longer carries a margin of its own. */
+.sweep-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1.1rem;
+  margin-top: 1rem;
+}
+/* The buttons wrap as one unit rather than letting the destructive one strand
+   itself on a line of its own. */
+.sweep-actions { display: flex; flex-wrap: wrap; gap: 0.7rem; }
 /* Divider between two importer panels sharing a page (e.g. seed-by-name and
    seed-from-library on the Similar page). Themed line, generous breathing room. */
 .section-rule {
@@ -1292,6 +1316,17 @@ a.genre-chip { text-decoration: none; }
 .sort-arrow { font-size: 0.62rem; }
 
 .albums td.year { color: var(--muted); width: 4rem; font-family: var(--mono); font-size: 0.86rem; }
+/* Full-date sibling of td.year — same mono treatment so the digits line up
+   column-wise, pinned so a date column can't claim the table's leftover
+   width the way an unconstrained one does. */
+.albums td.date { color: var(--muted); width: 7rem; font-family: var(--mono); font-size: 0.86rem; white-space: nowrap; }
+/* Row-select column. Left to the table's auto layout a checkbox column takes
+   a proportional share of the width like any other, pushing the first real
+   column a third of the way across the table; pinned like td.year it hugs its
+   control, matching the Wanted list's `auto` select column. 1% is the table
+   idiom for shrink-to-content — auto layout floors it at the min content
+   width and hands the slack to the text columns. */
+.albums th.pick, .albums td.pick { width: 1%; white-space: nowrap; }
 
 .album-title-cell { min-width: 0; }
 .album-title-flex {
@@ -1780,6 +1815,42 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   color: var(--muted);
   white-space: nowrap;
 }
+
+/* Empty-artists buckets. Each list collapses to its header + description, the
+   same show/hide affordance as the Wanted page's artist groups — these run to
+   hundreds of rows and the page is a switchboard, not a report. The whole form
+   collapses, action buttons included, so a destructive button is never in
+   reach of a list the operator hasn't opened. */
+.bucket .env-section__head { align-items: center; }
+.bucket__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  flex-shrink: 0;
+}
+button.bucket-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: color 0.15s;
+}
+button.bucket-toggle:hover { color: var(--gold-2); }
+/* Mirrors .wanted-group__caret: down when the list is open, right when shut. */
+.bucket-caret {
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  display: inline-block;
+  padding: 2px;
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+.bucket.collapsed .bucket-caret { transform: rotate(-45deg); }
+.bucket.collapsed .bucket__body { display: none; }
 
 .env-list { list-style: none; margin: 0; padding: 0; }
 .env-row { padding: 0.6rem 0 0.55rem; border-top: 1px solid var(--line-soft); }
