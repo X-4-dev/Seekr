@@ -758,6 +758,31 @@ def partial_artists(
     )
 
 
+# How many of each kind the search panel shows. Deliberately small: this is a
+# jump-to affordance, not a browse surface — the library index and the artist
+# page are where you browse.
+_SEARCH_LIMIT = 8
+
+
+@router.get("/ui/partials/search", include_in_schema=False)
+def partial_search(request: Request):
+    """Topbar search results. Both kinds come from one db call; a blank query
+    renders the resting prompt rather than an empty result, so opening the
+    panel never looks like a failed search."""
+    db = request.app.state.db
+    q = (request.query_params.get("q") or "").strip()
+    results = (
+        db.search_catalogue(q, limit=_SEARCH_LIMIT)
+        if q else {"artists": [], "albums": []}
+    )
+    return templates.TemplateResponse(
+        request,
+        "_search_results.html",
+        _ctx(request, q=q, artists=results["artists"],
+             albums=results["albums"]),
+    )
+
+
 @router.get("/ui/genres", include_in_schema=False)
 def genres_page(request: Request):
     """The genre picker, now its own subpage (reached from the library's A–Z

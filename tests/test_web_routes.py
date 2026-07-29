@@ -4927,5 +4927,63 @@ class EmptySweepRunnerTest(unittest.TestCase):
         self.assertEqual(out["albums_wanted"], 1)
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class SearchPartialTest(_RouteFixture):
+    """GET /ui/partials/search — the topbar search fragment."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+
+    def test_requires_auth(self):
+        r = self.client.get("/ui/partials/search?q=kid",
+                            follow_redirects=False)
+        self.assertIn(r.status_code, (303, 401, 403))
+
+    def test_blank_query_renders_the_prompt_state(self):
+        r = self.client.get("/ui/partials/search?q=", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Search artists and albums", r.text)
+
+    def test_no_match_renders_an_empty_state_naming_the_term(self):
+        r = self.client.get("/ui/partials/search?q=zzzznothing",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("zzzznothing", r.text)
+        self.assertIn("No matches", r.text)
+
+    def test_match_renders_the_album_and_links_to_its_artist(self):
+        r = self.client.get("/ui/partials/search?q=kid", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn(f"/ui/artists/{self.artist_id}", r.text)
+
+    def test_artist_hit_is_rendered(self):
+        r = self.client.get("/ui/partials/search?q=radio", headers=_HEADERS)
+        self.assertIn("Radiohead", r.text)
+
+    def test_punctuation_does_not_500(self):
+        for term in ['kid"', "kid (", "AND", "*", "-kid"]:
+            with self.subTest(term=term):
+                r = self.client.get("/ui/partials/search",
+                                    params={"q": term}, headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
+    def test_html_in_the_term_is_escaped(self):
+        # The term is echoed back in the no-match state, so it must not be
+        # able to inject markup into the panel.
+        r = self.client.get("/ui/partials/search",
+                            params={"q": "<script>x</script>"},
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("<script>x</script>", r.text)
+
+
 if __name__ == "__main__":
     unittest.main()
