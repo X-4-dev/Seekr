@@ -2084,6 +2084,44 @@ class SearchCatalogueTest(_DBFixture):
             with self.subTest(term=term):
                 self.db.search_catalogue(term)  # must not raise
 
+    def test_prefix_artist_matches_rank_before_mid_name_ones(self):
+        # Searching "radio" should surface Radiohead before an artist that
+        # merely contains the word. The artist half runs the prefix query
+        # first (an index range scan) and only fills from the substring query
+        # if the prefix under-fills, which is both faster and better ranked
+        # than one sorted substring scan.
+        self.db.add_artist(
+            source="discogs", source_artist_id="3", name="The Radio Dept.",
+        )
+        names = [a["name"] for a in self.db.search_catalogue("radio")["artists"]]
+        self.assertEqual(names[0], "Radiohead")
+        self.assertIn("The Radio Dept.", names)
+
+    def test_substring_only_match_still_found(self):
+        # Nothing prefix-matches "diohea", so the fill query must supply it.
+        names = [a["name"] for a in self.db.search_catalogue("diohea")["artists"]]
+        self.assertEqual(names, ["Radiohead"])
+
+    def test_artist_limit_respected_across_both_queries(self):
+        for i, name in enumerate(["Radio One", "Radio Two", "Big Radio"]):
+            self.db.add_artist(
+                source="discogs", source_artist_id=f"1{i}", name=name,
+            )
+        out = self.db.search_catalogue("radio", limit=2)
+        self.assertEqual(len(out["artists"]), 2)
+
+    def test_no_duplicate_artist_across_prefix_and_fill(self):
+        # A prefix match also satisfies the substring pattern; it must not be
+        # returned twice.
+        names = [a["name"] for a in self.db.search_catalogue("radio")["artists"]]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_album_candidate_cap_does_not_break_small_results(self):
+        # The album half bounds how many FTS matches it scores. Well under the
+        # cap, behaviour must be unchanged.
+        out = self.db.search_catalogue("kid")
+        self.assertEqual([a["title"] for a in out["albums"]], ["Kid A"])
+
     def test_accent_folded_artist_match(self):
         # normalized_name folds accents, so the topbar must fold its needle
         # the same way the library filter does.

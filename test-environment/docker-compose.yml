@@ -124,7 +124,10 @@ services:
       timeout: 5s
       retries: 3
       # Generous: first boot runs schema migrations over the ~1.3GB seeded DB.
-      start_period: 40s
+      # Matched to prod's 90s (raised 2026-07-29 after m021's FTS backfill was
+      # measured at 29s over 1.41M albums); keeping the two the same is the
+      # point of this stack.
+      start_period: 90s
     cap_drop:
       - ALL
     security_opt:

@@ -38,6 +38,15 @@ VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
 
 _write_lock = threading.Lock()
 
+# How many FTS matches the catalogue search scores before ranking. Bounds the
+# worst case: bm25 ordering has no early termination, so an unbounded
+# `ORDER BY bm25(...)` costs time proportional to the match set — 561 ms for a
+# single common token at 1.41M albums, against 33 ms for the same match with no
+# ordering. 500 is comfortably more than the 8 rows shown, so ranking quality
+# only degrades for terms broad enough to exceed it (where any ordering is
+# fairly arbitrary anyway).
+_SEARCH_CANDIDATES = 500
+
 # --- Artist genre aggregation ------------------------------------------------
 #
 # An artist's genre set is *aggregated* from its albums' file-tag genres rather
@@ -646,6 +655,11 @@ class Database:
         with self._ro() as conn:
             artists = []
             if needle:
+                # Prefix bucket first: `normalized_name LIKE 'x%'` is sargable,
+                # so this is an index range scan over
+                # idx_artists_normalized_name and the shortest-name sort only
+                # orders that small range. It is also the better-ranked half —
+                # "radio" should reach Radiohead before The Radio Dept.
                 artists = conn.execute(
                     """
                     SELECT id, name FROM artists
@@ -653,12 +667,43 @@ class Database:
                      ORDER BY length(name), name COLLATE NOCASE
                      LIMIT ?
                     """,
-                    (f"%{needle}%", limit),
+                    (f"{needle}%", limit),
                 ).fetchall()
+                # Then fill from mid-name matches. A leading wildcard is not
+                # sargable, but ordering by the indexed column lets SQLite walk
+                # the index and stop at LIMIT instead of sorting every match —
+                # the sort was measured at 71 ms over 18k artists for a common
+                # substring, which alone nearly spent the whole latency budget.
+                if len(artists) < limit:
+                    artists = list(artists) + conn.execute(
+                        """
+                        SELECT id, name FROM artists
+                         WHERE normalized_name LIKE ?
+                           AND normalized_name NOT LIKE ?
+                         ORDER BY normalized_name
+                         LIMIT ?
+                        """,
+                        (f"%{needle}%", f"{needle}%", limit - len(artists)),
+                    ).fetchall()
             albums = []
             if match:
+                # Bounded candidate set. `ORDER BY bm25(...)` has to score every
+                # match before LIMIT can apply, so on a common token like "the"
+                # — a prefix term matching a large share of 1.41M albums — it
+                # cost 561 ms against 33 ms for the same query without the
+                # ORDER BY. Taking a capped slice first (no ORDER BY, so FTS5
+                # stops early) and ranking only those bounds the work for any
+                # term. The trade is real: this ranks the best of the first
+                # _SEARCH_CANDIDATES matches by rowid, not the best overall.
                 albums = conn.execute(
                     """
+                    WITH candidates AS (
+                        SELECT rowid AS album_id,
+                               bm25(album_search) AS score
+                          FROM album_search
+                         WHERE album_search MATCH ?
+                         LIMIT ?
+                    )
                     SELECT a.id        AS id,
                            a.title     AS title,
                            a.year      AS year,
@@ -666,14 +711,13 @@ class Database:
                            a.wanted    AS wanted,
                            a.artist_id AS artist_id,
                            ar.name     AS artist_name
-                      FROM album_search s
-                      JOIN albums  a  ON a.id  = s.rowid
+                      FROM candidates c
+                      JOIN albums  a  ON a.id  = c.album_id
                       JOIN artists ar ON ar.id = a.artist_id
-                     WHERE album_search MATCH ?
-                     ORDER BY bm25(album_search), a.year
+                     ORDER BY c.score, a.year
                      LIMIT ?
                     """,
-                    (match, limit),
+                    (match, _SEARCH_CANDIDATES, limit),
                 ).fetchall()
         return {"artists": list(artists), "albums": list(albums)}
 
