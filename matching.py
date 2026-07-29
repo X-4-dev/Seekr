@@ -170,8 +170,13 @@ def _digit_multiset(value: str) -> list[str]:
     list). Used by the fuzzy tier to refuse matches whose numbers differ:
     "vol 2" and "vol 3" are textually near-identical but carry distinct digit
     runs, so they must never fuzzy-match. Applied after roman folding, so
-    "step ii" ("step 2") and "step iii" ("step 3") are caught too."""
-    return sorted(_DIGIT_RUN_RE.findall(value))
+    "step ii" ("step 2") and "step iii" ("step 3") are caught too.
+
+    Leading zeros are stripped first: zero-padding is a formatting choice, not
+    a different number, so "Sampler 05" and "Sampler 5" must compare equal
+    while "Volume 03" and "Volume 01" still differ."""
+    return sorted(run.lstrip("0") or "0"
+                  for run in _DIGIT_RUN_RE.findall(value))
 
 
 def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:

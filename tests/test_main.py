@@ -9,10 +9,14 @@ keeping the suite dependency-free for CI.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
 import tempfile
+import threading
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -631,6 +635,85 @@ class ReleaseGroupBackfillTest(_MainFixture):
         self.assertEqual(cm.exception.status_code, 422)
 
 
+class GlobalIdTierWireContractTest(_MainFixture):
+    """Server and CLI halves of the global id tier, joined.
+
+    Both halves are unit-tested against fakes, which proves neither speaks
+    the other's language. This drives the REAL scan tier against the REAL
+    endpoint and the REAL database, so a drift in a query-parameter name, a
+    type coercion, or the response shape fails here rather than in
+    production. It is the cheapest stand-in for a live server.
+    """
+
+    def setUp(self):
+        super().setUp()
+        loader = SourceFileLoader(
+            "_seekr_cli_wire", str(Path(__file__).resolve().parent.parent / "seekr"))
+        spec = importlib.util.spec_from_loader("_seekr_cli_wire", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        sys.modules["_seekr_cli_wire"] = self.cli
+        loader.exec_module(self.cli)
+
+        # The release is filed under artist B; the folder bound to artist A.
+        self.a = self._add_artist(name="Captain Hook")
+        self.b = self._add_artist(name="Freedom Fighters", sid="2")
+        self.db.upsert_albums(self.b, [{
+            "title": "Marshmallows", "year": 2016, "thumb": None,
+            "release_type": "Album", "source": "deezer", "source_priority": 0,
+            "discogs_master_id": None, "mb_release_group_id": None,
+            "deezer_album_id": 555,
+        }])
+
+    def _ctx(self):
+        outer = self
+
+        class _RealServerClient:
+            """get() goes straight into the FastAPI handler."""
+
+            def get(self, path, *, tolerate=(), **params):
+                assert path == "/albums/by-source-id", path
+                try:
+                    return main.albums_by_source_id(**params)
+                except HTTPException as exc:
+                    return outer.cli._RequestFailed(exc.status_code, exc.detail)
+
+        return self.cli._CollectionCtx(
+            client=_RealServerClient(), dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_the_tier_finds_the_row_through_the_real_endpoint(self):
+        meta = self.cli.AlbumMeta(
+            title="Marshmallows", year=2016, path="x", tag_album_ids=["555"])
+        found = self.cli._match_album_via_global_id(self._ctx(), meta)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["title"], "Marshmallows")
+        # The response must carry everything _record_match reads.
+        for key in ("id", "title", "owned", "artist_id"):
+            self.assertIn(key, found[0])
+
+    def test_a_discogs_shaped_release_group_does_not_500(self):
+        # beets sends the Discogs master id and the literal "0" in the
+        # MusicBrainz-named field constantly. The CLI must never put those on
+        # the wire, and if it ever does the server must 422, not blow up.
+        meta = self.cli.AlbumMeta(
+            title="Marshmallows", year=2016, path="x",
+            mb_release_group_ids=["0", "981863"])
+        ctx = self._ctx()
+        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
+        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+
+    def test_an_unknown_id_is_a_clean_miss_not_an_error(self):
+        meta = self.cli.AlbumMeta(
+            title="Nothing", year=2000, path="x", tag_album_ids=["999999"])
+        ctx = self._ctx()
+        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
+        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+
+
 class AlbumEndpointsTest(_MainFixture):
     def setUp(self):
         super().setUp()
@@ -641,6 +724,28 @@ class AlbumEndpointsTest(_MainFixture):
             "mb_release_group_id": None, "deezer_album_id": None,
         }])
         self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def test_albums_by_source_id_finds_it_regardless_of_artist(self):
+        rows = main.albums_by_source_id(discogs_master_id=1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "A")
+        self.assertEqual(rows[0]["artist_id"], self.aid)
+
+    def test_albums_by_source_id_unknown_returns_empty(self):
+        self.assertEqual(main.albums_by_source_id(deezer_album_id=42), [])
+
+    def test_albums_by_source_id_requires_at_least_one_id(self):
+        # Without this a bare call would return a slice of the whole library.
+        with self.assertRaises(HTTPException) as cm:
+            main.albums_by_source_id()
+        self.assertEqual(cm.exception.status_code, 422)
+
+    def test_albums_by_source_id_rejects_a_non_uuid_release_group(self):
+        # beets writes the Discogs master id (or "0") into its
+        # MusicBrainz-named field, so junk reaches this endpoint routinely.
+        with self.assertRaises(HTTPException) as cm:
+            main.albums_by_source_id(mb_release_group_id="981863")
+        self.assertEqual(cm.exception.status_code, 422)
 
     def test_artist_albums_404(self):
         with self.assertRaises(HTTPException):

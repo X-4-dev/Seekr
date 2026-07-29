@@ -119,6 +119,9 @@ _SKIP_FOLDER_KEYS = frozenset(
 
 # Separators that join multiple artists in a collaboration folder name — mirror
 # of seekr's _COLLAB_SEP_RE.
+# "&" is absent here on purpose: it is inside an artist's name ("Chase &
+# Status") more often than between two credits. Tightest pass of the three.
+_CREDIT_LIST_SEP_RE = re.compile(r"\s*[,;]\s*")
 _CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
 _COLLAB_SEP_RE = re.compile(
     r"\s*[,;&×•]\s*"
@@ -138,7 +141,7 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
         return False
     if artist_lookup_key(api_name) == artist_lookup_key(dir_name):
         return True
-    for sep in (_CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+    for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(
                 artist_lookup_key(api_name) == artist_lookup_key(p)

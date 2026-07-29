@@ -1587,6 +1587,39 @@ def artist_albums(artist_id: int):
     return db.get_albums_for_artist(artist_id)
 
 
+@app.get("/albums/by-source-id")
+def albums_by_source_id(
+    mb_release_group_id: Optional[str] = None,
+    discogs_master_id: Optional[int] = None,
+    deezer_album_id: Optional[int] = None,
+):
+    """Find albums by source id across the whole library, unbound by artist.
+
+    The scan's own tiers can only compare against the discography of the
+    artist a folder bound to. A release credited to several artists is filed
+    under whichever one the sync saw it as — routinely not the one the folder
+    names — so a collaboration or multi-composer compilation reads back as
+    "not in discography" while the files' tags carry an exact id for it.
+
+    Criteria are OR-ed. Every row carrying the id is returned (the same
+    release is often duplicated across contributor rows and the caller wants
+    to own it on each), capped so a pathological id cannot stream the table.
+    """
+    if mb_release_group_id is not None and not _MB_UUID_RE.match(
+            mb_release_group_id):
+        # beets writes the Discogs master id — or the literal "0" — into its
+        # MusicBrainz-named release-group field, so junk arrives here often.
+        raise HTTPException(422, "Invalid MusicBrainz release group id")
+    if (mb_release_group_id is None and discogs_master_id is None
+            and deezer_album_id is None):
+        raise HTTPException(422, "Supply at least one source id")
+    return db.find_albums_by_source_id(
+        mb_release_group_id=mb_release_group_id,
+        discogs_master_id=discogs_master_id,
+        deezer_album_id=deezer_album_id,
+    )
+
+
 @app.post("/albums/own")
 def mark_owned_bulk(body: AlbumOwnBulkRequest):
     """Bulk form of POST /albums/{id}/own: one write transaction for the whole

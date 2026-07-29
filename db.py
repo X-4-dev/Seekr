@@ -1201,6 +1201,59 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # Columns the global lookup will search. Fixed allow-list, never
+    # interpolated from caller input — these names go straight into SQL.
+    _SOURCE_ID_COLUMNS = (
+        "mb_release_group_id", "discogs_master_id", "deezer_album_id",
+    )
+
+    def find_albums_by_source_id(
+        self,
+        *,
+        mb_release_group_id: Optional[str] = None,
+        discogs_master_id: Optional[int] = None,
+        deezer_album_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Find albums by source id across the WHOLE library, unbound by artist.
+
+        The scan matches an album against the discography of the artist its
+        folder bound to. A release credited to several artists is filed under
+        whichever one the sync saw it as, which is routinely NOT the one the
+        folder names — so a collaboration or multi-composer compilation reads
+        back as "not in discography" while its exact id sits in the files'
+        tags. This is the lookup that finds it.
+
+        Criteria are OR-ed: any supplied id that hits is a hit. **Every** row
+        carrying the id is returned, not just the first — the same release is
+        often duplicated across contributor rows, and owning only one of them
+        leaves the other unowned and re-wantable.
+
+        Supplying no criteria returns [] rather than the whole table.
+        Read-only.
+        """
+        clauses, params = [], []
+        if mb_release_group_id:
+            clauses.append("mb_release_group_id = ?")
+            params.append(mb_release_group_id)
+        if discogs_master_id is not None:
+            clauses.append("discogs_master_id = ?")
+            params.append(int(discogs_master_id))
+        if deezer_album_id is not None:
+            clauses.append("deezer_album_id = ?")
+            params.append(int(deezer_album_id))
+        if not clauses:
+            return []
+
+        params.append(int(limit))
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM albums WHERE {' OR '.join(clauses)} "
+                f"ORDER BY owned DESC, id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def albums_needing_genres(
         self, limit: Optional[int] = None, *, include_owned: bool = False,
     ) -> list[dict]:

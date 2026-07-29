@@ -7,7 +7,9 @@ a server or real files beyond the tmpdir."""
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import threading
@@ -121,6 +123,22 @@ class ClassifyNoMatchTest(unittest.TestCase):
         diag = cli._classify_no_match("Whatever", 2000, [])
         self.assertEqual(diag.reason, "empty-discography")
         self.assertIsNone(diag.closest)
+
+    def test_discography_fetch_failed_is_not_reported_as_empty(self):
+        # A failed GET /artists/{id}/albums leaves an empty candidate list,
+        # which is indistinguishable from an artist row that genuinely holds
+        # no albums. Reporting "the resolved artist row has no albums" for
+        # Antonio Vivaldi (3,332 rows) sends the reader after a data problem
+        # that does not exist. The 2026-07-29 scan did this 7 times.
+        diag = cli._classify_no_match("Whatever", 2000, [], fetch_failed=True)
+        self.assertEqual(diag.reason, "discography-fetch-failed")
+        self.assertIsNone(diag.closest)
+        self.assertIn("retried", diag.detail)
+
+    def test_empty_discography_still_reported_when_the_fetch_succeeded(self):
+        # The bucket keeps its meaning for the case it was written for.
+        diag = cli._classify_no_match("Whatever", 2000, [], fetch_failed=False)
+        self.assertEqual(diag.reason, "empty-discography")
 
     def test_digit_mismatch(self):
         # Near-identical title rejected only because the numbers differ.
@@ -252,6 +270,10 @@ class _FakeClient:
             # The cross-namespace bridge. Default None = "no such release
             # group", so tests that don't opt in see the bridge decline.
             return getattr(self, "xref", None)
+        if path == "/albums/by-source-id":
+            # The global id tier. Default [] = "nothing in the library carries
+            # that id", so tests that don't opt in see it decline.
+            return getattr(self, "by_source_id", [])
         # /artists/{id}/albums
         aid = int(path.split("/")[2])
         return self._albums.get(aid, [])
@@ -1218,6 +1240,285 @@ class MarkOwnedMultiContributorTest(unittest.TestCase):
             self.assertEqual(ctx.stats.get("albums_not_matched"), 1)
             self.assertEqual(
                 [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
+
+class DegradedScanReportTest(unittest.TestCase):
+    """A scan that hit transport failures produced INCOMPLETE results, and
+    the only sign of it was one counter among twenty in the summary. The
+    2026-07-29 scan lost 7 artist album-fetches to a 48s server outage and
+    reported them as `empty-discography`; nothing said the run was degraded."""
+
+    def test_a_clean_run_reports_nothing(self):
+        self.assertEqual(cli._degraded_report({"albums_marked_owned": 5}), [])
+
+    def test_no_failures_key_is_not_enough_to_trigger(self):
+        # Counters that merely *mention* a failure mode but are zero.
+        self.assertEqual(cli._degraded_report({"artists_failed": 0}), [])
+
+    def test_a_failed_fetch_produces_a_banner(self):
+        out = "\n".join(cli._degraded_report({"artists_failed": 7}))
+        self.assertIn("DEGRADED SCAN", out)
+        self.assertIn("7", out)
+        self.assertIn("incremental cache", out)
+
+    def test_named_failures_are_listed(self):
+        out = "\n".join(cli._degraded_report(
+            {"artists_failed": 2},
+            {"artists_failed": ["818 (Antonio Vivaldi)", "1104 (Astrix)"]}))
+        self.assertIn("818 (Antonio Vivaldi)", out)
+        self.assertIn("1104 (Astrix)", out)
+
+    def test_named_failures_are_capped(self):
+        names = [f"{i} (Artist {i})" for i in range(50)]
+        out = "\n".join(cli._degraded_report(
+            {"artists_failed": 50}, {"artists_failed": names},
+            max_named=20))
+        self.assertIn("Artist 0", out)
+        self.assertNotIn("Artist 30", out)
+        self.assertIn("and 30 more", out)
+
+    def test_every_failing_category_is_reported(self):
+        out = "\n".join(cli._degraded_report({
+            "artists_failed": 1, "albums_failed": 2,
+            "album_xref_api_failures": 3, "scan_workers_failed": 4,
+        }))
+        for token in ("artists_failed", "albums_failed",
+                      "album_xref_api_failures", "scan_workers_failed"):
+            with self.subTest(token):
+                self.assertIn(token, out)
+
+    def test_the_most_serious_category_is_listed_first(self):
+        lines = cli._degraded_report(
+            {"album_xref_api_failures": 9, "scan_workers_failed": 1})
+        body = "\n".join(lines)
+        self.assertLess(body.index("scan_workers_failed"),
+                        body.index("album_xref_api_failures"))
+
+    def test_repeated_entries_collapse_with_a_count(self):
+        # One artist can fail once per folder that resolved to it — artist
+        # 818 (Antonio Vivaldi) failed 4 times in the 2026-07-29 scan. Four
+        # identical lines is noise; "x4" is the information.
+        out = "\n".join(cli._degraded_report(
+            {"artists_failed": 4},
+            {"artists_failed": ["818 (Vivaldi)"] * 3 + ["1104 (Astrix)"]}))
+        self.assertIn("818 (Vivaldi)  x3", out)
+        self.assertIn("1104 (Astrix)", out)
+        self.assertNotIn("1104 (Astrix)  x", out)
+
+    def test_no_line_exceeds_the_banner_width(self):
+        # The explanatory text is long; unwrapped it ran off the box and the
+        # banner stopped looking like a banner.
+        lines = cli._degraded_report(
+            {"albums_failed": 1, "scan_workers_failed": 1,
+             "artists_failed": 1, "album_xref_api_failures": 1})
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertLessEqual(len(line), 60)
+
+    def test_ownership_write_failures_say_the_album_stays_re_wantable(self):
+        # This is the one that feeds the duplicate-download loop.
+        out = "\n".join(cli._degraded_report({"albums_failed": 3}))
+        self.assertIn("re-wantable", out)
+
+
+class DegradedScanIntegrationTest(unittest.TestCase):
+    """The banner has to actually reach the operator, and the exit code has
+    to stay 0 — the operator runs `seekr scan` after every batch and a
+    non-zero exit would break that chain."""
+
+    def _ctx(self, client):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_a_failed_album_fetch_records_the_artist_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "Astrix" / "Luminous (2025)"
+            d.mkdir(parents=True)
+            (d / "01 t.mp3").write_bytes(b"\x00")
+
+            class _Failing(_FakeClient):
+                def get(self, path, *, tolerate=(), **params):
+                    if "/albums" in path and path.startswith("/artists/"):
+                        return cli._RequestFailed(0, "connection refused")
+                    return super().get(path, tolerate=tolerate, **params)
+
+            fake = _Failing(artists=[], albums_by_id={})
+            ctx = self._ctx(fake)
+            cli._scan_mark_owned_for_dir(ctx, "Astrix", [d], [1104])
+
+            self.assertEqual(ctx.stats.get("artists_failed"), 1)
+            named = ctx.degraded_details.get("artists_failed", [])
+            self.assertTrue(any("1104" in n and "Astrix" in n for n in named),
+                            msg=repr(named))
+
+    def test_run_scan_prints_the_banner_and_still_exits_zero(self):
+        # The operator's explicit decision: a scan runs after every download
+        # batch, so a non-zero exit would break that chain. Visibility comes
+        # from the banner, not the exit code. Do not "improve" this into a
+        # hard failure without asking.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            _music_tree(root, {"Astrix": ["Luminous (2025)"]})
+
+            class _Failing(_FakeClient):
+                def get(self, path, *, tolerate=(), **params):
+                    if path.startswith("/artists/") and path.endswith("/albums"):
+                        return cli._RequestFailed(0, "connection refused")
+                    return super().get(path, tolerate=tolerate, **params)
+
+            fake = _Failing(artists=[{"id": 1104, "name": "Astrix"}],
+                            albums_by_id={})
+            buf = io.StringIO()
+            with patch.object(cli, "client", return_value=fake), \
+                    contextlib.redirect_stdout(buf):
+                rc = cli._run_scan(root, dry_run=False)
+
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("DEGRADED SCAN", out)
+            self.assertIn("1104 (Astrix)", out)
+            # ...and it is the LAST thing on screen, after the summary.
+            self.assertGreater(out.index("DEGRADED SCAN"), out.index("SCAN SUMMARY"))
+
+    def test_run_scan_prints_no_banner_when_clean(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            _music_tree(root, {"Portishead": ["Dummy (1994)"]})
+            fake = _FakeClient(
+                artists=[{"id": 1, "name": "Portishead"}],
+                albums_by_id={1: [{"id": 10, "title": "Dummy",
+                                   "year": 1994, "owned": 0}]},
+            )
+            buf = io.StringIO()
+            with patch.object(cli, "client", return_value=fake), \
+                    contextlib.redirect_stdout(buf):
+                rc = cli._run_scan(root, dry_run=False)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("DEGRADED", buf.getvalue())
+
+    def test_recorded_details_are_bounded(self):
+        ctx = self._ctx(None)
+        for i in range(500):
+            cli._record_degraded(ctx, "artists_failed", f"{i} (A{i})")
+        # Bounded so a total outage can't grow the list without limit.
+        self.assertLessEqual(len(ctx.degraded_details["artists_failed"]),
+                             cli._MAX_DEGRADED_DETAILS)
+
+
+class GlobalIdTierEndToEndTest(unittest.TestCase):
+    """The scan reaches a release filed under an artist the folder never
+    bound to. Reproduces the production shape: a collaboration folder whose
+    release the sync filed under ONE contributor, so every per-artist tier
+    misses it while the files' tags carry an exact id for it."""
+
+    RG = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+
+    def _ctx(self, client):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def _dir(self, tmp, artist, album):
+        d = Path(tmp) / artist / album
+        d.mkdir(parents=True)
+        (d / "01 track.mp3").write_bytes(b"\x00")
+        return d
+
+    def test_release_filed_under_another_artist_is_found_and_owned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "Captain Hook, Freedom Fighters",
+                          "Marshmallows (2016)")
+            # Artist 1 is what the folder bound to; it does NOT hold the
+            # release. Album 20 lives under artist 2 and is unowned.
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Something Else", "year": 2011,
+                     "owned": 0}],
+            })
+            fake.by_source_id = [{"id": 20, "title": "Marshmallows",
+                                  "year": 2016, "artist_id": 2, "owned": 0}]
+            ctx = self._ctx(fake)
+            with patch.object(cli, "_read_album_ids_from_file",
+                              return_value=([self.RG], [])):
+                matched = cli._scan_mark_owned_for_dir(
+                    ctx, "Captain Hook, Freedom Fighters", [d], [1],
+                    ID3=object(), ID3NoHeaderError=Exception)
+
+            self.assertEqual(matched, {d})
+            self.assertEqual(ctx.stats.get("albums_matched_via_global_id"), 1)
+            self.assertNotIn("albums_not_matched", ctx.stats)
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual(
+                [it["album_id"] for it in own[0][1]["items"]], [20])
+
+    def test_it_runs_only_after_every_per_artist_tier_has_failed(self):
+        # A folder the bound artist DOES hold must never reach the global
+        # lookup — it is the last tier and costs a round trip.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "Solo Artist", "Marshmallows (2016)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Marshmallows", "year": 2016,
+                     "owned": 0}],
+            })
+            fake.by_source_id = [{"id": 99, "title": "Marshmallows",
+                                  "year": 2016, "artist_id": 7, "owned": 0}]
+            ctx = self._ctx(fake)
+            with patch.object(cli, "_read_album_ids_from_file",
+                              return_value=([self.RG], [])):
+                cli._scan_mark_owned_for_dir(
+                    ctx, "Solo Artist", [d], [1],
+                    ID3=object(), ID3NoHeaderError=Exception)
+            self.assertNotIn("albums_matched_via_global_id", ctx.stats)
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual(
+                [it["album_id"] for it in own[0][1]["items"]], [10])
+
+    def test_no_global_hit_is_still_a_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Missing (2015)")
+            fake = _FakeClient(artists=[], albums_by_id={
+                1: [{"id": 10, "title": "Unrelated", "year": 2015, "owned": 0}],
+            })
+            ctx = self._ctx(fake)
+            with patch.object(cli, "_read_album_ids_from_file",
+                              return_value=([self.RG], [])):
+                matched = cli._scan_mark_owned_for_dir(
+                    ctx, "A, B", [d], [1],
+                    ID3=object(), ID3NoHeaderError=Exception)
+            self.assertEqual(matched, set())
+            self.assertEqual(ctx.stats.get("albums_not_matched"), 1)
+
+    def test_a_duplicated_release_is_owned_on_every_row(self):
+        # Owning only one of two contributor rows leaves the other unowned
+        # and re-wantable — the §5a duplicate-row class this also closes.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = self._dir(tmp, "A, B", "Marshmallows (2016)")
+            fake = _FakeClient(artists=[], albums_by_id={1: []})
+            fake.by_source_id = [
+                {"id": 20, "title": "Marshmallows", "year": 2016,
+                 "artist_id": 2, "owned": 0},
+                {"id": 21, "title": "Marshmallows", "year": 2016,
+                 "artist_id": 3, "owned": 0},
+            ]
+            ctx = self._ctx(fake)
+            with patch.object(cli, "_read_album_ids_from_file",
+                              return_value=([self.RG], [])):
+                cli._scan_mark_owned_for_dir(
+                    ctx, "A, B", [d], [1],
+                    ID3=object(), ID3NoHeaderError=Exception)
+            own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+            self.assertEqual(
+                {it["album_id"] for it in own[0][1]["items"]}, {20, 21})
+            # ...and the per-dir counter is bumped once, not per row.
+            self.assertEqual(ctx.stats.get("albums_matched_via_global_id"), 1)
 
 
 class SameNamedArtistBindingTest(unittest.TestCase):

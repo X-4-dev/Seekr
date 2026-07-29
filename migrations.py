@@ -737,6 +737,35 @@ def _m018_artist_similar(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m019_album_source_id_indexes(conn: sqlite3.Connection) -> None:
+    """Indexes for the scan's global album-id lookup.
+
+    The scan's per-artist tiers can only see the bound artist's rows, so a
+    release filed under a different contributor is invisible to them. The
+    global lookup resolves an album by source id across the whole library,
+    which without these is a full scan of ~1.4M rows per unmatched album.
+
+    Partial (``WHERE ... IS NOT NULL``) because most rows hold at most one of
+    the three: roughly half the library has no release-group id at all, and
+    the Discogs/Deezer columns are sparser still.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_albums_deezer_album_id
+            ON albums(deezer_album_id)
+            WHERE deezer_album_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_discogs_master_id
+            ON albums(discogs_master_id)
+            WHERE discogs_master_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_mb_release_group_id
+            ON albums(mb_release_group_id)
+            WHERE mb_release_group_id IS NOT NULL;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -756,6 +785,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("016_users_disabled", _m016_users_disabled, False),
     ("017_album_files", _m017_album_files, False),
     ("018_artist_similar", _m018_artist_similar, False),
+    ("019_album_source_id_indexes", _m019_album_source_id_indexes, False),
 ]
 
 

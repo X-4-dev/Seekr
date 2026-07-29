@@ -939,6 +939,68 @@ class UpdateAlbumSourceIdTest(_DBFixture):
             self.db.update_album_source_id(self.album_id, "evil_column", 1)
 
 
+class FindAlbumsBySourceIdTest(_DBFixture):
+    """Global album lookup by source id, with NO artist binding.
+
+    The scan's per-artist tiers only ever see the bound artist's rows, so a
+    release filed under a different contributor -- the normal case for a
+    collaboration or a multi-composer compilation -- is invisible to them even
+    though the files' tags carry an exact id for it. 31 of the 2026-07-29
+    scan's 157 no-match albums were in this state, 27 of them unowned.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.a1, _ = self.db.add_artist(
+            source="deezer", source_artist_id="1", name="Captain Hook")
+        self.a2, _ = self.db.add_artist(
+            source="deezer", source_artist_id="2", name="Freedom Fighters")
+        self.db.upsert_albums(self.a1, [_album_record("Something Else")])
+        self.db.upsert_albums(self.a2, [
+            _album_record("Marshmallows", deezer_album_id=555),
+            _album_record("Other", discogs_master_id=777),
+            _album_record("Third", mb_release_group_id="rg-uuid"),
+        ])
+
+    def test_finds_an_album_under_a_different_artist(self):
+        got = self.db.find_albums_by_source_id(deezer_album_id=555)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["title"], "Marshmallows")
+        self.assertEqual(got[0]["artist_id"], self.a2)
+
+    def test_finds_by_discogs_master_and_release_group(self):
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_master_id=777)[0]["title"],
+            "Other")
+        self.assertEqual(
+            self.db.find_albums_by_source_id(
+                mb_release_group_id="rg-uuid")[0]["title"],
+            "Third")
+
+    def test_unknown_id_returns_empty(self):
+        self.assertEqual(self.db.find_albums_by_source_id(deezer_album_id=1), [])
+
+    def test_no_criteria_returns_empty_rather_than_the_whole_table(self):
+        # A caller that forgot its arguments must not be handed 1.4M rows.
+        self.assertEqual(self.db.find_albums_by_source_id(), [])
+
+    def test_returns_every_row_carrying_the_id(self):
+        # A release duplicated across two contributor rows must return BOTH,
+        # so the scan can own it on each. Owning only one leaves the twin
+        # unowned and re-wantable -- the §5a duplicate-row class.
+        self.db.upsert_albums(self.a1, [
+            _album_record("Marshmallows", deezer_album_id=555)])
+        got = self.db.find_albums_by_source_id(deezer_album_id=555)
+        self.assertEqual(len(got), 2)
+        self.assertEqual({r["artist_id"] for r in got}, {self.a1, self.a2})
+
+    def test_criteria_are_ored_not_anded(self):
+        # The scan may hold several ids for one album; any hit is a hit.
+        got = self.db.find_albums_by_source_id(
+            deezer_album_id=555, discogs_master_id=777)
+        self.assertEqual({r["title"] for r in got}, {"Marshmallows", "Other"})
+
+
 class SetOwnedForceMonitorTest(_DBFixture):
     def setUp(self):
         super().setUp()

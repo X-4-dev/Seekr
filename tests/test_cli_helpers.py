@@ -531,6 +531,49 @@ class NameMatchesCreditTest(unittest.TestCase):
         self.assertTrue(cli._name_matches_credit(
             "Augustus Pablo", "Augustus Pablo And Rockers All Stars"))
 
+    def test_ampersand_inside_a_name_survives_a_comma_split(self):
+        # An artist's own name very often contains "&" ("Chase & Status",
+        # "Dom & Roland"), and "," is what actually separates the credits.
+        # Splitting on both at once shreds the primary artist, so a correct
+        # id resolving to it was rejected as a name mismatch — the whole
+        # folder then fell through to a Discogs search for the entire credit
+        # string, which finds nothing. Every one of these is a real folder
+        # from the 2026-07-29 scan.
+        for api, dirname in (
+            ("Chase & Status", "Chase & Status, Stefflon Don"),
+            ("Chase & Status", "Chase & Status, BLADE BROWN"),
+            ("Camo & Krooked", "Camo & Krooked, James Hersey"),
+            ("Camo & Krooked", "Camo & Krooked, Metrik, Justin Hawkes"),
+            ("Dom & Roland", "Dom & Roland, Adred"),
+            ("Dimitri Vegas & Like Mike", "Dimitri Vegas & Like Mike, Dido"),
+            ("Drumsound & Bassline Smith",
+             "Drumsound & Bassline Smith, Conor Maynard"),
+            ("Roland & Albert", "Roland & Albert, The Orb"),
+            ("Nur Jaber & Amstra", "Nur Jaber & Amstra, Nur Jaber, Amstra"),
+        ):
+            with self.subTest(dirname):
+                self.assertTrue(cli._name_matches_credit(api, dirname))
+
+    def test_secondary_credit_still_matches_alongside_it(self):
+        # The tighter pass must not cost the finer one: the other contributors
+        # of the same folders still have to resolve.
+        for api, dirname in (
+            ("Stefflon Don", "Chase & Status, Stefflon Don"),
+            ("James Hersey", "Camo & Krooked, James Hersey"),
+            ("The Orb", "Roland & Albert, The Orb"),
+            ("Jay-Z", "Jay-Z & Kanye West"),
+        ):
+            with self.subTest(dirname):
+                self.assertTrue(cli._name_matches_credit(api, dirname))
+
+    def test_comma_pass_does_not_accept_a_bare_fragment(self):
+        # The tighter pass keeps "&"-joined credits whole, so half of a
+        # genuine two-artist "&" credit must not satisfy the folder on the
+        # strength of the comma pass alone.
+        self.assertFalse(
+            cli._name_matches_credit("Nur Jaber & Stefflon Don",
+                                     "Chase & Status, Stefflon Don"))
+
     def test_diagnostic_copy_agrees_with_the_cli(self):
         # diagnose_resolution.py hand-copies this matcher to reproduce the
         # scan's binding offline; a drift there makes the diagnostic lie.

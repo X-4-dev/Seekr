@@ -327,8 +327,10 @@ def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
 
 def _digit_multiset(value: str) -> list[str]:
     """Sorted list of maximal digit runs in ``value``. The fuzzy tier uses it
-    to refuse matches whose numbers differ ("vol 2" vs "vol 3")."""
-    return sorted(_DIGIT_RUN_RE.findall(value))
+    to refuse matches whose numbers differ ("vol 2" vs "vol 3"). Leading zeros
+    are stripped: "05" and "5" are the same number. Mirrors matching.py."""
+    return sorted(run.lstrip("0") or "0"
+                  for run in _DIGIT_RUN_RE.findall(value))
 
 
 # Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
@@ -579,6 +581,7 @@ def _classify_no_match(
     candidates: list[_T],
     title_key: str = "title",
     year_key: str = "year",
+    fetch_failed: bool = False,
 ) -> NoMatchDiagnosis:
     """Attribute a single no-match to its most actionable cause.
 
@@ -587,6 +590,11 @@ def _classify_no_match(
     the candidates to find the nearest title by raw character similarity —
     deliberately ignoring the matcher's digit/length guards — so it can report
     not just "no match" but *which* guard or gap was responsible.
+
+    ``fetch_failed`` says the candidate list is empty because a
+    GET /artists/{id}/albums failed, not because the row holds no albums. The
+    two are indistinguishable from the list alone, and conflating them blames
+    the data for what is really a transport failure.
     """
     local_norm = normalize_title(local_title)
     if not local_norm:
@@ -598,10 +606,21 @@ def _classify_no_match(
         )
 
     if not candidates:
+        if fetch_failed:
+            return NoMatchDiagnosis(
+                "discography-fetch-failed",
+                "the album list could not be fetched from the Seekr API "
+                "(see the failed albums for artist_id= lines above) — this is "
+                "a transport failure, NOT a data problem; the folder stays "
+                "out of the incremental cache and is retried next scan",
+                None, 0.0,
+            )
         return NoMatchDiagnosis(
             "empty-discography",
-            "the resolved artist row has no albums — wrong artist resolved, "
-            "or the discography is empty/failed to load upstream",
+            "the resolved artist row has no albums — usually a shell row a "
+            "name search created for a joint credit that the source has no "
+            "releases under; the real release sits under the individual "
+            "artists",
             None, 0.0,
         )
 
@@ -1899,6 +1918,10 @@ def _scan_mark_owned_for_dir(
     retry-on-failure cache semantics are preserved exactly."""
     c = ctx.client
     albums_by_artist: dict[int, list] = {}
+    # Artist ids whose album fetch failed. Their albums_by_artist entry is []
+    # for the rest of this directory, which reads exactly like an artist with
+    # no albums — this set is what keeps the two apart in --diagnose output.
+    fetch_failed_ids: set[int] = set()
     matched_dirs: set[Path] = set()
     # Own/path writes deferred to one bulk POST. Each entry carries the album
     # id + path for the request and the (kind, title, dir) needed to bump the
@@ -1960,6 +1983,49 @@ def _scan_mark_owned_for_dir(
         # discography, and owning it under only one leaves the rest showing it
         # as wanted. The per-dir "matched via tag/title" stat is bumped once,
         # on the first contributor that hits.
+        def _record_match(matched: dict, resolved_rg: Optional[str]) -> None:
+            """Push genres/files and queue the own (or path refresh) for one
+            matched album row. Shared by the per-artist tiers and the global
+            id tier below, which finds rows under artists this folder never
+            bound to."""
+            if sample is not None:
+                _set_album_genres(ctx, matched["id"], matched["title"], genres)
+            _set_album_files(ctx, matched["id"], matched["title"], files)
+
+            if matched.get("owned"):
+                _bump(ctx, "albums_already_owned")
+                # Backfill/refresh the stored location for albums owned before
+                # path reporting existed (or that moved since). Only fires on a
+                # full scan: --incremental skips unchanged dirs entirely.
+                if relpath and matched.get("path") != relpath:
+                    if ctx.dry_run:
+                        log.info("[DRY] would update path: %s — %s -> %s",
+                                 artist_name, matched["title"], relpath)
+                        _bump(ctx, "albums_path_updated")
+                        matched_dirs.add(album_dir)
+                    else:
+                        pending.append(_OwnWrite(
+                            album_id=matched["id"], path=relpath,
+                            kind="path", title=matched["title"],
+                            album_dir=album_dir,
+                        ))
+                else:
+                    matched_dirs.add(album_dir)
+                return
+
+            if ctx.dry_run:
+                log.info("[DRY] would mark owned: %s — %s",
+                         artist_name, matched["title"])
+                _bump(ctx, "albums_marked_owned")
+                matched_dirs.add(album_dir)
+                return
+
+            pending.append(_OwnWrite(
+                album_id=matched["id"], path=relpath,
+                kind="own", title=matched["title"], album_dir=album_dir,
+                mb_release_group_id=resolved_rg,
+            ))
+
         dir_matched = False
         for aid in artist_ids:
             if aid not in albums_by_artist:
@@ -1968,7 +2034,13 @@ def _scan_mark_owned_for_dir(
                     log.warning("failed albums for artist_id=%d: HTTP %d",
                                 aid, resp.status_code)
                     _bump(ctx, "artists_failed")
+                    _record_degraded(ctx, "artists_failed",
+                                     f"{aid} ({artist_name})")
                     albums_by_artist[aid] = []
+                    # Remember that this [] means "not fetched", not "no
+                    # albums" — otherwise the no-match diagnosis blames the
+                    # artist's data for a transport failure.
+                    fetch_failed_ids.add(aid)
                     continue
                 albums_by_artist[aid] = resp or []
 
@@ -1999,43 +2071,20 @@ def _scan_mark_owned_for_dir(
                     _bump(ctx, "albums_matched_via_tag_id" if matched_via_tag
                           else "albums_matched_via_title")
 
-            if sample is not None:
-                _set_album_genres(ctx, matched["id"], matched["title"], genres)
-            _set_album_files(ctx, matched["id"], matched["title"], files)
+            _record_match(matched, resolved_rg)
 
-            if matched.get("owned"):
-                _bump(ctx, "albums_already_owned")
-                # Backfill/refresh the stored location for albums owned before
-                # path reporting existed (or that moved since). Only fires on a
-                # full scan: --incremental skips unchanged dirs entirely.
-                if relpath and matched.get("path") != relpath:
-                    if ctx.dry_run:
-                        log.info("[DRY] would update path: %s — %s -> %s",
-                                 artist_name, matched["title"], relpath)
-                        _bump(ctx, "albums_path_updated")
-                        matched_dirs.add(album_dir)
-                    else:
-                        pending.append(_OwnWrite(
-                            album_id=matched["id"], path=relpath,
-                            kind="path", title=matched["title"],
-                            album_dir=album_dir,
-                        ))
-                else:
-                    matched_dirs.add(album_dir)
-                continue
-
-            if ctx.dry_run:
-                log.info("[DRY] would mark owned: %s — %s",
-                         artist_name, matched["title"])
-                _bump(ctx, "albums_marked_owned")
-                matched_dirs.add(album_dir)
-                continue
-
-            pending.append(_OwnWrite(
-                album_id=matched["id"], path=relpath,
-                kind="own", title=matched["title"], album_dir=album_dir,
-                mb_release_group_id=resolved_rg,
-            ))
+        if not dir_matched:
+            # Every tier above searched only the discography of an artist this
+            # folder bound to. A release credited to several artists is filed
+            # under whichever one the sync saw it as, which is routinely not
+            # the one the folder names — so ask the library for the id itself,
+            # with no artist binding. Costs one call per distinct id, memoised
+            # including negatives, and only for albums nothing else matched.
+            for row in _match_album_via_global_id(ctx, album_meta):
+                if not dir_matched:
+                    dir_matched = True
+                    _bump(ctx, "albums_matched_via_global_id")
+                _record_match(row, None)
 
         if not dir_matched:
             _bump(ctx, "albums_not_matched")
@@ -2048,7 +2097,11 @@ def _scan_mark_owned_for_dir(
                     cand for aid in artist_ids
                     for cand in albums_by_artist.get(aid, [])
                 ]
-                diag = _classify_no_match(title, year, pooled)
+                diag = _classify_no_match(
+                    title, year, pooled,
+                    fetch_failed=any(
+                        aid in fetch_failed_ids for aid in artist_ids),
+                )
                 _bump(ctx, f"no_match__{diag.reason}")
                 _record_no_match_diag(ctx, artist_name, title, year, diag)
                 if diag.closest:
@@ -2126,6 +2179,9 @@ def _post_owned_batch(
                     log.error("failed: %s — %s (album_id=%d not found)",
                               artist_name, item.title, item.album_id)
                     _bump(ctx, "albums_failed")
+                    _record_degraded(
+                        ctx, "albums_failed",
+                        f"{artist_name} — {item.title} (id {item.album_id})")
                     continue
                 _ok(item)
                 matched.add(item.album_dir)
@@ -2134,6 +2190,9 @@ def _post_owned_batch(
             log.error("bulk own failed (%d albums): HTTP %d %s",
                       len(pending), res.status_code, res.detail)
             _bump(ctx, "albums_failed", len(pending))
+            for item in pending:
+                _record_degraded(ctx, "albums_failed",
+                                 f"{artist_name} — {item.title}")
             return matched
         log.info("server has no bulk own endpoint; using per-album posts")
         ctx.own_bulk_unsupported = True
@@ -2149,6 +2208,8 @@ def _post_owned_batch(
             log.error("failed: %s — %s (HTTP %d)",
                       artist_name, item.title, res.status_code)
             _bump(ctx, "albums_failed")
+            _record_degraded(ctx, "albums_failed",
+                             f"{artist_name} — {item.title}")
             continue
         _ok(item)
         matched.add(item.album_dir)
@@ -2491,6 +2552,11 @@ def _run_scan(
             if exc:
                 log.error("scan worker failed for %s: %s",
                           futs[fut].name, exc)
+                # Nothing under this directory was scanned, and until now
+                # nothing counted it either — the whole folder vanished from
+                # the run with only an ERROR line to show for it.
+                _bump(ctx, "scan_workers_failed")
+                _record_degraded(ctx, "scan_workers_failed", futs[fut].name)
                 continue
             new_state.update(fut.result())
 
@@ -2511,7 +2577,118 @@ def _run_scan(
 
     if diagnose and ctx.no_match_diags:
         _print_no_match_breakdown(ctx.no_match_diags)
+
+    # LAST, deliberately: --diagnose can print hundreds of lines after the
+    # summary, and this has to be the final thing on screen. Also logged, so
+    # it lands in the log stream for anyone reading that instead of stdout.
+    degraded = _degraded_report(stats, ctx.degraded_details)
+    if degraded:
+        print("\n".join(degraded))
+        log.warning("scan finished DEGRADED: %s",
+                    ", ".join(f"{k}={stats[k]}"
+                              for k, _, _ in _DEGRADED_COUNTERS
+                              if stats.get(k)))
+    # Exit 0 even when degraded: a scan runs after every download batch and
+    # a non-zero exit would break that chain. The banner is the signal.
     return 0
+
+
+# Failure counters that mean the run's results are INCOMPLETE, most serious
+# first: (counter, one-line label, what it cost). A scan that hits any of
+# these is not authoritative, and the only previous sign of it was one row
+# among twenty in the summary — the 2026-07-29 scan lost 7 artist
+# album-fetches to a 48s server outage and reported them as
+# "empty-discography", blaming the data for a transport failure.
+_DEGRADED_COUNTERS: tuple[tuple[str, str, str], ...] = (
+    ("scan_workers_failed", "artist directories crashed a scan worker",
+     "NOTHING under them was scanned — not matched, not owned, and not "
+     "recorded in the incremental cache"),
+    ("artists_failed", "artist album-fetches failed (HTTP)",
+     "albums under these were not matched or owned; the folders stay out of "
+     "the incremental cache and are retried next run"),
+    ("albums_failed", "ownership writes failed (HTTP)",
+     "these albums are present on disk but still read owned=0 in the DB, so "
+     "they stay re-wantable and can be re-downloaded"),
+    ("artists_api_failures", "artist resolution calls failed (HTTP)",
+     "folders needing an upstream lookup were left unresolved"),
+    ("name_search_api_failures", "Discogs name searches failed (HTTP)",
+     "unmonitored folders could not be resolved to an artist"),
+    ("tag_resolve_api_failures", "artist tag-id resolutions failed (HTTP)",
+     "a folder's artist tags could not be turned into an artist"),
+    ("album_tag_resolve_api_failures", "album tag-id resolutions failed (HTTP)",
+     "an album id tier was skipped, so matching fell back to titles"),
+    ("album_xref_api_failures", "release-group cross-ref lookups failed (HTTP)",
+     "the cross-namespace bridge tier was skipped for those albums"),
+    ("album_global_id_api_failures", "global album-id lookups failed (HTTP)",
+     "the last matching tier was skipped for those albums"),
+    ("albums_genres_failed", "genre pushes failed (HTTP)",
+     "matched albums kept their previous genres"),
+    ("albums_manifest_failed", "file-manifest pushes failed (HTTP)",
+     "a remote collection backend cannot list those albums from the DB"),
+)
+
+# Cap on remembered per-failure identifiers. A total outage would otherwise
+# accumulate one string per album folder in the collection.
+_MAX_DEGRADED_DETAILS = 100
+
+
+def _record_degraded(ctx: "_CollectionCtx", key: str, detail: str) -> None:
+    """Remember *which* thing failed, so the banner can name it. Bounded;
+    the counter stays authoritative for the total."""
+    with ctx.degraded_lock:
+        bucket = ctx.degraded_details.setdefault(key, [])
+        if len(bucket) < _MAX_DEGRADED_DETAILS:
+            bucket.append(detail)
+
+
+def _degraded_report(
+    stats: dict,
+    details: Optional[dict[str, list[str]]] = None,
+    *,
+    max_named: int = 20,
+) -> list[str]:
+    """Render the "this run is not authoritative" banner, or [] when clean.
+
+    Returned as lines rather than printed so the scan can print it and
+    import-collection can fold it into its summary file.
+
+    Deliberately NOT an exit code: the operator runs a scan after every
+    download batch, and failing the process would break that chain. Being
+    unmissable on screen is the whole requirement.
+    """
+    fired = [(key, label, cost) for key, label, cost in _DEGRADED_COUNTERS
+             if stats.get(key)]
+    if not fired:
+        return []
+
+    import textwrap
+    from collections import Counter
+
+    details = details or {}
+    lines = ["", "=" * 60, "  !!  DEGRADED SCAN — RESULTS ARE INCOMPLETE",
+             "=" * 60]
+    for key, label, cost in fired:
+        lines.extend(textwrap.wrap(
+            f"{stats[key]}  {label}   [{key}]",
+            width=60, initial_indent="  ", subsequent_indent="      "))
+        # One artist can fail once per folder that resolved to it, so the
+        # same identifier repeats. Collapse and count rather than listing it
+        # n times; sorted so repeats of one id read together.
+        tally = Counter(details.get(key) or [])
+        for name, n in sorted(tally.items())[:max_named]:
+            suffix = f"  x{n}" if n > 1 else ""
+            shown = name if len(name) <= 46 else name[:45] + "…"
+            lines.append(f"        {shown}{suffix}")
+        if len(tally) > max_named:
+            lines.append(f"        ...and {len(tally) - max_named} more")
+        lines.extend(textwrap.wrap(
+            cost, width=60, initial_indent="     -> ",
+            subsequent_indent="        "))
+        lines.append("")
+    lines.append("  Do not treat this run's counters as authoritative — a")
+    lines.append("  transport failure looks exactly like missing data.")
+    lines.append("=" * 60)
+    return lines
 
 
 def _print_no_match_breakdown(
@@ -2874,10 +3051,22 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
 #     Broom" is two artists while "AC_DC" — its "AC/DC" — is one, and
 #     "Dev_Null" is one either way.
 #
-# They are applied in two passes, tightest first, because a separator word can
-# occur INSIDE one artist's name: "1 X 1 X" is a real artist, and the punctuation
-# pass isolates it from its credit list exactly where the word pass would shred
-# it. Whatever the cautious split recovers, the aggressive one can never take.
+# They are applied in THREE passes, tightest first, because a separator can
+# occur INSIDE one artist's name rather than between two. Whatever a cautious
+# split recovers, a more aggressive one can never take:
+#
+#   1. _CREDIT_LIST_SEP_RE — only what separates items in a *list* (", ;").
+#      "&" is deliberately absent: it is inside an artist's own name far more
+#      often than it joins two ("Chase & Status", "Dom & Roland",
+#      "Camo & Krooked"), so splitting on it at the same time as "," destroys
+#      the primary credit and a correct id gets rejected as a name mismatch.
+#   2. _CREDIT_PUNCT_SEP_RE — adds "&" and friends. "1 X 1 X" is a real artist
+#      and this pass isolates it exactly where the word pass would shred it.
+#   3. _COLLAB_SEP_RE — adds the separator words.
+#
+# When a new case appears, add a tighter rung; do NOT widen an existing one.
+# Widening is what produced both regressions this ladder exists to prevent.
+_CREDIT_LIST_SEP_RE = re.compile(r"\s*[,;]\s*")
 _CREDIT_PUNCT_SEP_RE = re.compile(r"\s*[,;&×•]\s*")
 _COLLAB_SEP_RE = re.compile(
     r"\s*[,;&×•]\s*"
@@ -2901,10 +3090,16 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     correct, explicit id gets rejected (tag_resolve_name_mismatch). So when
     the directory name parses into multiple credited artists, also match
     against any single component.
+
+    Three passes, tightest first, and the first to match wins. A separator can
+    sit *inside* a credit rather than between two: "&" inside "Chase & Status",
+    the word "x" inside "1 X 1 X". Each looser pass shreds what the tighter one
+    isolates, so trying list punctuation before "&" before the separator words
+    is what keeps a multi-word primary credit intact.
     """
     if _name_matches(api_name, dir_name):
         return True
-    for sep in (_CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
+    for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(_name_matches(api_name, p) for p in parts):
             return True
@@ -3100,6 +3295,7 @@ def _render_import_summary(
     total_albums: int,
     stats: dict[str, int],
     unmatched: list[tuple[str, str, Optional[int]]],
+    degraded_details: Optional[dict[str, list[str]]] = None,
 ) -> str:
     """Build the import-summary text. Same body for stdout and file.
 
@@ -3131,6 +3327,11 @@ def _render_import_summary(
         for artist, album, year in sorted(unmatched):
             suffix = f" ({year})" if year else ""
             lines.append(f"{artist} — {album}{suffix}")
+
+    # Last, so it is the final thing in both the file and on stdout — an
+    # import that hit transport failures produced incomplete results and the
+    # UNMATCHED list above cannot be read as "missing upstream".
+    lines.extend(_degraded_report(stats, degraded_details))
 
     return "\n".join(lines) + "\n"
 
@@ -3297,6 +3498,15 @@ class _CollectionCtx:
     # release group with no links being looked up once per album that carries it.
     xref_cache: dict[str, Optional[dict]] = field(default_factory=dict)
     xref_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Global album-id lookups, keyed (column, value). Negatives cached too —
+    # a miss is the common case and would otherwise be re-asked once per
+    # album folder carrying the id.
+    global_id_cache: dict[tuple[str, str], list] = field(default_factory=dict)
+    global_id_cache_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Which specific things failed, so the degraded-run banner can name them
+    # rather than only counting. Bounded — see _MAX_DEGRADED_DETAILS.
+    degraded_details: dict[str, list[str]] = field(default_factory=dict)
+    degraded_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def _bump(ctx, key: str, n: int = 1) -> None:
@@ -3877,6 +4087,14 @@ def _match_album_via_xref(
     if not candidates or not album.mb_release_group_ids:
         return None
     for rg_id in album.mb_release_group_ids:
+        # beets writes the Discogs MASTER id (or the literal "0" when a Discogs
+        # release has no master) into its MusicBrainz-named release-group
+        # field, so a numeric value here is not a MusicBrainz id and the
+        # endpoint can only answer 400. Skip it rather than pay the round trip.
+        # (Matching it against discogs_master_id instead was tried, measured
+        # and rejected — see the note in _match_album_by_tag_ids.)
+        if _classify_id(rg_id) != "musicbrainz":
+            continue
         xref = _release_group_xref(ctx, rg_id)
         if not xref:
             continue
@@ -3891,6 +4109,112 @@ def _match_album_via_xref(
                     _bump(ctx, "albums_matched_via_xref")
                     return c, rg_id
     return None
+
+
+def _global_id_lookup(
+    ctx: _CollectionCtx, column: str, value: str,
+) -> list[dict]:
+    """GET /albums/by-source-id for one (column, value), memoised.
+
+    Negative results are cached: a miss is the common case and would
+    otherwise be re-asked once per album folder carrying the id. An API
+    failure is NOT cached — a 502 is about the request, not the id.
+    """
+    key = (column, value)
+    with ctx.global_id_cache_lock:
+        if key in ctx.global_id_cache:
+            _bump(ctx, "album_global_id_cache_hits")
+            return ctx.global_id_cache[key]
+    body = ctx.client.get("/albums/by-source-id", **{column: value})
+    if request_failed(body):
+        _bump(ctx, "album_global_id_api_failures")
+        return []
+    rows = list(body or [])
+    with ctx.global_id_cache_lock:
+        ctx.global_id_cache[key] = rows
+    return rows
+
+
+def _global_id_probes(album: AlbumMeta) -> list[tuple[str, str, bool]]:
+    """(column, value, trusted) triples to probe for this album.
+
+    ``trusted`` says whether a hit stands on the id alone. A MusicBrainz UUID
+    is globally unique, so it does — this is the same rule
+    `_cache_hit_for_tag_id` applies to artist ids. A bare integer is not: the
+    Discogs and Deezer id spaces overlap heavily, so a numeric hit has to
+    corroborate on title (see `_match_album_via_global_id`).
+
+    Costs no upstream call. The lookup IS the namespace disambiguation: a
+    numeric tag is simply tried against both integer columns, and whichever
+    answers (if either) tells us what it was.
+    """
+    probes: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(column: str, value: str, trusted: bool) -> None:
+        if (column, value) not in seen:
+            seen.add((column, value))
+            probes.append((column, value, trusted))
+
+    for rg_id in album.mb_release_group_ids:
+        cls = _classify_id(rg_id)
+        if cls == "musicbrainz":
+            add("mb_release_group_id", rg_id, True)
+        elif cls == "numeric" and int(rg_id) != 0:
+            # beets writes the Discogs MASTER id here for a Discogs import,
+            # and the literal "0" when that release has no master (§14.4).
+            add("discogs_master_id", rg_id, False)
+
+    for tag_id in album.tag_album_ids:
+        if _classify_id(tag_id) == "numeric" and int(tag_id) != 0:
+            add("deezer_album_id", tag_id, False)
+            add("discogs_master_id", tag_id, False)
+    return probes
+
+
+def _match_album_via_global_id(
+    ctx: _CollectionCtx, album: AlbumMeta,
+) -> list[dict]:
+    """Final album tier: find this release ANYWHERE in the library, by id.
+
+    Every tier above compares the folder against the discography of the one
+    artist row it bound to. A release credited to several artists is filed
+    under whichever the sync saw it as — routinely not the one the folder is
+    named for — so a collaboration or multi-composer compilation reads back
+    as "not in discography" while an exact id for it sits in the files' tags.
+    Measured on the 2026-07-29 scan: 31 of 157 no-match albums, 27 unowned.
+
+    Returns **every** row carrying the id, because the same release is often
+    duplicated across contributor rows and owning only one of them leaves the
+    other unowned and re-wantable (the §5a duplicate-row class).
+
+    This is an *identity* match, not a similarity one, which is what makes it
+    safe where §17's artist-name routes were not — those fed more candidates
+    to a title matcher and produced 113 wrong matches.
+    """
+    # Collect first, decide once. A row can surface on several probes (a
+    # numeric tag is tried against both integer columns), and it must be
+    # judged on the STRONGEST evidence any of them offered rather than
+    # rejected on the weakest — and counted once either way.
+    by_id: dict[int, tuple[dict, bool]] = {}
+    for column, value, trusted in _global_id_probes(album):
+        for row in _global_id_lookup(ctx, column, value):
+            album_id = row.get("id")
+            previous = by_id.get(album_id)
+            if previous is None or (trusted and not previous[1]):
+                by_id[album_id] = (row, trusted)
+
+    found: list[dict] = []
+    for row, trusted in by_id.values():
+        if not trusted and find_matching_album(
+                album.title, None, [row]) is None:
+            # A numeric id that landed on an unrelated release. Refusing is
+            # the right tie-break: a missed match is visible and
+            # self-correcting, a wrong `owned` is silent both ways.
+            _bump(ctx, "albums_global_id_title_rejected")
+            continue
+        found.append(row)
+    return found
 
 
 def _match_album_by_tag_ids(
@@ -3920,6 +4244,16 @@ def _match_album_by_tag_ids(
             cid = c.get("mb_release_group_id")
             if cid and cid in rg_set:
                 return c
+
+        # NOT a tier: matching a numeric rgid (which is a Discogs MASTER id —
+        # §14.4) against albums.discogs_master_id was built and MEASURED, and
+        # it is a bad trade. Whole-collection diff over the 1,139 such albums:
+        # 4 new bindings, ZERO of them unowned, against 132 that disagree with
+        # the title tier — and the disagreements are largely wrong ("Fugees Or
+        # Not" -> "Ready Or Not", "Orchestral" -> "Classics"). A Discogs master
+        # groups releases loosely enough that it is not a release identity, so
+        # binding on it buys nothing and risks a silent wrong `owned`, which is
+        # the §15.3 failure mode. Do not re-add it.
 
     # 2. Resolve beets-unified album IDs.
     for tag_id in album.tag_album_ids:
@@ -4192,6 +4526,8 @@ def _process_collection_artist(
                     log.error("failed to fetch albums for artist_id=%d (HTTP %d %s)",
                               aid, resp.status_code, resp.detail)
                     _bump(ctx, "artists_api_failures")
+                    _record_degraded(ctx, "artists_api_failures",
+                                     f"{aid} ({artist_name})")
                     albums_by_artist[aid] = []
                     continue
                 albums_by_artist[aid] = resp or []
@@ -4382,6 +4718,7 @@ def _run_import_collection(
             total_albums=total_albums,
             stats=ctx.stats,
             unmatched=ctx.unmatched,
+            degraded_details=ctx.degraded_details,
         )
         # Stdout gets a leading blank line to separate the summary from
         # tqdm's final progress redraw; the file copy doesn't need it.

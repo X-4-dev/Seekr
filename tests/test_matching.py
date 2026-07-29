@@ -421,6 +421,34 @@ class FindMatchingAlbumTest(unittest.TestCase):
             [{"title": "Concerto VI", "year": 1990}],
         ))
 
+    def test_fuzzy_digit_guard_ignores_leading_zeros(self):
+        # A zero-padded number is the SAME number, so the guard must not treat
+        # "Sampler 05" and "Sampler 5" as numbered siblings. Real pair from the
+        # 2026-07-29 scan, rejected at ratio 0.99.
+        m = find_matching_album(
+            "KMS 25th Anniversary Classics - Sampler 05", None,
+            [{"title": "KMS 25th Anniversary Classics - Sampler 5",
+              "year": 2012}],
+        )
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"],
+                         "KMS 25th Anniversary Classics - Sampler 5")
+
+    def test_fuzzy_digit_guard_still_separates_padded_siblings(self):
+        # Stripping the padding must not also collapse genuinely different
+        # numbers. Also from the 2026-07-29 scan, and correctly rejected.
+        self.assertIsNone(find_matching_album(
+            "Epic Action & Adventure, Volume 03", None,
+            [{"title": "Epic Action & Adventure Volume 01", "year": 2007}],
+        ))
+
+    def test_fuzzy_digit_guard_keeps_a_padded_zero(self):
+        # "00" and "0" are both zero; "10" is not.
+        self.assertIsNone(find_matching_album(
+            "Test Series Volume 00", None,
+            [{"title": "Test Series Volume 10", "year": 2000}],
+        ))
+
     def test_fuzzy_min_length_excludes_short_titles(self):
         # Short titles where one edit swings the ratio too far stay exact-only:
         # "Fear" must not fuzzy-match "Year".
