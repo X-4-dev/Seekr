@@ -466,6 +466,93 @@ class FindMatchingAlbumTest(unittest.TestCase):
         ))
 
 
+class NoiseTokenAbbreviationTest(unittest.TestCase):
+    """Tier 4's noise set mixes two different kinds of word.
+
+    "ep"/"lp" name different *formats* and "side"/"act" different *positions*,
+    so substituting one for the other must stay refused. But "vol"/"volume",
+    "pt"/"part" and "disk"/"disc" are the same word spelled two ways, and
+    refusing that substitution costs real matches: tier 4 rejects them, tier 5
+    can't help (the letters differ), and tier 6 only rescues a title that
+    reaches MIN_FUZZY_LEN — so short titles like "Vol. 2" never bind to
+    "Volume Two" at all. Measured on the production snapshot: 29 within-artist
+    pairs, 11 of them with byte-identical tracklists that dedupe would merge.
+    """
+
+    def test_vol_matches_volume(self):
+        self.assertIsNotNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume 2", "year": 1996}]))
+
+    def test_vol_matches_volume_spelled_out(self):
+        # Below MIN_FUZZY_LEN on the "Vol. 2" side, so tier 6 cannot rescue it.
+        self.assertIsNotNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume Two", "year": 1996}]))
+
+    def test_pt_matches_part(self):
+        self.assertIsNotNone(find_matching_album(
+            "Motor, Pt. 1", None, [{"title": "Motor EP, Part I", "year": 2011}]))
+
+    def test_disk_matches_disc(self):
+        self.assertIsNotNone(find_matching_album(
+            "Anthology Disk 2", None, [{"title": "Anthology Disc 2", "year": 1999}]))
+
+    def test_abbreviation_fold_still_respects_numbers(self):
+        # Canonicalising the unit word must not make the number irrelevant.
+        self.assertIsNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume 3", "year": 1996}]))
+
+    def test_ep_and_lp_are_still_not_interchangeable(self):
+        # The whole point of the subsequence rule (§16.4). Different formats.
+        self.assertIsNone(find_matching_album(
+            "Live EP", 2000, [{"title": "Live LP", "year": 2000}]))
+
+    def test_side_and_vol_are_still_not_interchangeable(self):
+        self.assertIsNone(find_matching_album(
+            "Songs Vol", 2000, [{"title": "Songs Side", "year": 2000}]))
+
+    def test_chapter_and_part_are_still_not_interchangeable(self):
+        # "Chapter 3" and "Part 3" are different divisions, not two spellings.
+        self.assertIsNone(find_matching_album(
+            "The Archive Chapter 3", None,
+            [{"title": "The Archive Part 3", "year": 2012}]))
+
+
+class NoiseTokenGuardTest(unittest.TestCase):
+    """Tier 4 must not undo the guard tier 3 applies one tier earlier.
+
+    `_contains_token_run` refuses a needle that is a single unspecific token
+    ("A", "EP", "The") because it would otherwise wildcard its way through the
+    artist's catalogue — the §15.3 defect that marked 55 albums wrongly owned.
+    `_noise_token_equivalent` had no equivalent guard, so the same one-token
+    needle still matched anything that was itself only noise tokens plus that
+    word.
+    """
+
+    def test_single_unspecific_token_does_not_match_via_noise_drop(self):
+        # Jethro Tull's "A" must not bind to a "Side A".
+        self.assertIsNone(find_matching_album(
+            "A", None, [{"title": "Side A", "year": 1980}]))
+
+    def test_single_unspecific_token_does_not_match_trailing_noise(self):
+        self.assertIsNone(find_matching_album(
+            "A", None, [{"title": "A EP", "year": 1980}]))
+
+    def test_specific_one_token_title_still_matches(self):
+        # The guard keys on *unspecific*, not on length: a real one-word title
+        # keeps its noise-drop match.
+        self.assertIsNotNone(find_matching_album(
+            "Marquee", None, [{"title": "Marquee EP", "year": 1999}]))
+
+    def test_empty_token_list_is_not_noise_equivalent(self):
+        # A title that normalizes away has no tokens. find_matching_album
+        # guards this upstream, but the helper must not depend on that: an
+        # empty needle matching every all-noise title is the empty-needle
+        # hazard `_symbol_key` exists to avoid.
+        from matching import _noise_token_equivalent
+        self.assertFalse(_noise_token_equivalent([], ["ep"]))
+        self.assertFalse(_noise_token_equivalent(["chapter"], []))
+
+
 class YearDirRegexTest(unittest.TestCase):
     def test_with_year(self):
         m = YEAR_DIR_RE.match("Dummy (1994)")

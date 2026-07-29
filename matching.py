@@ -64,6 +64,36 @@ _NOISE_TOKENS = frozenset({
     "act", "side", "disc", "disk", "ep", "lp",
 })
 
+# Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
+# the format words taggers append ("EP", "LP", "Vol"); the rest are the English
+# function words a title can collapse to once punctuation is stripped — note
+# normalize_title rewrites "&" to "and", so a decorative "... & ..." becomes
+# exactly "and".
+_UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
+    "a", "an", "the", "and", "or", "of", "to", "in", "on", "no",
+}
+
+# The subset of _NOISE_TOKENS that are two spellings of ONE word rather than two
+# different things. "ep"/"lp" name different formats and "side"/"act"/"chapter"
+# different divisions, so substituting one for another stays refused — that is
+# what _noise_token_equivalent's subsequence rule is for. But "Vol. 2" and
+# "Volume 2" are the same words, and refusing that substitution costs real
+# matches: tier 4 rejects it, tier 5 can't (the letters differ) and tier 6 only
+# rescues titles that reach MIN_FUZZY_LEN, so a short "Vol. 2" never bound to
+# "Volume Two" at all. Measured on a real library: 29 within-artist pairs, 11 of
+# them with byte-identical tracklists that dedup should have merged.
+#
+# Applied in tier 4 only. Tier 6 keeps comparing the raw folded strings, so its
+# similarity ratio and MIN_FUZZY_LEN cutoff are untouched.
+_UNIT_ABBREV = {"pt": "part", "vol": "volume", "disk": "disc"}
+
+
+def _fold_units(tokens: list[str]) -> list[str]:
+    """Canonicalise abbreviated unit words ("pt" -> "part"). Every canonical
+    form is itself a noise token, so noise-set membership is unaffected."""
+    return [_UNIT_ABBREV.get(tok, tok) for tok in tokens]
+
+
 # Discogs disambiguates same-named artists with a trailing numeric suffix in
 # parentheses ("Dubstar (2)"). We keep that suffix in the DB so the library
 # can tell the two artists apart, but strip it when serving the name to API
@@ -193,6 +223,11 @@ def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
 
     Order is preserved (unlike a set comparison), so "Love Hate" and
     "Hate Love" do not match here.
+
+    The caller passes tokens already run through ``_fold_units``, so "vol" and
+    "volume" arrive as one token and are not seen as a substitution at all.
+    That distinction is the point: two spellings of one word may swap, two
+    different words may not.
     """
     if len(a_tokens) < len(b_tokens):
         shorter, longer = a_tokens, b_tokens
@@ -201,6 +236,17 @@ def _noise_token_equivalent(a_tokens: list[str], b_tokens: list[str]) -> bool:
     # Require at least one token to differ in count via a dropped noise token;
     # an exact sequence match is already handled by the caller.
     if len(shorter) == len(longer):
+        return False
+    # An empty needle is satisfied by any all-noise title, which is the
+    # empty-needle hazard _symbol_key exists to avoid. find_matching_album
+    # never passes one, but this must not depend on the caller.
+    if not shorter:
+        return False
+    # And the same guard _contains_token_run applies one tier earlier: a needle
+    # that is a single throwaway word would otherwise still wildcard, so
+    # Jethro Tull's "A" would match a "Side A" here having been refused there.
+    # If the album really is titled "A", the exact tier has already claimed it.
+    if len(shorter) == 1 and shorter[0] in _UNSPECIFIC_TOKENS:
         return False
     i = 0
     for tok in longer:
@@ -245,16 +291,6 @@ def normalize_genre(value: str) -> str:
 
 
 T = TypeVar("T", bound=dict)
-
-
-# Tokens too generic to identify a release on their own. `_NOISE_TOKENS` covers
-# the format words taggers append ("EP", "LP", "Vol"); the rest are the English
-# function words a title can collapse to once punctuation is stripped — note
-# normalize_title rewrites "&" to "and", so a decorative "... & ..." becomes
-# exactly "and".
-_UNSPECIFIC_TOKENS = _NOISE_TOKENS | {
-    "a", "an", "the", "and", "or", "of", "to", "in", "on", "no",
-}
 
 
 def _token_forms(raw: str, norm: str) -> tuple[str, ...]:
@@ -322,7 +358,7 @@ def find_matching_album(
          specific). Aligned to whole tokens so a one-character title is not a
          substring of every folder name; see _contains_token_run.
       4. Roman-numeral folding + noise-token tolerance ("Step I" ↔ "Step 1",
-         "Sunshine Part 3" ↔ "Sunshine 3")
+         "Sunshine Part 3" ↔ "Sunshine 3", "Vol. 2" ↔ "Volume 2")
       5. Space-fold exact match ("FunZone" ↔ "Fun Zone")
       6. Fuzzy: high character-similarity for typos/spelling drift
          ("Farewell Andromedia" ↔ "Farewell Andromeda"). Guarded by a digit
@@ -399,10 +435,12 @@ def find_matching_album(
         return min(substring, key=lambda c: len(c.get(title_key, "")))
 
     # Tier 4: roman numeral folding + noise-token tolerance.
-    # "Step I" ↔ "Step 1" (roman) and "Sunshine Part 3" ↔ "Sunshine 3"
-    # (noise token "part" dropped on one side) both land here.
+    # "Step I" ↔ "Step 1" (roman), "Sunshine Part 3" ↔ "Sunshine 3" (noise
+    # token "part" dropped on one side) and "Vol. 2" ↔ "Volume 2" (the same
+    # unit word abbreviated, see _UNIT_ABBREV) all land here.
     folded_local = _fold_numbers(local_norm)
     local_tokens = folded_local.split()
+    local_units = _fold_units(local_tokens)
     tier4: list[T] = []
     for candidate in candidates:
         title = candidate.get(title_key)
@@ -413,7 +451,10 @@ def find_matching_album(
             continue
         if folded_local == folded_remote:
             tier4.append(candidate)
-        elif _noise_token_equivalent(local_tokens, folded_remote.split()):
+            continue
+        remote_units = _fold_units(folded_remote.split())
+        if (local_units == remote_units
+                or _noise_token_equivalent(local_units, remote_units)):
             tier4.append(candidate)
 
     if tier4:

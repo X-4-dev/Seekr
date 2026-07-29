@@ -574,6 +574,47 @@ class NameMatchesCreditTest(unittest.TestCase):
             cli._name_matches_credit("Nur Jaber & Stefflon Don",
                                      "Chase & Status, Stefflon Don"))
 
+    def test_album_matcher_copy_agrees_with_matching_py(self):
+        # The CLI hand-copies find_matching_album because it ships standalone
+        # on the host and cannot import matching.py. The two have drifted
+        # before; a drift makes the scan bind differently from the server's
+        # dedup for the same pair of titles. This is the adversarial corpus
+        # from the tier-4/5 probe: every case where the two tiers decide
+        # something non-obvious.
+        from matching import find_matching_album as server_match
+        cli = _load_seekr_cli()
+        for local, remote in (
+            # tier 4: roman/word folding
+            ("Step I", "Step 1"),
+            ("Anjunabeats Volume One", "Anjunabeats Volume 1"),
+            ("Volume 3", "Volume 1"),
+            ("X", "10"),
+            # tier 4: noise-token drop, and the substitutions it must refuse
+            ("Sunshine Part 3", "Sunshine 3"),
+            ("Sunshine Part 3", "Sunshine 4"),
+            ("Live EP", "Live LP"),
+            ("Songs Vol", "Songs Side"),
+            ("Live EP Bonus", "Live LP"),
+            ("The Archive Chapter 3", "The Archive Part 3"),
+            # tier 4: unit-word abbreviations, and the unspecific-token guard
+            ("Vol. 2", "Volume Two"),
+            ("Vol. 2", "Volume 3"),
+            ("Motor, Pt. 1", "Motor EP, Part I"),
+            ("A", "Side A"),
+            ("A", "A EP"),
+            ("Marquee", "Marquee EP"),
+            # tier 5: space fold
+            ("Balboa Fun Zone", "Balboa FunZone"),
+            ("Fun Zone Extra", "Funzone"),
+            ("Volume 12", "Volume 1 2"),
+        ):
+            with self.subTest(f"{local!r} vs {remote!r}"):
+                cands = [{"title": remote, "year": 2000}]
+                self.assertEqual(
+                    server_match(local, None, list(cands)) is None,
+                    cli.find_matching_album(local, None, list(cands)) is None,
+                )
+
     def test_diagnostic_copy_agrees_with_the_cli(self):
         # diagnose_resolution.py hand-copies this matcher to reproduce the
         # scan's binding offline; a drift there makes the diagnostic lie.
