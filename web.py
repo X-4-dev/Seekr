@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
@@ -463,6 +464,33 @@ _RELEASE_TYPE_ORDER = (
 )
 
 
+@dataclass(frozen=True)
+class AlbumPage:
+    """One page of an artist's albums plus the state needed to render around it.
+
+    A dataclass rather than a tuple because this grew to nine values consumed
+    positionally at seven sites, and two tests were already reading the wrong
+    field via tail-relative `*_` slicing without failing.
+
+    `albums` is the requested slice. `total` is the count after filtering but
+    before slicing, and `has_more` says whether rows follow the slice — the
+    scroll sentinel needs both. `release_types` and `has_downloadable` describe
+    the artist's *whole* discography, not the page: the type dropdown must not
+    empty itself as you filter with it, and ?owned=missing must not hide the
+    download button. The rest is the caller's own request, normalised.
+    """
+
+    albums: list[dict]
+    sort: str
+    direction: str
+    owned: str
+    rtype: str
+    release_types: list[str]
+    has_downloadable: bool
+    total: int
+    has_more: bool
+
+
 def _prepare_albums(
     db,
     artist_id: int,
@@ -473,19 +501,11 @@ def _prepare_albums(
     q: str = "",
     offset: int = 0,
     limit: int | None = None,
-) -> tuple[list[dict], str, str, str, str, list[str], bool, int, bool]:
+) -> AlbumPage:
     """Fetch an artist's albums, apply the requested owned / release-type /
     title filters and the column sort, and return one page of the result.
 
-    Returns the page plus the normalized state (sort, direction, owned,
-    rtype), the release types present on the artist (in canonical order) so
-    callers can echo valid state and build the type dropdown,
-    ``has_downloadable`` — whether any album is owned with a scan-reported
-    path — the post-filter ``total``, and whether more rows follow the page.
-
-    ``release_types`` and ``has_downloadable`` are both computed over the
-    *unfiltered* fetch: the type menu must not empty itself as you filter with
-    it, and ?owned=missing must not hide the discography download button.
+    See :class:`AlbumPage` for what comes back.
 
     The slice happens in Python, after the sort, because the sort keys are
     Python callables (``_ALBUM_SORTS``) rather than SQL. The win is not the
@@ -525,9 +545,17 @@ def _prepare_albums(
     total = len(albums)
     offset = max(0, offset)
     page = albums[offset:] if limit is None else albums[offset:offset + limit]
-    has_more = offset + len(page) < total
-    return (page, sort, direction, owned, rtype, release_types,
-            has_downloadable, total, has_more)
+    return AlbumPage(
+        albums=page,
+        sort=sort,
+        direction=direction,
+        owned=owned,
+        rtype=rtype,
+        release_types=release_types,
+        has_downloadable=has_downloadable,
+        total=total,
+        has_more=offset + len(page) < total,
+    )
 
 
 def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
@@ -581,23 +609,20 @@ def _albums_fragment(
     """Render just the albums table — the HTMX swap target shared by the
     sort/filter controls, the expand-all-tracks toggle, and the monitor-mode
     and want-all actions."""
-    (albums, sort, direction, owned, rtype, release_types, _dl,
-     total, has_more) = _prepare_albums(
-        db, artist["id"], sort, direction, owned, rtype
-    )
+    page = _prepare_albums(db, artist["id"], sort, direction, owned, rtype)
     return templates.TemplateResponse(
         request,
         "_albums_table.html",
         {
             "artist": artist,
-            "albums": albums,
-            "sort": sort,
-            "dir": direction,
-            "owned": owned,
-            "rtype": rtype,
-            "release_types": release_types,
+            "albums": page.albums,
+            "sort": page.sort,
+            "dir": page.direction,
+            "owned": page.owned,
+            "rtype": page.rtype,
+            "release_types": page.release_types,
             "downloads_enabled": _downloads_enabled(request),
-            **_tracks_ctx(db, albums, tracks),
+            **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
         },
     )
@@ -2501,10 +2526,7 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
-    (albums, sort, direction, owned, rtype, release_types, has_downloadable,
-     total, has_more) = _prepare_albums(
-        db, artist_id, sort, direction, owned, rtype
-    )
+    page = _prepare_albums(db, artist_id, sort, direction, owned, rtype)
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
         request,
@@ -2512,19 +2534,19 @@ def artist_detail(
         _ctx(
             request,
             nav_active="library",
-            albums=albums,
+            albums=page.albums,
             genres=db.get_genres_for_artist(artist_id),
-            sort=sort,
-            dir=direction,
-            owned=owned,
-            rtype=rtype,
-            release_types=release_types,
-            **_tracks_ctx(db, albums, tracks),
+            sort=page.sort,
+            dir=page.direction,
+            owned=page.owned,
+            rtype=page.rtype,
+            release_types=page.release_types,
+            **_tracks_ctx(db, page.albums, tracks),
             downloads_enabled=downloads_enabled,
             # has_downloadable comes from _prepare_albums (computed over the
             # unfiltered list, so ?owned=missing doesn't hide the discography
             # download button) — no second full album query needed.
-            has_downloadable=downloads_enabled and has_downloadable,
+            has_downloadable=downloads_enabled and page.has_downloadable,
             popular_default=_popular_default(db),
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
@@ -3108,19 +3130,16 @@ def artist_sync_status(
     # sort/filter, carried by hx-include) so the new discography shows up
     # without a manual reload.
     if poll and _artist_sync_state.get("artist_id") == artist_id:
-        (albums, sort, direction, owned, rtype, release_types, _dl,
-         total, has_more) = _prepare_albums(
-            db, artist_id, sort, direction, owned, rtype
-        )
+        page = _prepare_albums(db, artist_id, sort, direction, owned, rtype)
         # downloads_enabled + caps were previously omitted here, so the
         # refreshed table rendered without the download/admin row actions
         # until a manual reload.
         ctx.update(
-            refresh_albums=True, albums=albums,
-            sort=sort, dir=direction, owned=owned,
-            rtype=rtype, release_types=release_types,
+            refresh_albums=True, albums=page.albums,
+            sort=page.sort, dir=page.direction, owned=page.owned,
+            rtype=page.rtype, release_types=page.release_types,
             downloads_enabled=_downloads_enabled(request),
-            **_tracks_ctx(db, albums, tracks),
+            **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
         )
     return templates.TemplateResponse(
