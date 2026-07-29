@@ -14,7 +14,12 @@
     </label>
     <button type="button" class="link" id="toggle-all-wanted" aria-expanded="false"
             title="Show or hide every artist's wanted releases">Show all</button>
-    <button type="submit" class="danger">Remove selected</button>
+    {# Quiet variant, and inert until something is actually selected — it was
+       the brightest element on the page while it had nothing to act on.
+       Starts disabled because nothing is checked on first render; the
+       selection handler in wanted.html keeps it in step. #}
+    <button type="submit" class="danger danger--quiet"
+            id="remove-selected-wanted" disabled>Remove selected</button>
     <a class="wanted-export" href="/ui/wanted.txt" download
        title="Download the wanted list as plain text">Export .txt</a>
   </div>

@@ -27,7 +27,10 @@
       <form method="post" action="/ui/artists/{{ artist.id }}/delete"
             onsubmit='return confirm("Remove " + {{ artist.name|tojson }} + " and all its albums?");'>
         <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button type="submit" class="danger">Remove</button>
+        {# Quiet variant: this deletes the artist and every album under it, but
+           it sits beside the artist's own name — it should not be the brightest
+           thing in the hero. #}
+        <button type="submit" class="danger danger--quiet">Remove</button>
       </form>
       {% endif %}
     </div>

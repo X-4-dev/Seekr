@@ -46,6 +46,10 @@
   --mono:  "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
   --maxw: 1080px;
+  /* One prose measure for the whole app. The page column is 1080px, which is
+     right for tables and the artist index but ~130ch for body copy — well past
+     the readable limit. Every run of explanatory text is capped here instead. */
+  --measure: 72ch;
 }
 
 * { box-sizing: border-box; }
@@ -111,6 +115,13 @@ a:hover { color: var(--gold); }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
 .error { color: var(--error); }
+/* Risk signal on non-button elements — the download log's aborted/errored
+   status cell and its "more distinct IPs than the sharing threshold" count.
+   Only `button.danger` existed, so both rendered exactly like a healthy row:
+   the one thing that page is for was invisible. A glyph carries the meaning
+   alongside the colour so it doesn't read on hue alone. */
+.danger:not(button) { color: var(--coral-2); font-weight: 600; }
+.danger:not(button)::before { content: "\25B2\00a0"; font-size: 0.78em; }
 .notice {
   color: var(--fg-dim);
   background: var(--panel);
@@ -139,7 +150,11 @@ code {
   border-radius: 5px;
   border: 1px solid var(--line);
   color: var(--gold-2);
-  word-break: break-all;
+  /* `word-break: break-all` broke at any character, so a two-word snippet like
+     `seekr scan` split as "seekr sc" / "an" rather than at its space.
+     `overflow-wrap: anywhere` still rescues a long unbreakable token (a path, a
+     key) from overflowing, but only after normal wrap opportunities are used. */
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Load bar (HTMX request lifecycle) ---------- */
@@ -248,8 +263,15 @@ code {
   background:
     radial-gradient(circle at 50% 50%, var(--bg) 0 14%, var(--gold) 15% 26%, var(--bg) 27% 33%, var(--gold-deep) 34% 100%);
   box-shadow: inset 0 0 0 1px rgba(0,0,0,0.5), 0 0 13px rgba(230,169,60,0.4);
+  /* The platter keeps its spin, but parked until you reach for the brand —
+     it was previously turning forever in the corner of the eye on every page,
+     the only permanent motion in the UI. Hover/focus starts it from where it
+     stopped, so the flourish survives without running unprompted. */
   animation: spin 9s linear infinite;
+  animation-play-state: paused;
 }
+.brand:hover .brand__disc,
+.brand:focus-visible .brand__disc { animation-play-state: running; }
 
 .nav {
   display: flex;
@@ -380,6 +402,36 @@ button:active { transform: translateY(0); }
 button.danger {
   background: linear-gradient(180deg, var(--coral-2), var(--coral));
   color: #2a0f08;
+}
+
+/* Quiet destructive variant. The filled .danger is for a destructive action the
+   operator went looking for and which owns its panel (Delete selected inside an
+   opened Empty-Artists bucket, Restart server, Delete in the users table). This
+   outline variant is for one that shares space with ordinary content and must
+   not be the loudest thing on screen — "Remove" beside an artist's name, and
+   "Remove selected" in the Wanted toolbar. Both still read as destructive; they
+   just stop out-shouting the page's actual subject. */
+button.danger--quiet {
+  background: transparent;
+  color: var(--coral-2);
+  border: 1px solid rgba(226, 103, 74, 0.45);
+  box-shadow: none;
+}
+button.danger--quiet:hover {
+  border-color: var(--coral);
+  background: rgba(226, 103, 74, 0.10);
+  filter: none;
+}
+/* Disabled = nothing is selected, so there is nothing to remove. Drop the hover
+   lift too, or the control still feels live under the cursor. */
+button.danger--quiet:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+button.danger--quiet:disabled:hover {
+  transform: none;
+  background: transparent;
+  border-color: rgba(226, 103, 74, 0.45);
 }
 
 /* Quiet text button (nav sign-out + table row actions). The anchor variant
@@ -1320,6 +1372,15 @@ a.genre-chip { text-decoration: none; }
    column-wise, pinned so a date column can't claim the table's leftover
    width the way an unconstrained one does. */
 .albums td.date { color: var(--muted); width: 7rem; font-family: var(--mono); font-size: 0.86rem; white-space: nowrap; }
+/* Numeric columns (byte totals, counts). Left-aligned proportional digits made
+   "18.4 MB" / "448.2 MB" / "97.7 KB" impossible to scan down, and an unpinned
+   cell let a two-token value wrap mid-figure. Right-align on tabular numerals
+   so the magnitudes line up, and never wrap a value onto two lines. */
+.albums th.num, .albums td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* Row-select column. Left to the table's auto layout a checkbox column takes
    a proportional share of the width like any other, pushing the first real
    column a third of the way across the table; pinned like td.year it hugs its
@@ -1593,7 +1654,17 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 }
 .settings-card h2 { margin-top: 0; }
 
-.lead { color: var(--fg-dim); max-width: 60ch; margin: 0.2rem 0 1rem; }
+/* Page intro. Was pinned to 60ch (~504px inside the 1080px column) while the
+   body copy inside every card ran unconstrained to ~960px — two measures, and
+   the wide one past the readable limit. Both now share --measure. */
+.lead { color: var(--fg-dim); max-width: var(--measure); margin: 0.2rem 0 1rem; }
+/* The explanatory paragraphs inside cards: bucket descriptions, panel notes,
+   the live-log blurb. (.env-desc keeps its own tighter 64ch — it's set smaller
+   and sits under a setting name, not as a standalone run of prose.) */
+.env-section > p,
+.panel-card > p,
+.settings-card > p,
+.import-card > p { max-width: var(--measure); }
 
 /* import / sync */
 .import-form { max-width: 540px; }

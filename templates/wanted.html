@@ -79,6 +79,17 @@
       if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
     }
 
+    // "Remove selected" is destructive and stays inert while there is nothing
+    // to remove, so it never sits there fully lit over an empty selection.
+    function syncRemoveBtn() {
+      var btn = document.getElementById("remove-selected-wanted");
+      var wrap = document.getElementById("wanted-wrap");
+      if (!btn || !wrap) return;
+      var any = false;
+      albumBoxes(wrap).forEach(function (cb) { if (cb.checked) any = true; });
+      btn.disabled = !any;
+    }
+
     // Keep the global hide/show button honest: it reads "Show all" only once
     // every artist is collapsed, "Hide all" otherwise.
     function syncToggleAll() {
@@ -133,6 +144,14 @@
         syncGroup(t.closest(".wanted-group"));
         syncGlobal();
       }
+      syncRemoveBtn();
+    });
+
+    // The remove action swaps #wanted-wrap for a freshly rendered (all
+    // unchecked) list, so re-sync after every swap as well as on first load.
+    syncRemoveBtn();
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      if (e.target && e.target.id === "wanted-wrap") syncRemoveBtn();
     });
   })();
 </script>
