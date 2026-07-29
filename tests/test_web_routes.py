@@ -741,6 +741,44 @@ class UiPostTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.db.get_album(album_id)["owned"], 1)
 
+    def _one_album(self):
+        aid = self._artist("A")
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return self.db.get_albums_for_artist(aid)[0]["id"]
+
+    def test_row_swap_keeps_the_permission_driven_actions(self):
+        # The single-row swap re-renders _album_row.html. It passed no caps, so
+        # every permission read false and the row came back stripped of its own
+        # / want / un-want controls until a manual page reload. The same bug was
+        # already found and fixed at the sync-status refresh site.
+        album_id = self._one_album()
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/albums/{album_id}/wanted", headers=_HEADERS,
+                data={"owned": "all"},
+            )
+        self.assertEqual(r.status_code, 200)
+        # Now wanted: the row must still offer "own", and the Wanted badge must
+        # be the admin's un-want *button*, not an inert span.
+        self.assertIn(">own<", r.text)
+        self.assertIn('class="badge wanted"', r.text)
+        self.assertIn("<button", r.text.split('class="badge wanted"')[0][-120:])
+
+    def test_row_swap_keeps_un_own_after_owning(self):
+        album_id = self._one_album()
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/albums/{album_id}/own", headers=_HEADERS,
+                data={"owned": "all"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("un-own", r.text)
+        self.assertIn("Owned", r.text)
+
     def test_toggle_owned_403_without_csrf(self):
         # No csrf patch + no session token -> _csrf_header_ok is False.
         r = self.client.post("/ui/albums/1/own", headers=_HEADERS, data={"owned": "all"})

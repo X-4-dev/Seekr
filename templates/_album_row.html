@@ -22,59 +22,70 @@
         <span class="album-cover__ph" aria-hidden="true">♪</span>
       </span>
       <span class="album-name">{{ album.title }}</span>
+      {# The actions ride with the title. Right-pinned in a 1080px table they
+         sat 584px from the thing they act on, which is a long way for the eye
+         to travel to confirm you are about to want the right album. The Status
+         column keeps only actual status, so its header finally means what it
+         says. #}
+      <span class="album-row-actions">
+        <button class="link tracks-toggle" type="button"
+                aria-expanded="{{ 'true' if row_media or row_audition else 'false' }}"
+                hx-get="/ui/albums/{{ album.id }}/tracks"
+                hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
+        {% if album.owned %}
+          {% if can_own %}
+          <button class="row-action row-action--undo"
+                  hx-post="/ui/albums/{{ album.id }}/own"
+                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+                  hx-include="#owned-filter">un-own</button>
+          {% endif %}
+          {% if downloads_enabled and album.path %}
+          {# Opens a size-confirmation modal (#modal) instead of downloading
+             straight away; the modal's Download link starts the actual ZIP. #}
+          <button class="row-action" type="button"
+                  hx-get="/ui/albums/{{ album.id }}/download/preview"
+                  hx-target="#modal" hx-swap="innerHTML">download</button>
+          {% endif %}
+        {% else %}
+          {# Non-owned albums are never shown to downloaders (the route forces
+             the owned filter); the user group sees them and may mark them
+             wanted. #}
+          {% if can_own %}
+          <button class="row-action"
+                  hx-post="/ui/albums/{{ album.id }}/own"
+                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+                  hx-include="#owned-filter">own</button>
+          {% endif %}
+          {% if album.monitored and not album.wanted and can_want %}
+          <button class="row-action"
+                  hx-post="/ui/albums/{{ album.id }}/wanted"
+                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
+                  hx-include="#owned-filter">want</button>
+          {% endif %}
+        {% endif %}
+      </span>
     </span>
   </td>
   <td><span class="badge">{{ album.release_type }}</span></td>
   <td class="actions">
-    <button class="link tracks-toggle" type="button"
-            aria-expanded="{{ 'true' if row_media or row_audition else 'false' }}"
-            hx-get="/ui/albums/{{ album.id }}/tracks"
-            hx-target="#tracks-{{ album.id }}" hx-swap="innerHTML">tracks</button>
+    {# Status only. "Wanted ✓" stays here even though it doubles as the admin
+       un-want toggle: it is a state that happens to be clickable, not an
+       action that happens to show state. #}
     {% if album.owned %}
       <span class="badge owned">Owned</span>
-      {% if can_own %}
-      <button class="link"
-              hx-post="/ui/albums/{{ album.id }}/own"
+    {% elif album.monitored and album.wanted %}
+      {% if can_unwant %}
+      {# Toggling the wanted mark off is an admin action; the user group
+         clears wanted items from the Wanted page instead. #}
+      <button class="badge wanted"
+              hx-post="/ui/albums/{{ album.id }}/wanted"
               hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
-              hx-include="#owned-filter">un-own</button>
+              hx-include="#owned-filter">Wanted ✓</button>
+      {% else %}
+      <span class="badge wanted">Wanted ✓</span>
       {% endif %}
-      {% if downloads_enabled and album.path %}
-      {# Opens a size-confirmation modal (#modal) instead of downloading
-         straight away; the modal's Download link starts the actual ZIP. #}
-      <button class="link" type="button"
-              hx-get="/ui/albums/{{ album.id }}/download/preview"
-              hx-target="#modal" hx-swap="innerHTML">download</button>
-      {% endif %}
-    {% else %}
-      {# Non-owned albums are never shown to downloaders (the route forces the
-         owned filter); the user group sees them and may mark them wanted. #}
-      {% if can_own %}
-      <button class="link"
-              hx-post="/ui/albums/{{ album.id }}/own"
-              hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
-              hx-include="#owned-filter">own</button>
-      {% endif %}
-      {% if album.monitored %}
-        {% if album.wanted %}
-          {% if can_unwant %}
-          {# Toggling the wanted mark off is an admin action; the user group
-             clears wanted items from the Wanted page instead. #}
-          <button class="badge wanted"
-                  hx-post="/ui/albums/{{ album.id }}/wanted"
-                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
-                  hx-include="#owned-filter">Wanted ✓</button>
-          {% else %}
-          <span class="badge wanted">Wanted ✓</span>
-          {% endif %}
-        {% elif can_want %}
-          <button class="link"
-                  hx-post="/ui/albums/{{ album.id }}/wanted"
-                  hx-target="#album-group-{{ album.id }}" hx-swap="outerHTML"
-                  hx-include="#owned-filter">want</button>
-        {% endif %}
-      {% elif is_admin %}
-        <span class="muted">unmonitored</span>
-      {% endif %}
+    {% elif not album.monitored and is_admin %}
+      <span class="muted">unmonitored</span>
     {% endif %}
   </td>
 </tr>

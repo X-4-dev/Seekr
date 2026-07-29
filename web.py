@@ -3218,7 +3218,17 @@ def _album_row_or_remove(request: Request, album: dict, owned: str) -> Response:
         return Response(content=b"", media_type="text/html")
     return templates.TemplateResponse(
         request, "_album_row.html",
-        {"album": album, "downloads_enabled": _downloads_enabled(request)},
+        {
+            "album": album,
+            "downloads_enabled": _downloads_enabled(request),
+            # _caps was missing here, so every permission read false and the
+            # re-rendered row came back stripped of its own / want / un-own
+            # controls — and its Wanted badge came back as an inert span rather
+            # than the admin's un-want toggle — until a manual page reload.
+            # Same omission that was already found and fixed at the
+            # sync-status refresh site.
+            **_caps(request),
+        },
     )
 
 

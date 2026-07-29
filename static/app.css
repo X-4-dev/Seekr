@@ -1452,9 +1452,9 @@ a.genre-chip { text-decoration: none; }
   border-bottom: 1px solid var(--line);
   background: var(--bg-2);
 }
-/* The Status column's content (tracks / own / want actions) is right-pinned
-   via td.actions; right-align its header so the label sits over that content
-   instead of floating at the column's left edge. */
+/* The Status column now holds only status — the Owned/Wanted badge — since the
+   actions moved next to the title. Its content is still right-pinned by
+   td.actions, so right-align the header to sit over it. */
 .albums thead th.status { text-align: right; }
 .albums td {
   padding: 0.5rem 0.7rem;
@@ -1572,7 +1572,15 @@ a.genre-chip { text-decoration: none; }
   z-index: 1;
 }
 .album-cover__ph { color: var(--faint); font-size: 1rem; }
-.album-name { font-weight: 500; }
+/* The actions now sit in this cell after the title, so a long title must
+   ellipsis rather than shove them out of the row. */
+.album-name {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .albums td.actions {
   display: flex;
@@ -1580,6 +1588,62 @@ a.genre-chip { text-decoration: none; }
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+/* ---------- Per-row album actions ---------- */
+
+/* These were bare `button.link`: no border, no background, no underline, in the
+   same muted colour as inert labels — so "own" and "want", which mutate state,
+   looked exactly like "tracks", which only expands a panel, and like the row's
+   static text. The mutating verbs now read as controls. `tracks` deliberately
+   keeps the quiet text style: it is a disclosure and should not compete.
+
+   They are quiet but always VISIBLE, not revealed on hover. Hiding a row's only
+   affordance until the pointer arrives makes it undiscoverable, is invisible to
+   touch, and is the same "important thing behind hover" problem as the library
+   tally. Low contrast at rest, full contrast on row hover or keyboard focus. */
+.album-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+  margin-left: 0.7rem;
+}
+button.row-action {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.16rem 0.5rem;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  box-shadow: none;
+  white-space: nowrap;
+  transform: none;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+/* Row hover lifts every action in that row out of its resting state together,
+   so the row reads as one actionable unit rather than N separate widgets. */
+.album-group:hover button.row-action { color: var(--fg-dim); border-color: var(--line); }
+button.row-action:hover {
+  border-color: var(--gold);
+  color: var(--fg);
+  background: rgba(230, 169, 60, 0.08);
+  filter: none;
+  transform: none;
+}
+button.row-action:focus-visible {
+  border-color: var(--gold);
+  color: var(--fg);
+}
+/* "un-own" retracts a claim on a file you have — available, but it should not
+   invite the same casual click as the two additive verbs beside it. */
+button.row-action--undo:hover {
+  border-color: var(--coral);
+  color: var(--coral-2);
+  background: rgba(226, 103, 74, 0.08);
 }
 
 /* tracklist expander row */
@@ -1633,10 +1697,11 @@ button.listen-track.play-failed {
   text-decoration: line-through;
 }
 .listen-unplayable { font-size: 0.84rem; }
-/* Per-track download action: right-pinned so it stacks directly beneath the
-   album row's own download button (td.actions right-pins its content and both
-   cells share the 0.7rem inset), in the same type as the track name. Hovering
-   anywhere in the row lights the name and the download action together. */
+/* Per-track download action: right-pinned within the tracks panel, in the same
+   type as the track name, so a column of them reads as one list. (It used to
+   line up under the album row's own download button; that button moved next to
+   the title, so the alignment is now just the panel's own.) Hovering anywhere
+   in the row lights the name and the download action together. */
 .listen-list .listen-dl { float: right; font: inherit; }
 .listen-list li:hover .listen-track:not(.play-failed),
 .listen-list li:hover .listen-dl { color: var(--gold-2); }
@@ -1989,7 +2054,19 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
     min-height: 44px;
     padding: 0 0.35rem;
   }
+  /* The pill row actions need the same treatment — .row-action is not a
+     .link, so it would otherwise stay a ~20px tall tap target. */
+  button.row-action {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 0.6rem;
+  }
+  /* No hover on a touch device, so the resting dim state would never lift.
+     Show them at full strength. */
+  button.row-action { color: var(--fg-dim); border-color: var(--line); }
   .albums td.actions { gap: 0.35rem 0.9rem; }
+  .album-row-actions { flex-wrap: wrap; gap: 0.3rem; }
   .nav a {
     display: inline-flex;
     align-items: center;
