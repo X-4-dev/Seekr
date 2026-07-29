@@ -80,28 +80,28 @@ class PrepareAlbumsTest(unittest.TestCase):
 
     def test_release_types_offered_in_canonical_order(self):
         # Album precedes EP in the canonical order regardless of insertion.
-        *_, release_types, _ = web._prepare_albums(
+        # Indexed, not `*_`-sliced: the tuple grew when paging was added and
+        # tail-relative slicing silently started reading a different field.
+        out = web._prepare_albums(
             self.db, self.aid, sort="year", direction="asc", owned="all",
         )
-        self.assertEqual(release_types, ["Album", "EP"])
+        self.assertEqual(out[5], ["Album", "EP"])
 
     def test_unknown_release_type_falls_back_to_all(self):
         # A type the artist has no releases of is ignored, not an empty table.
-        albums, *_, rtype, _, _ = web._prepare_albums(
+        out = web._prepare_albums(
             self.db, self.aid, sort="year", direction="asc", owned="all",
             rtype="Soundtrack",
         )
-        self.assertEqual(rtype, "all")
-        self.assertEqual(len(albums), 3)
+        self.assertEqual(out[4], "all")
+        self.assertEqual(len(out[0]), 3)
 
     def test_invalid_params_normalised(self):
-        albums, sort, direction, owned, rtype, release_types, _ = web._prepare_albums(
+        out = web._prepare_albums(
             self.db, self.aid, sort="bogus", direction="sideways", owned="weird",
             rtype="weird",
         )
-        self.assertEqual(
-            (sort, direction, owned, rtype), ("year", "asc", "all", "all"),
-        )
+        self.assertEqual(tuple(out[1:5]), ("year", "asc", "all", "all"))
 
 
 class CsrfHelperTest(unittest.TestCase):
@@ -214,6 +214,99 @@ class CountingStreamTest(unittest.TestCase):
 
         out = list(web._counting_stream(iter([b"x"]), boom))
         self.assertEqual(out, [b"x"])  # response unaffected
+
+
+class PrepareAlbumsPagingTest(unittest.TestCase):
+    """_prepare_albums — the title filter and the offset/limit slice that let
+    a 2,125-release discography render a page at a time.
+
+    A fake db here rather than a real one: these cases are about the slicing
+    and filtering arithmetic over a known list, and building 10+ albums through
+    upsert_albums would obscure that.
+    """
+
+    class _FakeDb:
+        def __init__(self, albums):
+            self._albums = albums
+
+        def get_albums_for_artist(self, artist_id):
+            return list(self._albums)
+
+    def _db(self, titles):
+        return self._FakeDb([
+            {"id": i, "title": t, "year": 2000 + i, "owned": 0,
+             "release_type": "Album", "path": None}
+            for i, t in enumerate(titles)
+        ])
+
+    # Index into the 9-tuple by name rather than by `*_` slicing: the tuple is
+    # long enough that positional slicing silently reads the wrong field when
+    # its shape changes, which is exactly what happened when paging was added.
+    _F = {"albums": 0, "sort": 1, "dir": 2, "owned": 3, "rtype": 4,
+          "release_types": 5, "has_downloadable": 6, "total": 7,
+          "has_more": 8}
+
+    def _call(self, db, **kw):
+        params = dict(sort="year", direction="asc", owned="all")
+        params.update(kw)
+        out = web._prepare_albums(db, 1, **params)
+        return {name: out[i] for name, i in self._F.items()}
+
+    def test_returns_total_and_has_more(self):
+        r = self._call(self._db([f"Album {i}" for i in range(10)]), limit=4)
+        self.assertEqual(len(r["albums"]), 4)
+        self.assertEqual(r["total"], 10)
+        self.assertTrue(r["has_more"])
+
+    def test_offset_slices_further_in(self):
+        r = self._call(self._db([f"Album {i}" for i in range(10)]),
+                       offset=8, limit=4)
+        self.assertEqual([a["title"] for a in r["albums"]],
+                         ["Album 8", "Album 9"])
+
+    def test_last_page_reports_no_more(self):
+        r = self._call(self._db([f"Album {i}" for i in range(10)]),
+                       offset=8, limit=4)
+        self.assertFalse(r["has_more"])
+
+    def test_offset_past_the_end_is_empty_not_an_error(self):
+        r = self._call(self._db([f"Album {i}" for i in range(3)]),
+                       offset=99, limit=4)
+        self.assertEqual(r["albums"], [])
+        self.assertFalse(r["has_more"])
+        self.assertEqual(r["total"], 3)
+
+    def test_no_limit_returns_everything(self):
+        r = self._call(self._db([f"Album {i}" for i in range(10)]))
+        self.assertEqual(len(r["albums"]), 10)
+        self.assertEqual(r["total"], 10)
+        self.assertFalse(r["has_more"])
+
+    def test_title_filter_is_case_insensitive_substring(self):
+        r = self._call(self._db(["Kid A", "OK Computer", "Amnesiac"]), q="COMP")
+        self.assertEqual([a["title"] for a in r["albums"]], ["OK Computer"])
+
+    def test_title_filter_narrows_the_total(self):
+        r = self._call(self._db(["Kid A", "OK Computer", "Amnesiac"]), q="kid")
+        self.assertEqual(r["total"], 1)
+
+    def test_title_filter_composes_with_paging(self):
+        titles = [f"Live {i}" for i in range(5)] + [f"Studio {i}" for i in range(5)]
+        r = self._call(self._db(titles), q="live", limit=2)
+        self.assertEqual(len(r["albums"]), 2)
+        self.assertEqual(r["total"], 5)
+        self.assertTrue(r["has_more"])
+
+    def test_blank_title_filter_is_no_filter(self):
+        r = self._call(self._db(["Kid A", "OK Computer"]), q="   ")
+        self.assertEqual(r["total"], 2)
+
+    def test_release_types_survive_the_title_filter(self):
+        # The type dropdown's options must stay stable regardless of the active
+        # text filter, or filtering empties the menu you filter with.
+        r = self._call(self._db(["Kid A", "OK Computer"]), q="zzz")
+        self.assertEqual(r["release_types"], ["Album"])
+        self.assertEqual(r["total"], 0)
 
 
 if __name__ == "__main__":
