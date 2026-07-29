@@ -75,54 +75,73 @@
   </div>
 </section>
 
+{# One control row, not three. These are deliberate, infrequent operations on a
+   whole discography; flat they cost 514px of vertical space above the table
+   they act on — 57% of a 900px viewport before the first album row, and ~730px
+   on a phone. The bulk verbs move into a disclosure built on the topbar's
+   .nav-group component, so its open/close manners, outside-click dismissal and
+   Escape handling all come from the existing script in base.html.
+
+   Download ZIP stays outside the menu: it is a downloader's *only* control and
+   the most-reached-for action for everyone else, so it should not need two
+   clicks. Every hx-include below is unchanged — the controls moved, their
+   wiring did not, and a closed <details> still holds #popular-top-n in the DOM
+   for hx-include to read. #}
 <div class="controls">
-  {% if is_admin %}
-  <label class="inline-control">Monitor
-    <select name="monitor_mode"
-            hx-post="/ui/artists/{{ artist.id }}/monitor-mode"
-            hx-target="#albums-wrap" hx-swap="innerHTML"
-            hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">
-      {% for m in ['all', 'selected', 'none'] %}
-      <option value="{{ m }}" {{ 'selected' if artist.monitor_mode == m else '' }}>{{ m }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  {% endif %}
-  {% if can_want %}
-  <button class="ghost"
-          hx-post="/ui/artists/{{ artist.id }}/wanted"
-          hx-target="#albums-wrap" hx-swap="innerHTML"
-          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want all missing</button>
-  {# The importers' want_scope=popular, as a per-artist action: mark only
-     the albums carrying the top-N tracks. Same number-input pairing as the
-     importer forms; the outcome lands in #popular-want-status below. #}
-  <label class="inline-control"
-         title="How many top tracks decide 'popular' — their albums are marked wanted">Top tracks
-    <input type="number" id="popular-top-n" name="popular_top_n"
-           value="{{ popular_default }}" min="1" max="100">
-  </label>
-  <button class="ghost"
-          hx-post="/ui/artists/{{ artist.id }}/wanted-popular"
-          hx-target="#albums-wrap" hx-swap="innerHTML"
-          hx-include="#popular-top-n, #owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want popular</button>
-  {% endif %}
-  {% if can_unwant %}
-  <button class="ghost"
-          hx-post="/ui/artists/{{ artist.id }}/unwanted"
-          hx-confirm="Clear every wanted mark for {{ artist.name }}?"
-          hx-target="#albums-wrap" hx-swap="innerHTML"
-          hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Un-want all</button>
-  {% endif %}
-  {% if can_sync %}
-  <button class="ghost"
-          title="Re-fetch this artist's discography from the sources"
-          hx-post="/ui/artists/{{ artist.id }}/sync"
-          hx-target="#artist-sync-status" hx-swap="outerHTML">Sync now</button>
+  {% if is_admin or can_want or can_unwant or can_sync %}
+  <details class="nav-group actions-menu">
+    <summary>Artist actions</summary>
+    <div class="nav-group__menu nav-group__menu--wide">
+      {% if is_admin %}
+      <label class="inline-control">Monitor
+        <select name="monitor_mode"
+                hx-post="/ui/artists/{{ artist.id }}/monitor-mode"
+                hx-target="#albums-wrap" hx-swap="innerHTML"
+                hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">
+          {% for m in ['all', 'selected', 'none'] %}
+          <option value="{{ m }}" {{ 'selected' if artist.monitor_mode == m else '' }}>{{ m }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      {% if can_want %}
+      <button class="ghost"
+              hx-post="/ui/artists/{{ artist.id }}/wanted"
+              hx-target="#albums-wrap" hx-swap="innerHTML"
+              hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want all missing</button>
+      {# The importers' want_scope=popular, as a per-artist action: mark only
+         the albums carrying the top-N tracks. Same number-input pairing as the
+         importer forms; the outcome lands in #popular-want-status below. #}
+      <label class="inline-control"
+             title="How many top tracks decide 'popular' — their albums are marked wanted">Top tracks
+        <input type="number" id="popular-top-n" name="popular_top_n"
+               value="{{ popular_default }}" min="1" max="100">
+      </label>
+      <button class="ghost"
+              hx-post="/ui/artists/{{ artist.id }}/wanted-popular"
+              hx-target="#albums-wrap" hx-swap="innerHTML"
+              hx-include="#popular-top-n, #owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Want popular</button>
+      {% endif %}
+      {% if can_unwant %}
+      <button class="ghost"
+              hx-post="/ui/artists/{{ artist.id }}/unwanted"
+              hx-confirm="Clear every wanted mark for {{ artist.name }}?"
+              hx-target="#albums-wrap" hx-swap="innerHTML"
+              hx-include="#owned-filter, #rtype-filter, #sort-state, #dir-state, #tracks-state">Un-want all</button>
+      {% endif %}
+      {% if can_sync %}
+      <button class="ghost"
+              title="Re-fetch this artist's discography from the sources"
+              hx-post="/ui/artists/{{ artist.id }}/sync"
+              hx-target="#artist-sync-status" hx-swap="outerHTML">Sync now</button>
+      {% endif %}
+    </div>
+  </details>
   {% endif %}
   {# Opens a size-confirmation modal (#modal) first; the modal's Download link
      starts the streamed ZIP. Hidden entirely until SEEKR_MUSIC_ROOT is set and
      a scan has reported at least one owned album's location. Available to
-     downloaders too — it's their main action. #}
+     downloaders too — it's their main action, which is why it stays out here. #}
   {% if has_downloadable %}
   <button class="button-link ghost" type="button"
           title="Download every owned album with a known location as one ZIP"
@@ -130,6 +149,21 @@
           hx-target="#modal" hx-swap="innerHTML">Download ZIP</button>
   {% endif %}
 </div>
+
+<script>
+  // Close the actions menu once an action inside it fires. Its swap targets
+  // (#albums-wrap, #artist-sync-status) sit below the menu, so leaving it open
+  // would drape an absolutely-positioned panel over the result of the thing
+  // you just clicked. The number input is not an action — clicking into it
+  // must not close the menu you set it in.
+  (function () {
+    var menu = document.querySelector(".actions-menu");
+    if (!menu) return;
+    menu.addEventListener("click", function (e) {
+      if (e.target.closest("button")) menu.open = false;
+    });
+  })();
+</script>
 
 {% if can_want %}
 {# Want-popular outcome. Same stable-live-region shape as the sync panel:
