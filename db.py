@@ -600,6 +600,83 @@ class Database:
         with self._ro() as conn:
             return conn.execute(sql, params).fetchone()["n"]
 
+    @staticmethod
+    def _fts_query(query: str) -> str:
+        """Turn free user input into a safe FTS5 MATCH expression.
+
+        FTS5's query language treats `"`, `(`, `*`, `^`, `-`, `AND`, `OR` and
+        `NEAR` as syntax, so raw user text raises OperationalError on a stray
+        quote or on someone searching for the word "and". Every token is
+        therefore double-quoted — a quoted token is a literal phrase, and an
+        embedded `"` is escaped by doubling it — and the last token gets a
+        trailing `*` so the search behaves like a prefix match as you type.
+
+        A query that is only punctuation folds to nothing and returns "",
+        which the caller reads as "no searchable terms".
+        """
+        tokens = [t for t in (query or "").replace('"', '""').split() if t]
+        if not tokens:
+            return ""
+        quoted = [f'"{t}"' for t in tokens]
+        # A trailing '*' on a quoted phrase is FTS5's prefix operator; it is
+        # only valid outside the quotes.
+        quoted[-1] = quoted[-1] + "*"
+        return " ".join(quoted)
+
+    def search_catalogue(self, query: str, *, limit: int = 10) -> dict:
+        """Artists and albums matching `query`, for the topbar search.
+
+        Two different mechanisms on purpose. Artists reuse the same
+        accent-folded substring match the library filter uses
+        (:func:`_normalize_search` against ``normalized_name``) — 15k rows
+        scan fine, and the topbar must not be stricter than the filter it
+        supersedes. Albums go through the m021 FTS5 index, because a
+        substring scan of 1.27M rows is a full table scan.
+
+        Returns ``{"artists": [...], "albums": [...]}``; album rows carry
+        their artist so a title alone is never ambiguous.
+        """
+        term = (query or "").strip()
+        if not term:
+            return {"artists": [], "albums": []}
+        match = self._fts_query(term)
+        needle = _normalize_search(term)
+        if not match and not needle:
+            return {"artists": [], "albums": []}
+        with self._ro() as conn:
+            artists = []
+            if needle:
+                artists = conn.execute(
+                    """
+                    SELECT id, name FROM artists
+                     WHERE normalized_name LIKE ?
+                     ORDER BY length(name), name COLLATE NOCASE
+                     LIMIT ?
+                    """,
+                    (f"%{needle}%", limit),
+                ).fetchall()
+            albums = []
+            if match:
+                albums = conn.execute(
+                    """
+                    SELECT a.id        AS id,
+                           a.title     AS title,
+                           a.year      AS year,
+                           a.owned     AS owned,
+                           a.wanted    AS wanted,
+                           a.artist_id AS artist_id,
+                           ar.name     AS artist_name
+                      FROM album_search s
+                      JOIN albums  a  ON a.id  = s.rowid
+                      JOIN artists ar ON ar.id = a.artist_id
+                     WHERE album_search MATCH ?
+                     ORDER BY bm25(album_search), a.year
+                     LIMIT ?
+                    """,
+                    (match, limit),
+                ).fetchall()
+        return {"artists": list(artists), "albums": list(albums)}
+
     def get_artists(
         self,
         q: Optional[str] = None,

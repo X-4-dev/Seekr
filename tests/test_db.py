@@ -2024,5 +2024,75 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(remaining, {a})
 
 
+class SearchCatalogueTest(_DBFixture):
+    """db.search_catalogue — the topbar search. Artists come from the
+    normalized_name index (15k rows), albums from the m021 FTS5 index."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Radiohead",
+        )
+        self.db.upsert_albums(
+            self.artist_id,
+            [_album_record("Kid A", 2000), _album_record("OK Computer", 1997)],
+        )
+
+    def test_finds_album_by_title(self):
+        out = self.db.search_catalogue("kid")
+        self.assertEqual([a["title"] for a in out["albums"]], ["Kid A"])
+
+    def test_album_rows_carry_their_artist(self):
+        album = self.db.search_catalogue("kid")["albums"][0]
+        self.assertEqual(album["artist_name"], "Radiohead")
+        self.assertEqual(album["artist_id"], self.artist_id)
+
+    def test_finds_artist_by_name(self):
+        out = self.db.search_catalogue("radio")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Radiohead"])
+
+    def test_artist_match_is_substring_not_just_prefix(self):
+        # The library filter already matches mid-name ("head" -> Radiohead);
+        # the topbar must not be stricter than the filter it supersedes.
+        out = self.db.search_catalogue("diohea")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Radiohead"])
+
+    def test_word_order_independent(self):
+        out = self.db.search_catalogue("computer ok")
+        self.assertEqual([a["title"] for a in out["albums"]], ["OK Computer"])
+
+    def test_blank_query_returns_nothing(self):
+        self.assertEqual(
+            self.db.search_catalogue("   "), {"artists": [], "albums": []}
+        )
+
+    def test_no_match_returns_empty_lists(self):
+        self.assertEqual(
+            self.db.search_catalogue("zzzznothing"),
+            {"artists": [], "albums": []},
+        )
+
+    def test_limit_is_respected(self):
+        out = self.db.search_catalogue("radiohead", limit=1)
+        self.assertEqual(len(out["albums"]), 1)
+
+    def test_fts_punctuation_does_not_raise(self):
+        # A bare quote, paren or bare operator word is an FTS5 syntax error
+        # unless the term is quoted; a user typing one must get results, not
+        # a 500.
+        for term in ['kid"', "kid (", "AND", "*", "NEAR", "^", "-kid"]:
+            with self.subTest(term=term):
+                self.db.search_catalogue(term)  # must not raise
+
+    def test_accent_folded_artist_match(self):
+        # normalized_name folds accents, so the topbar must fold its needle
+        # the same way the library filter does.
+        self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Sigur Rós",
+        )
+        out = self.db.search_catalogue("sigur ros")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Sigur Rós"])
+
+
 if __name__ == "__main__":
     unittest.main()
