@@ -35,9 +35,12 @@
       {% endif %}
     </div>
     <div class="hero__meta">
-      <span>{{ albums|length }} release{{ '' if albums|length == 1 else 's' }}</span>
+      {# total_all / owned_all, NOT albums|length: the hero describes the whole
+         discography, and `albums` is one page of it (and is filtered). Counting
+         the page made this read "100 releases" for a 2,125-release artist. #}
+      <span>{{ "{:,}".format(total_all) }} release{{ '' if total_all == 1 else 's' }}</span>
       <span class="dot">•</span>
-      <span>{{ albums|selectattr('owned')|list|length }} owned</span>
+      <span>{{ "{:,}".format(owned_all) }} owned</span>
       {% if artist.synced_at %}
         <span class="dot">•</span>
         <span>synced {{ artist.synced_at[:10] }}</span>

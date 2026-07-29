@@ -5009,6 +5009,21 @@ class ArtistAlbumPagingTest(_RouteFixture):
         )
         self.assertEqual(r.status_code, 200)
 
+    def test_hero_counts_the_discography_not_the_page(self):
+        # The hero describes the artist. Counting `albums` (one page) made it
+        # claim "100 releases" for a 120-release artist.
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        total = web._ALBUM_PAGE + 20
+        self.assertIn(f"{total:,} releases", r.text)
+        self.assertNotIn(f"{web._ALBUM_PAGE} releases", r.text)
+
+    def test_hero_counts_survive_a_filter(self):
+        # A filtered view must not shrink the hero's description of the artist.
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}?q=Release+005", headers=_HEADERS,
+        )
+        self.assertIn(f"{web._ALBUM_PAGE + 20:,} releases", r.text)
+
     def test_downloader_role_still_pinned_to_owned(self):
         # The role gate must survive the paging rewrite: a downloader never
         # sees an unowned release, whatever ?owned= the URL asks for.

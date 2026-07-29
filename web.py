@@ -494,6 +494,13 @@ class AlbumPage:
     has_downloadable: bool
     total: int
     has_more: bool
+    # Counts for the artist's WHOLE discography, unaffected by any filter or by
+    # paging. The hero describes the artist, not the current view, so it must
+    # not use len(albums) — that silently became the page size once paging
+    # landed and the hero started claiming "100 releases" for a 2,125-release
+    # artist.
+    total_all: int
+    owned_all: int
 
 
 def _prepare_albums(
@@ -535,6 +542,8 @@ def _prepare_albums(
         rtype = "all"
     # Likewise computed over the full list, before the filters below prune it.
     has_downloadable = any(a["owned"] and a.get("path") for a in albums)
+    total_all = len(albums)
+    owned_all = sum(1 for a in albums if a["owned"])
 
     if owned == "owned":
         albums = [a for a in albums if a["owned"]]
@@ -560,6 +569,8 @@ def _prepare_albums(
         has_downloadable=has_downloadable,
         total=total,
         has_more=offset + len(page) < total,
+        total_all=total_all,
+        owned_all=owned_all,
     )
 
 
@@ -659,6 +670,8 @@ def _albums_ctx(page: AlbumPage, q: str, offset: int) -> dict:
         "total": page.total,
         "has_more": page.has_more,
         "next_offset": offset + len(page.albums),
+        "total_all": page.total_all,
+        "owned_all": page.owned_all,
     }
 
 
