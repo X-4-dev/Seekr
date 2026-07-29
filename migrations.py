@@ -817,6 +817,108 @@ def _m020_album_release_key(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m021_album_search_index(conn: sqlite3.Connection) -> None:
+    """Full-text index over album title + artist name, so the UI can search
+    the catalogue rather than only the 15k artist names.
+
+    Why FTS5 and not LIKE: the production catalogue is ~1.27M albums. A
+    leading-wildcard `LIKE '%term%'` cannot use an index and scans every row;
+    only a prefix match ('radioh%') would be fast, which is not the question
+    the search box exists to answer. FTS5 also matches word-order-independently,
+    so "dark side moon" finds "The Dark Side of the Moon".
+
+    Why a self-contained table and not `content='albums'`: an external-content
+    FTS5 table fetches column values from its content table, so every column it
+    declares must exist there. The searchable text spans two tables — the album
+    title and its artist's name — and `artist_name` is not a column of
+    `albums`, so external content cannot serve it: even `SELECT COUNT(*)`
+    fails with "no such column: T.artist_name". Pointing `content=` at a
+    joining view would work, but then every read re-runs that join, including
+    the ones FTS5 does internally. A plain table stores its own copy of two
+    short strings per album, which is a few tens of MB at 1.27M rows and buys
+    a search index that is self-sufficient.
+
+    Why triggers and not a Python refresh call: `albums` has ~20 write sites
+    in db.py. A derived table that depends on every writer remembering to
+    refresh it has already gone stale in this codebase once (see the
+    artist_genres materialization). A trigger fires in the database whatever
+    wrote the row, so a future writer cannot forget.
+
+    The UPDATE trigger is scoped `OF title, artist_id` so the ordinary
+    hot-path writes — wanted, owned, monitored, path, updated_at — cost
+    nothing. The artists trigger re-indexes an artist's albums when they are
+    renamed, which is rare and worth the scan.
+    """
+    conn.executescript(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS album_search USING fts5(
+            title,
+            artist_name,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS album_search_ai
+        AFTER INSERT ON albums BEGIN
+            INSERT INTO album_search(rowid, title, artist_name)
+            VALUES (new.id, new.title,
+                    (SELECT name FROM artists WHERE id = new.artist_id));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_ad
+        AFTER DELETE ON albums BEGIN
+            DELETE FROM album_search WHERE rowid = old.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_au
+        AFTER UPDATE OF title, artist_id ON albums BEGIN
+            DELETE FROM album_search WHERE rowid = old.id;
+            INSERT INTO album_search(rowid, title, artist_name)
+            VALUES (new.id, new.title,
+                    (SELECT name FROM artists WHERE id = new.artist_id));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_artist_rename
+        AFTER UPDATE OF name ON artists BEGIN
+            DELETE FROM album_search
+             WHERE rowid IN (SELECT id FROM albums WHERE artist_id = old.id);
+            INSERT INTO album_search(rowid, title, artist_name)
+            SELECT a.id, a.title, new.name
+              FROM albums a WHERE a.artist_id = new.id;
+        END;
+        """
+    )
+    # Backfill, batched by id so a 1.27M-row catalogue does not build one
+    # enormous statement. (FTS5's 'rebuild' command only works for an
+    # external-content table, which this deliberately is not — see above.)
+    #
+    # Positional indexing throughout: migrations.run() is handed whatever
+    # connection the caller has, and only db.Database sets row_factory=Row.
+    # A migration that assumed named access would break for any other caller.
+    row = conn.execute("SELECT COUNT(*) FROM album_search").fetchone()
+    if row is not None and row[0]:
+        return  # already populated (idempotent re-run)
+    last_id = 0
+    while True:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.title, ar.name
+              FROM albums a JOIN artists ar ON ar.id = a.artist_id
+             WHERE a.id > ?
+             ORDER BY a.id
+             LIMIT 5000
+            """,
+            (last_id,),
+        ).fetchall()
+        if not rows:
+            break
+        conn.executemany(
+            "INSERT INTO album_search(rowid, title, artist_name) "
+            "VALUES (?, ?, ?)",
+            [(r[0], r[1], r[2]) for r in rows],
+        )
+        last_id = rows[-1][0]
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -838,6 +940,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("018_artist_similar", _m018_artist_similar, False),
     ("019_album_source_id_indexes", _m019_album_source_id_indexes, False),
     ("020_album_release_key", _m020_album_release_key, False),
+    ("021_album_search_index", _m021_album_search_index, False),
 ]
 
 
