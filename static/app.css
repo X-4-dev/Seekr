@@ -364,6 +364,106 @@ code {
 .nav-group--end > .nav-group__menu { left: auto; right: 0; }
 .nav-group__menu a { display: block; white-space: nowrap; }
 
+/* ---------- Topbar catalogue search ---------- */
+
+/* Sits between the brand and the nav, and is the only control there that
+   flexes — the nav items are fixed-width labels, so the search absorbs
+   whatever is left.
+
+   That leftover is small and must not be exceeded. `.topbar__inner` is capped
+   at --maxw (1080px) so the bar lines up with the content column, and the
+   brand (~130px) plus the admin nav (~660px) plus the row's two 1.6rem gaps
+   already claim most of it — about 240px remains at 1440px and less below.
+   A wider basis makes the nav wrap to a second row, which would take the
+   sticky bar from ~95px to ~155px and cost that on every scroll of every
+   page: the same viewport tax the bar goes static below 870px to avoid.
+   So it grows only into the space that exists and shrinks rather than wraps. */
+.topsearch {
+  position: relative;
+  flex: 1 1 5rem;
+  min-width: 5rem;
+  max-width: 14rem;
+  margin: 0;
+}
+.topsearch__input {
+  width: 100%;
+  padding: 0.45rem 0.75rem;
+  font-size: 0.92rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--fg);
+}
+.topsearch__input::placeholder { color: var(--faint); }
+
+/* The results panel hangs off the field like the nav dropdowns do, and shares
+   their surface treatment so the topbar has one popover language. */
+.search-panel {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0.5rem;
+  background: linear-gradient(180deg, rgba(34, 30, 23, 0.98), rgba(26, 23, 18, 0.98));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+}
+.search-panel[hidden] { display: none; }
+.search-panel__hint {
+  margin: 0.35rem 0.4rem;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.search-panel__heading {
+  margin: 0.5rem 0.4rem 0.3rem;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.search-hits { list-style: none; margin: 0; padding: 0; }
+.search-hit {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  transition: background 0.12s, color 0.12s;
+}
+.search-hit:hover, .search-hit:focus-visible {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--fg);
+}
+.search-hit__name {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-hit__meta {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+/* Own row below the wrap point (same 1000px threshold the topbar goes static
+   at): the bar is already two rows there, so squeezing the field down to
+   ~96px buys nothing — give it the width instead. */
+@media (max-width: 999px) {
+  .topsearch { flex-basis: 100%; max-width: none; order: 3; }
+}
+
 /* ---------- Container ---------- */
 
 .container {
@@ -1804,13 +1904,17 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 /* ---------- Responsive ---------- */
 
 /* Sticky only while the bar is a single row. Bisected against the admin nav
-   (the widest), it goes one-row at >=871px; below that it wraps to 2 rows
-   (~137px) and to 3 (~174px) at phone width, which sticky would cost the
-   viewport permanently on every scroll. Below the wrap point let it scroll
-   away instead — one flick back to the top. Narrower roles (no Admin menu)
-   wrap lower still, so they just go static a little early: the safe way to
-   be wrong, since a static bar never steals space. */
-@media (max-width: 870px) {
+   (the widest), it wraps to 2 rows (~139px) and to 3 (~174px) at phone width,
+   which sticky would cost the viewport permanently on every scroll. Below the
+   wrap point let it scroll away instead — one flick back to the top. Narrower
+   roles (no Admin menu) wrap lower still, so they just go static a little
+   early: the safe way to be wrong, since a static bar never steals space.
+
+   The threshold was 871px before the topbar gained a search field; re-bisected
+   with it, one-row now holds down to ~1000px (at 980px the bar jumps 82px ->
+   139px). Moving the breakpoint rather than shrinking the field further keeps
+   the rule intact: a sticky bar is only ever one row. */
+@media (max-width: 999px) {
   .topbar { position: static; }
 }
 

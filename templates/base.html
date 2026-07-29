@@ -30,6 +30,30 @@
         <span class="brand__word">seekr</span>
       </a>
       {% if nav_active is defined %}
+      {# Catalogue search. Lives in the topbar because it is the only route to
+         an album — the library index filters artist names only, and at 1.27M
+         albums "which artist was that on" is not a question the operator can
+         answer by browsing. Debounced so a fast typist sends one request per
+         pause, not per keystroke. #}
+      <form class="topsearch" role="search" onsubmit="return false">
+        <input type="search" name="q" id="topsearch-input"
+               class="topsearch__input"
+               {# Short placeholder because the field is narrow by necessity
+                  (see .topsearch in app.css); the full description lives in
+                  the accessible name and the tooltip. #}
+               placeholder="Search…"
+               title="Search artists and albums (press /)"
+               autocomplete="off"
+               aria-label="Search artists and albums"
+               aria-controls="topsearch-results"
+               hx-get="/ui/partials/search"
+               hx-trigger="input changed delay:250ms, search"
+               hx-target="#topsearch-results">
+        {# aria-live so results arriving after a pause are announced, not
+           silently swapped in. #}
+        <div id="topsearch-results" class="search-panel" aria-live="polite"
+             hidden></div>
+      </form>
       <nav class="nav">
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
         {# Every "get more music in" source sits behind one disclosure. Flat,
@@ -334,6 +358,55 @@
       });
       document.addEventListener("keydown", function (e) {
         if (e.key === "Escape") closeAll(null);
+      });
+    })();
+
+    // Topbar search panel. The results host is hidden until it has content,
+    // so an empty box never hangs under the field. `/` focuses the field from
+    // anywhere (unless the user is already typing somewhere), Escape closes
+    // and returns focus, and a click outside dismisses — the same manners the
+    // nav dropdowns have.
+    (function () {
+      var input = document.getElementById("topsearch-input");
+      var panel = document.getElementById("topsearch-results");
+      if (!input || !panel) return;
+      // Escape and outside-click are explicit dismissals, and they have to
+      // survive the swap that follows. A native <input type="search"> clears
+      // itself on Escape, which fires `input`, which sends a q="" request,
+      // whose resting-prompt response is non-empty — so without this flag the
+      // panel reopened the instant it was dismissed. Typing or refocusing the
+      // field is the user asking for it again, and clears the flag.
+      var dismissed = false;
+      function open() {
+        if (!dismissed && panel.firstElementChild) panel.hidden = false;
+      }
+      function close() { panel.hidden = true; }
+      document.body.addEventListener("htmx:afterSwap", function (e) {
+        if (e.target !== panel) return;
+        if (panel.firstElementChild) open(); else close();
+      });
+      input.addEventListener("focus", function () { dismissed = false; open(); });
+      input.addEventListener("input", function () { dismissed = false; });
+      document.addEventListener("click", function (e) {
+        if (!panel.hidden && !e.target.closest(".topsearch")) {
+          dismissed = true;
+          close();
+        }
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && !panel.hidden) {
+          dismissed = true;
+          close();
+          input.blur();
+          return;
+        }
+        if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+        var el = document.activeElement;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" ||
+                   el.tagName === "SELECT" || el.isContentEditable)) return;
+        e.preventDefault();
+        input.focus();
+        input.select();
       });
     })();
 
