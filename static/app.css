@@ -376,7 +376,7 @@ code {
    already claim most of it — about 240px remains at 1440px and less below.
    A wider basis makes the nav wrap to a second row, which would take the
    sticky bar from ~95px to ~155px and cost that on every scroll of every
-   page: the same viewport tax the bar goes static below 870px to avoid.
+   page: the same viewport tax the bar goes static below 1000px to avoid.
    So it grows only into the space that exists and shrinks rather than wraps. */
 .topsearch {
   position: relative;
@@ -401,8 +401,16 @@ code {
 .search-panel {
   position: absolute;
   top: calc(100% + 0.4rem);
+  /* Anchored to the field's left edge but deliberately NOT its width. The
+     field is ~175px because that is all the topbar row has spare (see
+     .topsearch); a panel pinned to `right: 0` inherited that, which truncated
+     album titles to a single letter and clipped the Owned badge — the two
+     things a result row exists to show. It hangs to the right instead, over
+     the nav, which is exactly the space the nav dropdowns already borrow. */
   left: 0;
-  right: 0;
+  right: auto;
+  width: 28rem;
+  max-width: min(88vw, 32rem);
   z-index: 60;
   max-height: 70vh;
   overflow-y: auto;
@@ -462,6 +470,9 @@ code {
    ~96px buys nothing — give it the width instead. */
 @media (max-width: 999px) {
   .topsearch { flex-basis: 100%; max-width: none; order: 3; }
+  /* The field owns a full row here, so the panel matches it rather than
+     hanging off to one side. */
+  .search-panel { right: 0; width: auto; max-width: none; }
 }
 
 /* ---------- Container ---------- */
