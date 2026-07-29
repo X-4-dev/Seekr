@@ -190,5 +190,87 @@ class SchemaTest(unittest.TestCase):
         self.assertIn("idx_artists_mb_id", names)
 
 
+class M020ReleaseKeyTest(unittest.TestCase):
+    """m020's generated release_key — the column the masthead groups on."""
+
+    def setUp(self):
+        self.conn = _conn()
+        migrations.run(self.conn)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('discogs', '1', 'A', 't')"
+            )
+
+    def _insert(self, title, **ids):
+        cols = ["artist_id", "title", "normalized_title", "release_type",
+                "source", "source_priority", "added_at"]
+        vals = [1, title, title.lower(), "Album", "discogs", 0, "t"]
+        for k, v in ids.items():
+            cols.append(k)
+            vals.append(v)
+        with self.conn:
+            self.conn.execute(
+                f"INSERT INTO albums ({','.join(cols)}) "
+                f"VALUES ({','.join('?' * len(cols))})", vals
+            )
+        return self.conn.execute(
+            "SELECT release_key FROM albums WHERE title = ?", (title,)
+        ).fetchone()["release_key"]
+
+    def test_column_and_indexes_exist(self):
+        # table_xinfo, not table_info: the latter omits generated columns.
+        cols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_xinfo(albums)")}
+        self.assertIn("release_key", cols)
+        names = {r["name"] for r in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertLessEqual(
+            {"idx_albums_release_key", "idx_albums_owned_release_key"}, names,
+        )
+
+    def test_source_id_priority_mb_over_discogs_over_deezer(self):
+        self.assertEqual(
+            self._insert("all three", mb_release_group_id="rg",
+                         discogs_master_id=1, deezer_album_id=2), "mb:rg")
+        self.assertEqual(
+            self._insert("dg+dz", discogs_master_id=1, deezer_album_id=2),
+            "dg:1")
+        self.assertEqual(self._insert("dz only", deezer_album_id=2), "dz:2")
+
+    def test_falls_back_to_row_id_when_no_source_id(self):
+        key = self._insert("no ids")
+        self.assertTrue(key.startswith("row:"), key)
+
+    def test_id_spaces_do_not_collide(self):
+        # Discogs master 42 and Deezer album 42 are unrelated releases.
+        self.assertNotEqual(
+            self._insert("discogs 42", discogs_master_id=42),
+            self._insert("deezer 42", deezer_album_id=42),
+        )
+
+    def test_applies_to_pre_existing_db_with_rows(self):
+        # A DB populated before m020 must gain the column without losing data.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:19]):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('discogs', '1', 'A', 't')"
+            )
+            conn.execute(
+                "INSERT INTO albums (artist_id, title, normalized_title, "
+                "release_type, source, source_priority, added_at, "
+                "mb_release_group_id) "
+                "VALUES (1, 'Old', 'old', 'Album', 'discogs', 0, 't', 'rg-9')"
+            )
+        migrations.run(conn)  # applies m020 — must not raise
+        row = conn.execute(
+            "SELECT title, release_key FROM albums").fetchone()
+        self.assertEqual(row["title"], "Old")
+        self.assertEqual(row["release_key"], "mb:rg-9")
+
+
 if __name__ == "__main__":
     unittest.main()

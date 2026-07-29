@@ -1535,6 +1535,91 @@ class CollectionStatsTest(_DBFixture):
         self.assertEqual(self.db.collection_stats()["albums"], 0)
 
 
+class CollectionStatsDedupTest(_DBFixture):
+    """The masthead counts releases, not rows. A collaboration album is filed
+    once per credited artist, so counting rows double-counts it — the tallies
+    collapse rows that carry the same source release id."""
+
+    def setUp(self):
+        super().setUp()
+        self.a1, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Seven Lions",
+        )
+        self.a2, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Blastoyz",
+        )
+
+    def _own_all(self):
+        for aid in (self.a1, self.a2):
+            for album in self.db.get_albums_for_artist(aid):
+                self.db.set_owned(album["id"], True)
+
+    def test_same_release_group_under_two_artists_counts_once(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 1},
+        )
+
+    def test_collapses_on_discogs_and_deezer_ids_too(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Discogs Split", discogs_master_id=55),
+                _album_record("Deezer Split", deezer_album_id=77),
+            ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 2, "owned": 2},
+        )
+
+    def test_rows_without_any_source_id_stay_distinct(self):
+        # No release id to collapse on: two rows, two releases. Identical
+        # titles must NOT merge — same-titled albums by different artists
+        # are different releases.
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [_album_record("Untitled")])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 2, "owned": 2},
+        )
+
+    def test_partly_owned_collaboration_counts_as_owned_once(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        # Only one side's row is flagged owned (the scan binds the folder to
+        # one artist), but the release is owned.
+        first = self.db.get_albums_for_artist(self.a1)[0]["id"]
+        self.db.set_owned(first, True)
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 1},
+        )
+
+    def test_unowned_collaboration_is_not_counted_as_owned(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 0},
+        )
+
+    def test_distinct_releases_by_one_artist_still_count_separately(self):
+        self.db.upsert_albums(self.a1, [
+            _album_record("Album One", mb_release_group_id="rg-1"),
+            _album_record("Album Two", mb_release_group_id="rg-2"),
+            _album_record("Album Three"),
+        ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 3, "owned": 3},
+        )
+
+
 class SettingsTest(_DBFixture):
     """The m003 generic key/value settings store."""
 

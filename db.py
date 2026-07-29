@@ -779,22 +779,44 @@ class Database:
         return out
 
     def collection_stats(self) -> dict:
-        """Headline tallies for the library masthead: total albums and owned
-        albums (artist + genre counts are already to hand in the view).
+        """Headline tallies for the library masthead: total releases and owned
+        releases (artist + genre counts are already to hand in the view).
 
-        Cached: the COUNT/SUM scans walk the whole albums table, which is
-        wasted work on every library page load when nothing changed. The
-        writers that can move either number (upsert_albums, set_owned,
-        remove_artist) invalidate the cache. A copy is returned so a caller
-        can't mutate the cached dict."""
+        Counts *releases*, not rows. An album is stored once per credited
+        artist so it shows on each of their pages, so a collaboration occupies
+        one row per contributor and a plain COUNT(*) over-reports — on the
+        production library by ~7.8k of 76.6k owned. Rows are collapsed on the
+        m020 ``release_key`` (first source release id the row carries, else the
+        row's own id, so id-less rows stay distinct). A release counts as owned
+        when *any* of its rows is owned: the scan binds a folder to a single
+        artist, so only one contributor's row gets the flag.
+
+        The GROUP BYs ride the m020 indexes as ordered index-only scans — the
+        equivalent COUNT(DISTINCT) would build a temp b-tree over 1.4M rows and
+        take ~35s instead of ~0.5s.
+
+        Cached: still ~0.5s of scanning that is wasted on every library page
+        load when nothing changed. The writers that can move either number
+        (upsert_albums, set_owned, remove_artist) invalidate the cache, and
+        startup pre-warms it off the request path. A copy is returned so a
+        caller can't mutate the cached dict."""
         cached = self._stats_cache
         if cached is not None:
             return dict(cached)
         with self._ro() as conn:
             row = conn.execute(
                 """
-                SELECT (SELECT COUNT(*) FROM albums) AS albums,
-                       (SELECT COALESCE(SUM(owned), 0) FROM albums) AS owned
+                SELECT (
+                           SELECT COUNT(*) FROM (
+                               SELECT 1 FROM albums GROUP BY release_key
+                           )
+                       ) AS albums,
+                       (
+                           SELECT COUNT(*) FROM (
+                               SELECT 1 FROM albums WHERE owned = 1
+                               GROUP BY release_key
+                           )
+                       ) AS owned
                 """
             ).fetchone()
         result = {"albums": row["albums"], "owned": row["owned"]}

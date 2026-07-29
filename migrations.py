@@ -766,6 +766,57 @@ def _m019_album_source_id_indexes(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m020_album_release_key(conn: sqlite3.Connection) -> None:
+    """A per-row "which release is this" key, so tallies can count releases
+    rather than rows.
+
+    An album is filed once per credited artist (UNIQUE(artist_id,
+    normalized_title)), which is what makes an artist page work — a
+    collaboration has to appear under each contributor. The cost is that a
+    release with N credited artists occupies N rows, so counting rows
+    over-reports the library. On the production DB that is ~7.8k of 76.6k
+    owned rows: compilations and classical anthologies credit up to ten
+    artists apiece.
+
+    The key is the first source release id the row carries, in
+    MusicBrainz > Discogs > Deezer order, falling back to the row's own id so
+    a row with no ids at all stays distinct from every other row (two albums
+    that merely share a title are NOT the same release). The prefixes keep the
+    id spaces from colliding — Discogs master 42 and Deezer album 42 are
+    unrelated.
+
+    The column is VIRTUAL (ALTER TABLE cannot add a STORED one) and costs
+    nothing at write time; the indexes materialize it. Both are needed:
+    COUNT(DISTINCT <expression>) builds a temp b-tree over every row (~35s at
+    1.4M rows), while GROUP BY over these indexes is an ordered index-only
+    scan (~0.5s). The (owned, release_key) index makes the owned tally a range
+    scan of just the owned rows.
+
+    Deliberately NOT a merge: dedupe.py collapses duplicate *rows*, and these
+    are not duplicates — each is a real credit that must keep showing on its
+    artist's page. This only changes how they are counted.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN release_key TEXT
+            GENERATED ALWAYS AS (
+                COALESCE(
+                    'mb:' || mb_release_group_id,
+                    'dg:' || discogs_master_id,
+                    'dz:' || deezer_album_id,
+                    'row:' || id
+                )
+            ) VIRTUAL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_release_key
+            ON albums(release_key);
+
+        CREATE INDEX IF NOT EXISTS idx_albums_owned_release_key
+            ON albums(owned, release_key);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -786,6 +837,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("017_album_files", _m017_album_files, False),
     ("018_artist_similar", _m018_artist_similar, False),
     ("019_album_source_id_indexes", _m019_album_source_id_indexes, False),
+    ("020_album_release_key", _m020_album_release_key, False),
 ]
 
 
