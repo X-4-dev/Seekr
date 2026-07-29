@@ -45,16 +45,20 @@
         <span class="dot">•</span>
         <span>synced {{ artist.synced_at[:10] }}</span>
       {% endif %}
+      {% if artist.discogs_id or artist.mb_id or artist.deezer_id %}
+      {# Outbound links to the matched source records — the quickest way to spot
+         a wrong match after an import. They ride the meta line rather than
+         owning a row of their own: they are the same kind of thing (facts about
+         this artist), and a separate row cost ~25px of the chrome above the
+         table on every artist page. #}
+      <span class="dot">•</span>
+      <span class="hero__links">
+        {% if artist.discogs_id %}<a href="https://www.discogs.com/artist/{{ artist.discogs_id }}" target="_blank" rel="noopener">Discogs ↗</a>{% endif %}
+        {% if artist.mb_id %}<a href="https://musicbrainz.org/artist/{{ artist.mb_id }}" target="_blank" rel="noopener">MusicBrainz ↗</a>{% endif %}
+        {% if artist.deezer_id %}<a href="https://www.deezer.com/artist/{{ artist.deezer_id }}" target="_blank" rel="noopener">Deezer ↗</a>{% endif %}
+      </span>
+      {% endif %}
     </div>
-    {% if artist.discogs_id or artist.mb_id or artist.deezer_id %}
-    {# Outbound links to the matched source records — the quickest way to
-       spot a wrong match after an import. #}
-    <div class="hero__links">
-      {% if artist.discogs_id %}<a href="https://www.discogs.com/artist/{{ artist.discogs_id }}" target="_blank" rel="noopener">Discogs ↗</a>{% endif %}
-      {% if artist.mb_id %}<a href="https://musicbrainz.org/artist/{{ artist.mb_id }}" target="_blank" rel="noopener">MusicBrainz ↗</a>{% endif %}
-      {% if artist.deezer_id %}<a href="https://www.deezer.com/artist/{{ artist.deezer_id }}" target="_blank" rel="noopener">Deezer ↗</a>{% endif %}
-    </div>
-    {% endif %}
     {% if genres %}
     <div class="genre-tags">
       {% for g in genres %}<a class="genre-tag" href="/ui?genres={{ g.id }}"

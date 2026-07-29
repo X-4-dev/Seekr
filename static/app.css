@@ -1212,24 +1212,30 @@ a.genre-chip { text-decoration: none; }
 
 /* ---------- Artist detail ---------- */
 
+/* Dimensions here are deliberately tight: the hero is the largest single block
+   of chrome between the topbar and the album table, and on a 900px viewport
+   every pixel it takes is a pixel of discography you cannot see. It was 163px
+   without a bio and 242px with one. Nothing was removed to shrink it — the
+   source links moved onto the meta line (see artist_detail.html) and the
+   remaining values are simply smaller. */
 .hero {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 1.2rem;
+  gap: 1rem;
   align-items: center;
-  padding: 1.1rem;
-  margin-bottom: 1.3rem;
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.9rem;
   background: linear-gradient(180deg, var(--panel-2), var(--panel));
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
-/* With a bio in the body the column is much taller than the 116px artwork;
-   top-align so the art sits beside the name rather than floating mid-height.
-   Bio-less heroes keep the centred balance. */
+/* With a bio in the body the column is much taller than the artwork; top-align
+   so the art sits beside the name rather than floating mid-height. Bio-less
+   heroes keep the centred balance. */
 .hero:has(.hero__bio) { align-items: start; }
 .hero__art {
-  width: 116px; height: 116px;
+  width: 96px; height: 96px;
   border-radius: 12px;
   overflow: hidden;
   display: grid;
@@ -1243,7 +1249,7 @@ a.genre-chip { text-decoration: none; }
   border: 1px solid var(--line);
   flex-shrink: 0;
 }
-.hero__art .monogram { font-size: 3.4rem; }
+.hero__art .monogram { font-size: 2.9rem; }
 /* Artist image and monogram share the single grid cell; the image sits on
    top and removes itself on load failure, revealing the monogram. The
    monogram's opacity forms a stacking context that would otherwise paint
@@ -1273,20 +1279,20 @@ a.genre-chip { text-decoration: none; }
   font-size: 0.85rem;
 }
 .hero__meta .dot { color: var(--faint); }
-.hero .genre-tags { margin-top: 0.6rem; }
+.hero .genre-tags { margin-top: 0.45rem; }
+/* Now an inline group inside .hero__meta rather than its own row, so it takes
+   the meta line's size and adds no vertical space of its own. */
 .hero__links {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 0.9rem;
-  margin-top: 0.45rem;
-  font-size: 0.82rem;
+  gap: 0.75rem;
 }
 
 /* Artist biography — sits inside the hero body, clamped to a few lines with a
    no-JS click-to-expand toggle (Navidrome-style). A visually-hidden checkbox
    holds the open state; the bio text is its <label>, so clicking the text (or
    focusing the box and pressing space) expands/collapses it. */
-.hero__bio { margin-top: 0.75rem; max-width: 72ch; }
+.hero__bio { margin-top: 0.5rem; max-width: var(--measure); }
 /* Hidden from view but kept focusable so the toggle is keyboard-reachable. */
 .hero__bio .bio-toggle {
   position: absolute;
@@ -1300,7 +1306,10 @@ a.genre-chip { text-decoration: none; }
 .bio-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;          /* the collapsed teaser; ellipsis cues "more" */
+  /* Two lines, not three: the bio is reference material you read once, and it
+     is click-to-expand, so the collapsed teaser only has to say what kind of
+     artist this is. The third line cost ~21px above the table on every visit. */
+  -webkit-line-clamp: 2;          /* the collapsed teaser; ellipsis cues "more" */
   overflow: hidden;
   white-space: pre-line;          /* stored bio is plain text with \n paragraphs */
   line-height: 1.55;
@@ -2054,8 +2063,14 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 }
 
 @media (max-width: 620px) {
-  .hero { grid-template-columns: 1fr; text-align: left; }
-  .hero__art { width: 92px; height: 92px; }
+  /* Keep the artwork BESIDE the body rather than stacking it above. Stacked, it
+     claimed a whole 92px row of its own, which is most of why the phone hero ran
+     to 300px — and 300px of a 844px viewport is a third of the screen before the
+     first album. A 64px thumbnail beside the name still leaves ~300px for the
+     text and costs no vertical space at all. */
+  .hero { grid-template-columns: auto 1fr; text-align: left; gap: 0.8rem; }
+  .hero__art { width: 64px; height: 64px; }
+  .hero__art .monogram { font-size: 2rem; }
   .artist-index { grid-template-columns: 1fr; }
   .az { min-width: 1.55rem; padding: 0.34rem 0.26rem; }
   .albums td.actions { justify-content: flex-start; }

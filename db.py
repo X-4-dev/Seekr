@@ -687,6 +687,14 @@ class Database:
                     ).fetchall()
             albums = []
             if match:
+                # Ordered owned, then wanted, then bm25. The candidate cap below
+                # means a broad term's 8 shown rows come from an arbitrary slice
+                # of its matches; ranking the albums you already have (or have
+                # asked for) first makes that slice useful rather than arbitrary,
+                # and in a personal library it is the likelier target. It costs
+                # nothing: both columns are already joined, and the sort runs
+                # over the capped candidate set, not over every match.
+                #
                 # Bounded candidate set. `ORDER BY bm25(...)` has to score every
                 # match before LIMIT can apply, so on a common token like "the"
                 # — a prefix term matching a large share of 1.41M albums — it
@@ -714,7 +722,7 @@ class Database:
                       FROM candidates c
                       JOIN albums  a  ON a.id  = c.album_id
                       JOIN artists ar ON ar.id = a.artist_id
-                     ORDER BY c.score, a.year
+                     ORDER BY a.owned DESC, a.wanted DESC, c.score, a.year
                      LIMIT ?
                     """,
                     (match, _SEARCH_CANDIDATES, limit),

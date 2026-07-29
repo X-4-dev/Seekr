@@ -2122,6 +2122,32 @@ class SearchCatalogueTest(_DBFixture):
         out = self.db.search_catalogue("kid")
         self.assertEqual([a["title"] for a in out["albums"]], ["Kid A"])
 
+    def test_owned_albums_rank_before_unowned(self):
+        # With a bounded candidate set, a broad term's 8 shown rows are picked
+        # from the first N matches — "best of an arbitrary slice". Ranking
+        # owned/wanted first makes that slice useful instead of arbitrary:
+        # in a personal library, an album you have is the more likely target.
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Live At Wembley", 1990),
+            _album_record("Live At Reading", 1991),
+            _album_record("Live In Paris", 1992),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_owned(rows["Live In Paris"], True)
+        titles = [a["title"] for a in self.db.search_catalogue("live")["albums"]]
+        self.assertEqual(titles[0], "Live In Paris")
+
+    def test_wanted_albums_rank_before_plain_ones(self):
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Tour A", 1990), _album_record("Tour B", 1991),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_album_wanted(rows["Tour B"], True)
+        titles = [a["title"] for a in self.db.search_catalogue("tour")["albums"]]
+        self.assertEqual(titles[0], "Tour B")
+
     def test_accent_folded_artist_match(self):
         # normalized_name folds accents, so the topbar must fold its needle
         # the same way the library filter does.
