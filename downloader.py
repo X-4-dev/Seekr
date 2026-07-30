@@ -12,8 +12,8 @@ displayable state, not a 500.
 
 Config resolution (SOULARR_URL / SOULARR_API_KEY) stays in main.py/web.py
 so this module has no DB/settings dependency and is unit-testable with a
-fake HTTP client. Entry points: :func:`status`, :func:`command`,
-:func:`stats`, :func:`log_stream`.
+fake HTTP client. Entry points: :func:`status`, :func:`queue`,
+:func:`command`, :func:`stats`, :func:`log_stream`.
 """
 
 from __future__ import annotations
@@ -137,6 +137,53 @@ def status(base_url: Optional[str], *, http=requests, now=time.time) -> dict:
             "error": "Soularr returned a non-JSON status body",
         }
     return annotate_status(payload, now())
+
+
+def _queue_url(base_url: str) -> str:
+    return base_url.rstrip("/") + "/api/queue"
+
+
+def queue(base_url: Optional[str], *, http=requests) -> dict:
+    """Read Soularr's ``GET /api/queue`` — the live per-album download state.
+
+    Returns a dict the Queue page can always render: ``configured``,
+    ``reachable``, ``supported``, ``albums`` and ``error`` are always present.
+    ``supported`` is False against a Soularr that predates the endpoint (404) or
+    answers something that is not JSON: the page then shows seekr's own wanted
+    rows with live state marked unavailable, rather than an error.
+
+    Open like ``/api/status`` — Soularr serves it keylessly, so no key is
+    forwarded."""
+    empty = {"configured": False, "reachable": False, "supported": False,
+             "albums": [], "error": None}
+    if not base_url:
+        return {**empty,
+                "error": "downloader not configured: set SOULARR_URL"}
+    try:
+        resp = http.get(_queue_url(base_url), timeout=_TIMEOUT)
+    except requests.RequestException as exc:
+        return {**empty, "configured": True, "error": _describe(exc)}
+    if resp.status_code == 404:
+        return {**empty, "configured": True, "reachable": True,
+                "error": "this Soularr has no /api/queue — live state "
+                         "needs a newer downloader"}
+    if resp.status_code != 200:
+        return {**empty, "configured": True, "reachable": True,
+                "error": f"Soularr returned HTTP {resp.status_code}"}
+    payload = _parse_json(resp)
+    if payload is None:
+        return {**empty, "configured": True, "reachable": True,
+                "error": "Soularr returned a non-JSON queue body"}
+    return {
+        "configured": True,
+        "reachable": True,
+        "supported": True,
+        # `or []` covers both an absent key ({"exists": false}) and an explicit
+        # null — the page iterates this unconditionally.
+        "albums": payload.get("albums") or [],
+        "updated_at": payload.get("updated_at"),
+        "error": None,
+    }
 
 
 def command(

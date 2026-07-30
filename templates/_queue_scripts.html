@@ -1,14 +1,12 @@
-{% extends "base.html" %}
-{% block title %}Wanted — seekr{% endblock %}
-{% block content %}
-<h1>Wanted</h1>
-<div id="wanted-wrap">
-  {% include "_wanted_list.html" %}
-</div>
+{# Behaviour for the queue list: drag-to-reorder, the selection/collapse
+   handlers, and the guard that keeps the 15s live-state poll from swapping the
+   list out from under someone who is working in it. Extracted from the retired
+   wanted.html so the page template stays readable. Everything keys on
+   #queue-list, which BOTH the poll and the remove action replace. #}
 <script src="{{ static_url('sortable.min.js') }}"></script>
 <script>
-  // Drag-to-reorder the Wanted queue. The default order is by date added; once
-  // the user drags an artist group, the full visible order is posted to
+  // Drag-to-reorder the queue. The default order is by date added; once the
+  // user drags an artist group, the full visible order is posted to
   // /ui/wanted/reorder and persisted as each artist's manual priority.
   (function () {
     function csrfToken() {
@@ -33,9 +31,9 @@
         });
     }
 
-    // Idempotent: the remove action swaps #wanted-wrap, replacing the container,
-    // so re-init on every swap. The dataset flag stops a double-bind on the
-    // same element.
+    // Idempotent: the poll and the remove action both swap #queue-list,
+    // replacing the container, so re-init on every swap. The dataset flag stops
+    // a double-bind on the same element.
     function initSortable() {
       if (typeof Sortable === "undefined") return;
       var container = document.getElementById("wanted-groups");
@@ -52,7 +50,7 @@
 
     initSortable();
     document.body.addEventListener("htmx:afterSwap", function (e) {
-      if (e.target && e.target.id === "wanted-wrap") initSortable();
+      if (e.target && e.target.id === "queue-list") initSortable();
     });
   })();
 </script>
@@ -75,7 +73,7 @@
       if (section) reflect(section.querySelector(".select-all-group"), albumBoxes(section));
     }
     function syncGlobal() {
-      var wrap = document.getElementById("wanted-wrap");
+      var wrap = document.getElementById("queue-list");
       if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
     }
 
@@ -83,7 +81,7 @@
     // to remove, so it never sits there fully lit over an empty selection.
     function syncRemoveBtn() {
       var btn = document.getElementById("remove-selected-wanted");
-      var wrap = document.getElementById("wanted-wrap");
+      var wrap = document.getElementById("queue-list");
       if (!btn || !wrap) return;
       var any = false;
       albumBoxes(wrap).forEach(function (cb) { if (cb.checked) any = true; });
@@ -95,7 +93,7 @@
     function syncToggleAll() {
       var btn = document.getElementById("toggle-all-wanted");
       if (!btn) return;
-      var groups = document.querySelectorAll("#wanted-wrap .wanted-group");
+      var groups = document.querySelectorAll("#queue-list .wanted-group");
       var allCollapsed = groups.length > 0;
       groups.forEach(function (g) {
         if (!g.classList.contains("collapsed")) allCollapsed = false;
@@ -110,7 +108,7 @@
       var all = e.target.closest("#toggle-all-wanted");
       if (all) {
         var collapse = all.getAttribute("aria-expanded") !== "false";
-        document.querySelectorAll("#wanted-wrap .wanted-group").forEach(function (section) {
+        document.querySelectorAll("#queue-list .wanted-group").forEach(function (section) {
           section.classList.toggle("collapsed", collapse);
           var t = section.querySelector(".wanted-group__toggle");
           if (t) t.setAttribute("aria-expanded", collapse ? "false" : "true");
@@ -130,7 +128,7 @@
     document.addEventListener("change", function (e) {
       var t = e.target;
       if (t.id === "select-all-wanted") {
-        var wrap = document.getElementById("wanted-wrap");
+        var wrap = document.getElementById("queue-list");
         albumBoxes(wrap).forEach(function (cb) { cb.checked = t.checked; });
         wrap.querySelectorAll(".select-all-group").forEach(function (cb) {
           cb.checked = t.checked;
@@ -147,12 +145,34 @@
       syncRemoveBtn();
     });
 
-    // The remove action swaps #wanted-wrap for a freshly rendered (all
-    // unchecked) list, so re-sync after every swap as well as on first load.
+    // Both the remove action and the 15s poll swap #queue-list for a freshly
+    // rendered (all unchecked, all collapsed) list, so re-sync after every swap
+    // as well as on first load.
     syncRemoveBtn();
+    syncToggleAll();
     document.body.addEventListener("htmx:afterSwap", function (e) {
-      if (e.target && e.target.id === "wanted-wrap") syncRemoveBtn();
+      if (e.target && e.target.id === "queue-list") {
+        syncRemoveBtn();
+        syncToggleAll();
+      }
+    });
+
+    // The live-state poll must never destroy work in progress. A swap resets
+    // every checkbox, re-collapses every group and rebinds Sortable, so skip
+    // the poll (not the remove action, which is the user's own request) while
+    // there is a selection, an expanded group, or a drag underway. It resumes
+    // on its own once the list is idle again.
+    function listIsBusy() {
+      var wrap = document.getElementById("queue-list");
+      if (!wrap) return false;
+      if (wrap.querySelector('input[name="album_ids"]:checked')) return true;
+      if (wrap.querySelector(".wanted-group:not(.collapsed)")) return true;
+      if (document.querySelector(".sortable-chosen")) return true;
+      return false;
+    }
+    document.body.addEventListener("htmx:beforeRequest", function (e) {
+      var el = e.detail && e.detail.elt;
+      if (el && el.id === "queue-list" && listIsBusy()) e.preventDefault();
     });
   })();
 </script>
-{% endblock %}

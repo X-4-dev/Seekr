@@ -758,7 +758,7 @@ def monitor_downloads(grab_list, failed_grab):
             poll_count += 1
             if poll_count % 60 == 0:
                 soularr.trim_memory()
-            any_downloading, read_failed_ids, _state = soularr._poll_cycle(
+            any_downloading, read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
             # Same reason as the trim above: a daemon batch run can sit here for
@@ -773,6 +773,13 @@ def monitor_downloads(grab_list, failed_grab):
             # would go stale here and a staleness healthcheck would flag a live
             # daemon as hung.
             soularr.update_status(admitted=len(grab_list))
+            # Publish the per-album view alongside the aggregate count, so Seekr's
+            # Queue page can show which album is doing what rather than only how
+            # many are admitted. A no-op outside daemon mode. This cycle's
+            # classifications are reused rather than recomputed: classify_album_state
+            # mutates each album's stall counter and must run exactly once per album
+            # per cycle.
+            soularr.update_queue(grab_list, state_by_id)
             # Exit once no album is actively downloading, OR a shutdown was
             # requested. not_started/still-queued albums that survived are persisted
             # to grab_list.json and resumed on the next run.
@@ -1209,6 +1216,12 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 transferring=transferring, pending=len(backlog),
                 importing=importing_now,
             )
+            # Publish the per-album view alongside the aggregate counts, so Seekr's
+            # Queue page can show which album is doing what rather than only how
+            # many are admitted. This cycle's classifications are reused rather than
+            # recomputed: classify_album_state mutates each album's stall counter and
+            # must run exactly once per album per cycle.
+            soularr.update_queue(grab_list, state_by_id)
             # Completed albums clear their own transfers from slskd as they import
             # (threaded_import -> _remove_album_downloads), so a continuous stream no
             # longer needs a mid-loop bulk sweep — and never risks wiping the succeeded

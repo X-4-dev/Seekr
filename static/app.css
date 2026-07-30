@@ -2528,3 +2528,41 @@ tr.is-disabled:hover { opacity: 1; }
   justify-content: center;
   padding: 0.6rem 0;
 }
+
+/* ---------------------------------------------------------------------------
+   Queue page (Phase 3) — the live-state column on each wanted row. Appended
+   rather than woven into the badge/wanted blocks above so this lands as an
+   additive diff.
+   --------------------------------------------------------------------------- */
+
+/* The state badge is the row's primary signal, so give it a fixed minimum so
+   the column reads as a column rather than ragged text. */
+.queue-state {
+  min-width: 6.6rem;
+  justify-content: center;
+}
+/* A thin inline meter beside the badge. Purely supplementary — the percentage
+   is also given as text and in the badge's title, so this is never the only
+   carrier of the information. */
+.queue-progress {
+  display: inline-block;
+  width: 4.5rem;
+  height: 0.3rem;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  overflow: hidden;
+  vertical-align: middle;
+}
+.queue-progress__bar {
+  display: block;
+  height: 100%;
+  background: var(--gold);
+  transition: width 0.4s ease;
+}
+.queue-progress__pct {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+/* Per-artist rollup, so a collapsed group still says whether anything of
+   theirs is moving. */
+.queue-group__live { margin-left: 0.2rem; }

@@ -75,10 +75,11 @@
         </details>
         {% endif %}
         {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
-        {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
-        {# "Activity", not "Imports": this is the downloader's import *log*, and
-           sitting beside an Import menu the old label read as another source. #}
-        {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
+        {# One entry for the whole pipeline. Wanted and Activity described the
+           same queue from two ends and neither knew about the other; Queue is
+           the join, and the import *log* is a link from it rather than a
+           top-level slot of its own. #}
+        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active in ['queue', 'imports'] else '' }}">Queue</a>{% endif %}
         {% if is_admin %}
         {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists'] %}
         <details class="nav-group nav-group--end">

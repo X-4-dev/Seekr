@@ -16,7 +16,7 @@ import configparser
 
 from flask import Flask, Response, jsonify, request
 
-from soularr import stats, control, beets_import
+from soularr import stats, control, beets_import, status
 
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
@@ -408,10 +408,29 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         data["exists"] = True
         return jsonify(data)
 
+    @app.route("/api/queue")
+    def get_queue():
+        # The daemon writes queue.json next to status.json at var_dir. Absent
+        # (run-once mode, or no poll cycle yet) reports exists=False, matching
+        # /api/status, so a caller can tell "no daemon" from a real error. A
+        # half-written/corrupt read is treated the same as absent. Open like
+        # /api/status: Seekr polls it keylessly, and it carries no secrets —
+        # only the album ids Seekr handed us in the first place.
+        path = os.path.join(app.config["VAR_DIR"], status.QUEUE_FILENAME)
+        if not os.path.exists(path):
+            return jsonify({"exists": False})
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return jsonify({"exists": False})
+        data["exists"] = True
+        return jsonify(data)
+
     # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
     # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
     # control.json (read by the daemon loop + windowed monitor). Auth-gated;
-    # /api/status above stays open for Seekr to poll keyless.
+    # /api/status and /api/queue above stay open for Seekr to poll keyless.
     @app.route("/api/run", methods=["POST"])
     def run_now():
         # "run now": write the command AND send SIGUSR1 to collapse the daemon's

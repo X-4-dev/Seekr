@@ -323,6 +323,96 @@ class StatsTest(unittest.TestCase):
         self.assertNotIn("?", http.calls[0][1])
 
 
+class QueueTest(unittest.TestCase):
+    """downloader.queue() — like status(), it never raises: an unset URL, a
+    dead host, a junk body or an older Soularr without the endpoint are all
+    displayable states."""
+
+    def test_unset_url_is_not_configured(self):
+        http = _FakeHttp()
+        out = downloader.queue(None, http=http)
+        self.assertFalse(out["configured"])
+        self.assertFalse(out["reachable"])
+        self.assertFalse(out["supported"])
+        self.assertEqual(out["albums"], [])
+        self.assertIn("SOULARR_URL", out["error"])
+        self.assertEqual(http.calls, [])  # never called out
+
+    def test_unreachable_host_reports_a_reason(self):
+        http = _FakeHttp(raise_exc=requests.ConnectionError())
+        out = downloader.queue(_BASE, http=http)
+        self.assertTrue(out["configured"])
+        self.assertFalse(out["reachable"])
+        self.assertEqual(out["error"],
+                         "connection refused or host unreachable")
+
+    def test_timeout_reports_a_reason(self):
+        http = _FakeHttp(raise_exc=requests.Timeout("slow"))
+        out = downloader.queue(_BASE, http=http)
+        self.assertFalse(out["reachable"])
+        self.assertEqual(out["error"], "timed out")
+
+    def test_error_never_echoes_the_url(self):
+        # _describe deliberately drops the exception text, which can carry the
+        # downloader's tailnet address into the admin UI and the logs.
+        http = _FakeHttp(raise_exc=requests.ConnectionError(
+            "failed to reach http://secret.tailnet:8265"))
+        out = downloader.queue("http://secret.tailnet:8265", http=http)
+        self.assertNotIn("secret.tailnet", out["error"])
+
+    def test_404_means_unsupported_not_broken(self):
+        out = downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(404)))
+        self.assertTrue(out["configured"])
+        self.assertTrue(out["reachable"])
+        self.assertFalse(out["supported"])
+        self.assertEqual(out["albums"], [])
+        self.assertIn("newer downloader", out["error"])
+
+    def test_other_non_200_is_an_error(self):
+        out = downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(502)))
+        self.assertTrue(out["reachable"])
+        self.assertFalse(out["supported"])
+        self.assertIn("502", out["error"])
+
+    def test_exists_false_is_reachable_and_empty(self):
+        out = downloader.queue(
+            _BASE, http=_FakeHttp(_FakeResponse(200, {"exists": False})))
+        self.assertTrue(out["reachable"])
+        self.assertTrue(out["supported"])
+        self.assertEqual(out["albums"], [])
+        self.assertIsNone(out["error"])
+
+    def test_albums_come_back(self):
+        out = downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(200, {
+            "exists": True, "updated_at": "2026-07-30T00:00:00+00:00",
+            "albums": [{"album_id": 7, "state": "downloading"}],
+        })))
+        self.assertTrue(out["supported"])
+        self.assertEqual(out["albums"][0]["album_id"], 7)
+        self.assertEqual(out["updated_at"], "2026-07-30T00:00:00+00:00")
+
+    def test_null_albums_becomes_an_empty_list(self):
+        # The page iterates albums unconditionally, so a null must not reach it.
+        out = downloader.queue(_BASE, http=_FakeHttp(
+            _FakeResponse(200, {"exists": True, "albums": None})))
+        self.assertEqual(out["albums"], [])
+
+    def test_non_json_body_is_a_reachable_error(self):
+        out = downloader.queue(
+            _BASE, http=_FakeHttp(_FakeResponse(200, raises_json=True)))
+        self.assertTrue(out["reachable"])
+        self.assertFalse(out["supported"])
+        self.assertIn("non-JSON", out["error"])
+
+    def test_hits_the_queue_url_with_the_short_timeout(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False}))
+        downloader.queue("http://host:8265/", http=http)
+        method, url, _headers, timeout = http.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertEqual(url, "http://host:8265/api/queue")
+        self.assertEqual(timeout, downloader._TIMEOUT)
+
+
 class LogStreamTest(unittest.TestCase):
     def _drain(self, gen):
         """Collect all chunks from the generator into a single bytes value."""
