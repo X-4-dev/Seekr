@@ -2024,6 +2024,65 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(remaining, {a})
 
 
+class CountDeadAtSourceTest(_DBFixture):
+    """count_dead_at_source(): the cheap tally behind the library status strip.
+
+    It must agree with empty_artists()['dead'] on which artists qualify, while
+    costing an index probe per artist instead of a grouped scan of every album
+    — the strip runs on every library page view, empty_artists() does not.
+    """
+
+    def _artist(self, name, **ids):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=name, name=name, **ids,
+        )
+        return aid
+
+    def test_artist_with_albums_is_not_counted(self):
+        aid = self._artist("HasReleases", mb_id="mb-1")
+        self.db.update_artist_synced_at(aid)
+        self.db.upsert_albums(aid, [_album_record("A Record")])
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_synced_with_a_source_id_and_no_albums_is_counted(self):
+        aid = self._artist("Dead", mb_id="mb-2")
+        self.db.update_artist_synced_at(aid)
+        self.assertEqual(self.db.count_dead_at_source(), 1)
+
+    def test_never_synced_is_not_counted(self):
+        # Zero albums but no sync has completed: a re-sync can still pull a
+        # discography, so this is the resyncable bucket, not an alert.
+        self._artist("Fresh", mb_id="mb-3")
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_artist_without_any_source_id_is_not_counted(self):
+        # The phantom bucket. A re-sync cannot help it and it is not an alert,
+        # so the strip must not report it.
+        aid = self._artist("Phantom")
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET discogs_id = NULL, mb_id = NULL, "
+                "deezer_id = NULL WHERE id = ?", (aid,),
+            )
+        self.db.update_artist_synced_at(aid)
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_agrees_with_the_empty_artists_dead_bucket(self):
+        # The two queries derive the same condition by different means; if they
+        # ever disagree the strip is lying about a page the operator will open.
+        dead = self._artist("Dead", mb_id="mb-4")
+        self.db.update_artist_synced_at(dead)
+        fresh = self._artist("Fresh", mb_id="mb-5")
+        has = self._artist("Has", mb_id="mb-6")
+        self.db.update_artist_synced_at(has)
+        self.db.upsert_albums(has, [_album_record("Something")])
+
+        self.assertEqual(
+            self.db.count_dead_at_source(),
+            len(self.db.empty_artists()["dead"]),
+        )
+
+
 class SearchCatalogueTest(_DBFixture):
     """db.search_catalogue — the topbar search. Artists come from the
     normalized_name index (15k rows), albums from the m021 FTS5 index."""

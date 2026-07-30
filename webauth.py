@@ -278,6 +278,10 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/spotify"),                  # Spotify playlist page
     _compile("POST", r"/ui/spotify"),                 # Spotify: submit
     _compile("GET", r"/ui/partials/spotify-status"),  # Spotify: status poll
+    # Library attention strip. Deliberately a user-tier route, not a
+    # downloader one: it reports queue and maintenance faults and links to the
+    # pages that fix them, which a downloader never sees.
+    _compile("GET", r"/ui/partials/status-strip"),
     _compile("GET", r"/ui/queue"),                    # Queue page
     _compile("GET", r"/ui/partials/queue"),           # Queue: live-state poll
     _compile("GET", r"/ui/wanted"),                   # Retired -> 303 /ui/queue

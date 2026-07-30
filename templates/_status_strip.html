@@ -1,0 +1,12 @@
+{# Attention strip. Each alert is a link to the page that can fix it — an
+   alert you cannot act on from where it appears is just noise. The route
+   renders nothing at all when there is nothing wrong, so this template is
+   never reached with an empty `alerts`. #}
+<div class="status-strip" role="status">
+  {% for a in alerts %}
+  <a class="status-strip__item status-strip__item--{{ a.kind }}" href="{{ a.href }}">
+    <span class="status-strip__glyph" aria-hidden="true">{{ '▲' if a.kind == 'err' else '●' }}</span>
+    {{ a.text }}
+  </a>
+  {% endfor %}
+</div>
