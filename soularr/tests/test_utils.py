@@ -198,3 +198,70 @@ class TestSlskdClientProxy:
         proxy.configure(host="h2", api_key="k2", url_base="/")
         proxy.searches  # noqa: B018
         assert len(built) == 2
+
+
+# --------------------------------------------------------------------------- #
+# parse_slskd_version
+#
+# slskd_version_check answers a yes/no comparison, so "older than the target" and
+# "unparseable" both come back False. The caller has to tell them apart: one means
+# "your slskd is old", the other means "I guessed, and a wrong guess makes every
+# directory listing this run parse with the wrong shape".
+# --------------------------------------------------------------------------- #
+class TestParseSlskdVersion:
+    def test_parses_normal_versions(self, s):
+        assert s.parse_slskd_version("0.22.2") == (0, 22, 2)
+        assert s.parse_slskd_version("1.2.3") == (1, 2, 3)
+
+    def test_pads_short_versions(self, s):
+        assert s.parse_slskd_version("0.22") == (0, 22, 0)
+        assert s.parse_slskd_version("3") == (3, 0, 0)
+
+    def test_strips_trailing_junk(self, s):
+        assert s.parse_slskd_version("0.22.3-rc1") == (0, 22, 3)
+        assert s.parse_slskd_version("0.22.3+build5") == (0, 22, 3)
+
+    def test_ignores_components_past_the_third(self, s):
+        assert s.parse_slskd_version("1.2.3.4") == (1, 2, 3)
+
+    def test_unparseable_is_none_not_a_zero_version(self, s):
+        # The whole point: (0, 0, 0) would be indistinguishable from a real 0.0.0
+        # and would read as "an old slskd" rather than "I could not tell".
+        assert s.parse_slskd_version("not.a.version") is None
+        assert s.parse_slskd_version("") is None
+
+    def test_non_strings_are_none(self, s):
+        # slskd_api returns response.json() unvalidated, so a changed endpoint
+        # could hand back a dict or None instead of a version string.
+        assert s.parse_slskd_version(None) is None
+        assert s.parse_slskd_version({"version": "0.23"}) is None
+        assert s.parse_slskd_version(23) is None
+
+    def test_a_partly_numeric_version_still_parses(self, s):
+        assert s.parse_slskd_version("v0.22.2") == (0, 22, 2) or \
+               s.parse_slskd_version("0.x.2") == (0, 0, 2)
+
+    def test_version_check_contract_is_unchanged(self, s):
+        assert s.slskd_version_check("0.22.3") is True
+        assert s.slskd_version_check("0.22.2") is False
+        assert s.slskd_version_check("not.a.version") is False
+        assert s.slskd_version_check(None) is False
+
+
+class TestUnsupportedVersionLogging:
+    def test_an_old_but_readable_version_is_not_reported_as_an_error(
+            self, s, mock_slskd, caplog):
+        s.slskd_version_supported = None
+        mock_slskd.application.version.return_value = "0.22.1"
+        with caplog.at_level("INFO"):
+            assert s.is_slskd_version_supported() is False
+        assert "Could not parse" not in caplog.text
+        assert "0.22.1" in caplog.text
+
+    def test_an_unreadable_version_warns_about_the_consequence(
+            self, s, mock_slskd, caplog):
+        s.slskd_version_supported = None
+        mock_slskd.application.version.return_value = {"unexpected": "shape"}
+        with caplog.at_level("INFO"):
+            assert s.is_slskd_version_supported() is False
+        assert "Could not parse" in caplog.text
