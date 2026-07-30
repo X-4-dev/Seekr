@@ -49,15 +49,31 @@ logger = logging.getLogger("soularr")
 def _keeper_rank(path):
     """
     Sort key picking the best file to keep from a redundant group: prefer a name with
-    no collision suffix (i.e. one that normalises to itself), then the oldest copy --
-    the original download, before the retries that collided with it.
+    no collision suffix (i.e. one that normalises to itself), then a file whose age
+    we could actually read, then the oldest copy -- the original download, before the
+    retries that collided with it. The group's first entry is kept; every other entry
+    is quarantined.
+
+    An unreadable mtime used to be recorded as float("inf"), which sorted the file
+    LAST and so made it the one quarantined -- moving the file we know least about,
+    on the strength of a stat we could not perform. It ranks first now: keep what
+    cannot be assessed, move what can. (Quarantine is recoverable, so this was never
+    destructive, only backwards.)
+
+    `known` is a separate component rather than a sentinel mtime deliberately.
+    Writing float("-inf") would rank it the same way, but by claiming the file is
+    the oldest -- encoding "unknown" as a plausible value, which is the shape of
+    every real defect found in this codebase. Unknown-ness outranking age is the
+    actual rule, so the tuple says so.
     """
     name = os.path.basename(path)
     try:
-        mtime = os.path.getmtime(path)
+        mtime, known = os.path.getmtime(path), True
     except OSError:
-        mtime = float("inf")
-    return (_normalise(name) != name, mtime, name)
+        mtime, known = 0.0, False
+    # Ascending sort: False (0) before True (1), so unassessable files rank first
+    # within their suffix class; among assessable ones, mtime still decides.
+    return (_normalise(name) != name, known, mtime, name)
 
 
 def find_redundant(folder):
