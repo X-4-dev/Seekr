@@ -76,11 +76,28 @@ def is_slskd_version_supported():
     whether to index into the result.
     """
     if soularr.slskd_version_supported is None:
+        # Deliberately not wrapped: a failure here must NOT be memoized. Answering
+        # False because the endpoint was unreachable would make every directory
+        # response for the rest of the process parse with the wrong shape, and
+        # matching would silently find nothing for the whole run. The caller
+        # (_fetch_directory) retries this inside its folder_fetch_retries loop.
         version = soularr.slskd.application.version()
         soularr.slskd_version_supported = soularr.slskd_version_check(version)
         if not soularr.slskd_version_supported:
-            logger.info(
-                f"Error checking slskd version number: {version}. Version check > 0.22.2: "
-                f"{soularr.slskd_version_supported}. This would most likely be fixed by updating your slskd."
-            )
+            # "not supported" covers two very different states: a healthy but old
+            # slskd, and a version string we could not parse at all. Only the
+            # latter is an error, so don't report a working install as broken.
+            if soularr.slskd_version_check(version, target="0.0.0"):
+                logger.info(
+                    f"Connected slskd reports version {version}, which is <= 0.22.2. "
+                    f"Using the pre-0.22.2 directory response shape. Updating your "
+                    f"slskd is recommended."
+                )
+            else:
+                logger.warning(
+                    f"Could not parse the slskd version number: {version!r}. Assuming "
+                    f"the pre-0.22.2 directory response shape; if this slskd is in "
+                    f"fact newer, directory listings will not match. This would most "
+                    f"likely be fixed by updating your slskd."
+                )
     return soularr.slskd_version_supported
