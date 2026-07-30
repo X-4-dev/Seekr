@@ -3612,14 +3612,20 @@ def _queue_context(request: Request, db) -> dict:
     base_url, _key = _downloader_config(request)
     live = downloader.queue(base_url)
     states = _queue_state_index(live)
+    wanted = _wanted_context(db)
     return {
-        **_wanted_context(db),
+        **wanted,
         "live": live,
         "states": states,
-        # How many wanted rows the downloader is actually holding right now —
-        # the one number the aggregate /api/status could already give us, but
-        # scoped to rows on this page.
-        "in_flight": sum(1 for album_id in states if album_id is not None),
+        # Scoped to rows this page actually renders, which is not the same as
+        # the size of the downloader's grab list: Soularr can still be holding
+        # an album that has since been downloaded, un-wanted or removed, and
+        # counting those put "2 with the downloader now" above a single visible
+        # row. Intersecting costs nothing — both sides are already in memory.
+        "in_flight": sum(
+            1 for _name, albums in wanted["groups"]
+            for al in albums if al["id"] in states
+        ),
     }
 
 
@@ -3703,16 +3709,26 @@ def partial_queue_states(request: Request):
     base_url, _key = _downloader_config(request)
     live = downloader.queue(base_url)
     states = _queue_state_index(live)
-    return JSONResponse({
-        # Keys are strings: JSON object keys always are, and the page looks
-        # them up by the value of each row's checkbox, which is a string too.
-        "states": {str(k): v for k, v in states.items()},
-        "in_flight": len(states),
-        # False means the page rendered no badge column (unreachable or older
-        # downloader), so there is nothing to patch and the poll should not
-        # invent "Waiting" rows.
-        "supported": bool(live.get("supported")),
-    })
+    return JSONResponse(
+        {
+            # Keys are strings: JSON object keys always are, and the page looks
+            # them up by each row's data-album-id, which is a string too.
+            # Deliberately no in-flight count here — that figure is scoped to
+            # the rows the page rendered, and only the page knows those. The
+            # client counts how many of its own rows matched. Answering it from
+            # here would mean re-running the wanted query, which is the whole
+            # cost this endpoint exists to avoid.
+            "states": {str(k): v for k, v in states.items()},
+            # False means the page rendered no badge column (unreachable or
+            # older downloader), so there is nothing to patch and the poll must
+            # not invent "Waiting" rows.
+            "supported": bool(live.get("supported")),
+        },
+        # The poll must never be served from cache: nothing here sets validators
+        # and browsers will heuristically cache a bare 200, which would freeze
+        # the badges at whatever the first tick returned.
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/ui/wanted/remove", include_in_schema=False)

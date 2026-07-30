@@ -5509,6 +5509,20 @@ class QueuePageTest(_RouteFixture):
         self.assertIn("Downloading", r.text)
         self.assertNotIn("<html", r.text)   # a fragment, not a page
 
+    def test_in_flight_counts_only_rows_the_page_shows(self):
+        # The downloader's grab list is not the wanted list: it can still be
+        # holding an album that has been downloaded, un-wanted or removed since.
+        # Counting those made the summary contradict the rows underneath it —
+        # "2 with the downloader now" above a single visible row.
+        live = self._live()
+        live["albums"].append({"album_id": self.album_id + 9999,
+                               "state": "downloading", "artist": "Ghost",
+                               "title": "Not wanted", "files": 1,
+                               "bytes_done": 1, "bytes_total": 2})
+        r = self._get(live)
+        self.assertIn("<strong>1</strong> with the downloader now", r.text)
+        self.assertNotIn("<strong>2</strong> with the downloader", r.text)
+
     def test_page_polls_on_two_cadences(self):
         # The frequent tick must be the cheap states endpoint, and the full
         # list — which re-runs the unpaged wanted query and rebuilds every row
@@ -5597,8 +5611,18 @@ class QueueStatePollTest(_RouteFixture):
         self.assertEqual(entry["label"], "Downloading")
         self.assertEqual(entry["percent"], 50)
 
-    def test_reports_how_many_are_with_the_downloader(self):
-        self.assertEqual(self._poll(self._live()).json()["in_flight"], 1)
+    def test_does_not_claim_a_page_scoped_count(self):
+        # The in-flight figure is "rows on THIS page the downloader holds", and
+        # only the page knows its own rows. Answering it here would mean
+        # re-running the wanted query — the cost this endpoint exists to avoid.
+        self.assertNotIn("in_flight", self._poll(self._live()).json())
+
+    def test_is_not_cacheable(self):
+        # Nothing sets validators on this response, and a browser will
+        # heuristically cache a bare 200 — which would freeze every badge at
+        # whatever the first tick returned.
+        r = self._poll(self._live())
+        self.assertEqual(r.headers["cache-control"], "no-store")
 
     def test_states_are_bounded_by_the_downloader_not_the_wanted_list(self):
         # An album the downloader is not holding contributes nothing to the
@@ -5606,7 +5630,6 @@ class QueueStatePollTest(_RouteFixture):
         body = self._poll({"configured": True, "reachable": True,
                            "supported": True, "albums": [], "error": None})
         self.assertEqual(body.json()["states"], {})
-        self.assertEqual(body.json()["in_flight"], 0)
 
     def test_supported_flag_lets_the_page_leave_badges_alone(self):
         # Against an older or unreachable downloader the page renders no badge
