@@ -872,18 +872,11 @@ def _status_strip_alerts(request: Request) -> list[dict]:
     old to serve /api/queue, are deployment facts rather than alerts: reporting
     them on every library view would be exactly the chrome this strip avoids.
 
-    There is deliberately no "dead at source" alert here, though the plan for
-    this strip called for one. `db.count_dead_at_source()` exists and is the
-    cheap form of that question, but measured against the real 1.41M-album /
-    18,165-artist catalogue it costs ~75 ms, over the 50 ms budget set for a
-    fragment that loads on every library view. The cost is not the album-side
-    probes — those use a covering index — but the scan of `artists` itself,
-    which carries ~31 MiB of bio text; counting the same rows through a narrow
-    index takes 0.2 ms. So the fix is an index covering
-    (synced_at, discogs_id, mb_id, deezer_id), which is a migration and out of
-    scope here. Until then the alert is dropped rather than paid for: add it
-    back below once that index exists.
+    The dead-at-source count is affordable here only because of m022's partial
+    index — before it, the same query was a 65-88 ms scan of `artists` and this
+    alert was left out for that reason. See `db.count_dead_at_source()`.
     """
+    db = request.app.state.db
     base_url, _key = _downloader_config(request)
     live = downloader.queue(base_url)
     alerts: list[dict] = []
@@ -900,6 +893,13 @@ def _status_strip_alerts(request: Request) -> list[dict]:
             "kind": "warn",
             "text": f"{len(stalled)} album(s) stalled in the queue",
             "href": "/ui/queue",
+        })
+    dead = db.count_dead_at_source()
+    if dead:
+        alerts.append({
+            "kind": "warn",
+            "text": f"{dead} artist(s) synced but returned no releases",
+            "href": "/ui/empty-artists",
         })
     return alerts
 

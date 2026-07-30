@@ -919,6 +919,47 @@ def _m021_album_search_index(conn: sqlite3.Connection) -> None:
         last_id = rows[-1][0]
 
 
+def _m022_artists_dead_probe_index(conn: sqlite3.Connection) -> None:
+    """Make the library status strip's "dead at source" count affordable.
+
+    ``db.count_dead_at_source()`` runs on every library page view. Without this
+    index it is a full ``SCAN`` of ``artists``, and that table carries ~31 MiB
+    of ``profile`` bio text, so the scan pages all of it in: measured 65-88 ms
+    at 18,165 artists / 1.41M albums, against a 50 ms budget. The album half was
+    never the problem — it already resolves through the covering index
+    ``idx_albums_artist_owned_monitored``.
+
+    Partial, on exactly the predicate that query uses, for two reasons: the
+    index holds only the rows the count can possibly care about, and SQLite can
+    then satisfy the whole artist side from the index. Measured on a snapshot of
+    the real catalogue:
+
+        full table scan (before)                  65.5 ms
+        covering index on the four columns        50.3 ms   (on the line)
+        this partial index                        26.8 ms
+
+    A plain covering index over (synced_at, discogs_id, mb_id, deezer_id) also
+    works and lands right on the 50 ms line, which is no margin at all. This
+    shape is 2.4x better and smaller.
+
+    **The predicate must keep matching the query.** SQLite only uses a partial
+    index when the statement's WHERE implies the index's WHERE. If
+    ``count_dead_at_source``'s conditions are reworded, SQLite silently falls
+    back to the full scan and the strip gets slow again rather than wrong —
+    which is why ``tests/test_db.py`` asserts the query plan names this index.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_artists_dead_probe
+            ON artists(id)
+            WHERE synced_at IS NOT NULL
+              AND (discogs_id IS NOT NULL
+                   OR mb_id IS NOT NULL
+                   OR deezer_id IS NOT NULL);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -941,6 +982,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("019_album_source_id_indexes", _m019_album_source_id_indexes, False),
     ("020_album_release_key", _m020_album_release_key, False),
     ("021_album_search_index", _m021_album_search_index, False),
+    ("022_artists_dead_probe_index", _m022_artists_dead_probe_index, False),
 ]
 
 
