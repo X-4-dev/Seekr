@@ -276,9 +276,13 @@ class TestRejectedUsers:
         assert all(ts for ts in loaded.values())
 
     def test_roundtrip_preserves_ban_timestamps(self, s, tmp_path):
+        # Compute the timestamp ONCE. Calling _ts() on both sides re-reads the
+        # clock, so the two differ whenever the test straddles a second boundary —
+        # a flake that fires roughly once every few hundred runs.
         path = str(tmp_path / "ru.txt")
-        s.save_rejected_users(path, {"alice": _ts(hours_ago=3)})
-        assert s.load_rejected_users(path)["alice"] == _ts(hours_ago=3)
+        banned_at = _ts(hours_ago=3)
+        s.save_rejected_users(path, {"alice": banned_at})
+        assert s.load_rejected_users(path)["alice"] == banned_at
 
     def test_load_skips_blank_lines(self, s, tmp_path):
         path = tmp_path / "ru.txt"
