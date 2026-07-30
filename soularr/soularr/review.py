@@ -405,7 +405,7 @@ def _run_beet_import(folder, beets_config_dir):
     env = {**os.environ, "BEETSDIR": beets_config_dir}
     fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
         return soularr.subprocess.run(
             ["beet", "-c", overlay, "import", folder], env=env
@@ -432,7 +432,7 @@ def _print_activity_advisory(status_file_path):
     if not status_file_path:
         return
     try:
-        with open(status_file_path) as f:
+        with open(status_file_path, encoding="utf-8") as f:
             status = json.load(f)
     except (OSError, ValueError):
         return
@@ -457,7 +457,7 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         print("[Import] needs_review_dir is not configured; nothing to review.")
         return 1
     try:
-        with open(log_path) as f:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except FileNotFoundError:
         print(f"No review log at {log_path}; nothing has been parked for review.")
