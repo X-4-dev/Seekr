@@ -236,6 +236,15 @@ def _run_continuous():
         # Close the run if setup (recover/collect) failed after it was opened;
         # no-op when it never started or the inner handler already finished it.
         soularr.stats_finish_run(exit_status="fatal")
+        # Same reason as the inner handler and the discrete loop's: a setup failure
+        # can be permanent (an unreadable grab_list.json fails every start
+        # identically, and the daemon then restart-loops), and status.json is what
+        # the Seekr UI reads. Without this it kept last_cycle_outcome null, which
+        # reads as a daemon quietly finishing rather than one that cannot start.
+        # Only the outcome is set, not state: run_daemon stamps state="draining" on
+        # the way out regardless, so anything written here would be overwritten a
+        # moment later and is decorative.
+        soularr.update_status(last_cycle_outcome="fatal")
         logger.exception("Unexpected error setting up continuous stream.")
 
 

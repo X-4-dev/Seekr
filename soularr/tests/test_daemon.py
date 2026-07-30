@@ -731,3 +731,57 @@ class TestMainDaemonDispatch:
         s.main()
         assert acquired == []  # lock skipped under Docker for the run-once path
         assert ran == []       # daemon not invoked
+
+
+class TestSetupFailureIsReportedInStatus:
+    """A setup failure (reset / reconcile / recover / collect) can be permanent —
+    an unreadable grab_list.json fails every start identically — so it must not
+    leave status.json showing the last good state. Verified live: the container
+    restart-looped while status.json still read state="draining",
+    last_cycle_outcome=null."""
+
+    def test_continuous_setup_failure_records_fatal(self, s, monkeypatch):
+        calls = []
+        monkeypatch.setattr(s, "apply_control", lambda: None)
+        monkeypatch.setattr(s, "update_status", lambda **k: calls.append(k))
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+
+        def boom(_path):
+            raise RuntimeError("Could not read the in-flight grab list")
+
+        monkeypatch.setattr(s, "load_grab_list", boom)
+        s._run_continuous()
+        # The handler's own call is the last one; the "running" seed at the top of
+        # _run_continuous is a separate, legitimate earlier call.
+        assert calls[-1] == {"last_cycle_outcome": "fatal"}
+        # The handler deliberately sets no state: run_daemon stamps
+        # state="draining" on the way out regardless, so a state written here
+        # would never reach the status.json an operator reads. Confirmed against
+        # the live container, where it did not.
+
+    def test_discrete_setup_failure_records_fatal(self, s, monkeypatch):
+        # _daemon_deps lives on another class; inline the same no-ops.
+        monkeypatch.setattr(s, "_install_signal_handlers", lambda: None)
+        monkeypatch.setattr(s, "wait_for_slskd_healthy", lambda t: True)
+        monkeypatch.setattr(s, "reset_failure_list", lambda: None)
+        monkeypatch.setattr(s, "save_folder_cache", lambda *a, **k: None)
+        monkeypatch.setattr(s, "trim_memory", lambda: None)
+        monkeypatch.setattr(s, "_resolve_version", lambda: "test")
+        monkeypatch.setattr(s, "maybe_reload_config", lambda: False)
+        s.shutdown_event.clear()
+        outcomes = []
+        monkeypatch.setattr(
+            s, "update_status",
+            lambda **k: outcomes.append(k["last_cycle_outcome"])
+            if "last_cycle_outcome" in k else None,
+        )
+        monkeypatch.setattr(s, "stats_finish_run", lambda exit_status="ok": None)
+        monkeypatch.setattr(s, "_interruptible_sleep", lambda sec, ev: s.shutdown_event.set())
+
+        def boom(_path):
+            raise RuntimeError("Could not read the in-flight grab list")
+
+        monkeypatch.setattr(s, "load_grab_list", boom)
+        s.run_daemon()
+        assert "fatal" in outcomes
