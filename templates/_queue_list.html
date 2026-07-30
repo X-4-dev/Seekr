@@ -101,7 +101,12 @@
             <span class="queue-progress" aria-hidden="true">
               <span class="queue-progress__bar" style="width: {{ st.percent }}%"></span>
             </span>
-            <span class="muted queue-progress__pct">{{ st.percent }}%</span>
+            {# aria-hidden: this sits inside the list's aria-live region and is
+               repainted every 15s, so leaving it exposed made a screen reader
+               read a changing percentage aloud on every tick. The badge beside
+               it carries the state that actually matters, and announces only
+               when it genuinely changes. #}
+            <span class="muted queue-progress__pct" aria-hidden="true">{{ st.percent }}%</span>
             {% endif %}
             {% endif %}
             <span class="badge">{{ al.release_type }}</span>
