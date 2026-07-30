@@ -298,7 +298,10 @@ class TestReadApi:
         ov = s.stats_overview(s.stats_db_path)
         assert ov["exists"] is True
         assert ov["window"] == "7d"  # default window echoed back
-        assert "runs" not in ov  # the per-run table was retired
+        # The per-run table was retired with the run-centric UI and later wired
+        # back in on request; stats_recent_runs had survived as dead code
+        # throughout. See TestOverviewIncludesRuns for its behaviour.
+        assert "runs" in ov
         assert ov["totals"]["imported"] == 1
         assert ov["totals"]["failed"] == 1
         assert ov["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
@@ -339,8 +342,8 @@ class TestReadApi:
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
         assert ov == {"exists": False, "window": "7d", "totals": {},
-                      "quality": [], "peers": [], "imports": [], "review": [],
-                      "failures": []}
+                      "quality": [], "peers": [], "runs": [], "imports": [],
+                      "review": [], "failures": []}
 
     def test_overview_normalises_invalid_window_to_default(self, s, tmp_path):
         # A bogus ?window= must not error or leak through — it falls back to the
@@ -752,3 +755,55 @@ class TestStatsFailureVisibility:
         s.stats_prune()
         s.stats_finish_run()
         s.stats_close()
+
+
+class TestOverviewIncludesRuns:
+    """Per-cycle history is the one thing the stats page could not show:
+    stats_recent_runs existed, fully commented, with live-value fallbacks for the
+    in-progress run — and no caller."""
+
+    def test_overview_carries_the_runs_panel(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run(exit_status="ok")
+        s.stats_close()
+
+        ov = s.stats_overview(s.stats_db_path)
+        assert ov["exists"] is True
+        assert len(ov["runs"]) == 1
+        run = ov["runs"][0]
+        assert run["imported_count"] == 1
+        assert run["bytes_downloaded"] == 300
+        assert run["exit_status"] == "ok"
+
+    def test_the_empty_payload_has_the_same_shape(self, s, tmp_path):
+        # A caller iterating payload["runs"] must not KeyError just because the
+        # DB is missing — every other section is present-but-empty here.
+        ov = s.stats_overview(str(tmp_path / "nope.db"))
+        assert ov["exists"] is False
+        assert ov["runs"] == []
+        assert set(ov) == {"exists", "window", "totals", "quality", "peers",
+                           "runs", "imports", "review", "failures"}
+
+    def test_runs_are_not_windowed(self, s):
+        # Runs stay "recent N" like imports/review/failures: they are inherently
+        # time-ordered, and the list carries the in-progress run, which any
+        # window filter would have to special-case.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        _backdate(s.stats_db_path, days=90)
+        ov = s.stats_overview(s.stats_db_path, window="24h")
+        assert ov["totals"]["imported"] == 0     # windowed away
+        assert len(ov["runs"]) == 1              # still listed
+
+    def test_runs_limit_is_honoured(self, s):
+        _recorder(s)
+        for _ in range(4):
+            s.stats_start_run()
+            s.stats_finish_run()
+        s.stats_close()
+        assert len(s.stats_overview(s.stats_db_path, runs_limit=2)["runs"]) == 2

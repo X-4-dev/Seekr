@@ -709,7 +709,7 @@ def stats_recent_failures(db, limit=50):
 
 
 def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
-                   imports_limit=25, failures_limit=25):
+                   imports_limit=25, failures_limit=25, runs_limit=25):
     """
     Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
@@ -719,12 +719,13 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
     window (24h/7d/30d/all) scopes the aggregate panels — totals, quality
     breakdown, top peers — to a rolling wall-clock window; "window" is echoed
     back so the UI can reflect the resolved (normalised) value. The recent
-    imports/review/failures lists stay "recent N" (they feed the member-facing
-    /ui/imports page and are inherently time-ordered), not windowed.
+    runs/imports/review/failures lists stay "recent N" (they are inherently
+    time-ordered, and runs carries the in-progress one, which any window would
+    have to special-case), not windowed.
     """
     window = window if window in WINDOW_DELTAS else DEFAULT_WINDOW
-    empty = {"exists": False, "window": window, "totals": {},
-             "quality": [], "peers": [], "imports": [], "review": [], "failures": []}
+    empty = {"exists": False, "window": window, "totals": {}, "quality": [],
+             "peers": [], "runs": [], "imports": [], "review": [], "failures": []}
     if not path or not os.path.exists(path):
         return empty
     try:
@@ -741,6 +742,11 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
             "totals": stats_totals(conn, cutoff=cutoff),
             "quality": stats_quality_breakdown(conn, cutoff=cutoff),
             "peers": stats_top_peers(conn, limit=peers_limit, cutoff=cutoff),
+            # Per-cycle history. Its live-value COALESCE fallbacks only evaluate
+            # for the in-progress run (finished runs have the summary columns
+            # written), and each falls back to an idx_albums_run lookup, so the
+            # cost is a handful of indexed probes rather than a scan per row.
+            "runs": stats_recent_runs(conn, limit=runs_limit),
             "imports": stats_recent_imports(conn, limit=imports_limit),
             "review": stats_recent_review(conn, limit=imports_limit),
             "failures": stats_recent_failures(conn, limit=failures_limit),
