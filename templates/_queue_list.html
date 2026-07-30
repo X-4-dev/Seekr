@@ -1,7 +1,8 @@
 {# The queue list: seekr's own wanted groups with the downloader's live
-   per-album state hung off each row. Swapped wholesale by BOTH the 15s
-   live-state poll and the remove-selected action, so everything here has to
-   re-initialise cleanly — see _queue_scripts.html. #}
+   per-album state hung off each row. Swapped wholesale by the remove-selected
+   action and by the slow (5-minute) full refresh, so everything here has to
+   re-initialise cleanly. The 15s tick does NOT come through here — it patches
+   badges in place from JSON. See _queue_scripts.html. #}
 {% if not live.configured %}
 <div class="notice">Downloader not configured — set <code>SOULARR_URL</code> to
   see live state. The wanted list below is seekr's own record.</div>
@@ -21,11 +22,12 @@
   <strong>{{ total }}</strong> wanted release{{ '' if total == 1 else 's' }}
   across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
   {% if live.supported %}
-    {% if in_flight %}
-    — <strong>{{ in_flight }}</strong> with the downloader now
-    {% else %}
-    — none with the downloader yet
-    {% endif %}
+  {# One element, both phrasings, so the 15s poll can keep this figure honest
+     without waiting for the next full refresh. #}
+  <span class="queue-inflight">
+    {%- if in_flight %} — <strong>{{ in_flight }}</strong> with the downloader now
+    {%- else %} — none with the downloader yet{% endif %}
+  </span>
   {% endif %}
 </div>
 <form class="wanted-form"
@@ -77,7 +79,9 @@
     <ul>
       {% for al in albums %}
       {% set st = states.get(al.id) %}
-      <li class="wanted-item">
+      {# data-album-id is the hook the 15s badge poll patches through; see
+         _queue_scripts.html. #}
+      <li class="wanted-item" data-album-id="{{ al.id }}">
         <label class="wanted-check">
           <input type="checkbox" name="album_ids" value="{{ al.id }}">
         </label>

@@ -374,10 +374,30 @@
         // retires the |tojson escaping the old inline handlers needed.
         host.querySelector(".modal__body").textContent = message;
         var go = host.querySelector("[data-confirm-go]");
-        go.focus();
+        var cancel = host.querySelector("[data-modal-close]");
+        // Focus Cancel, not Continue. This dialog exists to interrupt a
+        // destructive action, and the keystroke that opened it (Enter or Space
+        // on the submit button) is often still travelling — focusing the
+        // confirm button means a stray repeat carries out the deletion the
+        // dialog was raised to question. The safe option takes focus; the
+        // destructive one has to be chosen deliberately.
+        cancel.focus();
         go.addEventListener("click", function () {
           host.replaceChildren();
           proceed();
+        });
+        // aria-modal="true" tells assistive tech that everything behind this
+        // is inert, which is a lie unless focus actually stays inside. Two
+        // buttons is a small enough trap to write by hand.
+        host.addEventListener("keydown", function (e) {
+          if (e.key !== "Tab") return;
+          var stops = [cancel, go];
+          var i = stops.indexOf(document.activeElement);
+          e.preventDefault();
+          var next = e.shiftKey ? i - 1 : i + 1;
+          if (next < 0) next = stops.length - 1;
+          if (next >= stops.length) next = 0;
+          stops[i === -1 ? 0 : next].focus();
         });
       }
 

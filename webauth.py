@@ -283,7 +283,8 @@ _USER_EXTRA_ALLOW = [
     # pages that fix them, which a downloader never sees.
     _compile("GET", r"/ui/partials/status-strip"),
     _compile("GET", r"/ui/queue"),                    # Queue page
-    _compile("GET", r"/ui/partials/queue"),           # Queue: live-state poll
+    _compile("GET", r"/ui/partials/queue"),           # Queue: full list refresh
+    _compile("GET", r"/ui/partials/queue-states"),    # Queue: 15s badge poll
     _compile("GET", r"/ui/wanted"),                   # Retired -> 303 /ui/queue
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export
     _compile("POST", r"/ui/wanted/remove"),           # Remove from wanted list
