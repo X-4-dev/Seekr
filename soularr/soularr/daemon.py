@@ -361,6 +361,14 @@ def run_daemon():
                 )
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
+            # Setup failed before the inner handler could record anything, so
+            # without this the daemon keeps looping while status.json still shows
+            # the last good cycle. A setup failure can be permanent — an
+            # unreadable grab_list.json aborts every cycle identically — and a
+            # daemon that does nothing forever must not read as healthy on the
+            # page an operator actually watches.
+            soularr.stats_finish_run(exit_status="fatal")
+            soularr.update_status(last_cycle_outcome="fatal")
 
         # Periodic folder-cache maintenance so a long-lived process persists the
         # directory-listing work it accumulates between the start-up and shutdown
