@@ -50,6 +50,7 @@ from fastapi import (
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
+    JSONResponse,
     RedirectResponse,
     StreamingResponse,
 )
@@ -3674,11 +3675,44 @@ def queue_page(request: Request):
 
 @router.get("/ui/partials/queue", include_in_schema=False)
 def partial_queue(request: Request):
-    """The queue list on its own — polled every 15s by the page so live states
-    advance without a reload."""
+    """The whole queue list. This is the *expensive* refresh — it re-runs the
+    unpaged wanted query and replaces every row — so the page calls it rarely
+    (and never while the operator has a selection, an open group or a drag in
+    flight). The 15s tick goes to /ui/partials/queue-states instead."""
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     return _wanted_fragment(request, request.app.state.db)
+
+
+@router.get("/ui/partials/queue-states", include_in_schema=False)
+def partial_queue_states(request: Request):
+    """Just the live per-album states, as JSON, for the 15s tick.
+
+    Deliberately does no database work at all. The wanted query behind the full
+    list is an unindexed scan over every album and is not bounded by anything
+    the page shows; running it four times a minute per open tab was the cost
+    this endpoint removes. What comes back here is bounded by the downloader's
+    admit window — tens of rows — however long the wanted list is.
+
+    The page patches badges in place from this, which also means live state now
+    advances while a selection or an open group is suppressing the full refresh,
+    where before those states simply froze.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, _key = _downloader_config(request)
+    live = downloader.queue(base_url)
+    states = _queue_state_index(live)
+    return JSONResponse({
+        # Keys are strings: JSON object keys always are, and the page looks
+        # them up by the value of each row's checkbox, which is a string too.
+        "states": {str(k): v for k, v in states.items()},
+        "in_flight": len(states),
+        # False means the page rendered no badge column (unreachable or older
+        # downloader), so there is nothing to patch and the poll should not
+        # invent "Waiting" rows.
+        "supported": bool(live.get("supported")),
+    })
 
 
 @router.post("/ui/wanted/remove", include_in_schema=False)

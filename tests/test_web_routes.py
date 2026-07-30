@@ -5509,10 +5509,19 @@ class QueuePageTest(_RouteFixture):
         self.assertIn("Downloading", r.text)
         self.assertNotIn("<html", r.text)   # a fragment, not a page
 
-    def test_page_polls_the_partial(self):
+    def test_page_polls_on_two_cadences(self):
+        # The frequent tick must be the cheap states endpoint, and the full
+        # list — which re-runs the unpaged wanted query and rebuilds every row
+        # — must be the slow one. Getting these the wrong way round is the
+        # regression this pins: it is invisible on a short wanted list and
+        # expensive on a long one.
         r = self._get(self._live())
-        self.assertIn("/ui/partials/queue", r.text)
-        self.assertIn("every 15s", r.text)
+        self.assertIn("/ui/partials/queue-states", r.text)
+        self.assertIn("every 300s", r.text)
+        self.assertNotIn("every 15s", r.text)
+        # ...and the cheap tick is driven from script, not an hx-trigger, so it
+        # keeps running while a selection suppresses the full refresh.
+        self.assertIn("setInterval(pollStates, 15000)", r.text)
 
     def test_remove_re_renders_the_queue_list_with_live_state(self):
         # The remove action swaps the same container the poll does, so its
@@ -5534,6 +5543,90 @@ class QueuePageTest(_RouteFixture):
         self.assertNotIn("Dummy", r.text)
         self.assertIn("Kid A", r.text)
         self.assertIn("Downloading", r.text)   # live state survives the swap
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueStatePollTest(_RouteFixture):
+    """/ui/partials/queue-states — the cheap poll that advances the badges.
+
+    The page used to re-render the entire, unpaged wanted list every 15s. This
+    endpoint exists so the frequent poll costs one downloader call and nothing
+    else: live states are bounded by the downloader's admit window, not by how
+    many albums the operator has marked wanted.
+    """
+
+    _UNREACHABLE = QueuePageTest._UNREACHABLE
+    _OLD_SOULARR = QueuePageTest._OLD_SOULARR
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self):
+        return {"configured": True, "reachable": True, "supported": True,
+                "albums": [{"album_id": self.album_id, "state": "downloading",
+                            "artist": "Radiohead", "title": "Kid A",
+                            "files": 9, "bytes_done": 50, "bytes_total": 100}],
+                "error": None}
+
+    def _poll(self, live):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get("/ui/partials/queue-states", headers=_HEADERS)
+
+    def test_never_touches_the_database(self):
+        # The whole reason this endpoint exists. get_all_wanted_missing() is an
+        # unindexed scan over every album; running it every 15s is what this
+        # replaces, so a regression that reintroduces it must fail loudly.
+        with patch.object(downloader, "queue", return_value=self._live()):
+            with patch.object(self.db, "get_all_wanted_missing") as q:
+                self.client.get("/ui/partials/queue-states", headers=_HEADERS)
+        q.assert_not_called()
+
+    def test_returns_states_keyed_by_album_id(self):
+        body = self._poll(self._live()).json()
+        self.assertIn(str(self.album_id), body["states"])
+        entry = body["states"][str(self.album_id)]
+        self.assertEqual(entry["label"], "Downloading")
+        self.assertEqual(entry["percent"], 50)
+
+    def test_reports_how_many_are_with_the_downloader(self):
+        self.assertEqual(self._poll(self._live()).json()["in_flight"], 1)
+
+    def test_states_are_bounded_by_the_downloader_not_the_wanted_list(self):
+        # An album the downloader is not holding contributes nothing to the
+        # payload, which is what keeps this poll cheap for a large wanted list.
+        body = self._poll({"configured": True, "reachable": True,
+                           "supported": True, "albums": [], "error": None})
+        self.assertEqual(body.json()["states"], {})
+        self.assertEqual(body.json()["in_flight"], 0)
+
+    def test_supported_flag_lets_the_page_leave_badges_alone(self):
+        # Against an older or unreachable downloader the page renders no badge
+        # column at all, so the poll must say so rather than blanking rows.
+        body = self._poll(self._OLD_SOULARR).json()
+        self.assertFalse(body["supported"])
+        self.assertEqual(body["states"], {})
+
+    def test_unreachable_downloader_is_not_an_error(self):
+        r = self._poll(self._UNREACHABLE)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["supported"])
+
+    def test_downloader_role_cannot_poll_it(self):
+        self.assertFalse(webauth.can_access(
+            "downloader", "GET", "/ui/partials/queue-states"))
+
+    def test_user_role_can_poll_it(self):
+        self.assertTrue(webauth.can_access(
+            "user", "GET", "/ui/partials/queue-states"))
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

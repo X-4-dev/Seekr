@@ -145,9 +145,9 @@
       syncRemoveBtn();
     });
 
-    // Both the remove action and the 15s poll swap #queue-list for a freshly
-    // rendered (all unchecked, all collapsed) list, so re-sync after every swap
-    // as well as on first load.
+    // Both the remove action and the periodic full refresh swap #queue-list for
+    // a freshly rendered (all unchecked, all collapsed) list, so re-sync after
+    // every swap as well as on first load.
     syncRemoveBtn();
     syncToggleAll();
     document.body.addEventListener("htmx:afterSwap", function (e) {
@@ -157,11 +157,12 @@
       }
     });
 
-    // The live-state poll must never destroy work in progress. A swap resets
-    // every checkbox, re-collapses every group and rebinds Sortable, so skip
-    // the poll (not the remove action, which is the user's own request) while
-    // there is a selection, an expanded group, or a drag underway. It resumes
-    // on its own once the list is idle again.
+    // The full refresh must never destroy work in progress. A swap resets every
+    // checkbox, re-collapses every group and rebinds Sortable, so skip it (not
+    // the remove action, which is the user's own request) while there is a
+    // selection, an expanded group, or a drag underway. It resumes on its own
+    // once the list is idle again. The 15s badge poll is unaffected: it patches
+    // in place and destroys nothing, so live state keeps advancing meanwhile.
     function listIsBusy() {
       var wrap = document.getElementById("queue-list");
       if (!wrap) return false;
@@ -174,5 +175,75 @@
       var el = e.detail && e.detail.elt;
       if (el && el.id === "queue-list" && listIsBusy()) e.preventDefault();
     });
+
+    // --- the 15s badge poll -------------------------------------------------
+    // Replacing the whole list four times a minute meant re-running the unpaged
+    // wanted query and rebuilding every row, however long the list was, and it
+    // was suppressed entirely whenever the operator had anything selected or
+    // open — so live state froze exactly while they were working. This patches
+    // the badges in place from a payload bounded by the downloader's admit
+    // window, which is cheap enough to keep running regardless.
+    var lastLiveIds = null;
+
+    function patchRow(item, st) {
+      var badge = item.querySelector(".queue-state");
+      if (!badge) return;                 // no badge column rendered at all
+      badge.className = (st ? st.css : "badge") + " queue-state";
+      badge.textContent = st ? st.label : "Waiting";
+      var pct = st && st.percent !== null && st.percent !== undefined
+        ? st.percent : null;
+      if (pct === null) badge.removeAttribute("title");
+      else badge.setAttribute("title",
+        pct + "% of " + st.files + " file" + (st.files === 1 ? "" : "s") +
+        " transferred");
+      var bar = item.querySelector(".queue-progress__bar");
+      var num = item.querySelector(".queue-progress__pct");
+      // A row that had no progress markup when it was rendered cannot grow one
+      // here; the 5-minute refresh supplies it. Updating what exists is what
+      // keeps a running transfer's bar moving.
+      if (bar && pct !== null) bar.style.width = pct + "%";
+      if (num && pct !== null) num.textContent = pct + "%";
+    }
+
+    function patchInFlight(n) {
+      var el = document.querySelector(".queue-inflight");
+      if (!el) return;
+      el.innerHTML = n
+        ? " — <strong>" + n + "</strong> with the downloader now"
+        : " — none with the downloader yet";
+    }
+
+    function pollStates() {
+      fetch("/ui/partials/queue-states", { credentials: "same-origin" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!data || !data.supported) return;
+          var wrap = document.getElementById("queue-list");
+          if (!wrap) return;
+          var ids = Object.keys(data.states);
+          wrap.querySelectorAll(".wanted-item[data-album-id]")
+              .forEach(function (item) {
+            patchRow(item, data.states[item.getAttribute("data-album-id")]);
+          });
+          patchInFlight(data.in_flight);
+          // An album the downloader was holding and no longer is has most
+          // likely finished and left the wanted list, so the rendered list is
+          // now out of date in a way badges cannot express. Ask for the real
+          // refresh; it still declines while the list is busy.
+          if (lastLiveIds) {
+            var gone = lastLiveIds.some(function (id) {
+              return ids.indexOf(id) === -1;
+            });
+            if (gone && window.htmx) htmx.trigger(wrap, "queue-stale");
+          }
+          lastLiveIds = ids;
+        })
+        .catch(function () { /* a failed poll is a no-op; the page stands */ });
+    }
+
+    if (document.getElementById("queue-list")) {
+      pollStates();
+      setInterval(pollStates, 15000);
+    }
   })();
 </script>
