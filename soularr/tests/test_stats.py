@@ -627,3 +627,73 @@ class TestTimeRetention:
         _backdate(s.stats_db_path, days=999, album_id=1)
         s.stats_prune()
         assert _query(s.stats_db_path, "SELECT COUNT(*) AS n FROM albums")[0]["n"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# WAL verification
+#
+# PRAGMA journal_mode reports failure by VALUE, never by exception -- it returns
+# the mode actually in effect. This module's whole cross-process design rests on
+# WAL, so a silently rejected WAL (network mounts cannot do it) means a writing
+# run blocks the API's reads and the stats page reads as empty exactly while a run
+# is active. Nothing else in the system would ever say why.
+# --------------------------------------------------------------------------- #
+class _NoWalConnection:
+    """A real connection that refuses WAL the way an unsupporting filesystem does:
+    by quietly reporting a different mode rather than raising."""
+
+    def __init__(self, real):
+        object.__setattr__(self, "_real", real)
+
+    def execute(self, sql, *args):
+        if "journal_mode=WAL" in sql:
+            return self._real.execute("PRAGMA journal_mode=DELETE")
+        return self._real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __setattr__(self, name, value):
+        # Writes must reach the real connection too -- _read_rows sets
+        # row_factory on whatever it is handed, and a wrapper that absorbed it
+        # would make the fake fail in a way the real thing never does.
+        setattr(self._real, name, value)
+
+
+class TestWalVerification:
+    def test_wal_success_is_silent(self, s, tmp_path, caplog):
+        with caplog.at_level("WARNING"):
+            conn = s.init_stats_db(str(tmp_path / "ok.db"))
+        conn.close()
+        assert "WAL" not in caplog.text
+
+    def test_a_silently_rejected_wal_warns_with_the_consequence(
+            self, s, tmp_path, caplog, monkeypatch):
+        real_connect = s.stats.sqlite3.connect
+        monkeypatch.setattr(
+            s.stats.sqlite3, "connect",
+            lambda *a, **k: _NoWalConnection(real_connect(*a, **k)),
+        )
+        with caplog.at_level("WARNING"):
+            conn = s.init_stats_db(str(tmp_path / "nowal.db"))
+        conn.close()
+        assert "could not enable WAL" in caplog.text
+        # The consequence, not just the fact -- this is the only place it is said.
+        assert "empty while a run is active" in caplog.text
+
+    def test_the_db_still_works_without_wal(self, s, tmp_path, monkeypatch):
+        # Warning only: statistics are still recorded, just without concurrent
+        # reads. Refusing to record would be a worse trade than a degraded page.
+        real_connect = s.stats.sqlite3.connect
+        monkeypatch.setattr(
+            s.stats.sqlite3, "connect",
+            lambda *a, **k: _NoWalConnection(real_connect(*a, **k)),
+        )
+        path = str(tmp_path / "nowal.db")
+        rec = s.create_stats_recorder(path)
+        assert rec is not None
+        rec.start_run()
+        rec.record_album(outcome="imported", album_id=1, artist="A", title="T")
+        rec.finish_run()
+        rec.close()
+        assert s.stats_totals(path)["imported"] == 1

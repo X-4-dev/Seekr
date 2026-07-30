@@ -326,7 +326,28 @@ class StatsRecorder:
 def init_stats_db(path):
     """Open (creating if needed) the stats DB and ensure the schema exists."""
     conn = sqlite3.connect(path, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
+    # PRAGMA journal_mode reports failure by VALUE, never by exception: it returns
+    # the mode actually in effect, so a rejected WAL is indistinguishable from a
+    # successful one unless the result is read. Some filesystems — network mounts
+    # especially — cannot do WAL, and SQLite quietly stays on rollback journalling.
+    #
+    # That matters because this module's whole cross-process design rests on WAL
+    # (see the module docstring): under rollback journalling a writer takes an
+    # EXCLUSIVE lock that blocks readers, so the API server's reads start hitting
+    # "database is locked" after the 5s default timeout, _read_rows swallows the
+    # sqlite3.Error and returns [], and the stats page reads as empty exactly while
+    # a run is writing. Nothing else would ever say why, so say it here.
+    row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    mode = (row[0] if row else "") or ""
+    if mode.lower() != "wal":
+        logger.warning(
+            f"stats: could not enable WAL journal mode on {path} (it is "
+            f"'{mode or 'unknown'}'). This usually means the filesystem does not "
+            f"support WAL — a network mount, typically. Statistics will still be "
+            f"recorded, but a run writing to the DB now blocks the API from "
+            f"reading it, so the statistics page may appear empty while a run is "
+            f"active. Putting the stats DB on local storage restores it."
+        )
     conn.executescript(_SCHEMA)
     # v1 -> v2: CREATE TABLE IF NOT EXISTS doesn't touch a pre-existing runs
     # table, so add columns introduced after v1 in place. Column-presence is the
@@ -356,6 +377,9 @@ def create_stats_recorder(path):
 # Callers invoke these unconditionally as soularr.<name>; the recorder lookup and
 # error handling live here so the rest of the codebase stays free of stats guards.
 # --------------------------------------------------------------------------- #
+
+
+
 def stats_start_run():
     rec = soularr.stats_recorder
     if rec is None:
