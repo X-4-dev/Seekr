@@ -427,8 +427,26 @@ class TestInitialize:
         s.slskd_host_url = "http://h"
         s.slskd_api_key = "k"
         s.slskd_url_base = "/"
+        s.slskd_timeout = 300
         s.initialize_api_clients()
-        mock_slskd.configure.assert_called_once_with(host="http://h", api_key="k", url_base="/")
+        # timeout is part of the contract, not an optional extra: it is the only
+        # place a timeout can be set, because slskd_api's adapter discards any
+        # passed per call. Without it every slskd request blocks forever.
+        mock_slskd.configure.assert_called_once_with(
+            host="http://h", api_key="k", url_base="/", timeout=300)
+
+    def test_api_clients_never_configured_without_a_timeout(self, s, mock_slskd):
+        # Even if load_settings never ran (a tool, a partial init), the client
+        # must not be built unbounded — that is the failure this guards.
+        if hasattr(s, "slskd_timeout"):
+            del s.slskd_timeout
+        s.slskd_host_url = "http://h"
+        s.slskd_api_key = "k"
+        s.slskd_url_base = "/"
+        s.initialize_api_clients()
+        kwargs = mock_slskd.configure.call_args.kwargs
+        assert "timeout" in kwargs
+        assert kwargs["timeout"] is not None
 
 
 # --------------------------------------------------------------------------- #

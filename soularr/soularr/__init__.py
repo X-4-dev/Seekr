@@ -80,6 +80,10 @@ stalled_speed_threshold = None
 stalled_speed_polls = None
 vanished_transfer_polls = None
 slskd_url_base = None
+# Seconds per slskd HTTP call. None means unbounded, which is what
+# slskd_api defaults to and why this must be set explicitly — see
+# config_loader's `timeout` setting.
+slskd_timeout = None
 ignored_users = []
 download_filtering = None
 use_extension_whitelist = None
