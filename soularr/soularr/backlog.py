@@ -160,13 +160,27 @@ def _safe_set(fn):
     size changes mid-iteration; retry briefly (the window is microseconds). Used by
     the refresher to read no_match_ids / failed_grab, which the main driver thread
     mutates and which (unlike grab_list since Phase 4.4) have no dedicated lock.
+
+    On exhaustion this RAISES rather than returning an empty set, for the same
+    reason get_records is called with raise_on_error=True a few lines below: an
+    empty snapshot is indistinguishable from "nothing has been accounted this
+    run", and both callers act on that difference. _refresh_backlog_once would
+    drop `accounted` out of `exclude` and immediately re-queue every album the
+    pipeline had just failed or given up on — re-downloading exactly what the
+    exclusion exists to prevent — and _resolve_stale_failures would classify
+    every no-match as a transfer failure and send it down the denylist/purge
+    path. Raising lands in _backlog_refresher's catch, which logs, leaves the
+    backlog untouched and retries next interval; a wrong snapshot has no such
+    recovery.
     """
     for _ in range(1000):
         try:
             return fn()
         except RuntimeError:
             continue
-    return set()
+    raise RuntimeError(
+        "could not snapshot a concurrently-mutated container after 1000 attempts"
+    )
 
 
 def _resolve_stale_failures(wanted, backlog, grab_list, no_match_ids, failed_grab):
