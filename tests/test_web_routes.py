@@ -5623,29 +5623,39 @@ class StatusStripTest(_RouteFixture):
             error="downloader not configured: set SOULARR_URL"))
         self.assertEqual(r.text.strip(), "")
 
-    def test_dead_at_source_is_deliberately_not_an_alert(self):
-        # The plan for this strip wanted a third alert counting artists that
-        # synced and returned nothing. It is intentionally absent: measured on
-        # the real 1.41M-album catalogue the count costs ~75 ms, over the 50 ms
-        # budget for a fragment that loads on every library view, because
-        # scanning `artists` pages in ~31 MiB of bio text. db.count_dead_at_
-        # source() is kept as the cheap form of the query for when an index
-        # makes it affordable. This pins the omission so it is a decision
-        # rather than something that quietly reappears.
+    def test_reports_dead_at_source_artists(self):
+        # Affordable only because of m022's partial index; before it this count
+        # was a 65-88ms scan of `artists` and the alert was left out.
+        # Needs a cross-ref id: `source_artist_id` is not `discogs_id`, and an
+        # artist with no source id at all is a phantom, which is not an alert.
         aid = self._artist("Ghost", mb_id="mb-ghost")
         self.db.update_artist_synced_at(aid)
-        self.assertEqual(self.db.count_dead_at_source(), 1)
+        r = self._get(self._healthy())
+        self.assertIn("no releases", r.text)
+        self.assertIn("/ui/empty-artists", r.text)
+
+    def test_phantom_artist_is_not_reported(self):
+        # Zero albums and no source id: the Empty Artists page's phantom
+        # bucket. A re-sync cannot help it, so it is maintenance, not an alert.
+        aid = self._artist("Nameless")
+        self.db.update_artist_synced_at(aid)
         r = self._get(self._healthy())
         self.assertEqual(r.text.strip(), "")
 
-    def test_the_strip_does_not_query_the_database(self):
-        # Follows from the above: with no dead-at-source alert the strip's only
-        # source is the downloader probe. If a DB read ever creeps back in, the
-        # per-page-view cost returns with it.
-        with patch.object(downloader, "queue", return_value=self._healthy()):
-            with patch.object(self.db, "count_dead_at_source") as counted:
-                self.client.get("/ui/partials/status-strip", headers=_HEADERS)
-        counted.assert_not_called()
+    def test_every_alert_renders_not_just_the_first(self):
+        aid = self._artist("Ghost", mb_id="mb-ghost")
+        self.db.update_artist_synced_at(aid)
+        r = self._get(self._healthy(
+            reachable=False, supported=False, error="connection refused",
+            albums=[{"album_id": 1, "state": "stalled"}]))
+        self.assertIn("Downloader unreachable", r.text)
+        self.assertIn("stalled in the queue", r.text)
+        self.assertIn("no releases", r.text)
+        # One modifier class per item, so this counts items rather than class
+        # tokens: all three, in worst-first order.
+        self.assertEqual(r.text.count("status-strip__item--"), 3)
+        self.assertLess(r.text.index("Downloader unreachable"),
+                        r.text.index("no releases"))
 
     def test_downloader_role_cannot_reach_the_strip(self):
         self.assertFalse(

@@ -2067,6 +2067,34 @@ class CountDeadAtSourceTest(_DBFixture):
         self.db.update_artist_synced_at(aid)
         self.assertEqual(self.db.count_dead_at_source(), 0)
 
+    def test_the_query_uses_the_partial_index(self):
+        """The whole point of m022, and the one thing a unit test can pin.
+
+        SQLite uses a partial index only when the statement's WHERE implies the
+        index's WHERE. Reword count_dead_at_source()'s conditions and SQLite
+        silently falls back to a full scan of `artists` — which is ~31 MiB of
+        bio text on the real catalogue, 65-88 ms instead of 27 ms. That failure
+        is invisible to every other test here, because the answers stay correct.
+        """
+        # db_module.DEAD_AT_SOURCE_SQL, not a copy of it: a copy could keep
+        # passing while the query production runs regressed.
+        with self.db._ro() as conn:
+            plan = "\n".join(
+                str(r[-1]) for r in conn.execute(
+                    "EXPLAIN QUERY PLAN " + db_module.DEAD_AT_SOURCE_SQL)
+            )
+        self.assertIn("idx_artists_dead_probe", plan,
+                      f"count_dead_at_source() stopped using the partial "
+                      f"index; plan was:\n{plan}")
+        self.assertNotIn("SCAN artists", plan, f"plan was:\n{plan}")
+
+    def test_the_index_exists_after_migration(self):
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND name='idx_artists_dead_probe'").fetchone()
+        self.assertIsNotNone(row, "m022 did not create idx_artists_dead_probe")
+
     def test_agrees_with_the_empty_artists_dead_bucket(self):
         # The two queries derive the same condition by different means; if they
         # ever disagree the strip is lying about a page the operator will open.

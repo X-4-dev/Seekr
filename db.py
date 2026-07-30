@@ -137,6 +137,24 @@ _ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL = _ARTIST_GENRE_PAIRS_TEMPLATE.format(
     scope="WHERE al.artist_id = ?"
 )
 
+# The "dead at source" count behind the library status strip. Module-level, and
+# public, for one reason: its WHERE clause has to keep implying m022's partial
+# index `idx_artists_dead_probe`, or SQLite drops to a full scan of `artists`
+# (~31 MiB of bio text; 65-88 ms instead of 27 ms) while still returning the
+# right answer. Tests assert EXPLAIN QUERY PLAN on this exact string, which only
+# means anything if production executes the same string. See
+# Database.count_dead_at_source and migrations._m022_artists_dead_probe_index.
+DEAD_AT_SOURCE_SQL = """
+    SELECT COUNT(*) FROM artists ar
+     WHERE ar.synced_at IS NOT NULL
+       AND (ar.discogs_id IS NOT NULL
+            OR ar.mb_id IS NOT NULL
+            OR ar.deezer_id IS NOT NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM albums al WHERE al.artist_id = ar.id
+       )
+"""
+
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
     """Accent/ligature/case folding for artist-name storage and search.
@@ -921,29 +939,24 @@ class Database:
         Must stay in agreement with empty_artists()'s `dead` bucket: same three
         conditions, derived the cheap way.
 
-        No caller today. It was written for the library status strip and then
-        left unwired: measured on the real catalogue (1.41M albums / 18,165
-        artists) this is ~75 ms, over the 50 ms budget for something that loads
-        on every library view. It is ~3.8x cheaper than empty_artists() (283 ms)
-        and the album probes are already index-only — the remaining cost is the
-        scan of `artists`, which pages in ~31 MiB of bio text. An index covering
-        (synced_at, discogs_id, mb_id, deezer_id) would make it ~0.2 ms and the
-        strip alert affordable; that is a migration, so it is left for whoever
-        adds one. Kept rather than deleted so the query and this measurement do
-        not have to be rediscovered.
-        """
-        sql = """
-            SELECT COUNT(*) FROM artists ar
-             WHERE ar.synced_at IS NOT NULL
-               AND (ar.discogs_id IS NOT NULL
-                    OR ar.mb_id IS NOT NULL
-                    OR ar.deezer_id IS NOT NULL)
-               AND NOT EXISTS (
-                   SELECT 1 FROM albums al WHERE al.artist_id = ar.id
-               )
+        **The WHERE clause below must keep matching m022's partial index
+        `idx_artists_dead_probe` verbatim in meaning.** SQLite only uses a
+        partial index when the statement's WHERE implies the index's WHERE, and
+        without it this is a full scan of `artists` — a table carrying ~31 MiB
+        of `profile` bio text, so the scan pages all of it in. Measured on the
+        real catalogue (1.41M albums / 18,165 artists):
+
+            full table scan          65.5 ms
+            with idx_artists_dead_probe  26.8 ms
+
+        and for scale, the empty_artists() grouped scan this replaces is 283 ms.
+        Reword these conditions and the strip silently gets slow rather than
+        wrong, so the SQL lives in the module-level DEAD_AT_SOURCE_SQL and
+        tests/test_db.py asserts EXPLAIN QUERY PLAN on that exact string still
+        names the index.
         """
         with self._ro() as conn:
-            return conn.execute(sql).fetchone()[0]
+            return conn.execute(DEAD_AT_SOURCE_SQL).fetchone()[0]
 
     def collection_stats(self) -> dict:
         """Headline tallies for the library masthead: total releases and owned
