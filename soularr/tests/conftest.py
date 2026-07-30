@@ -179,6 +179,11 @@ def reset_state(monkeypatch, tmp_path):
     soularr.wake_event.clear()
     monkeypatch.setattr(soularr, "_last_control_nonce", None)
 
+    # Paths whose load failed unreadably, so saves to them are refused. A
+    # module-level set like the caches above, so reset it too — otherwise a test
+    # that marks a path leaks a refusal into every later test using that path.
+    monkeypatch.setattr(soularr.persistence, "_unread_paths", set())
+
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
 

@@ -64,6 +64,71 @@ def _atomic_write(file_path, write_fn):
         raise
 
 
+# ---------------------------------------------------------------------------- #
+# "Don't overwrite what you failed to load"
+#
+# The accumulated-state files below (search denylist, download blocklist, peer
+# auto-bans, rejection history) all have loaders that return an empty structure
+# when they cannot read the file, and savers that later write the current state
+# back over it. Chained together, those two reasonable-looking behaviours turn a
+# MOMENTARY read error into PERMANENT loss: the load yields {}, the run proceeds
+# with no denylist/blocklist/bans, and the first save replaces months of
+# accumulated tallies with the empty structure the failed load invented.
+#
+# The fix rests on a distinction the loaders did not previously draw:
+#
+#   absent      -> {} is the true answer. Nothing was ever recorded. Save freely.
+#   unparseable -> the bytes WERE read and are unusable, so the state really is
+#                  gone. {} is as good as it gets, and saving over it is right.
+#   unreadable  -> an OSError. The bytes may be perfectly intact; we just could
+#                  not reach them (permissions, a dropped mount, EIO). {} is a
+#                  guess, and saving over the file destroys the real thing.
+#
+# Only the third case is guarded. The path is remembered and every save to it is
+# refused until some later load succeeds — which happens on its own for the bans
+# (refresh_ignored_users re-loads them each cycle) and otherwise on the next
+# restart, so the guard lifts itself once the underlying problem is fixed.
+#
+# Deliberately NOT applied to the folder cache: it is a cache, every entry is
+# re-fetchable, and refusing to save it would stop a long-lived daemon persisting
+# the listings it works for. Nor to the grab list, which raises instead — it is
+# correctness-critical, not accumulated statistics. See load_grab_list.
+#
+# Written by loaders (startup and the ban refresh) and read by savers on worker
+# threads, so it is lock-guarded like every other shared mutable here.
+_unread_paths = set()
+_unread_paths_lock = threading.Lock()
+
+
+def _mark_unread(file_path, what):
+    """Remember that `file_path` could not be READ, and refuse saves to it."""
+    with _unread_paths_lock:
+        _unread_paths.add(file_path)
+    logger.error(
+        f"Could not read the {what} at {file_path}. Continuing with an empty one, "
+        f"but REFUSING to save over the file — it may still hold the real state. "
+        f"Fix the permissions/mount; the next successful load lifts this."
+    )
+
+
+def _clear_unread(file_path):
+    """A load succeeded (or the file is legitimately absent): allow saves again."""
+    with _unread_paths_lock:
+        _unread_paths.discard(file_path)
+
+
+def _save_refused(file_path, what):
+    """True when writing `file_path` would overwrite state we failed to read."""
+    with _unread_paths_lock:
+        refused = file_path in _unread_paths
+    if refused:
+        logger.warning(
+            f"Not saving the {what}: {file_path} could not be read, so writing now "
+            f"would replace whatever it holds with state built from an empty one."
+        )
+    return refused
+
+
 DENYLIST_TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -105,17 +170,28 @@ def prune_expired_denylist(denylist, decay_hours):
 
 def load_search_denylist(file_path, decay_hours=0):
     if not os.path.exists(file_path):
+        _clear_unread(file_path)
         return {}
     try:
         with open(file_path, "r") as file:
             denylist = json.load(file)
-    except (json.JSONDecodeError, IOError) as ex:
+    except OSError as ex:
+        _mark_unread(file_path, "search denylist")
         logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
         return {}
+    except ValueError as ex:
+        # Read but unusable: the tallies are genuinely gone, so an empty denylist
+        # is the best available answer and saving over the file is correct.
+        _clear_unread(file_path)
+        logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
+        return {}
+    _clear_unread(file_path)
     return soularr.prune_expired_denylist(denylist, decay_hours)
 
 
 def save_search_denylist(file_path, denylist):
+    if _save_refused(file_path, "search denylist"):
+        return
     try:
         _atomic_write(file_path, lambda file: json.dump(denylist, file, indent=2))
     except OSError as ex:
@@ -199,13 +275,20 @@ def prune_expired_download_blocks(blocklist, decay_hours):
 
 def load_download_blocklist(file_path, decay_hours=0):
     if not os.path.exists(file_path):
+        _clear_unread(file_path)
         return {}
     try:
         with open(file_path, "r") as file:
             blocklist = json.load(file)
-    except (json.JSONDecodeError, IOError) as ex:
+    except OSError as ex:
+        _mark_unread(file_path, "download blocklist")
         logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
         return {}
+    except ValueError as ex:
+        _clear_unread(file_path)
+        logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
+        return {}
+    _clear_unread(file_path)
     return soularr.prune_expired_download_blocks(blocklist, decay_hours)
 
 
@@ -216,6 +299,8 @@ def save_download_blocklist(file_path, blocklist):
     # here. That is not an OSError, so it escaped the handler below — and where it
     # was caught, the save was silently dropped and the on-disk blocklist fell
     # behind memory.
+    if _save_refused(file_path, "download blocklist"):
+        return
     try:
         with soularr.download_blocklist_lock:
             _atomic_write(file_path, lambda file: json.dump(blocklist, file, indent=2))
@@ -368,13 +453,20 @@ def load_rejected_users(file_path, decay_hours=0):
     it falls back to the old never-decaying behaviour rather than losing the ban.
     """
     if not os.path.exists(file_path):
+        _clear_unread(file_path)
         return {}
     try:
         with open(file_path, "r") as f:
             lines = [line.strip() for line in f if line.strip()]
-    except IOError as ex:
+    except OSError as ex:
+        # Bans ratchet up over weeks and this file is the only record of them, so
+        # an empty read must never be written back. There is no parse-failure case
+        # here: the format is plain lines, and a malformed one is skipped below.
+        _mark_unread(file_path, "rejected users list")
         logger.warning(f"Error loading rejected users: {ex}")
         return {}
+    # Cleared before the legacy migration below, which saves through the guard.
+    _clear_unread(file_path)
     bans = {}
     legacy = []
     now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
@@ -407,6 +499,8 @@ def save_rejected_users(file_path, bans):
     iterable of usernames is also accepted and stamped with the current time, so a
     caller that only knows *who* to ban doesn't have to build timestamps.
     """
+    if _save_refused(file_path, "rejected users list"):
+        return
     if not isinstance(bans, dict):
         now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
         bans = {username: now for username in bans}
@@ -459,13 +553,20 @@ def load_rejections(file_path, decay_hours):
     countonly format is accepted and treated as that many rejections "now".
     """
     if not os.path.exists(file_path):
+        _clear_unread(file_path)
         return {}
     try:
         with open(file_path, "r") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, IOError) as ex:
+    except OSError as ex:
+        _mark_unread(file_path, "rejection history")
         logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
         return {}
+    except ValueError as ex:
+        _clear_unread(file_path)
+        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
+        return {}
+    _clear_unread(file_path)
     if not isinstance(data, dict):
         logger.warning("Rejections file had unexpected shape; starting with no rejections.")
         return {}
@@ -490,6 +591,8 @@ def load_rejections(file_path, decay_hours):
 
 
 def save_rejections(file_path, rejections):
+    if _save_refused(file_path, "rejection history"):
+        return
     try:
         _atomic_write(file_path, lambda f: json.dump(rejections, f, indent=2))
     except OSError as ex:

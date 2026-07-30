@@ -698,3 +698,94 @@ class TestGrabListEncoding:
         monkeypatch.setattr("builtins.open", undecodable)
         with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
             s.load_grab_list(str(path))
+
+
+# --------------------------------------------------------------------------- #
+# "Don't overwrite what you failed to load"
+#
+# Each of these files accumulates state over weeks (search-failure tallies, peer
+# blocks, auto-bans, rejection history). Their loaders return an empty structure
+# on failure and their savers later write the current state back over the file —
+# so a momentary read error used to become permanent loss: load {} -> run with
+# nothing -> save {} over months of tallies.
+# --------------------------------------------------------------------------- #
+class TestUnreadableFilesAreNotOverwritten:
+    def _deny_reads_of(self, monkeypatch, target):
+        real_open = open
+
+        def denied(path, *a, **k):
+            if str(path) == str(target):
+                raise PermissionError(13, "Permission denied", str(target))
+            return real_open(path, *a, **k)
+
+        monkeypatch.setattr("builtins.open", denied)
+
+    def test_denylist_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "dl.json"
+        real = {"1": {"failures": 3, "last_attempt": _ts(), "album_id": 1}}
+        s.save_search_denylist(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_search_denylist(str(path)) == {}      # empty guess
+        s.save_search_denylist(str(path), {})               # must be refused
+        monkeypatch.undo()
+        assert s.load_search_denylist(str(path)) == real    # still on disk
+
+    def test_blocklist_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "bl.json"
+        real = {"1|u": {"album_id": 1, "username": "u", "blocked_at": _ts()}}
+        s.save_download_blocklist(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_download_blocklist(str(path)) == {}
+        s.save_download_blocklist(str(path), {})
+        monkeypatch.undo()
+        assert s.load_download_blocklist(str(path)) == real
+
+    def test_bans_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "ru.txt"
+        banned_at = _ts()
+        s.save_rejected_users(str(path), {"alice": banned_at})
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_rejected_users(str(path)) == {}
+        s.save_rejected_users(str(path), {})
+        monkeypatch.undo()
+        assert s.load_rejected_users(str(path)) == {"alice": banned_at}
+
+    def test_rejections_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "rj.json"
+        real = {"alice": [_ts()]}
+        s.save_rejections(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_rejections(str(path), 0) == {}
+        s.save_rejections(str(path), {})
+        monkeypatch.undo()
+        assert s.load_rejections(str(path), 0) == real
+
+    def test_a_corrupt_file_is_still_overwritable(self, s, tmp_path):
+        # Unparseable is NOT unreadable: the bytes were read and are unusable, so
+        # the tallies really are gone and a fresh save must go through. Refusing
+        # here would wedge the file permanently.
+        path = tmp_path / "dl.json"
+        path.write_text("{not json")
+        assert s.load_search_denylist(str(path)) == {}
+        fresh = {"9": {"failures": 1, "last_attempt": _ts(), "album_id": 9}}
+        s.save_search_denylist(str(path), fresh)
+        assert s.load_search_denylist(str(path)) == fresh
+
+    def test_an_absent_file_is_still_writable(self, s, tmp_path):
+        path = tmp_path / "dl.json"
+        assert s.load_search_denylist(str(path)) == {}
+        fresh = {"9": {"failures": 1, "last_attempt": _ts(), "album_id": 9}}
+        s.save_search_denylist(str(path), fresh)
+        assert s.load_search_denylist(str(path)) == fresh
+
+    def test_a_later_successful_load_lifts_the_refusal(self, s, tmp_path, monkeypatch):
+        # The guard must not be permanent: refresh_ignored_users re-loads the bans
+        # every cycle, so fixing the permissions self-heals without a restart.
+        path = tmp_path / "ru.txt"
+        s.save_rejected_users(str(path), {"alice": _ts()})
+        self._deny_reads_of(monkeypatch, path)
+        s.load_rejected_users(str(path))
+        monkeypatch.undo()
+        s.load_rejected_users(str(path))                      # succeeds -> lifts
+        s.save_rejected_users(str(path), {"bob": _ts()})
+        assert list(s.load_rejected_users(str(path))) == ["bob"]
