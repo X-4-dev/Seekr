@@ -6,10 +6,20 @@
 <div id="import-activity" hx-get="/ui/partials/import-activity"
      hx-trigger="every 60s" hx-swap="outerHTML">
 {% if not stats.configured %}
+  {# A `.empty` box carrying the fix. The three *error* branches below stay as
+     plain prose deliberately: `.empty` reads as a placeholder, and a failure
+     must not. #}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
-    <p class="muted">The Soularr downloader isn't configured, so there's no
-      import activity to show yet.</p>
+    <div class="empty">
+      <p>The Soularr downloader isn't configured, so there's no import activity
+        to show yet.</p>
+      {% if is_admin %}
+      <div class="empty__action">
+        <a class="button-link ghost" href="/ui/downloader">Configure the downloader</a>
+      </div>
+      {% endif %}
+    </div>
   </section>
 {% elif not stats.reachable %}
   <section class="env-section" style="animation:none">
@@ -31,8 +41,8 @@
 {% elif not stats.exists %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
-    <p class="muted">No import activity recorded yet — stats are written after
-      the first completed run.</p>
+    <div class="empty">No import activity recorded yet — stats are written after
+      the first completed run.</div>
   </section>
 {% else %}
   {# ── Recently imported ── #}
@@ -172,7 +182,15 @@
   {% if not stats.imports and not review_items and not stats.failures %}
   <section class="env-section" style="animation:none">
     <header class="env-section__head"><h2>Import activity</h2></header>
-    <p class="muted">No imports or failures recorded yet.</p>
+    <div class="empty">
+      <p>No imports or failures recorded yet.</p>
+      {# The remedy is having something to download in the first place. #}
+      {% if can_wanted %}
+      <div class="empty__action">
+        <a class="button-link ghost" href="/ui/wanted">Review the wanted list</a>
+      </div>
+      {% endif %}
+    </div>
   </section>
   {% endif %}
 {% endif %}

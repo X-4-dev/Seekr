@@ -2566,3 +2566,165 @@ tr.is-disabled:hover { opacity: 1; }
 /* Per-artist rollup, so a collapsed group still says whether anything of
    theirs is moving. */
 .queue-group__live { margin-left: 0.2rem; }
+/* ---------- Phase 4: surfaces & polish ----------
+   Appended as one block rather than folded into the sections above, so this
+   pass stays reviewable as a unit. Every rule carries the reason it exists. */
+
+/* Empty state with an action. The bare .empty box states a fact; this one also
+   offers the fix, because an empty state that names a remedy without providing
+   it just relocates the work (Discover told the operator to "run the
+   similar-graph backfill" and gave no way to run it). */
+.empty__action { margin-top: 0.9rem; }
+.empty p { margin: 0 auto; max-width: var(--measure); }
+/* .ghost is only defined inside .controls/.modal/.nav-group__menu/
+   .album-filter, so a ghost control in an empty state fell through to the loud
+   filled default. Give the empty-state CTA the same outline treatment. */
+.empty .ghost {
+  background: transparent;
+  color: var(--fg-dim);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+.empty .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+
+/* Importer controls. Field widths came from flex rules, so whichever field
+   came first grew to fill the row whatever it held — the ListenBrainz "all
+   time" select rendered 340px wide beside a 110px number input. Size each to
+   its content and let the row wrap instead.
+
+   Scoped away from .sync-form: the full-sync page shares .lastfm-form but has
+   its own first-field rule (flex: 0 0 auto) and is not part of this change. */
+.lastfm-form:not(.sync-form) .field:first-of-type { flex: 0 1 auto; }
+.lastfm-form select { min-width: 9rem; }
+/* The one genuinely free-text field per importer (the Last.fm tag, the
+   similar-artist seed, the Spotify URL) is the one that should grow — marked
+   explicitly rather than inferred from document order. Needs the extra .field
+   to out-specify the :first-of-type rule above, which it usually also is. */
+.lastfm-form .field.field--wide { flex: 1 1 16rem; }
+
+/* The options every importer shares (monitor mode, want scope, top tracks,
+   resync/genres) become one labelled group, so the row reads as "what to
+   import" then "how" rather than seven peers on one line. */
+.import-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.9rem;
+  margin: 0;
+  padding: 0.7rem 0.9rem 0.9rem;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  /* A fieldset defaults to min-width: min-content, which stops it shrinking
+     and makes it overflow a narrow viewport instead of wrapping inside. */
+  min-width: 0;
+}
+.import-options > legend {
+  padding: 0 0.4rem;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* Library tally. Up from 0.62rem: at ~10px this was below the size at which it
+   could be read at a glance, which is the only thing it is for. The meaning
+   used to live solely in a title attribute — hover-only, so invisible on touch
+   entirely — and is now in the text. */
+.artist-row__count { font-size: 0.68rem; }
+.artist-row__count-own { margin-left: 0.4rem; }
+.artist-row__count-label { opacity: 0.7; }
+/* Below the grid's two-column point (a ~358px full-width row) the labels cost
+   nothing. From there up, drop the words and keep the digits so the artist name
+   never gives up space for them. No upper bound on purpose: .container is
+   capped at --maxw, so the grid column stops growing at ~247px and a wider
+   viewport buys the row nothing — measured, "The Rolling Stones" truncated at
+   1440px with the labels on and does not at 900px with them off. */
+@media (min-width: 621px) {
+  .artist-row__count-label { display: none; }
+}
+
+/* The hamburger only exists below the nav's wrap point; above it the nav is
+   the nav. Sized as a 44px touch target from the start — it is a phone-only
+   control, so there is no coarse-pointer branch to add it later. */
+.nav-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.6rem;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+.nav-toggle:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+
+/* Below the nav's wrap point (the same 999px the bar goes static at, see the
+   Responsive section above) the full bar is three rows / ~168px, which is why
+   sticky was given up there — it would cost a fifth of a phone viewport on
+   every scroll. Collapse the nav into the disclosure above instead, so the bar
+   is one row, and let that be sticky: switching pages no longer means
+   scrolling to the top of a page that may be tens of thousands of pixels
+   tall. */
+@media (max-width: 999px) {
+  .topbar { position: sticky; top: 0; }
+  /* nowrap is what holds the bar to one row: brand + search + toggle, with the
+     nav lifted out of flow below. */
+  .topbar__inner { flex-wrap: nowrap; gap: 0.6rem; }
+  .nav {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    left: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.1rem;
+    padding: 0.5rem;
+    background: linear-gradient(180deg, rgba(34, 30, 23, 0.98), rgba(26, 23, 18, 0.98));
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .topbar:not(.nav-open) .nav { display: none; }
+  .nav-toggle { display: inline-flex; }
+  /* The nav dropdowns are absolutely positioned against their own summary; in
+     a stretched column that leaves them narrower than the menu they sit in. */
+  .nav .nav-group__menu { left: 0; right: 0; min-width: 0; }
+  .nav-group--end > .nav-group__menu { left: 0; right: 0; }
+  /* The brand is the largest thing competing with the search field for the one
+     remaining row. */
+  .brand__word { font-size: 1.4rem; }
+}
+
+/* Error-toast history marker. The toast auto-hides after 7s; without this a
+   failure the operator looked away from left no trace at all. Quiet and out of
+   the way — it is a record, not an alert — and shares the toast's corner so
+   there is one place failures live. */
+.hx-error-log {
+  position: fixed;
+  top: 0.85rem;
+  right: 1rem;
+  z-index: 199;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 0.3rem 0.6rem;
+  font-weight: 400;
+  /* The base `button` rule is a filled gold pill with a shadow and a hover
+     lift; strip all of it — this is a marker, not a call to action. */
+  box-shadow: none;
+}
+.hx-error-log:hover {
+  color: var(--coral-2);
+  border-color: var(--coral);
+  filter: none;
+  transform: none;
+}
+.hx-error-log[hidden] { display: none; }

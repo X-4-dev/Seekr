@@ -1,0 +1,27 @@
+{# Similar-artist graph backfill status — the Discover empty state's action
+   swaps this, and it re-fetches itself every 3s while a job runs. Same shape as
+   _listenbrainz_genres_status.html: it polls only while running, and once idle
+   it holds the last run's tallies so a revisit still shows the outcome.
+
+   Rendered for admins only (the route that starts the job is admin-gated), so
+   the panel is simply absent for everyone else. #}
+<div id="similar-backfill-status"{% if backfill_running %} hx-get="/ui/partials/similar-backfill-status" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  {% if backfill_running %}
+    <span class="badge running">
+      {% if backfill_progress %}Building the similar-artist graph — {{ "{:,}".format(backfill_progress.processed) }} artists, {{ "{:,}".format(backfill_progress.remaining) }} to go…{% else %}Building the similar-artist graph…{% endif %}
+    </span>
+    <p class="muted">Asking Last.fm and ListenBrainz for each artist's
+      neighbours, in batches. This is a long, network-bound job on a large
+      library — safe to navigate away, the result will be waiting here when you
+      come back.</p>
+  {% elif backfill_error %}
+    <div class="error-box">{{ backfill_error }}</div>
+  {% elif backfill_summary %}
+    <div class="notice">
+      Processed {{ "{:,}".format(backfill_summary.processed) }} artist{{ '' if backfill_summary.processed == 1 else 's' }}
+      and stored {{ "{:,}".format(backfill_summary.stored) }} similar-artist edge{{ '' if backfill_summary.stored == 1 else 's' }}.
+      {% if backfill_summary.remaining %}{{ "{:,}".format(backfill_summary.remaining) }} still stale — run it again to continue.{% else %}Nothing left to fill.{% endif %}
+      Reload to see the recommendations it produced.
+    </div>
+  {% endif %}
+</div>

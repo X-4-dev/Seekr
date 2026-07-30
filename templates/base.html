@@ -20,6 +20,10 @@
 <body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
+  {# Quiet marker that survives the toast's 7s auto-hide, so a failure the
+     operator looked away from still leaves a trace. Reopens the most recent
+     message; the full list is in its tooltip. #}
+  <button id="hx-error-log" class="hx-error-log" type="button" hidden></button>
   {# Host for HTMX-swapped modals (e.g. the download-size confirmation). Empty
      until a preview fragment is swapped in; closing just empties it. #}
   <div id="modal"></div>
@@ -54,7 +58,16 @@
         <div id="topsearch-results" class="search-panel" aria-live="polite"
              hidden></div>
       </form>
-      <nav class="nav">
+      {# Compact-bar disclosure. Below the nav's wrap point the full bar is
+         three rows, which is why it goes static there; collapsing the nav
+         behind this button makes it one row again so it can stay sticky.
+         display:none above that point, where the nav is simply the nav. Sits
+         before the nav in the DOM so focus goes button -> menu. #}
+      <button type="button" class="nav-toggle" aria-expanded="false"
+              aria-controls="topnav" aria-label="Menu">
+        <span aria-hidden="true">☰</span>
+      </button>
+      <nav class="nav" id="topnav">
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
         {# Every "get more music in" source sits behind one disclosure. Flat,
            the admin row ran to 11 items, and .nav wraps rather than clipping —
@@ -333,6 +346,107 @@
       });
     })();
 
+    // One confirmation language. Anything carrying data-confirm (a form, or a
+    // submit button inside one) and anything carrying hx-confirm resolves
+    // through the same #modal dialog the download-size preview uses, instead
+    // of the browser's native confirm() — which cannot be styled, cannot be
+    // keyboard-trapped consistently, and reads as a browser warning rather
+    // than part of the app. Cancel, backdrop click and Escape are already
+    // handled by the #modal IIFE above; cancelling here just means the
+    // deferred action never runs.
+    (function () {
+      var host = document.getElementById("modal");
+      if (!host) return;
+
+      function ask(message, proceed) {
+        host.innerHTML =
+          '<div class="modal-overlay" data-modal>' +
+          '<div class="modal" role="dialog" aria-modal="true" ' +
+          'aria-labelledby="confirm-title">' +
+          '<h2 class="modal__title" id="confirm-title">Are you sure?</h2>' +
+          '<p class="modal__body"></p>' +
+          '<div class="modal__actions">' +
+          '<button type="button" class="ghost" data-modal-close>Cancel</button>' +
+          '<button type="button" class="danger" data-confirm-go>Continue</button>' +
+          '</div></div></div>';
+        // textContent, never string concatenation: these messages carry artist
+        // and user names, which contain quotes and angle brackets. This is what
+        // retires the |tojson escaping the old inline handlers needed.
+        host.querySelector(".modal__body").textContent = message;
+        var go = host.querySelector("[data-confirm-go]");
+        go.focus();
+        go.addEventListener("click", function () {
+          host.replaceChildren();
+          proceed();
+        });
+      }
+
+      // Native forms. data-confirm is read off the submit button first, then
+      // the form: the empty-artists forms carry several submit buttons and only
+      // the delete needs confirming.
+      var pending = null;
+      document.addEventListener("submit", function (e) {
+        var form = e.target;
+        if (form === pending) { pending = null; return; }
+        var submitter = e.submitter;
+        var source = (submitter && submitter.closest("[data-confirm]")) ||
+                     (form.matches("[data-confirm]") ? form : null);
+        if (!source) return;
+        e.preventDefault();
+        // Capture phase + stopPropagation so htmx's own submit handler never
+        // sees this one either. The re-submit below is let through by the guard
+        // above and reaches every listener normally, so an hx-post form still
+        // goes out as a swap rather than a page load.
+        e.stopPropagation();
+        ask(source.getAttribute("data-confirm"), function () {
+          pending = form;
+          // requestSubmit runs validation and fires submit; passing the
+          // original submitter preserves its formaction/formmethod.
+          if (form.requestSubmit) {
+            submitter ? form.requestSubmit(submitter) : form.requestSubmit();
+          } else {
+            form.submit();
+          }
+          pending = null;
+        });
+      }, true);
+
+      // htmx. `question` is unset when the element has no hx-confirm (or
+      // unsets an inherited one), and issueRequest(true) re-issues the request
+      // with htmx's own native confirm() skipped.
+      document.body.addEventListener("htmx:confirm", function (e) {
+        if (!e.detail || !e.detail.question) return;
+        e.preventDefault();
+        ask(e.detail.question, function () { e.detail.issueRequest(true); });
+      });
+    })();
+
+    // Compact nav toggle (below the nav's wrap point). Above it the button is
+    // display:none, so this only ever runs meaningfully on a narrow viewport.
+    (function () {
+      var btn = document.querySelector(".nav-toggle");
+      var bar = document.querySelector(".topbar");
+      if (!btn || !bar) return;
+      function close() {
+        bar.classList.remove("nav-open");
+        btn.setAttribute("aria-expanded", "false");
+      }
+      btn.addEventListener("click", function () {
+        var open = bar.classList.toggle("nav-open");
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+      document.addEventListener("click", function (e) {
+        // Outside click dismisses, the same manners the nav dropdowns have.
+        // The toggle's own click is handled above and must not be undone here.
+        if (!bar.classList.contains("nav-open")) return;
+        if (btn.contains(e.target) || e.target.closest(".nav")) return;
+        close();
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && bar.classList.contains("nav-open")) close();
+      });
+    })();
+
     // Nav dropdowns (Import, Admin): native <details> disclosures. Close one
     // when the user clicks anywhere outside it (native <details> only toggles
     // on its own summary) and on Escape, so they behave like proper menus.
@@ -418,12 +532,34 @@
       var box = document.getElementById("hx-error");
       if (!box) return;
       var timer;
-      function show(msg) {
+      function display(msg) {
         box.textContent = msg;
         box.hidden = false;
         clearTimeout(timer);
         timer = setTimeout(function () { box.hidden = true; }, 7000);
       }
+      // Errors used to vanish after 7s with no trace, so a failure the operator
+      // looked away from was simply lost. Keep the last few and let the toast be
+      // reopened from a quiet marker; the full list rides in its tooltip.
+      var history = [];
+      var mark = document.getElementById("hx-error-log");
+      function remember(msg) {
+        history.push(new Date().toLocaleTimeString() + " — " + msg);
+        if (history.length > 10) history.shift();
+        if (!mark) return;
+        mark.hidden = false;
+        mark.title = history.join("\n");
+        mark.textContent = history.length + " recent error" +
+                           (history.length === 1 ? "" : "s");
+      }
+      if (mark) {
+        // display(), not show(): reopening a remembered error must not record
+        // it a second time.
+        mark.addEventListener("click", function () {
+          if (history.length) display(history[history.length - 1]);
+        });
+      }
+      function show(msg) { display(msg); remember(msg); }
       box.addEventListener("click", function () { box.hidden = true; });
       document.body.addEventListener("htmx:responseError", function (e) {
         show("Request failed (" + e.detail.xhr.status + "). Nothing changed — try again.");

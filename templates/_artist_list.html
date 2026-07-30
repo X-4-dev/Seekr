@@ -35,8 +35,14 @@
       {% endif %}
     </span>
     {% if a.release_count %}
+    {# Was `43 · 1` at 0.62rem with the meaning only in a title attribute —
+       hover-only, so invisible on touch entirely. Label it in the text; the
+       title stays as the long form for anything that can show it. #}
     <span class="artist-row__count"
-          title="{{ a.release_count }} release{{ '' if a.release_count == 1 else 's' }} · {{ a.owned_count }} owned">{{ a.release_count }}<span class="artist-row__count-own"> · {{ a.owned_count }}</span></span>
+          title="{{ a.release_count }} release{{ '' if a.release_count == 1 else 's' }}, {{ a.owned_count }} owned">
+      {{ a.release_count }}<span class="artist-row__count-label"> rel</span>
+      <span class="artist-row__count-own">{{ a.owned_count }}<span class="artist-row__count-label"> own</span></span>
+    </span>
     {% endif %}
   </a>
   {% endfor %}

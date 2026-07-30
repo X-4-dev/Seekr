@@ -22,10 +22,12 @@
         <h1>{{ artist.name }}</h1>
       </div>
       {% if is_admin %}
-      {# Single-quoted attribute + |tojson: artist names contain quotes
-         (e.g. Guns N' Roses) which would otherwise break the handler. #}
+      {# data-confirm, resolved by the shared #modal dialog in base.html. The
+         old inline handler needed |tojson because artist names contain quotes
+         (Guns N' Roses); an attribute Jinja autoescapes and the dialog reads
+         with textContent needs no such workaround. #}
       <form method="post" action="/ui/artists/{{ artist.id }}/delete"
-            onsubmit='return confirm("Remove " + {{ artist.name|tojson }} + " and all its albums?");'>
+            data-confirm="Remove {{ artist.name }} and all its albums? This cannot be undone.">
         <input type="hidden" name="csrf" value="{{ csrf }}">
         {# Quiet variant: this deletes the artist and every album under it, but
            it sits beside the artist's own name — it should not be the brightest
