@@ -642,3 +642,67 @@ class TestSummaryFlagRouting:
         review.run_summary(str(v), str(log))
         assert called == []
         assert "A - One (2020)" in capsys.readouterr().out
+
+
+class TestUnreadableStateIsNotAnEmptyQueue:
+    """A log or directory that EXISTS but cannot be read is not the same answer as
+    one that is absent. Returning the empty answer for it told the operator the
+    review queue was clear about a queue nobody managed to look at."""
+
+    def _unreadable(self, monkeypatch, target):
+        real_open = open
+
+        def boom(path, *a, **k):
+            if str(path) == target:
+                raise PermissionError(13, "Permission denied", target)
+            return real_open(path, *a, **k)
+
+        monkeypatch.setattr("builtins.open", boom)
+
+    def test_read_log_tags_missing_log_is_no_tags(self, tmp_path):
+        assert review.read_log_tags(str(tmp_path / "absent.log")) == {}
+
+    def test_read_log_tags_unreadable_log_raises(self, tmp_path, monkeypatch):
+        path = tmp_path / "needs_review.log"
+        path.write_text("skip /downloads/A - One (2020)\n")
+        self._unreadable(monkeypatch, str(path))
+        try:
+            review.read_log_tags(str(path))
+        except RuntimeError as ex:
+            assert "Could not read the needs-review log" in str(ex)
+        else:
+            raise AssertionError("expected RuntimeError")
+
+    def test_duplicate_folders_missing_dir_is_empty(self, tmp_path):
+        assert review._duplicate_folders(str(tmp_path / "log"),
+                                        str(tmp_path / "absent")) == []
+
+    def test_divert_reports_an_unlistable_dir_instead_of_no_duplicates(
+            self, tmp_path, monkeypatch, capsys):
+        review_dir = tmp_path / "needs_review"
+        review_dir.mkdir()
+        log = tmp_path / "needs_review.log"
+        log.write_text(f"duplicate-keep {review_dir}/A - One (2020)\n")
+
+        def boom(path):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "listdir", boom)
+        rc = review.run_divert_duplicates(str(log), str(review_dir),
+                                          str(tmp_path / "dupes"), apply=True)
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "No duplicates parked" not in out
+        assert "Could not list the needs-review directory" in out
+
+    def test_run_review_reports_an_unreadable_log_instead_of_an_empty_queue(
+            self, tmp_path, monkeypatch, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/A - One (2020)\n")
+        self._unreadable(monkeypatch, str(log))
+        rc = review.run_review(str(tmp_path / "needs_review"), str(tmp_path),
+                               str(log), import_fn=lambda *a, **k: None)
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "nothing has been parked" not in out
+        assert "Could not read the review log" in out

@@ -279,11 +279,31 @@ def review_queue_snapshot(review_dir):
 
 
 def _log_size(log_path):
-    """Current size of the needs-review log in bytes; 0 if it does not exist yet."""
+    """Byte offset of the end of the needs-review log, or None when it can't be read.
+
+    0 means "the log does not exist yet" — a real answer, and the usual one on a
+    first run. An OS error is NOT that answer, and must not share its value:
+    reporting 0 for a log that exists but could not be sized makes _assign_tags
+    read the whole append-only file from byte 0 and apply a line from an EARLIER
+    run as this run's verdict (see its docstring — reading only the bytes this run
+    appended is the entire point). That verdict decides whether an album is
+    diverted to duplicates_dir, where an operator never reviews it again, or
+    parked in needs_review_dir.
+
+    None means "offset unknown", which _assign_tags degrades to assigning no tags
+    at all — the outcome the module already documents as safe.
+    """
     try:
         return os.path.getsize(log_path)
-    except OSError:
+    except FileNotFoundError:
         return 0
+    except OSError:
+        logger.warning(
+            "beets: could not size %s; this run's import tags will be skipped "
+            "rather than risk reading an earlier run's verdict.",
+            log_path, exc_info=True,
+        )
+        return None
 
 
 def _assign_tags(entries, log_path, offset):
@@ -300,8 +320,12 @@ def _assign_tags(entries, log_path, offset):
     folder matches, so it costs nothing to leave in.
 
     Best-effort — a log that cannot be read leaves every tag None, which classifies
-    as it did before any of this existed.
+    as it did before any of this existed. `offset` is None when _log_size could not
+    determine where this run's lines start; reading from 0 in that case would
+    resurrect an earlier run's tag, so no tag is assigned at all.
     """
+    if offset is None:
+        return
     try:
         with open(log_path, "rb") as fh:
             fh.seek(offset)

@@ -200,14 +200,21 @@ def read_log_tags(log_path):
     described by its most recent outcome, not its first. Reading first-wins against
     a last-wins verdict map makes the two disagree about the same album.
 
-    Missing or unreadable log = no tags, which is a valid answer (nothing parked).
+    A MISSING log = no tags, which is a valid answer (nothing has ever been
+    parked). An UNREADABLE log is not that answer and must not return it: empty
+    tags make every parked album look untagged, and _duplicate_folders then tells
+    the operator "no duplicates parked" about a queue that may be full of them.
     """
     tags = {}
     try:
         with open(log_path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
-    except OSError:
+    except FileNotFoundError:
         return tags
+    except OSError as ex:
+        raise RuntimeError(
+            f"Could not read the needs-review log at {log_path}: {ex}"
+        ) from ex
     for raw in text.splitlines():
         tag, _, path = raw.strip().partition(" ")
         path = path.strip()
@@ -311,7 +318,16 @@ def run_summary(verdicts_path, log_path):
         )
         return 0
 
-    tags = read_log_tags(log_path)
+    try:
+        tags = read_log_tags(log_path)
+    except RuntimeError as ex:
+        # Without the tags, duplicates are indistinguishable from weak matches and
+        # `was_imported` misreads every parked album as auto-imported — an
+        # inflated success rate with an empty parked list. Say so instead.
+        print(f"[Import] {ex}")
+        print("  The tags decide duplicate vs. weak match, so the summary would "
+              "be wrong. Fix the log and re-run.")
+        return 1
 
     summary = summarize_verdicts(verdicts, tags)
     print(f"beets import verdicts — {summary['total']} album(s) recorded, "
@@ -389,7 +405,7 @@ def _run_beet_import(folder, beets_config_dir):
     env = {**os.environ, "BEETSDIR": beets_config_dir}
     fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
         return soularr.subprocess.run(
             ["beet", "-c", overlay, "import", folder], env=env
@@ -416,7 +432,7 @@ def _print_activity_advisory(status_file_path):
     if not status_file_path:
         return
     try:
-        with open(status_file_path) as f:
+        with open(status_file_path, encoding="utf-8") as f:
             status = json.load(f)
     except (OSError, ValueError):
         return
@@ -441,11 +457,16 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         print("[Import] needs_review_dir is not configured; nothing to review.")
         return 1
     try:
-        with open(log_path) as f:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
-    except OSError:
+    except FileNotFoundError:
         print(f"No review log at {log_path}; nothing has been parked for review.")
         return 0
+    except OSError as ex:
+        # The log exists but could not be read. Saying "nothing has been parked"
+        # here would send the operator away from a queue that was never inspected.
+        print(f"Could not read the review log at {log_path}: {ex}")
+        return 1
 
     resolved = resolve_candidates(parse_review_log(text), needs_review_dir)
     # Partition into three buckets:
@@ -518,8 +539,15 @@ def _duplicate_folders(log_path, needs_review_dir):
     tags = read_log_tags(log_path)
     try:
         entries = sorted(os.listdir(needs_review_dir))
-    except OSError:
+    except FileNotFoundError:
+        # The directory does not exist, so nothing is parked in it — a real answer.
         return []
+    except OSError as ex:
+        # It exists but could not be listed. "No duplicates parked" would be a
+        # false all-clear about a queue nobody looked at.
+        raise RuntimeError(
+            f"Could not list the needs-review directory {needs_review_dir}: {ex}"
+        ) from ex
     found = []
     for name in entries:
         if not os.path.isdir(os.path.join(needs_review_dir, name)):
@@ -549,7 +577,13 @@ def run_divert_duplicates(log_path, needs_review_dir, duplicates_dir, apply=Fals
         print("[Import] needs_review_dir is not configured; nothing to divert.")
         return 1
 
-    names = _duplicate_folders(log_path, needs_review_dir)
+    try:
+        names = _duplicate_folders(log_path, needs_review_dir)
+    except RuntimeError as ex:
+        # Report the failure rather than an empty list — an operator reading "no
+        # duplicates parked" would take it as an all-clear and stop looking.
+        print(f"[Import] {ex}")
+        return 1
     if not names:
         print(f"No duplicates parked in {needs_review_dir}.")
         return 0

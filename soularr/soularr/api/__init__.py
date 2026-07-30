@@ -112,7 +112,7 @@ def _signal_daemon(var_dir):
     if not hasattr(signal, "SIGUSR1"):
         return False
     try:
-        with open(os.path.join(var_dir, LOCK_FILENAME)) as f:
+        with open(os.path.join(var_dir, LOCK_FILENAME), encoding="utf-8") as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False

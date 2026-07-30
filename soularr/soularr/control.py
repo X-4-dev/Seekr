@@ -57,7 +57,7 @@ def write_control(path, command, nonce=None):
     }
     tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
     try:
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
             f.flush()
             os.fsync(f.fileno())
@@ -91,7 +91,7 @@ def read_control(path):
     if not path or not os.path.exists(path):
         return None
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return None

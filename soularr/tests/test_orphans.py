@@ -111,3 +111,123 @@ class TestSweepFolders:
         report = orphans.sweep_folders([str(tmp_path / "nope")],
                                  quarantine_dir=str(tmp_path / "q"), apply=True)
         assert report["moved"] == 0
+
+
+class TestUnreadableFoldersAreCounted:
+    """A folder that cannot be listed was never examined. Reporting it as having
+    nothing redundant turns this tool's whole output — "here is what is left to
+    clean up" — into a false all-clear."""
+
+    def test_find_redundant_missing_folder_is_empty(self, tmp_path):
+        assert orphans.find_redundant(str(tmp_path / "absent")) == []
+
+    def test_find_redundant_unlistable_folder_raises(self, tmp_path, monkeypatch):
+        def boom(path):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "listdir", boom)
+        try:
+            orphans.find_redundant(str(tmp_path))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("expected PermissionError")
+
+    def test_sweep_counts_unreadable_folders_separately(self, tmp_path, monkeypatch):
+        album = tmp_path / "Artist - Album"
+        album.mkdir()
+        real_listdir = os.listdir
+
+        def boom(path):
+            if str(path) == str(album):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", boom)
+        report = orphans.sweep_folders([str(tmp_path)],
+                                       quarantine_dir=str(tmp_path / "q"))
+        assert report["unreadable"] == 1
+        assert report["redundant"] == 0
+
+
+def test_an_unlistable_root_is_counted_once_not_twice(tmp_path, monkeypatch):
+    # The root's subfolder enumeration and find_redundant(root) both fail on the
+    # same os.listdir; the tally must not charge the operator twice for one folder.
+    def boom(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "listdir", boom)
+    report = orphans.sweep_folders([str(tmp_path)], quarantine_dir=str(tmp_path / "q"))
+    assert report["unreadable"] == 1
+
+
+class TestKeeperRankPrefersWhatItCanAssess:
+    """A file whose mtime cannot be read used to be recorded as float("inf"),
+    which sorted it LAST and so made it the one quarantined -- moving the file we
+    know least about, on the strength of a stat we could not perform."""
+
+    def _group(self, tmp_path, names):
+        for n in names:
+            (tmp_path / n).write_text("same-bytes")
+        return [str(tmp_path / n) for n in names]
+
+    def test_an_unstattable_file_is_kept_not_quarantined(self, tmp_path, monkeypatch):
+        paths = self._group(tmp_path, ["a.flac", "b.flac"])
+        blind = paths[0]
+        real_getmtime = os.path.getmtime
+
+        def partly_blind(p):
+            if str(p) == blind:
+                raise PermissionError(13, "Permission denied", blind)
+            return real_getmtime(p)
+
+        monkeypatch.setattr(os.path, "getmtime", partly_blind)
+        ordered = sorted(paths, key=orphans._keeper_rank)
+        assert ordered[0] == blind          # keeper, not loser
+
+    def test_assessable_files_still_order_by_age(self, tmp_path, monkeypatch):
+        paths = self._group(tmp_path, ["a.flac", "b.flac"])
+        times = {paths[0]: 200.0, paths[1]: 100.0}
+        monkeypatch.setattr(os.path, "getmtime", lambda p: times[str(p)])
+        # Oldest first: the original download, before the retries that collided.
+        assert sorted(paths, key=orphans._keeper_rank)[0] == paths[1]
+
+    def test_a_suffix_free_name_still_outranks_an_unstattable_suffixed_one(
+            self, tmp_path, monkeypatch):
+        # Unknown-ness outranks AGE, not the collision-suffix rule: a clean name
+        # is still the better keeper than a ticks-renamed one.
+        clean = tmp_path / "song.flac"
+        suffixed = tmp_path / f"song_{TICKS}.flac"
+        clean.write_text("x")
+        suffixed.write_text("x")
+        real_getmtime = os.path.getmtime
+
+        def blind_on_suffixed(p):
+            if str(p) == str(suffixed):
+                raise PermissionError(13, "denied", str(suffixed))
+            return real_getmtime(p)
+
+        monkeypatch.setattr(os.path, "getmtime", blind_on_suffixed)
+        ordered = sorted([str(clean), str(suffixed)], key=orphans._keeper_rank)
+        assert ordered[0] == str(clean)
+
+    def test_sweep_quarantines_the_readable_duplicate(self, tmp_path, monkeypatch):
+        # End to end through find_redundant/sweep_folders, not just the sort key.
+        album = tmp_path / "Artist - Album"
+        album.mkdir()
+        (album / "song.flac").write_text("same")
+        (album / f"song_{TICKS}.flac").write_text("same")
+        real_getmtime = os.path.getmtime
+        blind = str(album / f"song_{TICKS}.flac")
+
+        def partly_blind(p):
+            if str(p) == blind:
+                raise PermissionError(13, "denied", blind)
+            return real_getmtime(p)
+
+        monkeypatch.setattr(os.path, "getmtime", partly_blind)
+        q = tmp_path / "q"
+        report = orphans.sweep_folders([str(tmp_path)], quarantine_dir=str(q), apply=True)
+        assert report["moved"] == 1
+        # The clean name is kept; the suffixed one moves regardless of its stat.
+        assert (album / "song.flac").exists()

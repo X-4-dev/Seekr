@@ -17,7 +17,7 @@ def reset_failure_list():
     occur, so it must be cleared up front rather than overwritten at the end.
     """
     try:
-        open(soularr.failure_file_path, "w").close()
+        open(soularr.failure_file_path, "w", encoding="utf-8").close()
     except IOError as ex:
         logger.warning(f"Could not reset failure list at {soularr.failure_file_path}: {ex}")
 
@@ -103,7 +103,7 @@ def _delete_and_record(albums):
         if soularr.delete_from_wanted(album["id"]):
             deleted.append(album)
     if deleted:
-        with open(soularr.failure_file_path, "a") as f:
+        with open(soularr.failure_file_path, "a", encoding="utf-8") as f:
             for album in deleted:
                 f.write(f"{album['artistName']} - {album['title']}\n")
     return deleted

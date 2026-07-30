@@ -37,7 +37,7 @@ def write_status(path, status):
     payload["updated_at"] = datetime.now(timezone.utc).isoformat()
     tmp_path = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
@@ -89,7 +89,7 @@ def write_queue(path, albums):
     }
     tmp_path = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             # Compact, unlike write_status's indented payload: this list grows with
             # the admitted window and nothing reads it by eye.
             json.dump(payload, f)

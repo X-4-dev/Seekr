@@ -11,8 +11,11 @@ Records three grains of data per Soularr run:
 Everything here is strictly best-effort. The recorder is created only when
 enable_stats is set; otherwise soularr.stats_recorder is None and every capture
 function below is a no-op. Crucially, no failure in this module may ever abort a
-download run, so every public entry point swallows its own exceptions and logs at
-debug level — a broken/locked/unwritable stats DB must not cost a single download.
+download run, so every public entry point swallows its own exceptions — a
+broken/locked/unwritable stats DB must not cost a single download. The FIRST
+failure per entry point is logged at warning and the rest at debug, so a DB that
+breaks after startup is discoverable without the volume growing with the run
+(see _log_stats_failure).
 
 Concurrency: completed-album imports run on worker threads
 (monitor.threaded_import), so record_album is called off the main thread. A single
@@ -326,7 +329,28 @@ class StatsRecorder:
 def init_stats_db(path):
     """Open (creating if needed) the stats DB and ensure the schema exists."""
     conn = sqlite3.connect(path, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
+    # PRAGMA journal_mode reports failure by VALUE, never by exception: it returns
+    # the mode actually in effect, so a rejected WAL is indistinguishable from a
+    # successful one unless the result is read. Some filesystems — network mounts
+    # especially — cannot do WAL, and SQLite quietly stays on rollback journalling.
+    #
+    # That matters because this module's whole cross-process design rests on WAL
+    # (see the module docstring): under rollback journalling a writer takes an
+    # EXCLUSIVE lock that blocks readers, so the API server's reads start hitting
+    # "database is locked" after the 5s default timeout, _read_rows swallows the
+    # sqlite3.Error and returns [], and the stats page reads as empty exactly while
+    # a run is writing. Nothing else would ever say why, so say it here.
+    row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    mode = (row[0] if row else "") or ""
+    if mode.lower() != "wal":
+        logger.warning(
+            f"stats: could not enable WAL journal mode on {path} (it is "
+            f"'{mode or 'unknown'}'). This usually means the filesystem does not "
+            f"support WAL — a network mount, typically. Statistics will still be "
+            f"recorded, but a run writing to the DB now blocks the API from "
+            f"reading it, so the statistics page may appear empty while a run is "
+            f"active. Putting the stats DB on local storage restores it."
+        )
     conn.executescript(_SCHEMA)
     # v1 -> v2: CREATE TABLE IF NOT EXISTS doesn't touch a pre-existing runs
     # table, so add columns introduced after v1 in place. Column-presence is the
@@ -356,6 +380,46 @@ def create_stats_recorder(path):
 # Callers invoke these unconditionally as soularr.<name>; the recorder lookup and
 # error handling live here so the rest of the codebase stays free of stats guards.
 # --------------------------------------------------------------------------- #
+
+# Entry points that have already reported a failure at warning level.
+#
+# Everything here swallows at debug so a broken stats DB can never cost a
+# download or spam the log of an otherwise healthy run. But debug is not shown in
+# production, so a DB that breaks AFTER startup was completely invisible:
+# create_stats_recorder warns only at open time, and every capture below then
+# dropped its record with no signal at all. The stats page would simply stop
+# advancing and nothing would say why.
+#
+# The FIRST failure per entry point is promoted to warning — enough for an
+# operator to learn once that telemetry stopped — and the rest stay at debug so
+# the volume stays bounded no matter how long the run is.
+#
+# Not reset on a later success: that would mean touching every success path for
+# the marginal case of a DB that breaks, recovers, and breaks again. The set is a
+# process-lifetime "telemetry has failed at least once" mark, and the recorder is
+# rebuilt on the next start anyway.
+#
+# record_album runs on monitor worker threads, so this is written from more than
+# one thread and takes a lock like every other shared mutable in this codebase.
+_warned_failures = set()
+_warned_failures_lock = threading.Lock()
+
+
+def _log_stats_failure(what):
+    """Log a swallowed stats failure: once at warning, thereafter at debug."""
+    with _warned_failures_lock:
+        first = what not in _warned_failures
+        _warned_failures.add(what)
+    if first:
+        logger.warning(
+            f"stats: {what} failed — statistics may be incomplete from here on. "
+            f"Downloads are unaffected. Further stats failures log at debug.",
+            exc_info=True,
+        )
+    else:
+        logger.debug(f"stats: {what} failed", exc_info=True)
+
+
 def stats_start_run():
     rec = soularr.stats_recorder
     if rec is None:
@@ -363,7 +427,7 @@ def stats_start_run():
     try:
         rec.start_run()
     except Exception:
-        logger.debug("stats: start_run failed", exc_info=True)
+        _log_stats_failure("start_run")
 
 
 def stats_set_run_fields(**fields):
@@ -373,7 +437,7 @@ def stats_set_run_fields(**fields):
     try:
         rec.set_run_fields(**fields)
     except Exception:
-        logger.debug("stats: set_run_fields failed", exc_info=True)
+        _log_stats_failure("set_run_fields")
 
 
 def stats_finish_run(exit_status="ok"):
@@ -387,7 +451,7 @@ def stats_finish_run(exit_status="ok"):
             retention_days=soularr.stats_retention_days or 0,
         )
     except Exception:
-        logger.debug("stats: finish_run failed", exc_info=True)
+        _log_stats_failure("finish_run")
 
 
 def stats_prune():
@@ -404,7 +468,7 @@ def stats_prune():
             retention_days=soularr.stats_retention_days or 0,
         )
     except Exception:
-        logger.debug("stats: prune failed", exc_info=True)
+        _log_stats_failure("prune")
 
 
 def stats_close():
@@ -414,7 +478,7 @@ def stats_close():
     try:
         rec.close()
     except Exception:
-        logger.debug("stats: close failed", exc_info=True)
+        _log_stats_failure("close")
 
 
 def _track_count(album):
@@ -441,7 +505,7 @@ def stats_record_wanted(album, outcome, track_count=None):
             track_count=track_count if track_count is not None else _track_count(album),
         )
     except Exception:
-        logger.debug("stats: record_wanted failed", exc_info=True)
+        _log_stats_failure("record_wanted")
 
 
 def stats_record_grab(album_data, outcome, album_id=None):
@@ -463,7 +527,7 @@ def stats_record_grab(album_data, outcome, album_id=None):
             match_ratio=album_data.get("match_ratio"),
         )
     except Exception:
-        logger.debug("stats: record_grab failed", exc_info=True)
+        _log_stats_failure("record_grab")
 
 
 # --------------------------------------------------------------------------- #
@@ -473,26 +537,79 @@ def stats_record_grab(album_data, outcome, album_id=None):
 # connection, so the endpoint can serve every panel from a single connection via
 # stats_overview() instead of opening one per query.
 # --------------------------------------------------------------------------- #
+
+# Whether the read path is currently unable to reach the DB.
+#
+# Every failed read used to log its own warning. One /api/stats request runs six
+# panel queries, so a DB the reader cannot open produced a warning per query per
+# request for as long as it lasted — 84 lines in one short observed window, none
+# of which said what the reader should conclude. This reports the START of an
+# outage once and then drops to debug, so the log says "reads are broken" rather
+# than repeating "a read broke".
+#
+# Unlike the capture-side _warned_failures, this RESETS on a successful read.
+# That side is a process-lifetime mark on a recorder that is rebuilt at the next
+# start; this side lives in the long-running API process and the fault genuinely
+# clears on its own (the DB becomes readable again the moment whatever held it
+# lets go). An operator wants the recovery as well as the onset, and wants a
+# second outage reported rather than swallowed because a first one happened
+# hours ago.
+_read_failing = False
+_read_failing_lock = threading.Lock()
+
+
+def _note_read_failure(error):
+    """First failure of an outage logs at warning; the rest at debug."""
+    global _read_failing
+    with _read_failing_lock:
+        first = not _read_failing
+        _read_failing = True
+    if first:
+        logger.warning(
+            f"stats: cannot read the statistics DB: {error}. The statistics page "
+            f"will show as empty until this clears — downloads are unaffected. "
+            f"Further read failures log at debug until it recovers."
+        )
+    else:
+        logger.debug(f"stats: read query failed: {error}")
+
+
+def _note_read_success():
+    """Re-arm the warning, and say so once when an outage ends."""
+    global _read_failing
+    with _read_failing_lock:
+        recovered = _read_failing
+        _read_failing = False
+    if recovered:
+        logger.info("stats: the statistics DB is readable again.")
+
+
 def _read_rows(db, query, params=()):
     if isinstance(db, sqlite3.Connection):
         try:
-            return [dict(r) for r in db.execute(query, params)]
+            rows = [dict(r) for r in db.execute(query, params)]
         except sqlite3.Error as ex:
-            logger.warning(f"stats: read query failed: {ex}")
+            _note_read_failure(ex)
             return []
+        _note_read_success()
+        return rows
     path = db
     if not path or not os.path.exists(path):
+        # Neither a failure nor a successful read: an absent DB is a definite
+        # answer, so it must not clear an outage flag or raise one.
         return []
     try:
         conn = sqlite3.connect(path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
-            return [dict(r) for r in conn.execute(query, params)]
+            rows = [dict(r) for r in conn.execute(query, params)]
         finally:
             conn.close()
     except sqlite3.Error as ex:
-        logger.warning(f"stats: read query failed: {ex}")
+        _note_read_failure(ex)
         return []
+    _note_read_success()
+    return rows
 
 
 def stats_recent_runs(db, limit=50):
@@ -645,7 +762,7 @@ def stats_recent_failures(db, limit=50):
 
 
 def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
-                   imports_limit=25, failures_limit=25):
+                   imports_limit=25, failures_limit=25, runs_limit=25):
     """
     Read everything the /api/stats endpoint needs over a single short-lived
     connection, instead of one connect/close per panel. Returns the response
@@ -655,19 +772,21 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
     window (24h/7d/30d/all) scopes the aggregate panels — totals, quality
     breakdown, top peers — to a rolling wall-clock window; "window" is echoed
     back so the UI can reflect the resolved (normalised) value. The recent
-    imports/review/failures lists stay "recent N" (they feed the member-facing
-    /ui/imports page and are inherently time-ordered), not windowed.
+    runs/imports/review/failures lists stay "recent N" (they are inherently
+    time-ordered, and runs carries the in-progress one, which any window would
+    have to special-case), not windowed.
     """
     window = window if window in WINDOW_DELTAS else DEFAULT_WINDOW
-    empty = {"exists": False, "window": window, "totals": {},
-             "quality": [], "peers": [], "imports": [], "review": [], "failures": []}
+    empty = {"exists": False, "window": window, "totals": {}, "quality": [],
+             "peers": [], "runs": [], "imports": [], "review": [], "failures": []}
     if not path or not os.path.exists(path):
         return empty
     try:
         conn = sqlite3.connect(path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error as ex:
-        logger.warning(f"stats: could not open DB for read: {ex}")
+        # Same outage, reported by the same rule as the per-query failures below.
+        _note_read_failure(ex)
         return empty
     cutoff = _window_cutoff(window)
     try:
@@ -677,6 +796,11 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
             "totals": stats_totals(conn, cutoff=cutoff),
             "quality": stats_quality_breakdown(conn, cutoff=cutoff),
             "peers": stats_top_peers(conn, limit=peers_limit, cutoff=cutoff),
+            # Per-cycle history. Its live-value COALESCE fallbacks only evaluate
+            # for the in-progress run (finished runs have the summary columns
+            # written), and each falls back to an idx_albums_run lookup, so the
+            # cost is a handful of indexed probes rather than a scan per row.
+            "runs": stats_recent_runs(conn, limit=runs_limit),
             "imports": stats_recent_imports(conn, limit=imports_limit),
             "review": stats_recent_review(conn, limit=imports_limit),
             "failures": stats_recent_failures(conn, limit=failures_limit),

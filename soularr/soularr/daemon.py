@@ -201,6 +201,9 @@ def _run_continuous():
     periodic cache_flush_interval flush does not apply to a single stream, so the
     Phase 4.2 backlog refresher also prunes + flushes the folder cache each wake
     (Phase 4.5) to keep a long stream's cached listings fresh and persisted.
+
+    Returns True when the stream ran and ended normally (including on shutdown),
+    False when it aborted. run_daemon turns that into the process exit code.
     """
     # Seekr integration Phase 2: apply a control command persisted in control.json
     # before the stream starts (e.g. start paused if the operator left a pause in
@@ -228,15 +231,27 @@ def _run_continuous():
             outcome = "shutdown" if soularr.shutdown_event.is_set() else "ok"
             soularr.stats_finish_run(exit_status=outcome)
             soularr.update_status(last_cycle_outcome=outcome)
+            return True
         except Exception:
             soularr.stats_finish_run(exit_status="fatal")
             soularr.update_status(last_cycle_outcome="fatal")
             logger.exception("Error during continuous stream; daemon will exit.")
+            return False
     except Exception:
         # Close the run if setup (recover/collect) failed after it was opened;
         # no-op when it never started or the inner handler already finished it.
         soularr.stats_finish_run(exit_status="fatal")
+        # Same reason as the inner handler and the discrete loop's: a setup failure
+        # can be permanent (an unreadable grab_list.json fails every start
+        # identically, and the daemon then restart-loops), and status.json is what
+        # the Seekr UI reads. Without this it kept last_cycle_outcome null, which
+        # reads as a daemon quietly finishing rather than one that cannot start.
+        # Only the outcome is set, not state: run_daemon stamps state="draining" on
+        # the way out regardless, so anything written here would be overwritten a
+        # moment later and is decorative.
+        soularr.update_status(last_cycle_outcome="fatal")
         logger.exception("Unexpected error setting up continuous stream.")
+        return False
 
 
 def run_daemon():
@@ -252,6 +267,15 @@ def run_daemon():
     stats run row. Downloads are never cancelled on shutdown — they persist in
     slskd + the journal and resume via reconcile on the next start. The folder
     cache, lock release and stats close are handled by cli.main's outer finally.
+
+    Returns True when the daemon stopped because it was asked to, False when it
+    stopped because it could not run — slskd never became healthy, or the
+    continuous stream aborted. cli.main turns False into a non-zero exit.
+    Previously every one of those paths returned None and the process exited 0,
+    so a supervisor or healthcheck reading the exit code saw a clean shutdown
+    from a daemon that had in fact never got going. A per-cycle failure in the
+    discrete loop is NOT this: that loop keeps running and self-heals, so it
+    still reports a clean exit when it is later asked to stop.
     """
     soularr.shutdown_event.clear()
     # Seekr integration Phase 2: start from a clean control slate. Clear the run-now
@@ -274,7 +298,8 @@ def run_daemon():
         importing=0,
     )
     if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
-        if soularr.shutdown_event.is_set():
+        asked_to_stop = soularr.shutdown_event.is_set()
+        if asked_to_stop:
             logger.info("Shutdown requested during startup; exiting daemon.")
             soularr.update_status(state="draining")
         else:
@@ -284,7 +309,9 @@ def run_daemon():
         # path so a later in-process caller (e.g. the windowed monitor) doesn't
         # keep emitting against a daemon that has already stopped.
         soularr._status_enabled = False
-        return
+        # Giving up on an unreachable slskd is a failure to start; being told to
+        # stop while waiting is not.
+        return asked_to_stop
     soularr.update_status(state="running", slskd_healthy=True)
 
     # Phase 4.2: continuous mode — one long-lived windowed stream with a background
@@ -292,11 +319,11 @@ def run_daemon():
     # interval is set AND the windowed path is active (continuous refresh has no
     # meaning for the batch path or the deferred per-artist path).
     if soularr._continuous_mode_enabled():
-        soularr._run_continuous()
+        ok = soularr._run_continuous()
         soularr.update_status(state="draining")
         soularr._status_enabled = False
         logger.info("Daemon loop exited.")
-        return
+        return ok
 
     last_flush = soularr.time.time()
     cycle = 0
@@ -361,6 +388,14 @@ def run_daemon():
                 )
         except Exception:
             logger.exception("Unexpected error in daemon loop; continuing.")
+            # Setup failed before the inner handler could record anything, so
+            # without this the daemon keeps looping while status.json still shows
+            # the last good cycle. A setup failure can be permanent — an
+            # unreadable grab_list.json aborts every cycle identically — and a
+            # daemon that does nothing forever must not read as healthy on the
+            # page an operator actually watches.
+            soularr.stats_finish_run(exit_status="fatal")
+            soularr.update_status(last_cycle_outcome="fatal")
 
         # Periodic folder-cache maintenance so a long-lived process persists the
         # directory-listing work it accumulates between the start-up and shutdown
@@ -378,3 +413,6 @@ def run_daemon():
     soularr.update_status(state="draining")
     soularr._status_enabled = False
     logger.info("Daemon loop exited.")
+    # The discrete loop only leaves the while when shutdown_event is set, so
+    # reaching here always means it was asked to stop.
+    return True

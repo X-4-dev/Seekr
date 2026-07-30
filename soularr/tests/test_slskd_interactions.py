@@ -622,6 +622,77 @@ class TestCheckForMatch:
 
 
 # --------------------------------------------------------------------------- #
+# The slskd version probe inside _fetch_directory
+#
+# is_slskd_version_supported() is a network call (GET /application/version) that
+# decides whether the directory response is indexed with [0]. It used to be the
+# first statement of _fetch_directory, ABOVE the retry loop, so a blip on that
+# endpoint raised straight out of the function: none of folder_fetch_retries,
+# failed_folders, user_fetch_failures or broken_user_threshold ever saw it, and
+# the exception propagated up to the album worker as a failed grab (or, on the
+# sequential search path, aborted the whole cycle).
+# --------------------------------------------------------------------------- #
+class TestVersionProbeInFetchDirectory:
+    def test_probe_failure_is_accounted_not_raised(self, s, mock_slskd):
+        # A dead version endpoint must be handled by the same accounting every
+        # other transient fetch error in _fetch_directory goes through.
+        s.slskd_version_supported = None
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        mock_slskd.application.version.side_effect = requests.exceptions.ConnectionError("reset")
+        status, directory = s._fetch_directory("u", "d")
+        assert (status, directory) == ("skip", None)
+        assert ("u", "d") in s.failed_folders
+        assert s.user_fetch_failures.get("u") == 1
+        # The peer's own endpoint was never even reached.
+        mock_slskd.users.directory.assert_not_called()
+
+    def test_probe_transient_error_is_retried(self, s, mock_slskd):
+        # The probe gets the same folder_fetch_retries back-off as the fetch it
+        # precedes, so one blip no longer costs the album.
+        s.slskd_version_supported = None
+        s.folder_fetch_retries = 2
+        s.broken_user_threshold = 1
+        mock_slskd.application.version.side_effect = [
+            requests.exceptions.ConnectionError("reset"),
+            requests.exceptions.ReadTimeout("slow"),
+            "0.23.0",
+        ]
+        mock_slskd.users.directory.return_value = [{"files": [{"filename": "Track One.flac"}]}]
+        status, directory = s._fetch_directory("u", "d")
+        assert status == "ok"
+        assert mock_slskd.application.version.call_count == 3
+        assert "u" not in s.broken_user
+        assert ("u", "d") not in s.failed_folders
+
+    def test_probe_http_error_is_not_charged_to_the_peer_as_a_500(self, s, mock_slskd):
+        # The HTTPError handler in _fetch_directory is specifically about slskd's
+        # 500 on an unparseable PEER path. A 5xx from /application/version says
+        # nothing about this peer, so it must take the transient path (which
+        # tallies user_fetch_failures) rather than the peer-500 path (which does
+        # not tally, and negative-caches on the first try with no retry).
+        s.slskd_version_supported = None
+        s.folder_fetch_retries = 0
+        s.broken_user_threshold = 2
+        resp = requests.Response()
+        resp.status_code = 503
+        mock_slskd.application.version.side_effect = requests.exceptions.HTTPError(response=resp)
+        status, _ = s._fetch_directory("u", "d")
+        assert status == "skip"
+        assert s.user_fetch_failures.get("u") == 1
+
+    def test_probe_failure_does_not_memoize_a_wrong_answer(self, s, mock_slskd):
+        # A failed probe must leave the memo unset so the next fetch re-asks.
+        # Memoizing False here would make every directory response for the rest
+        # of the process parse with the wrong shape, silently matching nothing.
+        s.slskd_version_supported = None
+        s.folder_fetch_retries = 0
+        mock_slskd.application.version.side_effect = requests.exceptions.ConnectionError("reset")
+        s._fetch_directory("u", "d")
+        assert s.slskd_version_supported is None
+
+
+# --------------------------------------------------------------------------- #
 # Folder-cache TTL on read (Phase 4.5)
 # --------------------------------------------------------------------------- #
 class TestFolderCacheTTL:

@@ -302,7 +302,13 @@ def main():
             if daemon_mode:
                 # Long-lived process: it owns the per-cycle reset/reconcile/stats
                 # loop (run_daemon), so cli.main only does one-time setup here.
-                soularr.run_daemon()
+                # False means it stopped because it could not run rather than
+                # because it was asked to; exit non-zero so a supervisor or
+                # healthcheck reading the code sees that, as the run-once path
+                # below already does. SystemExit is a BaseException, so it passes
+                # through the `except Exception` below and still runs the finally.
+                if not soularr.run_daemon():
+                    sys.exit(1)
             else:
                 # Clear last run's failure record up front: failures are appended as
                 # they happen (search failures immediately, download failures at the
