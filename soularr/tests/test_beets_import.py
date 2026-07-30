@@ -174,6 +174,32 @@ class TestDuplicateOutcome:
             log_tags={folder.name: "skip"}))
         assert s.beets_import_album(str(folder)) == "needs_review"
 
+    def test_an_unsizeable_log_reads_no_tags_rather_than_a_stale_one(
+            self, s, tmp_path, monkeypatch):
+        # _log_size marks where THIS run's lines begin. When it can't be read, a 0
+        # offset would read the whole append-only log and apply the previous run's
+        # "duplicate-keep" as today's verdict — diverting the album to
+        # duplicates_dir, where an operator never reviews it. No tag is the safe
+        # answer; the album is parked for review as it would be with no log at all.
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        # An earlier run parked this album as an already-in-library duplicate.
+        (tmp_path / "needs_review.log").write_text(
+            f"duplicate-keep {folder}\n", encoding="utf-8")
+
+        real_getsize = os.path.getsize
+
+        def unsizeable(path):
+            if str(path).endswith("needs_review.log"):
+                raise OSError("EIO")
+            return real_getsize(path)
+
+        monkeypatch.setattr(s.os.path, "getsize", unsizeable)
+        # This run leaves the album in staging and logs no line of its own for it
+        # (beets stops walking at an error), so nothing overwrites the stale tag.
+        monkeypatch.setattr(s.subprocess, "run", _fake_run())
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
     def test_an_untagged_album_in_a_tagged_run_is_needs_review(self, s, tmp_path, monkeypatch):
         # beets stops walking at an error, so an album can be left in staging with
         # no line of its own. Absent evidence of a duplicate, it needs review.
