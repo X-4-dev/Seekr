@@ -50,7 +50,10 @@ def _atomic_write(file_path, write_fn):
     """
     tmp_path = f"{file_path}.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.tmp"
     try:
-        with open(tmp_path, "w") as f:
+        # encoding is explicit on both sides of every persisted file (see
+        # read_text_file): rejected_users.txt writes Soulseek usernames raw, and
+        # the locale that would otherwise decide the format is not set anywhere.
+        with open(tmp_path, "w", encoding="utf-8") as f:
             write_fn(f)
             f.flush()
             os.fsync(f.fileno())
@@ -62,6 +65,61 @@ def _atomic_write(file_path, write_fn):
         except OSError:
             pass
         raise
+
+
+# ---------------------------------------------------------------------------- #
+# Reading a persisted file, with the three failures told apart
+#
+# Nearly every defect found in this module came from one conflation: an
+# `except OSError` (or `except (JSONDecodeError, IOError)`) that returned the same
+# empty structure whether the file was missing, unreachable, or garbage. Those are
+# three different facts and callers act on them differently, so the classification
+# is done ONCE here and each caller applies its own policy to the answer.
+#
+#   "absent"     - no such file. The empty answer is the TRUE answer.
+#   "unreadable" - it exists but an OSError stopped us. The content is UNKNOWN;
+#                  the bytes on disk may be perfectly good. Never write over this.
+#   "corrupt"    - the bytes were read and are unusable (bad JSON, or not
+#                  decodable as UTF-8). The state really is gone.
+#   "ok"         - value is the file's content.
+#
+# Getting this right by hand is easy to get subtly wrong — UnicodeDecodeError is a
+# ValueError and NOT an OSError, and os.path.exists() races the open() that
+# follows it. Both are handled here so no caller has to remember them.
+#
+# encoding="utf-8" is explicit rather than inherited. The JSON files are immune
+# either way (json.dump defaults to ensure_ascii=True, so they are pure ASCII on
+# disk), but rejected_users.txt and failure_list.txt write Soulseek usernames and
+# artist/album names raw, and those are routinely non-ASCII. Today the container
+# survives that only because its C/POSIX locale makes Python enable UTF-8 mode by
+# itself (PEP 540) — nothing in the image or the code asks for it. Setting LANG,
+# or an image that ships locales, would silently change the on-disk format.
+ABSENT, UNREADABLE, CORRUPT, OK = "absent", "unreadable", "corrupt", "ok"
+
+
+def read_text_file(file_path):
+    """Read a text file. Returns (state, text, error); see the states above."""
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            return OK, fh.read(), None
+    except FileNotFoundError:
+        # Also covers losing a race with a delete after an exists() check.
+        return ABSENT, None, None
+    except UnicodeDecodeError as ex:
+        return CORRUPT, None, ex
+    except OSError as ex:
+        return UNREADABLE, None, ex
+
+
+def read_json_file(file_path):
+    """Read and parse a JSON file. Returns (state, value, error)."""
+    state, text, error = read_text_file(file_path)
+    if state != OK:
+        return state, None, error
+    try:
+        return OK, json.loads(text), None
+    except ValueError as ex:
+        return CORRUPT, None, ex
 
 
 # ---------------------------------------------------------------------------- #
@@ -168,24 +226,33 @@ def prune_expired_denylist(denylist, decay_hours):
     return kept
 
 
-def load_search_denylist(file_path, decay_hours=0):
-    if not os.path.exists(file_path):
-        _clear_unread(file_path)
-        return {}
-    try:
-        with open(file_path, "r") as file:
-            denylist = json.load(file)
-    except OSError as ex:
-        _mark_unread(file_path, "search denylist")
-        logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
-        return {}
-    except ValueError as ex:
-        # Read but unusable: the tallies are genuinely gone, so an empty denylist
-        # is the best available answer and saving over the file is correct.
-        _clear_unread(file_path)
-        logger.warning(f"Error loading search denylist: {ex}. Starting with empty denylist.")
-        return {}
+def _load_guarded_json(file_path, what):
+    """
+    Read one of the accumulated-state JSON files under the don't-overwrite guard.
+
+    Returns the parsed object, or None when there is nothing usable — the caller
+    then starts from its own empty structure. Applying the guard here is what
+    keeps all four files treating "unreadable" identically; getting one of them
+    wrong is invisible until the day it quietly erases that file.
+    """
+    state, value, error = read_json_file(file_path)
+    if state == UNREADABLE:
+        _mark_unread(file_path, what)
+        logger.warning(f"Error loading {what}: {error}. Starting empty.")
+        return None
+    # Absent, corrupt and ok all mean the file may be written: nothing was ever
+    # recorded, or what was recorded is unrecoverable anyway.
     _clear_unread(file_path)
+    if state == CORRUPT:
+        logger.warning(f"Could not parse the {what} at {file_path}: {error}. Starting empty.")
+        return None
+    return None if state == ABSENT else value
+
+
+def load_search_denylist(file_path, decay_hours=0):
+    denylist = _load_guarded_json(file_path, "search denylist")
+    if denylist is None:
+        return {}
     return soularr.prune_expired_denylist(denylist, decay_hours)
 
 
@@ -274,21 +341,9 @@ def prune_expired_download_blocks(blocklist, decay_hours):
 
 
 def load_download_blocklist(file_path, decay_hours=0):
-    if not os.path.exists(file_path):
-        _clear_unread(file_path)
+    blocklist = _load_guarded_json(file_path, "download blocklist")
+    if blocklist is None:
         return {}
-    try:
-        with open(file_path, "r") as file:
-            blocklist = json.load(file)
-    except OSError as ex:
-        _mark_unread(file_path, "download blocklist")
-        logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
-        return {}
-    except ValueError as ex:
-        _clear_unread(file_path)
-        logger.warning(f"Error loading download blocklist: {ex}. Starting with empty blocklist.")
-        return {}
-    _clear_unread(file_path)
     return soularr.prune_expired_download_blocks(blocklist, decay_hours)
 
 
@@ -452,21 +507,22 @@ def load_rejected_users(file_path, decay_hours=0):
     failed write is harmless but leaves the entry to be re-stamped next load, i.e.
     it falls back to the old never-decaying behaviour rather than losing the ban.
     """
-    if not os.path.exists(file_path):
-        _clear_unread(file_path)
-        return {}
-    try:
-        with open(file_path, "r") as f:
-            lines = [line.strip() for line in f if line.strip()]
-    except OSError as ex:
-        # Bans ratchet up over weeks and this file is the only record of them, so
-        # an empty read must never be written back. There is no parse-failure case
-        # here: the format is plain lines, and a malformed one is skipped below.
+    # Bans ratchet up over weeks and this file is the only record of them, so an
+    # empty read must never be written back. Line-based rather than JSON, so
+    # "corrupt" here can only mean undecodable bytes — a malformed line is simply
+    # skipped below. Cleared before the legacy migration, which saves through the
+    # guard.
+    state, text, error = read_text_file(file_path)
+    if state == UNREADABLE:
         _mark_unread(file_path, "rejected users list")
-        logger.warning(f"Error loading rejected users: {ex}")
+        logger.warning(f"Error loading rejected users: {error}")
         return {}
-    # Cleared before the legacy migration below, which saves through the guard.
     _clear_unread(file_path)
+    if state != OK:
+        if state == CORRUPT:
+            logger.warning(f"Could not decode the rejected users list at {file_path}: {error}.")
+        return {}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     bans = {}
     legacy = []
     now = datetime.now().strftime(REJECTED_USER_TS_FORMAT)
@@ -552,21 +608,9 @@ def load_rejections(file_path, decay_hours):
     file. Each value is a list of ISO timestamps; an int value from the older
     countonly format is accepted and treated as that many rejections "now".
     """
-    if not os.path.exists(file_path):
-        _clear_unread(file_path)
+    data = _load_guarded_json(file_path, "rejection history")
+    if data is None:
         return {}
-    try:
-        with open(file_path, "r") as f:
-            data = json.load(f)
-    except OSError as ex:
-        _mark_unread(file_path, "rejection history")
-        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
-        return {}
-    except ValueError as ex:
-        _clear_unread(file_path)
-        logger.warning(f"Error loading rejections: {ex}. Starting with no rejections.")
-        return {}
-    _clear_unread(file_path)
     if not isinstance(data, dict):
         logger.warning("Rejections file had unexpected shape; starting with no rejections.")
         return {}
@@ -672,13 +716,14 @@ def load_folder_cache(file_path, ttl_hours=24, max_folders=5000):
     Loads the persisted folder cache from disk, discarding any entries
     older than ttl_hours to prevent stale peer directory data building up.
     """
-    if not os.path.exists(file_path):
-        return {}
-    try:
-        with open(file_path, "r") as f:
-            raw = json.load(f)
-    except (json.JSONDecodeError, IOError) as ex:
-        logger.warning(f"Error loading folder cache: {ex}. Starting with empty cache.")
+    # Deliberately unguarded and never raises: every entry is a peer directory
+    # listing that can simply be re-fetched, so an empty cache costs time and
+    # nothing else. This is the one persisted file where all three failures really
+    # do mean the same thing to the caller.
+    state, raw, error = read_json_file(file_path)
+    if state != OK:
+        if state != ABSENT:
+            logger.warning(f"Error loading folder cache: {error}. Starting with empty cache.")
         return {}
     cleaned = soularr.prune_folder_cache(raw, ttl_hours)
     cleaned = soularr.cap_folder_cache(cleaned, max_folders)
@@ -782,24 +827,18 @@ def load_grab_list(file_path):
     try/except -> log -> abort the cycle, which leaves the journal and the live
     transfers untouched for the operator instead of acting on a false clean slate.
     """
-    if not os.path.exists(file_path):
+    state, raw, error = read_json_file(file_path)
+    if state == ABSENT:
         return {}
-    try:
-        with open(file_path, "r") as f:
-            raw = json.load(f)
-    except FileNotFoundError:
-        # Raced with a delete between the exists() check and the open: still a
-        # genuine "no journal", not a failure to read one.
-        return {}
-    except (ValueError, OSError) as ex:
-        # ValueError, not json.JSONDecodeError: a journal written with a non-UTF-8
-        # byte raises UnicodeDecodeError, which is a ValueError and NOT an
-        # OSError, and would otherwise escape without this message.
+    if state != OK:
+        # Unreadable AND corrupt both raise here — unlike the guarded files above,
+        # where corrupt means the state is genuinely gone. A corrupt journal still
+        # means slskd may be holding transfers this process is about to forget.
         raise RuntimeError(
-            f"Could not read the in-flight grab list at {file_path}: {ex}. Refusing "
+            f"Could not read the in-flight grab list at {file_path}: {error}. Refusing "
             f"to continue as if nothing were in flight — slskd may still be holding "
             f"those transfers. Fix the file, or delete it to deliberately start clean."
-        ) from ex
+        ) from error
     if not isinstance(raw, dict):
         raise RuntimeError(
             f"The in-flight grab list at {file_path} holds a "

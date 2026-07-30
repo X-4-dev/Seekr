@@ -789,3 +789,91 @@ class TestUnreadableFilesAreNotOverwritten:
         s.load_rejected_users(str(path))                      # succeeds -> lifts
         s.save_rejected_users(str(path), {"bob": _ts()})
         assert list(s.load_rejected_users(str(path))) == ["bob"]
+
+
+# --------------------------------------------------------------------------- #
+# Reading a persisted file: the three failures told apart
+# --------------------------------------------------------------------------- #
+class TestReadFileClassification:
+    def test_absent(self, s, tmp_path):
+        assert s.read_json_file(str(tmp_path / "nope.json"))[0] == s.persistence.ABSENT
+        assert s.read_text_file(str(tmp_path / "nope.txt"))[0] == s.persistence.ABSENT
+
+    def test_ok(self, s, tmp_path):
+        path = tmp_path / "f.json"
+        path.write_text(json.dumps({"a": 1}), encoding="utf-8")
+        state, value, error = s.read_json_file(str(path))
+        assert (state, value, error) == (s.persistence.OK, {"a": 1}, None)
+
+    def test_bad_json_is_corrupt_not_unreadable(self, s, tmp_path):
+        path = tmp_path / "f.json"
+        path.write_text("{not json", encoding="utf-8")
+        assert s.read_json_file(str(path))[0] == s.persistence.CORRUPT
+
+    def test_undecodable_bytes_are_corrupt_not_unreadable(self, s, tmp_path):
+        # The trap this helper exists to remove: UnicodeDecodeError is a
+        # ValueError and NOT an OSError, so hand-written handlers that catch
+        # OSError miss it and ones that catch ValueError may call it unreadable.
+        # It means the bytes WERE read and are unusable — corrupt, not unreadable.
+        path = tmp_path / "f.txt"
+        path.write_bytes(b"\xff\xfe\x00 not utf-8")
+        assert s.read_text_file(str(path))[0] == s.persistence.CORRUPT
+        assert s.read_json_file(str(path))[0] == s.persistence.CORRUPT
+
+    def test_oserror_is_unreadable(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "f.json"
+        path.write_text(json.dumps({"a": 1}), encoding="utf-8")
+
+        def denied(*a, **k):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr("builtins.open", denied)
+        state, value, error = s.read_json_file(str(path))
+        assert state == s.persistence.UNREADABLE
+        assert isinstance(error, OSError)
+
+    def test_delete_race_reads_as_absent(self, s, tmp_path, monkeypatch):
+        # exists() then open() is a race the callers used to have to remember.
+        path = tmp_path / "f.json"
+        path.write_text("{}", encoding="utf-8")
+
+        def gone(*a, **k):
+            raise FileNotFoundError(str(path))
+
+        monkeypatch.setattr("builtins.open", gone)
+        assert s.read_json_file(str(path))[0] == s.persistence.ABSENT
+
+
+class TestPersistedFilesAreUtf8:
+    """The persisted files are written with an explicit encoding rather than
+    whatever the locale happens to resolve to. The JSON ones are ASCII on disk
+    anyway (json.dump defaults to ensure_ascii=True), but rejected_users.txt and
+    failure_list.txt write Soulseek usernames and artist/album names RAW, and
+    those are routinely non-ASCII."""
+
+    def test_a_non_ascii_ban_roundtrips_as_utf8(self, s, tmp_path):
+        path = tmp_path / "ru.txt"
+        user = "Sigur Rós"
+        banned_at = _ts()
+        s.save_rejected_users(str(path), {user: banned_at})
+        raw = path.read_bytes()
+        # Byte-level: "o-acute" is \xc3\xb3 in UTF-8 but \xf3 in cp1252/latin-1, so
+        # this fails on any platform whose locale encoding is not UTF-8 if the
+        # explicit encoding is ever dropped. Newlines are normalised because
+        # Windows text mode translates \n to \r\n — a line-ending concern, not
+        # an encoding one.
+        assert "ó".encode("utf-8") in raw
+        assert raw.decode("utf-8").replace("\r\n", "\n") == f"{user}\t{banned_at}\n"
+        assert s.load_rejected_users(str(path)) == {user: banned_at}
+
+    def test_a_non_ascii_failure_line_is_written_as_utf8(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "failures.txt"
+        monkeypatch.setattr(s, "failure_file_path", str(path))
+        monkeypatch.setattr(s, "delete_from_wanted", lambda _id: True)
+        s.reset_failure_list()
+        s.purge_failed_from_wanted(
+            [{"id": 1, "artistName": "Sigur Rós", "title": "Ágætis byrjun"}]
+        )
+        raw = path.read_bytes()
+        assert "ó".encode("utf-8") in raw and "Á".encode("utf-8") in raw
+        assert raw.decode("utf-8").replace("\r\n", "\n") == "Sigur Rós - Ágætis byrjun\n"
