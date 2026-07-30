@@ -3343,7 +3343,7 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
 
 
 # ---------------------------------------------------------------------------
-# Wanted
+# Queue — the wanted list joined to the downloader's live per-album state
 # ---------------------------------------------------------------------------
 
 
@@ -3363,11 +3363,75 @@ def _wanted_context(db) -> dict:
     return {"groups": groups, "total": len(rows)}
 
 
+# Live states Soularr reports, mapped to the label and badge class the queue
+# renders. Anything unrecognised — a null state Soularr couldn't classify, or a
+# state a newer Soularr adds — falls through to "Waiting", so a future state can
+# never blank a row.
+_QUEUE_STATE_LABELS = {
+    "downloading": ("Downloading", "badge running"),
+    "not_started": ("Queued", "badge"),
+    "stalled": ("Stalled", "badge err"),
+}
+_QUEUE_STATE_DEFAULT = ("Waiting", "badge")
+
+
+def _queue_percent(entry: dict) -> Optional[int]:
+    """Transfer progress as a whole percent, or None when it isn't known.
+
+    bytes_total is 0 until slskd reports sizes, and a peer can over-deliver, so
+    clamp rather than trusting the ratio."""
+    total = entry.get("bytes_total") or 0
+    done = entry.get("bytes_done") or 0
+    if total <= 0:
+        return None
+    return max(0, min(100, int(done * 100 // total)))
+
+
+def _queue_state_index(live: dict) -> dict[int, dict]:
+    """The downloader's live rows keyed by seekr album id, ready to render.
+
+    The join is on album id, not name: Soularr is handed the wanted list by
+    seekr and keeps the ids (it posts them back to /albums/{id}/wanted), so the
+    live half needs no fuzzy matching. A row whose album_id never resolved has
+    nothing to join to and is dropped."""
+    index: dict[int, dict] = {}
+    for entry in live.get("albums") or []:
+        album_id = entry.get("album_id")
+        if not isinstance(album_id, int) or isinstance(album_id, bool):
+            continue
+        label, css = _QUEUE_STATE_LABELS.get(
+            entry.get("state"), _QUEUE_STATE_DEFAULT
+        )
+        index[album_id] = {
+            **entry, "label": label, "css": css,
+            "percent": _queue_percent(entry),
+        }
+    return index
+
+
+def _queue_context(request: Request, db) -> dict:
+    """Everything both the Queue page and its polling fragment render: seekr's
+    own wanted groups, the downloader's transport state (for the banner), and
+    the per-album live states to hang off each row."""
+    base_url, _key = _downloader_config(request)
+    live = downloader.queue(base_url)
+    states = _queue_state_index(live)
+    return {
+        **_wanted_context(db),
+        "live": live,
+        "states": states,
+        # How many wanted rows the downloader is actually holding right now —
+        # the one number the aggregate /api/status could already give us, but
+        # scoped to rows on this page.
+        "in_flight": sum(1 for album_id in states if album_id is not None),
+    }
+
+
 def _wanted_fragment(request: Request, db) -> Response:
-    """Render just the wanted list + counts — the HTMX swap target the
-    remove-selected action replaces after un-wanting albums."""
+    """Render just the queue list + counts — the HTMX swap target that both the
+    15s live-state poll and the remove-selected action replace."""
     return templates.TemplateResponse(
-        request, "_wanted_list.html", _wanted_context(db)
+        request, "_queue_list.html", _ctx(request, **_queue_context(request, db))
     )
 
 
@@ -3393,11 +3457,33 @@ def wanted_export(request: Request):
 
 @router.get("/ui/wanted", include_in_schema=False)
 def wanted(request: Request):
+    """Retired in favour of /ui/queue, which is the same list plus what the
+    downloader is doing with it. Bookmarks and Soularr's own docs point here, so
+    redirect rather than 404 an operator mid-task."""
+    return RedirectResponse("/ui/queue", status_code=_SEE_OTHER)
+
+
+@router.get("/ui/queue", include_in_schema=False)
+def queue_page(request: Request):
+    """The download queue: what is wanted, and what the downloader is doing
+    about it. Members only — it exposes the whole wanted list."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     return templates.TemplateResponse(
         request,
-        "wanted.html",
-        _ctx(request, nav_active="wanted", **_wanted_context(request.app.state.db)),
+        "queue.html",
+        _ctx(request, nav_active="queue",
+             **_queue_context(request, request.app.state.db)),
     )
+
+
+@router.get("/ui/partials/queue", include_in_schema=False)
+def partial_queue(request: Request):
+    """The queue list on its own — polled every 15s by the page so live states
+    advance without a reload."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _wanted_fragment(request, request.app.state.db)
 
 
 @router.post("/ui/wanted/remove", include_in_schema=False)

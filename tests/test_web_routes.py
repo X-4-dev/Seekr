@@ -36,6 +36,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
     _HAS_TESTCLIENT = False
 
 import art_cache
+import downloader
 import main
 import storage
 import web
@@ -707,8 +708,8 @@ class ArtRouteTest(_RouteFixture):
         r = self.client.get("/ui/albums/999/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
 
-    def test_wanted_sync_pages(self):
-        for path in ("/ui/wanted", "/ui/sync", "/ui/partials/sync-status"):
+    def test_queue_sync_pages(self):
+        for path in ("/ui/queue", "/ui/sync", "/ui/partials/sync-status"):
             with self.subTest(path=path):
                 self.assertEqual(
                     self.client.get(path, headers=_HEADERS).status_code, 200,
@@ -954,9 +955,9 @@ class UiPostTest(_RouteFixture):
         )
         self.assertEqual(r.status_code, 403)
 
-    def test_wanted_page_shows_counts(self):
+    def test_queue_page_shows_counts(self):
         self._wanted_album("Aphex Twin")
-        r = self.client.get("/ui/wanted", headers=_HEADERS)
+        r = self.client.get("/ui/queue", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Aphex Twin", r.text)
         self.assertIn("wanted release", r.text)
@@ -5131,6 +5132,233 @@ class SearchPartialTest(_RouteFixture):
                             headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertNotIn("<script>x</script>", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueuePageTest(_RouteFixture):
+    """/ui/queue — seekr's wanted rows joined to Soularr's live per-album state
+    by album id. The page is seekr data first: a downloader that is missing,
+    unreachable or too old degrades to a banner, never a blank page or a 500."""
+
+    _UNREACHABLE = {"configured": True, "reachable": False, "supported": False,
+                    "albums": [],
+                    "error": "connection refused or host unreachable"}
+    _UNCONFIGURED = {"configured": False, "reachable": False,
+                     "supported": False, "albums": [],
+                     "error": "downloader not configured: set SOULARR_URL"}
+    _OLD_SOULARR = {"configured": True, "reachable": True, "supported": False,
+                    "albums": [],
+                    "error": "this Soularr has no /api/queue — live state "
+                             "needs a newer downloader"}
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self, **over):
+        """A supported, reachable queue carrying this album in `state`."""
+        album = {"album_id": self.album_id, "state": "downloading",
+                 "artist": "Radiohead", "title": "Kid A", "files": 9,
+                 "bytes_done": 50, "bytes_total": 100}
+        album.update(over)
+        return {"configured": True, "reachable": True, "supported": True,
+                "albums": [album], "error": None,
+                "updated_at": "2026-07-30T00:00:00+00:00"}
+
+    def _get(self, live, path="/ui/queue"):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get(path, headers=_HEADERS)
+
+    # --- access ------------------------------------------------------------
+    def test_downloader_role_cannot_reach_the_queue(self):
+        # The enforced boundary is webauth's default-deny allowlist (the
+        # handler's _is_member check is defence in depth) — the queue exposes
+        # the whole wanted list, which a downloader never sees.
+        self.assertFalse(webauth.can_access("downloader", "GET", "/ui/queue"))
+        self.assertFalse(
+            webauth.can_access("downloader", "GET", "/ui/partials/queue"))
+
+    def test_user_role_can_reach_the_queue(self):
+        self.assertTrue(webauth.can_access("user", "GET", "/ui/queue"))
+        self.assertTrue(
+            webauth.can_access("user", "GET", "/ui/partials/queue"))
+
+    # --- degraded downloader ----------------------------------------------
+    def test_renders_wanted_rows_when_downloader_is_unreachable(self):
+        # The whole point: a dead Soularr must not blank the page. The
+        # operator's own wanted list is seekr data and always renders.
+        r = self._get(self._UNREACHABLE)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("connection refused", r.text)
+        self.assertIn("Kid A", r.text)
+
+    def test_renders_wanted_rows_when_downloader_is_unconfigured(self):
+        r = self._get(self._UNCONFIGURED)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("SOULARR_URL", r.text)
+        self.assertIn("Kid A", r.text)
+
+    def test_older_soularr_renders_without_live_state(self):
+        r = self._get(self._OLD_SOULARR)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("newer downloader", r.text)
+        # A missing endpoint is not a fault, so no error box.
+        self.assertNotIn("error-box", r.text)
+
+    # --- the join ----------------------------------------------------------
+    def test_live_state_is_joined_by_album_id(self):
+        r = self._get(self._live())
+        self.assertIn("Downloading", r.text)
+
+    def test_unknown_album_id_does_not_label_a_row(self):
+        # Soularr may be downloading an album seekr no longer wants; that row
+        # simply isn't on this page, and the wanted row stays "Waiting".
+        r = self._get(self._live(album_id=self.album_id + 9999))
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Waiting", r.text)
+        self.assertNotIn("Downloading", r.text)
+
+    def test_null_state_falls_through_to_waiting(self):
+        # Soularr publishes state=null for an album it couldn't classify.
+        r = self._get(self._live(state=None))
+        self.assertIn("Waiting", r.text)
+
+    def test_unrecognised_state_falls_through_to_waiting(self):
+        # A future Soularr state must not blank a row.
+        r = self._get(self._live(state="teleporting"))
+        self.assertIn("Waiting", r.text)
+        self.assertEqual(r.status_code, 200)
+
+    def test_state_labels_cover_every_soularr_state(self):
+        for state, label in (("downloading", "Downloading"),
+                             ("not_started", "Queued"),
+                             ("stalled", "Stalled")):
+            with self.subTest(state=state):
+                r = self._get(self._live(state=state))
+                self.assertIn(label, r.text)
+
+    def test_stalled_state_index_is_keyed_by_album_id(self):
+        index = web._queue_state_index(self._live(state="stalled"))
+        self.assertEqual(index[self.album_id]["label"], "Stalled")
+        self.assertEqual(index[self.album_id]["percent"], 50)
+
+    def test_state_index_skips_rows_without_an_album_id(self):
+        # A snapshot row whose album_id never resolved (None) has nothing to
+        # join to and must not become a key.
+        index = web._queue_state_index(
+            {"albums": [{"album_id": None, "state": "downloading"}]})
+        self.assertEqual(index, {})
+
+    def test_percent_is_none_without_a_known_total(self):
+        index = web._queue_state_index(self._live(bytes_total=0))
+        self.assertIsNone(index[self.album_id]["percent"])
+
+    # --- the list itself ---------------------------------------------------
+    def test_empty_queue_renders_the_empty_state(self):
+        self.db.set_album_wanted(self.album_id, False)
+        r = self._get(self._live())
+        self.assertIn("Nothing wanted yet", r.text)
+
+    def test_every_wanted_control_survived_the_move(self):
+        r = self._get(self._live())
+        for needle in (
+            'id="select-all-wanted"',        # select all
+            'id="toggle-all-wanted"',        # collapse/expand all
+            'id="remove-selected-wanted"',   # select-and-remove
+            'class="wanted-export"',         # Export .txt
+            'wanted-group__drag',            # drag-to-reorder handle
+            'data-artist-id=',               # what Sortable posts back
+            'wanted-group__toggle',          # per-artist collapse
+            'tracks-toggle',                 # per-album tracks toggle
+            'name="album_ids"',              # the selection checkboxes
+            '/ui/wanted/remove',             # the remove form's action
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, r.text)
+
+    def test_links_to_import_history(self):
+        r = self._get(self._live())
+        self.assertIn("/ui/imports", r.text)
+
+    # --- the polling fragment ---------------------------------------------
+    def test_partial_renders_the_list_alone(self):
+        r = self._get(self._live(), path="/ui/partials/queue")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)
+        self.assertNotIn("<html", r.text)   # a fragment, not a page
+
+    def test_page_polls_the_partial(self):
+        r = self._get(self._live())
+        self.assertIn("/ui/partials/queue", r.text)
+        self.assertIn("every 15s", r.text)
+
+    def test_remove_re_renders_the_queue_list_with_live_state(self):
+        # The remove action swaps the same container the poll does, so its
+        # response has to be the queue list — not the retired wanted list.
+        second = self._artist("Portishead", sid="99")
+        self.db.upsert_albums(second, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 2, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        other = self.db.get_albums_for_artist(second)[0]["id"]
+        self.db.set_album_wanted(other, True)
+        with patch.multiple(web, _csrf_header_ok=lambda r: True), \
+             patch.object(downloader, "queue", return_value=self._live()):
+            r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
+                                 data={"album_ids": [other]})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Dummy", r.text)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)   # live state survives the swap
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueNavigationTest(_RouteFixture):
+    """The Wanted and Activity nav entries collapse into one Queue entry, and
+    the old URLs keep working."""
+
+    def test_wanted_redirects_to_queue(self):
+        # Bookmarks and the Soularr docs both point at /ui/wanted; a 303 keeps
+        # them working rather than 404ing an operator mid-task.
+        r = self.client.get("/ui/wanted", headers=_HEADERS,
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/queue")
+
+    def test_wanted_stays_reachable_for_the_user_role(self):
+        # The redirect only helps if the middleware still lets a non-admin
+        # session reach the old URL.
+        self.assertTrue(webauth.can_access("user", "GET", "/ui/wanted"))
+
+    def test_nav_shows_queue_not_wanted(self):
+        with patch.object(downloader, "queue", return_value={
+                "configured": False, "reachable": False, "supported": False,
+                "albums": [], "error": "x"}):
+            r = self.client.get("/ui/queue", headers=_HEADERS)
+        self.assertIn(">Queue<", r.text)
+        self.assertNotIn(">Wanted<", r.text)
+        self.assertNotIn(">Activity<", r.text)
+
+    def test_wanted_txt_export_still_works(self):
+        r = self.client.get("/ui/wanted.txt", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["content-disposition"])
+
+    def test_imports_page_survives_without_a_nav_slot(self):
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
 
 
 if __name__ == "__main__":

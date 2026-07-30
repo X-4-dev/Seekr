@@ -1,0 +1,178 @@
+{# Behaviour for the queue list: drag-to-reorder, the selection/collapse
+   handlers, and the guard that keeps the 15s live-state poll from swapping the
+   list out from under someone who is working in it. Extracted from the retired
+   wanted.html so the page template stays readable. Everything keys on
+   #queue-list, which BOTH the poll and the remove action replace. #}
+<script src="{{ static_url('sortable.min.js') }}"></script>
+<script>
+  // Drag-to-reorder the queue. The default order is by date added; once the
+  // user drags an artist group, the full visible order is posted to
+  // /ui/wanted/reorder and persisted as each artist's manual priority.
+  (function () {
+    function csrfToken() {
+      var raw = document.body.getAttribute("hx-headers");
+      if (!raw) return null;
+      try { return JSON.parse(raw)["X-CSRF-Token"] || null; }
+      catch (e) { return null; }
+    }
+
+    function persistOrder(container) {
+      var body = new URLSearchParams();
+      container.querySelectorAll("[data-artist-id]").forEach(function (el) {
+        body.append("artist_ids", el.getAttribute("data-artist-id"));
+      });
+      var headers = { "Content-Type": "application/x-www-form-urlencoded" };
+      var token = csrfToken();
+      if (token) headers["X-CSRF-Token"] = token;
+      fetch("/ui/wanted/reorder", { method: "POST", headers: headers, body: body })
+        .catch(function () {
+          var err = document.getElementById("hx-error");
+          if (err) { err.textContent = "Couldn't save the new order."; err.hidden = false; }
+        });
+    }
+
+    // Idempotent: the poll and the remove action both swap #queue-list,
+    // replacing the container, so re-init on every swap. The dataset flag stops
+    // a double-bind on the same element.
+    function initSortable() {
+      if (typeof Sortable === "undefined") return;
+      var container = document.getElementById("wanted-groups");
+      if (!container || container.dataset.sortable === "1") return;
+      container.dataset.sortable = "1";
+      Sortable.create(container, {
+        handle: ".wanted-group__drag",
+        animation: 150,
+        ghostClass: "sortable-ghost",
+        chosenClass: "sortable-chosen",
+        onEnd: function () { persistOrder(container); },
+      });
+    }
+
+    initSortable();
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      if (e.target && e.target.id === "queue-list") initSortable();
+    });
+  })();
+</script>
+{# Delegated so it keeps working after the form is swapped in by HTMX. #}
+<script>
+  (function () {
+    function albumBoxes(scope) {
+      return scope.querySelectorAll('input[name="album_ids"]');
+    }
+    // Reflect a parent checkbox's state from its children: checked when all
+    // are, indeterminate when some are, unchecked when none are.
+    function reflect(parent, boxes) {
+      if (!parent) return;
+      var checked = 0;
+      boxes.forEach(function (cb) { if (cb.checked) checked++; });
+      parent.checked = boxes.length > 0 && checked === boxes.length;
+      parent.indeterminate = checked > 0 && checked < boxes.length;
+    }
+    function syncGroup(section) {
+      if (section) reflect(section.querySelector(".select-all-group"), albumBoxes(section));
+    }
+    function syncGlobal() {
+      var wrap = document.getElementById("queue-list");
+      if (wrap) reflect(document.getElementById("select-all-wanted"), albumBoxes(wrap));
+    }
+
+    // "Remove selected" is destructive and stays inert while there is nothing
+    // to remove, so it never sits there fully lit over an empty selection.
+    function syncRemoveBtn() {
+      var btn = document.getElementById("remove-selected-wanted");
+      var wrap = document.getElementById("queue-list");
+      if (!btn || !wrap) return;
+      var any = false;
+      albumBoxes(wrap).forEach(function (cb) { if (cb.checked) any = true; });
+      btn.disabled = !any;
+    }
+
+    // Keep the global hide/show button honest: it reads "Show all" only once
+    // every artist is collapsed, "Hide all" otherwise.
+    function syncToggleAll() {
+      var btn = document.getElementById("toggle-all-wanted");
+      if (!btn) return;
+      var groups = document.querySelectorAll("#queue-list .wanted-group");
+      var allCollapsed = groups.length > 0;
+      groups.forEach(function (g) {
+        if (!g.classList.contains("collapsed")) allCollapsed = false;
+      });
+      btn.setAttribute("aria-expanded", allCollapsed ? "false" : "true");
+      btn.textContent = allCollapsed ? "Show all" : "Hide all";
+    }
+
+    // Collapse/expand an artist's release list. Mirrors the per-album
+    // "tracks" toggle: a second click hides what the first revealed.
+    document.addEventListener("click", function (e) {
+      var all = e.target.closest("#toggle-all-wanted");
+      if (all) {
+        var collapse = all.getAttribute("aria-expanded") !== "false";
+        document.querySelectorAll("#queue-list .wanted-group").forEach(function (section) {
+          section.classList.toggle("collapsed", collapse);
+          var t = section.querySelector(".wanted-group__toggle");
+          if (t) t.setAttribute("aria-expanded", collapse ? "false" : "true");
+        });
+        syncToggleAll();
+        return;
+      }
+      var btn = e.target.closest(".wanted-group__toggle");
+      if (!btn) return;
+      var section = btn.closest(".wanted-group");
+      if (!section) return;
+      var collapsed = section.classList.toggle("collapsed");
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      syncToggleAll();
+    });
+
+    document.addEventListener("change", function (e) {
+      var t = e.target;
+      if (t.id === "select-all-wanted") {
+        var wrap = document.getElementById("queue-list");
+        albumBoxes(wrap).forEach(function (cb) { cb.checked = t.checked; });
+        wrap.querySelectorAll(".select-all-group").forEach(function (cb) {
+          cb.checked = t.checked;
+          cb.indeterminate = false;
+        });
+      } else if (t.classList.contains("select-all-group")) {
+        var section = t.closest(".wanted-group");
+        albumBoxes(section).forEach(function (cb) { cb.checked = t.checked; });
+        syncGlobal();
+      } else if (t.name === "album_ids") {
+        syncGroup(t.closest(".wanted-group"));
+        syncGlobal();
+      }
+      syncRemoveBtn();
+    });
+
+    // Both the remove action and the 15s poll swap #queue-list for a freshly
+    // rendered (all unchecked, all collapsed) list, so re-sync after every swap
+    // as well as on first load.
+    syncRemoveBtn();
+    syncToggleAll();
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      if (e.target && e.target.id === "queue-list") {
+        syncRemoveBtn();
+        syncToggleAll();
+      }
+    });
+
+    // The live-state poll must never destroy work in progress. A swap resets
+    // every checkbox, re-collapses every group and rebinds Sortable, so skip
+    // the poll (not the remove action, which is the user's own request) while
+    // there is a selection, an expanded group, or a drag underway. It resumes
+    // on its own once the list is idle again.
+    function listIsBusy() {
+      var wrap = document.getElementById("queue-list");
+      if (!wrap) return false;
+      if (wrap.querySelector('input[name="album_ids"]:checked')) return true;
+      if (wrap.querySelector(".wanted-group:not(.collapsed)")) return true;
+      if (document.querySelector(".sortable-chosen")) return true;
+      return false;
+    }
+    document.body.addEventListener("htmx:beforeRequest", function (e) {
+      var el = e.detail && e.detail.elt;
+      if (el && el.id === "queue-list" && listIsBusy()) e.preventDefault();
+    });
+  })();
+</script>

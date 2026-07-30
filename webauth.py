@@ -278,7 +278,9 @@ _USER_EXTRA_ALLOW = [
     _compile("GET", r"/ui/spotify"),                  # Spotify playlist page
     _compile("POST", r"/ui/spotify"),                 # Spotify: submit
     _compile("GET", r"/ui/partials/spotify-status"),  # Spotify: status poll
-    _compile("GET", r"/ui/wanted"),                   # Wanted page
+    _compile("GET", r"/ui/queue"),                    # Queue page
+    _compile("GET", r"/ui/partials/queue"),           # Queue: live-state poll
+    _compile("GET", r"/ui/wanted"),                   # Retired -> 303 /ui/queue
     _compile("GET", r"/ui/wanted.txt"),               # Wanted export
     _compile("POST", r"/ui/wanted/remove"),           # Remove from wanted list
     _compile("POST", r"/ui/wanted/reorder"),          # Drag-reorder the queue
