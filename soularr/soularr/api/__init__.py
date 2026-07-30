@@ -315,8 +315,13 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     def _read_key_error():
         """
-        Auth guard for read-only endpoints (/api/stats, /stream): required when a key
-        is configured, open when no key is configured (no key = no secret to enforce).
+        Auth guard for the read-only endpoints that expose library detail
+        (/api/stats, /stream, /api/queue): required when a key is configured, open
+        when no key is configured (no key = no secret to enforce).
+
+        /api/status is deliberately NOT in that list and stays open unconditionally:
+        it carries only counts and a heartbeat, which is what makes it usable as a
+        health probe by something that has no key to offer.
         """
         if not control_api_key:
             return None
