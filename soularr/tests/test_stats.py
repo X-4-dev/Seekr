@@ -8,6 +8,11 @@ import pytest
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
+def _denied(*a, **k):
+    """sqlite3.connect stand-in for "the DB is there but cannot be opened"."""
+    raise sqlite3.OperationalError("unable to open database file")
+
+
 def _backdate(path, days, album_id=None):
     """Push album rows' recorded_at (and, when album_id is None, every run's
     finished_at) into the past so wall-clock window filters and day-based
@@ -807,3 +812,62 @@ class TestOverviewIncludesRuns:
             s.stats_finish_run()
         s.stats_close()
         assert len(s.stats_overview(s.stats_db_path, runs_limit=2)["runs"]) == 2
+
+
+class TestReadFailureIsReportedOncePerOutage:
+    """One /api/stats request runs six panel queries, so a DB the reader cannot
+    open used to log a warning per query per request — 84 lines in one observed
+    window, none of which said what to conclude. Report the outage, not each
+    symptom of it."""
+
+    def test_a_persistent_outage_warns_once(self, s, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "s.db"
+        db.write_text("")  # exists, so the path branch tries to open it
+        monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+        with caplog.at_level("WARNING"):
+            for _ in range(6):          # one request's worth of panel queries
+                assert s.stats_recent_imports(str(db)) == []
+        assert caplog.text.count("cannot read the statistics DB") == 1
+
+    def test_recovery_is_announced_and_re_arms_the_warning(self, s, tmp_path, monkeypatch, caplog):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        path = s.stats_db_path
+
+        # Restore `connect` by name, NOT monkeypatch.undo(): undo() reverts every
+        # patch the fixture has applied, including conftest's autouse global
+        # resets, which quietly unpicks the whole test environment.
+        real_connect = s.stats.sqlite3.connect
+        with caplog.at_level("INFO"):
+            monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+            for _ in range(3):
+                s.stats_recent_imports(path)
+            monkeypatch.setattr(s.stats.sqlite3, "connect", real_connect)
+            assert len(s.stats_recent_imports(path)) == 1        # recovered
+            assert "readable again" in caplog.text
+            caplog.clear()
+            # A LATER outage must warn again rather than stay silent because an
+            # earlier one already did — this path lives in a long-lived process.
+            monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+            s.stats_recent_imports(path)
+        assert caplog.text.count("cannot read the statistics DB") == 1
+
+    def test_an_absent_db_is_neither_a_failure_nor_a_recovery(self, s, tmp_path, caplog):
+        # "No DB" is a definite answer. It must not raise an outage, nor clear one.
+        s.stats._read_failing = True
+        with caplog.at_level("INFO"):
+            assert s.stats_recent_imports(str(tmp_path / "nope.db")) == []
+        assert caplog.text == ""
+        assert s.stats._read_failing is True
+
+    def test_the_overview_open_failure_uses_the_same_rule(self, s, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "s.db"
+        db.write_text("")
+        monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+        with caplog.at_level("WARNING"):
+            for _ in range(4):
+                assert s.stats_overview(str(db))["exists"] is False
+        assert caplog.text.count("cannot read the statistics DB") == 1

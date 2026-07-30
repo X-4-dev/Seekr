@@ -188,6 +188,9 @@ def reset_state(monkeypatch, tmp_path):
     # module-level set, so reset it or the first test to trip one silences the
     # warning for every test after it.
     monkeypatch.setattr(soularr.stats, "_warned_failures", set())
+    # Read-path outage flag. Reset too, or a test that trips a read failure
+    # suppresses the first-failure warning for every test after it.
+    monkeypatch.setattr(soularr.stats, "_read_failing", False)
 
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)

@@ -537,26 +537,79 @@ def stats_record_grab(album_data, outcome, album_id=None):
 # connection, so the endpoint can serve every panel from a single connection via
 # stats_overview() instead of opening one per query.
 # --------------------------------------------------------------------------- #
+
+# Whether the read path is currently unable to reach the DB.
+#
+# Every failed read used to log its own warning. One /api/stats request runs six
+# panel queries, so a DB the reader cannot open produced a warning per query per
+# request for as long as it lasted — 84 lines in one short observed window, none
+# of which said what the reader should conclude. This reports the START of an
+# outage once and then drops to debug, so the log says "reads are broken" rather
+# than repeating "a read broke".
+#
+# Unlike the capture-side _warned_failures, this RESETS on a successful read.
+# That side is a process-lifetime mark on a recorder that is rebuilt at the next
+# start; this side lives in the long-running API process and the fault genuinely
+# clears on its own (the DB becomes readable again the moment whatever held it
+# lets go). An operator wants the recovery as well as the onset, and wants a
+# second outage reported rather than swallowed because a first one happened
+# hours ago.
+_read_failing = False
+_read_failing_lock = threading.Lock()
+
+
+def _note_read_failure(error):
+    """First failure of an outage logs at warning; the rest at debug."""
+    global _read_failing
+    with _read_failing_lock:
+        first = not _read_failing
+        _read_failing = True
+    if first:
+        logger.warning(
+            f"stats: cannot read the statistics DB: {error}. The statistics page "
+            f"will show as empty until this clears — downloads are unaffected. "
+            f"Further read failures log at debug until it recovers."
+        )
+    else:
+        logger.debug(f"stats: read query failed: {error}")
+
+
+def _note_read_success():
+    """Re-arm the warning, and say so once when an outage ends."""
+    global _read_failing
+    with _read_failing_lock:
+        recovered = _read_failing
+        _read_failing = False
+    if recovered:
+        logger.info("stats: the statistics DB is readable again.")
+
+
 def _read_rows(db, query, params=()):
     if isinstance(db, sqlite3.Connection):
         try:
-            return [dict(r) for r in db.execute(query, params)]
+            rows = [dict(r) for r in db.execute(query, params)]
         except sqlite3.Error as ex:
-            logger.warning(f"stats: read query failed: {ex}")
+            _note_read_failure(ex)
             return []
+        _note_read_success()
+        return rows
     path = db
     if not path or not os.path.exists(path):
+        # Neither a failure nor a successful read: an absent DB is a definite
+        # answer, so it must not clear an outage flag or raise one.
         return []
     try:
         conn = sqlite3.connect(path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
-            return [dict(r) for r in conn.execute(query, params)]
+            rows = [dict(r) for r in conn.execute(query, params)]
         finally:
             conn.close()
     except sqlite3.Error as ex:
-        logger.warning(f"stats: read query failed: {ex}")
+        _note_read_failure(ex)
         return []
+    _note_read_success()
+    return rows
 
 
 def stats_recent_runs(db, limit=50):
@@ -732,7 +785,8 @@ def stats_overview(path, window=DEFAULT_WINDOW, peers_limit=15,
         conn = sqlite3.connect(path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
     except sqlite3.Error as ex:
-        logger.warning(f"stats: could not open DB for read: {ex}")
+        # Same outage, reported by the same rule as the per-query failures below.
+        _note_read_failure(ex)
         return empty
     cutoff = _window_cutoff(window)
     try:
