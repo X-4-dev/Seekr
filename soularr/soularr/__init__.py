@@ -332,6 +332,18 @@ search_failure_lock = threading.Lock()
 # than only reacting to them with backoff. _last_search_time is a monotonic
 # timestamp, so it is never compared against wall-clock time.
 search_throttle_lock = threading.Lock()
+# Guards download_blocklist against concurrent mutation and serialisation. The
+# monitor thread (block_failing_peers) and the import threads it launches
+# (_coverage_ok, via process_completed_album) both increment album+peer counters
+# and then save the whole dict, and the search side counts entries while they do.
+# Unguarded that lost increments outright, and json.dump(..., indent=2) — the
+# pure-Python encoder, which yields the GIL mid-iteration unlike the C one —
+# raised "dictionary changed size during iteration" into save_download_blocklist's
+# except, silently dropping the save. Held inside the persistence helpers rather
+# than at the call sites, so every reader and writer is covered without each one
+# remembering to. RLock so a future caller that wraps a mutate+save sequence in it
+# cannot deadlock against the helpers' own acquisition.
+download_blocklist_lock = threading.RLock()
 _last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None

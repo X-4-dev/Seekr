@@ -154,7 +154,16 @@ def sweep_staging_folder(album_data, staging_folder, quarantine_dir):
         path = os.path.join(staging_folder, name)
         reason = None
         if _normalise(name) in expected_norm:
-            reason = "name collides with a tracked track (slskd write-conflict rename)"
+            # _normalise strips two different suffixes, so name the one that
+            # actually matched — an operator reading this log is trying to work
+            # out where the file came from, and "slskd write-conflict rename" for
+            # a " (2)" copy suffix sends them looking at the wrong thing.
+            stem = name.rpartition(".")[0] or name
+            reason = (
+                "name collides with a tracked track (slskd write-conflict rename)"
+                if _TICKS_SUFFIX_RE.search(stem)
+                else "name collides with a tracked track (copy suffix)"
+            )
         else:
             try:
                 size = os.path.getsize(path)

@@ -210,8 +210,15 @@ def load_download_blocklist(file_path, decay_hours=0):
 
 
 def save_download_blocklist(file_path, blocklist):
+    # Under download_blocklist_lock: json.dump with indent=2 uses json's
+    # pure-Python encoder, which yields the GIL while iterating, so a concurrent
+    # block_album_user insert raised "dictionary changed size during iteration"
+    # here. That is not an OSError, so it escaped the handler below — and where it
+    # was caught, the save was silently dropped and the on-disk blocklist fell
+    # behind memory.
     try:
-        _atomic_write(file_path, lambda file: json.dump(blocklist, file, indent=2))
+        with soularr.download_blocklist_lock:
+            _atomic_write(file_path, lambda file: json.dump(blocklist, file, indent=2))
     except OSError as ex:
         logger.error(f"Error saving download blocklist: {ex}")
 
@@ -243,12 +250,17 @@ def count_blocked_peers(blocklist, album_id, threshold=1):
     blocked peers within the decay window — the signal the album-level download
     give-up threshold (max_download_failures) checks.
     """
-    return sum(
-        1 for entry in blocklist.values()
-        if isinstance(entry, dict)
-        and entry.get("album_id") == album_id
-        and entry.get("failures", 1) >= threshold
-    )
+    # Under the lock: this iterates the dict an import thread may be inserting
+    # into, which raises "dictionary changed size during iteration" — and unlike
+    # the save path there is no except here to swallow it, so it would surface as
+    # a hard failure in whichever caller happened to be counting.
+    with soularr.download_blocklist_lock:
+        return sum(
+            1 for entry in blocklist.values()
+            if isinstance(entry, dict)
+            and entry.get("album_id") == album_id
+            and entry.get("failures", 1) >= threshold
+        )
 
 
 def block_album_user(blocklist, album_id, username, threshold=1, failures=1):
@@ -271,15 +283,20 @@ def block_album_user(blocklist, album_id, username, threshold=1, failures=1):
     # Tolerate an unset/garbage caller value (e.g. an unconfigured threshold passed
     # straight through) rather than letting it corrupt the counter.
     failures = failures if isinstance(failures, int) and failures > 1 else 1
-    if key in blocklist:
-        failures = blocklist[key].get("failures", 1) + failures
-        blocklist[key]["failures"] = failures
-        blocklist[key]["blocked_at"] = now
-    else:
-        blocklist[key] = {
-            "album_id": album_id, "username": username,
-            "failures": failures, "blocked_at": now,
-        }
+    # The read-modify-write below is why this needs the lock: the monitor thread
+    # and an import thread can both be recording a failure for the same album+peer,
+    # and interleaving them loses one of the increments — so a peer that has
+    # actually failed enough times to be blocked keeps being handed the album.
+    with soularr.download_blocklist_lock:
+        if key in blocklist:
+            failures = blocklist[key].get("failures", 1) + failures
+            blocklist[key]["failures"] = failures
+            blocklist[key]["blocked_at"] = now
+        else:
+            blocklist[key] = {
+                "album_id": album_id, "username": username,
+                "failures": failures, "blocked_at": now,
+            }
     if failures >= threshold:
         logger.info(
             f"Blocking downloads of album {album_id} from peer {username} "
