@@ -619,11 +619,42 @@ python -m soularr.api --config-dir /data --var-dir /data
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
+| `GET` | `/api/queue` | open | Live per-album download state (**new in this version**) |
 | `GET` | `/api/stats` | open | Stats DB overview (requires `enable_stats = true`) |
 | `GET` | `/stream` | open | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
 | `POST` | `/api/resume` | key | Resume admission |
+
+**`GET /api/queue`** — the live per-album queue snapshot, for a consumer that wants to
+show *which* album is doing what rather than only how many are admitted. The daemon
+writes it once per poll cycle; the API server only reads the file, so it is cheap and
+never touches daemon internals.
+
+```json
+{
+  "exists": true,
+  "updated_at": "2026-07-30T12:00:00+00:00",
+  "albums": [
+    {"album_id": 4211, "artist": "Radiohead", "title": "Kid A",
+     "state": "downloading", "files": 10,
+     "bytes_done": 51200, "bytes_total": 402653184}
+  ]
+}
+```
+
+- `album_id` is the **Seekr album id** — the same id Soularr is handed in the wanted
+  list and posts back when it clears an album — so a consumer joins on an id and needs
+  no name matching.
+- `state` is `not_started`, `downloading`, `stalled`, or `null` when the album's state
+  is genuinely unknown this cycle (its slskd status could not be read, or its import is
+  in flight). Treat any unrecognised value as "waiting" rather than an error; more
+  states may be added.
+- `{"exists": false}` means no daemon has written a snapshot yet (run-once mode, or no
+  poll cycle has completed). It is a normal state, not an error.
+- **Consumers must treat a `404` as "older Soularr" and degrade** — show their own
+  records without live state rather than reporting a failure. This endpoint was
+  introduced in this version and earlier releases do not have it.
 
 **Authentication:** Read-only endpoints are open. Mutating endpoints require an `X-API-Key` header matching `[API] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the API server only on a trusted network or tailnet.
 
@@ -656,6 +687,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the API server via `/stream`. |
 | `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
 | `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
+| `queue.json` | Live per-album download state, rewritten every poll cycle. Written only in daemon mode; read by the API server via `/api/queue`. Kept separate from `status.json` so the frequent health poll stays cheap while this list grows with the admitted window. |
 | `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |
