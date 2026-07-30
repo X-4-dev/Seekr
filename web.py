@@ -74,6 +74,7 @@ from sources.listenbrainz import (
 )
 from sync import (
     add_and_sync_artist,
+    backfill_similar_graph,
     default_parallel_artists,
     enrich_library_genres,
     fetch_tracks_for_single_album,
@@ -340,6 +341,22 @@ _lb_genres_import_lock = threading.Lock()
 _lb_genres_import_state: dict = {
     "summary": None, "error": None, "progress": None,
 }
+
+# Similar-artist graph backfill (the Discover page's empty-state action) —
+# admin-only, one job at a time. sync.backfill_similar_graph does a single
+# resumable batch, so filling a whole library is a loop over it fed by each
+# batch's `last_id` cursor (the same driver tools/backfill_similar.py runs from
+# the host). That walks every monitored artist through the rate-limited
+# sources, so it can never run inside a request. progress holds
+# {processed, stored, remaining} and is updated after every batch.
+_similar_backfill_lock = threading.Lock()
+_similar_backfill_state: dict = {
+    "summary": None, "error": None, "progress": None,
+}
+# Artists per batch. Matches tools/backfill_similar.py's default: big enough
+# that the per-batch DB round trips are noise against the source fetches,
+# small enough that the progress counter moves visibly.
+_SIMILAR_BACKFILL_BATCH = 200
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -2664,8 +2681,120 @@ def recommendations_page(request: Request):
             # Shared add-status panel state, rendered inline like the Add page
             # so a revisit mid-add shows the running import.
             **_add_status_ctx(),
+            # Rendered inline for the same reason: a revisit mid-backfill shows
+            # the running job rather than an idle button that would refuse.
+            **_similar_backfill_ctx(),
         ),
     )
+
+
+def _similar_backfill_ctx() -> dict:
+    """Template context for the similar-graph backfill panel.
+
+    Lock before state, like the genre backfill's poll: the job writes its final
+    state and only then releases, so reading `running` first guarantees the
+    state read below is the finished summary rather than a half-written one."""
+    running = _similar_backfill_lock.locked()
+    state = _similar_backfill_state
+    return {
+        "backfill_running": running,
+        "backfill_progress": state.get("progress") if running else None,
+        "backfill_summary": None if running else state.get("summary"),
+        "backfill_error": None if running else state.get("error"),
+    }
+
+
+def _similar_backfill_response(request: Request) -> Response:
+    return templates.TemplateResponse(
+        request, "_similar_backfill_status.html",
+        _ctx(request, **_similar_backfill_ctx()),
+    )
+
+
+@router.post("/ui/recommendations/backfill", include_in_schema=False)
+def recommendations_backfill(request: Request, background_tasks: BackgroundTasks):
+    """Fill the similar-artist graph the Discover page reads from.
+
+    The empty state names this as the remedy, so it has to be reachable from
+    there — an empty state that names a fix without offering it is the defect
+    the surrounding work exists to remove. Same shape as the genre backfill:
+    admin-only, one job at a time behind a module-level lock, run on a
+    background thread, with a polled status panel. Never synchronous — the job
+    walks every monitored artist through the rate-limited sources."""
+    global _similar_backfill_state
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    if _similar_backfill_lock.acquire(blocking=False):
+        _similar_backfill_state = {
+            "summary": None, "error": None, "progress": None,
+        }
+
+        def _run() -> None:
+            global _similar_backfill_state
+            processed = 0
+            stored = 0
+            remaining = 0
+            after_id = 0
+            try:
+                while True:
+                    result = backfill_similar_graph(
+                        sources, db,
+                        batch=_SIMILAR_BACKFILL_BATCH, after_id=after_id,
+                    )
+                    batch_processed = int(result.get("processed", 0))
+                    processed += batch_processed
+                    stored += int(result.get("stored", 0))
+                    remaining = int(result.get("remaining", 0))
+                    _similar_backfill_state = {
+                        "summary": None, "error": None,
+                        "progress": {"processed": processed, "stored": stored,
+                                     "remaining": remaining},
+                    }
+                    # A batch that processed nothing means the cursor has swept
+                    # the library (every artist past after_id was fresh) or the
+                    # SEEKR_BUILD_SIMILAR_GRAPH gate is off. Either way there is
+                    # no next batch, and looping on `remaining` alone would spin
+                    # forever.
+                    if batch_processed == 0 or remaining <= 0:
+                        break
+                    last_id = result.get("last_id")
+                    if last_id is None:
+                        break
+                    # Advance the resume cursor past this batch, or a re-fetched
+                    # artist still counting as stale would be re-selected.
+                    after_id = int(last_id)
+                _similar_backfill_state = {
+                    "summary": {"processed": processed, "stored": stored,
+                                "remaining": remaining},
+                    "error": None, "progress": None,
+                }
+            except Exception:
+                log.exception("similar-artist graph backfill failed")
+                _similar_backfill_state = {
+                    "summary": None, "progress": None,
+                    "error": "Backfill failed — check the server logs.",
+                }
+            finally:
+                _similar_backfill_lock.release()
+
+        background_tasks.add_task(_run)
+    return _similar_backfill_response(request)
+
+
+@router.get("/ui/partials/similar-backfill-status", include_in_schema=False)
+def partial_similar_backfill_status(request: Request):
+    """Poll target for the backfill panel. Renders the live tallies rather than
+    a 204 while running — unlike a per-artist sync this job takes many minutes,
+    and the counter moving is the only sign it is alive."""
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _similar_backfill_response(request)
 
 
 @router.get("/ui/partials/recommendations", include_in_schema=False)

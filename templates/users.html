@@ -102,8 +102,10 @@
           </form>
         </td>
         <td class="actions">
-          {# Single-quoted attribute + |tojson: the username lands in the JS
-             string fully escaped, so quotes in it can't break the handler. #}
+          {# data-confirm, resolved by the shared #modal dialog in base.html.
+             The old inline handlers needed |tojson to survive a quote in a
+             username; an autoescaped attribute read with textContent does
+             not. #}
           {% if u.disabled %}
           <form method="post" action="/ui/users/{{ u.id }}/disabled" class="inline-form">
             <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -112,7 +114,7 @@
           </form>
           {% else %}
           <form method="post" action="/ui/users/{{ u.id }}/disabled" class="inline-form"
-                onsubmit='return confirm("Disable user " + {{ u.username|tojson }} + "? They will be signed out and unable to log in.");'>
+                data-confirm="Disable user {{ u.username }}? They will be signed out and unable to log in.">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <input type="hidden" name="disabled" value="1">
             <button type="submit" class="link">Disable</button>
@@ -120,7 +122,7 @@
           {% endif %}
           {% if u.id != current_user_id %}
           <form method="post" action="/ui/users/{{ u.id }}/delete"
-                onsubmit='return confirm("Delete user " + {{ u.username|tojson }} + "?");'>
+                data-confirm="Delete user {{ u.username }}? This cannot be undone.">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <button type="submit" class="danger">Delete</button>
           </form>

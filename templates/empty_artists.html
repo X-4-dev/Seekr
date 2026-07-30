@@ -79,12 +79,17 @@
       <button type="submit" formaction="/ui/empty-artists/sync-sweep"
               hx-post="/ui/empty-artists/sync-sweep"
               hx-target="#empty-sweep-status" hx-swap="outerHTML">Sync sweep (selected)</button>
+      {# data-confirm sits on the BUTTON, not the form: this form carries two
+         submit buttons (sync sweep, delete) and only the delete needs
+         confirming. base.html reads the submitter's attribute first. #}
       <button type="submit" class="danger"
-              onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+              data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
     </div>
   </form>
   </div>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
 <section class="env-section bucket collapsed">
@@ -119,11 +124,13 @@
     </table>
     </div>
     <div class="sweep-controls">
-      <button type="submit" class="danger" onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+      <button type="submit" class="danger" data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
     </div>
   </form>
   </div>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
 <section class="env-section bucket collapsed">
@@ -147,11 +154,13 @@
     </table>
     </div>
     <div class="sweep-controls">
-      <button type="submit" class="danger" onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+      <button type="submit" class="danger" data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
     </div>
   </form>
   </div>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
 <section class="env-section bucket collapsed">
@@ -216,12 +225,14 @@
                 hx-post="/ui/empty-artists/want"
                 hx-target="#empty-sweep-status" hx-swap="outerHTML">Add selected to Wanted</button>
         <button type="submit" class="danger"
-                onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+                data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
       </div>
     </div>
   </form>
   </div>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
 <script>

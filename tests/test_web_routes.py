@@ -1746,6 +1746,218 @@ class ListenBrainzGenreBackfillRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RecommendationsBackfillTest(_RouteFixture):
+    """POST /ui/recommendations/backfill — the action the Discover empty state
+    offers. Admin-only, lock-guarded, and driven on a background thread:
+    sync.backfill_similar_graph does one resumable batch, so filling the whole
+    library is a loop over it and cannot happen inside a request."""
+
+    _BATCH_DONE = {"processed": 0, "stored": 0, "remaining": 0, "last_id": None}
+
+    def setUp(self):
+        super().setUp()
+        web._similar_backfill_state = {
+            "summary": None, "error": None, "progress": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_requires_admin(self):
+        # A real session login, not the API key: a valid key is full-trust and
+        # would sail past the role gate this test exists to pin.
+        self.client.base_url = "https://testserver"
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        login = self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph") as job:
+            r = self.client.post("/ui/recommendations/backfill")
+        self.assertEqual(r.status_code, 403)
+        job.assert_not_called()
+
+    def test_starts_the_job_and_reports_running(self):
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                return_value=self._BATCH_DONE) as job:
+            r = self.client.post(
+                "/ui/recommendations/backfill", headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        job.assert_called_once()
+        # The response is rendered before the background task runs, so it is
+        # the running panel.
+        self.assertIn("Building", r.text)
+        self.assertFalse(web._similar_backfill_lock.locked())
+
+    def test_loops_batches_and_advances_the_resume_cursor(self):
+        results = [
+            {"processed": 2, "stored": 4, "remaining": 2, "last_id": 7},
+            {"processed": 2, "stored": 3, "remaining": 0, "last_id": 9},
+        ]
+        calls: list[dict] = []
+
+        def _fake(sources, db, **kw):
+            calls.append(kw)
+            return results[len(calls) - 1]
+
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph", _fake):
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["after_id"], 0)
+        self.assertEqual(calls[1]["after_id"], 7)
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", headers=_HEADERS,
+        )
+        # Cumulative totals across both batches, not just the last one.
+        self.assertIn("4 artists", r.text)
+        self.assertIn("7 similar-artist edges", r.text)
+
+    def test_a_batch_that_processes_nothing_stops_the_loop(self):
+        # processed == 0 with remaining > 0 means the cursor is exhausted (or
+        # SEEKR_BUILD_SIMILAR_GRAPH is off). Looping on that never terminates.
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                return_value={"processed": 0, "stored": 0,
+                              "remaining": 5, "last_id": None}) as job:
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertEqual(job.call_count, 1)
+
+    def test_second_start_is_refused_while_one_runs(self):
+        # The lock exists so a double-click cannot start two full-library
+        # walks against the same rate-limited sources.
+        self.assertTrue(web._similar_backfill_lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), patch.object(
+                    web, "backfill_similar_graph") as job:
+                r = self.client.post(
+                    "/ui/recommendations/backfill", headers=_HEADERS,
+                )
+            self.assertEqual(r.status_code, 200)
+            job.assert_not_called()
+            self.assertIn("Building", r.text)
+        finally:
+            web._similar_backfill_lock.release()
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                side_effect=RuntimeError("boom")):
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertFalse(web._similar_backfill_lock.locked())
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", headers=_HEADERS,
+        )
+        self.assertIn("failed", r.text.lower())
+
+    def test_status_partial_is_not_reachable_by_a_plain_user(self):
+        # The panel is admin-only, so it is deliberately absent from webauth's
+        # user allowlist: the middleware bounces it before the route's own
+        # _is_admin check ever runs.
+        self.client.base_url = "https://testserver"
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/ui", r.headers["location"])
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class EmptyStateActionTest(_RouteFixture):
+    """Empty states are .empty boxes carrying the action they name (#12)."""
+
+    def test_discover_empty_state_offers_the_backfill(self):
+        r = self.client.get("/ui/recommendations", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('class="empty"', r.text)
+        self.assertIn("/ui/recommendations/backfill", r.text)
+
+    def test_empty_artist_buckets_render_empty_boxes(self):
+        r = self.client.get("/ui/empty-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # Four buckets, all empty on a fresh DB — no bare "None." paragraphs.
+        self.assertNotIn("<p class=\"muted\">None.</p>", r.text)
+        self.assertEqual(r.text.count("Nothing in this bucket."), 4)
+
+    def test_import_activity_empty_state_is_an_empty_box(self):
+        def _fake_stats(base_url, api_key, **kw):
+            return {"configured": False, "reachable": False, "ok": False,
+                    "exists": False, "error": None}
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get(
+                "/ui/partials/import-activity", headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('class="empty"', r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ConfirmDialogTest(_RouteFixture):
+    """One confirmation language (#16): forms declare `data-confirm` and the
+    shared #modal dialog in base.html handles it. No native confirm() remains,
+    and no template needs the |tojson escaping workaround it forced."""
+
+    # The same pattern the phase checkpoint greps the templates for.
+    _NATIVE_CONFIRM = re.compile(r"on(?:submit|click)=[^>]*confirm\(")
+
+    def assertNoNativeConfirm(self, html):
+        hit = self._NATIVE_CONFIRM.search(html)
+        self.assertIsNone(hit, f"inline confirm() handler still present: {hit}")
+
+    def test_artist_delete_uses_data_confirm(self):
+        # The quote case the |tojson workaround existed for. Autoescaping puts
+        # the apostrophe in the attribute as an entity, so it cannot break it.
+        aid = self._artist("Guns N' Roses")
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("data-confirm=", r.text)
+        self.assertIn("Guns N&#39; Roses", r.text)
+        # base.html legitimately mentions confirm() in the dialog IIFE and
+        # carries onsubmit="return false" on the search form, so pin exactly
+        # what the checkpoint greps for: an inline handler calling confirm().
+        self.assertNoNativeConfirm(r.text)
+
+    def test_empty_artists_deletes_use_data_confirm(self):
+        # An artist with a source id, no albums and no sync yet lands in the
+        # re-syncable bucket, so its delete form renders.
+        self._artist("Nobody", sid="99")
+        r = self.client.get("/ui/empty-artists", headers=_HEADERS)
+        self.assertNoNativeConfirm(r.text)
+        self.assertIn("data-confirm=", r.text)
+
+    def test_users_page_uses_data_confirm(self):
+        # `&` is a legal username character, so the message text has to be
+        # autoescaped inside the attribute — the property the old |tojson
+        # workaround provided by hand.
+        self.db.create_user(
+            "ev&e", webauth.hash_password("evepass1234"), "user", "Eve",
+        )
+        r = self.client.get("/ui/users", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNoNativeConfirm(r.text)
+        self.assertIn('data-confirm="Delete user ev&amp;e?', r.text)
+        self.assertIn('data-confirm="Disable user ev&amp;e?', r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     """POST /ui/spotify mirrors the Last.fm importer shell: background task,
     module-global lock/state, polled status partial. import_spotify_playlist
