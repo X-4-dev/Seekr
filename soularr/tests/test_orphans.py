@@ -111,3 +111,51 @@ class TestSweepFolders:
         report = orphans.sweep_folders([str(tmp_path / "nope")],
                                  quarantine_dir=str(tmp_path / "q"), apply=True)
         assert report["moved"] == 0
+
+
+class TestUnreadableFoldersAreCounted:
+    """A folder that cannot be listed was never examined. Reporting it as having
+    nothing redundant turns this tool's whole output — "here is what is left to
+    clean up" — into a false all-clear."""
+
+    def test_find_redundant_missing_folder_is_empty(self, tmp_path):
+        assert orphans.find_redundant(str(tmp_path / "absent")) == []
+
+    def test_find_redundant_unlistable_folder_raises(self, tmp_path, monkeypatch):
+        def boom(path):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "listdir", boom)
+        try:
+            orphans.find_redundant(str(tmp_path))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("expected PermissionError")
+
+    def test_sweep_counts_unreadable_folders_separately(self, tmp_path, monkeypatch):
+        album = tmp_path / "Artist - Album"
+        album.mkdir()
+        real_listdir = os.listdir
+
+        def boom(path):
+            if str(path) == str(album):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "listdir", boom)
+        report = orphans.sweep_folders([str(tmp_path)],
+                                       quarantine_dir=str(tmp_path / "q"))
+        assert report["unreadable"] == 1
+        assert report["redundant"] == 0
+
+
+def test_an_unlistable_root_is_counted_once_not_twice(tmp_path, monkeypatch):
+    # The root's subfolder enumeration and find_redundant(root) both fail on the
+    # same os.listdir; the tally must not charge the operator twice for one folder.
+    def boom(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "listdir", boom)
+    report = orphans.sweep_folders([str(tmp_path)], quarantine_dir=str(tmp_path / "q"))
+    assert report["unreadable"] == 1
