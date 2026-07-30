@@ -14,6 +14,14 @@
    error box. #}
 <div class="notice">{{ live.error }}. Showing seekr's wanted list without live
   state.</div>
+{% elif live.stale %}
+{# Reachable, and answering, but with a snapshot too old to believe: the daemon
+   writes that file and the API server merely serves it, so a dead daemon keeps
+   the last snapshot being served forever. Say so rather than showing its
+   contents — and a notice, not an error box, since nothing here has failed
+   from seekr's side. #}
+<div class="notice">{{ live.error }}. Showing seekr's wanted list without live
+  state.</div>
 {% endif %}
 {% if not groups %}
   <div class="empty">Nothing wanted yet. Open an artist and mark albums wanted.</div>
@@ -21,7 +29,7 @@
 <div class="wanted-summary">
   <strong>{{ total }}</strong> wanted release{{ '' if total == 1 else 's' }}
   across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
-  {% if live.supported %}
+  {% if show_live %}
   {# One element, both phrasings, so the 15s poll can keep this figure honest
      without waiting for the next full refresh. #}
   <span class="queue-inflight">
@@ -71,7 +79,7 @@
       {# Roll the group's live states up to the header so a collapsed artist
          still says whether anything of theirs is moving. #}
       {% set live_here = albums | selectattr('id', 'in', states) | list %}
-      {% if live.supported and live_here %}
+      {% if show_live and live_here %}
       <span class="badge running queue-group__live">{{ live_here|length }} in flight</span>
       {% endif %}
       <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
@@ -94,7 +102,7 @@
                rendered when live state is actually available — against an
                unreachable or older Soularr the column would be a wall of
                meaningless "Waiting". #}
-            {% if live.supported %}
+            {% if show_live %}
             <span class="{{ st.css if st else 'badge' }} queue-state"
                   {% if st and st.percent is not none %}title="{{ st.percent }}% of {{ st.files }} file{{ '' if st.files == 1 else 's' }} transferred"{% endif %}>{{ st.label if st else 'Waiting' }}</span>
             {% if st and st.percent is not none %}

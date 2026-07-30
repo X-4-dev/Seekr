@@ -383,10 +383,14 @@ class QueueTest(unittest.TestCase):
         self.assertIsNone(out["error"])
 
     def test_albums_come_back(self):
+        # `now` is pinned to just after the stamp: with the real clock this
+        # snapshot ages past the staleness threshold and its albums are
+        # correctly dropped, which would make this test fail with time rather
+        # than with a regression.
         out = downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(200, {
             "exists": True, "updated_at": "2026-07-30T00:00:00+00:00",
             "albums": [{"album_id": 7, "state": "downloading"}],
-        })))
+        })), now=lambda: 1785369600.0 + 60)
         self.assertTrue(out["supported"])
         self.assertEqual(out["albums"][0]["album_id"], 7)
         self.assertEqual(out["updated_at"], "2026-07-30T00:00:00+00:00")
@@ -411,6 +415,86 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(method, "GET")
         self.assertEqual(url, "http://host:8265/api/queue")
         self.assertEqual(timeout, downloader._TIMEOUT)
+
+    def test_forwards_the_api_key_when_present(self):
+        # /api/queue is key-gated like /api/stats: it carries artist and album
+        # titles, not just ids.
+        http = _FakeHttp(_FakeResponse(200, {"exists": False}))
+        downloader.queue(_BASE, "sekrit", http=http)
+        _method, _url, headers, _timeout = http.calls[0]
+        self.assertEqual(headers.get("X-API-Key"), "sekrit")
+
+    def test_sends_no_key_header_when_there_is_no_key(self):
+        http = _FakeHttp(_FakeResponse(200, {"exists": False}))
+        downloader.queue(_BASE, None, http=http)
+        _method, _url, headers, _timeout = http.calls[0]
+        self.assertNotIn("X-API-Key", headers)
+
+    def test_a_rejected_key_names_the_setting_that_fixes_it(self):
+        # "HTTP 401" is not something an operator can act on; the setting name
+        # is. stats() already does this for the same reason.
+        for code in (401, 403):
+            with self.subTest(code=code):
+                out = downloader.queue(_BASE, "wrong",
+                                       http=_FakeHttp(_FakeResponse(code, {})))
+                self.assertTrue(out["reachable"])
+                self.assertFalse(out["supported"])
+                self.assertEqual(out["albums"], [])
+                self.assertTrue(out["auth_error"])
+                self.assertIn("SOULARR_API_KEY", out["error"])
+
+    # --- staleness ---------------------------------------------------------
+    # queue.json is a file the daemon writes and the API server only serves. If
+    # the daemon dies or wedges while the API server stays up — they are not the
+    # same thread of control — the endpoint keeps returning the last snapshot
+    # with exists=true forever. Without this, seekr renders "Downloading 47%"
+    # indefinitely for a transfer that stopped hours ago, which is worst exactly
+    # when the operator needs the truth. status() already derives staleness from
+    # its heartbeat; this is the same contract for the queue.
+
+    def _at(self, iso, now):
+        return downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(
+            200, {"exists": True, "updated_at": iso,
+                  "albums": [{"album_id": 1, "state": "downloading"}]})),
+            now=lambda: now)
+
+    def test_a_fresh_snapshot_is_not_stale(self):
+        out = self._at("2026-07-30T12:00:00+00:00", 1785412800.0 + 30)
+        self.assertFalse(out["stale"])
+        self.assertEqual(out["albums"][0]["album_id"], 1)
+
+    def test_an_old_snapshot_is_stale(self):
+        out = self._at("2026-07-30T12:00:00+00:00",
+                       1785412800.0 + downloader.STALE_THRESHOLD_SECONDS + 1)
+        self.assertTrue(out["stale"])
+
+    def test_stale_snapshots_report_no_live_albums(self):
+        # A stale row is not "a row whose state we should show cautiously", it
+        # is a row we know nothing current about. Dropping them means every
+        # renderer degrades correctly without having to learn about staleness.
+        out = self._at("2026-07-30T12:00:00+00:00", 1785412800.0 + 100000)
+        self.assertEqual(out["albums"], [])
+        self.assertIn("stopped reporting", out["error"])
+
+    def test_unparseable_timestamp_does_not_claim_staleness(self):
+        # Mirrors status(): when we cannot tell, say so rather than guessing.
+        out = self._at("not-a-timestamp", 1785412800.0)
+        self.assertIsNone(out["stale"])
+        self.assertEqual(len(out["albums"]), 1)
+
+    def test_missing_timestamp_does_not_claim_staleness(self):
+        out = downloader.queue(_BASE, http=_FakeHttp(_FakeResponse(
+            200, {"exists": True, "albums": [{"album_id": 1}]})))
+        self.assertIsNone(out["stale"])
+        self.assertEqual(len(out["albums"]), 1)
+
+    def test_naive_timestamp_is_read_as_utc(self):
+        # write_queue stamps datetime.now(timezone.utc).isoformat(), which is
+        # offset-aware — but an older or hand-edited file may not be, and a
+        # naive value must not be compared against an aware one (TypeError) or
+        # silently read as local time.
+        out = self._at("2026-07-30T12:00:00", 1785412800.0 + 30)
+        self.assertFalse(out["stale"])
 
 
 class LogStreamTest(unittest.TestCase):

@@ -19,6 +19,7 @@ fake HTTP client. Entry points: :func:`status`, :func:`queue`,
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import Optional
 
 import requests
@@ -143,7 +144,34 @@ def _queue_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/api/queue"
 
 
-def queue(base_url: Optional[str], *, http=requests) -> dict:
+def _snapshot_age(updated_at, now: float) -> Optional[float]:
+    """Seconds since an ISO-8601 snapshot stamp, or None if it cannot be read.
+
+    Returns None rather than 0 or infinity for anything unparseable: a caller
+    that cannot date a snapshot must be able to say "unknown" instead of
+    choosing between two confident wrong answers. A naive stamp is read as UTC,
+    which is what write_queue emits — comparing a naive datetime against an
+    aware one would otherwise raise, and reading it as local time would put the
+    age out by the offset.
+    """
+    if not isinstance(updated_at, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(updated_at)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return max(0.0, now - parsed.timestamp())
+
+
+def queue(
+    base_url: Optional[str],
+    api_key: Optional[str] = None,
+    *,
+    http=requests,
+    now=time.time,
+) -> dict:
     """Read Soularr's ``GET /api/queue`` — the live per-album download state.
 
     Returns a dict the Queue page can always render: ``configured``,
@@ -160,13 +188,25 @@ def queue(base_url: Optional[str], *, http=requests) -> dict:
         return {**empty,
                 "error": "downloader not configured: set SOULARR_URL"}
     try:
-        resp = http.get(_queue_url(base_url), timeout=_TIMEOUT)
+        # Forwarded when present, exactly as stats() does: Soularr gates this
+        # endpoint whenever a key is configured, and leaves it open when one
+        # is not.
+        headers = {"X-API-Key": api_key} if api_key else {}
+        resp = http.get(_queue_url(base_url), headers=headers, timeout=_TIMEOUT)
     except requests.RequestException as exc:
         return {**empty, "configured": True, "error": _describe(exc)}
     if resp.status_code == 404:
         return {**empty, "configured": True, "reachable": True,
                 "error": "this Soularr has no /api/queue — live state "
                          "needs a newer downloader"}
+    if resp.status_code in (401, 403):
+        # The endpoint is key-gated whenever Soularr has one configured, the
+        # same as /api/stats. "HTTP 401" tells an operator nothing they can act
+        # on; naming the setting does. Mirrors stats()'s auth_error branch.
+        return {**empty, "configured": True, "reachable": True,
+                "auth_error": True,
+                "error": "the downloader requires its API key for live queue "
+                         "state — set SOULARR_API_KEY"}
     if resp.status_code != 200:
         return {**empty, "configured": True, "reachable": True,
                 "error": f"Soularr returned HTTP {resp.status_code}"}
@@ -174,15 +214,30 @@ def queue(base_url: Optional[str], *, http=requests) -> dict:
     if payload is None:
         return {**empty, "configured": True, "reachable": True,
                 "error": "Soularr returned a non-JSON queue body"}
+    updated_at = payload.get("updated_at")
+    age = _snapshot_age(updated_at, now())
+    stale = None if age is None else age > STALE_THRESHOLD_SECONDS
     return {
         "configured": True,
         "reachable": True,
         "supported": True,
-        # `or []` covers both an absent key ({"exists": false}) and an explicit
-        # null — the page iterates this unconditionally.
-        "albums": payload.get("albums") or [],
-        "updated_at": payload.get("updated_at"),
-        "error": None,
+        # A stale snapshot carries no albums. The daemon writes queue.json and
+        # the API server only serves it, so a daemon that died or wedged leaves
+        # the last snapshot being served as current indefinitely — and every
+        # renderer would show "Downloading 47%" for a transfer that stopped
+        # hours ago. Dropping the rows here means callers degrade to their
+        # existing no-live-state path without each having to learn about
+        # staleness. `or []` covers both an absent key ({"exists": false}) and
+        # an explicit null.
+        "albums": [] if stale else (payload.get("albums") or []),
+        "updated_at": updated_at,
+        "updated_age": age,
+        # True/False when the snapshot is timestamped, None when we cannot
+        # tell — the same three-way contract status() uses for its heartbeat,
+        # because "unknown" and "fine" are different answers.
+        "stale": stale,
+        "error": ("the downloader stopped reporting its queue — showing no "
+                  "live state") if stale else None,
     }
 
 

@@ -49,9 +49,51 @@ class QueueEndpointTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/queue").get_json(),
                          {"exists": False})
 
-    def test_endpoint_is_open_like_status(self):
-        # Seekr polls this keylessly, the same way it polls /api/status.
+    def test_open_when_no_key_is_configured(self):
+        # No key configured means no secret to enforce, so an operator who never
+        # set one keeps the behaviour they had.
         self.assertEqual(self.client.get("/api/queue").status_code, 200)
+
+
+class QueueEndpointAuthTest(unittest.TestCase):
+    """/api/queue is gated like /api/stats, not open like /api/status.
+
+    It carries artist and album titles, not just the ids Seekr handed over — the
+    same class of data /api/stats is gated to protect. An operator who sets a
+    key has asked for the read-only endpoints to be closed, and leaking what
+    they are downloading would quietly defeat that.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        app = create_app(config_dir=self.tmp.name, var_dir=self.tmp.name,
+                         control_api_key="secret")
+        app.config["TESTING"] = True
+        self.client = app.test_client()
+        with open(os.path.join(self.tmp.name, "queue.json"), "w") as f:
+            json.dump({"albums": [{"album_id": 7, "artist": "Radiohead",
+                                   "title": "Kid A"}]}, f)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_key_is_refused(self):
+        resp = self.client.get("/api/queue")
+        self.assertEqual(resp.status_code, 401)
+
+    def test_wrong_key_is_refused(self):
+        resp = self.client.get("/api/queue", headers={"X-API-Key": "nope"})
+        self.assertEqual(resp.status_code, 401)
+
+    def test_refusal_does_not_leak_the_titles(self):
+        body = self.client.get("/api/queue").get_data(as_text=True)
+        self.assertNotIn("Radiohead", body)
+        self.assertNotIn("Kid A", body)
+
+    def test_correct_key_is_served(self):
+        resp = self.client.get("/api/queue", headers={"X-API-Key": "secret"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["albums"][0]["album_id"], 7)
 
 
 class WriteQueueTest(unittest.TestCase):

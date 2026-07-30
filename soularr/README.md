@@ -619,12 +619,22 @@ python -m soularr.api --config-dir /data --var-dir /data
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
-| `GET` | `/api/queue` | open | Live per-album download state (**new in this version**) |
-| `GET` | `/api/stats` | open | Stats DB overview (requires `enable_stats = true`) |
-| `GET` | `/stream` | open | Live SSE tail of `soularr.log` |
+| `GET` | `/api/queue` | key¹ | Live per-album download state (**new in this version**) |
+| `GET` | `/api/stats` | key¹ | Stats DB overview (requires `enable_stats = true`) |
+| `GET` | `/stream` | key¹ | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
 | `POST` | `/api/resume` | key | Resume admission |
+
+¹ **key when one is configured, open when one is not.** These read endpoints
+require a matching `X-API-Key` whenever `[API] api_key` is set, and are open
+when it is not — no key configured means no secret to enforce. `/api/status` is
+the exception and is always open: it carries only counts and a heartbeat, which
+is what makes it usable as a health probe. The mutating endpoints marked `key`
+are refused outright when no key is configured, unless `allow_open_control` opts
+in. (Earlier revisions of this table described `/api/stats` and `/stream` as
+open; that has not been true since they were gated, and `/api/queue` is gated
+for the same reason — it carries artist and album titles.)
 
 **`GET /api/queue`** — the live per-album queue snapshot, for a consumer that wants to
 show *which* album is doing what rather than only how many are admitted. The daemon
@@ -655,8 +665,19 @@ never touches daemon internals.
 - **Consumers must treat a `404` as "older Soularr" and degrade** — show their own
   records without live state rather than reporting a failure. This endpoint was
   introduced in this version and earlier releases do not have it.
+- **`updated_at` is the snapshot's age, and consumers must check it.** The daemon
+  writes this file and the API server only serves it, so a daemon that has died or
+  wedged leaves the last snapshot being served indefinitely — the endpoint keeps
+  answering `200` with `exists: true` and stale contents. Treat a snapshot older than
+  roughly three poll intervals as unusable and show no live state, rather than
+  reporting a transfer that stopped hours ago as current.
 
-**Authentication:** Read-only endpoints are open. Mutating endpoints require an `X-API-Key` header matching `[API] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the API server only on a trusted network or tailnet.
+**Authentication:** `/api/status` is always open. The other read endpoints
+(`/api/queue`, `/api/stats`, `/stream`) require an `X-API-Key` header matching
+`[API] api_key` (or the `SOULARR_API_KEY` env var) whenever one is configured, and are
+open when one is not. Mutating endpoints require the key and are refused when none is
+set, unless `allow_unauthenticated_control = true`. Expose the API server only on a
+trusted network or tailnet.
 
 ---
 
