@@ -697,3 +697,58 @@ class TestWalVerification:
         rec.finish_run()
         rec.close()
         assert s.stats_totals(path)["imported"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Swallowed-failure visibility
+#
+# Every capture point swallows so a broken stats DB can never cost a download.
+# Swallowing at debug forever made a DB that breaks AFTER startup invisible:
+# create_stats_recorder warns only at open time, and production does not show
+# debug, so the stats page would just stop advancing with nothing saying why.
+# --------------------------------------------------------------------------- #
+class TestStatsFailureVisibility:
+    def _broken_recorder(self, s, monkeypatch):
+        class Broken:
+            def __getattr__(self, name):
+                def boom(*a, **k):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return boom
+        monkeypatch.setattr(s, "stats_recorder", Broken())
+
+    def test_the_first_failure_is_visible_at_warning(self, s, monkeypatch, caplog):
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            s.stats_start_run()
+        assert "start_run failed" in caplog.text
+        # Says what it does and does not mean, so nobody chases a download bug.
+        assert "Downloads are unaffected" in caplog.text
+
+    def test_later_failures_of_the_same_kind_drop_to_debug(self, s, monkeypatch, caplog):
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            for _ in range(5):
+                s.stats_start_run()
+        assert caplog.text.count("start_run failed") == 1
+
+    def test_each_entry_point_reports_once(self, s, monkeypatch, caplog):
+        # A run that fails to record albums but succeeds elsewhere should still
+        # surface the album failure, so the tally is per entry point.
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            s.stats_start_run()
+            s.stats_start_run()
+            s.stats_record_grab({"artist": "A", "title": "T"}, "imported", album_id=1)
+        assert caplog.text.count("start_run failed") == 1
+        assert caplog.text.count("record_grab failed") == 1
+
+    def test_a_failure_never_propagates_to_the_caller(self, s, monkeypatch):
+        # The contract that matters most: no stats failure may abort a run.
+        self._broken_recorder(s, monkeypatch)
+        s.stats_start_run()
+        s.stats_set_run_fields(wanted_count=1)
+        s.stats_record_wanted({"id": 1}, "no_match")
+        s.stats_record_grab({"artist": "A", "title": "T"}, "imported", album_id=1)
+        s.stats_prune()
+        s.stats_finish_run()
+        s.stats_close()

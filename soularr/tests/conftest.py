@@ -184,6 +184,11 @@ def reset_state(monkeypatch, tmp_path):
     # that marks a path leaks a refusal into every later test using that path.
     monkeypatch.setattr(soularr.persistence, "_unread_paths", set())
 
+    # Stats entry points that have already logged a failure at warning. Also a
+    # module-level set, so reset it or the first test to trip one silences the
+    # warning for every test after it.
+    monkeypatch.setattr(soularr.stats, "_warned_failures", set())
+
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)
 

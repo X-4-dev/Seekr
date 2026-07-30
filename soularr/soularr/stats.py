@@ -11,8 +11,11 @@ Records three grains of data per Soularr run:
 Everything here is strictly best-effort. The recorder is created only when
 enable_stats is set; otherwise soularr.stats_recorder is None and every capture
 function below is a no-op. Crucially, no failure in this module may ever abort a
-download run, so every public entry point swallows its own exceptions and logs at
-debug level — a broken/locked/unwritable stats DB must not cost a single download.
+download run, so every public entry point swallows its own exceptions — a
+broken/locked/unwritable stats DB must not cost a single download. The FIRST
+failure per entry point is logged at warning and the rest at debug, so a DB that
+breaks after startup is discoverable without the volume growing with the run
+(see _log_stats_failure).
 
 Concurrency: completed-album imports run on worker threads
 (monitor.threaded_import), so record_album is called off the main thread. A single
@@ -378,6 +381,43 @@ def create_stats_recorder(path):
 # error handling live here so the rest of the codebase stays free of stats guards.
 # --------------------------------------------------------------------------- #
 
+# Entry points that have already reported a failure at warning level.
+#
+# Everything here swallows at debug so a broken stats DB can never cost a
+# download or spam the log of an otherwise healthy run. But debug is not shown in
+# production, so a DB that breaks AFTER startup was completely invisible:
+# create_stats_recorder warns only at open time, and every capture below then
+# dropped its record with no signal at all. The stats page would simply stop
+# advancing and nothing would say why.
+#
+# The FIRST failure per entry point is promoted to warning — enough for an
+# operator to learn once that telemetry stopped — and the rest stay at debug so
+# the volume stays bounded no matter how long the run is.
+#
+# Not reset on a later success: that would mean touching every success path for
+# the marginal case of a DB that breaks, recovers, and breaks again. The set is a
+# process-lifetime "telemetry has failed at least once" mark, and the recorder is
+# rebuilt on the next start anyway.
+#
+# record_album runs on monitor worker threads, so this is written from more than
+# one thread and takes a lock like every other shared mutable in this codebase.
+_warned_failures = set()
+_warned_failures_lock = threading.Lock()
+
+
+def _log_stats_failure(what):
+    """Log a swallowed stats failure: once at warning, thereafter at debug."""
+    with _warned_failures_lock:
+        first = what not in _warned_failures
+        _warned_failures.add(what)
+    if first:
+        logger.warning(
+            f"stats: {what} failed — statistics may be incomplete from here on. "
+            f"Downloads are unaffected. Further stats failures log at debug.",
+            exc_info=True,
+        )
+    else:
+        logger.debug(f"stats: {what} failed", exc_info=True)
 
 
 def stats_start_run():
@@ -387,7 +427,7 @@ def stats_start_run():
     try:
         rec.start_run()
     except Exception:
-        logger.debug("stats: start_run failed", exc_info=True)
+        _log_stats_failure("start_run")
 
 
 def stats_set_run_fields(**fields):
@@ -397,7 +437,7 @@ def stats_set_run_fields(**fields):
     try:
         rec.set_run_fields(**fields)
     except Exception:
-        logger.debug("stats: set_run_fields failed", exc_info=True)
+        _log_stats_failure("set_run_fields")
 
 
 def stats_finish_run(exit_status="ok"):
@@ -411,7 +451,7 @@ def stats_finish_run(exit_status="ok"):
             retention_days=soularr.stats_retention_days or 0,
         )
     except Exception:
-        logger.debug("stats: finish_run failed", exc_info=True)
+        _log_stats_failure("finish_run")
 
 
 def stats_prune():
@@ -428,7 +468,7 @@ def stats_prune():
             retention_days=soularr.stats_retention_days or 0,
         )
     except Exception:
-        logger.debug("stats: prune failed", exc_info=True)
+        _log_stats_failure("prune")
 
 
 def stats_close():
@@ -438,7 +478,7 @@ def stats_close():
     try:
         rec.close()
     except Exception:
-        logger.debug("stats: close failed", exc_info=True)
+        _log_stats_failure("close")
 
 
 def _track_count(album):
@@ -465,7 +505,7 @@ def stats_record_wanted(album, outcome, track_count=None):
             track_count=track_count if track_count is not None else _track_count(album),
         )
     except Exception:
-        logger.debug("stats: record_wanted failed", exc_info=True)
+        _log_stats_failure("record_wanted")
 
 
 def stats_record_grab(album_data, outcome, album_id=None):
@@ -487,7 +527,7 @@ def stats_record_grab(album_data, outcome, album_id=None):
             match_ratio=album_data.get("match_ratio"),
         )
     except Exception:
-        logger.debug("stats: record_grab failed", exc_info=True)
+        _log_stats_failure("record_grab")
 
 
 # --------------------------------------------------------------------------- #
