@@ -653,14 +653,63 @@ def save_grab_list_locked(file_path, grab_list, lock=None):
 
 
 def load_grab_list(file_path):
+    """
+    Load the persisted in-flight journal (grab_list.json).
+
+    A MISSING file is a genuine empty answer: nothing was in flight. A file that
+    exists but cannot be read or parsed is NOT the same answer, and the two must
+    not be returned as the same value.
+
+    reconcile_in_flight treats this journal as the source of truth for the
+    album <-> file <-> Seekr linkage that slskd does not know, and it
+    short-circuits on an empty list (`if not loaded: return {}`) before it ever
+    queries slskd. Returning {} for an unreadable journal therefore told every
+    caller "nothing was in flight" while slskd was still holding the transfers:
+    those downloads ran on unmonitored and unimported, an album interrupted
+    mid-import was never re-driven by recover_pending_imports, and the same albums
+    were re-searched and re-downloaded on top of the bytes already on disk —
+    producing exactly the slskd write-conflict renames that
+    `python -m soularr.orphans` exists to clean up.
+
+    So a read/parse failure raises, per the house rule that a failure must be
+    distinguishable from a result (see get_records(raise_on_error=True): "its
+    default failure mode (return []) is indistinguishable from a genuinely empty
+    wanted list"). No new recovery path is invented: all three callers
+    (cli.main, run_daemon, _run_continuous) already wrap this in
+    try/except -> log -> abort the cycle, which leaves the journal and the live
+    transfers untouched for the operator instead of acting on a false clean slate.
+    """
     if not os.path.exists(file_path):
         return {}
     try:
         with open(file_path, "r") as f:
             raw = json.load(f)
-        # JSON keys are always strings; coerce album IDs back to int to match
-        # what the Lidarr API and the rest of the code expect
-        return {int(k): v for k, v in raw.items()}
-    except (json.JSONDecodeError, IOError, ValueError) as ex:
-        logger.warning(f"Error loading grab list: {ex}. Starting with empty grab list.")
+    except FileNotFoundError:
+        # Raced with a delete between the exists() check and the open: still a
+        # genuine "no journal", not a failure to read one.
         return {}
+    except (ValueError, OSError) as ex:
+        # ValueError, not json.JSONDecodeError: a journal written with a non-UTF-8
+        # byte raises UnicodeDecodeError, which is a ValueError and NOT an
+        # OSError, and would otherwise escape without this message.
+        raise RuntimeError(
+            f"Could not read the in-flight grab list at {file_path}: {ex}. Refusing "
+            f"to continue as if nothing were in flight — slskd may still be holding "
+            f"those transfers. Fix the file, or delete it to deliberately start clean."
+        ) from ex
+    if not isinstance(raw, dict):
+        raise RuntimeError(
+            f"The in-flight grab list at {file_path} holds a "
+            f"{type(raw).__name__}, not an object of album ids. Fix the file, or "
+            f"delete it to deliberately start clean."
+        )
+    try:
+        # JSON keys are always strings; coerce album IDs back to int to match
+        # what the Seekr API and the rest of the code expect.
+        return {int(k): v for k, v in raw.items()}
+    except (TypeError, ValueError) as ex:
+        # One unparseable key used to discard every OTHER in-flight album with it.
+        raise RuntimeError(
+            f"The in-flight grab list at {file_path} has a non-numeric album id: "
+            f"{ex}. Fix the file, or delete it to deliberately start clean."
+        ) from ex

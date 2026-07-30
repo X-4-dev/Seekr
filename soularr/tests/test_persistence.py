@@ -632,13 +632,69 @@ class TestGrabList:
         assert list(loaded.keys()) == [123]
         assert isinstance(list(loaded.keys())[0], int)
 
-    def test_load_corrupt_returns_empty(self, s, tmp_path):
+    # A journal that EXISTS but cannot be read is not "nothing was in flight".
+    # reconcile_in_flight short-circuits on an empty list before it ever queries
+    # slskd, so returning {} here resumed nothing while slskd was still holding
+    # the transfers — orphaning them and re-downloading the same albums on top.
+    def test_load_corrupt_raises(self, s, tmp_path):
         path = tmp_path / "gl.json"
         path.write_text("nope")
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
+
+    def test_load_noninteger_keys_raises(self, s, tmp_path):
+        # One unparseable album id used to discard every other in-flight album.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"notanint": {}, "7": {"title": "Real"}}))
+        with pytest.raises(RuntimeError, match="non-numeric album id"):
+            s.load_grab_list(str(path))
+
+    def test_load_wrong_toplevel_type_raises(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps([1, 2, 3]))
+        with pytest.raises(RuntimeError, match="not an object of album ids"):
+            s.load_grab_list(str(path))
+
+    def test_load_unreadable_raises(self, s, tmp_path, monkeypatch):
+        # An I/O error on /data must not read as an empty journal either.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def boom(*a, **k):
+            raise OSError("EIO")
+
+        monkeypatch.setattr("builtins.open", boom)
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
+
+    def test_load_deleted_between_exists_and_open_is_empty(self, s, tmp_path, monkeypatch):
+        # A genuine "no journal" that merely raced with a delete stays an empty
+        # result — only an actual failure to read one is an error.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def gone(*a, **k):
+            raise FileNotFoundError(path)
+
+        monkeypatch.setattr("builtins.open", gone)
         assert s.load_grab_list(str(path)) == {}
 
-    def test_load_noninteger_keys_returns_empty(self, s, tmp_path):
+
+class TestGrabListEncoding:
+    def test_undecodable_journal_raises_with_the_actionable_message(self, s, tmp_path,
+                                                                   monkeypatch):
+        # A journal holding a byte that is invalid in the process's locale encoding
+        # (UTF-8 in the container) raises UnicodeDecodeError, which is a ValueError
+        # and NOT an OSError — catching only (JSONDecodeError, OSError) would let it
+        # escape without the "fix it or delete it" guidance. Raised directly rather
+        # than written as bytes, because which bytes are undecodable depends on the
+        # platform's locale encoding (cp1252 on the Windows dev box decodes anything).
         path = tmp_path / "gl.json"
-        path.write_text(json.dumps({"notanint": {}}))
-        # int() conversion raises ValueError -> caught -> empty
-        assert s.load_grab_list(str(path)) == {}
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def undecodable(*a, **k):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr("builtins.open", undecodable)
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
