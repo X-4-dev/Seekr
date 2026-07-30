@@ -5509,6 +5509,34 @@ class QueuePageTest(_RouteFixture):
         self.assertIn("Downloading", r.text)
         self.assertNotIn("<html", r.text)   # a fragment, not a page
 
+    def test_a_stale_snapshot_is_shown_as_such_not_as_live_state(self):
+        # downloader.queue() drops the albums of a stale snapshot, so the page
+        # must not then render a badge column of "Waiting" rows implying the
+        # downloader said so. It reports why instead.
+        stale = {"configured": True, "reachable": True, "supported": True,
+                 "albums": [], "stale": True,
+                 "error": "the downloader stopped reporting its queue — "
+                          "showing no live state"}
+        r = self._get(stale)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)                  # seekr's own data stands
+        self.assertIn("stopped reporting", r.text)
+        # No badge column: without this every row would render "Waiting",
+        # implying the downloader had told us so. (Matching on the rendered
+        # label, not the class — the poll script mentions .queue-state too.)
+        self.assertNotIn(">Waiting<", r.text)
+        self.assertNotIn("in flight", r.text)           # nor the group rollup
+        # Not a fault of the transport, so not an error box.
+        self.assertNotIn("error-box", r.text)
+
+    def test_unknown_staleness_still_shows_live_state(self):
+        # stale=None means "cannot tell", which must not cost the operator the
+        # live column they would otherwise have.
+        live = self._live()
+        live["stale"] = None
+        r = self._get(live)
+        self.assertIn("Downloading", r.text)
+
     def test_in_flight_counts_only_rows_the_page_shows(self):
         # The downloader's grab list is not the wanted list: it can still be
         # holding an album that has been downloaded, un-wanted or removed since.
@@ -5724,6 +5752,20 @@ class StatusStripTest(_RouteFixture):
             reachable=False, supported=False,
             error="connection refused or host unreachable"))
         self.assertIn("Downloader unreachable", r.text)
+
+    def test_a_downloader_that_stopped_reporting_is_an_alert(self):
+        # Reachable but not reporting is a real fault and a silent one: the
+        # queue simply stops advancing. The stalled-album alert cannot fire for
+        # it either, because a stale snapshot carries no albums.
+        r = self._get(self._healthy(
+            stale=True, albums=[],
+            error="the downloader stopped reporting its queue"))
+        self.assertIn("stopped reporting", r.text)
+        self.assertIn("/ui/downloader", r.text)
+
+    def test_unknown_staleness_is_not_an_alert(self):
+        r = self._get(self._healthy(stale=None))
+        self.assertEqual(r.text.strip(), "")
 
     def test_renders_without_phase3(self):
         # An older Soularr with no /api/queue must not produce a warning strip

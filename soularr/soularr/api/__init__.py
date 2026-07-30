@@ -410,12 +410,22 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     @app.route("/api/queue")
     def get_queue():
+        # Key-gated like /api/stats, NOT open like /api/status. The original
+        # version of this endpoint was open on the reasoning that it carries
+        # "only the album ids Seekr handed us" — but it also carries artist and
+        # album titles, which is the same class of data /api/stats is gated to
+        # protect. An operator who configures a key has said they want the
+        # read-only endpoints closed, and this one leaking what they are
+        # downloading would quietly defeat that. With no key configured
+        # _read_key_error returns None and this stays open, so nothing breaks
+        # for deployments that never set one.
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
         # The daemon writes queue.json next to status.json at var_dir. Absent
         # (run-once mode, or no poll cycle yet) reports exists=False, matching
         # /api/status, so a caller can tell "no daemon" from a real error. A
-        # half-written/corrupt read is treated the same as absent. Open like
-        # /api/status: Seekr polls it keylessly, and it carries no secrets —
-        # only the album ids Seekr handed us in the first place.
+        # half-written/corrupt read is treated the same as absent.
         path = os.path.join(app.config["VAR_DIR"], status.QUEUE_FILENAME)
         if not os.path.exists(path):
             return jsonify({"exists": False})

@@ -878,13 +878,24 @@ def _status_strip_alerts(request: Request) -> list[dict]:
     alert was left out for that reason. See `db.count_dead_at_source()`.
     """
     db = request.app.state.db
-    base_url, _key = _downloader_config(request)
-    live = downloader.queue(base_url)
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
     alerts: list[dict] = []
     if live.get("configured") and not live.get("reachable"):
         alerts.append({
             "kind": "err",
             "text": f"Downloader unreachable: {live.get('error')}",
+            "href": "/ui/downloader",
+        })
+    if live.get("stale"):
+        # Reachable and answering, but serving a snapshot too old to believe —
+        # the daemon writes that file and the API server only serves it, so this
+        # is what a dead or wedged daemon looks like from here. Silent by
+        # nature: the queue just stops advancing, and the stalled-album alert
+        # below cannot catch it because a stale snapshot carries no albums.
+        alerts.append({
+            "kind": "err",
+            "text": "Downloader stopped reporting its queue",
             "href": "/ui/downloader",
         })
     stalled = [a for a in live.get("albums") or []
@@ -3609,14 +3620,19 @@ def _queue_context(request: Request, db) -> dict:
     """Everything both the Queue page and its polling fragment render: seekr's
     own wanted groups, the downloader's transport state (for the banner), and
     the per-album live states to hang off each row."""
-    base_url, _key = _downloader_config(request)
-    live = downloader.queue(base_url)
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
     states = _queue_state_index(live)
     wanted = _wanted_context(db)
     return {
         **wanted,
         "live": live,
         "states": states,
+        # Whether to render the live column at all. A stale snapshot has had its
+        # albums dropped by downloader.queue(), so without this the column would
+        # be a wall of "Waiting" rows implying the downloader had said so — a
+        # confident wrong answer where the honest one is "we don't know".
+        "show_live": bool(live.get("supported")) and not live.get("stale"),
         # Scoped to rows this page actually renders, which is not the same as
         # the size of the downloader's grab list: Soularr can still be holding
         # an album that has since been downloaded, un-wanted or removed, and
@@ -3706,8 +3722,8 @@ def partial_queue_states(request: Request):
     """
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    base_url, _key = _downloader_config(request)
-    live = downloader.queue(base_url)
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
     states = _queue_state_index(live)
     return JSONResponse(
         {
