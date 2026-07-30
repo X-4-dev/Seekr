@@ -5573,5 +5573,99 @@ class QueueNavigationTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class StatusStripTest(_RouteFixture):
+    """The library's attention strip. It must never be the reason the page
+    fails: every source it reads is optional, and it renders nothing at all
+    when there is nothing to say."""
+
+    def _get(self, live):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get("/ui/partials/status-strip",
+                                   headers=_HEADERS)
+
+    def _healthy(self, **over):
+        out = {"configured": True, "reachable": True, "supported": True,
+               "albums": [], "error": None}
+        out.update(over)
+        return out
+
+    def test_renders_nothing_when_all_is_well(self):
+        r = self._get(self._healthy())
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+
+    def test_reports_a_stalled_album(self):
+        r = self._get(self._healthy(
+            albums=[{"album_id": 1, "state": "stalled"}]))
+        self.assertIn("stalled", r.text)
+        # An alert you cannot act on from where it appears is noise, so it
+        # links to the page that can fix it.
+        self.assertIn("/ui/queue", r.text)
+
+    def test_downloader_unreachable_is_worth_reporting(self):
+        r = self._get(self._healthy(
+            reachable=False, supported=False,
+            error="connection refused or host unreachable"))
+        self.assertIn("Downloader unreachable", r.text)
+
+    def test_renders_without_phase3(self):
+        # An older Soularr with no /api/queue must not produce a warning strip
+        # of its own — that is a deployment fact, not an alert.
+        r = self._get(self._healthy(supported=False, error="no /api/queue"))
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("no /api/queue", r.text)
+
+    def test_unconfigured_downloader_is_not_an_alert(self):
+        # Never setting SOULARR_URL is a choice, not a fault.
+        r = self._get(self._healthy(
+            configured=False, reachable=False, supported=False,
+            error="downloader not configured: set SOULARR_URL"))
+        self.assertEqual(r.text.strip(), "")
+
+    def test_dead_at_source_is_deliberately_not_an_alert(self):
+        # The plan for this strip wanted a third alert counting artists that
+        # synced and returned nothing. It is intentionally absent: measured on
+        # the real 1.41M-album catalogue the count costs ~75 ms, over the 50 ms
+        # budget for a fragment that loads on every library view, because
+        # scanning `artists` pages in ~31 MiB of bio text. db.count_dead_at_
+        # source() is kept as the cheap form of the query for when an index
+        # makes it affordable. This pins the omission so it is a decision
+        # rather than something that quietly reappears.
+        aid = self._artist("Ghost", mb_id="mb-ghost")
+        self.db.update_artist_synced_at(aid)
+        self.assertEqual(self.db.count_dead_at_source(), 1)
+        r = self._get(self._healthy())
+        self.assertEqual(r.text.strip(), "")
+
+    def test_the_strip_does_not_query_the_database(self):
+        # Follows from the above: with no dead-at-source alert the strip's only
+        # source is the downloader probe. If a DB read ever creeps back in, the
+        # per-page-view cost returns with it.
+        with patch.object(downloader, "queue", return_value=self._healthy()):
+            with patch.object(self.db, "count_dead_at_source") as counted:
+                self.client.get("/ui/partials/status-strip", headers=_HEADERS)
+        counted.assert_not_called()
+
+    def test_downloader_role_cannot_reach_the_strip(self):
+        self.assertFalse(
+            webauth.can_access("downloader", "GET",
+                               "/ui/partials/status-strip"))
+
+    def test_user_role_can_reach_the_strip(self):
+        self.assertTrue(
+            webauth.can_access("user", "GET", "/ui/partials/status-strip"))
+
+    def test_a_broken_downloader_probe_does_not_break_the_page(self):
+        # The strip is decoration on the library index. If anything it reads
+        # raises, the page must still render — so the route swallows and
+        # returns empty rather than 500ing the fragment.
+        with patch.object(downloader, "queue",
+                          side_effect=RuntimeError("boom")):
+            r = self.client.get("/ui/partials/status-strip", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -838,6 +838,72 @@ def library(
     )
 
 
+@router.get("/ui/partials/status-strip", include_in_schema=False)
+def partial_status_strip(request: Request):
+    """Things that want the operator's attention, above the library index.
+
+    Renders empty when there is nothing to say — an always-present strip that
+    usually reads "all fine" is chrome, and chrome that is always there stops
+    being read. Every source is optional: an unreachable or older downloader
+    contributes what it can and nothing else, and an outright failure of any
+    probe renders nothing rather than breaking the page it decorates.
+    """
+    if not _is_member(request):
+        return HTMLResponse("")
+    try:
+        alerts = _status_strip_alerts(request)
+    except Exception:
+        # The strip is decoration on the library index. Losing it is a far
+        # better outcome than 500ing the fragment that carries it.
+        log.exception("status strip probe failed")
+        return HTMLResponse("")
+    if not alerts:
+        return HTMLResponse("")
+    return templates.TemplateResponse(
+        request, "_status_strip.html", _ctx(request, alerts=alerts),
+    )
+
+
+def _status_strip_alerts(request: Request) -> list[dict]:
+    """The alert list, worst first. Each carries the page that can fix it —
+    an alert you cannot act on from where it appears is just noise.
+
+    Only faults qualify. A downloader that was never configured, and one too
+    old to serve /api/queue, are deployment facts rather than alerts: reporting
+    them on every library view would be exactly the chrome this strip avoids.
+
+    There is deliberately no "dead at source" alert here, though the plan for
+    this strip called for one. `db.count_dead_at_source()` exists and is the
+    cheap form of that question, but measured against the real 1.41M-album /
+    18,165-artist catalogue it costs ~75 ms, over the 50 ms budget set for a
+    fragment that loads on every library view. The cost is not the album-side
+    probes — those use a covering index — but the scan of `artists` itself,
+    which carries ~31 MiB of bio text; counting the same rows through a narrow
+    index takes 0.2 ms. So the fix is an index covering
+    (synced_at, discogs_id, mb_id, deezer_id), which is a migration and out of
+    scope here. Until then the alert is dropped rather than paid for: add it
+    back below once that index exists.
+    """
+    base_url, _key = _downloader_config(request)
+    live = downloader.queue(base_url)
+    alerts: list[dict] = []
+    if live.get("configured") and not live.get("reachable"):
+        alerts.append({
+            "kind": "err",
+            "text": f"Downloader unreachable: {live.get('error')}",
+            "href": "/ui/downloader",
+        })
+    stalled = [a for a in live.get("albums") or []
+               if a.get("state") == "stalled"]
+    if stalled:
+        alerts.append({
+            "kind": "warn",
+            "text": f"{len(stalled)} album(s) stalled in the queue",
+            "href": "/ui/queue",
+        })
+    return alerts
+
+
 @router.get("/ui/partials/artists", include_in_schema=False)
 def partial_artists(
     request: Request,

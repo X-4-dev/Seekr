@@ -2728,3 +2728,31 @@ tr.is-disabled:hover { opacity: 1; }
   transform: none;
 }
 .hx-error-log[hidden] { display: none; }
+
+/* Library attention strip. Sits between the masthead and the filters, and is
+   absent entirely when nothing needs attention — a strip that usually says
+   "all fine" trains the eye to skip it. Glyph plus colour, never colour
+   alone. */
+.status-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.5rem 0 0.9rem;
+}
+.status-strip__item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.88rem;
+  color: var(--fg-dim);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--gold);
+  border-radius: var(--radius-sm);
+  transition: border-color 0.14s, color 0.14s;
+}
+.status-strip__item:hover { color: var(--fg); border-color: var(--gold); }
+.status-strip__item--err { border-left-color: var(--coral); }
+.status-strip__glyph { color: var(--gold); font-size: 0.8em; }
+.status-strip__item--err .status-strip__glyph { color: var(--coral-2); }

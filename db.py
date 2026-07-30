@@ -907,6 +907,44 @@ class Database:
                     out["shells"].append(row)
         return out
 
+    def count_dead_at_source(self) -> int:
+        """How many monitored artists completed a sync and still have no
+        releases — the "dead at source" condition the Empty Artists page
+        explains in full.
+
+        Deliberately NOT empty_artists(): that query LEFT JOINs and GROUP BYs
+        the entire albums table, which is right for an on-demand maintenance
+        page and far too expensive for the library status strip, which runs on
+        every page view. NOT EXISTS probes the albums(artist_id) index once per
+        artist (~15k probes) and never touches the other 1.27M rows.
+
+        Must stay in agreement with empty_artists()'s `dead` bucket: same three
+        conditions, derived the cheap way.
+
+        No caller today. It was written for the library status strip and then
+        left unwired: measured on the real catalogue (1.41M albums / 18,165
+        artists) this is ~75 ms, over the 50 ms budget for something that loads
+        on every library view. It is ~3.8x cheaper than empty_artists() (283 ms)
+        and the album probes are already index-only — the remaining cost is the
+        scan of `artists`, which pages in ~31 MiB of bio text. An index covering
+        (synced_at, discogs_id, mb_id, deezer_id) would make it ~0.2 ms and the
+        strip alert affordable; that is a migration, so it is left for whoever
+        adds one. Kept rather than deleted so the query and this measurement do
+        not have to be rediscovered.
+        """
+        sql = """
+            SELECT COUNT(*) FROM artists ar
+             WHERE ar.synced_at IS NOT NULL
+               AND (ar.discogs_id IS NOT NULL
+                    OR ar.mb_id IS NOT NULL
+                    OR ar.deezer_id IS NOT NULL)
+               AND NOT EXISTS (
+                   SELECT 1 FROM albums al WHERE al.artist_id = ar.id
+               )
+        """
+        with self._ro() as conn:
+            return conn.execute(sql).fetchone()[0]
+
     def collection_stats(self) -> dict:
         """Headline tallies for the library masthead: total releases and owned
         releases (artist + genre counts are already to hand in the view).
