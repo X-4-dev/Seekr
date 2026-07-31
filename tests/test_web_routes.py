@@ -23,6 +23,7 @@ import re
 import shutil
 import tempfile
 import unittest
+import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4369,6 +4370,183 @@ class RoleAccessTest(_RouteFixture):
         cell = re.search(r'<td class="muted date"[^>]*>([^<]*)</td>', r.text)
         self.assertIsNotNone(cell, "no last-synced cell")
         self.assertEqual(cell.group(1).strip(), "—")
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class DuplicateArtistsMergeRouteTest(_RouteFixture):
+    """/ui/duplicate-artists's preview + merge routes. duplicate_artist_
+    candidates()/merge_artists/build_plan themselves are covered by
+    test_artistmerge.py and test_merge_artists_db.py; these tests are about
+    the ROUTE and TEMPLATE wiring — in particular correction 4's per-column
+    "which row's id is pre-checked" logic in _merge_preview.html, which lives
+    entirely in the template and is guarded by nothing: Jinja renders a
+    missing/wrong key as a blank rather than raising, so a template edit that
+    breaks it would pass every other test in this suite silently."""
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    @staticmethod
+    def _radio_tag(html, name, value):
+        """The full `<input type="radio" name=... value=...>` tag, so a test
+        can check whether `checked` landed inside THIS tag rather than merely
+        appearing somewhere else on the page."""
+        m = re.search(
+            rf'<input type="radio" name="{name}" value="{value}"[\s\S]*?>',
+            html,
+        )
+        return m.group(0) if m else None
+
+    def test_preview_prechecks_victim_id_when_survivor_has_none(self):
+        # classify()'s "likely" fingerprint: exactly one row carries the side
+        # cross-ref id. Here it's the VICTIM, not the default survivor — the
+        # gap correction 4 exists for. An unchecked radio here would mean
+        # keep_ids gets no "deezer_id" entry and build_plan falls back to the
+        # survivor's NULL, silently dropping the id for good.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", deezer_id=42,
+        )
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/preview", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+            )
+        self.assertEqual(r.status_code, 200)
+        tag = self._radio_tag(r.text, "deezer_id", 42)
+        self.assertIsNotNone(tag, "no deezer_id radio rendered")
+        self.assertIn("checked", tag)
+
+    def test_preview_prechecks_survivor_id_on_a_genuine_conflict(self):
+        # Both rows carry a value: a real conflict, which the spec says
+        # defaults to the survivor's — the operator picks per id from there.
+        # Distinct from the case above, where the survivor has no value at
+        # all and pre-checking it would silently drop the victim's.
+        survivor_id = self._artist(
+            "Culture Shock", sid="cs-survivor", discogs_id=100,
+        )
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", discogs_id=200,
+        )
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/preview", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+            )
+        self.assertEqual(r.status_code, 200)
+        survivor_tag = self._radio_tag(r.text, "discogs_id", 100)
+        victim_tag = self._radio_tag(r.text, "discogs_id", 200)
+        self.assertIsNotNone(survivor_tag)
+        self.assertIsNotNone(victim_tag)
+        self.assertIn("checked", survivor_tag)
+        self.assertNotIn("checked", victim_tag)
+
+    def test_merge_runtime_error_redirects_with_mapped_message(self):
+        # merge_artists refuses (RuntimeError) when albums appear under a
+        # victim after the plan was built — an ordinary concurrent-sync race.
+        # Patched directly (as the reviewer did) rather than engineered via
+        # real timing, since the route's job is just to map the exception.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        msg = (
+            "3 album(s) appeared under the merged rows after the merge was "
+            "planned; nothing was changed — re-run it"
+        )
+        with self._no_csrf(), patch.object(
+                self.db, "merge_artists", side_effect=RuntimeError(msg)):
+            r = self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        location = r.headers["location"]
+        self.assertIn("error=", location)
+        decoded = urllib.parse.unquote_plus(location.split("error=", 1)[1])
+        self.assertEqual(decoded, f"Merge refused: {msg}")
+        # The lock is acquired before merge_artists runs; an exception out of
+        # the patched call must not leave it held for the next request.
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_non_admin_refused_on_both_post_routes(self):
+        self.client.base_url = "https://testserver"
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        login = self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+        for path in (
+            "/ui/duplicate-artists/preview", "/ui/duplicate-artists/merge",
+        ):
+            with self.subTest(path=path):
+                r = self.client.post(
+                    path, data={
+                        "csrf": "x", "survivor_id": "1", "victim_ids": ["2"],
+                    },
+                )
+                # Default-deny allowlist bars a "user" session before either
+                # route's own _require_admin check ever runs.
+                self.assertEqual(r.status_code, 403)
+
+    def test_bad_or_missing_csrf_refused_on_both_post_routes(self):
+        for path in (
+            "/ui/duplicate-artists/preview", "/ui/duplicate-artists/merge",
+        ):
+            with self.subTest(path=path, csrf="missing"):
+                r = self.client.post(
+                    path, headers=_HEADERS,
+                    data={"survivor_id": "1", "victim_ids": ["2"]},
+                )
+                self.assertEqual(r.status_code, 403)
+            with self.subTest(path=path, csrf="wrong"):
+                r = self.client.post(
+                    path, headers=_HEADERS,
+                    data={
+                        "csrf": "wrong-token", "survivor_id": "1",
+                        "victim_ids": ["2"],
+                    },
+                )
+                self.assertEqual(r.status_code, 403)
+
+    def test_merge_non_numeric_deezer_id_redirects_readably(self):
+        # Not reachable from the rendered form (radio values come from
+        # INTEGER columns), but it's still caller-supplied POST input, and an
+        # unguarded int() turned it into a 500 rather than the readable
+        # redirect every other bad input on this route produces.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id], "deezer_id": "not-a-number",
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        location = r.headers["location"]
+        decoded = urllib.parse.unquote_plus(location.split("error=", 1)[1])
+        self.assertEqual(
+            decoded, "Merge refused: deezer_id 'not-a-number' is not a number.",
+        )
+        self.assertFalse(web._artist_sync_lock.locked())
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

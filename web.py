@@ -3424,10 +3424,26 @@ def duplicate_artists_merge(
     keep_ids: dict = {}
     if mb_id:
         keep_ids["mb_id"] = mb_id
+    # deezer_id/discogs_id only ever reach the form as one of the preview's
+    # own radio values (real INTEGER columns), so a non-numeric value can't
+    # come from the rendered page — but it's still caller-supplied input on a
+    # POST route, and this route's one job is to never 500 on a stray one
+    # (the same reasoning as _csrf_value_ok's "a stray value must fail, not
+    # 500", web.py:389-394). Refuse readably instead of letting int() raise.
     if deezer_id:
-        keep_ids["deezer_id"] = int(deezer_id)
+        try:
+            keep_ids["deezer_id"] = int(deezer_id)
+        except ValueError:
+            return _duplicate_artists_redirect(
+                error=f"Merge refused: deezer_id {deezer_id!r} is not a number.",
+            )
     if discogs_id:
-        keep_ids["discogs_id"] = int(discogs_id)
+        try:
+            keep_ids["discogs_id"] = int(discogs_id)
+        except ValueError:
+            return _duplicate_artists_redirect(
+                error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
+            )
     db = request.app.state.db
     # The same lock the empty-artists sweep reuses. A sync running for either
     # row mid-merge could re-create albums under a row being deleted.
@@ -3442,12 +3458,11 @@ def duplicate_artists_merge(
     except RuntimeError as exc:
         # merge_artists refuses rather than cascade-delete albums that showed
         # up under a victim row after this plan was built (a sync landed
-        # concurrently) — an ordinary race, not a bug report. The previewed
-        # plan is stale; nothing was changed, so the operator just reviews
-        # this group again for a fresh one.
-        return _duplicate_artists_redirect(
-            error=f"{exc} Nothing changed — review this merge again.",
-        )
+        # concurrently) — an ordinary race, not a bug report. Prefixed the
+        # same as the ValueError branch above for one consistent sentence;
+        # db.py's own message already ends "nothing was changed — re-run it",
+        # so nothing more needs appending.
+        return _duplicate_artists_redirect(error=f"Merge refused: {exc}")
     finally:
         _artist_sync_lock.release()
     return _duplicate_artists_redirect(
