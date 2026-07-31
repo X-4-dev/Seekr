@@ -1057,3 +1057,97 @@ class TestImportJournaling:
         assert any_downloading is False
         assert state_by_id == {}
         assert 1 in grab_list  # still journaled, untouched
+
+    def test_import_thread_gets_a_private_copy_of_the_entry(self, s, mock_slskd, monkeypatch):
+        # The journaled entry must not be the object the import worker mutates.
+        # process_completed_album adds keys to the album entry (import_folder) and to
+        # every file dict (import_path, beets_consumed) with no lock held, while the
+        # poll thread deep-copies the whole grab_list to serialize it.
+        import threading
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        grab_list = self._completed_grab()
+        live_entry = grab_list[1]
+        live_file = live_entry["files"][0]
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        handed = {}
+        release = threading.Event()
+
+        def capture(data, failed):
+            handed["entry"] = data
+            release.wait(5)
+
+        monkeypatch.setattr(s, "process_completed_album", capture)
+        import_threads = []
+        s._poll_cycle(grab_list, [], import_threads, threading.Lock())
+        try:
+            assert handed.get("entry") is not None
+            assert handed["entry"] is not live_entry
+            assert handed["entry"]["files"][0] is not live_file
+            # Same content, so the worker sees exactly what it saw before.
+            assert handed["entry"]["title"] == live_entry["title"]
+            assert handed["entry"]["album_id"] == 1
+            assert handed["entry"]["import_state"] == "importing"
+            # Mutating the worker's copy must not reach the journaled entry.
+            handed["entry"]["import_folder"] = "/staging/x"
+            handed["entry"]["files"][0]["import_path"] = "/staging/x/f"
+            assert "import_folder" not in live_entry
+            assert "import_path" not in live_file
+        finally:
+            release.set()
+            for t in import_threads:
+                t.join(5)
+
+    def test_import_worker_churn_cannot_break_the_journal_snapshot(self, s, mock_slskd, monkeypatch):
+        # Regression: RuntimeError "dictionary changed size during iteration" out of
+        # copy.deepcopy in save_grab_list_locked, which killed the continuous daemon.
+        # grab_list_lock only excludes the admit path; the import worker never took it,
+        # so its key inserts into a SHARED file dict raced the snapshot's iteration.
+        import sys
+        import threading
+        mock_slskd.transfers.get_download.return_value = {
+            "state": "Completed, Succeeded", "bytesTransferred": 10, "averageSpeed": 0}
+        # A wide entry so one deepcopy spans several GIL switch intervals; without it
+        # the snapshot often completes inside a single slice and the race hides.
+        grab_list = {1: {
+            "title": "T", "artist": "A", "reserved_users": ["u"],
+            "files": [
+                {"username": "u", "id": str(i), "filename": f"f{i}", "file_dir": "d",
+                 "status": {"state": "Completed, Succeeded",
+                            "bytesTransferred": 10, "averageSpeed": 0},
+                 **{f"pad{k}": "x" * 32 for k in range(16)}}
+                for i in range(24)
+            ],
+        }}
+        monkeypatch.setattr(s, "save_grab_list", lambda p, g: None)
+        stop = threading.Event()
+        started = threading.Event()
+
+        def churning_import(data, failed):
+            # Stands in for move_files_to_import_folder / process_completed_album:
+            # new keys on the album entry and on every file dict, no lock held.
+            started.set()
+            while not stop.is_set():
+                data["import_folder"] = "/staging/a"
+                for f in data["files"]:
+                    f["import_path"] = "/staging/a/" + f["filename"]
+                    f["beets_consumed"] = True
+                for f in data["files"]:
+                    del f["import_path"]
+                    del f["beets_consumed"]
+                del data["import_folder"]
+
+        monkeypatch.setattr(s, "process_completed_album", churning_import)
+        import_threads = []
+        old_interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            s._poll_cycle(grab_list, [], import_threads, threading.Lock())
+            assert started.wait(5)
+            for _ in range(1000):
+                s.save_grab_list_locked("ignored", grab_list)
+        finally:
+            sys.setswitchinterval(old_interval)
+            stop.set()
+            for t in import_threads:
+                t.join(5)

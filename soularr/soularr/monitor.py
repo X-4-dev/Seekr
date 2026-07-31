@@ -2,6 +2,7 @@
 Download monitoring: classifying per-album download state (stalled/started) and
 the main polling loop that retries, requeues, imports and removes albums.
 """
+import copy
 import time
 import threading
 import logging
@@ -140,6 +141,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         album per cycle).
     """
     def threaded_import(album_data):
+        # album_data is this thread's PRIVATE copy of the journaled entry, never the
+        # object in grab_list — the importer mutates it without holding
+        # grab_list_lock, which would race the journal snapshot. See the call site.
         # Phase 4.8: the album is still in grab_list (marked import_state="importing")
         # when this thread starts — it is removed only once the import FINISHES, so a
         # crash/shutdown mid-move leaves it journaled for recovery instead of lost.
@@ -587,9 +591,34 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 album_data["import_state"] = "importing"
                 album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+                # Hand the worker its OWN copy, never the journaled object. The
+                # importer adds keys to the entry (import_folder) and to every file
+                # dict (import_path, beets_consumed) as it runs, and it holds no
+                # lock while doing so — grab_list_lock only ever excluded the admit
+                # path (Phase 4.4, which predates this journaling and assumes admit
+                # workers "only INSERT new keys, never touch existing entries").
+                # Sharing the live entry broke that assumption: a poll-thread
+                # save_grab_list_locked deep-copying the journal would iterate a file
+                # dict while the import thread inserted into it, raising
+                # "dictionary changed size during iteration" out of the snapshot and
+                # killing the continuous daemon. With a copy the journaled entry is
+                # frozen from here until threaded_import's pop, so nothing can change
+                # size underneath the snapshot.
+                #
+                # Nothing is lost by not journaling the worker's writes: import_path
+                # and beets_consumed are recomputed from scratch on every recovery
+                # pass, and the only field ever read back across a restart is
+                # import_folder, at the legacy-staging branch in
+                # process_completed_album — which is a migration shim for entries
+                # written before staging became album-id-scoped. Freezing the entry
+                # also stops the importer's LATE import_folder rewrites (the
+                # processed / needs-review / duplicates destination, and for a beets
+                # import the processed_dir ROOT) from reaching the journal, where a
+                # crash in that window would have pointed the next recovery pass's
+                # staging folder at an already-relocated album.
                 t = threading.Thread(
                     target=threaded_import,
-                    args=(album_data,),
+                    args=(copy.deepcopy(album_data),),
                     daemon=True
                 )
                 t.start()
