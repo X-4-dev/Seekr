@@ -3420,10 +3420,20 @@ class Database:
             victim_albums = [dict(r) for r in conn.execute(
                 f"SELECT * FROM albums WHERE artist_id IN ({vph})",
                 victim_ids)]
+            # An alias is only usable as a collision target when it points at an
+            # album the SURVIVOR holds. A redirect aimed at a victim's album
+            # would make that album its own collision target and delete it; one
+            # aimed at a third artist's album cannot be resolved at all. Both
+            # are ordinary states — dedupe_artist writes the first shape
+            # whenever a shared release stayed on the sparse twin. Dropping them
+            # loses nothing: an alias pointing at a victim album is redundant,
+            # because that album claims its own title when it is walked.
+            survivor_album_ids = {a["id"] for a in survivor_albums}
             alias_titles = {
                 r["normalized_title"]: r["album_id"] for r in conn.execute(
                     "SELECT normalized_title, album_id FROM album_aliases"
                     " WHERE artist_id = ?", (survivor_id,))
+                if r["album_id"] in survivor_album_ids
             }
 
         plan = artistmerge.build_plan(
@@ -3482,6 +3492,29 @@ class Database:
                 [survivor_id, *victim_ids],
             )
 
+            # An alias must never shadow a real album of the same artist: the
+            # upsert consults aliases, so a redirect sitting on a title the
+            # survivor genuinely holds — and pointing at a DIFFERENT album —
+            # would misroute every future sync of that release. Victim aliases
+            # are re-homed blind just above, which is exactly how such a row
+            # arrives. An alias pointing AT the album that owns the title is
+            # merely redundant (the upsert's ON CONFLICT would do the same) and
+            # is left alone. Every album has reached the survivor by this point,
+            # so this sees the final set.
+            conn.execute(
+                """
+                DELETE FROM album_aliases AS al
+                 WHERE al.artist_id = ?
+                   AND EXISTS (
+                       SELECT 1 FROM albums a
+                        WHERE a.artist_id = al.artist_id
+                          AND a.normalized_title = al.normalized_title
+                          AND a.id <> al.album_id
+                   )
+                """,
+                (survivor_id,),
+            )
+
             # 4. artist_similar is keyed (artist_id, rank), so a blind move
             #    collides. Only the unambiguous case is worth handling: the
             #    survivor has no edges and exactly one victim does. Otherwise
@@ -3512,6 +3545,20 @@ class Database:
                         "UPDATE artist_similar SET artist_id = ?"
                         " WHERE artist_id = ?", (survivor_id, donors[0]),
                     )
+
+            # Everything the plan accounted for has moved or been merged away by
+            # now, so a victim still holding albums means rows appeared after the
+            # plan was built — the cascade below would delete them with no error.
+            # Refuse instead; the operator re-runs against a fresh plan.
+            leftover = conn.execute(
+                f"SELECT COUNT(*) AS n FROM albums WHERE artist_id IN ({vph})",
+                victim_ids,
+            ).fetchone()["n"]
+            if leftover:
+                raise RuntimeError(
+                    f"{leftover} album(s) appeared under the merged rows after "
+                    f"the merge was planned; nothing was changed — re-run it"
+                )
 
             # 5. Now cascade-safe: no albums and no aliases left under them.
             conn.execute(

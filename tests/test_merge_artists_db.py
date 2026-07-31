@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import artistmerge
 from db import Database
 
 
@@ -222,3 +223,94 @@ class MergeArtistsAlbumsTest(_MergeFixture):
     def test_unknown_artist_is_refused(self):
         with self.assertRaises(ValueError):
             self.db.merge_artists(self.survivor, [999999])
+
+    def test_alias_pointing_at_a_victim_album_does_not_destroy_it(self):
+        # dedupe_artist writes exactly this shape: the shared release stayed on
+        # the twin, and the alias under the survivor redirects to it. Merging
+        # must not make that album its own collision target.
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        album_id = self._album_id(self.victim, "Sequence")
+        self.db.set_owned(album_id, True)
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases"
+                " (artist_id, normalized_title, album_id, created_at)"
+                " VALUES (?, 'sequence', ?, '2026-01-01T00:00:00+00:00')",
+                (self.survivor, album_id),
+            )
+        self.db.merge_artists(self.survivor, [self.victim])
+        albums = self.db.get_albums_for_artist(self.survivor)
+        self.assertEqual([a["title"] for a in albums], ["Sequence"])
+        self.assertTrue(albums[0]["owned"])
+
+    def test_alias_pointing_outside_the_merge_set_is_ignored(self):
+        third, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="third-uuid",
+            name="Unrelated", mb_id="third-uuid")
+        self.db.upsert_albums(third, [_album("Sequence")])
+        outside_id = self._album_id(third, "Sequence")
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases"
+                " (artist_id, normalized_title, album_id, created_at)"
+                " VALUES (?, 'sequence', ?, '2026-01-01T00:00:00+00:00')",
+                (self.survivor, outside_id),
+            )
+        self.db.merge_artists(self.survivor, [self.victim])
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(self.survivor)],
+            ["Sequence"])
+
+    def test_rehomed_victim_alias_never_shadows_a_real_album(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Other")])
+        other_id = self._album_id(self.victim, "Other")
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases"
+                " (artist_id, normalized_title, album_id, created_at)"
+                " VALUES (?, 'sequence', ?, '2026-01-01T00:00:00+00:00')",
+                (self.victim, other_id),
+            )
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "SELECT normalized_title FROM album_aliases WHERE artist_id = ?",
+                (self.survivor,),
+            ).fetchall()
+        self.assertNotIn("sequence", [r["normalized_title"] for r in rows])
+
+    def test_a_redundant_alias_pointing_at_its_own_album_is_kept(self):
+        # The alias _merge_album_group writes for a same-title collision points
+        # AT the album that owns the title. It is redundant, not dangerous, and
+        # the shadow prune must not take it — only aliases pointing elsewhere.
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        survivor_album = self.db.get_albums_for_artist(self.survivor)[0]["id"]
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "SELECT normalized_title, album_id FROM album_aliases"
+                " WHERE artist_id = ?", (self.survivor,),
+            ).fetchall()
+        self.assertEqual([(r["normalized_title"], r["album_id"]) for r in rows],
+                         [("sequence", survivor_album)])
+
+    def test_album_appearing_after_planning_aborts_the_merge(self):
+        # Simulates the gap between the read and the write lock by dropping an
+        # album from the plan the same way a late INSERT would.
+        import unittest.mock
+        self.db.upsert_albums(self.victim, [_album("A"), _album("B")])
+        real = artistmerge.build_plan
+
+        def drop_one(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            plan["moves"] = plan["moves"][:1]
+            return plan
+
+        with unittest.mock.patch.object(artistmerge, "build_plan", drop_one):
+            with self.assertRaises(RuntimeError):
+                self.db.merge_artists(self.survivor, [self.victim])
+        self.assertIsNotNone(self.db.get_artist(self.victim))
+        self.assertEqual(len(self.db.get_albums_for_artist(self.victim)), 2)
