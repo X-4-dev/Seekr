@@ -3382,6 +3382,14 @@ class Database:
             # Column names are interpolated into SQL below, so they are checked
             # against the fixed tuple rather than trusted from the caller.
             raise ValueError(f"unknown cross-ref column(s): {sorted(bad)}")
+        # Omitting a column already means "keep the survivor's value", so a
+        # None here cannot be an intentional request — but build_plan reads a
+        # present None as "clear this id", which this method never exposes.
+        # Refuse rather than silently clearing a cross-ref id the caller most
+        # likely meant to leave alone.
+        none_cols = [col for col, value in keep_ids.items() if value is None]
+        if none_cols:
+            raise ValueError(f"keep_ids cannot be None: {sorted(none_cols)}")
         victim_ids = list(dict.fromkeys(victim_ids))
         if survivor_id in victim_ids:
             raise ValueError(
@@ -3401,8 +3409,6 @@ class Database:
                 raise ValueError(f"no such artist(s): {missing}")
 
             for col, value in keep_ids.items():
-                if value is None:
-                    continue
                 owner = conn.execute(
                     f"SELECT id FROM artists WHERE {col} = ?", (value,),
                 ).fetchone()
@@ -3563,6 +3569,33 @@ class Database:
             # 5. Now cascade-safe: no albums and no aliases left under them.
             conn.execute(
                 f"DELETE FROM artists WHERE id IN ({vph})", victim_ids)
+
+            # 6. Identity, only now that the unique cross-ref indexes are free.
+            #    Metadata is gap-filled — the survivor's value always wins where
+            #    it has one, so a merge never overwrites what is already there.
+            survivor_row = rows[survivor_id]
+            victim_rows = [rows[i] for i in victim_ids]
+            assignments = {
+                col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
+            }
+            assignments["monitor_mode"] = plan["monitor_mode"]
+            if plan["source_artist_id"] is not None:
+                assignments["source_artist_id"] = plan["source_artist_id"]
+            for col in ("profile", "thumb", "image", "bio_source",
+                        "meta_synced_at", "priority"):
+                current = survivor_row.get(col)
+                if current is not None and str(current).strip():
+                    continue
+                for victim in victim_rows:
+                    value = victim.get(col)
+                    if value is not None and str(value).strip():
+                        assignments[col] = value
+                        break
+            sets = ", ".join(f"{col} = ?" for col in assignments)
+            conn.execute(
+                f"UPDATE artists SET {sets} WHERE id = ?",
+                [*assignments.values(), survivor_id],
+            )
 
             self._refresh_artist_genres_for(conn, survivor_id)
 

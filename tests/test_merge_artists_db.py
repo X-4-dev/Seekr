@@ -314,3 +314,89 @@ class MergeArtistsAlbumsTest(_MergeFixture):
                 self.db.merge_artists(self.survivor, [self.victim])
         self.assertIsNotNone(self.db.get_artist(self.victim))
         self.assertEqual(len(self.db.get_albums_for_artist(self.victim)), 2)
+
+
+class MergeArtistsIdentityTest(_MergeFixture):
+    def test_survivor_ids_are_kept_by_default(self):
+        self.db.merge_artists(self.survivor, [self.victim])
+        row = self.db.get_artist(self.survivor)
+        self.assertEqual(row["mb_id"], "punk-uuid")
+        self.assertEqual(row["deezer_id"], 410770)
+
+    def test_victims_mb_id_can_be_adopted(self):
+        # The Culture Shock repair: the surviving row keeps its catalogue and
+        # its Deezer anchor but takes the correct MBID off the twin. Only
+        # possible because the victim row is deleted before this is written —
+        # idx_artists_mb_id is UNIQUE.
+        self.db.merge_artists(
+            self.survivor, [self.victim], keep_ids={"mb_id": "dnb-uuid"})
+        row = self.db.get_artist(self.survivor)
+        self.assertEqual(row["mb_id"], "dnb-uuid")
+        self.assertEqual(row["deezer_id"], 410770)
+        # Deezer-anchored, so the anchor is untouched by an mb_id change.
+        self.assertEqual(row["source"], "deezer")
+        self.assertEqual(row["source_artist_id"], "410770")
+
+    def test_mb_anchored_survivor_moves_its_source_artist_id(self):
+        a, _ = self.db.add_artist(source="musicbrainz", source_artist_id="old",
+                                  name="Twin Test", mb_id="old")
+        b, _ = self.db.add_artist(source="musicbrainz", source_artist_id="new",
+                                  name="Twin Test", mb_id="new")
+        self.db.merge_artists(a, [b], keep_ids={"mb_id": "new"})
+        row = self.db.get_artist(a)
+        self.assertEqual(row["mb_id"], "new")
+        self.assertEqual(row["source_artist_id"], "new")
+
+    def test_keep_id_owned_by_a_third_artist_is_refused(self):
+        third, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="other-uuid",
+            name="Someone Else", mb_id="other-uuid")
+        with self.assertRaises(ValueError) as ctx:
+            self.db.merge_artists(
+                self.survivor, [self.victim],
+                keep_ids={"mb_id": "other-uuid"})
+        self.assertIn(str(third), str(ctx.exception))
+        # Nothing written: the victim is still there.
+        self.assertIsNotNone(self.db.get_artist(self.victim))
+
+    def test_unknown_keep_ids_column_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.db.merge_artists(
+                self.survivor, [self.victim], keep_ids={"name": "x"})
+
+    def test_none_keep_id_is_refused(self):
+        # build_plan treats an explicit None as "clear this id", but
+        # merge_artists never exposes that: omitting the key already means
+        # "keep the survivor's value", so a None can only be a caller mistake.
+        with self.assertRaises(ValueError):
+            self.db.merge_artists(
+                self.survivor, [self.victim], keep_ids={"mb_id": None})
+        # Nothing written: the victim is still there.
+        self.assertIsNotNone(self.db.get_artist(self.victim))
+
+    def test_monitor_mode_takes_the_most_permissive(self):
+        self.db.set_monitor_mode(self.survivor, "none")
+        self.db.set_monitor_mode(self.victim, "all")
+        self.db.merge_artists(self.survivor, [self.victim])
+        self.assertEqual(
+            self.db.get_artist(self.survivor)["monitor_mode"], "all")
+
+    def test_metadata_gaps_are_filled_from_the_victim(self):
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET profile = ?, thumb = ? WHERE id = ?",
+                ("A drum & bass producer.", "thumb.jpg", self.victim),
+            )
+        self.db.merge_artists(self.survivor, [self.victim])
+        row = self.db.get_artist(self.survivor)
+        self.assertEqual(row["profile"], "A drum & bass producer.")
+        self.assertEqual(row["thumb"], "thumb.jpg")
+
+    def test_survivor_metadata_is_not_overwritten(self):
+        with self.db._tx() as conn:
+            conn.execute("UPDATE artists SET profile = ? WHERE id = ?",
+                         ("Kept.", self.survivor))
+            conn.execute("UPDATE artists SET profile = ? WHERE id = ?",
+                         ("Dropped.", self.victim))
+        self.db.merge_artists(self.survivor, [self.victim])
+        self.assertEqual(self.db.get_artist(self.survivor)["profile"], "Kept.")
