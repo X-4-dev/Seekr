@@ -307,6 +307,14 @@ class DeezerClient(BaseClient):
         (box set, big compilation) spans multiple pages. A failure on any
         page returns None rather than a partial list — a truncated result
         would be saved and stamped tracks_synced_at, never to be retried.
+        That covers both ways Deezer reports a fault: a transport failure
+        (get returns None) and the 200-OK error envelope it uses for
+        app-level errors such as quota exhaustion. The envelope carries no
+        "data" and no "next", so without an explicit check it would end
+        pagination quietly and pass off the pages fetched so far as the
+        whole tracklist. Unlike list_albums_with_catalog there is no code-800
+        special case: for a tracklist "unknown album" and "request failed"
+        are both just "no tracks", which is what None already means.
         """
         url: Optional[str] = f"/album/{deezer_album_id}/tracks"
         params: Optional[dict] = {"limit": 200}
@@ -315,6 +323,13 @@ class DeezerClient(BaseClient):
         while url:
             data = self.get(url, params=params)
             if not data:
+                return None
+            err = data.get("error")
+            if isinstance(err, dict):
+                log.warning(
+                    "Deezer /album/%s/tracks returned an error: %s",
+                    deezer_album_id, err.get("message") or err,
+                )
                 return None
             for item in data.get("data") or []:
                 tracks.append(RemoteTrack(

@@ -259,6 +259,29 @@ class FetchTracksTest(unittest.TestCase):
         with patch.object(client, "get", side_effect=[page1, None]):
             self.assertIsNone(client.fetch_tracks(1))
 
+    def test_partial_page_error_envelope_returns_none(self):
+        """Same contract as test_partial_page_failure_returns_none, for the
+        other way Deezer reports a fault: 200 OK + an error envelope (that is
+        how quota exhaustion arrives). The envelope carries no "data" key, so
+        without an explicit check the page adds no tracks, "next" is absent,
+        the loop exits normally and the page-1 tracks are returned as if
+        complete — then saved and stamped tracks_synced_at, never retried.
+        Only Deezer paginates tracks, so only Deezer is exposed to this."""
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        envelope = {"error": {"code": 4, "message": "Quota limit exceeded",
+                              "type": "Exception"}}
+        with patch.object(client, "get", side_effect=[page1, envelope]):
+            self.assertIsNone(client.fetch_tracks(1))
+
+    def test_error_envelope_on_first_page_returns_none(self):
+        client = _make_client()
+        envelope = {"error": {"code": 800, "message": "no data",
+                              "type": "DataException"}}
+        with patch.object(client, "get", return_value=envelope):
+            self.assertIsNone(client.fetch_tracks(1))
+
     def test_none_when_no_data(self):
         client = _make_client()
         with patch.object(client, "get", return_value=None):
