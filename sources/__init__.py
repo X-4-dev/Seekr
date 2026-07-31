@@ -31,7 +31,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -215,6 +215,7 @@ class BaseClient:
         disable_keepalive: bool = False,
         default_headers: Optional[dict] = None,
         source_name: Optional[str] = None,
+        throttle_statuses: Iterable[int] = (429,),
     ):
         # Short tag prefixed to every log line so a 429/timeout/HTTP error in
         # the shared container logs names its source instead of leaving the
@@ -231,6 +232,16 @@ class BaseClient:
 
         # requests accepts a (connect, read) tuple directly.
         self.timeout = (connect_timeout, read_timeout)
+
+        # Statuses that mean "you are being throttled, back off and retry"
+        # rather than "this request is permanently rejected". 429 is the
+        # standards-compliant answer and the default for every source; a
+        # source whose edge/WAF throttles with something else opts in (see
+        # DeezerClient, whose CDN answers an IP-reputation block with a 403
+        # HTML page). Anything not listed here stays a permanent failure —
+        # notably a plain 403, which for most APIs is a real authorization
+        # error that retrying would only waste calls on.
+        self._throttle_statuses = frozenset(throttle_statuses)
 
         # Each lane gets its OWN session (one pinned connection) and its OWN
         # rate limiter (built fresh from the factory), so per-lane throttling
@@ -331,11 +342,12 @@ class BaseClient:
         """
         GET a URL, return parsed JSON or None on failure.
 
-        Borrows one lane for the whole call — including the 429 Retry-After
-        re-GET — so the retry stays on the same connection/IP, which is what
-        the per-IP Retry-After penalty expects. Honours the lane's rate limiter
-        and logs + returns None on permanent failures rather than raising, so
-        sync loops stay resilient to single-call failures.
+        Borrows one lane for the whole call — including the throttle
+        (429/Retry-After) re-GET — so the retry stays on the same
+        connection/IP, which is what the per-IP penalty expects. Honours the
+        lane's rate limiter and logs + returns None on permanent failures
+        rather than raising, so sync loops stay resilient to single-call
+        failures.
         """
         with self._pool.borrow() as lane:
             lane.limiter.acquire()
@@ -381,7 +393,7 @@ class BaseClient:
                 log.error("[%s] GET %s %s%s: %s", self.source_name, url, kind, limit_str, exc)
                 return None
 
-            if resp.status_code == 429:
+            if resp.status_code in self._throttle_statuses:
                 hits = self._record_rate_limit()
                 retry_after = resp.headers.get("Retry-After", "60")
                 try:
@@ -392,8 +404,9 @@ class BaseClient:
                 # oversized one would park this lane for its whole duration.
                 wait = max(0, min(wait, MAX_RETRY_AFTER))
                 log.warning(
-                    "[%s] rate limited on %s, sleeping %ss (429 #%d this run)",
-                    self.source_name, url, wait, hits,
+                    "[%s] rate limited on %s, sleeping %ss (HTTP %d, "
+                    "throttle #%d this run)",
+                    self.source_name, url, wait, resp.status_code, hits,
                 )
                 time.sleep(wait)
                 try:

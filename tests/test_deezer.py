@@ -23,6 +23,7 @@ import unittest
 from unittest.mock import patch
 
 from sources.deezer import DeezerClient, DeezerError
+from tests.test_base_client import _FakeResp, _FakeSession
 
 
 def _make_client() -> DeezerClient:
@@ -132,6 +133,29 @@ class ListAlbumsTest(unittest.TestCase):
         with patch.object(client, "get", side_effect=[page1, page2]):
             out = list(client.list_albums_with_catalog(123))
         self.assertEqual([a.title for a, _ in out], ["A", "B"])
+
+    def test_edge_403_mid_pagination_is_retried_not_fatal(self):
+        """Deezer's edge answers an IP-reputation block with 403 + an HTML
+        "Access Denied" body (app-level errors come back as 200 + an error
+        envelope, so a 403 from api.deezer.com is never an auth failure).
+        That block lands most often on page 2+, because only artists with
+        >100 releases paginate at all. It must back off and retry rather
+        than abort the whole discography."""
+        client = _make_client()
+        page1 = {"data": [{"id": 1, "title": "A", "record_type": "album"}],
+                 "next": "https://api.deezer.com/artist/1/albums?limit=100&index=100"}
+        page2 = {"data": [{"id": 2, "title": "B", "record_type": "album"}]}
+        session = _FakeSession([
+            _FakeResp(200, page1),
+            _FakeResp(403, text="<HTML><H1>Access Denied</H1>"),
+            _FakeResp(200, page2),
+        ])
+        client._pool._lanes[0].session = session
+        with patch("sources.time.sleep"):
+            out = list(client.list_albums_with_catalog(1))
+        self.assertEqual([a.title for a, _ in out], ["A", "B"])
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(client.rate_limit_hits, 1)
 
     def test_raises_on_transport_failure(self):
         """get_json returns None on HTTP/transport failure. The album listing

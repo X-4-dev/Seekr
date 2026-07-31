@@ -49,6 +49,20 @@ class DeezerError(RuntimeError):
 # discography, not a transport fault, so it must not raise.
 _DEEZER_DATA_NOT_FOUND = 800
 
+# Deezer fronts the API with an edge/WAF that answers an IP-reputation or
+# burst block with `403 Access Denied` + an HTML body — NOT 429, and not the
+# 200-OK error envelope the application itself uses (see the note above:
+# every app-level fault, including quota, arrives as 200 + {"error": ...}).
+# So a 403 from api.deezer.com is never an authorization failure we could fix
+# by changing the request; it means "this exit IP is blocked right now", which
+# is transient and worth retrying after a backoff.
+#
+# This matters most mid-pagination. A block on page 2+ used to abort the whole
+# discography via DeezerError, and only artists with >100 releases paginate at
+# all — so the artists who lost their catalogs were the prolific ones, and the
+# failure looked like it correlated with whatever those artists had in common.
+_DEEZER_THROTTLE_STATUSES = (429, 403)
+
 # Per-IP floor: Deezer documents ~50 req/5sec = 10 req/sec PER IP. Probe
 # results suggest the real ceiling is higher but we stay close to docs to
 # avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
@@ -83,6 +97,7 @@ class DeezerClient(BaseClient):
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
             "lane_count": lane_count,
             "proxy_url": proxy_url,
+            "throttle_statuses": _DEEZER_THROTTLE_STATUSES,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout

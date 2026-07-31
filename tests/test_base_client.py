@@ -50,11 +50,12 @@ class _FakeSession:
         pass
 
 
-def _client(outcomes):
+def _client(outcomes, **kwargs):
     c = BaseClient(
         user_agent="ua",
         rate_limiter_factory=lambda: RateLimiter(min_sleep=0, max_sleep=0),
         lane_count=1,
+        **kwargs,
     )
     c._pool._lanes[0].session = _FakeSession(outcomes)
     # The free queue still holds the original lane object; it's the same Lane
@@ -156,6 +157,50 @@ class GetJsonTest(unittest.TestCase):
     def test_success_does_not_increment_counter(self):
         c = _client([_FakeResp(200, {"ok": 1})])
         c.get_json("http://x")
+        self.assertEqual(c.rate_limit_hits, 0)
+
+    def test_extra_throttle_status_backs_off_and_retries(self):
+        # Deezer's edge answers an IP-reputation block with 403 + an HTML
+        # "Access Denied" page rather than 429. A client that declares 403 a
+        # throttle status must back off and retry it like a 429 instead of
+        # treating it as a permanent error.
+        c = _client(
+            [
+                _FakeResp(403, text="<HTML><H1>Access Denied</H1>"),
+                _FakeResp(200, {"ok": 1}),
+            ],
+            throttle_statuses=(429, 403),
+        )
+        with patch("sources.time.sleep") as slept:
+            self.assertEqual(c.get_json("http://x"), {"ok": 1})
+        self.assertEqual(c._pool._lanes[0].session.calls, 2)
+        slept.assert_called()
+
+    def test_extra_throttle_status_counts_as_rate_limit_hit(self):
+        c = _client(
+            [_FakeResp(403, headers={"Retry-After": "0"}), _FakeResp(200, {"ok": 1})],
+            throttle_statuses=(429, 403),
+        )
+        with patch("sources.time.sleep"):
+            c.get_json("http://x")
+        self.assertEqual(c.rate_limit_hits, 1)
+
+    def test_extra_throttle_status_still_returns_none_when_retry_fails(self):
+        c = _client(
+            [_FakeResp(403, text="denied"), _FakeResp(403, text="denied")],
+            throttle_statuses=(429, 403),
+        )
+        with patch("sources.time.sleep"):
+            self.assertIsNone(c.get_json("http://x"))
+
+    def test_403_is_permanent_by_default(self):
+        # Only clients that opt in get the throttle treatment: for everyone
+        # else a 403 is a real authorization failure and must not be retried.
+        c = _client([_FakeResp(403, text="denied")])
+        with patch("sources.time.sleep") as slept:
+            self.assertIsNone(c.get_json("http://x"))
+        self.assertEqual(c._pool._lanes[0].session.calls, 1)
+        slept.assert_not_called()
         self.assertEqual(c.rate_limit_hits, 0)
 
     def test_source_name_defaults_from_class(self):
