@@ -3312,6 +3312,153 @@ def empty_artists_sweep_status(request: Request, poll: int = 0):
     )
 
 
+def _mb_disambiguation(sources, mb_id: str) -> str:
+    """MusicBrainz's own disambiguation comment for an artist id.
+
+    This is the evidence that actually settles a merge: two rows named
+    "Culture Shock" read as "ex Subhumans, UK punk band" and "Drum & Bass
+    Producer, James Pountney". Best-effort — MusicBrainz is rate-limited and
+    proxied, so a slow or failed lookup renders the preview without it rather
+    than blocking the operator.
+    """
+    try:
+        body = sources.musicbrainz.get(f"/artist/{mb_id}") or {}
+    except Exception:
+        log.exception("MB disambiguation lookup failed for %s", mb_id)
+        return ""
+    return body.get("disambiguation") or ""
+
+
+def _duplicate_artists_redirect(
+    *, notice: Optional[str] = None, error: Optional[str] = None,
+) -> RedirectResponse:
+    """Redirect to the duplicate-artists page carrying a one-shot outcome
+    message. There is no session-flash convention in this codebase (base.html
+    renders nothing from request.session — the only `flash` anywhere is a
+    per-request template var local to the downloader HTMX fragment), so the
+    message rides in the query string instead. Plain text only, never HTML
+    built here — Jinja's autoescaping on the template side is what keeps a
+    ValueError's text (which can echo operator-supplied ids) safe to render.
+    """
+    params = {}
+    if notice:
+        params["notice"] = notice
+    if error:
+        params["error"] = error
+    qs = urllib.parse.urlencode(params)
+    return RedirectResponse(f"/ui/duplicate-artists?{qs}", status_code=_SEE_OTHER)
+
+
+@router.get("/ui/duplicate-artists", include_in_schema=False)
+def duplicate_artists_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    candidates = db.duplicate_artist_candidates()
+    return templates.TemplateResponse(
+        request,
+        "duplicate_artists.html",
+        _ctx(
+            request,
+            nav_active="duplicate-artists",
+            candidates=candidates,
+            counts={
+                bucket: sum(1 for c in candidates if c["bucket"] == bucket)
+                for bucket in ("likely", "possible", "unlikely")
+            },
+            notice=request.query_params.get("notice"),
+            error=request.query_params.get("error"),
+        ),
+    )
+
+
+@router.post("/ui/duplicate-artists/preview", include_in_schema=False)
+def duplicate_artists_preview(
+    request: Request,
+    csrf: str = Form(""),
+    survivor_id: int = Form(...),
+    victim_ids: list[int] = Form(default=[]),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    try:
+        # dry_run=True can still raise ValueError: the survivor's new
+        # (source, source_artist_id) anchor pair might already belong to a
+        # third artist, and build_plan checks that before the dry-run return.
+        # It cannot raise RuntimeError — that guards the transaction's own
+        # albums re-check, which a dry run never reaches.
+        plan = db.merge_artists(survivor_id, victim_ids, dry_run=True)
+    except ValueError as exc:
+        return templates.TemplateResponse(
+            request, "_merge_preview.html",
+            _ctx(request, plan=None, error=str(exc)),
+        )
+    sources = request.app.state.sources
+    disambiguation = {
+        row["id"]: _mb_disambiguation(sources, row["mb_id"])
+        for row in (plan["survivor"], *plan["victims"]) if row.get("mb_id")
+    }
+    return templates.TemplateResponse(
+        request, "_merge_preview.html",
+        _ctx(request, plan=plan, error=None, disambiguation=disambiguation),
+    )
+
+
+@router.post("/ui/duplicate-artists/merge", include_in_schema=False)
+def duplicate_artists_merge(
+    request: Request,
+    csrf: str = Form(""),
+    survivor_id: int = Form(...),
+    victim_ids: list[int] = Form(default=[]),
+    mb_id: str = Form(""),
+    deezer_id: str = Form(""),
+    discogs_id: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    keep_ids: dict = {}
+    if mb_id:
+        keep_ids["mb_id"] = mb_id
+    if deezer_id:
+        keep_ids["deezer_id"] = int(deezer_id)
+    if discogs_id:
+        keep_ids["discogs_id"] = int(discogs_id)
+    db = request.app.state.db
+    # The same lock the empty-artists sweep reuses. A sync running for either
+    # row mid-merge could re-create albums under a row being deleted.
+    if not _artist_sync_lock.acquire(blocking=False):
+        return _duplicate_artists_redirect(
+            error="An artist sync is running — try the merge again once it finishes.",
+        )
+    try:
+        plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
+    except ValueError as exc:
+        return _duplicate_artists_redirect(error=f"Merge refused: {exc}")
+    except RuntimeError as exc:
+        # merge_artists refuses rather than cascade-delete albums that showed
+        # up under a victim row after this plan was built (a sync landed
+        # concurrently) — an ordinary race, not a bug report. The previewed
+        # plan is stale; nothing was changed, so the operator just reviews
+        # this group again for a fresh one.
+        return _duplicate_artists_redirect(
+            error=f"{exc} Nothing changed — review this merge again.",
+        )
+    finally:
+        _artist_sync_lock.release()
+    return _duplicate_artists_redirect(
+        notice=(
+            f"Merged {len(plan['victims'])} row(s) into "
+            f"{plan['survivor']['name']}: {len(plan['moves'])} album(s) moved, "
+            f"{len(plan['collisions'])} collapsed."
+        ),
+    )
+
+
 @router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
 def artist_sync_start(
     request: Request, artist_id: int, background_tasks: BackgroundTasks,

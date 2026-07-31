@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Duplicate artists — seekr{% endblock %}
+{% block content %}
+<h1>Duplicate artists</h1>
+<p class="lead">
+  Artist names held by more than one row. MusicBrainz genuinely holds distinct
+  artists of the same name, so most of these are not duplicates — but when the
+  two rows share releases, they are usually one artist split in two by a
+  cross-reference id that was resolved by name onto a namesake. Merging
+  consolidates the catalogue and lets you keep the correct ids.
+</p>
+
+{% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+{% macro group_card(c) %}
+<section class="env-section bucket">
+  <header class="env-section__head">
+    <h2>{{ c.name }}</h2>
+    <span class="env-count">{{ c.shared_titles|length }} shared release(s)</span>
+  </header>
+  <div class="table-scroll">
+  <table class="albums">
+    <thead><tr>
+      <th>ID</th><th>Anchor</th><th class="num">Albums</th><th class="num">Owned</th>
+      <th>MusicBrainz</th><th>Deezer</th><th>Discogs</th><th>Added</th>
+    </tr></thead>
+    <tbody>
+    {% for r in c.rows %}
+      <tr>
+        <td><a href="/ui/artists/{{ r.id }}">{{ r.id }}</a></td>
+        <td class="muted">{{ r.source }}</td>
+        <td class="num">{{ r.album_count }}</td>
+        <td class="num">{{ r.owned_count }}</td>
+        <td>{{ r.mb_id or "—" }}</td>
+        <td>{{ r.deezer_id or "—" }}</td>
+        <td>{{ r.discogs_id or "—" }}</td>
+        <td class="muted date" title="{{ r.added_at or '' }}">{{ (r.added_at or "")[:10] or "—" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  <form hx-post="/ui/duplicate-artists/preview"
+        hx-target="#preview-{{ c.normalized_name|replace(' ', '-') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="survivor_id" value="{{ c.default_survivor }}">
+    {% for r in c.rows if r.id != c.default_survivor %}
+      <input type="hidden" name="victim_ids" value="{{ r.id }}">
+    {% endfor %}
+    <button type="submit">Review merge</button>
+  </form>
+  <div id="preview-{{ c.normalized_name|replace(' ', '-') }}"></div>
+</section>
+{% endmacro %}
+
+<h2>Likely one artist ({{ counts.likely }})</h2>
+<p class="muted">Catalogues overlap and exactly one row carries the
+  Deezer/Discogs ids — the fingerprint of a cross-reference resolved onto a
+  namesake.</p>
+{% for c in candidates if c.bucket == "likely" %}{{ group_card(c) }}{% endfor %}
+
+<h2>Possibly one artist ({{ counts.possible }})</h2>
+<p class="muted">Catalogues overlap in some other shape. Check the shared
+  releases and the MusicBrainz disambiguation before merging.</p>
+{% for c in candidates if c.bucket == "possible" %}{{ group_card(c) }}{% endfor %}
+
+<details>
+  <summary>Probably different artists ({{ counts.unlikely }})</summary>
+  <p class="muted">These rows share no releases at all. Usually genuinely
+    distinct artists that happen to share a name — leave them alone.</p>
+  {% for c in candidates if c.bucket == "unlikely" %}{{ group_card(c) }}{% endfor %}
+</details>
+{% endblock %}
