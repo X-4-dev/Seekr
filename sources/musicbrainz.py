@@ -243,10 +243,26 @@ class MusicBrainzClient(BaseClient):
                 )
 
             groups = data.get("release-groups") or []
-            total = data.get("release-group-count", 0)
 
             if not groups:
                 return
+
+            # The result size is what tells "that was everything" apart from
+            # "that was page 1 of 9". Treating a missing count as 0 would make
+            # the offset check below pass immediately: the discography would be
+            # truncated to this page, nothing would raise, and sync_artist would
+            # stamp synced_at on the truncated result. An absent or non-numeric
+            # count means we cannot know, so fail loudly like a dropped request.
+            # (Only checked once we have groups — an empty page is the "artist
+            # has no release groups" path above, which must not raise.)
+            total = data.get("release-group-count")
+            if not isinstance(total, int) or isinstance(total, bool):
+                raise MusicBrainzError(
+                    f"MB /release-group response for artist={mb_artist_id} "
+                    f"offset={offset} has no usable release-group-count "
+                    f"({total!r}) — cannot tell a complete listing from a "
+                    f"truncated one"
+                )
 
             for rg in groups:
                 rtype = self._classify(rg)

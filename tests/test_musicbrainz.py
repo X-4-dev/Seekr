@@ -54,6 +54,36 @@ class ListAlbumsFailureTest(unittest.TestCase):
             )
         self.assertEqual(result, [])
 
+    def test_missing_release_group_count_raises(self):
+        """The page count is what tells "that was everything" apart from
+        "that was page 1 of 9". Defaulting a missing count to 0 made the
+        offset check pass immediately, so the discography was truncated to
+        the first 100 release groups, no error was raised, and sync_artist
+        stamped synced_at on the truncated result — the same silent
+        truncation this module's other guards exist to prevent."""
+        client = _make_client()
+        body = {
+            "release-groups": [
+                {"id": f"rg{i}", "title": f"RG{i}", "primary-type": "Album"}
+                for i in range(100)
+            ],
+        }  # no release-group-count
+        with patch.object(client, "get", return_value=body):
+            with self.assertRaises(MusicBrainzError):
+                list(client.list_albums("artist-uuid"))
+
+    def test_non_integer_release_group_count_raises(self):
+        client = _make_client()
+        body = {
+            "release-group-count": "lots",
+            "release-groups": [
+                {"id": "rg1", "title": "RG1", "primary-type": "Album"},
+            ],
+        }
+        with patch.object(client, "get", return_value=body):
+            with self.assertRaises(MusicBrainzError):
+                list(client.list_albums("artist-uuid"))
+
 
 class ListAlbumsQueryShapeTest(unittest.TestCase):
     def test_no_type_filter_in_params(self):

@@ -76,6 +76,32 @@ class ListAlbumsTest(unittest.TestCase):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
+    def test_missing_pagination_block_raises(self):
+        """`pages` is what tells "that was everything" apart from "that was
+        page 1 of 9". Defaulting a missing count to 1 ended pagination
+        immediately, so the discography was truncated to the first 100
+        releases, no error was raised, and sync stamped synced_at on the
+        truncated result."""
+        page = {"releases": [_master(i, f"R{i}") for i in range(100)]}
+        client = _make_client()
+        with patch.object(client, "get", return_value=page):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_non_integer_pages_raises(self):
+        page = {"releases": [_master(1, "A")], "pagination": {"pages": None}}
+        client = _make_client()
+        with patch.object(client, "get", return_value=page):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_empty_releases_without_pagination_does_not_raise(self):
+        """An empty page has nothing to truncate, so a missing pagination
+        block there is not evidence of a lost discography — it must stay the
+        'artist has no releases' path rather than becoming an error that
+        blocks synced_at forever."""
+        self.assertEqual(self._list([{"releases": []}]), [])
+
     def test_empty_releases_does_not_raise(self):
         """A legitimate 200-OK with no master releases yields nothing."""
         result = self._list([{"releases": [], "pagination": {"pages": 1}}])

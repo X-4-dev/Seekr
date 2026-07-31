@@ -268,7 +268,8 @@ class DiscogsClient(BaseClient):
                     f"at page={page}"
                 )
 
-            for item in data.get("releases", []):
+            releases = data.get("releases") or []
+            for item in releases:
                 if item.get("role") not in (None, "Main"):
                     continue
                 item_type = item.get("type")
@@ -291,8 +292,27 @@ class DiscogsClient(BaseClient):
                     item_id if item_type == "master" else None,
                 )
 
-            pagination = data.get("pagination") or {}
-            if page >= pagination.get("pages", 1):
+            # The page count is what tells "that was everything" apart from
+            # "that was page 1 of 9". Treating a missing count as 1 would end
+            # pagination here: the discography would be truncated to this page,
+            # nothing would raise, and sync would stamp synced_at on the
+            # truncated result. An absent or non-numeric count means we cannot
+            # know, so fail loudly like a dropped request.
+            pagination = data.get("pagination")
+            pages = pagination.get("pages") if isinstance(pagination, dict) else None
+            if not isinstance(pages, int) or isinstance(pages, bool):
+                # An empty page has nothing to truncate, so a missing count
+                # there is not evidence of a lost discography — keep it on the
+                # "artist has no releases" path rather than blocking synced_at
+                # forever on an artist that legitimately has none.
+                if not releases:
+                    return
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases response at "
+                    f"page={page} has no usable pagination.pages ({pages!r}) "
+                    f"— cannot tell a complete listing from a truncated one"
+                )
+            if page >= pages:
                 return
             page += 1
 
