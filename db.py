@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 
+import artistmerge
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -924,6 +925,83 @@ class Database:
                 else:
                     out["shells"].append(row)
         return out
+
+    def duplicate_artist_candidates(self) -> list[dict]:
+        """Same-named artist groups, bucketed by how likely they are one
+        artist. Drives the /ui/duplicate-artists maintenance page.
+
+        Three scoped queries rather than one grouped scan. The name query is an
+        index-only scan of idx_artists_normalized_name; the member fetch names
+        its columns explicitly and **must never select `profile`**, which holds
+        ~31 MiB of bio text across the table and would turn a page view into a
+        full table read (the same trap _m022_artists_dead_probe_index records).
+        The album queries are scoped to the collided rows, so they seek through
+        idx_albums_artist_owned_monitored instead of scanning the catalogue the
+        way empty_artists() does.
+        """
+        with self._ro() as conn:
+            names = [
+                r["normalized_name"] for r in conn.execute(
+                    """
+                    SELECT normalized_name FROM artists
+                     WHERE normalized_name != ''
+                     GROUP BY normalized_name HAVING COUNT(*) > 1
+                    """
+                )
+            ]
+            if not names:
+                return []
+            ph = ",".join("?" * len(names))
+            rows = [dict(r) for r in conn.execute(
+                f"""
+                SELECT id, name, normalized_name, source, source_artist_id,
+                       mb_id, deezer_id, discogs_id, monitor_mode,
+                       added_at, synced_at
+                  FROM artists WHERE normalized_name IN ({ph})
+                """,
+                names,
+            )]
+            ids = [r["id"] for r in rows]
+            iph = ",".join("?" * len(ids))
+            stats = {
+                r["artist_id"]: r for r in conn.execute(
+                    f"""
+                    SELECT artist_id, COUNT(*) AS album_count,
+                           COALESCE(SUM(owned), 0) AS owned_count
+                      FROM albums WHERE artist_id IN ({iph})
+                     GROUP BY artist_id
+                    """,
+                    ids,
+                )
+            }
+            by_id = {r["id"]: r for r in rows}
+            shared: dict[str, list[str]] = {}
+            for r in conn.execute(
+                f"""
+                SELECT normalized_title, artist_id FROM albums
+                 WHERE artist_id IN ({iph})
+                   AND normalized_title IN (
+                       SELECT normalized_title FROM albums
+                        WHERE artist_id IN ({iph})
+                        GROUP BY normalized_title
+                       HAVING COUNT(DISTINCT artist_id) > 1
+                   )
+                 GROUP BY normalized_title, artist_id
+                """,
+                [*ids, *ids],
+            ):
+                key = by_id[r["artist_id"]]["normalized_name"]
+                bucket = shared.setdefault(key, [])
+                if r["normalized_title"] not in bucket:
+                    bucket.append(r["normalized_title"])
+
+        for r in rows:
+            stat = stats.get(r["id"])
+            r["album_count"] = stat["album_count"] if stat else 0
+            r["owned_count"] = stat["owned_count"] if stat else 0
+        for titles in shared.values():
+            titles.sort()
+        return artistmerge.build_candidates(rows, shared)
 
     def count_dead_at_source(self) -> int:
         """How many monitored artists completed a sync and still have no
