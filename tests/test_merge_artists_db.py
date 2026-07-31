@@ -94,3 +94,21 @@ class DuplicateCandidatesTest(_MergeFixture):
         self.assertEqual(rows[self.survivor]["album_count"], 2)
         self.assertEqual(rows[self.survivor]["owned_count"], 1)
         self.assertEqual(rows[self.victim]["owned_count"], 0)
+
+    def test_shared_titles_do_not_leak_between_name_groups(self):
+        # Two unrelated same-name groups. Only the Culture Shock pair really
+        # overlaps; the Foo Bar pair merely has ONE member holding a title that
+        # happens to match. Counting titles across the whole collided set would
+        # report "sequence" as shared for Foo Bar too, and bucket it "likely".
+        b1, _ = self.db.add_artist(source="musicbrainz", source_artist_id="b1",
+                                   name="Foo Bar", mb_id="b1")
+        b2, _ = self.db.add_artist(source="musicbrainz", source_artist_id="b2",
+                                   name="Foo Bar", mb_id="b2")
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        self.db.upsert_albums(b1, [_album("Sequence")])
+        self.db.upsert_albums(b2, [_album("Totally Different")])
+        by_name = {c["name"]: c for c in self.db.duplicate_artist_candidates()}
+        self.assertEqual(by_name["Culture Shock"]["shared_titles"], ["sequence"])
+        self.assertEqual(by_name["Foo Bar"]["shared_titles"], [])
+        self.assertEqual(by_name["Foo Bar"]["bucket"], "unlikely")

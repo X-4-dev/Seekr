@@ -975,32 +975,32 @@ class Database:
                 )
             }
             by_id = {r["id"]: r for r in rows}
-            shared: dict[str, list[str]] = {}
-            for r in conn.execute(
-                f"""
-                SELECT normalized_title, artist_id FROM albums
-                 WHERE artist_id IN ({iph})
-                   AND normalized_title IN (
-                       SELECT normalized_title FROM albums
-                        WHERE artist_id IN ({iph})
-                        GROUP BY normalized_title
-                       HAVING COUNT(DISTINCT artist_id) > 1
-                   )
-                 GROUP BY normalized_title, artist_id
-                """,
-                [*ids, *ids],
-            ):
-                key = by_id[r["artist_id"]]["normalized_name"]
-                bucket = shared.setdefault(key, [])
-                if r["normalized_title"] not in bucket:
-                    bucket.append(r["normalized_title"])
+            title_rows = conn.execute(
+                f"SELECT artist_id, normalized_title FROM albums"
+                f" WHERE artist_id IN ({iph})",
+                ids,
+            ).fetchall()
+
+        # Grouped per NAME GROUP, not across the whole collided set. Two
+        # unrelated same-name groups can each hold a generic title ("Greatest
+        # Hits", a self-titled record); counting them together reports a shared
+        # release for a group whose rows share nothing, and classify() turns
+        # that straight into a false "likely" — on the page that exists to keep
+        # genuinely different artists apart.
+        per_group: dict[str, dict[str, set[int]]] = {}
+        for r in title_rows:
+            key = by_id[r["artist_id"]]["normalized_name"]
+            per_group.setdefault(key, {}).setdefault(
+                r["normalized_title"], set()).add(r["artist_id"])
+        shared = {
+            name: sorted(t for t, owners in titles.items() if len(owners) > 1)
+            for name, titles in per_group.items()
+        }
 
         for r in rows:
             stat = stats.get(r["id"])
             r["album_count"] = stat["album_count"] if stat else 0
             r["owned_count"] = stat["owned_count"] if stat else 0
-        for titles in shared.values():
-            titles.sort()
         return artistmerge.build_candidates(rows, shared)
 
     def count_dead_at_source(self) -> int:
