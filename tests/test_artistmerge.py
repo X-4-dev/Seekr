@@ -173,6 +173,21 @@ class BuildPlanTest(unittest.TestCase):
         self.assertEqual(plan["collisions"][0]["survivor_album_id"], 2)
         self.assertEqual(plan["collisions"][0]["victim_album_id"], 3)
 
+    def test_warns_when_the_collision_target_is_a_moved_victim_album(self):
+        # The first victim's album moves and claims the title; the second then
+        # collides with IT rather than with a survivor album. The warning has to
+        # compare against the moved album's real owned/path — if the mover is not
+        # registered as a collision target, this silently degrades to no warning.
+        plan = artistmerge.build_plan(
+            self.survivor, [self.victim, _row(17000)], [], {},
+            [_album(2, 16089, "Run", "run", owned=1, path="/a"),
+             _album(3, 17000, "Run", "run", owned=1, path="/b")],
+            {},
+        )
+        self.assertEqual([m["album_id"] for m in plan["moves"]], [2])
+        self.assertEqual(plan["collisions"][0]["survivor_album_id"], 2)
+        self.assertTrue(any("/a" in w and "/b" in w for w in plan["warnings"]))
+
     def test_victim_albums_processed_in_stable_order(self):
         # (artist_id, id) ascending, so the previewed plan is the executed one.
         plan = artistmerge.build_plan(
