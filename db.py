@@ -1250,7 +1250,6 @@ class Database:
         if monitor_mode not in VALID_MONITOR_MODES:
             raise ValueError(f"invalid monitor_mode: {monitor_mode}")
 
-        new_monitored = 1 if monitor_mode == "all" else 0
         with self._tx() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM artists WHERE id = ?",
@@ -1259,19 +1258,32 @@ class Database:
             if not exists:
                 return False
 
-            now = _now()
-            conn.execute(
-                "UPDATE artists SET monitor_mode = ? WHERE id = ?",
-                (monitor_mode, artist_id),
-            )
-            conn.execute(
-                """
-                UPDATE albums SET monitored = ?, updated_at = ?
-                WHERE artist_id = ? AND monitor_override = 0
-                """,
-                (new_monitored, now, artist_id),
-            )
+            self._write_monitor_mode(conn, artist_id, monitor_mode, _now())
             return True
+
+    def _write_monitor_mode(self, conn, artist_id: int, monitor_mode: str,
+                             now: str) -> None:
+        """Set `artists.monitor_mode` and backfill `albums.monitored` to match.
+
+        The two columns must move together — see set_monitor_mode's
+        docstring for the 'all'/monitor_override rule — so this is the one
+        place either of them is written. merge_artists also calls this
+        (after its album moves land the victims' albums on the survivor)
+        rather than duplicating the backfill, because a merge changes both
+        the effective mode and which albums it applies to.
+        """
+        new_monitored = 1 if monitor_mode == "all" else 0
+        conn.execute(
+            "UPDATE artists SET monitor_mode = ? WHERE id = ?",
+            (monitor_mode, artist_id),
+        )
+        conn.execute(
+            """
+            UPDATE albums SET monitored = ?, updated_at = ?
+            WHERE artist_id = ? AND monitor_override = 0
+            """,
+            (new_monitored, now, artist_id),
+        )
 
     # ------------------------------------------------------------------
     # Album upsert (batched)
@@ -3446,6 +3458,26 @@ class Database:
             rows[survivor_id], [rows[i] for i in victim_ids],
             survivor_albums, alias_titles, victim_albums, keep_ids,
         )
+        if plan["source_artist_id"] is not None:
+            # The keep_ids ownership check above only guards the cross-ref
+            # column itself. Moving the anchor also re-points
+            # UNIQUE(source, source_artist_id), and a row from migration 002
+            # (mb_id/deezer_id/discogs_id NULLed, source_artist_id left
+            # intact — migrations.py:208-234) can already occupy that pair.
+            # Refuse here, before dry_run even hands back a preview, rather
+            # than let the identity UPDATE raise mid-transaction.
+            with self._ro() as conn:
+                owner = conn.execute(
+                    "SELECT id FROM artists WHERE source = ?"
+                    " AND source_artist_id = ?",
+                    (rows[survivor_id]["source"], plan["source_artist_id"]),
+                ).fetchone()
+            if owner is not None and owner["id"] not in rows:
+                raise ValueError(
+                    f"source_artist_id={plan['source_artist_id']!r} for "
+                    f"source={rows[survivor_id]['source']!r} belongs to "
+                    f"artist {owner['id']}, which is not part of this merge"
+                )
         if dry_run:
             return plan
 
@@ -3578,11 +3610,28 @@ class Database:
             assignments = {
                 col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
             }
-            assignments["monitor_mode"] = plan["monitor_mode"]
             if plan["source_artist_id"] is not None:
                 assignments["source_artist_id"] = plan["source_artist_id"]
-            for col in ("profile", "thumb", "image", "bio_source",
-                        "meta_synced_at", "priority"):
+            # bio_source names which source produced `profile`'s text, so the
+            # two can only travel together — gap-filling them independently
+            # can leave bio_source naming a source that never supplied the
+            # survivor's actual bio, which sync.py:553-557 trusts to decide
+            # whether the bio needs refetching. If the survivor already has a
+            # profile, its own bio_source stands even when that is NULL.
+            if not str(survivor_row.get("profile") or "").strip():
+                for victim in victim_rows:
+                    value = victim.get("profile")
+                    if value is not None and str(value).strip():
+                        assignments["profile"] = value
+                        assignments["bio_source"] = victim.get("bio_source")
+                        break
+            # meta_synced_at is deliberately NOT gap-filled: adopting a
+            # victim's timestamp would make sync._meta_is_fresh
+            # (sync.py:531-543) treat a still-missing image/bio as freshly
+            # checked and skip the refetch that would actually fill it in.
+            # Leaving it unfilled means the merged artist re-syncs its
+            # metadata on the next pass, which is the right outcome here.
+            for col in ("thumb", "image", "priority"):
                 current = survivor_row.get(col)
                 if current is not None and str(current).strip():
                     continue
@@ -3596,6 +3645,13 @@ class Database:
                 f"UPDATE artists SET {sets} WHERE id = ?",
                 [*assignments.values(), survivor_id],
             )
+
+            # Monitor mode and albums.monitored must move together (see
+            # _write_monitor_mode) and this must run even when the mode is
+            # unchanged, because the albums that just moved in step 2 arrive
+            # carrying the victims' monitored state, not the survivor's.
+            self._write_monitor_mode(
+                conn, survivor_id, plan["monitor_mode"], now)
 
             self._refresh_artist_genres_for(conn, survivor_id)
 

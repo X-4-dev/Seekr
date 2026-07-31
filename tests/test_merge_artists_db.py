@@ -400,3 +400,117 @@ class MergeArtistsIdentityTest(_MergeFixture):
                          ("Dropped.", self.victim))
         self.db.merge_artists(self.survivor, [self.victim])
         self.assertEqual(self.db.get_artist(self.survivor)["profile"], "Kept.")
+
+    def test_monitor_mode_backfill_when_victim_is_more_permissive(self):
+        # The merged monitor_mode is 'all', so BOTH the survivor's original
+        # album and the album that just moved off the victim must end up
+        # monitored=1 — not just the artists row.
+        self.db.set_monitor_mode(self.survivor, "none")
+        self.db.upsert_albums(self.survivor, [_album("SurvivorAlbum")])
+        self.db.set_monitor_mode(self.victim, "all")
+        self.db.upsert_albums(self.victim, [_album("VictimAlbum")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        albums = {a["title"]: a
+                  for a in self.db.get_albums_for_artist(self.survivor)}
+        self.assertEqual(albums["SurvivorAlbum"]["monitored"], 1)
+        self.assertEqual(albums["VictimAlbum"]["monitored"], 1)
+
+    def test_monitor_mode_backfill_when_survivor_is_more_permissive(self):
+        # The merged mode ('all') is unchanged from the survivor's own, but
+        # the moved album still arrives carrying the victim's monitored=0 —
+        # the backfill must run even when the mode itself didn't change.
+        self.db.set_monitor_mode(self.survivor, "all")
+        self.db.upsert_albums(self.survivor, [_album("SurvivorAlbum")])
+        self.db.set_monitor_mode(self.victim, "none")
+        self.db.upsert_albums(self.victim, [_album("VictimAlbum")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        albums = {a["title"]: a
+                  for a in self.db.get_albums_for_artist(self.survivor)}
+        self.assertEqual(albums["SurvivorAlbum"]["monitored"], 1)
+        self.assertEqual(albums["VictimAlbum"]["monitored"], 1)
+
+    def test_monitor_override_album_is_left_alone_by_the_backfill(self):
+        # monitor_override=1 marks an album whose monitored state was set
+        # deliberately (set_owned); a merge's mode backfill must respect that
+        # the same way set_monitor_mode itself does.
+        self.db.set_monitor_mode(self.survivor, "all")
+        self.db.upsert_albums(self.survivor, [_album("OwnedAlbum")])
+        album_id = self._album_id(self.survivor, "OwnedAlbum")
+        self.db.set_owned(album_id, True)  # monitor_override=1, monitored=0
+        self.db.set_monitor_mode(self.victim, "all")
+        self.db.merge_artists(self.survivor, [self.victim])
+        row = next(a for a in self.db.get_albums_for_artist(self.survivor)
+                   if a["id"] == album_id)
+        self.assertEqual(row["monitor_override"], 1)
+        self.assertEqual(row["monitored"], 0)
+
+    def test_source_artist_id_owned_by_a_third_artist_is_refused(self):
+        # Migration 002 leaves exactly this shape behind: when two rows
+        # collided on mb_id, it NULLs the cross-ref on the loser but leaves
+        # that row's source_artist_id intact (migrations.py:208-234). Here
+        # `third` is that MB-native leftover (source_artist_id='new',
+        # mb_id=NULL), and `victim` is a differently-anchored row that still
+        # carries mb_id='new' as a live cross-ref. Nobody's mb_id column
+        # equals 'new' except the victim already in the merge set, so the
+        # keep_ids ownership check upstream sees no conflict — but adopting
+        # it would move the MB-anchored survivor's source_artist_id onto the
+        # value `third` already holds, tripping
+        # UNIQUE(source, source_artist_id).
+        survivor, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="old",
+            name="Twin Test", mb_id="old")
+        victim, _ = self.db.add_artist(
+            source="deezer", source_artist_id="99999",
+            name="Twin Test", mb_id="new")
+        third, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="new",
+            name="Someone Else")
+        with self.assertRaises(ValueError) as ctx:
+            self.db.merge_artists(survivor, [victim], keep_ids={"mb_id": "new"})
+        self.assertIn(str(third), str(ctx.exception))
+        # Nothing written: the victim is still there and the survivor's
+        # source_artist_id is unchanged.
+        self.assertIsNotNone(self.db.get_artist(victim))
+        self.assertEqual(
+            self.db.get_artist(survivor)["source_artist_id"], "old")
+
+    def test_source_artist_id_refusal_also_applies_to_dry_run(self):
+        survivor, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="old",
+            name="Twin Test", mb_id="old")
+        victim, _ = self.db.add_artist(
+            source="deezer", source_artist_id="99999",
+            name="Twin Test", mb_id="new")
+        self.db.add_artist(
+            source="musicbrainz", source_artist_id="new",
+            name="Someone Else")
+        with self.assertRaises(ValueError):
+            self.db.merge_artists(
+                survivor, [victim], keep_ids={"mb_id": "new"}, dry_run=True)
+
+    def test_bio_source_is_not_adopted_without_profile(self):
+        # profile and bio_source describe the same fact and must come from
+        # the same donor. The survivor already has a profile, so its own
+        # bio_source (NULL here) must stand rather than picking up the
+        # victim's.
+        with self.db._tx() as conn:
+            conn.execute("UPDATE artists SET profile = ? WHERE id = ?",
+                         ("Kept bio.", self.survivor))
+            conn.execute(
+                "UPDATE artists SET bio_source = ? WHERE id = ?",
+                ("discogs", self.victim))
+        self.db.merge_artists(self.survivor, [self.victim])
+        row = self.db.get_artist(self.survivor)
+        self.assertEqual(row["profile"], "Kept bio.")
+        self.assertIsNone(row["bio_source"])
+
+    def test_meta_synced_at_is_never_adopted(self):
+        # Adopting a victim's freshness timestamp would make the merged
+        # artist's still-missing metadata look freshly checked and skip the
+        # refetch that would actually fill it in.
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET meta_synced_at = ? WHERE id = ?",
+                ("2099-01-01T00:00:00", self.victim))
+        self.db.merge_artists(self.survivor, [self.victim])
+        self.assertIsNone(self.db.get_artist(self.survivor)["meta_synced_at"])
