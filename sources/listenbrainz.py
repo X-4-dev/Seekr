@@ -284,7 +284,9 @@ class ListenBrainzClient(BaseClient):
         """Return recently released (and optionally upcoming) albums.
 
         Backed by GET /1/explore/fresh-releases/ (**note the trailing slash** —
-        the slashless form 308-redirects and ``get_json`` won't follow it),
+        the slashless form 308-redirects, which costs a wasted round trip;
+        ``get_json`` does follow it, query string intact, so this is a
+        politeness/latency point rather than a correctness one),
         whose ``payload.releases`` lists releases across all of ListenBrainz for
         a ``days``-wide window. Each usable release is mapped to one dict::
 
