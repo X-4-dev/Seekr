@@ -104,3 +104,130 @@ class BuildCandidatesTest(unittest.TestCase):
         shared = {"aaa": ["x"], "bbb": ["x", "y", "z"]}
         out = artistmerge.build_candidates(rows, shared)
         self.assertEqual([c["normalized_name"] for c in out], ["bbb", "aaa"])
+
+
+def _album(aid, artist_id, title, normalized_title, owned=0, path=None):
+    return {
+        "id": aid,
+        "artist_id": artist_id,
+        "title": title,
+        "normalized_title": normalized_title,
+        "owned": owned,
+        "path": path,
+    }
+
+
+class BuildPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.survivor = _row(3137, source="deezer", source_artist_id="410770",
+                             mb_id="punk-uuid", deezer_id=410770,
+                             discogs_id=57105, album_count=89)
+        self.victim = _row(16089, source="musicbrainz",
+                           source_artist_id="dnb-uuid", mb_id="dnb-uuid",
+                           album_count=19)
+
+    def _plan(self, survivor_albums, victim_albums, keep_ids=None,
+              alias_titles=None):
+        return artistmerge.build_plan(
+            self.survivor, [self.victim], survivor_albums,
+            alias_titles or {}, victim_albums, keep_ids or {},
+        )
+
+    def test_non_colliding_albums_move(self):
+        plan = self._plan(
+            [_album(1, 3137, "Sequence", "sequence")],
+            [_album(2, 16089, "The Vega EP", "the vega ep")],
+        )
+        self.assertEqual([m["album_id"] for m in plan["moves"]], [2])
+        self.assertEqual(plan["collisions"], [])
+
+    def test_colliding_title_becomes_a_collision(self):
+        plan = self._plan(
+            [_album(1, 3137, "Sequence", "sequence")],
+            [_album(2, 16089, "Sequence", "sequence")],
+        )
+        self.assertEqual(plan["moves"], [])
+        self.assertEqual(len(plan["collisions"]), 1)
+        self.assertEqual(plan["collisions"][0]["survivor_album_id"], 1)
+        self.assertEqual(plan["collisions"][0]["victim_album_id"], 2)
+
+    def test_survivor_alias_title_also_collides(self):
+        # An alias means the survivor already answers that title; the victim
+        # album must fold into the album the alias points at, not land anew.
+        plan = self._plan(
+            [_album(1, 3137, "Sequence", "sequence")],
+            [_album(2, 16089, "Sequence EP", "sequence ep")],
+            alias_titles={"sequence ep": 1},
+        )
+        self.assertEqual(plan["moves"], [])
+        self.assertEqual(plan["collisions"][0]["survivor_album_id"], 1)
+
+    def test_two_victims_colliding_with_each_other(self):
+        # The first victim album moves; the second now collides with it.
+        plan = artistmerge.build_plan(
+            self.survivor, [self.victim, _row(17000)], [],
+            {}, [_album(2, 16089, "Run", "run"), _album(3, 17000, "Run", "run")],
+            {},
+        )
+        self.assertEqual([m["album_id"] for m in plan["moves"]], [2])
+        self.assertEqual(plan["collisions"][0]["survivor_album_id"], 2)
+        self.assertEqual(plan["collisions"][0]["victim_album_id"], 3)
+
+    def test_victim_albums_processed_in_stable_order(self):
+        # (artist_id, id) ascending, so the previewed plan is the executed one.
+        plan = artistmerge.build_plan(
+            self.survivor, [self.victim, _row(17000)], [], {},
+            [_album(9, 17000, "Run", "run"), _album(4, 16089, "Run", "run")],
+            {},
+        )
+        self.assertEqual([m["album_id"] for m in plan["moves"]], [4])
+        self.assertEqual(plan["collisions"][0]["victim_album_id"], 9)
+
+    def test_ids_default_to_the_survivors(self):
+        plan = self._plan([], [])
+        self.assertEqual(plan["ids"]["mb_id"], "punk-uuid")
+        self.assertEqual(plan["ids"]["deezer_id"], 410770)
+
+    def test_keep_ids_override(self):
+        plan = self._plan([], [], keep_ids={"mb_id": "dnb-uuid"})
+        self.assertEqual(plan["ids"]["mb_id"], "dnb-uuid")
+        self.assertEqual(plan["ids"]["deezer_id"], 410770)
+
+    def test_anchor_id_unchanged_leaves_source_artist_id_alone(self):
+        # Deezer-anchored survivor changing only mb_id: the anchor is untouched.
+        plan = self._plan([], [], keep_ids={"mb_id": "dnb-uuid"})
+        self.assertIsNone(plan["source_artist_id"])
+
+    def test_changing_the_anchor_id_moves_source_artist_id(self):
+        # An MB-anchored survivor taking a different mb_id must move its anchor,
+        # or a later add_artist for the old UUID matches a row that no longer
+        # claims to be that artist.
+        self.survivor = _row(1, source="musicbrainz", source_artist_id="old",
+                             mb_id="old")
+        plan = self._plan([], [], keep_ids={"mb_id": "new"})
+        self.assertEqual(plan["source_artist_id"], "new")
+
+    def test_monitor_mode_takes_the_most_permissive(self):
+        self.survivor = _row(1, monitor_mode="none")
+        self.victim = _row(2, monitor_mode="selected")
+        self.assertEqual(self._plan([], [])["monitor_mode"], "selected")
+        self.victim = _row(2, monitor_mode="all")
+        self.assertEqual(self._plan([], [])["monitor_mode"], "all")
+
+    def test_two_distinct_owned_paths_warn_but_do_not_block(self):
+        plan = self._plan(
+            [_album(1, 3137, "Sequence", "sequence", owned=1, path="/a")],
+            [_album(2, 16089, "Sequence", "sequence", owned=1, path="/b")],
+        )
+        self.assertEqual(len(plan["collisions"]), 1)
+        self.assertTrue(any("/a" in w and "/b" in w for w in plan["warnings"]))
+
+    def test_survivor_in_victims_is_refused(self):
+        with self.assertRaises(ValueError):
+            artistmerge.build_plan(
+                self.survivor, [self.survivor], [], {}, [], {},
+            )
+
+    def test_empty_victims_is_refused(self):
+        with self.assertRaises(ValueError):
+            artistmerge.build_plan(self.survivor, [], [], {}, [], {})
