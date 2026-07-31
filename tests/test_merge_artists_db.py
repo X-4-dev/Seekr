@@ -112,3 +112,113 @@ class DuplicateCandidatesTest(_MergeFixture):
         self.assertEqual(by_name["Culture Shock"]["shared_titles"], ["sequence"])
         self.assertEqual(by_name["Foo Bar"]["shared_titles"], [])
         self.assertEqual(by_name["Foo Bar"]["bucket"], "unlikely")
+
+
+class MergeArtistsAlbumsTest(_MergeFixture):
+    def test_non_colliding_albums_move(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("The Vega EP")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        self.assertEqual(self._titles(self.survivor),
+                         ["Sequence", "The Vega EP"])
+        self.assertIsNone(self.db.get_artist(self.victim))
+
+    def test_dry_run_changes_nothing(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("The Vega EP")])
+        plan = self.db.merge_artists(
+            self.survivor, [self.victim], dry_run=True)
+        self.assertEqual(len(plan["moves"]), 1)
+        self.assertIsNotNone(self.db.get_artist(self.victim))
+        self.assertEqual(self._titles(self.survivor), ["Sequence"])
+
+    def test_colliding_album_collapses_and_absorbs_owned(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(
+            self.victim, [_album("Sequence", deezer_album_id=42)])
+        self.db.set_owned(self._album_id(self.victim, "Sequence"), True)
+        self.db.merge_artists(self.survivor, [self.victim])
+        albums = self.db.get_albums_for_artist(self.survivor)
+        self.assertEqual(len(albums), 1)
+        self.assertTrue(albums[0]["owned"])
+        self.assertEqual(albums[0]["deezer_album_id"], 42)
+
+    def test_alias_is_rehomed_and_survives_victim_deletion(self):
+        # The alias _merge_album_group writes lands under the VICTIM's
+        # artist_id. If it is not re-homed it cascades away with the victim and
+        # the next sync re-creates the album the merge just collapsed.
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            rows = conn.execute(
+                "SELECT artist_id, normalized_title FROM album_aliases"
+            ).fetchall()
+        self.assertTrue(rows)
+        self.assertTrue(all(r["artist_id"] == self.survivor for r in rows))
+
+    def test_moved_albums_are_searchable_under_the_survivor(self):
+        # m021's album_search_au trigger fires on UPDATE OF artist_id. If an
+        # album is ever moved by delete+insert instead, this regresses silently.
+        self.db.upsert_albums(self.victim, [_album("The Vega EP")])
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT artist_name FROM album_search WHERE title = ?",
+                ("The Vega EP",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["artist_name"], "Culture Shock")
+
+    def test_similar_edges_move_when_the_survivor_has_none(self):
+        # replace_artist_similar ranks by list position; no "rank" key.
+        self.db.replace_artist_similar(
+            self.victim, [{"name": "Sub Focus", "mbid": None}])
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            names = [r["neighbor_name"] for r in conn.execute(
+                "SELECT neighbor_name FROM artist_similar WHERE artist_id = ?",
+                (self.survivor,),
+            )]
+        self.assertEqual(names, ["Sub Focus"])
+
+    def test_a_blank_marker_row_does_not_block_adopting_edges(self):
+        # replace_artist_similar([]) records "fetched, sources had nothing" as
+        # a single blank-named marker row. That is not an edge, and must not
+        # make the survivor look like it already has neighbours.
+        self.db.replace_artist_similar(self.survivor, [])
+        self.db.replace_artist_similar(
+            self.victim, [{"name": "Sub Focus", "mbid": None}])
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            names = [r["neighbor_name"] for r in conn.execute(
+                "SELECT neighbor_name FROM artist_similar"
+                " WHERE artist_id = ? AND neighbor_name != ''",
+                (self.survivor,),
+            )]
+        self.assertEqual(names, ["Sub Focus"])
+
+    def test_two_victims_colliding_on_one_survivor_album_keep_owned(self):
+        # Both victims hold "Run"; only the first is owned. The two collisions
+        # target the SAME survivor album, so they must be merged in one call —
+        # two calls would hand the second a pre-merge snapshot and clobber the
+        # owned flag the first one set.
+        third, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="third-uuid",
+            name="Culture Shock", mb_id="third-uuid")
+        self.db.upsert_albums(self.survivor, [_album("Run")])
+        self.db.upsert_albums(self.victim, [_album("Run")])
+        self.db.upsert_albums(third, [_album("Run")])
+        self.db.set_owned(self._album_id(self.victim, "Run"), True)
+        self.db.merge_artists(self.survivor, [self.victim, third])
+        albums = self.db.get_albums_for_artist(self.survivor)
+        self.assertEqual(len(albums), 1)
+        self.assertTrue(albums[0]["owned"])
+
+    def test_survivor_in_victims_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.db.merge_artists(self.survivor, [self.survivor])
+
+    def test_unknown_artist_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.db.merge_artists(self.survivor, [999999])
