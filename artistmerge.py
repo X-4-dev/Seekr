@@ -22,7 +22,7 @@ db.Database.merge_artists.
 
 from __future__ import annotations
 
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Sequence
 
 # The cross-reference columns a merge can carry over. `source_artist_id` is not
 # one: it is the row's anchor and moves only when the anchor's own id changes.
@@ -74,7 +74,7 @@ def default_survivor(rows: Sequence[Mapping]) -> int:
     — the tie-break keeps the default from depending on which twin was clicked.
     """
     return min(
-        rows, key=lambda r: (-(r.get("album_count") or 0), -has_side_xrefs(r), r["id"]),
+        rows, key=lambda r: (-(r.get("album_count") or 0), r["id"]),
     )["id"]
 
 

@@ -71,7 +71,7 @@ class BuildCandidatesTest(unittest.TestCase):
     def test_groups_by_normalized_name_and_sorts_likely_first(self):
         rows = [
             _row(1, normalized_name="aaa", name="Aaa"),
-            _row(2, normalized_name="aaa", name="Aaa", deezer_id=7),
+            _row(2, normalized_name="aaa", name="Aaa", album_count=30, deezer_id=7),
             _row(3, normalized_name="zzz", name="Zzz"),
             _row(4, normalized_name="zzz", name="Zzz"),
         ]
