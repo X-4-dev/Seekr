@@ -66,6 +66,15 @@ class DefaultSurvivorTest(unittest.TestCase):
         rows = [_row(900, album_count=5), _row(100, album_count=5)]
         self.assertEqual(artistmerge.default_survivor(rows), 100)
 
+    def test_side_xrefs_do_not_influence_the_tie(self):
+        # The discriminating case: tied catalogue, and the row carrying the
+        # Deezer id is the younger one. Under the two-level rule the older row
+        # wins. A has_side_xrefs term in the key would flip this — which is the
+        # regression this test exists to catch, and the reason it cannot be
+        # folded into the other tie test.
+        rows = [_row(100, album_count=5), _row(900, album_count=5, deezer_id=7)]
+        self.assertEqual(artistmerge.default_survivor(rows), 100)
+
 
 class BuildCandidatesTest(unittest.TestCase):
     def test_groups_by_normalized_name_and_sorts_likely_first(self):
