@@ -1020,6 +1020,24 @@ class Database:
             r["owned_count"] = stat["owned_count"] if stat else 0
         return artistmerge.build_candidates(rows, shared)
 
+    def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
+        """Rows already holding this folded name, for an importer's ambiguity
+        report — "you already have two of these" is what turns a refusal into
+        something an operator can act on.
+
+        Names its columns and **must never select `profile`** (~31 MiB of bio
+        text across the table); an index-only seek on
+        idx_artists_normalized_name otherwise.
+        """
+        if not (normalized_name or "").strip():
+            return []
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, name, source, source_artist_id, mb_id"
+                "  FROM artists WHERE normalized_name = ? ORDER BY id",
+                (normalized_name,),
+            )]
+
     def count_dead_at_source(self) -> int:
         """How many monitored artists completed a sync and still have no
         releases — the "dead at source" condition the Empty Artists page

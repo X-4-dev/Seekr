@@ -1381,6 +1381,73 @@ def _resolve_mb_guarded(
     return winner, artistresolve.ORIGIN_OVERLAP
 
 
+def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
+    """Resolve a name to an MB id to ANCHOR a new row on. Returns (id, report).
+
+    Different problem from `_resolve_mb_guarded`, and a worse failure. There
+    the artist already exists and a wrong MBID is a bad cross-reference; here
+    the winner becomes the row itself, and the importers that reach this
+    (Last.fm tags and similar artists, the three ListenBrainz flows, Spotify
+    playlists) supply only a name — `sources/lastfm.py` returns
+    `{"name", "mbid"}` and leaves `mbid` empty for many artists. There is no
+    catalogue to disambiguate against, because the artist does not exist yet.
+
+    So ambiguity is not resolved, it is reported. Two ways this went wrong:
+
+    - **Pollution.** The name the operator asked for gets bound to the wrong
+      entity, and a row appears carrying a namesake's discography.
+    - **Fusion, which is worse.** Two genuinely different artists imported by
+      name both resolve to the same most-popular MBID. The first creates the
+      row; the second's cross-ref pre-check finds it and returns "exists", so
+      **the second artist is never added at all** — data loss reported as a
+      success.
+
+    `report` is None when the name resolved cleanly, else a dict naming every
+    candidate with its MB disambiguation comment, which is what an operator
+    needs to add the right one by MBID.
+    """
+    try:
+        candidates = sources.musicbrainz.search_artist_candidates(resolve_name)
+    except Exception:
+        log.exception("MB search failed for %s", resolve_name)
+        return None, None
+    exact = [c for c in candidates if c["exact"]]
+    if len(exact) < 2:
+        # Unchanged: one exact match wins, and with none the best-scoring hit
+        # is resolve_artist's long-standing best-effort guess.
+        if exact:
+            return exact[0]["mb_id"], None
+        return (candidates[0]["mb_id"] if candidates else None), None
+
+    # Reporting only — deliberately NOT part of the decision. Binding to an
+    # existing same-named row would silently attach one artist's import
+    # intent to another, which is the fusion this guard exists to stop. One
+    # indexed lookup on idx_artists_normalized_name, no API call.
+    try:
+        existing = db.artists_by_normalized_name(normalize_title(resolve_name))
+    except Exception:
+        log.exception("same-name lookup failed for %s", resolve_name)
+        existing = []
+    report = {
+        "name": resolve_name,
+        "candidates": exact,
+        "existing": existing,
+    }
+    log.warning(
+        "MB anchor refused for %r: %d same-named entities and no catalogue "
+        "to tell them apart. Candidates: %s. Already in the library: %s",
+        resolve_name, len(exact),
+        "; ".join(
+            f"{c['mb_id']} {c['name']!r}"
+            f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+            for c in exact
+        ),
+        ", ".join(f"artist {r['id']} ({r['source']})" for r in existing)
+        or "nothing",
+    )
+    return None, report
+
+
 def _backfill_cross_refs(
     db: Database,
     artist_id: int,
@@ -2827,6 +2894,11 @@ def _import_artist_list(
         "added": 0,
         "already_existing": 0,
         "no_mbid": 0,
+        # Names MusicBrainz holds more than one distinct artist for, with no
+        # catalogue yet to tell them apart. Not a failure and not "not found":
+        # a decision only the operator can make, so it is tallied separately
+        # rather than folded into no_mbid.
+        "ambiguous": 0,
         "failed": 0,
         "errors": [],
         "resync_existing": resync_existing,
@@ -2836,6 +2908,11 @@ def _import_artist_list(
         "added_names": [],
         "already_existing_names": [],
         "no_mbid_names": [],
+        "ambiguous_names": [],
+        # Full evidence per ambiguous name (candidates with their MB
+        # disambiguation comments, plus any same-named rows already held), so
+        # the UI can show what the operator has to choose between.
+        "ambiguous_details": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -2924,10 +3001,16 @@ def _import_artist_list(
             # falls back to a best-effort pick, keeping mismatches auditable.
             resolve_name = strip_disambiguation(artist["name"])
             mb_id = deezer_id = discogs_id = None
-            try:
-                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("MB resolve_artist failed for %s", resolve_name)
+            mb_id, ambiguous = _resolve_mb_anchor(sources, db, resolve_name)
+            if ambiguous is not None:
+                # Short-circuit: do NOT fall through to Deezer or Discogs.
+                # The *name* is what is ambiguous, so the next source is no
+                # more trustworthy — and anchoring there would produce a row
+                # of unknown identity whose MBID _resolve_mb_guarded then
+                # correctly refuses to fill, leaving it permanently
+                # identity-less. A line in a report the operator can act on
+                # is better than a row nobody can.
+                return {"status": "ambiguous", "ambiguous": ambiguous}
             if mb_id:
                 result = add_and_sync_artist(
                     sources, db,
@@ -3034,7 +3117,11 @@ def _import_artist_list(
                 summary["errors"].append(f"{artist['name']}: {exc}")
                 log.exception("Last.fm import failed for %s", artist["name"])
                 continue
-            if result["status"] == "unresolved":
+            if result["status"] == "ambiguous":
+                summary["ambiguous"] += 1
+                summary["ambiguous_names"].append(artist["name"])
+                summary["ambiguous_details"].append(result["ambiguous"])
+            elif result["status"] == "unresolved":
                 summary["no_mbid"] += 1
                 summary["no_mbid_names"].append(artist["name"])
             elif result["status"] == "ok":

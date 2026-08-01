@@ -42,11 +42,23 @@ class _FakeSpotify:
 
 
 class _FakeResolver:
-    def __init__(self, return_value=None):
+    def __init__(self, return_value=None, candidates=None):
         self._rv = return_value
+        self._candidates = candidates
 
     def resolve_artist(self, name):
         return self._rv
+
+    def search_artist_candidates(self, name):
+        # The MB anchor path searches rather than resolves now. A fixed
+        # return value means "MB knows exactly one artist by this name",
+        # which is what every existing test here intends.
+        if self._candidates is not None:
+            return list(self._candidates)
+        if not self._rv:
+            return []
+        return [{"mb_id": self._rv, "name": name, "score": 100,
+                 "exact": True, "disambiguation": ""}]
 
 
 class _FakeDb:

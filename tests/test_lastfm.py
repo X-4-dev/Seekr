@@ -392,13 +392,33 @@ class _FakeLastfm:
         return self._artists[offset:offset + limit]
 
 
+def _candidate(mb_id, name="Culture Shock", score=100, *, exact=True,
+               disambiguation=""):
+    return {"mb_id": mb_id, "name": name, "score": score, "exact": exact,
+            "disambiguation": disambiguation}
+
+
 class _FakeResolver:
-    """Stub for musicbrainz/deezer/discogs that returns a fixed value."""
-    def __init__(self, return_value=None):
+    """Stub for musicbrainz/deezer/discogs that returns a fixed value.
+
+    The MB anchor path searches for candidates rather than resolving, so a
+    fixed `return_value` is presented as exactly one exact-name candidate —
+    the unambiguous case, which is what every mb_rv= test means. Pass
+    `candidates` explicitly to model MusicBrainz holding several distinct
+    artists of one name.
+    """
+
+    def __init__(self, return_value=None, candidates=None):
         self._rv = return_value
+        self._candidates = candidates
 
     def resolve_artist(self, name):
         return self._rv
+
+    def search_artist_candidates(self, name):
+        if self._candidates is not None:
+            return list(self._candidates)
+        return [_candidate(self._rv, name)] if self._rv else []
 
 
 class _FakeDb:
@@ -415,6 +435,10 @@ class _FakeDb:
 
     def artist_needs_track_sync(self, artist_id):
         return self._needs_track_sync
+
+    def artists_by_normalized_name(self, normalized_name):
+        # Reporting only for the ambiguity report; never part of a decision.
+        return []
 
     def get_setting(self, key):
         # The importer resolves its worker default through settings.resolve,
@@ -984,6 +1008,193 @@ class ArtistBioTest(unittest.TestCase):
     def test_none_on_empty_bio_or_failure(self):
         self.assertIsNone(self._bio({"artist": {"bio": {"content": ""}}}, name="X"))
         self.assertIsNone(self._bio(None, name="X"))
+
+
+PUNK = "11111111-1111-1111-1111-111111111111"
+DNB = "22222222-2222-2222-2222-222222222222"
+
+
+class AnchorAmbiguityGuardTest(unittest.TestCase):
+    """The anchor guard shared by all six name-based importers.
+
+    _import_artist_list resolves a name to an MBID and anchors the new row on
+    it. Last.fm supplies only {name, mbid} and leaves mbid empty for many
+    artists, so there is no catalogue to tell same-named MB entities apart —
+    the artist does not exist locally yet. Guessing here is worse than a bad
+    cross-reference: the winner becomes the row itself.
+    """
+
+    def _sources(self, artists, *, candidates=None, dz_rv=None, dc_rv=None):
+        return SimpleNamespace(
+            lastfm=_FakeLastfm(artists),
+            musicbrainz=_FakeResolver(candidates=candidates),
+            deezer=_FakeResolver(dz_rv),
+            discogs=_FakeResolver(dc_rv),
+        )
+
+    def _two_entities(self):
+        return [
+            _candidate(PUNK, "Culture Shock", 100,
+                       disambiguation="ex Subhumans, UK punk band"),
+            _candidate(DNB, "Culture Shock", 90,
+                       disambiguation="Drum & Bass Producer"),
+        ]
+
+    # -- the acceptance test: fusion, the silent data loss ----------------
+
+    def test_two_same_named_artists_are_both_reported_and_neither_is_fused(self):
+        # Two DIFFERENT artists that happen to share a name, both arriving
+        # without an MBID. Before the guard both bare-resolved to the same
+        # most-popular entity: the first created a row, and the second's
+        # cross-ref pre-check found it and returned "exists" — so the second
+        # artist was never added, and the importer counted it as already
+        # present. Data loss reported as success.
+        artists = [{"name": "Culture Shock", "mbid": None},
+                   {"name": "Culture Shock", "mbid": None}]
+        added = []
+
+        def _fake_add(sources, db, **kw):
+            added.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, candidates=self._two_entities()),
+                _FakeDb(), "punk", 25,
+            )
+        self.assertEqual(summary["ambiguous"], 2)
+        self.assertEqual(summary["ambiguous_names"],
+                         ["Culture Shock", "Culture Shock"])
+        self.assertEqual(added, [], "nothing may be anchored on a coin flip")
+        self.assertEqual(summary["added"], 0)
+        self.assertEqual(summary["already_existing"], 0)
+        # Not "not found on any source" — the sources found two, which is a
+        # different problem needing a different answer from the operator.
+        self.assertEqual(summary["no_mbid"], 0)
+
+    # -- short-circuit ----------------------------------------------------
+
+    def test_ambiguity_does_not_fall_through_to_deezer_or_discogs(self):
+        # The NAME is what is ambiguous, so the next source is no more
+        # trustworthy; anchoring there yields a row of unknown identity whose
+        # MBID the cross-ref guard then correctly refuses to fill, leaving it
+        # permanently identity-less.
+        artists = [{"name": "Culture Shock", "mbid": None}]
+        sources = self._sources(artists, candidates=self._two_entities(),
+                                dz_rv=410770, dc_rv=57105)
+        seen = []
+        for client in (sources.deezer, sources.discogs):
+            client.resolve_artist = lambda name, _s=seen: _s.append(name)
+
+        with patch.object(sync, "add_and_sync_artist") as add:
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "punk", 25)
+        self.assertEqual(summary["ambiguous"], 1)
+        self.assertEqual(seen, [], "the chain must stop, not advance")
+        add.assert_not_called()
+
+    # -- evidence ---------------------------------------------------------
+
+    def test_the_report_carries_every_candidate_with_its_disambiguation(self):
+        artists = [{"name": "Culture Shock", "mbid": None}]
+        summary = sync.import_lastfm_tag(
+            self._sources(artists, candidates=self._two_entities()),
+            _FakeDb(), "punk", 25,
+        )
+        detail = summary["ambiguous_details"][0]
+        self.assertEqual(detail["name"], "Culture Shock")
+        self.assertEqual([c["mb_id"] for c in detail["candidates"]],
+                         [PUNK, DNB])
+        self.assertEqual(detail["candidates"][0]["disambiguation"],
+                         "ex Subhumans, UK punk band")
+
+    def test_existing_same_named_rows_are_reported_but_change_nothing(self):
+        # Binding to an existing same-named row would silently attach one
+        # artist's import intent to another — the fusion this guard stops. So
+        # it is shown to the operator and nothing more.
+        artists = [{"name": "Culture Shock", "mbid": None}]
+        db = _FakeDb()
+        db.artists_by_normalized_name = lambda n: [
+            {"id": 7, "name": "Culture Shock", "source": "deezer",
+             "source_artist_id": "410770", "mb_id": None},
+        ]
+        with patch.object(sync, "add_and_sync_artist") as add:
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, candidates=self._two_entities()),
+                db, "punk", 25,
+            )
+        self.assertEqual(summary["ambiguous_details"][0]["existing"][0]["id"], 7)
+        add.assert_not_called()
+
+    # -- unambiguous paths, unchanged --------------------------------------
+
+    def test_one_exact_match_still_anchors_on_musicbrainz(self):
+        artists = [{"name": "Solo Artist", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, candidates=[
+                    _candidate(DNB, "Solo Artist", 90)]),
+                _FakeDb(), "punk", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(calls[0]["source"], "musicbrainz")
+        self.assertEqual(calls[0]["mb_id"], DNB)
+
+    def test_no_exact_match_still_falls_through_to_deezer(self):
+        # Near-matches only: MB has no confident answer, so the chain
+        # continues exactly as it always did.
+        artists = [{"name": "Culture Shock", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        sources = self._sources(artists, candidates=[], dz_rv=410770)
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "punk", 25)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(calls[0]["source"], "deezer")
+
+    def test_a_supplied_mbid_skips_the_guard_entirely(self):
+        # Last.fm gave us the identity, so there is nothing to disambiguate.
+        artists = [{"name": "Culture Shock", "mbid": DNB}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, candidates=self._two_entities()),
+                _FakeDb(), "punk", 25,
+            )
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(calls[0]["mb_id"], DNB)
+
+    def test_a_failed_search_does_not_report_ambiguity(self):
+        # A transport failure is not a decision for the operator to make.
+        artists = [{"name": "Culture Shock", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz.search_artist_candidates = _raise
+        summary = sync.import_lastfm_tag(sources, _FakeDb(), "punk", 25)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(summary["no_mbid"], 1)
+
+
+def _raise(*a, **kw):
+    raise RuntimeError("mb boom")
 
 
 if __name__ == "__main__":

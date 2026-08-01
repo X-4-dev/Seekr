@@ -16,3 +16,41 @@
   <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
   {% endif %}
 {% endmacro %}
+
+{# Names MusicBrainz holds several distinct artists for. Deliberately not a
+   plain result_row: "skipped" would be the wrong word and a bare name list
+   would be useless. The importer had only a name to go on and no catalogue to
+   tell the candidates apart, so what it shows is the evidence needed to
+   finish the job by hand — every candidate with MB's own disambiguation
+   comment, plus any same-named rows already in the library. #}
+{% macro ambiguous_row(count, details) %}
+  {% if details %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">Several artists share this name (add by
+        MusicBrainz id)</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for d in details %}
+        <li>
+          <strong>{{ d.name }}</strong>
+          <ul>
+            {% for c in d.candidates %}
+            <li><code>{{ c.mb_id }}</code> — {{ c.name }}{% if c.disambiguation %}
+              <em>({{ c.disambiguation }})</em>{% endif %}</li>
+            {% endfor %}
+          </ul>
+          {% if d.existing %}
+          <p class="muted">Already in your library:
+            {% for r in d.existing %}<a href="/ui/artists/{{ r.id }}">{{ r.id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+          </p>
+          {% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">Several artists share this name (add
+    by MusicBrainz id)</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
