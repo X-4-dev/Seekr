@@ -3163,6 +3163,13 @@ class ResolvedArtist:
     mb_id: Optional[str] = None
     deezer_id: Optional[int] = None
     thumb: Optional[str] = None
+    # Where each id came from, per column, for POST /artists' `origins`.
+    # Empty means every id here was read off the files' own tags — a fact,
+    # which the server records as 'supplied'. Only the Discogs name-search
+    # fallback fills this in, because only it guesses: a name search returns
+    # the most popular namesake, and stored unmarked that guess is
+    # indistinguishable from an id an operator supplied.
+    origins: dict = field(default_factory=dict)
 
 
 def _parse_collection(
@@ -3726,6 +3733,10 @@ def _resolve_from_name(
     return ResolvedArtist(
         source="discogs", source_artist_id=str(discogs_id),
         name=match["name"], discogs_id=discogs_id, thumb=match.get("thumb"),
+        # A NAME search, so this id is a guess — the one path into
+        # POST /artists that does not arrive holding a fact. Every other
+        # resolver here reads its ids off the files' own tags.
+        origins={"discogs_id": "name"},
     )
 
 
@@ -3905,6 +3916,13 @@ def _add_resolved_artist(
         payload["mb_id"] = resolved.mb_id
     if resolved.deezer_id is not None:
         payload["deezer_id"] = resolved.deezer_id
+    if resolved.origins:
+        # Omitted when empty rather than sent as {}: every id in that case is
+        # one the server's own 'supplied' default already describes
+        # correctly, so the key would be noise. Against a server too old to
+        # know the field it is ignored (the model does not forbid extras), so
+        # a new CLI against an old server loses the origin, nothing else.
+        payload["origins"] = resolved.origins
 
     created = ctx.client.post("/artists", payload)
     if request_failed(created):

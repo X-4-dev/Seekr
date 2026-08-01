@@ -732,6 +732,34 @@ class ScanResolveAndAddTest(unittest.TestCase):
         self.assertEqual(cli._scan_resolve_and_add(ctx, "Aphex Twin", []), [42])
         self.assertEqual(ctx.stats.get("artists_added"), 1)
 
+    def test_a_name_searched_id_is_posted_as_a_guess(self):
+        # The scan's one guessing path. Without `origins` the server records
+        # this Discogs id 'supplied' — a name-search hit stored as a fact,
+        # and indistinguishable from one an operator typed on the merge page.
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Aphex Twin", "discogs_id": 5, "thumb": None}],
+            add_response={"artist_id": 42, "albums_synced": 3},
+        )
+        cli._scan_resolve_and_add(self._ctx(fake), "Aphex Twin", [])
+        self.assertEqual(fake.added_payloads[0]["origins"],
+                         {"discogs_id": "name"})
+
+    def test_a_tag_resolved_id_carries_no_origins_key(self):
+        # Ids read off the files' own tags are facts, so the server's
+        # 'supplied' default already describes them and the key is omitted.
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 43, "albums_synced": 0},
+        )
+        fake.mb_artist = {"name": "Aphex Twin"}
+        ctx = self._ctx(fake)
+        with patch.object(cli, "fetch_mb_artist",
+                          return_value={"name": "Aphex Twin"}):
+            cli._scan_resolve_and_add(
+                ctx, "Aphex Twin", ["f22cd7c5-c5e5-4b4e-8d4b-4b0e0e8f0d5e"])
+        self.assertNotIn("origins", fake.added_payloads[0])
+
     def test_existing_cross_ref_reused_not_readded(self):
         rec = cli.ArtistRecord(artist_id=7, name="Aphex Twin", discogs_id=5)
         fake = _FakeClient(
