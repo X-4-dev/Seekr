@@ -68,6 +68,19 @@ _RATE_PROFILE_DEFAULT = dict(min_sleep=1.0, max_sleep=2.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_MB_PER_IP_FLOOR, max_sleep=2.0, headroom=0)
 
 
+def _search_score(artist: dict) -> int:
+    """MB's search relevance for one hit, coerced.
+
+    MB has historically returned `score` as a string, which sorts lexically
+    ("9" above "80") and breaks max() against an int. One definition, because
+    three call sites rank by it and they must rank identically.
+    """
+    try:
+        return int(artist.get("score") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class MusicBrainzClient(BaseClient):
     def __init__(
         self,
@@ -145,27 +158,107 @@ class MusicBrainzClient(BaseClient):
         if not artists:
             return None
 
-        def _score(a: dict) -> int:
-            try:
-                return int(a.get("score") or 0)
-            except (TypeError, ValueError):
-                return 0
-
         target = normalize_title(name)
         exact = [
             a for a in artists
             if normalize_title(a.get("name") or "") == target
         ]
         if exact:
-            return max(exact, key=_score).get("id")
+            return max(exact, key=_search_score).get("id")
 
-        best = max(artists, key=_score)
+        best = max(artists, key=_search_score)
         log.warning(
             "MB resolve_artist: no normalized name match for %r; "
             "best-effort pick %r (id=%s, score=%s)",
             name, best.get("name"), best.get("id"), best.get("score"),
         )
         return best.get("id")
+
+    def search_artist_candidates(self, name: str) -> list[dict]:
+        """Every candidate for `name`, ranked, with the exact-match verdict.
+
+        `resolve_artist` answers the same search with a single id: whichever
+        exact-name entity scores highest. MusicBrainz deliberately holds
+        distinct entities of the same name, so when more than one exact match
+        exists that answer is a coin flip between real artists — and the
+        evidence that it was a coin flip is thrown away. This returns the
+        whole ranked list instead, each entry carrying `exact`, so a caller
+        can see the ambiguity and decide rather than be handed a guess.
+
+        Deliberately returns the near matches too, not just the exact ones:
+        with no exact match a caller falls back to the best-scoring hit
+        exactly as `resolve_artist` does, and dropping them here would force
+        a second search. MusicBrainz is capped at 1 req/sec, so this method
+        exists precisely so that detecting ambiguity costs nothing — one
+        request, the same one `resolve_artist` was already making. Call this
+        OR `resolve_artist`, never both.
+
+        Sorted by MB's `score`, descending; ties keep MB's own order, so
+        `candidates[0]` is the same pick `resolve_artist` would have made.
+        """
+        data = self.get(
+            "/artist",
+            params={"query": f'artist:"{name}"', "limit": 10},
+        ) or {}
+        artists = data.get("artists") or []
+
+        target = normalize_title(name)
+        out = [
+            {
+                "mb_id": a["id"],
+                "name": a.get("name") or "",
+                "score": _search_score(a),
+                # Rendered into log lines and an operator-facing report, so
+                # a missing comment must read as blank, not as "None".
+                "disambiguation": a.get("disambiguation") or "",
+                "exact": normalize_title(a.get("name") or "") == target,
+            }
+            for a in artists if a.get("id")
+        ]
+        out.sort(key=lambda c: c["score"], reverse=True)
+        return out
+
+    def release_group_titles(
+        self, mb_artist_id: str, limit: int = 100,
+    ) -> set[str]:
+        """Normalized release-group titles for an artist — a bounded probe.
+
+        Deliberately NOT `list_albums`, which paginates to completion and
+        raises `MusicBrainzError` on failure. Both differences are wrong for
+        this job and right for that one:
+
+        - **One page.** This exists to test whether a candidate's catalogue
+          overlaps an artist's, and an ambiguous add probes several
+          candidates at MB's 1 req/sec floor. Walking a 900-release
+          discography to answer "do any of these titles match" would turn a
+          three-second decision into minutes.
+        - **Never raises.** `list_albums` raises because a truncated
+          discography gets written to the database, which is silent data
+          loss. Nothing here is written: a failed probe is missing evidence,
+          and missing evidence means the caller refuses to attach an id at
+          all. Returning an empty set says exactly that.
+
+        Titles are folded with `matching.normalize_title`. The caller must
+        fold the artist's own catalogue with the same function or the two
+        sides will never match — `artistresolve.choose_by_overlap`
+        deliberately does no folding of its own, so this is the only place
+        the two sides can be made to agree.
+        """
+        data = self.get(
+            "/release-group",
+            params={"artist": mb_artist_id, "limit": limit, "offset": 0},
+        )
+        if not data:
+            return set()
+        titles = set()
+        for rg in data.get("release-groups") or []:
+            norm = normalize_title(rg.get("title") or "")
+            # normalize_title empties symbol-only titles ("+", "( )"); an
+            # empty string would match the other side's empty string and
+            # count as overlap that does not exist.
+            if norm:
+                titles.add(norm)
+        return titles
 
     def search_artists(self, query: str, limit: int = 10) -> list[dict]:
         """Search for artists by name and return up to `limit` candidates.
@@ -180,12 +273,6 @@ class MusicBrainzClient(BaseClient):
 
         artists = data.get("artists") or []
 
-        def _score(a: dict) -> int:
-            try:
-                return int(a.get("score") or 0)
-            except (TypeError, ValueError):
-                return 0
-
         return [
             {
                 "source": "musicbrainz",
@@ -193,7 +280,7 @@ class MusicBrainzClient(BaseClient):
                 "name": a.get("name", ""),
                 "thumb": None,
             }
-            for a in sorted(artists, key=_score, reverse=True)
+            for a in sorted(artists, key=_search_score, reverse=True)
             if a.get("id")
         ]
 
