@@ -14,6 +14,7 @@ instead of relying on busy_timeout retries.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -23,6 +24,7 @@ from typing import Iterator, Optional
 
 import artistmerge
 import artistresolve
+import artistsplit
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -1026,6 +1028,90 @@ class Database:
             r["album_count"] = stat["album_count"] if stat else 0
             r["owned_count"] = stat["owned_count"] if stat else 0
         return artistmerge.build_candidates(rows, shared)
+
+    # ------------------------------------------------------------------
+    # Split findings — rows sync observed holding two artists
+    # ------------------------------------------------------------------
+
+    def record_split_finding(self, artist_id: int, finding: dict) -> None:
+        """Record (or restate) that this row's sources disagree.
+
+        The dismissal is preserved only while the id pair is unchanged. An
+        operator who ruled "these are one artist" must not be asked again on
+        every nightly sync; but if either cross-reference id moves, the row is
+        a different question and the ruling lapses. The CASE reads the
+        pre-update `signature`, which is what makes that comparison work — so
+        `signature` must be assigned AFTER it, or it would compare a column to
+        itself.
+        """
+        sig = artistsplit.signature(finding)
+        payload = json.dumps(finding, default=str, sort_keys=True)
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO artist_split_findings
+                    (artist_id, signature, detected_at, evidence)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(artist_id) DO UPDATE SET
+                    detected_at  = excluded.detected_at,
+                    evidence     = excluded.evidence,
+                    dismissed_at = CASE
+                        WHEN artist_split_findings.signature = excluded.signature
+                        THEN artist_split_findings.dismissed_at
+                        ELSE NULL END,
+                    signature    = excluded.signature
+                """,
+                (artist_id, sig, _now(), payload),
+            )
+
+    def clear_split_finding(self, artist_id: int) -> None:
+        """Drop the finding entirely — the disagreement is gone (the row was
+        split, or a later sync found the catalogues agree)."""
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM artist_split_findings WHERE artist_id = ?",
+                (artist_id,),
+            )
+
+    def dismiss_split_finding(self, artist_id: int) -> None:
+        """Operator ruling: this really is one artist. Keep the row, hide it."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE artist_split_findings SET dismissed_at = ? "
+                "WHERE artist_id = ?",
+                (_now(), artist_id),
+            )
+
+    def split_findings(self) -> list[dict]:
+        """Open findings, newest first, for /ui/mixed-discography.
+
+        Joins `artists` for the name only. The column list is explicit and
+        **never includes `profile`** — that column holds ~31 MiB of bio text
+        across the table and selecting it turns a page view into a full table
+        read (the trap _m022_artists_dead_probe_index records).
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.artist_id, f.detected_at, f.evidence,
+                       ar.name, ar.mb_id, ar.deezer_id, ar.discogs_id
+                  FROM artist_split_findings f
+                  JOIN artists ar ON ar.id = f.artist_id
+                 WHERE f.dismissed_at IS NULL
+                 ORDER BY f.detected_at DESC, f.artist_id
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            row = dict(r)
+            try:
+                row["evidence"] = json.loads(row["evidence"])
+            except ValueError:
+                # A finding we cannot parse must not take the page down; it is
+                # display data, and the artist link still works without it.
+                row["evidence"] = {}
+            out.append(row)
+        return out
 
     def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
         """Rows already holding this folded name, for an importer's ambiguity
