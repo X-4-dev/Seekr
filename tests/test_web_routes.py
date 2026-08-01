@@ -4372,6 +4372,17 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(cell.group(1).strip(), "—")
 
 
+def _route_album(title, **kw):
+    """An upsert_albums record. _RouteFixture has no album helper of its own
+    (the one at line 276 belongs to a subclass)."""
+    return {
+        "title": title, "year": 2000, "thumb": None, "release_type": "Album",
+        "source": "musicbrainz", "source_priority": 1,
+        "discogs_master_id": None, "mb_release_group_id": None,
+        "deezer_album_id": None, **kw,
+    }
+
+
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class DuplicateArtistsMergeRouteTest(_RouteFixture):
     """/ui/duplicate-artists's preview + merge routes. duplicate_artist_
@@ -4571,6 +4582,63 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             "Merge refused: deezer_id 'not-a-number' is not a number.",
         )
         self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_full_merge_through_a_real_session_and_csrf(self):
+        # Every other test in this class patches the CSRF helpers off or rides
+        # the API key, so none of them prove the page's own token round-trips.
+        # That wiring is invisible to the rest of the suite: _ctx supplies
+        # `csrf`, and if it stopped doing so Jinja would render value="" and
+        # every Merge button on this page would 403 with no test failing.
+        # So: log in for real, read the token off the rendered page the way a
+        # browser would, and complete a merge with it and nothing patched.
+        self.db.create_user(
+            "root", webauth.hash_password("rootpass1234"), "admin", "Root",
+        )
+        login = self.client.post(
+            "/login", data={"username": "root", "password": "rootpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", deezer_id=410770,
+        )
+        self.db.upsert_albums(survivor_id, [_route_album("Sequence")])
+        self.db.upsert_albums(victim_id, [_route_album("Troubled Mind")])
+
+        page = self.client.get("/ui/duplicate-artists")
+        self.assertEqual(page.status_code, 200)
+        token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        self.assertTrue(token, "the page rendered a blank CSRF token")
+
+        preview = self.client.post(
+            "/ui/duplicate-artists/preview",
+            data={"csrf": token, "survivor_id": survivor_id,
+                  "victim_ids": [victim_id]},
+        )
+        self.assertEqual(preview.status_code, 200)
+        # Submit exactly what the browser would: the fragment's own hidden
+        # fields plus only the radios that came back `checked`.
+        form = {"csrf": token}
+        radio = self._radio_tag(preview.text, "deezer_id", 410770)
+        self.assertIn("checked", radio)
+        form["deezer_id"] = "410770"
+        form["survivor_id"] = str(survivor_id)
+        form["victim_ids"] = [str(victim_id)]
+
+        merged = self.client.post(
+            "/ui/duplicate-artists/merge", data=form, follow_redirects=False,
+        )
+        self.assertEqual(merged.status_code, 303)
+        self.assertIsNone(self.db.get_artist(victim_id))
+        survivor = self.db.get_artist(survivor_id)
+        self.assertEqual(survivor["deezer_id"], 410770)
+        self.assertEqual(
+            sorted(a["title"] for a in
+                   self.db.get_albums_for_artist(survivor_id)),
+            ["Sequence", "Troubled Mind"],
+        )
 
     def test_merge_error_banner_is_escaped(self):
         # The refusal message quotes the operator's own input back, so the
