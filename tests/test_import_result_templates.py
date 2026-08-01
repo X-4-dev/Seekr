@@ -68,10 +68,11 @@ def _ambiguous_summary():
             "name": "Culture Shock",
             "candidates": [
                 {"mb_id": PUNK, "name": "Culture Shock", "score": 100,
-                 "exact": True,
+                 "exact": True, "release_groups": 12,
                  "disambiguation": "ex Subhumans, UK punk band"},
                 {"mb_id": DNB, "name": "Culture Shock", "score": 90,
-                 "exact": True, "disambiguation": "Drum & Bass Producer"},
+                 "exact": True, "release_groups": 9,
+                 "disambiguation": "Drum & Bass Producer"},
             ],
             "existing": [{"id": 7, "name": "Culture Shock",
                           "source": "deezer", "source_artist_id": "410770",
@@ -108,6 +109,36 @@ class AmbiguityRowTest(unittest.TestCase):
                 self.assertIn(DNB, html)
                 self.assertIn("ex Subhumans, UK punk band", html)
                 self.assertIn("Drum &amp; Bass Producer", html)
+
+    def test_every_candidate_shows_how_much_it_released(self):
+        # The guard refuses only when two candidates BOTH hold real
+        # catalogues, so the sizes are what turn the refusal into a decision
+        # the operator can make. They reached the summary dict before they
+        # reached the page — Jinja renders a missing key as blank, so the
+        # dict-level assertion in test_lastfm passed while the operator saw
+        # nothing. Only a rendered assertion catches that.
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn("12 releases", html)
+                self.assertIn("9 releases", html)
+
+    def test_a_candidate_with_no_count_shows_no_count(self):
+        # release_groups is absent on any refusal recorded before the probe
+        # existed, and StrictUndefined is not production: a blank must render
+        # as nothing, not as "None releases".
+        summary = _ambiguous_summary()
+        for c in summary["ambiguous_details"][0]["candidates"]:
+            c["release_groups"] = None
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertNotIn("None release", html)
+        self.assertNotIn("releases", html)
+
+    def test_one_release_is_not_pluralised(self):
+        summary = _ambiguous_summary()
+        summary["ambiguous_details"][0]["candidates"][0]["release_groups"] = 1
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertIn("1 release<", html)
 
     def test_same_named_rows_already_held_are_linked(self):
         for name in RESULT_TEMPLATES:

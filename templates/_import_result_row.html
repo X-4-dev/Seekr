@@ -22,7 +22,10 @@
    would be useless. The importer had only a name to go on and no catalogue to
    tell the candidates apart, so what it shows is the evidence needed to
    finish the job by hand — every candidate with MB's own disambiguation
-   comment, plus any same-named rows already in the library. #}
+   comment and how much it has released, plus any same-named rows already in
+   the library. The release count is what makes this a decision rather than a
+   coin flip: the guard only refuses when two candidates BOTH have real
+   catalogues, so seeing "85 releases" against "63 releases" is seeing why. #}
 {% macro ambiguous_row(count, details) %}
   {% if details %}
   <li class="result">
@@ -36,7 +39,10 @@
           <ul>
             {% for c in d.candidates %}
             <li><code>{{ c.mb_id }}</code> — {{ c.name }}{% if c.disambiguation %}
-              <em>({{ c.disambiguation }})</em>{% endif %}</li>
+              <em>({{ c.disambiguation }})</em>{% endif %}
+              {%- if c.release_groups is not none %}
+              <span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
+              {%- endif %}</li>
             {% endfor %}
           </ul>
           {% if d.existing %}
