@@ -372,17 +372,21 @@ code {
 
    That leftover is small and must not be exceeded. `.topbar__inner` is capped
    at --maxw (1080px) so the bar lines up with the content column, and the
-   brand (~130px) plus the admin nav (~660px) plus the row's two 1.6rem gaps
-   already claim most of it — about 240px remains at 1440px and less below.
-   A wider basis makes the nav wrap to a second row, which would take the
-   sticky bar from ~95px to ~155px and cost that on every scroll of every
-   page: the same viewport tax the bar goes static below 1000px to avoid.
-   So it grows only into the space that exists and shrinks rather than wraps. */
+   brand (~130px) plus the admin nav plus the row's two 1.6rem gaps already
+   claim most of it. A wider *basis* would make the nav wrap to a second row,
+   which would take the sticky bar from ~95px to ~155px and cost that on every
+   scroll of every page: the same viewport tax the bar goes static below 1000px
+   to avoid. So the basis stays small and only the cap moves — flex-grow claims
+   free space, never the nav's, so raising max-width cannot force a wrap.
+
+   The cap is 20rem rather than the original 14rem because folding Discover
+   into the Import menu returned ~110px of row to the search: the nav is one
+   fixed-width label shorter, and this is the only item that flexes into it. */
 .topsearch {
   position: relative;
   flex: 1 1 5rem;
   min-width: 5rem;
-  max-width: 14rem;
+  max-width: 20rem;
   margin: 0;
 }
 .topsearch__input {
@@ -402,10 +406,11 @@ code {
   position: absolute;
   top: calc(100% + 0.4rem);
   /* Anchored to the field's left edge but deliberately NOT its width. The
-     field is ~175px because that is all the topbar row has spare (see
-     .topsearch); a panel pinned to `right: 0` inherited that, which truncated
-     album titles to a single letter and clipped the Owned badge — the two
-     things a result row exists to show. It hangs to the right instead, over
+     field is only as wide as the topbar row has spare — 320px at the very
+     most, and well under that on a narrower window (see .topsearch); a panel
+     pinned to `right: 0` inherited that width, which truncated album titles to
+     a single letter and clipped the Owned badge — the two things a result row
+     exists to show. It hangs to the right instead, over
      the nav, which is exactly the space the nav dropdowns already borrow. */
   left: 0;
   right: auto;
@@ -560,6 +565,35 @@ button.link,
 button.link:hover,
 .actions a.link:hover { color: var(--gold-2); filter: none; transform: none; }
 .logout { margin: 0; }
+/* Sign-out is a nav label that happens to be a <button> (it posts, so it can
+   carry the CSRF token) — so it takes the same treatment as `.nav a` above:
+   mono, uppercase, letter-spaced, same size/colour/padding/hover. Keep the two
+   in step if the nav's label style changes.
+
+   Scoped to .logout rather than button.link because that class is shared with
+   the table row actions (album download), which stay sentence-case sans. The
+   caps are CSS, not literal caps in the markup, so the accessible name stays
+   "Sign Out" — screen readers spell some all-caps strings out letter by letter.
+   `button` also sets font-weight 600, which `.nav a` doesn't, hence the 400. */
+.logout button.link {
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  font-weight: 400;
+  /* A <button> defaults to line-height:normal where the nav's anchors inherit
+     the body's, which left this 3px taller than its neighbours — and so a 3px
+     taller pill on hover. */
+  line-height: inherit;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0.55rem 0.9rem;
+  border-radius: var(--radius-pill);
+  transition: color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.logout button.link:hover {
+  color: var(--fg);
+  background: rgba(255,255,255,0.04);
+}
 
 /* ---------- Inputs ---------- */
 
