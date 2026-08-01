@@ -230,6 +230,14 @@ class AddArtistTest(_MainFixture):
                 seen.append(name)
                 return None
 
+            def search_artist_candidates(self, name):
+                # The MB half of the resolve chain goes through the guard
+                # now, which searches instead of resolving. Same question
+                # being asked, so the same recording — no candidates keeps
+                # the outcome ("nothing attached") identical.
+                seen.append(name)
+                return []
+
         main.sources = _FakeSources(
             musicbrainz=_RecordingClient(), deezer=_RecordingClient(),
         )
@@ -242,6 +250,57 @@ class AddArtistTest(_MainFixture):
         self.assertEqual(
             self.db.get_artist(res["artist_id"])["name"], "Dubstar (2)"
         )
+
+
+class AddArtistOriginsTest(_MainFixture):
+    """POST /artists' `origins`. Without it every id posted to this endpoint
+    is recorded 'supplied', which is right for the UI Add page but wrong for
+    the `seekr` scan's Discogs NAME-search fallback — the one client that
+    posts a guess. A guess stored as a fact is the defect the origin columns
+    exist to prevent."""
+
+    def _sync_report(self):
+        return SimpleNamespace(albums_synced=1, tracks_fetched=0,
+                               artist_name="New", errors=[])
+
+    def _add(self, **kw):
+        body = main.ArtistAddRequest(
+            source="discogs", source_artist_id="100", name="New",
+            discogs_id=100, **kw)
+        with patch.object(sync, "sync_artist", return_value=self._sync_report()):
+            return main.add_artist(body)
+
+    def _origin(self, artist_id, column):
+        with self.db._ro() as conn:
+            return conn.execute(
+                f"SELECT {column}_origin AS o FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()["o"]
+
+    def test_omitted_origins_means_supplied(self):
+        res = self._add()
+        self.assertEqual(self._origin(res["artist_id"], "discogs_id"),
+                         "supplied")
+
+    def test_a_name_resolved_id_is_recorded_as_a_guess(self):
+        res = self._add(origins={"discogs_id": "name"})
+        self.assertEqual(self._origin(res["artist_id"], "discogs_id"), "name")
+
+    def test_an_unknown_origin_is_rejected_at_the_boundary(self):
+        # A Literal, so pydantic answers this with a 422 rather than letting
+        # an unvalidated word reach a column name interpolated into SQL.
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="discogs", source_artist_id="100", name="New",
+                discogs_id=100, origins={"discogs_id": "vibes"})
+
+    def test_an_unknown_column_is_rejected_at_the_boundary(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="discogs", source_artist_id="100", name="New",
+                discogs_id=100, origins={"profile": "name"})
 
 
 class AddArtistWantScopeTest(_MainFixture):

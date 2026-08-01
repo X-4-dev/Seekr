@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 
 import artistmerge
+import artistresolve
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -401,6 +402,7 @@ class Database:
         mb_id: Optional[str] = None,
         deezer_id: Optional[int] = None,
         monitor_mode: str = "all",
+        origins: Optional[dict] = None,
     ) -> tuple[int, bool]:
         """Insert an artist anchored on one of the three sources.
 
@@ -414,6 +416,11 @@ class Database:
 
         `source_artist_id` is TEXT so it can hold both UUIDs (MB) and
         integer IDs (Discogs, Deezer) in the same column.
+
+        `origins` maps a cross-ref column to where its value came from (see
+        artistresolve.ORIGINS). An origin for a column being inserted as NULL
+        is dropped rather than written, so a caller can pass one dict without
+        first working out which ids it actually has.
         """
         if monitor_mode not in VALID_MONITOR_MODES:
             raise ValueError(f"invalid monitor_mode: {monitor_mode}")
@@ -421,6 +428,10 @@ class Database:
             raise ValueError(f"invalid source: {source}")
         if not source_artist_id:
             raise ValueError("source_artist_id is required")
+        origin_cols = self._origin_columns(
+            origins, {"mb_id": mb_id, "discogs_id": discogs_id,
+                      "deezer_id": deezer_id},
+        )
 
         with self._tx() as conn:
             # Idempotency: if a row with this (source, source_artist_id)
@@ -438,18 +449,24 @@ class Database:
                 return existing["id"], False
 
             try:
+                # Origin columns are appended rather than named inline so the
+                # fixed column list stays readable; _origin_columns has already
+                # proved every key is one of _ARTIST_CROSS_REFS, which is what
+                # makes interpolating them here safe.
+                extra = "".join(f", {c}" for c in origin_cols)
+                extra_ph = ", ?" * len(origin_cols)
                 cur = conn.execute(
-                    """
+                    f"""
                     INSERT INTO artists
                         (source, source_artist_id, name, normalized_name,
                          profile, thumb, discogs_id, mb_id, deezer_id,
-                         monitor_mode, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         monitor_mode, added_at{extra})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_ph})
                     """,
                     (source, source_artist_id, name,
                      _normalize_search(name) or "", profile, thumb,
                      discogs_id, mb_id, deezer_id,
-                     monitor_mode, _now()),
+                     monitor_mode, _now(), *origin_cols.values()),
                 )
                 return cur.lastrowid, True
             except sqlite3.IntegrityError:
@@ -935,6 +952,12 @@ class Database:
         its columns explicitly and **must never select `profile`**, which holds
         ~31 MiB of bio text across the table and would turn a page view into a
         full table read (the same trap _m022_artists_dead_probe_index records).
+        The `*_origin` columns ride along so the page can mark an id that was
+        resolved from a name search rather than supplied — the evidence that
+        says *how* a row came to hold an id, which is finer than what
+        classify() can infer. They are three narrow TEXT columns on rows
+        already being read; the plan is asserted in tests/test_cross_ref_origin
+        because adding columns can silently change what SQLite picks.
         The album queries are scoped to the collided rows, so they seek through
         idx_albums_artist_owned_monitored instead of scanning the catalogue the
         way empty_artists() does.
@@ -956,7 +979,8 @@ class Database:
                 f"""
                 SELECT id, name, normalized_name, source, source_artist_id,
                        mb_id, deezer_id, discogs_id, monitor_mode,
-                       added_at, synced_at
+                       added_at, synced_at,
+                       mb_id_origin, deezer_id_origin, discogs_id_origin
                   FROM artists WHERE normalized_name IN ({ph})
                 """,
                 names,
@@ -1002,6 +1026,24 @@ class Database:
             r["album_count"] = stat["album_count"] if stat else 0
             r["owned_count"] = stat["owned_count"] if stat else 0
         return artistmerge.build_candidates(rows, shared)
+
+    def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
+        """Rows already holding this folded name, for an importer's ambiguity
+        report — "you already have two of these" is what turns a refusal into
+        something an operator can act on.
+
+        Names its columns and **must never select `profile`** (~31 MiB of bio
+        text across the table); an index-only seek on
+        idx_artists_normalized_name otherwise.
+        """
+        if not (normalized_name or "").strip():
+            return []
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, name, source, source_artist_id, mb_id"
+                "  FROM artists WHERE normalized_name = ? ORDER BY id",
+                (normalized_name,),
+            )]
 
     def count_dead_at_source(self) -> int:
         """How many monitored artists completed a sync and still have no
@@ -1173,7 +1215,10 @@ class Database:
                 (_now(), artist_id),
             )
 
-    def set_artist_discogs_id(self, artist_id: int, discogs_id: int) -> bool:
+    def set_artist_discogs_id(
+        self, artist_id: int, discogs_id: int,
+        origin: str = artistresolve.ORIGIN_NAME,
+    ) -> bool:
         """Attach a Discogs id to an artist that doesn't have one yet.
 
         Used by the Discogs back-fill (see sync.backfill_discogs_ids) to give
@@ -1184,12 +1229,22 @@ class Database:
         discogs_id carries a UNIQUE constraint, so a value already claimed by
         another artist would raise IntegrityError — callers pre-check via
         find_artist_by_any_cross_ref and skip such collisions.
+
+        `origin` defaults to 'name' because that is the only way this method
+        is reached: the back-fill's whole job is resolving a Discogs id from
+        an artist's name. A default of 'supplied' would be the one mistake
+        that matters here — silently promoting a guess to a fact — so the
+        honest default is the pessimistic one, and a caller with better
+        knowledge says so explicitly. Written in the same statement as the
+        id, and only when the id lands.
         """
+        if origin not in artistresolve.ORIGINS:
+            raise ValueError(f"unknown origin: {origin!r}")
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE artists SET discogs_id = ? "
+                "UPDATE artists SET discogs_id = ?, discogs_id_origin = ? "
                 "WHERE id = ? AND discogs_id IS NULL",
-                (discogs_id, artist_id),
+                (discogs_id, origin, artist_id),
             )
             return cur.rowcount > 0
 
@@ -1844,6 +1899,36 @@ class Database:
     # deliberately not backfillable — changing them would change its identity.
     _ARTIST_CROSS_REFS = ("mb_id", "discogs_id", "deezer_id")
 
+    @classmethod
+    def _origin_columns(
+        cls, origins: Optional[dict], values: dict,
+    ) -> "dict[str, str]":
+        """Validate an `origins` mapping into `{origin_column: origin}`.
+
+        Both the column names and the origin values are checked against fixed
+        tuples rather than trusted, because the column names are interpolated
+        into SQL — the same rule merge_artists applies to `keep_ids`.
+
+        An origin whose column is being written as NULL is dropped: recording
+        "this id was supplied" beside no id would be a lie, and dropping it
+        lets a caller pass one dict without first working out which ids it
+        actually has.
+        """
+        if not origins:
+            return {}
+        bad_cols = set(origins) - set(cls._ARTIST_CROSS_REFS)
+        if bad_cols:
+            raise ValueError(f"unknown cross-ref column(s): {sorted(bad_cols)}")
+        bad_values = {v for v in origins.values()
+                      if v not in artistresolve.ORIGINS}
+        if bad_values:
+            raise ValueError(f"unknown origin(s): {sorted(bad_values)}")
+        return {
+            f"{col}_origin": origin
+            for col, origin in origins.items()
+            if values.get(col) is not None
+        }
+
     def set_artist_cross_refs(
         self,
         artist_id: int,
@@ -1851,6 +1936,7 @@ class Database:
         mb_id: Optional[str] = None,
         discogs_id: Optional[int] = None,
         deezer_id: Optional[int] = None,
+        origins: Optional[dict] = None,
     ) -> dict[str, bool]:
         """Backfill the cross-references an artist row is missing. Returns
         {column: written} for each cross-ref supplied.
@@ -1915,6 +2001,12 @@ class Database:
                 staged[col] = val
                 written[col] = True
             if staged:
+                # Origins are staged for exactly the columns that were
+                # written, never for the ones skipped above: a column the
+                # backfill refused still holds the value (and the origin) it
+                # already had, and overwriting the origin alone would
+                # mislabel it.
+                staged.update(self._origin_columns(origins, staged))
                 assigns = ", ".join(f"{c} = ?" for c in staged)
                 conn.execute(
                     f"UPDATE artists SET {assigns} WHERE id = ?",
@@ -3630,6 +3722,23 @@ class Database:
             assignments = {
                 col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
             }
+            # An origin describes the id sitting beside it, so it has to travel
+            # with that id. A merge is the one place a cross-ref column changes
+            # to a value from ANOTHER row: keep_ids lets the operator take a
+            # victim's mb_id precisely because the survivor's was a guess. Leave
+            # the origin behind and the column starts lying in both directions —
+            # a kept guess labelled 'supplied', or a fact labelled 'name' — on
+            # the same page that renders it. A column whose value did not change
+            # keeps the origin it already had, which falls out of the lookup:
+            # the row that holds the value is then the survivor itself. Each
+            # cross-ref column is UNIQUE, so at most one row can match.
+            for col in artistmerge.XREF_COLUMNS:
+                value = assignments[col]
+                assignments[f"{col}_origin"] = None if value is None else next(
+                    (row.get(f"{col}_origin") for row in
+                     (survivor_row, *victim_rows) if row.get(col) == value),
+                    None,
+                )
             if plan["source_artist_id"] is not None:
                 assignments["source_artist_id"] = plan["source_artist_id"]
             # bio_source names which source produced `profile`'s text, so the

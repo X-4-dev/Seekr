@@ -14,6 +14,7 @@ list wins.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import art_cache
+import artistresolve
 import settings
 from db import Database
 from matching import normalize_title, strip_disambiguation
@@ -1252,6 +1254,258 @@ def _resolve_distinct(
     return resolved
 
 
+# How many ambiguous MB candidates are probed before giving up. Each probe is
+# one request at MB's 1 req/sec floor, so this is a latency cap on the rare
+# ambiguous add — five same-named entities is already far beyond what a real
+# name search returns as plausible.
+_MB_CANDIDATE_PROBE_CAP = 5
+
+# How many of the anchor's own releases are fetched to compare against. One
+# page is the point: this only has to find whether ANY titles coincide, and
+# list_albums paginates to completion.
+_ANCHOR_TITLE_PROBE = 100
+
+
+def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
+    """Normalized titles from the artist's own catalogue at its anchor source.
+
+    Evidence for deciding which of several same-named MB entities this artist
+    is. Bounded to one page via islice — the iterator is lazy, so stopping
+    early genuinely does not request the next page.
+
+    Best-effort by design: any failure returns an empty set, which
+    `artistresolve.choose_by_overlap` reads as "no evidence" and refuses on.
+    A probe that cannot answer must not break the add it is advising.
+    """
+    client = getattr(sources, source, None)
+    if client is None:
+        return set()
+    try:
+        titles = set()
+        for item in itertools.islice(
+            client.list_albums(int(source_artist_id)), _ANCHOR_TITLE_PROBE,
+        ):
+            # Discogs yields (album, master_id); Deezer yields the album.
+            album = item[0] if isinstance(item, tuple) else item
+            norm = normalize_title(getattr(album, "title", "") or "")
+            if norm:
+                titles.add(norm)
+        return titles
+    except Exception:
+        log.exception(
+            "anchor catalogue probe failed for %s artist %s",
+            source, source_artist_id,
+        )
+        return set()
+
+
+def _resolve_mb_guarded(
+    sources, source: str, source_artist_id: str, resolve_name: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve an MB id for an artist anchored elsewhere. Returns (id, origin).
+
+    `MusicBrainzClient.resolve_artist` answers a name search with the
+    highest-scoring exact-name entity. MusicBrainz deliberately holds distinct
+    entities of the same name, so whenever more than one exact match exists
+    that answer is a coin flip — and picking wrong both splits one artist
+    across two rows and steals the id from the artist it belongs to. That is
+    how the library came to hold 73 same-named groups with overlapping
+    catalogues.
+
+    So an ambiguous name is settled by catalogue instead: probe each
+    candidate's release groups and keep the one whose titles overlap this
+    artist's own. Same evidence `artistmerge` uses to judge two rows are one
+    artist, one step earlier. With no clear winner nothing is attached — a row
+    with no MBID is recoverable, a row with the wrong one is the defect.
+
+    Cost: unambiguous names pay exactly what they always did, one search.
+    Only ambiguity probes, and only up to _MB_CANDIDATE_PROBE_CAP candidates.
+    """
+    try:
+        candidates = sources.musicbrainz.search_artist_candidates(resolve_name)
+    except Exception:
+        log.exception("MB search failed for %s", resolve_name)
+        return None, None
+    if not candidates:
+        return None, None
+
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
+    if not exact:
+        # No name match at all: the top hit is a guess either way, which is
+        # resolve_artist's long-standing behaviour. Kept, and kept logged.
+        best = candidates[0]
+        log.warning(
+            "MB resolve: no normalized name match for %r; best-effort pick "
+            "%r (id=%s, score=%s)",
+            resolve_name, best["name"], best["mb_id"], best["score"],
+        )
+        return best["mb_id"], artistresolve.ORIGIN_NAME
+    if len(exact) == 1:
+        return exact[0]["mb_id"], artistresolve.ORIGIN_NAME
+
+    probed = exact[:_MB_CANDIDATE_PROBE_CAP]
+    anchor = _anchor_titles(sources, source, source_artist_id)
+    candidate_titles = {}
+    for candidate in probed:
+        try:
+            candidate_titles[candidate["mb_id"]] = (
+                sources.musicbrainz.release_group_titles(candidate["mb_id"])
+            )
+        except Exception:
+            log.exception(
+                "MB release-group probe failed for %s", candidate["mb_id"])
+            candidate_titles[candidate["mb_id"]] = set()
+
+    winner, evidence = artistresolve.choose_by_overlap(anchor, candidate_titles)
+    if winner is None:
+        # The refusal writes nothing, so this line is its only trace. Name
+        # every candidate with its disambiguation comment — that is what an
+        # operator needs to resolve it by hand.
+        log.warning(
+            "MB resolve refused for %r (%s): %d same-named entities, none "
+            "settled by catalogue overlap (%s anchor titles). Candidates: %s",
+            resolve_name, evidence["reason"], len(exact), len(anchor),
+            "; ".join(
+                f"{c['mb_id']} {c['name']!r}"
+                f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+                f" overlap={evidence['overlaps'].get(c['mb_id'], 0)}"
+                for c in probed
+            ),
+        )
+        return None, None
+    log.info(
+        "MB resolve for %r settled by catalogue overlap: %s (%d shared "
+        "titles, %d candidates)",
+        resolve_name, winner, evidence["overlaps"][winner], len(exact),
+    )
+    return winner, artistresolve.ORIGIN_OVERLAP
+
+
+def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
+    """Resolve a name to an MB id to ANCHOR a new row on.
+
+    Returns `(id, refusal, namesakes)`.
+
+    Different problem from `_resolve_mb_guarded`, and a worse failure. There
+    the artist already exists and a wrong MBID is a bad cross-reference; here
+    the winner becomes the row itself, and the importers that reach this
+    (Last.fm tags and similar artists, the three ListenBrainz flows, Spotify
+    playlists) supply only a name — `sources/lastfm.py` returns
+    `{"name", "mbid"}` and leaves `mbid` empty for many artists. There is no
+    catalogue to disambiguate against, because the artist does not exist yet.
+
+    So ambiguity is not resolved, it is reported. Two ways this went wrong:
+
+    - **Pollution.** The name the operator asked for gets bound to the wrong
+      entity, and a row appears carrying a namesake's discography.
+    - **Fusion, which is worse.** Two genuinely different artists imported by
+      name both resolve to the same most-popular MBID. The first creates the
+      row; the second's cross-ref pre-check finds it and returns "exists", so
+      **the second artist is never added at all** — data loss reported as a
+      success.
+
+    `refusal` is None when the name resolved, else a dict naming every
+    candidate with its MB disambiguation comment, which is what an operator
+    needs to add the right one by MBID.
+
+    `namesakes` is the mirror of that, for the case where the name DID
+    resolve: the other same-named entities that are real artists in their own
+    right. Without it the quiet half of this function is a silent one — a
+    catalogue-settled name imports the winner and says nothing about the
+    rival, so an operator who holds both never learns the second exists.
+    Fragments (a parody upload, a one-single act) are left out; the rule's
+    own `CATALOGUE_FLOOR` decides which is which, so this reports only what
+    is worth an operator's attention.
+    """
+    try:
+        candidates = sources.musicbrainz.search_artist_candidates(resolve_name)
+    except Exception:
+        log.exception("MB search failed for %s", resolve_name)
+        return None, None, None
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
+    if len(exact) < 2:
+        # Unchanged: one exact match wins, and with none the best-scoring hit
+        # is resolve_artist's long-standing best-effort guess. No namesakes
+        # either way — MusicBrainz holds nobody else by this name.
+        if exact:
+            return exact[0]["mb_id"], None, None
+        return (candidates[0]["mb_id"] if candidates else None), None, None
+
+    # Several entities share the name. Ask each what it has actually
+    # released: a parody upload or a one-single local act sharing a famous
+    # name is not a rival, and refusing "The Beatles" because a 1960s
+    # doo-wop group exists would make the guard useless on a mainstream
+    # import (measured: 27% of popular names refused without this).
+    #
+    # This is NOT the overlap test — there is nothing local to overlap with
+    # at anchor time. It asks a weaker but available question: which of these
+    # is an artist at all. When two of them are, it still refuses, because
+    # that is the case where the name genuinely belongs to both.
+    probed = exact[:_MB_CANDIDATE_PROBE_CAP]
+    counts = {
+        c["mb_id"]: sources.musicbrainz.release_group_count(c["mb_id"])
+        for c in probed
+    }
+    winner, size_evidence = artistresolve.choose_by_catalogue_size(counts)
+    if winner is not None:
+        log.info(
+            "MB anchor for %r settled by catalogue size: %s (%d release "
+            "groups; rivals %s)",
+            resolve_name, winner, counts[winner],
+            ", ".join(f"{c['name']!r}={counts[c['mb_id']]}"
+                      for c in probed if c["mb_id"] != winner) or "none",
+        )
+        notable = set(size_evidence["notable_rivals"])
+        if not notable:
+            return winner, None, None
+        return winner, None, {
+            "name": resolve_name,
+            "chosen": next(
+                {**c, "release_groups": counts.get(c["mb_id"])}
+                for c in probed if c["mb_id"] == winner),
+            "others": [{**c, "release_groups": counts.get(c["mb_id"])}
+                       for c in probed if c["mb_id"] in notable],
+        }
+
+    # Reporting only — deliberately NOT part of the decision. Binding to an
+    # existing same-named row would silently attach one artist's import
+    # intent to another, which is the fusion this guard exists to stop. One
+    # indexed lookup on idx_artists_normalized_name, no API call.
+    try:
+        existing = db.artists_by_normalized_name(normalize_title(resolve_name))
+    except Exception:
+        log.exception("same-name lookup failed for %s", resolve_name)
+        existing = []
+    report = {
+        "name": resolve_name,
+        # Carries each candidate's release-group count, so the operator is
+        # choosing between "83 releases" and "47 releases" rather than
+        # between two identical names.
+        "candidates": [{**c, "release_groups": counts.get(c["mb_id"])}
+                       for c in exact],
+        "existing": existing,
+    }
+    log.warning(
+        "MB anchor refused for %r: %d same-named entities, %s. Candidates: "
+        "%s. Already in the library: %s",
+        resolve_name, len(exact),
+        "both hold real catalogues"
+        if size_evidence["reason"] == artistresolve.REASON_RIVAL_CATALOGUES
+        else "none of them has released anything",
+        "; ".join(
+            f"{c['mb_id']} {c['name']!r}"
+            f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+            f" ({counts.get(c['mb_id'], 0)} release groups)"
+            for c in exact
+        ),
+        ", ".join(f"artist {r['id']} ({r['source']})" for r in existing)
+        or "nothing",
+    )
+    return None, report, None
+
+
 def _backfill_cross_refs(
     db: Database,
     artist_id: int,
@@ -1261,6 +1515,7 @@ def _backfill_cross_refs(
     discogs_id: Optional[int] = None,
     mb_id: Optional[str] = None,
     deezer_id: Optional[int] = None,
+    origins: Optional[dict] = None,
 ) -> dict[str, bool]:
     """Leave the cross-refs of a deduped add on the row it deduped into.
 
@@ -1270,9 +1525,16 @@ def _backfill_cross_refs(
     mb_id on its own, and what that costs. The write is guarded there (never
     overwrite, never steal another row's value); this only logs the outcome,
     which is the sole record that an inferred id became a stored one.
+
+    `origins` travels with the ids because this is a *writing* path: an id
+    that lands here without its origin is exactly the untrustworthy column
+    m023 exists to avoid. set_artist_cross_refs stages an origin only for a
+    column it actually wrote, so a refused id cannot relabel one already
+    stored.
     """
     written = db.set_artist_cross_refs(
-        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id)
+        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id,
+        origins=origins)
     filled = sorted(c for c, ok in written.items() if ok)
     if filled:
         log.info("backfilled %s onto existing artist %s (id=%d) via %s",
@@ -1301,6 +1563,7 @@ def add_and_sync_artist(
     deezer_id: Optional[int] = None,
     monitor_mode: str = "all",
     resolve_cross_refs: bool = True,
+    origins: Optional[dict] = None,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1322,7 +1585,26 @@ def add_and_sync_artist(
     May raise ValueError (via find_artist_by_any_cross_ref) when the supplied
     cross-refs point at conflicting existing rows — callers decide how to
     surface that.
+
+    `origins` overrides where a *supplied* cross-ref id came from (see
+    artistresolve.ORIGINS). Anything passed as an argument defaults to
+    `'supplied'`, because that is what the word means: POST /artists and the
+    Add page were genuinely handed these ids. `_import_artist_list._do`
+    name-resolves its own ids moments before calling and overrides to
+    `'name'`. The origin must come from the caller and never be inferred here
+    from `source == "musicbrainz"` — that inference is the defect (a guess
+    arriving indistinguishable from a fact), not a shortcut around it.
     """
+    # Every id present as an argument is 'supplied' unless the caller says
+    # otherwise; ids resolved further down add their own origin as they are
+    # found. Caller keys are kept verbatim rather than filtered, so db's
+    # validation still sees (and rejects) a bogus column name.
+    cross_ref_origins: dict[str, str] = dict(origins or {})
+    for _col, _val in (("mb_id", mb_id), ("discogs_id", discogs_id),
+                       ("deezer_id", deezer_id)):
+        if _val is not None:
+            cross_ref_origins.setdefault(_col, artistresolve.ORIGIN_SUPPLIED)
+
     existing = db.find_artist_by_any_cross_ref(
         discogs_id=discogs_id,
         mb_id=mb_id,
@@ -1345,7 +1627,8 @@ def add_and_sync_artist(
             # INSERT collided with.
             "cross_refs_written": _backfill_cross_refs(
                 db, existing["id"], name, "supplied cross-ref",
-                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
 
     # If the caller didn't supply cross-refs for the other sources, fall back
@@ -1356,7 +1639,8 @@ def add_and_sync_artist(
     if resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         # The supplied MB id (when the caller anchors on MusicBrainz) is the
-        # authoritative identity. A *name* search for the other sources returns
+        # authoritative identity; below, an overlap-verified one joins it. A
+        # *name* search for the other sources returns
         # the most popular namesake, which for a same-named-but-distinct artist
         # is the wrong entity — and attaching its id fuses the two into one row
         # (Portuguese "Mísia" collapsing into Japanese "MISIA"). _resolve_distinct
@@ -1365,18 +1649,41 @@ def add_and_sync_artist(
         # discography. See add_artist's cross-ref UNIQUE dedup.
         authoritative_mb_id = mb_id
         if source != "musicbrainz" and mb_id is None:
-            try:
-                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("MB resolve_artist failed for %s", resolve_name)
+            # Guarded: a bare name search here is what attached a namesake's
+            # MBID to a row anchored elsewhere, splitting one artist in two
+            # and stealing the id from the artist that owned it.
+            mb_id, origin = _resolve_mb_guarded(
+                sources, source, source_artist_id, resolve_name)
+            if origin:
+                cross_ref_origins["mb_id"] = origin
+            if origin in artistresolve.VERIFIED_ORIGINS:
+                # This branch is the one place authoritative_mb_id was
+                # unconditionally None — the anchor is not MusicBrainz and the
+                # caller supplied no MBID — so both _resolve_distinct calls
+                # below could refuse nothing, on precisely the path that mints
+                # duplicates. An MBID settled by catalogue overlap is evidence,
+                # not a guess, so handing it over only ever turns "never
+                # refuses" into "refuses when it can prove a conflict".
+                #
+                # Deliberately narrower than a supplied id's authority: a
+                # merely name-resolved MBID is NOT promoted here. It keeps the
+                # authority it already has when a caller passes it in (the
+                # 2026-08-01 ruling — demoting there would switch the guard
+                # off and invite fusion), but granting brand-new authority to
+                # a coin flip is a different act, and one nothing here needs.
+                authoritative_mb_id = mb_id
         if source != "deezer" and deezer_id is None:
             deezer_id = _resolve_distinct(
                 sources.deezer, db, resolve_name, "deezer_id",
                 authoritative_mb_id)
+            if deezer_id is not None:
+                cross_ref_origins["deezer_id"] = artistresolve.ORIGIN_NAME
         if source != "discogs" and discogs_id is None:
             discogs_id = _resolve_distinct(
                 sources.discogs, db, resolve_name, "discogs_id",
                 authoritative_mb_id)
+            if discogs_id is not None:
+                cross_ref_origins["discogs_id"] = artistresolve.ORIGIN_NAME
 
     artist_id, created = db.add_artist(
         source=source,
@@ -1388,6 +1695,7 @@ def add_and_sync_artist(
         mb_id=mb_id,
         deezer_id=deezer_id,
         monitor_mode=monitor_mode,
+        origins=cross_ref_origins,
     )
 
     # An artist re-added by its exact (source, source_artist_id) with no
@@ -1417,7 +1725,8 @@ def add_and_sync_artist(
             # the reason to give it one.
             "cross_refs_written": _backfill_cross_refs(
                 db, artist_id, name, "dedup on add",
-                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
 
     try:
@@ -2684,6 +2993,11 @@ def _import_artist_list(
         "added": 0,
         "already_existing": 0,
         "no_mbid": 0,
+        # Names MusicBrainz holds more than one distinct artist for, with no
+        # catalogue yet to tell them apart. Not a failure and not "not found":
+        # a decision only the operator can make, so it is tallied separately
+        # rather than folded into no_mbid.
+        "ambiguous": 0,
         "failed": 0,
         "errors": [],
         "resync_existing": resync_existing,
@@ -2693,6 +3007,19 @@ def _import_artist_list(
         "added_names": [],
         "already_existing_names": [],
         "no_mbid_names": [],
+        "ambiguous_names": [],
+        # Full evidence per ambiguous name (candidates with their MB
+        # disambiguation comments, plus any same-named rows already held), so
+        # the UI can show what the operator has to choose between.
+        "ambiguous_details": [],
+        # Names that DID import, but where MusicBrainz holds another real
+        # artist of the same name that was passed over. Not a problem and not
+        # a bucket of skipped work — the import succeeded — but the operator
+        # is entitled to know a second one exists, which is the only way they
+        # can decide to hold both. Fragments are excluded upstream, so this
+        # lists artists, not parody uploads.
+        "namesakes": 0,
+        "namesake_details": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -2764,7 +3091,16 @@ def _import_artist_list(
         )
 
     def _do(artist: dict) -> dict:
+        # Other real artists MusicBrainz holds under this same name, when the
+        # catalogue rule settled it rather than refusing. Stays None on every
+        # other path, including a feed-supplied MBID: nothing searched the
+        # name, so nothing knows whether anyone shares it.
+        namesakes = None
         if artist.get("mbid"):
+            # No origins override: the feed handed us this MBID, so it is
+            # 'supplied' in the only sense the column claims — we did not
+            # guess it. Whether Last.fm guessed it is Last.fm's business and
+            # not something this row can honestly assert either way.
             result = add_and_sync_artist(
                 sources, db,
                 source="musicbrainz",
@@ -2781,11 +3117,23 @@ def _import_artist_list(
             # falls back to a best-effort pick, keeping mismatches auditable.
             resolve_name = strip_disambiguation(artist["name"])
             mb_id = deezer_id = discogs_id = None
-            try:
-                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("MB resolve_artist failed for %s", resolve_name)
+            mb_id, ambiguous, namesakes = _resolve_mb_anchor(
+                sources, db, resolve_name)
+            if ambiguous is not None:
+                # Short-circuit: do NOT fall through to Deezer or Discogs.
+                # The *name* is what is ambiguous, so the next source is no
+                # more trustworthy — and anchoring there would produce a row
+                # of unknown identity whose MBID _resolve_mb_guarded then
+                # correctly refuses to fill, leaving it permanently
+                # identity-less. A line in a report the operator can act on
+                # is better than a row nobody can.
+                return {"status": "ambiguous", "ambiguous": ambiguous}
             if mb_id:
+                # Name-resolved a line ago, so it arrives at
+                # add_and_sync_artist looking exactly like an operator-supplied
+                # MBID. Saying so is the whole of Defect C: the row records
+                # that its identity is an inference, and the merge page can
+                # show an operator which ids to distrust.
                 result = add_and_sync_artist(
                     sources, db,
                     source="musicbrainz",
@@ -2793,6 +3141,7 @@ def _import_artist_list(
                     name=artist["name"],
                     mb_id=mb_id,
                     monitor_mode=monitor_mode,
+                    origins={"mb_id": artistresolve.ORIGIN_NAME},
                 )
             else:
                 try:
@@ -2807,6 +3156,7 @@ def _import_artist_list(
                         name=artist["name"],
                         deezer_id=deezer_id,
                         monitor_mode=monitor_mode,
+                        origins={"deezer_id": artistresolve.ORIGIN_NAME},
                     )
                 else:
                     try:
@@ -2821,6 +3171,7 @@ def _import_artist_list(
                             name=artist["name"],
                             discogs_id=discogs_id,
                             monitor_mode=monitor_mode,
+                            origins={"discogs_id": artistresolve.ORIGIN_NAME},
                         )
                     else:
                         return {"status": "unresolved"}
@@ -2875,6 +3226,8 @@ def _import_artist_list(
                 log.exception(
                     "genre-gap scan failed for %s", artist["name"]
                 )
+        if namesakes is not None:
+            result = {**result, "namesakes": namesakes}
         return result
 
     genre_gaps: dict[int, str] = {}
@@ -2891,7 +3244,11 @@ def _import_artist_list(
                 summary["errors"].append(f"{artist['name']}: {exc}")
                 log.exception("Last.fm import failed for %s", artist["name"])
                 continue
-            if result["status"] == "unresolved":
+            if result["status"] == "ambiguous":
+                summary["ambiguous"] += 1
+                summary["ambiguous_names"].append(artist["name"])
+                summary["ambiguous_details"].append(result["ambiguous"])
+            elif result["status"] == "unresolved":
                 summary["no_mbid"] += 1
                 summary["no_mbid_names"].append(artist["name"])
             elif result["status"] == "ok":
@@ -2900,6 +3257,14 @@ def _import_artist_list(
             else:  # "exists"
                 summary["already_existing"] += 1
                 summary["already_existing_names"].append(artist["name"])
+            # Orthogonal to the buckets above: this artist imported fine, and
+            # separately MusicBrainz holds another real artist of the same
+            # name. Tallied after the if/elif rather than inside "ok" because
+            # it is not an outcome, it is a note about one.
+            namesakes = result.get("namesakes")
+            if namesakes:
+                summary["namesakes"] += 1
+                summary["namesake_details"].append(namesakes)
             # Only artists that reached the want step carry a "popular"
             # stats dict (unresolved ones never do). This loop is
             # single-threaded, so the sums need no lock.

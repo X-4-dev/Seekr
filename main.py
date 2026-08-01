@@ -290,6 +290,11 @@ WantScope = Literal["all", "popular", "none"]
 ListenBrainzRange = Literal[*SITEWIDE_RANGES]
 ListenBrainzFreshSort = Literal[*FRESH_SORTS]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
+CrossRefColumn = Literal["mb_id", "discogs_id", "deezer_id"]
+# Mirrors artistresolve.ORIGINS. Spelled as a Literal rather than validated in
+# the handler so a bad value is a 422 at the boundary, and so /docs lists the
+# three words a client may send.
+CrossRefOrigin = Literal["supplied", "name", "overlap"]
 
 
 class ArtistAddRequest(BaseModel):
@@ -311,6 +316,14 @@ class ArtistAddRequest(BaseModel):
     fallback; `popular_top_n=None` uses SEEKR_POPULAR_TRACKS_DEFAULT).
     Defaults to 'none' — this endpoint never wanted anything before, and
     the `seekr` CLI scan posts here.
+
+    `origins` says where each supplied cross-ref id came from, per column
+    (see artistresolve.ORIGINS). Omitting it means 'supplied' — the caller
+    was genuinely given these ids. A client that resolved one from a NAME
+    must say `'name'`, because a name search returns the most popular
+    namesake and that is a guess: the `seekr` scan's Discogs name-search
+    fallback is exactly such a caller. Recording it is what keeps
+    /ui/duplicate-artists able to tell an operator which id not to trust.
     """
     source: ArtistSource
     source_artist_id: str
@@ -323,6 +336,7 @@ class ArtistAddRequest(BaseModel):
     monitor_mode: MonitorMode = "all"
     want: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    origins: Optional[dict[CrossRefColumn, CrossRefOrigin]] = None
 
 
 class MonitorModeRequest(BaseModel):
@@ -1045,6 +1059,7 @@ def add_artist(body: ArtistAddRequest):
             mb_id=body.mb_id,
             deezer_id=body.deezer_id,
             monitor_mode=body.monitor_mode,
+            origins=dict(body.origins) if body.origins else None,
         )
     except HTTPException:
         raise

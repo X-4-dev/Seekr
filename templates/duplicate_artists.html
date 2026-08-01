@@ -7,7 +7,10 @@
   artists of the same name, so most of these are not duplicates — but when the
   two rows share releases, they are usually one artist split in two by a
   cross-reference id that was resolved by name onto a namesake. Merging
-  consolidates the catalogue and lets you keep the correct ids.
+  consolidates the catalogue and lets you keep the correct ids. An id marked
+  <abbr class="badge guess" title="Resolved from a name search and never confirmed.">guessed</abbr>
+  was picked by a name search and never confirmed — it is the likeliest one to
+  be wrong. Rows added before this was recorded show nothing either way.
 </p>
 
 {% if notice %}
@@ -18,6 +21,24 @@
 </p>
 {% endif %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+{# A cross-reference id, marked when the row only ever *guessed* it.
+
+   'name' means a bare name search picked it, and MusicBrainz deliberately
+   holds distinct artists of one name — so that id is exactly as likely to
+   belong to the namesake as to this row. That is better evidence than the
+   bucket heuristic below, which can only see that one row carries the side
+   ids, not how it came by them. Display only: it changes nothing about what a
+   merge does, it tells the operator which id not to keep.
+
+   NULL origin is every row added before m023, and prints unmarked — absence of
+   provenance is not evidence of a guess. #}
+{% macro cross_ref(value, origin) -%}
+{%- if not value -%}—
+{%- else -%}{{ value }}
+{%- if origin == "name" %} <abbr class="badge guess" title="Resolved from a name search and never confirmed. MusicBrainz holds distinct artists of this name, so this id may belong to the other one.">guessed</abbr>{% endif %}
+{%- endif -%}
+{%- endmacro %}
 
 {% macro group_card(c) %}
 {% set slug = c.normalized_name|replace(' ', '-') %}
@@ -68,9 +89,9 @@
           <td class="muted">{{ r.source }}</td>
           <td class="num">{{ r.album_count }}</td>
           <td class="num">{{ r.owned_count }}</td>
-          <td>{{ r.mb_id or "—" }}</td>
-          <td>{{ r.deezer_id or "—" }}</td>
-          <td>{{ r.discogs_id or "—" }}</td>
+          <td>{{ cross_ref(r.mb_id, r.mb_id_origin) }}</td>
+          <td>{{ cross_ref(r.deezer_id, r.deezer_id_origin) }}</td>
+          <td>{{ cross_ref(r.discogs_id, r.discogs_id_origin) }}</td>
           <td class="muted date" title="{{ r.added_at or '' }}">{{ (r.added_at or "")[:10] or "—" }}</td>
         </tr>
       {% endfor %}

@@ -1,0 +1,302 @@
+"""The importer result panels, rendered.
+
+Every one of the six name-based importers shares _import_result_row.html, and
+a summary bucket that is tallied but never displayed is invisible to the
+operator — which for the ambiguity bucket means the artists it holds are
+silently absent from the library with nothing on screen to say so.
+
+Asserted against the RENDERED html rather than the summary dict on purpose:
+Jinja resolves a missing key to an empty string instead of raising, so a
+template that forgot the row, or named the wrong key, would leave every
+dict-level test green. These are rendered under StrictUndefined so that a
+missing key is an error here even though it never is in production.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+
+import jinja2
+
+import web
+
+# Every panel that RENDERS an _import_artist_list summary. Seven, not six:
+# _listenbrainz_feed_result.html is a macro definition rather than a panel,
+# and the two release-centric importers render through it — so the single
+# edit there covers both, and rendering that file directly yields nothing.
+RESULT_TEMPLATES = [
+    "_lastfm_result.html",
+    "_lastfm_similar_result.html",
+    "_listenbrainz_chart_result.html",
+    "_listenbrainz_library_result.html",
+    "_spotify_result.html",
+    "_listenbrainz_fresh_result.html",
+    "_listenbrainz_releases_chart_result.html",
+]
+
+PUNK = "11111111-1111-1111-1111-111111111111"
+DNB = "22222222-2222-2222-2222-222222222222"
+GRUNGE = "33333333-3333-3333-3333-333333333333"
+SIXTIES = "44444444-4444-4444-4444-444444444444"
+
+
+def _summary(**kw):
+    """A summary shaped exactly as _import_artist_list builds one."""
+    base = {
+        # Each panel labels its own seed differently (seed_key/seed_value),
+        # so the fixture carries every label the six of them read.
+        "tag": "punk", "seed_artist": "Bad Religion", "playlist": "Mix",
+        "chart": "top", "seeds_used": 2, "playlist_name": "Mix",
+        "seeds_considered": 4, "total_tracks": 10, "releases": 3,
+        "candidates": 3, "unique_artists": 3, "mode": "artists",
+        "truncated": False, "albums_marked": 0, "feed_albums_marked": 0,
+        "feed_releases_matched": 0, "feed_releases_unmatched": 0,
+        "seed": "seed", "requested": 3,
+        "added": 1, "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
+        "failed": 0, "errors": [], "resync_existing": False,
+        "added_names": ["Someone"], "already_existing_names": [],
+        "no_mbid_names": [], "ambiguous_names": [], "ambiguous_details": [],
+        "namesakes": 0, "namesake_details": [],
+        "genres_albums_tagged": 0, "url": "", "tracks": 0, "skipped": 0,
+        "matched": 0, "unmatched_names": [], "unmatched": 0,
+    }
+    base.update(kw)
+    return base
+
+
+def _ambiguous_summary():
+    return _summary(
+        added=0, ambiguous=1, ambiguous_names=["Culture Shock"],
+        ambiguous_details=[{
+            "name": "Culture Shock",
+            "candidates": [
+                {"mb_id": PUNK, "name": "Culture Shock", "score": 100,
+                 "exact": True, "release_groups": 12,
+                 "disambiguation": "ex Subhumans, UK punk band"},
+                {"mb_id": DNB, "name": "Culture Shock", "score": 90,
+                 "exact": True, "release_groups": 9,
+                 "disambiguation": "Drum & Bass Producer"},
+            ],
+            "existing": [{"id": 7, "name": "Culture Shock",
+                          "source": "deezer", "source_artist_id": "410770",
+                          "mb_id": None}],
+        }],
+    )
+
+
+def _namesake_summary():
+    """A name the catalogue rule settled, passing over a real artist.
+
+    The measured shape: 'Nirvana' imports the grunge band (587 release
+    groups) and the 1960s UK band (19) is passed over in silence.
+    """
+    return _summary(
+        added=1, added_names=["Nirvana"], namesakes=1,
+        namesake_details=[{
+            "name": "Nirvana",
+            "chosen": {"mb_id": GRUNGE, "name": "Nirvana", "score": 100,
+                       "exact": True, "release_groups": 587,
+                       "disambiguation": "1980s–1990s US grunge band"},
+            "others": [
+                {"mb_id": SIXTIES, "name": "Nirvana", "score": 75,
+                 "exact": True, "release_groups": 19,
+                 "disambiguation": "60s band from the UK"},
+            ],
+        }],
+    )
+
+
+class NamesakeRowTest(unittest.TestCase):
+    """The quiet half of the ambiguity problem.
+
+    When the catalogue rule settles a name it imports the winner and says
+    nothing about the rival. Measured on 400 popular names, 22 of the 99 it
+    settled passed over an artist with a genuine catalogue — so the operator
+    who wants two same-named artists held apart is never told the second
+    exists. This row is the only thing that tells them.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        # Whitespace-normalised: the templates wrap labels across lines for
+        # readability, so a raw assertIn on a phrase is really an assertion
+        # about indentation.
+        html = self.env.get_template(name).render(
+            summary=summary, error=None, request=None,
+        )
+        return re.sub(r"\s+", " ", html)
+
+    def _namesake_block(self, html):
+        """Just the namesake row. Sibling rows carry words like "skipped" in
+        their own labels, so a page-wide assertion about wording is
+        meaningless."""
+        m = re.search(r'<details class="result-names" data-row="namesake">'
+                      r'[\s\S]*?</details>', html)
+        self.assertIsNotNone(m, "the namesake row did not render")
+        return m.group(0)
+
+    def test_every_panel_shows_the_namesake_note(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _namesake_summary())
+                self.assertIn("another artist shares the name", html)
+                self.assertIn("60s band from the UK", html)
+
+    def test_it_names_both_the_imported_one_and_the_passed_over_one(self):
+        # A note that only said "there are others" would send the operator
+        # back to MusicBrainz to work out which one they got.
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn("1980s–1990s US grunge band", html)
+        self.assertIn("587 releases", html)
+        self.assertIn("19 releases", html)
+
+    def test_the_passed_over_mbid_is_shown_for_adding_by_hand(self):
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn(SIXTIES, html)
+
+    def test_no_namesakes_renders_a_bare_count(self):
+        # The common case by far — 77 of 99 settled names pass over nothing
+        # but parody uploads, which are filtered out upstream.
+        html = self._render(RESULT_TEMPLATES[0], _summary())
+        self.assertNotIn("60s band from the UK", html)
+
+    def test_it_does_not_read_as_a_failure(self):
+        # These imports SUCCEEDED. Wording that implied otherwise would send
+        # the operator hunting for a problem that is not there.
+        block = self._namesake_block(
+            self._render(RESULT_TEMPLATES[0], _namesake_summary()))
+        for word in ("Failed", "Skipped", "skipped", "could not", "refused"):
+            self.assertNotIn(word, block)
+        self.assertIn("Imported:", block)
+
+
+class MusicBrainzLinkTest(unittest.TestCase):
+    """Candidate names link to MusicBrainz, in a new tab.
+
+    Deciding between two same-named artists means reading their MB pages.
+    Navigating away in the same tab would lose the panel — its state is in
+    memory and there is no history entry to come back to.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        return self.env.get_template(name).render(
+            summary=summary, error=None, request=None,
+        )
+
+    def test_a_refused_candidate_links_to_its_musicbrainz_page(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn(
+                    f'href="https://musicbrainz.org/artist/{PUNK}"', html)
+                self.assertIn(
+                    f'href="https://musicbrainz.org/artist/{DNB}"', html)
+
+    def test_a_namesake_links_too(self):
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn(f'href="https://musicbrainz.org/artist/{SIXTIES}"', html)
+        self.assertIn(f'href="https://musicbrainz.org/artist/{GRUNGE}"', html)
+
+    def test_links_open_in_a_new_tab(self):
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('target="_blank"', html)
+
+    def test_new_tab_links_cannot_reach_back(self):
+        # target="_blank" without this hands the opened page a live handle on
+        # this one via window.opener.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('rel="noopener noreferrer"', html)
+        self.assertEqual(html.count('target="_blank"'),
+                         html.count('rel="noopener noreferrer"'))
+
+
+class AmbiguityRowTest(unittest.TestCase):
+    def setUp(self):
+        # A missing context key is a silent blank in production; make it an
+        # error here so a template that names the wrong key cannot pass.
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        return self.env.get_template(name).render(
+            summary=summary, error=None, request=None,
+        )
+
+    def test_every_panel_shows_the_ambiguity_bucket(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn("Several artists share this name", html)
+                self.assertIn("Culture Shock", html)
+
+    def test_every_candidate_is_named_with_its_disambiguation(self):
+        # The whole point of the refusal: the operator needs enough to add
+        # the right one by MBID, which means both ids and MB's own comments.
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn(PUNK, html)
+                self.assertIn(DNB, html)
+                self.assertIn("ex Subhumans, UK punk band", html)
+                self.assertIn("Drum &amp; Bass Producer", html)
+
+    def test_every_candidate_shows_how_much_it_released(self):
+        # The guard refuses only when two candidates BOTH hold real
+        # catalogues, so the sizes are what turn the refusal into a decision
+        # the operator can make. They reached the summary dict before they
+        # reached the page — Jinja renders a missing key as blank, so the
+        # dict-level assertion in test_lastfm passed while the operator saw
+        # nothing. Only a rendered assertion catches that.
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn("12 releases", html)
+                self.assertIn("9 releases", html)
+
+    def test_a_candidate_with_no_count_shows_no_count(self):
+        # release_groups is absent on any refusal recorded before the probe
+        # existed, and StrictUndefined is not production: a blank must render
+        # as nothing, not as "None releases".
+        summary = _ambiguous_summary()
+        for c in summary["ambiguous_details"][0]["candidates"]:
+            c["release_groups"] = None
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertNotIn("None release", html)
+        self.assertNotIn("releases", html)
+
+    def test_one_release_is_not_pluralised(self):
+        summary = _ambiguous_summary()
+        summary["ambiguous_details"][0]["candidates"][0]["release_groups"] = 1
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertIn("1 release<", html)
+
+    def test_same_named_rows_already_held_are_linked(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn("Already in your library", html)
+                self.assertIn('/ui/artists/7', html)
+
+    def test_a_clean_import_renders_a_zero_not_an_empty_row(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _summary())
+                self.assertIn("Several artists share this name", html)
+                self.assertNotIn("Already in your library", html)
+
+    def test_ambiguity_is_not_labelled_as_not_found(self):
+        # These artists were found — twice over. Filing them under "not found
+        # on any source" would tell the operator to stop looking.
+        html = self._render("_lastfm_result.html", _ambiguous_summary())
+        not_found = html.index("Not found on any source")
+        ambiguous = html.index("Several artists share this name")
+        self.assertNotEqual(not_found, ambiguous)
+
+
+if __name__ == "__main__":
+    unittest.main()

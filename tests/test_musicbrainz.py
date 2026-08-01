@@ -256,5 +256,223 @@ class FetchTracksTest(unittest.TestCase):
             self.assertIsNone(client.fetch_tracks("rg"))
 
 
+class SearchArtistCandidatesTest(unittest.TestCase):
+    """The ambiguity signal behind the MB resolution guard.
+
+    resolve_artist collapses several exact-name entities to whichever scores
+    highest, silently. MusicBrainz deliberately holds distinct entities of the
+    same name, so this exposes the whole ranked list with the exact-match
+    verdict attached — the same single request resolve_artist already makes,
+    so detecting ambiguity costs nothing.
+    """
+
+    def _candidates(self, name, artists):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"artists": artists}):
+            return client.search_artist_candidates(name)
+
+    @staticmethod
+    def _artist(uuid, name, score=0, disambiguation=None):
+        a = {"id": uuid, "name": name, "score": score}
+        if disambiguation is not None:
+            a["disambiguation"] = disambiguation
+        return a
+
+    def test_the_ambiguous_case_returns_both_entities(self):
+        # Two real "Culture Shock" artists. This is the case the whole plan
+        # exists for, and resolve_artist reports only the punk band.
+        out = self._candidates("Culture Shock", [
+            self._artist("punk-uuid", "Culture Shock", 100,
+                         "ex Subhumans, UK punk band"),
+            self._artist("dnb-uuid", "Culture Shock", 90,
+                         "Drum & Bass Producer, James Pountney"),
+        ])
+        self.assertEqual([c["mb_id"] for c in out], ["punk-uuid", "dnb-uuid"])
+        self.assertTrue(all(c["exact"] for c in out))
+        self.assertEqual(out[1]["disambiguation"],
+                         "Drum & Bass Producer, James Pountney")
+
+    def test_near_matches_are_returned_but_not_marked_exact(self):
+        # The caller needs the whole ranked list in ONE request: with no
+        # exact match it falls back to the best-scoring hit, exactly as
+        # resolve_artist does. Dropping the near matches here would force a
+        # second search and blow the call budget.
+        out = self._candidates("Culture Shock", [
+            self._artist("other-uuid", "Culture Shocked", 95),
+            self._artist("exact-uuid", "Culture Shock", 80),
+        ])
+        self.assertEqual([c["exact"] for c in out], [False, True])
+
+    def test_exactness_uses_the_same_folding_as_resolve_artist(self):
+        # normalize_title, not .lower() — curly quotes, accents, punctuation.
+        out = self._candidates("Rag’n’Bone Man", [
+            self._artist("uuid-rag", "Rag'n'Bone Man", 100),
+        ])
+        self.assertTrue(out[0]["exact"])
+
+    def test_sorted_by_score_descending(self):
+        out = self._candidates("X", [
+            self._artist("low", "X", 10),
+            self._artist("high", "X", 99),
+            self._artist("mid", "X", 50),
+        ])
+        self.assertEqual([c["mb_id"] for c in out], ["high", "mid", "low"])
+
+    def test_score_as_string_is_coerced(self):
+        # MB has historically returned score as a string; sorting must not
+        # crash or compare lexically ("9" > "80").
+        out = self._candidates("X", [
+            self._artist("a", "X", "9"),
+            self._artist("b", "X", "80"),
+        ])
+        self.assertEqual([c["mb_id"] for c in out], ["b", "a"])
+
+    def test_entries_without_an_id_are_dropped(self):
+        out = self._candidates("X", [
+            {"name": "X", "score": 100},
+            self._artist("real", "X", 50),
+        ])
+        self.assertEqual([c["mb_id"] for c in out], ["real"])
+
+    def test_missing_disambiguation_is_an_empty_string(self):
+        # It is rendered straight into a log line and an operator-facing
+        # report, so None would surface as the word "None".
+        out = self._candidates("X", [self._artist("a", "X", 10)])
+        self.assertEqual(out[0]["disambiguation"], "")
+
+    def test_empty_and_failed_searches_return_no_candidates(self):
+        self.assertEqual(self._candidates("Nobody", []), [])
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(client.search_artist_candidates("Nobody"), [])
+
+    def test_one_request_per_call(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"artists": []}) as g:
+            client.search_artist_candidates("X")
+        self.assertEqual(g.call_count, 1)
+
+
+class ReleaseGroupTitlesTest(unittest.TestCase):
+    """A bounded probe, deliberately unlike list_albums.
+
+    list_albums paginates to completion and RAISES on failure, because a
+    truncated discography written to the database is data loss. This is
+    evidence-gathering for a decision that is refused without it, so a
+    failure is missing evidence, not a broken sync — and one page is enough
+    to test catalogue overlap.
+    """
+
+    def _body(self, titles, count=None):
+        return {
+            "release-group-count": len(titles) if count is None else count,
+            "release-group-offset": 0,
+            "release-groups": [{"id": f"rg-{i}", "title": t}
+                               for i, t in enumerate(titles)],
+        }
+
+    def test_returns_normalized_titles(self):
+        client = _make_client()
+        with patch.object(client, "get",
+                          return_value=self._body(["Sequence", "Café Tacuba"])):
+            out = client.release_group_titles("mb-1")
+        # normalize_title folds case and accents, so the caller can compare
+        # against an anchor catalogue folded the same way.
+        self.assertEqual(out, {"sequence", "cafe tacuba"})
+
+    def test_does_not_paginate_even_when_more_pages_exist(self):
+        # THE budget guarantee. list_albums would walk all 900 here; an
+        # ambiguous add probes several candidates, so paginating would turn
+        # a 3-second decision into minutes at MB's 1 req/sec floor.
+        client = _make_client()
+        body = self._body(["One", "Two"], count=900)
+        with patch.object(client, "get", return_value=body) as g:
+            out = client.release_group_titles("mb-1")
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(out, {"one", "two"})
+
+    def test_transport_failure_is_an_empty_set_not_a_raise(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(client.release_group_titles("mb-1"), set())
+
+    def test_missing_release_group_count_does_not_raise(self):
+        # list_albums raises here on purpose. This must not: it never writes
+        # anything, so a malformed page costs a refusal, not corruption.
+        client = _make_client()
+        with patch.object(client, "get",
+                          return_value={"release-groups":
+                                        [{"id": "rg", "title": "One"}]}):
+            self.assertEqual(client.release_group_titles("mb-1"), {"one"})
+
+    def test_blank_and_missing_titles_are_dropped(self):
+        # normalize_title empties symbol-only titles ("+", "( )"), and an
+        # empty string would match another empty string and count as
+        # evidence of overlap that does not exist.
+        client = _make_client()
+        body = {"release-groups": [
+            {"id": "a", "title": "Real"},
+            {"id": "b", "title": ""},
+            {"id": "c"},
+            {"id": "d", "title": "+++"},
+        ]}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(client.release_group_titles("mb-1"), {"real"})
+
+    def test_limit_is_passed_through_to_the_request(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._body([])) as g:
+            client.release_group_titles("mb-1", limit=25)
+        self.assertEqual(g.call_args.kwargs["params"]["limit"], 25)
+        self.assertEqual(g.call_args.kwargs["params"]["artist"], "mb-1")
+
+
+class ReleaseGroupCountTest(unittest.TestCase):
+    """Catalogue size, for telling a real artist from a namesake that shares
+    nothing but the name. One request, and the TOTAL rather than a page."""
+
+    def test_reads_the_total_not_the_page(self):
+        # The whole reason this is not len(release_group_titles(...)): that
+        # would cap at the page size, and an artist with 1042 release groups
+        # and one with 100 would both come back as 100 — exactly the
+        # comparison this exists to make.
+        client = _make_client()
+        body = {"release-group-count": 1042, "release-group-offset": 0,
+                "release-groups": [{"id": "rg-1", "title": "One"}]}
+        with patch.object(client, "get", return_value=body) as g:
+            self.assertEqual(client.release_group_count("mb-1"), 1042)
+        self.assertEqual(g.call_count, 1)
+        # limit=1: the count is a header field, so the page is pure waste.
+        self.assertEqual(g.call_args.kwargs["params"]["limit"], 1)
+        self.assertEqual(g.call_args.kwargs["params"]["artist"], "mb-1")
+
+    def test_transport_failure_is_zero_not_a_raise(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_an_exception_is_zero_not_a_raise(self):
+        client = _make_client()
+        with patch.object(client, "get", side_effect=RuntimeError("boom")):
+            self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_missing_or_junk_count_is_zero(self):
+        client = _make_client()
+        for body in ({}, {"release-group-count": None},
+                     {"release-group-count": "lots"},
+                     {"release-group-count": -5}):
+            with self.subTest(body=body):
+                with patch.object(client, "get", return_value=body):
+                    self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_a_string_count_is_coerced(self):
+        # MB has historically returned numeric fields as strings; `score` on
+        # the artist search still does.
+        client = _make_client()
+        with patch.object(client, "get",
+                          return_value={"release-group-count": "42"}):
+            self.assertEqual(client.release_group_count("mb-1"), 42)
+
+
 if __name__ == "__main__":
     unittest.main()
