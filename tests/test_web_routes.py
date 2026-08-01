@@ -4419,9 +4419,13 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         m = re.search(
-            rf'<p class="{kind}"[^>]*>([^<]*)</p>', r.text,
+            rf'<p class="{kind}"[^>]*>(.*?)</p>', r.text, re.S,
         )
-        return html.unescape(m.group(1)).strip() if m else None
+        if not m:
+            return None
+        # The success banner nests an <a> to the merged artist, so the tags
+        # come out before the text is compared.
+        return html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
 
     @staticmethod
     def _radio_tag(html, name, value):
@@ -4449,7 +4453,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                 "/ui/duplicate-artists/preview", headers=_HEADERS,
                 data={
                     "csrf": "x", "survivor_id": survivor_id,
-                    "victim_ids": [victim_id],
+                    "row_ids": [survivor_id, victim_id],
                 },
             )
         self.assertEqual(r.status_code, 200)
@@ -4473,7 +4477,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                 "/ui/duplicate-artists/preview", headers=_HEADERS,
                 data={
                     "csrf": "x", "survivor_id": survivor_id,
-                    "victim_ids": [victim_id],
+                    "row_ids": [survivor_id, victim_id],
                 },
             )
         self.assertEqual(r.status_code, 200)
@@ -4583,6 +4587,131 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         )
         self.assertFalse(web._artist_sync_lock.locked())
 
+    def test_card_offers_a_survivor_radio_and_a_row_checkbox_per_row(self):
+        # The two selections are rendered by duplicate_artists.html and are
+        # guarded by nothing else: the route tests below post their choice
+        # directly, so a template edit that dropped the controls would leave
+        # the page back at "merge all or nothing" with every test still
+        # green. Jinja would not raise — it never does here.
+        big = self._artist("Culture Shock", sid="cs-big")
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(big, [_route_album("One")])
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        for artist_id in (big, small):
+            with self.subTest(artist_id=artist_id):
+                self.assertIsNotNone(
+                    self._radio_tag(r.text, "survivor_id", artist_id),
+                    "no survivor radio for this row")
+                self.assertRegex(
+                    r.text,
+                    rf'<input type="checkbox" name="row_ids"'
+                    rf' value="{artist_id}"')
+        # default_survivor (the catalogue holder) is the pre-selected one, so
+        # the common two-row case stays a single click.
+        self.assertIn(
+            "checked", self._radio_tag(r.text, "survivor_id", big))
+        self.assertNotIn(
+            "checked", self._radio_tag(r.text, "survivor_id", small))
+
+    def test_operator_can_keep_a_row_other_than_the_default_survivor(self):
+        # default_survivor picks the row holding the catalogue, but the row
+        # worth keeping is often the other one: the surviving row's
+        # source/source_artist_id anchor is what future syncs resolve
+        # through, and unlike the cross-ref ids the preview cannot steer it.
+        big = self._artist("Culture Shock", sid="cs-big")
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(
+            big, [_route_album("One"), _route_album("Two")])
+        self.db.upsert_albums(small, [_route_album("Three")])
+        self.assertEqual(
+            self.db.duplicate_artist_candidates()[0]["default_survivor"], big)
+
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": small,
+                      "victim_ids": [big]},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_artist(big))
+        self.assertIsNotNone(self.db.get_artist(small))
+        self.assertEqual(
+            sorted(a["title"] for a in self.db.get_albums_for_artist(small)),
+            ["One", "Three", "Two"])
+
+    def test_unticked_rows_are_left_out_of_the_merge(self):
+        # A three-row group where the third is a genuine namesake. Before the
+        # row checkboxes existed the card offered "merge all or nothing", so
+        # the only way to spare it was to leave the whole group alone.
+        keep = self._artist("Culture Shock", sid="cs-keep")
+        merge = self._artist("Culture Shock", sid="cs-merge")
+        namesake = self._artist("Culture Shock", sid="cs-namesake")
+        self.db.upsert_albums(merge, [_route_album("Sequence")])
+        self.db.upsert_albums(namesake, [_route_album("Punk Song")])
+
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/preview", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": keep,
+                      "row_ids": [keep, merge]},
+            )
+        self.assertEqual(r.status_code, 200)
+        # The namesake is neither named in the preview nor carried in the
+        # form that the Merge button submits.
+        self.assertNotIn(f'name="victim_ids" value="{namesake}"', r.text)
+        self.assertIn(f'name="victim_ids" value="{merge}"', r.text)
+
+        with self._no_csrf():
+            self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": keep,
+                      "victim_ids": [merge]},
+                follow_redirects=False,
+            )
+        self.assertIsNone(self.db.get_artist(merge))
+        self.assertIsNotNone(self.db.get_artist(namesake))
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(namesake)],
+            ["Punk Song"])
+
+    def test_preview_refuses_a_selection_with_no_other_row(self):
+        # Unticking everything but the survivor is now reachable, so it gets
+        # a sentence the operator can act on rather than merge_artists'
+        # internal "a merge needs at least one victim row".
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        self._artist("Culture Shock", sid="cs-other")
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/duplicate-artists/preview", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": survivor_id,
+                      "row_ids": [survivor_id]},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Select at least one other row", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_success_banner_links_to_the_merged_artist(self):
+        # merge_artists deliberately leaves meta_synced_at unset, so the
+        # merged row refetches its image and bio on the next sync; the banner
+        # puts that one click away.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": survivor_id,
+                      "victim_ids": [victim_id]},
+                follow_redirects=False,
+            )
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertRegex(
+            r.text,
+            rf'<p class="notice">[\s\S]*?'
+            rf'<a href="/ui/artists/{survivor_id}">',
+        )
+
     def test_full_merge_through_a_real_session_and_csrf(self):
         # Every other test in this class patches the CSRF helpers off or rides
         # the API key, so none of them prove the page's own token round-trips.
@@ -4615,7 +4744,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         preview = self.client.post(
             "/ui/duplicate-artists/preview",
             data={"csrf": token, "survivor_id": survivor_id,
-                  "victim_ids": [victim_id]},
+                  "row_ids": [survivor_id, victim_id]},
         )
         self.assertEqual(preview.status_code, 200)
         # Submit exactly what the browser would: the fragment's own hidden

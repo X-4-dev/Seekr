@@ -10,10 +10,17 @@
   consolidates the catalogue and lets you keep the correct ids.
 </p>
 
-{% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
+{% if notice %}
+<p class="notice">{{ notice }}
+  {% if merged_artist_id %}
+    <a href="/ui/artists/{{ merged_artist_id }}">Open the merged artist to re-sync</a>.
+  {% endif %}
+</p>
+{% endif %}
 {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 
 {% macro group_card(c) %}
+{% set slug = c.normalized_name|replace(' ', '-') %}
 <section class="env-section bucket">
   {# h3, not h2: the bucket headings below are the h2s, so a group card is a
      child of its bucket in the screen-reader outline, not a sibling. #}
@@ -21,44 +28,61 @@
     <h3>{{ c.name }}</h3>
     <span class="env-count">{{ c.shared_titles|length }} shared release(s)</span>
   </header>
-  <div class="table-scroll">
-  <table class="albums">
-    <thead><tr>
-      <th>ID</th><th>Anchor</th><th class="num">Albums</th><th class="num">Owned</th>
-      <th>MusicBrainz</th><th>Deezer</th><th>Discogs</th><th>Added</th>
-    </tr></thead>
-    <tbody>
-    {% for r in c.rows %}
-      <tr>
-        <td><a href="/ui/artists/{{ r.id }}">{{ r.id }}</a></td>
-        <td class="muted">{{ r.source }}</td>
-        <td class="num">{{ r.album_count }}</td>
-        <td class="num">{{ r.owned_count }}</td>
-        <td>{{ r.mb_id or "—" }}</td>
-        <td>{{ r.deezer_id or "—" }}</td>
-        <td>{{ r.discogs_id or "—" }}</td>
-        <td class="muted date" title="{{ r.added_at or '' }}">{{ (r.added_at or "")[:10] or "—" }}</td>
-      </tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  {# hx-indicator because the preview fetches a MusicBrainz disambiguation per
-     row that has an mb_id, through the rate-limited proxy — the same reason
-     every other slow-source form in templates/ carries one. #}
+  {# The two choices that decide what a merge does are made HERE, on the
+     evidence table, not in the preview: the plan depends on both, so it can
+     only be built once they are made. (The spec sketched the survivor radio
+     inside the preview, but a preview whose own controls invalidate the plan
+     it is showing cannot be right.) Defaults reproduce the previous one-click
+     behaviour exactly — keep the row holding the catalogue, merge the whole
+     group — so the common two-row case is still a single button.
+
+     `row_ids` is every row the operator wants IN the merge, survivor
+     included; the route subtracts the survivor to get the victims. A
+     checkbox named victim_ids would go wrong the moment the survivor radio
+     moved, because without JS the boxes cannot follow it.
+
+     hx-indicator because the preview fetches a MusicBrainz disambiguation
+     per row that has an mb_id, through the rate-limited proxy — the same
+     reason every other slow-source form in templates/ carries one. #}
   <form hx-post="/ui/duplicate-artists/preview"
-        hx-target="#preview-{{ c.normalized_name|replace(' ', '-') }}"
-        hx-indicator="#busy-{{ c.normalized_name|replace(' ', '-') }}">
+        hx-target="#preview-{{ slug }}"
+        hx-indicator="#busy-{{ slug }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="survivor_id" value="{{ c.default_survivor }}">
-    {% for r in c.rows if r.id != c.default_survivor %}
-      <input type="hidden" name="victim_ids" value="{{ r.id }}">
-    {% endfor %}
+    <div class="table-scroll">
+    <table class="albums">
+      <thead><tr>
+        <th>Keep</th><th>Merge</th>
+        <th>ID</th><th>Anchor</th><th class="num">Albums</th><th class="num">Owned</th>
+        <th>MusicBrainz</th><th>Deezer</th><th>Discogs</th><th>Added</th>
+      </tr></thead>
+      <tbody>
+      {% for r in c.rows %}
+        <tr>
+          <td><input type="radio" name="survivor_id" value="{{ r.id }}"
+                     aria-label="Keep artist {{ r.id }}"
+                     {% if r.id == c.default_survivor %}checked{% endif %}></td>
+          <td><input type="checkbox" name="row_ids" value="{{ r.id }}"
+                     aria-label="Include artist {{ r.id }} in the merge"
+                     checked></td>
+          <td><a href="/ui/artists/{{ r.id }}">{{ r.id }}</a></td>
+          <td class="muted">{{ r.source }}</td>
+          <td class="num">{{ r.album_count }}</td>
+          <td class="num">{{ r.owned_count }}</td>
+          <td>{{ r.mb_id or "—" }}</td>
+          <td>{{ r.deezer_id or "—" }}</td>
+          <td>{{ r.discogs_id or "—" }}</td>
+          <td class="muted date" title="{{ r.added_at or '' }}">{{ (r.added_at or "")[:10] or "—" }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <p class="muted">Keep the row you want to survive; untick any row that is
+      a genuinely different artist. Only ticked rows are merged.</p>
     <button type="submit">Review merge</button>
   </form>
-  <p id="busy-{{ c.normalized_name|replace(' ', '-') }}"
-     class="htmx-indicator muted">Checking MusicBrainz…</p>
-  <div id="preview-{{ c.normalized_name|replace(' ', '-') }}"></div>
+  <p id="busy-{{ slug }}" class="htmx-indicator muted">Checking MusicBrainz…</p>
+  <div id="preview-{{ slug }}"></div>
 </section>
 {% endmacro %}
 

@@ -3353,6 +3353,7 @@ _MERGE_FLASH = "duplicate_artists_flash"
 def _duplicate_artists_redirect(
     request: Request,
     *, notice: Optional[str] = None, error: Optional[str] = None,
+    artist_id: Optional[int] = None,
 ) -> RedirectResponse:
     """Redirect to the duplicate-artists page carrying a one-shot outcome
     message.
@@ -3367,9 +3368,13 @@ def _duplicate_artists_redirect(
 
     Plain text only, never HTML built here — Jinja's autoescaping on the
     template side is what keeps a ValueError's text (which can echo
-    operator-supplied ids) safe to render.
+    operator-supplied ids) safe to render. `artist_id` is carried as a bare
+    int for the same reason: the template builds the link to the merged
+    artist, so no markup ever passes through the flash.
     """
-    request.session[_MERGE_FLASH] = {"notice": notice, "error": error}
+    request.session[_MERGE_FLASH] = {
+        "notice": notice, "error": error, "artist_id": artist_id,
+    }
     return RedirectResponse("/ui/duplicate-artists", status_code=_SEE_OTHER)
 
 
@@ -3393,6 +3398,7 @@ def duplicate_artists_page(request: Request):
             },
             notice=flash.get("notice"),
             error=flash.get("error"),
+            merged_artist_id=flash.get("artist_id"),
         ),
     )
 
@@ -3402,12 +3408,29 @@ def duplicate_artists_preview(
     request: Request,
     csrf: str = Form(""),
     survivor_id: int = Form(...),
-    victim_ids: list[int] = Form(default=[]),
+    row_ids: list[int] = Form(default=[]),
 ):
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
+    # The card posts every row the operator ticked, survivor included — a
+    # checkbox named victim_ids would go stale the moment the survivor radio
+    # moved, since without JS the boxes cannot follow it. Subtracting here
+    # keeps merge_artists' strict "survivor cannot also be a victim" contract
+    # intact: this is the UI adapter normalising browser input, not the data
+    # layer relaxing a guard.
+    victim_ids = [i for i in dict.fromkeys(row_ids) if i != survivor_id]
+    if not victim_ids:
+        # Reachable now that rows can be unticked, so it gets a sentence the
+        # operator can act on rather than merge_artists' internal phrasing.
+        return templates.TemplateResponse(
+            request, "_merge_preview.html",
+            _ctx(request, plan=None, error=(
+                "Select at least one other row to merge into the row you are "
+                "keeping."
+            )),
+        )
     db = request.app.state.db
     try:
         # dry_run=True can still raise ValueError: the survivor's new
@@ -3502,6 +3525,11 @@ def duplicate_artists_merge(
             f"{plan['survivor']['name']}: {len(plan['moves'])} album(s) moved, "
             f"{len(plan['collisions'])} collapsed."
         ),
+        # The merged row deliberately keeps no meta_synced_at (see
+        # merge_artists' identity write), so its image and bio are refetched
+        # on the next sync. Linking straight to the artist puts that one
+        # click away instead of leaving the operator to find the row again.
+        artist_id=survivor_id,
     )
 
 
