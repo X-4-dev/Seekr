@@ -1581,7 +1581,8 @@ def add_and_sync_artist(
     if resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         # The supplied MB id (when the caller anchors on MusicBrainz) is the
-        # authoritative identity. A *name* search for the other sources returns
+        # authoritative identity; below, an overlap-verified one joins it. A
+        # *name* search for the other sources returns
         # the most popular namesake, which for a same-named-but-distinct artist
         # is the wrong entity — and attaching its id fuses the two into one row
         # (Portuguese "Mísia" collapsing into Japanese "MISIA"). _resolve_distinct

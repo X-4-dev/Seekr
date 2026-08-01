@@ -395,6 +395,40 @@ class MergeArtistsIdentityTest(_MergeFixture):
         self.assertEqual(row["source"], "deezer")
         self.assertEqual(row["source_artist_id"], "410770")
 
+    def test_an_adopted_id_brings_its_origin_with_it(self):
+        # The Culture Shock repair again, this time watching the provenance.
+        # keep_ids exists BECAUSE the survivor's mb_id is a guess, so leaving
+        # the origin behind labels the correct id a guess and the discarded
+        # guess nothing — on /ui/duplicate-artists, which renders exactly
+        # this column to tell the operator which id not to keep.
+        db = self.db
+        with db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET mb_id_origin = 'name' WHERE id = ?",
+                (self.survivor,))
+            conn.execute(
+                "UPDATE artists SET mb_id_origin = 'supplied' WHERE id = ?",
+                (self.victim,))
+        db.merge_artists(
+            self.survivor, [self.victim], keep_ids={"mb_id": "dnb-uuid"})
+        row = db.get_artist(self.survivor)
+        self.assertEqual(row["mb_id"], "dnb-uuid")
+        self.assertEqual(row["mb_id_origin"], "supplied")
+
+    def test_an_unchanged_id_keeps_the_origin_it_had(self):
+        # Nothing was replaced, so nothing is relabelled — the same rule
+        # set_artist_cross_refs applies to a column it skipped.
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET mb_id_origin = 'name',"
+                " deezer_id_origin = 'overlap' WHERE id = ?",
+                (self.survivor,))
+        self.db.merge_artists(self.survivor, [self.victim])
+        row = self.db.get_artist(self.survivor)
+        self.assertEqual(row["mb_id"], "punk-uuid")
+        self.assertEqual(row["mb_id_origin"], "name")
+        self.assertEqual(row["deezer_id_origin"], "overlap")
+
     def test_mb_anchored_survivor_moves_its_source_artist_id(self):
         a, _ = self.db.add_artist(source="musicbrainz", source_artist_id="old",
                                   name="Twin Test", mb_id="old")

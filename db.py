@@ -3709,6 +3709,23 @@ class Database:
             assignments = {
                 col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
             }
+            # An origin describes the id sitting beside it, so it has to travel
+            # with that id. A merge is the one place a cross-ref column changes
+            # to a value from ANOTHER row: keep_ids lets the operator take a
+            # victim's mb_id precisely because the survivor's was a guess. Leave
+            # the origin behind and the column starts lying in both directions —
+            # a kept guess labelled 'supplied', or a fact labelled 'name' — on
+            # the same page that renders it. A column whose value did not change
+            # keeps the origin it already had, which falls out of the lookup:
+            # the row that holds the value is then the survivor itself. Each
+            # cross-ref column is UNIQUE, so at most one row can match.
+            for col in artistmerge.XREF_COLUMNS:
+                value = assignments[col]
+                assignments[f"{col}_origin"] = None if value is None else next(
+                    (row.get(f"{col}_origin") for row in
+                     (survivor_row, *victim_rows) if row.get(col) == value),
+                    None,
+                )
             if plan["source_artist_id"] is not None:
                 assignments["source_artist_id"] = plan["source_artist_id"]
             # bio_source names which source produced `profile`'s text, so the
