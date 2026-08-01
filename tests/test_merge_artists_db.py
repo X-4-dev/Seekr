@@ -336,6 +336,25 @@ class MergeArtistsAlbumsTest(_MergeFixture):
         self.assertEqual(untouched["artist_id"], third)
         self.assertIsNone(untouched["mb_release_group_id"])
 
+    def test_survivor_with_no_albums_absorbs_the_whole_catalogue(self):
+        # Only reachable since the card let the operator pick the survivor:
+        # default_survivor always chose the row HOLDING the catalogue, so a
+        # survivor with nothing of its own never reached this method. Every
+        # album is a move, none is a collision, and the FTS rows have to be
+        # reindexed under a name that previously owned no albums at all.
+        self.db.upsert_albums(
+            self.victim, [_album("Sequence"), _album("Attitude")])
+        self.assertEqual(self.db.get_albums_for_artist(self.survivor), [])
+        plan = self.db.merge_artists(self.survivor, [self.victim])
+        self.assertEqual(plan["collisions"], [])
+        self.assertEqual(len(plan["moves"]), 2)
+        self.assertEqual(self._titles(self.survivor), ["Attitude", "Sequence"])
+        with self.db._ro() as conn:
+            names = {r["artist_name"] for r in conn.execute(
+                "SELECT artist_name FROM album_search")}
+        self.assertEqual(names, {"Culture Shock"})
+        self.assertIsNone(self.db.get_artist(self.victim))
+
     def test_album_appearing_after_planning_aborts_the_merge(self):
         # Simulates the gap between the read and the write lock by dropping an
         # album from the plan the same way a late INSERT would.
