@@ -960,6 +960,46 @@ def _m022_artists_dead_probe_index(conn: sqlite3.Connection) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Migration 023: where each artist cross-reference id came from
+#
+# A cross-ref id on `artists` can be a fact the caller supplied (an MBID typed
+# into Add, or one Last.fm gave us) or a guess this codebase made by searching
+# the source's catalogue for the artist's *name*. Nothing recorded which, and
+# the two are not interchangeable:
+#
+#   - sync's `_resolve_distinct` refuses to attach a sibling id whose owning
+#     row carries a contradicting `mb_id`. That refusal is only as good as the
+#     mb_id it trusts, and a name-resolved one is a guess.
+#   - `add_and_sync_artist` promotes the mb_id it was handed to
+#     `authoritative_mb_id`. The name-based importers hand it a guess, which is
+#     then granted the power to decide which sibling ids are attached.
+#   - `/ui/duplicate-artists` asks an operator to judge which rows are one
+#     artist. "This id was guessed from a name" is the single most useful thing
+#     it can tell them, and it could not.
+#
+#   'supplied' -> given by the caller       (a fact)
+#   'name'     -> resolved from a name      (a guess)
+#   'overlap'  -> resolved from a name, then confirmed by catalogue overlap
+#   NULL       -> unknown; every row predating this migration
+#
+# No CHECK constraint: SQLite cannot add one with ALTER TABLE ADD COLUMN, and
+# rebuilding `artists` (~31 MiB of bio text, several unique partial indexes)
+# to gain one is not worth it. db.py validates against a fixed tuple instead,
+# which it must do anyway because these column names are interpolated into SQL.
+# ---------------------------------------------------------------------------
+
+
+def _m023_artist_cross_ref_origin(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        ALTER TABLE artists ADD COLUMN mb_id_origin TEXT;
+        ALTER TABLE artists ADD COLUMN deezer_id_origin TEXT;
+        ALTER TABLE artists ADD COLUMN discogs_id_origin TEXT;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -983,6 +1023,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("020_album_release_key", _m020_album_release_key, False),
     ("021_album_search_index", _m021_album_search_index, False),
     ("022_artists_dead_probe_index", _m022_artists_dead_probe_index, False),
+    ("023_artist_cross_ref_origin", _m023_artist_cross_ref_origin, False),
 ]
 
 

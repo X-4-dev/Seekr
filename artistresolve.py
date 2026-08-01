@@ -23,6 +23,21 @@ from __future__ import annotations
 
 from typing import AbstractSet, Mapping, Optional
 
+# Where a cross-reference id came from, persisted per column by migration 023.
+# A guess and a fact are not interchangeable: sync's _resolve_distinct and
+# add_and_sync_artist's authoritative_mb_id both grant an mb_id the power to
+# decide which sibling ids are attached, and only a fact should carry it.
+ORIGIN_SUPPLIED = "supplied"   # the caller gave it to us
+ORIGIN_NAME = "name"           # resolved from a name search — a guess
+ORIGIN_OVERLAP = "overlap"     # name-resolved, then confirmed by catalogue
+ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_NAME, ORIGIN_OVERLAP)
+
+# The origins that are evidence rather than assumption. `authoritative_mb_id`
+# may only be drawn from one of these — promoting a name-resolved guess is
+# what let a coin flip decide a row's siblings.
+VERIFIED_ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_OVERLAP)
+
+
 # Why a refusal happened, for the log line that is the only trace of an
 # identity we declined to write.
 REASON_CLEAR = "clear"
