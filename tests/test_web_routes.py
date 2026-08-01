@@ -17,13 +17,13 @@ runtime-only environment still passes the suite.
 
 from __future__ import annotations
 
+import html
 import io
 import os
 import re
 import shutil
 import tempfile
 import unittest
-import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -4383,12 +4383,34 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
     missing/wrong key as a blank rather than raising, so a template edit that
     breaks it would pass every other test in this suite silently."""
 
+    def setUp(self):
+        super().setUp()
+        # The outcome banner rides in the session cookie, which is Secure by
+        # default (main.py:838) — as it is wherever this page actually runs.
+        # TestClient drops a Secure cookie over plain http, so drive the whole
+        # class over https rather than relaxing the cookie.
+        self.client.base_url = "https://testserver"
+
     def _no_csrf(self):
         return patch.multiple(
             web,
             _csrf_header_ok=lambda request: True,
             _csrf_value_ok=lambda request, token: True,
         )
+
+    def _banner(self, kind):
+        """The page's outcome banner, fetched the way the browser gets it —
+        by following the redirect. The message lives in the signed session,
+        so it can only be read by rendering the page; the redirect target
+        itself carries nothing. Unescaped on the way out — these messages can
+        quote operator-supplied input, so what lands in the HTML is escaped
+        (test_merge_error_banner_is_escaped pins that separately)."""
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        m = re.search(
+            rf'<p class="{kind}"[^>]*>([^<]*)</p>', r.text,
+        )
+        return html.unescape(m.group(1)).strip() if m else None
 
     @staticmethod
     def _radio_tag(html, name, value):
@@ -4473,16 +4495,18 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                 follow_redirects=False,
             )
         self.assertEqual(r.status_code, 303)
-        location = r.headers["location"]
-        self.assertIn("error=", location)
-        decoded = urllib.parse.unquote_plus(location.split("error=", 1)[1])
-        self.assertEqual(decoded, f"Merge refused: {msg}")
+        # The banner rides in the signed session, so the redirect target
+        # carries no query string at all; the message has to be read off the
+        # page it lands on.
+        self.assertEqual(r.headers["location"], "/ui/duplicate-artists")
+        self.assertEqual(
+            self._banner("error"), f"Merge refused: {msg}",
+        )
         # The lock is acquired before merge_artists runs; an exception out of
         # the patched call must not leave it held for the next request.
         self.assertFalse(web._artist_sync_lock.locked())
 
     def test_non_admin_refused_on_both_post_routes(self):
-        self.client.base_url = "https://testserver"
         self.db.create_user(
             "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
         )
@@ -4541,12 +4565,63 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                 follow_redirects=False,
             )
         self.assertEqual(r.status_code, 303)
-        location = r.headers["location"]
-        decoded = urllib.parse.unquote_plus(location.split("error=", 1)[1])
+        self.assertEqual(r.headers["location"], "/ui/duplicate-artists")
         self.assertEqual(
-            decoded, "Merge refused: deezer_id 'not-a-number' is not a number.",
+            self._banner("error"),
+            "Merge refused: deezer_id 'not-a-number' is not a number.",
         )
         self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_merge_error_banner_is_escaped(self):
+        # The refusal message quotes the operator's own input back, so the
+        # banner is the one place on this page where caller-controlled text
+        # reaches the HTML. Jinja's autoescaping is what makes that safe.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                    "deezer_id": "<script>alert(1)</script>",
+                },
+                follow_redirects=False,
+            )
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertIn("&lt;script&gt;", r.text)
+        self.assertNotIn("<script>alert(1)</script>", r.text)
+
+    def test_outcome_banner_cannot_be_forged_from_the_query_string(self):
+        # The page authorises an irreversible merge, so a crafted link must
+        # not be able to show an admin a fake "Merged ... " success — the
+        # reassurance that stops them checking. The banner comes from the
+        # signed session and nowhere else.
+        r = self.client.get(
+            "/ui/duplicate-artists?notice=Merged+3+row(s)+into+Culture+Shock"
+            "&error=Merge+refused:+fake",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Merged 3 row(s)", r.text)
+        self.assertNotIn("Merge refused: fake", r.text)
+
+    def test_outcome_banner_is_one_shot(self):
+        # A flash that outlives its one render would re-announce a completed
+        # merge on every later visit to the page.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+                follow_redirects=False,
+            )
+        self.assertIn("Merged 1 row(s)", self._banner("notice"))
+        self.assertIsNone(self._banner("notice"))
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

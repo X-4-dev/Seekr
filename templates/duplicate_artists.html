@@ -15,8 +15,10 @@
 
 {% macro group_card(c) %}
 <section class="env-section bucket">
+  {# h3, not h2: the bucket headings below are the h2s, so a group card is a
+     child of its bucket in the screen-reader outline, not a sibling. #}
   <header class="env-section__head">
-    <h2>{{ c.name }}</h2>
+    <h3>{{ c.name }}</h3>
     <span class="env-count">{{ c.shared_titles|length }} shared release(s)</span>
   </header>
   <div class="table-scroll">
@@ -41,8 +43,12 @@
     </tbody>
   </table>
   </div>
+  {# hx-indicator because the preview fetches a MusicBrainz disambiguation per
+     row that has an mb_id, through the rate-limited proxy — the same reason
+     every other slow-source form in templates/ carries one. #}
   <form hx-post="/ui/duplicate-artists/preview"
-        hx-target="#preview-{{ c.normalized_name|replace(' ', '-') }}">
+        hx-target="#preview-{{ c.normalized_name|replace(' ', '-') }}"
+        hx-indicator="#busy-{{ c.normalized_name|replace(' ', '-') }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <input type="hidden" name="survivor_id" value="{{ c.default_survivor }}">
     {% for r in c.rows if r.id != c.default_survivor %}
@@ -50,6 +56,8 @@
     {% endfor %}
     <button type="submit">Review merge</button>
   </form>
+  <p id="busy-{{ c.normalized_name|replace(' ', '-') }}"
+     class="htmx-indicator muted">Checking MusicBrainz…</p>
   <div id="preview-{{ c.normalized_name|replace(' ', '-') }}"></div>
 </section>
 {% endmacro %}

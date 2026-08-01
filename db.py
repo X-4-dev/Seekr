@@ -1262,7 +1262,7 @@ class Database:
             return True
 
     def _write_monitor_mode(self, conn, artist_id: int, monitor_mode: str,
-                             now: str) -> None:
+                            now: str) -> None:
         """Set `artists.monitor_mode` and backfill `albums.monitored` to match.
 
         The two columns must move together — see set_monitor_mode's
@@ -3530,24 +3530,44 @@ class Database:
                 [survivor_id, *victim_ids],
             )
 
-            # An alias must never shadow a real album of the same artist: the
-            # upsert consults aliases, so a redirect sitting on a title the
-            # survivor genuinely holds — and pointing at a DIFFERENT album —
-            # would misroute every future sync of that release. Victim aliases
-            # are re-homed blind just above, which is exactly how such a row
-            # arrives. An alias pointing AT the album that owns the title is
-            # merely redundant (the upsert's ON CONFLICT would do the same) and
-            # is left alone. Every album has reached the survivor by this point,
-            # so this sees the final set.
+            # Two alias shapes are unusable, and the blind re-home just above
+            # is exactly how both arrive. Every album has reached the survivor
+            # by this point, so this sees the final set.
+            #
+            # (a) Shadowing a real album of the same artist: the upsert
+            #     consults aliases, so a redirect sitting on a title the
+            #     survivor genuinely holds — and pointing at a DIFFERENT album
+            #     — would misroute every future sync of that release. An alias
+            #     pointing AT the album that owns the title is merely redundant
+            #     (the upsert's ON CONFLICT would do the same) and is left
+            #     alone.
+            # (b) Redirecting to an album some OTHER artist owns. dedupe_artist
+            #     merges albums across same-named twins and writes the alias
+            #     under the victim's artist_id, so a victim can carry a
+            #     redirect onto a third row's album; re-homing it hands the
+            #     survivor a redirect it cannot resolve. This is the same row
+            #     shape alias_titles refuses to READ above — and the cost of
+            #     keeping it is worse than losing it: upsert_albums folds the
+            #     incoming release into that third artist's album and never
+            #     creates it under the survivor, so the merged artist silently
+            #     loses the release for good. Dropping it only risks a
+            #     duplicate row the ordinary dedup can still collapse.
             conn.execute(
                 """
                 DELETE FROM album_aliases AS al
                  WHERE al.artist_id = ?
-                   AND EXISTS (
-                       SELECT 1 FROM albums a
-                        WHERE a.artist_id = al.artist_id
-                          AND a.normalized_title = al.normalized_title
-                          AND a.id <> al.album_id
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.artist_id = al.artist_id
+                              AND a.normalized_title = al.normalized_title
+                              AND a.id <> al.album_id
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.id = al.album_id
+                              AND a.artist_id = al.artist_id
+                       )
                    )
                 """,
                 (survivor_id,),

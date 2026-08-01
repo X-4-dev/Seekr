@@ -3312,6 +3312,15 @@ def empty_artists_sweep_status(request: Request, poll: int = 0):
     )
 
 
+# Same pattern as main.py:1406 — an MBID before it is spliced into a
+# MusicBrainz path. Duplicated rather than imported because main.py imports
+# this module, not the other way round.
+_MB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
 def _mb_disambiguation(sources, mb_id: str) -> str:
     """MusicBrainz's own disambiguation comment for an artist id.
 
@@ -3320,7 +3329,15 @@ def _mb_disambiguation(sources, mb_id: str) -> str:
     Producer, James Pountney". Best-effort — MusicBrainz is rate-limited and
     proxied, so a slow or failed lookup renders the preview without it rather
     than blocking the operator.
+
+    The id is validated before it becomes a path segment, the same guard
+    main.py:1415-1417 puts on this exact call. `artists.mb_id` is only
+    *usually* an MBID — POST /artists takes it from the caller — so an
+    unvalidated value here would let a stored string steer the request at
+    another MusicBrainz endpoint.
     """
+    if not _MB_UUID_RE.match(mb_id or ""):
+        return ""
     try:
         body = sources.musicbrainz.get(f"/artist/{mb_id}") or {}
     except Exception:
@@ -3329,24 +3346,31 @@ def _mb_disambiguation(sources, mb_id: str) -> str:
     return body.get("disambiguation") or ""
 
 
+# Session key for the duplicate-artists page's one-shot outcome banner.
+_MERGE_FLASH = "duplicate_artists_flash"
+
+
 def _duplicate_artists_redirect(
+    request: Request,
     *, notice: Optional[str] = None, error: Optional[str] = None,
 ) -> RedirectResponse:
     """Redirect to the duplicate-artists page carrying a one-shot outcome
-    message. There is no session-flash convention in this codebase (base.html
-    renders nothing from request.session — the only `flash` anywhere is a
-    per-request template var local to the downloader HTMX fragment), so the
-    message rides in the query string instead. Plain text only, never HTML
-    built here — Jinja's autoescaping on the template side is what keeps a
-    ValueError's text (which can echo operator-supplied ids) safe to render.
+    message.
+
+    The message rides in the *session*, not the query string. This page
+    authorises an irreversible merge, and a banner read back out of the query
+    string has no provenance: any link an admin follows can put arbitrary text
+    on it, including a fake "Merged 3 row(s) into …" success for a merge that
+    never ran — which is exactly the reassurance that stops an operator from
+    checking. The session cookie is signed (SessionMiddleware, main.py:835),
+    so only this handler can write the banner. One-shot: the GET pops it.
+
+    Plain text only, never HTML built here — Jinja's autoescaping on the
+    template side is what keeps a ValueError's text (which can echo
+    operator-supplied ids) safe to render.
     """
-    params = {}
-    if notice:
-        params["notice"] = notice
-    if error:
-        params["error"] = error
-    qs = urllib.parse.urlencode(params)
-    return RedirectResponse(f"/ui/duplicate-artists?{qs}", status_code=_SEE_OTHER)
+    request.session[_MERGE_FLASH] = {"notice": notice, "error": error}
+    return RedirectResponse("/ui/duplicate-artists", status_code=_SEE_OTHER)
 
 
 @router.get("/ui/duplicate-artists", include_in_schema=False)
@@ -3355,6 +3379,7 @@ def duplicate_artists_page(request: Request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     db = request.app.state.db
     candidates = db.duplicate_artist_candidates()
+    flash = request.session.pop(_MERGE_FLASH, None) or {}
     return templates.TemplateResponse(
         request,
         "duplicate_artists.html",
@@ -3366,8 +3391,8 @@ def duplicate_artists_page(request: Request):
                 bucket: sum(1 for c in candidates if c["bucket"] == bucket)
                 for bucket in ("likely", "possible", "unlikely")
             },
-            notice=request.query_params.get("notice"),
-            error=request.query_params.get("error"),
+            notice=flash.get("notice"),
+            error=flash.get("error"),
         ),
     )
 
@@ -3435,6 +3460,7 @@ def duplicate_artists_merge(
             keep_ids["deezer_id"] = int(deezer_id)
         except ValueError:
             return _duplicate_artists_redirect(
+                request,
                 error=f"Merge refused: deezer_id {deezer_id!r} is not a number.",
             )
     if discogs_id:
@@ -3442,6 +3468,7 @@ def duplicate_artists_merge(
             keep_ids["discogs_id"] = int(discogs_id)
         except ValueError:
             return _duplicate_artists_redirect(
+                request,
                 error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
             )
     db = request.app.state.db
@@ -3449,12 +3476,14 @@ def duplicate_artists_merge(
     # row mid-merge could re-create albums under a row being deleted.
     if not _artist_sync_lock.acquire(blocking=False):
         return _duplicate_artists_redirect(
+            request,
             error="An artist sync is running — try the merge again once it finishes.",
         )
     try:
         plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
     except ValueError as exc:
-        return _duplicate_artists_redirect(error=f"Merge refused: {exc}")
+        return _duplicate_artists_redirect(
+            request, error=f"Merge refused: {exc}")
     except RuntimeError as exc:
         # merge_artists refuses rather than cascade-delete albums that showed
         # up under a victim row after this plan was built (a sync landed
@@ -3462,10 +3491,12 @@ def duplicate_artists_merge(
         # same as the ValueError branch above for one consistent sentence;
         # db.py's own message already ends "nothing was changed — re-run it",
         # so nothing more needs appending.
-        return _duplicate_artists_redirect(error=f"Merge refused: {exc}")
+        return _duplicate_artists_redirect(
+            request, error=f"Merge refused: {exc}")
     finally:
         _artist_sync_lock.release()
     return _duplicate_artists_redirect(
+        request,
         notice=(
             f"Merged {len(plan['victims'])} row(s) into "
             f"{plan['survivor']['name']}: {len(plan['moves'])} album(s) moved, "

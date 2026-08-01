@@ -297,6 +297,45 @@ class MergeArtistsAlbumsTest(_MergeFixture):
         self.assertEqual([(r["normalized_title"], r["album_id"]) for r in rows],
                          [("sequence", survivor_album)])
 
+    def test_rehomed_alias_pointing_at_a_third_artists_album_is_dropped(self):
+        # dedupe_artist merges albums across same-named twins and writes the
+        # alias under the VICTIM's artist_id, so a victim can carry a redirect
+        # onto an album a third row owns. Re-homing that blind hands the
+        # survivor a redirect it cannot resolve, and the cost is not cosmetic:
+        # upsert_albums folds the survivor's next sync of that title into the
+        # third artist's album and never creates it under the survivor, so the
+        # merged artist silently loses the release for good.
+        third, _ = self.db.add_artist(
+            source="discogs", source_artist_id="third", name="Culture Shock",
+            discogs_id=999)
+        self.db.upsert_albums(third, [_album("Attitude")])
+        third_album = self._album_id(third, "Attitude")
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_aliases"
+                " (artist_id, normalized_title, album_id, created_at)"
+                " VALUES (?, 'attitude', ?, '2026-01-01T00:00:00+00:00')",
+                (self.victim, third_album),
+            )
+        self.db.merge_artists(self.survivor, [self.victim])
+        with self.db._ro() as conn:
+            rows = [r["normalized_title"] for r in conn.execute(
+                "SELECT normalized_title FROM album_aliases WHERE artist_id = ?",
+                (self.survivor,))]
+        self.assertNotIn("attitude", rows)
+        # ...and the proof of why: the release now lands under the survivor
+        # instead of being folded into the third artist's row.
+        self.db.upsert_albums(
+            self.survivor, [_album("Attitude", mb_release_group_id="rg-att")])
+        self.assertIn("Attitude", self._titles(self.survivor))
+        with self.db._ro() as conn:
+            untouched = conn.execute(
+                "SELECT artist_id, mb_release_group_id FROM albums WHERE id = ?",
+                (third_album,)).fetchone()
+        self.assertEqual(untouched["artist_id"], third)
+        self.assertIsNone(untouched["mb_release_group_id"])
+
     def test_album_appearing_after_planning_aborts_the_merge(self):
         # Simulates the gap between the read and the write lock by dropping an
         # album from the plan the same way a late INSERT would.
