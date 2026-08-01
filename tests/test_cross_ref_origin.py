@@ -197,6 +197,44 @@ class SetArtistCrossRefsOriginTest(_DbFixture):
                 aid, mb_id="mb-1", origins={"mb_id": "vibes"})
 
 
+class SetArtistDiscogsIdOriginTest(_DbFixture):
+    """The Discogs back-fill is a cross-ref writer too.
+
+    It is easy to miss because it predates the origin columns and has its own
+    single-purpose setter rather than going through set_artist_cross_refs. It
+    resolves ids by name (sync.backfill_discogs_ids), so every id it writes is
+    a guess — and a guess indistinguishable from a fact is precisely what m023
+    exists to prevent.
+    """
+
+    def _artist(self, **kw):
+        aid, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=kw.pop("sid", "mb-1"),
+            name="Culture Shock", **kw)
+        return aid
+
+    def test_the_backfilled_id_is_recorded_as_a_guess(self):
+        aid = self._artist(mb_id="mb-1")
+        self.assertTrue(self.db.set_artist_discogs_id(aid, 57105))
+        row = self.db.get_artist(aid)
+        self.assertEqual(row["discogs_id"], 57105)
+        self.assertEqual(row["discogs_id_origin"], artistresolve.ORIGIN_NAME)
+
+    def test_a_row_that_already_has_one_is_not_relabelled(self):
+        # The UPDATE is guarded by `discogs_id IS NULL`, so nothing is written
+        # — and the origin must not move on its own either.
+        aid = self._artist(mb_id="mb-1", discogs_id=6197)
+        self.assertFalse(self.db.set_artist_discogs_id(aid, 57105))
+        row = self.db.get_artist(aid)
+        self.assertEqual(row["discogs_id"], 6197)
+        self.assertIsNone(row["discogs_id_origin"])
+
+    def test_an_unknown_origin_is_refused(self):
+        aid = self._artist(mb_id="mb-1")
+        with self.assertRaises(ValueError):
+            self.db.set_artist_discogs_id(aid, 57105, "vibes")
+
+
 class DuplicateCandidatesPlanTest(_DbFixture):
     """The columns must not change how /ui/duplicate-artists reads `artists`.
 

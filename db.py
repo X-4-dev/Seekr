@@ -1215,7 +1215,10 @@ class Database:
                 (_now(), artist_id),
             )
 
-    def set_artist_discogs_id(self, artist_id: int, discogs_id: int) -> bool:
+    def set_artist_discogs_id(
+        self, artist_id: int, discogs_id: int,
+        origin: str = artistresolve.ORIGIN_NAME,
+    ) -> bool:
         """Attach a Discogs id to an artist that doesn't have one yet.
 
         Used by the Discogs back-fill (see sync.backfill_discogs_ids) to give
@@ -1226,12 +1229,22 @@ class Database:
         discogs_id carries a UNIQUE constraint, so a value already claimed by
         another artist would raise IntegrityError — callers pre-check via
         find_artist_by_any_cross_ref and skip such collisions.
+
+        `origin` defaults to 'name' because that is the only way this method
+        is reached: the back-fill's whole job is resolving a Discogs id from
+        an artist's name. A default of 'supplied' would be the one mistake
+        that matters here — silently promoting a guess to a fact — so the
+        honest default is the pessimistic one, and a caller with better
+        knowledge says so explicitly. Written in the same statement as the
+        id, and only when the id lands.
         """
+        if origin not in artistresolve.ORIGINS:
+            raise ValueError(f"unknown origin: {origin!r}")
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE artists SET discogs_id = ? "
+                "UPDATE artists SET discogs_id = ?, discogs_id_origin = ? "
                 "WHERE id = ? AND discogs_id IS NULL",
-                (discogs_id, artist_id),
+                (discogs_id, origin, artist_id),
             )
             return cur.rowcount > 0
 
