@@ -230,6 +230,14 @@ class AddArtistTest(_MainFixture):
                 seen.append(name)
                 return None
 
+            def search_artist_candidates(self, name):
+                # The MB half of the resolve chain goes through the guard
+                # now, which searches instead of resolving. Same question
+                # being asked, so the same recording — no candidates keeps
+                # the outcome ("nothing attached") identical.
+                seen.append(name)
+                return []
+
         main.sources = _FakeSources(
             musicbrainz=_RecordingClient(), deezer=_RecordingClient(),
         )

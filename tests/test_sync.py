@@ -117,13 +117,28 @@ class _FakeDiscogs:
 
 
 class _FakeMB:
-    def __init__(self, albums=None, tracks=None, resolve_map=None):
+    def __init__(self, albums=None, tracks=None, resolve_map=None,
+                 candidate_map=None, rg_titles=None):
         self._albums = albums or []
         self._tracks = tracks or {}
         self._resolve_map = resolve_map or {}
+        # candidate_map: {name -> list[dict]} as search_artist_candidates
+        # returns them; rg_titles: {mb_id -> set[str]} for the bounded probe.
+        self._candidate_map = candidate_map or {}
+        self._rg_titles = rg_titles or {}
+        self.search_calls: list[str] = []
+        self.probe_calls: list[str] = []
 
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
+
+    def search_artist_candidates(self, name):
+        self.search_calls.append(name)
+        return list(self._candidate_map.get(name, []))
+
+    def release_group_titles(self, mb_id, limit=100):
+        self.probe_calls.append(mb_id)
+        return set(self._rg_titles.get(mb_id, set()))
 
     def list_albums(self, mb_id):
         return iter(self._albums)
@@ -148,6 +163,12 @@ class _FakeDeezer:
 
     def list_albums_with_catalog(self, deezer_id):
         return iter(self._albums)
+
+    def list_albums(self, deezer_id):
+        # The anchor-catalogue probe reads this; the real client yields bare
+        # RemoteAlbums here and (album, id) pairs from the _with_catalog form.
+        for album, _ in self._albums:
+            yield album
 
     def build_catalog(self, deezer_id):
         from matching import normalize_title
@@ -1454,6 +1475,217 @@ class SyncArtistSimilarHookTest(_SyncDBFixture):
         )
         sync.sync_artist(reg, self.db, aid)
         self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+
+
+def _mb_candidate(mb_id, name, score, *, exact=True, disambiguation=""):
+    return {"mb_id": mb_id, "name": name, "score": score,
+            "exact": exact, "disambiguation": disambiguation}
+
+
+class MbResolutionGuardTest(_SyncDBFixture):
+    """The cross-reference guard: a name search must not attach a namesake's
+    MBID to a row anchored elsewhere.
+
+    This is the defect that produced 73 same-named groups with overlapping
+    catalogues. resolve_artist answers an ambiguous name with the
+    highest-scoring entity, so a Deezer-anchored "Culture Shock" was handed
+    the punk band's MBID; the real D&B artist then could not dedup onto that
+    row and landed as a second one.
+    """
+
+    PUNK = "11111111-1111-1111-1111-111111111111"
+    DNB = "22222222-2222-2222-2222-222222222222"
+
+    def _registry(self, *, candidates, rg_titles, deezer_albums):
+        return _FakeRegistry(
+            order=("deezer",),
+            musicbrainz=_FakeMB(
+                candidate_map={"Culture Shock": candidates},
+                rg_titles=rg_titles,
+            ),
+            deezer=_FakeDeezer(albums=deezer_albums),
+        )
+
+    def _deezer_catalogue(self, *titles):
+        return [
+            (RemoteAlbum(t, 2000, "Album", source_album_id=str(i)), i)
+            for i, t in enumerate(titles, start=1)
+        ]
+
+    def _add(self, reg, **kw):
+        return sync.add_and_sync_artist(
+            reg, self.db, source="deezer", source_artist_id="410770",
+            name="Culture Shock", deezer_id=410770, **kw,
+        )
+
+    def _ambiguous_registry(self):
+        return self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100,
+                              disambiguation="ex Subhumans, UK punk band"),
+                _mb_candidate(self.DNB, "Culture Shock", 90,
+                              disambiguation="Drum & Bass Producer"),
+            ],
+            rg_titles={
+                self.PUNK: {"go wild", "onward"},
+                self.DNB: {"sequence", "attitude"},
+            },
+            deezer_albums=self._deezer_catalogue("Sequence", "Attitude"),
+        )
+
+    # -- the acceptance test --------------------------------------------
+
+    def test_the_right_twin_is_chosen_and_the_real_artist_dedups_onto_it(self):
+        # Step 1: the Deezer-anchored add must take the D&B MBID, not the
+        # higher-scoring punk band's.
+        reg = self._ambiguous_registry()
+        result = self._add(reg)
+        artist_id = result["artist_id"]
+        row = self.db.get_artist(artist_id)
+        self.assertEqual(row["mb_id"], self.DNB)
+        self.assertEqual(row["mb_id_origin"], "overlap")
+
+        # Step 2 — the point of the whole task. Adding the real D&B artist by
+        # its own MBID must now find that row instead of creating a second
+        # one. Before the guard, step 1 stored the PUNK id, this lookup
+        # missed, and the library gained a duplicate.
+        second = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.DNB,
+            name="Culture Shock", mb_id=self.DNB,
+        )
+        self.assertEqual(second["status"], "exists")
+        self.assertEqual(second["existed_by"], "cross_ref")
+        self.assertEqual(second["artist_id"], artist_id)
+        with self.db._ro() as conn:
+            n = conn.execute("SELECT COUNT(*) AS n FROM artists").fetchone()
+        self.assertEqual(n["n"], 1, "a second row means the defect is back")
+
+    # -- refusal ---------------------------------------------------------
+
+    def test_ambiguous_with_no_overlap_attaches_nothing_but_still_adds(self):
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"go wild"}, self.DNB: {"onward"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        # A row with no MBID is recoverable; a row with the wrong one is not.
+        self.assertIsNone(row["mb_id"])
+        self.assertIsNone(row["mb_id_origin"])
+        self.assertEqual(row["deezer_id"], 410770)
+
+    def test_a_tie_refuses(self):
+        # Both candidates share the anchor's only title — the generic-title
+        # case. Nothing is attached.
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"greatest hits"},
+                       self.DNB: {"greatest hits"}},
+            deezer_albums=self._deezer_catalogue("Greatest Hits"),
+        )
+        self.assertIsNone(
+            self.db.get_artist(self._add(reg)["artist_id"])["mb_id"])
+
+    def test_a_failed_anchor_probe_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.deezer, "list_albums",
+                          side_effect=RuntimeError("deezer boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    def test_a_failed_candidate_probe_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.musicbrainz, "release_group_titles",
+                          side_effect=RuntimeError("mb boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    def test_a_failed_search_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.musicbrainz, "search_artist_candidates",
+                          side_effect=RuntimeError("mb boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    # -- unambiguous paths, unchanged ------------------------------------
+
+    def test_one_exact_match_is_attached_and_marked_a_guess(self):
+        reg = self._registry(
+            candidates=[_mb_candidate(self.DNB, "Culture Shock", 90)],
+            rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], self.DNB)
+        # Unambiguous, but still resolved from a name: a guess, not a fact.
+        self.assertEqual(row["mb_id_origin"], "name")
+
+    def test_no_exact_match_keeps_the_best_effort_pick(self):
+        reg = self._registry(
+            candidates=[
+                _mb_candidate("aaaa", "Culture Shocked", 95, exact=False),
+                _mb_candidate("bbbb", "Kulture Shock", 80, exact=False),
+            ],
+            rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], "aaaa")
+        self.assertEqual(row["mb_id_origin"], "name")
+
+    # -- the call budget --------------------------------------------------
+
+    def test_unambiguous_add_makes_exactly_one_mb_request(self):
+        # The budget the plan promises: only ambiguity pays. This regresses
+        # silently — an extra request is invisible except as slowness at MB's
+        # 1 req/sec floor.
+        reg = self._registry(
+            candidates=[_mb_candidate(self.DNB, "Culture Shock", 90)],
+            rg_titles={self.DNB: {"sequence"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.search_calls), 1)
+        self.assertEqual(reg.musicbrainz.probe_calls, [])
+
+    def test_ambiguous_add_probes_each_candidate_once(self):
+        reg = self._ambiguous_registry()
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.search_calls), 1)
+        self.assertEqual(sorted(reg.musicbrainz.probe_calls),
+                         sorted([self.PUNK, self.DNB]))
+
+    def test_probing_is_capped(self):
+        many = [_mb_candidate(f"{i}" * 8, "Culture Shock", 100 - i)
+                for i in range(9)]
+        reg = self._registry(
+            candidates=many, rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.probe_calls),
+                         sync._MB_CANDIDATE_PROBE_CAP)
+
+    def test_anchor_probe_stops_after_one_page(self):
+        # list_albums is a lazy generator, so islice must stop it pulling the
+        # next page rather than draining the discography.
+        pulled = []
+
+        def counting_albums(_deezer_id):
+            for i in range(sync._ANCHOR_TITLE_PROBE + 50):
+                pulled.append(i)
+                yield RemoteAlbum(f"Title {i}", 2000, "Album")
+
+        reg = self._ambiguous_registry()
+        with patch.object(reg.deezer, "list_albums", counting_albums):
+            self._add(reg)
+        self.assertEqual(len(pulled), sync._ANCHOR_TITLE_PROBE)
 
 
 if __name__ == "__main__":
