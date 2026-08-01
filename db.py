@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Iterator, Optional
 
+import artistmerge
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -925,6 +926,83 @@ class Database:
                     out["shells"].append(row)
         return out
 
+    def duplicate_artist_candidates(self) -> list[dict]:
+        """Same-named artist groups, bucketed by how likely they are one
+        artist. Drives the /ui/duplicate-artists maintenance page.
+
+        Three scoped queries rather than one grouped scan. The name query is an
+        index-only scan of idx_artists_normalized_name; the member fetch names
+        its columns explicitly and **must never select `profile`**, which holds
+        ~31 MiB of bio text across the table and would turn a page view into a
+        full table read (the same trap _m022_artists_dead_probe_index records).
+        The album queries are scoped to the collided rows, so they seek through
+        idx_albums_artist_owned_monitored instead of scanning the catalogue the
+        way empty_artists() does.
+        """
+        with self._ro() as conn:
+            names = [
+                r["normalized_name"] for r in conn.execute(
+                    """
+                    SELECT normalized_name FROM artists
+                     WHERE normalized_name != ''
+                     GROUP BY normalized_name HAVING COUNT(*) > 1
+                    """
+                )
+            ]
+            if not names:
+                return []
+            ph = ",".join("?" * len(names))
+            rows = [dict(r) for r in conn.execute(
+                f"""
+                SELECT id, name, normalized_name, source, source_artist_id,
+                       mb_id, deezer_id, discogs_id, monitor_mode,
+                       added_at, synced_at
+                  FROM artists WHERE normalized_name IN ({ph})
+                """,
+                names,
+            )]
+            ids = [r["id"] for r in rows]
+            iph = ",".join("?" * len(ids))
+            stats = {
+                r["artist_id"]: r for r in conn.execute(
+                    f"""
+                    SELECT artist_id, COUNT(*) AS album_count,
+                           COALESCE(SUM(owned), 0) AS owned_count
+                      FROM albums WHERE artist_id IN ({iph})
+                     GROUP BY artist_id
+                    """,
+                    ids,
+                )
+            }
+            by_id = {r["id"]: r for r in rows}
+            title_rows = conn.execute(
+                f"SELECT artist_id, normalized_title FROM albums"
+                f" WHERE artist_id IN ({iph})",
+                ids,
+            ).fetchall()
+
+        # Grouped per NAME GROUP, not across the whole collided set. Two
+        # unrelated same-name groups can each hold a generic title ("Greatest
+        # Hits", a self-titled record); counting them together reports a shared
+        # release for a group whose rows share nothing, and classify() turns
+        # that straight into a false "likely" — on the page that exists to keep
+        # genuinely different artists apart.
+        per_group: dict[str, dict[str, set[int]]] = {}
+        for r in title_rows:
+            key = by_id[r["artist_id"]]["normalized_name"]
+            per_group.setdefault(key, {}).setdefault(
+                r["normalized_title"], set()).add(r["artist_id"])
+        shared = {
+            name: sorted(t for t, owners in titles.items() if len(owners) > 1)
+            for name, titles in per_group.items()
+        }
+
+        for r in rows:
+            stat = stats.get(r["id"])
+            r["album_count"] = stat["album_count"] if stat else 0
+            r["owned_count"] = stat["owned_count"] if stat else 0
+        return artistmerge.build_candidates(rows, shared)
+
     def count_dead_at_source(self) -> int:
         """How many monitored artists completed a sync and still have no
         releases — the "dead at source" condition the Empty Artists page
@@ -1172,7 +1250,6 @@ class Database:
         if monitor_mode not in VALID_MONITOR_MODES:
             raise ValueError(f"invalid monitor_mode: {monitor_mode}")
 
-        new_monitored = 1 if monitor_mode == "all" else 0
         with self._tx() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM artists WHERE id = ?",
@@ -1181,19 +1258,32 @@ class Database:
             if not exists:
                 return False
 
-            now = _now()
-            conn.execute(
-                "UPDATE artists SET monitor_mode = ? WHERE id = ?",
-                (monitor_mode, artist_id),
-            )
-            conn.execute(
-                """
-                UPDATE albums SET monitored = ?, updated_at = ?
-                WHERE artist_id = ? AND monitor_override = 0
-                """,
-                (new_monitored, now, artist_id),
-            )
+            self._write_monitor_mode(conn, artist_id, monitor_mode, _now())
             return True
+
+    def _write_monitor_mode(self, conn, artist_id: int, monitor_mode: str,
+                            now: str) -> None:
+        """Set `artists.monitor_mode` and backfill `albums.monitored` to match.
+
+        The two columns must move together — see set_monitor_mode's
+        docstring for the 'all'/monitor_override rule — so this is the one
+        place either of them is written. merge_artists also calls this
+        (after its album moves land the victims' albums on the survivor)
+        rather than duplicating the backfill, because a merge changes both
+        the effective mode and which albums it applies to.
+        """
+        new_monitored = 1 if monitor_mode == "all" else 0
+        conn.execute(
+            "UPDATE artists SET monitor_mode = ? WHERE id = ?",
+            (monitor_mode, artist_id),
+        )
+        conn.execute(
+            """
+            UPDATE albums SET monitored = ?, updated_at = ?
+            WHERE artist_id = ? AND monitor_override = 0
+            """,
+            (new_monitored, now, artist_id),
+        )
 
     # ------------------------------------------------------------------
     # Album upsert (batched)
@@ -3270,3 +3360,323 @@ class Database:
         conn.execute(
             f"DELETE FROM albums WHERE id IN ({placeholders})", victim_ids,
         )
+
+    def merge_artists(
+        self,
+        survivor_id: int,
+        victim_ids: list[int],
+        *,
+        keep_ids: Optional[dict] = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Collapse `victim_ids` into `survivor_id` — one artist, one row.
+
+        Authorised by the operator, not by a release-level proof. dedupe_artist
+        merges same *releases* and needs an identical tracklist to do it; that
+        proof cannot decide whether two ROWS are one artist, because
+        cross-source tracklists differ cosmetically (Deezer folds featured
+        credits into track titles). So the /ui/duplicate-artists page shows the
+        evidence and a human decides, and this method executes that decision.
+
+        The ordering below is load-bearing. idx_artists_mb_id,
+        idx_artists_deezer_id and idx_artists_discogs_id are UNIQUE partial
+        indexes, so the survivor cannot take a victim's id until the victim row
+        is gone — hence identity is written last, after the deletes.
+
+        `keep_ids` maps a cross-ref column to the value the merged row keeps;
+        an omitted column keeps the survivor's. With `dry_run` nothing is
+        written and the plan is returned for preview — the same plan the real
+        run executes, built by the same call.
+        """
+        keep_ids = dict(keep_ids or {})
+        bad = set(keep_ids) - set(artistmerge.XREF_COLUMNS)
+        if bad:
+            # Column names are interpolated into SQL below, so they are checked
+            # against the fixed tuple rather than trusted from the caller.
+            raise ValueError(f"unknown cross-ref column(s): {sorted(bad)}")
+        # Omitting a column already means "keep the survivor's value", so a
+        # None here cannot be an intentional request — but build_plan reads a
+        # present None as "clear this id", which this method never exposes.
+        # Refuse rather than silently clearing a cross-ref id the caller most
+        # likely meant to leave alone.
+        none_cols = [col for col, value in keep_ids.items() if value is None]
+        if none_cols:
+            raise ValueError(f"keep_ids cannot be None: {sorted(none_cols)}")
+        victim_ids = list(dict.fromkeys(victim_ids))
+        if survivor_id in victim_ids:
+            raise ValueError(
+                f"artist {survivor_id} cannot be both survivor and victim")
+        if not victim_ids:
+            raise ValueError("a merge needs at least one victim row")
+
+        all_ids = [survivor_id, *victim_ids]
+        with self._ro() as conn:
+            ph = ",".join("?" * len(all_ids))
+            rows = {
+                r["id"]: dict(r) for r in conn.execute(
+                    f"SELECT * FROM artists WHERE id IN ({ph})", all_ids)
+            }
+            missing = [i for i in all_ids if i not in rows]
+            if missing:
+                raise ValueError(f"no such artist(s): {missing}")
+
+            for col, value in keep_ids.items():
+                owner = conn.execute(
+                    f"SELECT id FROM artists WHERE {col} = ?", (value,),
+                ).fetchone()
+                if owner is not None and owner["id"] not in rows:
+                    # Refuse here rather than letting the UNIQUE index raise
+                    # mid-transaction, so the operator learns which row holds it.
+                    raise ValueError(
+                        f"{col}={value!r} belongs to artist {owner['id']}, "
+                        f"which is not part of this merge"
+                    )
+
+            survivor_albums = [dict(r) for r in conn.execute(
+                "SELECT * FROM albums WHERE artist_id = ?", (survivor_id,))]
+            vph = ",".join("?" * len(victim_ids))
+            victim_albums = [dict(r) for r in conn.execute(
+                f"SELECT * FROM albums WHERE artist_id IN ({vph})",
+                victim_ids)]
+            # An alias is only usable as a collision target when it points at an
+            # album the SURVIVOR holds. A redirect aimed at a victim's album
+            # would make that album its own collision target and delete it; one
+            # aimed at a third artist's album cannot be resolved at all. Both
+            # are ordinary states — dedupe_artist writes the first shape
+            # whenever a shared release stayed on the sparse twin. Dropping them
+            # loses nothing: an alias pointing at a victim album is redundant,
+            # because that album claims its own title when it is walked.
+            survivor_album_ids = {a["id"] for a in survivor_albums}
+            alias_titles = {
+                r["normalized_title"]: r["album_id"] for r in conn.execute(
+                    "SELECT normalized_title, album_id FROM album_aliases"
+                    " WHERE artist_id = ?", (survivor_id,))
+                if r["album_id"] in survivor_album_ids
+            }
+
+        plan = artistmerge.build_plan(
+            rows[survivor_id], [rows[i] for i in victim_ids],
+            survivor_albums, alias_titles, victim_albums, keep_ids,
+        )
+        if plan["source_artist_id"] is not None:
+            # The keep_ids ownership check above only guards the cross-ref
+            # column itself. Moving the anchor also re-points
+            # UNIQUE(source, source_artist_id), and a row from migration 002
+            # (mb_id/deezer_id/discogs_id NULLed, source_artist_id left
+            # intact — migrations.py:208-234) can already occupy that pair.
+            # Refuse here, before dry_run even hands back a preview, rather
+            # than let the identity UPDATE raise mid-transaction.
+            with self._ro() as conn:
+                owner = conn.execute(
+                    "SELECT id FROM artists WHERE source = ?"
+                    " AND source_artist_id = ?",
+                    (rows[survivor_id]["source"], plan["source_artist_id"]),
+                ).fetchone()
+            if owner is not None and owner["id"] not in rows:
+                raise ValueError(
+                    f"source_artist_id={plan['source_artist_id']!r} for "
+                    f"source={rows[survivor_id]['source']!r} belongs to "
+                    f"artist {owner['id']}, which is not part of this merge"
+                )
+        if dry_run:
+            return plan
+
+        by_album_id = {a["id"]: a for a in (*survivor_albums, *victim_albums)}
+        now = _now()
+        with self._tx() as conn:
+            # 1. Collisions first, so the UPDATE below can never violate
+            #    UNIQUE(artist_id, normalized_title).
+            #
+            #    Grouped by target: two victims can both collide with one
+            #    survivor album, and _merge_album_group reads its survivor dict
+            #    to decide the merged flags. Calling it twice would hand it a
+            #    snapshot taken before the first call's write, so an `owned`
+            #    picked up from the first victim would be overwritten by the
+            #    second call's `owned = 0`. One call per surviving album, with
+            #    all its victims, is also what the function's signature asks
+            #    for.
+            grouped: dict[int, list[dict]] = {}
+            for coll in plan["collisions"]:
+                grouped.setdefault(coll["survivor_album_id"], []).append(
+                    by_album_id[coll["victim_album_id"]])
+            for target_id, victim_albums_for_target in grouped.items():
+                self._merge_album_group(
+                    conn, by_album_id[target_id], victim_albums_for_target, now,
+                )
+
+            # 2. Move the rest. UPDATE (not delete+insert) keeps each album id,
+            #    so tracks/genres/files/aliases stay attached, and naming
+            #    artist_id in the SET list fires m021's album_search_au trigger
+            #    to reindex the row under the survivor's name.
+            move_ids = [m["album_id"] for m in plan["moves"]]
+            for i in range(0, len(move_ids), 500):
+                chunk = move_ids[i:i + 500]
+                cph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"UPDATE albums SET artist_id = ?, updated_at = ?"
+                    f" WHERE id IN ({cph})",
+                    [survivor_id, now, *chunk],
+                )
+
+            # 3. Re-home the aliases _merge_album_group wrote under each
+            #    victim's artist_id. They would cascade away with the victim,
+            #    and the redirect that stops the next sync re-creating the
+            #    merged-away album would go with them. OR IGNORE because a
+            #    colliding key means the survivor already answers that title;
+            #    that row stays on the victim and cascades away as intended.
+            conn.execute(
+                f"UPDATE OR IGNORE album_aliases SET artist_id = ?"
+                f" WHERE artist_id IN ({vph})",
+                [survivor_id, *victim_ids],
+            )
+
+            # Two alias shapes are unusable, and the blind re-home just above
+            # is exactly how both arrive. Every album has reached the survivor
+            # by this point, so this sees the final set.
+            #
+            # (a) Shadowing a real album of the same artist: the upsert
+            #     consults aliases, so a redirect sitting on a title the
+            #     survivor genuinely holds — and pointing at a DIFFERENT album
+            #     — would misroute every future sync of that release. An alias
+            #     pointing AT the album that owns the title is merely redundant
+            #     (the upsert's ON CONFLICT would do the same) and is left
+            #     alone.
+            # (b) Redirecting to an album some OTHER artist owns. dedupe_artist
+            #     merges albums across same-named twins and writes the alias
+            #     under the victim's artist_id, so a victim can carry a
+            #     redirect onto a third row's album; re-homing it hands the
+            #     survivor a redirect it cannot resolve. This is the same row
+            #     shape alias_titles refuses to READ above — and the cost of
+            #     keeping it is worse than losing it: upsert_albums folds the
+            #     incoming release into that third artist's album and never
+            #     creates it under the survivor, so the merged artist silently
+            #     loses the release for good. Dropping it only risks a
+            #     duplicate row the ordinary dedup can still collapse.
+            conn.execute(
+                """
+                DELETE FROM album_aliases AS al
+                 WHERE al.artist_id = ?
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.artist_id = al.artist_id
+                              AND a.normalized_title = al.normalized_title
+                              AND a.id <> al.album_id
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.id = al.album_id
+                              AND a.artist_id = al.artist_id
+                       )
+                   )
+                """,
+                (survivor_id,),
+            )
+
+            # 4. artist_similar is keyed (artist_id, rank), so a blind move
+            #    collides. Only the unambiguous case is worth handling: the
+            #    survivor has no edges and exactly one victim does. Otherwise
+            #    keep the survivor's and let the rest cascade — the next sync's
+            #    refresh hook rebuilds them.
+            #
+            #    `neighbor_name != ''` excludes replace_artist_similar's blank
+            #    marker row, which records "fetched, sources had nothing". It is
+            #    not an edge, and counting it would make a survivor that merely
+            #    came up empty refuse a victim's real neighbours.
+            edge_probe = (
+                "SELECT 1 FROM artist_similar"
+                " WHERE artist_id = ? AND neighbor_name != '' LIMIT 1"
+            )
+            if conn.execute(edge_probe, (survivor_id,)).fetchone() is None:
+                donors = [
+                    vid for vid in victim_ids
+                    if conn.execute(edge_probe, (vid,)).fetchone() is not None
+                ]
+                if len(donors) == 1:
+                    # Delete any marker row first: it holds rank 0, which the
+                    # donor's best neighbour also holds.
+                    conn.execute(
+                        "DELETE FROM artist_similar WHERE artist_id = ?",
+                        (survivor_id,),
+                    )
+                    conn.execute(
+                        "UPDATE artist_similar SET artist_id = ?"
+                        " WHERE artist_id = ?", (survivor_id, donors[0]),
+                    )
+
+            # Everything the plan accounted for has moved or been merged away by
+            # now, so a victim still holding albums means rows appeared after the
+            # plan was built — the cascade below would delete them with no error.
+            # Refuse instead; the operator re-runs against a fresh plan.
+            leftover = conn.execute(
+                f"SELECT COUNT(*) AS n FROM albums WHERE artist_id IN ({vph})",
+                victim_ids,
+            ).fetchone()["n"]
+            if leftover:
+                raise RuntimeError(
+                    f"{leftover} album(s) appeared under the merged rows after "
+                    f"the merge was planned; nothing was changed — re-run it"
+                )
+
+            # 5. Now cascade-safe: no albums and no aliases left under them.
+            conn.execute(
+                f"DELETE FROM artists WHERE id IN ({vph})", victim_ids)
+
+            # 6. Identity, only now that the unique cross-ref indexes are free.
+            #    Metadata is gap-filled — the survivor's value always wins where
+            #    it has one, so a merge never overwrites what is already there.
+            survivor_row = rows[survivor_id]
+            victim_rows = [rows[i] for i in victim_ids]
+            assignments = {
+                col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
+            }
+            if plan["source_artist_id"] is not None:
+                assignments["source_artist_id"] = plan["source_artist_id"]
+            # bio_source names which source produced `profile`'s text, so the
+            # two can only travel together — gap-filling them independently
+            # can leave bio_source naming a source that never supplied the
+            # survivor's actual bio, which sync.py:553-557 trusts to decide
+            # whether the bio needs refetching. If the survivor already has a
+            # profile, its own bio_source stands even when that is NULL.
+            if not str(survivor_row.get("profile") or "").strip():
+                for victim in victim_rows:
+                    value = victim.get("profile")
+                    if value is not None and str(value).strip():
+                        assignments["profile"] = value
+                        assignments["bio_source"] = victim.get("bio_source")
+                        break
+            # meta_synced_at is deliberately NOT gap-filled: adopting a
+            # victim's timestamp would make sync._meta_is_fresh
+            # (sync.py:531-543) treat a still-missing image/bio as freshly
+            # checked and skip the refetch that would actually fill it in.
+            # Leaving it unfilled means the merged artist re-syncs its
+            # metadata on the next pass, which is the right outcome here.
+            for col in ("thumb", "image", "priority"):
+                current = survivor_row.get(col)
+                if current is not None and str(current).strip():
+                    continue
+                for victim in victim_rows:
+                    value = victim.get(col)
+                    if value is not None and str(value).strip():
+                        assignments[col] = value
+                        break
+            sets = ", ".join(f"{col} = ?" for col in assignments)
+            conn.execute(
+                f"UPDATE artists SET {sets} WHERE id = ?",
+                [*assignments.values(), survivor_id],
+            )
+
+            # Monitor mode and albums.monitored must move together (see
+            # _write_monitor_mode) and this must run even when the mode is
+            # unchanged, because the albums that just moved in step 2 arrive
+            # carrying the victims' monitored state, not the survivor's.
+            self._write_monitor_mode(
+                conn, survivor_id, plan["monitor_mode"], now)
+
+            self._refresh_artist_genres_for(conn, survivor_id)
+
+        # Albums moved and merged, so the per-genre artist tally and the album
+        # counts both shifted — same invalidation as dedupe_artist.
+        self._genre_cache = None
+        self._stats_cache = None
+        return plan

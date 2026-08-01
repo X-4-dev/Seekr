@@ -3312,6 +3312,227 @@ def empty_artists_sweep_status(request: Request, poll: int = 0):
     )
 
 
+# Same pattern as main.py:1406 — an MBID before it is spliced into a
+# MusicBrainz path. Duplicated rather than imported because main.py imports
+# this module, not the other way round.
+_MB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _mb_disambiguation(sources, mb_id: str) -> str:
+    """MusicBrainz's own disambiguation comment for an artist id.
+
+    This is the evidence that actually settles a merge: two rows named
+    "Culture Shock" read as "ex Subhumans, UK punk band" and "Drum & Bass
+    Producer, James Pountney". Best-effort — MusicBrainz is rate-limited and
+    proxied, so a slow or failed lookup renders the preview without it rather
+    than blocking the operator.
+
+    The id is validated before it becomes a path segment, the same guard
+    main.py:1415-1417 puts on this exact call. `artists.mb_id` is only
+    *usually* an MBID — POST /artists takes it from the caller — so an
+    unvalidated value here would let a stored string steer the request at
+    another MusicBrainz endpoint.
+    """
+    if not _MB_UUID_RE.match(mb_id or ""):
+        return ""
+    try:
+        body = sources.musicbrainz.get(f"/artist/{mb_id}") or {}
+    except Exception:
+        log.exception("MB disambiguation lookup failed for %s", mb_id)
+        return ""
+    return body.get("disambiguation") or ""
+
+
+# Session key for the duplicate-artists page's one-shot outcome banner.
+_MERGE_FLASH = "duplicate_artists_flash"
+
+
+def _duplicate_artists_redirect(
+    request: Request,
+    *, notice: Optional[str] = None, error: Optional[str] = None,
+    artist_id: Optional[int] = None,
+) -> RedirectResponse:
+    """Redirect to the duplicate-artists page carrying a one-shot outcome
+    message.
+
+    The message rides in the *session*, not the query string. This page
+    authorises an irreversible merge, and a banner read back out of the query
+    string has no provenance: any link an admin follows can put arbitrary text
+    on it, including a fake "Merged 3 row(s) into …" success for a merge that
+    never ran — which is exactly the reassurance that stops an operator from
+    checking. The session cookie is signed (SessionMiddleware, main.py:835),
+    so only this handler can write the banner. One-shot: the GET pops it.
+
+    Plain text only, never HTML built here — Jinja's autoescaping on the
+    template side is what keeps a ValueError's text (which can echo
+    operator-supplied ids) safe to render. `artist_id` is carried as a bare
+    int for the same reason: the template builds the link to the merged
+    artist, so no markup ever passes through the flash.
+    """
+    request.session[_MERGE_FLASH] = {
+        "notice": notice, "error": error, "artist_id": artist_id,
+    }
+    return RedirectResponse("/ui/duplicate-artists", status_code=_SEE_OTHER)
+
+
+@router.get("/ui/duplicate-artists", include_in_schema=False)
+def duplicate_artists_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    candidates = db.duplicate_artist_candidates()
+    flash = request.session.pop(_MERGE_FLASH, None) or {}
+    return templates.TemplateResponse(
+        request,
+        "duplicate_artists.html",
+        _ctx(
+            request,
+            nav_active="duplicate-artists",
+            candidates=candidates,
+            counts={
+                bucket: sum(1 for c in candidates if c["bucket"] == bucket)
+                for bucket in ("likely", "possible", "unlikely")
+            },
+            notice=flash.get("notice"),
+            error=flash.get("error"),
+            merged_artist_id=flash.get("artist_id"),
+        ),
+    )
+
+
+@router.post("/ui/duplicate-artists/preview", include_in_schema=False)
+def duplicate_artists_preview(
+    request: Request,
+    csrf: str = Form(""),
+    survivor_id: int = Form(...),
+    row_ids: list[int] = Form(default=[]),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    # The card posts every row the operator ticked, survivor included — a
+    # checkbox named victim_ids would go stale the moment the survivor radio
+    # moved, since without JS the boxes cannot follow it. Subtracting here
+    # keeps merge_artists' strict "survivor cannot also be a victim" contract
+    # intact: this is the UI adapter normalising browser input, not the data
+    # layer relaxing a guard.
+    victim_ids = [i for i in dict.fromkeys(row_ids) if i != survivor_id]
+    if not victim_ids:
+        # Reachable now that rows can be unticked, so it gets a sentence the
+        # operator can act on rather than merge_artists' internal phrasing.
+        return templates.TemplateResponse(
+            request, "_merge_preview.html",
+            _ctx(request, plan=None, error=(
+                "Select at least one other row to merge into the row you are "
+                "keeping."
+            )),
+        )
+    db = request.app.state.db
+    try:
+        # dry_run=True can still raise ValueError: the survivor's new
+        # (source, source_artist_id) anchor pair might already belong to a
+        # third artist, and build_plan checks that before the dry-run return.
+        # It cannot raise RuntimeError — that guards the transaction's own
+        # albums re-check, which a dry run never reaches.
+        plan = db.merge_artists(survivor_id, victim_ids, dry_run=True)
+    except ValueError as exc:
+        return templates.TemplateResponse(
+            request, "_merge_preview.html",
+            _ctx(request, plan=None, error=str(exc)),
+        )
+    sources = request.app.state.sources
+    disambiguation = {
+        row["id"]: _mb_disambiguation(sources, row["mb_id"])
+        for row in (plan["survivor"], *plan["victims"]) if row.get("mb_id")
+    }
+    return templates.TemplateResponse(
+        request, "_merge_preview.html",
+        _ctx(request, plan=plan, error=None, disambiguation=disambiguation),
+    )
+
+
+@router.post("/ui/duplicate-artists/merge", include_in_schema=False)
+def duplicate_artists_merge(
+    request: Request,
+    csrf: str = Form(""),
+    survivor_id: int = Form(...),
+    victim_ids: list[int] = Form(default=[]),
+    mb_id: str = Form(""),
+    deezer_id: str = Form(""),
+    discogs_id: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    keep_ids: dict = {}
+    if mb_id:
+        keep_ids["mb_id"] = mb_id
+    # deezer_id/discogs_id only ever reach the form as one of the preview's
+    # own radio values (real INTEGER columns), so a non-numeric value can't
+    # come from the rendered page — but it's still caller-supplied input on a
+    # POST route, and this route's one job is to never 500 on a stray one
+    # (the same reasoning as _csrf_value_ok's "a stray value must fail, not
+    # 500", web.py:389-394). Refuse readably instead of letting int() raise.
+    if deezer_id:
+        try:
+            keep_ids["deezer_id"] = int(deezer_id)
+        except ValueError:
+            return _duplicate_artists_redirect(
+                request,
+                error=f"Merge refused: deezer_id {deezer_id!r} is not a number.",
+            )
+    if discogs_id:
+        try:
+            keep_ids["discogs_id"] = int(discogs_id)
+        except ValueError:
+            return _duplicate_artists_redirect(
+                request,
+                error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
+            )
+    db = request.app.state.db
+    # The same lock the empty-artists sweep reuses. A sync running for either
+    # row mid-merge could re-create albums under a row being deleted.
+    if not _artist_sync_lock.acquire(blocking=False):
+        return _duplicate_artists_redirect(
+            request,
+            error="An artist sync is running — try the merge again once it finishes.",
+        )
+    try:
+        plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
+    except ValueError as exc:
+        return _duplicate_artists_redirect(
+            request, error=f"Merge refused: {exc}")
+    except RuntimeError as exc:
+        # merge_artists refuses rather than cascade-delete albums that showed
+        # up under a victim row after this plan was built (a sync landed
+        # concurrently) — an ordinary race, not a bug report. Prefixed the
+        # same as the ValueError branch above for one consistent sentence;
+        # db.py's own message already ends "nothing was changed — re-run it",
+        # so nothing more needs appending.
+        return _duplicate_artists_redirect(
+            request, error=f"Merge refused: {exc}")
+    finally:
+        _artist_sync_lock.release()
+    return _duplicate_artists_redirect(
+        request,
+        notice=(
+            f"Merged {len(plan['victims'])} row(s) into "
+            f"{plan['survivor']['name']}: {len(plan['moves'])} album(s) moved, "
+            f"{len(plan['collisions'])} collapsed."
+        ),
+        # The merged row deliberately keeps no meta_synced_at (see
+        # merge_artists' identity write), so its image and bio are refetched
+        # on the next sync. Linking straight to the artist puts that one
+        # click away instead of leaving the operator to find the row again.
+        artist_id=survivor_id,
+    )
+
+
 @router.post("/ui/artists/{artist_id}/sync", include_in_schema=False)
 def artist_sync_start(
     request: Request, artist_id: int, background_tasks: BackgroundTasks,
