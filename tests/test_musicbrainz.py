@@ -427,5 +427,52 @@ class ReleaseGroupTitlesTest(unittest.TestCase):
         self.assertEqual(g.call_args.kwargs["params"]["artist"], "mb-1")
 
 
+class ReleaseGroupCountTest(unittest.TestCase):
+    """Catalogue size, for telling a real artist from a namesake that shares
+    nothing but the name. One request, and the TOTAL rather than a page."""
+
+    def test_reads_the_total_not_the_page(self):
+        # The whole reason this is not len(release_group_titles(...)): that
+        # would cap at the page size, and an artist with 1042 release groups
+        # and one with 100 would both come back as 100 — exactly the
+        # comparison this exists to make.
+        client = _make_client()
+        body = {"release-group-count": 1042, "release-group-offset": 0,
+                "release-groups": [{"id": "rg-1", "title": "One"}]}
+        with patch.object(client, "get", return_value=body) as g:
+            self.assertEqual(client.release_group_count("mb-1"), 1042)
+        self.assertEqual(g.call_count, 1)
+        # limit=1: the count is a header field, so the page is pure waste.
+        self.assertEqual(g.call_args.kwargs["params"]["limit"], 1)
+        self.assertEqual(g.call_args.kwargs["params"]["artist"], "mb-1")
+
+    def test_transport_failure_is_zero_not_a_raise(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_an_exception_is_zero_not_a_raise(self):
+        client = _make_client()
+        with patch.object(client, "get", side_effect=RuntimeError("boom")):
+            self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_missing_or_junk_count_is_zero(self):
+        client = _make_client()
+        for body in ({}, {"release-group-count": None},
+                     {"release-group-count": "lots"},
+                     {"release-group-count": -5}):
+            with self.subTest(body=body):
+                with patch.object(client, "get", return_value=body):
+                    self.assertEqual(client.release_group_count("mb-1"), 0)
+
+    def test_a_string_count_is_coerced(self):
+        # MB has historically returned numeric fields as strings; `score` on
+        # the artist search still does.
+        client = _make_client()
+        with patch.object(client, "get",
+                          return_value={"release-group-count": "42"}):
+            self.assertEqual(client.release_group_count("mb-1"), 42)
+
+
 if __name__ == "__main__":
     unittest.main()

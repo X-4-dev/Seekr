@@ -127,5 +127,149 @@ class ChooseByOverlapTest(unittest.TestCase):
         self.assertIsNone(winner)
 
 
+class ChooseByCatalogueSizeTest(unittest.TestCase):
+    """The anchor path's evidence: not overlap (there is nothing local to
+    overlap with yet) but whether each same-named entity is an artist at all.
+
+    Every number here is from the 111 real ambiguous names measured on
+    2026-08-01 — see docs/superpowers/reports/.
+    """
+
+    def test_a_giant_beats_a_fragment(self):
+        # 'The Beatles': 1042 release groups against a 1960s doo-wop group
+        # with 6. Refusing this was 27% of a popular import.
+        winner, ev = artistresolve.choose_by_catalogue_size(
+            {"fab-four": 1042, "doo-wop": 6})
+        self.assertEqual(winner, "fab-four")
+        self.assertEqual(ev["reason"], artistresolve.REASON_ONE_CATALOGUE)
+
+    def test_two_real_catalogues_refuse(self):
+        # 'Justice': French electro 85, the drum & bass producer 63. Both are
+        # real artists and the operator owns both — picking one would be the
+        # coin flip, and worse, would silently swallow the other on a later
+        # import.
+        winner, ev = artistresolve.choose_by_catalogue_size(
+            {"electro": 85, "dnb": 63})
+        self.assertIsNone(winner)
+        self.assertEqual(ev["reason"], artistresolve.REASON_RIVAL_CATALOGUES)
+
+    def test_a_close_pair_refuses_even_when_both_are_large(self):
+        # 'Air': French band 83, Japanese band 47.
+        self.assertIsNone(artistresolve.choose_by_catalogue_size(
+            {"fr": 83, "jp": 47, "namlook": 9})[0])
+
+    def test_rivals_below_the_floor_are_not_rivals(self):
+        # 'Jin': BTS 14, a drum & bass Jin with 1, a K-pop Jin with 0.
+        winner, _ = artistresolve.choose_by_catalogue_size(
+            {"bts": 14, "dnb": 1, "lovelyz": 0})
+        self.assertEqual(winner, "bts")
+
+    def test_a_small_real_artist_beats_a_fragment_without_needing_the_ratio(self):
+        # The obscure-collection case, and the reason the ratio is applied
+        # only to rivals that clear the floor. Five release groups is a real
+        # if small artist; two is a fragment. Demanding 8x here would refuse
+        # nearly every obscure name — the ratio exists to keep two REAL
+        # catalogues contested, not to make a small artist prove itself
+        # against a nobody.
+        winner, _ = artistresolve.choose_by_catalogue_size(
+            {"obscure": 5, "fragment": 2})
+        self.assertEqual(winner, "obscure")
+
+    def test_nobody_has_a_catalogue(self):
+        # Also what a total probe failure looks like: every count 0. No
+        # evidence is not a tie, and it must not resolve to whoever sorts
+        # first.
+        winner, ev = artistresolve.choose_by_catalogue_size(
+            {"a": 0, "b": 0})
+        self.assertIsNone(winner)
+        self.assertEqual(ev["reason"], artistresolve.REASON_NO_CATALOGUE)
+
+    def test_a_lone_candidate_still_needs_a_catalogue(self):
+        self.assertIsNone(artistresolve.choose_by_catalogue_size({"a": 1})[0])
+        self.assertEqual(
+            artistresolve.choose_by_catalogue_size({"a": 3})[0], "a")
+
+    def test_empty_input_refuses(self):
+        winner, ev = artistresolve.choose_by_catalogue_size({})
+        self.assertIsNone(winner)
+        self.assertEqual(ev["reason"], artistresolve.REASON_NO_CATALOGUE)
+
+    def test_the_ratio_boundary_is_exact(self):
+        # At exactly the ratio the leader wins; a hair under and it refuses.
+        # Pinned because both constants were fitted to measured data and a
+        # later "tidy-up" of >= to > would move the boundary silently.
+        r = artistresolve.CATALOGUE_RATIO
+        self.assertEqual(
+            artistresolve.choose_by_catalogue_size({"big": 10 * r, "small": 10})[0],
+            "big")
+        self.assertIsNone(
+            artistresolve.choose_by_catalogue_size(
+                {"big": 10 * r - 1, "small": 10})[0])
+
+    def test_evidence_carries_every_count(self):
+        # A refusal writes nothing, so the evidence is the only record of why.
+        _, ev = artistresolve.choose_by_catalogue_size({"a": 85, "b": 63})
+        self.assertEqual(ev["counts"], {"a": 85, "b": 63})
+
+
+class NarrowByPunctuationTest(unittest.TestCase):
+    """The punctuation tier, added after measuring the guard against six real
+    Last.fm tag imports: one refusal in four was caused only by
+    normalize_title dropping punctuation, not by a real shared name."""
+
+    def _c(self, name):
+        return {"mb_id": name, "name": name, "score": 100,
+                "disambiguation": "", "exact": True}
+
+    def test_a_unique_punctuation_match_wins(self):
+        # The measured case. "OOMPH!" and "Oomph" both fold to "oomph", but
+        # only one is spelled the way the name was asked for.
+        out = artistresolve.narrow_by_punctuation(
+            "OOMPH!", [self._c("Oomph!"), self._c("Oomph")])
+        self.assertEqual([c["name"] for c in out], ["Oomph!"])
+
+    def test_case_alone_does_not_distinguish(self):
+        # Capitalisation is house style, not identity. Two candidates
+        # differing only in case are still two candidates.
+        out = artistresolve.narrow_by_punctuation(
+            "ear", [self._c("EAR"), self._c("Ear")])
+        self.assertEqual(len(out), 2)
+
+    def test_two_punctuation_matches_stay_ambiguous(self):
+        # Also the measured 'Dottie' and 'avara' shape: the tier cannot
+        # separate them, so the normalized verdict stands and the operator
+        # still sees every candidate.
+        out = artistresolve.narrow_by_punctuation(
+            "Dottie", [self._c("dottie"), self._c("Dottie")])
+        self.assertEqual(len(out), 2)
+
+    def test_a_partial_narrowing_still_reports_every_candidate(self):
+        # Two strict matches out of three. The verdict is 'ambiguous' either
+        # way, so this is about the REPORT: a refusal writes nothing, and the
+        # candidate list with its disambiguation comments is the entire thing
+        # the operator gets. Dropping the third entity because it only
+        # matched after folding would hide a real same-named artist from the
+        # person being asked to choose.
+        cands = [self._c("Dottie"), self._c("dottie"), self._c("Dot-tie")]
+        out = artistresolve.narrow_by_punctuation("Dottie", cands)
+        self.assertEqual(len(out), 3)
+
+    def test_no_punctuation_match_leaves_the_list_alone(self):
+        # The tier says nothing here — every candidate matched only after
+        # folding — so nothing may be dropped. Returning [] would turn an
+        # ambiguity into a silent "no match at all".
+        cands = [self._c("E.A.R."), self._c("E-A-R")]
+        out = artistresolve.narrow_by_punctuation("EAR", cands)
+        self.assertEqual(len(out), 2)
+
+    def test_surrounding_whitespace_is_not_punctuation(self):
+        out = artistresolve.narrow_by_punctuation(
+            "  Oomph!  ", [self._c("Oomph!"), self._c("Oomph")])
+        self.assertEqual([c["name"] for c in out], ["Oomph!"])
+
+    def test_an_empty_candidate_list_stays_empty(self):
+        self.assertEqual(artistresolve.narrow_by_punctuation("x", []), [])
+
+
 if __name__ == "__main__":
     unittest.main()

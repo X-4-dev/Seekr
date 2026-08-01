@@ -1627,6 +1627,24 @@ class MbResolutionGuardTest(_SyncDBFixture):
         # Unambiguous, but still resolved from a name: a guess, not a fact.
         self.assertEqual(row["mb_id_origin"], "name")
 
+    def test_punctuation_settles_the_pair_without_probing(self):
+        # Same tier as the anchor guard, and the cheaper win here: a name
+        # only normalization confused needs no release-group probes at all,
+        # so an ambiguous-looking add stays a one-request add.
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock!", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"go wild"}, self.DNB: {"sequence"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], self.DNB)
+        # A name search settled it, not a catalogue comparison.
+        self.assertEqual(row["mb_id_origin"], artistresolve.ORIGIN_NAME)
+        self.assertEqual(reg.musicbrainz.probe_calls, [])
+
     def test_no_exact_match_keeps_the_best_effort_pick(self):
         reg = self._registry(
             candidates=[

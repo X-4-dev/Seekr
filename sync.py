@@ -1329,7 +1329,8 @@ def _resolve_mb_guarded(
     if not candidates:
         return None, None
 
-    exact = [c for c in candidates if c["exact"]]
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
     if not exact:
         # No name match at all: the top hit is a guess either way, which is
         # resolve_artist's long-standing behaviour. Kept, and kept logged.
@@ -1411,13 +1412,40 @@ def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
     except Exception:
         log.exception("MB search failed for %s", resolve_name)
         return None, None
-    exact = [c for c in candidates if c["exact"]]
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
     if len(exact) < 2:
         # Unchanged: one exact match wins, and with none the best-scoring hit
         # is resolve_artist's long-standing best-effort guess.
         if exact:
             return exact[0]["mb_id"], None
         return (candidates[0]["mb_id"] if candidates else None), None
+
+    # Several entities share the name. Ask each what it has actually
+    # released: a parody upload or a one-single local act sharing a famous
+    # name is not a rival, and refusing "The Beatles" because a 1960s
+    # doo-wop group exists would make the guard useless on a mainstream
+    # import (measured: 27% of popular names refused without this).
+    #
+    # This is NOT the overlap test — there is nothing local to overlap with
+    # at anchor time. It asks a weaker but available question: which of these
+    # is an artist at all. When two of them are, it still refuses, because
+    # that is the case where the name genuinely belongs to both.
+    probed = exact[:_MB_CANDIDATE_PROBE_CAP]
+    counts = {
+        c["mb_id"]: sources.musicbrainz.release_group_count(c["mb_id"])
+        for c in probed
+    }
+    winner, size_evidence = artistresolve.choose_by_catalogue_size(counts)
+    if winner is not None:
+        log.info(
+            "MB anchor for %r settled by catalogue size: %s (%d release "
+            "groups; rivals %s)",
+            resolve_name, winner, counts[winner],
+            ", ".join(f"{c['name']!r}={counts[c['mb_id']]}"
+                      for c in probed if c["mb_id"] != winner) or "none",
+        )
+        return winner, None
 
     # Reporting only — deliberately NOT part of the decision. Binding to an
     # existing same-named row would silently attach one artist's import
@@ -1430,16 +1458,24 @@ def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
         existing = []
     report = {
         "name": resolve_name,
-        "candidates": exact,
+        # Carries each candidate's release-group count, so the operator is
+        # choosing between "83 releases" and "47 releases" rather than
+        # between two identical names.
+        "candidates": [{**c, "release_groups": counts.get(c["mb_id"])}
+                       for c in exact],
         "existing": existing,
     }
     log.warning(
-        "MB anchor refused for %r: %d same-named entities and no catalogue "
-        "to tell them apart. Candidates: %s. Already in the library: %s",
+        "MB anchor refused for %r: %d same-named entities, %s. Candidates: "
+        "%s. Already in the library: %s",
         resolve_name, len(exact),
+        "both hold real catalogues"
+        if size_evidence["reason"] == artistresolve.REASON_RIVAL_CATALOGUES
+        else "none of them has released anything",
         "; ".join(
             f"{c['mb_id']} {c['name']!r}"
             f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+            f" ({counts.get(c['mb_id'], 0)} release groups)"
             for c in exact
         ),
         ", ".join(f"artist {r['id']} ({r['source']})" for r in existing)

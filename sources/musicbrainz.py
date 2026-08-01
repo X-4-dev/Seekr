@@ -260,6 +260,42 @@ class MusicBrainzClient(BaseClient):
                 titles.add(norm)
         return titles
 
+    def release_group_count(self, mb_artist_id: str) -> int:
+        """How many release groups MusicBrainz holds for an artist.
+
+        The cheapest question MB will answer about a catalogue: ask for one
+        release group and read `release-group-count`, which is the TOTAL, not
+        the page. So this costs one request and does not depend on a page
+        size the way counting `release_group_titles` would — an artist with
+        1042 release groups and one with 100 must not both come back as 100.
+
+        Used to tell a real artist from a namesake that shares nothing but
+        the name. When MusicBrainz holds four entities called "The Beatles",
+        three of them a parody, a doo-wop group and a SiIvaGunner
+        collaboration, the catalogue sizes say which is which and the name
+        does not.
+
+        Never raises, and answers `0` for both "no releases" and "the probe
+        failed" — deliberately, because the caller treats them identically:
+        neither is evidence that this candidate is the artist. The sibling
+        `release_group_titles` documents the same reasoning at length.
+        """
+        try:
+            data = self.get(
+                "/release-group",
+                params={"artist": mb_artist_id, "limit": 1, "offset": 0},
+            )
+        except Exception:
+            log.warning(
+                "MB release-group count probe failed for %s", mb_artist_id)
+            return 0
+        if not data:
+            return 0
+        try:
+            return max(0, int(data.get("release-group-count") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     def search_artists(self, query: str, limit: int = 10) -> list[dict]:
         """Search for artists by name and return up to `limit` candidates.
 

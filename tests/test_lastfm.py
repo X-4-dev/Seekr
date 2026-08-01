@@ -408,9 +408,16 @@ class _FakeResolver:
     artists of one name.
     """
 
-    def __init__(self, return_value=None, candidates=None):
+    def __init__(self, return_value=None, candidates=None, rg_counts=None):
         self._rv = return_value
         self._candidates = candidates
+        # Release-group counts per MB id for the anchor guard's catalogue
+        # probe. The default gives every candidate the SAME real catalogue,
+        # which is what "genuinely two artists share this name" looks like —
+        # so a test that just lists two candidates still means what it used
+        # to mean. Tests that want one to be a parody set it explicitly.
+        self._rg_counts = rg_counts or {}
+        self.count_calls: list[str] = []
 
     def resolve_artist(self, name):
         return self._rv
@@ -419,6 +426,10 @@ class _FakeResolver:
         if self._candidates is not None:
             return list(self._candidates)
         return [_candidate(self._rv, name)] if self._rv else []
+
+    def release_group_count(self, mb_id):
+        self.count_calls.append(mb_id)
+        return self._rg_counts.get(mb_id, 25)
 
 
 class _FakeDb:
@@ -1143,6 +1154,122 @@ class AnchorAmbiguityGuardTest(unittest.TestCase):
         add.assert_not_called()
 
     # -- evidence ---------------------------------------------------------
+
+    def test_a_famous_artist_is_not_blocked_by_a_parody(self):
+        # Measured: without this, 27% of a popular-artist import refused,
+        # almost all of it famous names against parody/mashup uploads.
+        artists = [{"name": "The Beatles", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("fab-four", "The Beatles", 100),
+                        _candidate("doo-wop", "The Beatles", 56,
+                                   disambiguation="1960s Philadelphia doo-wop")],
+            rg_counts={"fab-four": 1042, "doo-wop": 6},
+        )
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "rock", 25)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(calls[0]["mb_id"], "fab-four")
+
+    def test_two_real_artists_sharing_a_name_still_refuse(self):
+        # The operator's own case: they own BOTH Justices and want them kept
+        # apart. Auto-picking one here would not just guess — the other would
+        # then hit find_artist_by_any_cross_ref on a later import, come back
+        # "exists", and never be added at all. Reporting is what lets them
+        # add each by MBID.
+        artists = [{"name": "Justice", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("electro", "Justice", 100,
+                                   disambiguation="French electro house"),
+                        _candidate("dnb", "Justice", 92,
+                                   disambiguation="drum & bass producer")],
+            rg_counts={"electro": 85, "dnb": 63},
+        )
+        with patch.object(sync, "add_and_sync_artist") as add_mock:
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "electro", 25)
+        add_mock.assert_not_called()
+        self.assertEqual(summary["ambiguous"], 1)
+        # The report must carry the sizes: choosing between "85 releases" and
+        # "63 releases" is a decision; choosing between two identical names
+        # is not.
+        cands = summary["ambiguous_details"][0]["candidates"]
+        self.assertEqual({c["mb_id"]: c["release_groups"] for c in cands},
+                         {"electro": 85, "dnb": 63})
+
+    def test_the_catalogue_probe_costs_one_request_per_candidate(self):
+        # At MB's 1 req/sec floor this is the whole cost of the change, and
+        # it is paid only on an ambiguous name.
+        artists = [{"name": "Justice", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("electro", "Justice", 100),
+                        _candidate("dnb", "Justice", 92)],
+            rg_counts={"electro": 85, "dnb": 63},
+        )
+        with patch.object(sync, "add_and_sync_artist"):
+            sync.import_lastfm_tag(sources, _FakeDb(), "electro", 25)
+        self.assertEqual(sorted(sources.musicbrainz.count_calls),
+                         ["dnb", "electro"])
+
+    def test_an_unambiguous_name_never_probes(self):
+        artists = [{"name": "NoId", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("mb-uuid-99", "NoId", 100)])
+        with patch.object(sync, "add_and_sync_artist",
+                          return_value={"status": "ok", "existed_by": None,
+                                        "artist_id": 5, "albums_synced": 0,
+                                        "tracks_fetched": 0}):
+            sync.import_lastfm_tag(sources, _FakeDb(), "post-rock", 25)
+        self.assertEqual(sources.musicbrainz.count_calls, [])
+
+    def test_punctuation_settles_a_name_normalization_had_confused(self):
+        # Measured against six real Last.fm tag imports: 'OOMPH!' was one of
+        # only four refusals, and the sole one where the intended artist was
+        # obvious — normalize_title drops the '!', so an obscure klezmer
+        # 'Oomph' collided with the German band. Punctuation is part of a
+        # name; this must import, not report.
+        artists = [{"name": "OOMPH!", "mbid": None}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 5,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(candidates=[
+            _candidate("band-uuid", "Oomph!", 100),
+            _candidate("klezmer-uuid", "Oomph", 77),
+        ])
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "industrial", 25)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(calls[0]["mb_id"], "band-uuid")
+
+    def test_case_alone_still_reports_ambiguity(self):
+        # The other half of the rule, and the reason it folds case but not
+        # punctuation: MB's 'EAR' vs 'Ear' is not a claim that these are
+        # different names, and Last.fm's lowercasing is not evidence either.
+        artists = [{"name": "ear", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(candidates=[
+            _candidate("dj-uuid", "EAR", 100, disambiguation="rave DJ"),
+            _candidate("duo-uuid", "ear", 90, disambiguation="NYC duo"),
+        ])
+        with patch.object(sync, "add_and_sync_artist") as add_mock:
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "electronic", 25)
+        add_mock.assert_not_called()
+        self.assertEqual(summary["ambiguous"], 1)
 
     def test_the_report_carries_every_candidate_with_its_disambiguation(self):
         artists = [{"name": "Culture Shock", "mbid": None}]
