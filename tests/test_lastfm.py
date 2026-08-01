@@ -562,6 +562,55 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(calls[0]["source_artist_id"], "99")
         self.assertEqual(calls[0]["discogs_id"], 99)
 
+    # -- Task 6b: which of the importer's ids are guesses -------------------
+
+    def _effective_origin(self, kw, column):
+        """What the row will actually record for `column`.
+
+        add_and_sync_artist defaults an id arriving as an argument to
+        'supplied', so an absent override IS an assertion that the importer
+        claims the id was given to it — which is only true of Last.fm's MBID.
+        """
+        return (kw.get("origins") or {}).get(column, "supplied")
+
+    def _capture(self, artists, **rv):
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_tag(
+                self._sources(artists, **rv), _FakeDb(), "tag", 25,
+            )
+        return calls
+
+    def test_a_feed_supplied_mbid_is_not_marked_a_guess(self):
+        # Last.fm handed us this one. We did not guess it, and whether Last.fm
+        # did is not something this row can honestly assert.
+        calls = self._capture([{"name": "Has", "mbid": "uuid-1"}])
+        self.assertEqual(self._effective_origin(calls[0], "mb_id"), "supplied")
+
+    def test_a_name_resolved_mbid_is_marked_a_guess(self):
+        # Defect C: without this the id reaches add_and_sync_artist looking
+        # exactly like an operator-supplied MBID, and nothing downstream —
+        # not _resolve_distinct, not the merge page — can tell them apart.
+        calls = self._capture([{"name": "NoId", "mbid": None}],
+                              mb_rv="mb-uuid-99")
+        self.assertEqual(self._effective_origin(calls[0], "mb_id"), "name")
+
+    def test_a_name_resolved_deezer_id_is_marked_a_guess(self):
+        calls = self._capture([{"name": "NoId", "mbid": None}],
+                              mb_rv=None, dz_rv=42)
+        self.assertEqual(self._effective_origin(calls[0], "deezer_id"), "name")
+
+    def test_a_name_resolved_discogs_id_is_marked_a_guess(self):
+        calls = self._capture([{"name": "NoId", "mbid": None}],
+                              mb_rv=None, dz_rv=None, dc_rv=99)
+        self.assertEqual(self._effective_origin(calls[0], "discogs_id"), "name")
+
     def test_empty_artist_list_returns_early(self):
         # An empty list exits before the thread pool is constructed.
         with patch.object(sync, "add_and_sync_artist") as add_mock:

@@ -1457,6 +1457,7 @@ def _backfill_cross_refs(
     discogs_id: Optional[int] = None,
     mb_id: Optional[str] = None,
     deezer_id: Optional[int] = None,
+    origins: Optional[dict] = None,
 ) -> dict[str, bool]:
     """Leave the cross-refs of a deduped add on the row it deduped into.
 
@@ -1466,9 +1467,16 @@ def _backfill_cross_refs(
     mb_id on its own, and what that costs. The write is guarded there (never
     overwrite, never steal another row's value); this only logs the outcome,
     which is the sole record that an inferred id became a stored one.
+
+    `origins` travels with the ids because this is a *writing* path: an id
+    that lands here without its origin is exactly the untrustworthy column
+    m023 exists to avoid. set_artist_cross_refs stages an origin only for a
+    column it actually wrote, so a refused id cannot relabel one already
+    stored.
     """
     written = db.set_artist_cross_refs(
-        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id)
+        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id,
+        origins=origins)
     filled = sorted(c for c, ok in written.items() if ok)
     if filled:
         log.info("backfilled %s onto existing artist %s (id=%d) via %s",
@@ -1497,6 +1505,7 @@ def add_and_sync_artist(
     deezer_id: Optional[int] = None,
     monitor_mode: str = "all",
     resolve_cross_refs: bool = True,
+    origins: Optional[dict] = None,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1518,7 +1527,26 @@ def add_and_sync_artist(
     May raise ValueError (via find_artist_by_any_cross_ref) when the supplied
     cross-refs point at conflicting existing rows — callers decide how to
     surface that.
+
+    `origins` overrides where a *supplied* cross-ref id came from (see
+    artistresolve.ORIGINS). Anything passed as an argument defaults to
+    `'supplied'`, because that is what the word means: POST /artists and the
+    Add page were genuinely handed these ids. `_import_artist_list._do`
+    name-resolves its own ids moments before calling and overrides to
+    `'name'`. The origin must come from the caller and never be inferred here
+    from `source == "musicbrainz"` — that inference is the defect (a guess
+    arriving indistinguishable from a fact), not a shortcut around it.
     """
+    # Every id present as an argument is 'supplied' unless the caller says
+    # otherwise; ids resolved further down add their own origin as they are
+    # found. Caller keys are kept verbatim rather than filtered, so db's
+    # validation still sees (and rejects) a bogus column name.
+    cross_ref_origins: dict[str, str] = dict(origins or {})
+    for _col, _val in (("mb_id", mb_id), ("discogs_id", discogs_id),
+                       ("deezer_id", deezer_id)):
+        if _val is not None:
+            cross_ref_origins.setdefault(_col, artistresolve.ORIGIN_SUPPLIED)
+
     existing = db.find_artist_by_any_cross_ref(
         discogs_id=discogs_id,
         mb_id=mb_id,
@@ -1541,7 +1569,8 @@ def add_and_sync_artist(
             # INSERT collided with.
             "cross_refs_written": _backfill_cross_refs(
                 db, existing["id"], name, "supplied cross-ref",
-                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
 
     # If the caller didn't supply cross-refs for the other sources, fall back
@@ -1549,12 +1578,6 @@ def add_and_sync_artist(
     # so the artist's detail page can link out to every source. Resolve by the
     # de-disambiguated name: the stored name keeps the Discogs "(2)" suffix,
     # but the source catalogs don't know about it, so searching with it misses.
-    # Only ids resolved HERE get an origin. Ids the caller passed in are left
-    # unknown (NULL) for now: at this point a human-supplied MBID and one an
-    # importer name-resolved a moment ago are indistinguishable, and recording
-    # a guess as 'supplied' is the mislabelling that would make the column
-    # untrustworthy. Task 6 threads the caller's own origin in.
-    origins: dict[str, str] = {}
     if resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         # The supplied MB id (when the caller anchors on MusicBrainz) is the
@@ -1573,19 +1596,35 @@ def add_and_sync_artist(
             mb_id, origin = _resolve_mb_guarded(
                 sources, source, source_artist_id, resolve_name)
             if origin:
-                origins["mb_id"] = origin
+                cross_ref_origins["mb_id"] = origin
+            if origin in artistresolve.VERIFIED_ORIGINS:
+                # This branch is the one place authoritative_mb_id was
+                # unconditionally None — the anchor is not MusicBrainz and the
+                # caller supplied no MBID — so both _resolve_distinct calls
+                # below could refuse nothing, on precisely the path that mints
+                # duplicates. An MBID settled by catalogue overlap is evidence,
+                # not a guess, so handing it over only ever turns "never
+                # refuses" into "refuses when it can prove a conflict".
+                #
+                # Deliberately narrower than a supplied id's authority: a
+                # merely name-resolved MBID is NOT promoted here. It keeps the
+                # authority it already has when a caller passes it in (the
+                # 2026-08-01 ruling — demoting there would switch the guard
+                # off and invite fusion), but granting brand-new authority to
+                # a coin flip is a different act, and one nothing here needs.
+                authoritative_mb_id = mb_id
         if source != "deezer" and deezer_id is None:
             deezer_id = _resolve_distinct(
                 sources.deezer, db, resolve_name, "deezer_id",
                 authoritative_mb_id)
             if deezer_id is not None:
-                origins["deezer_id"] = artistresolve.ORIGIN_NAME
+                cross_ref_origins["deezer_id"] = artistresolve.ORIGIN_NAME
         if source != "discogs" and discogs_id is None:
             discogs_id = _resolve_distinct(
                 sources.discogs, db, resolve_name, "discogs_id",
                 authoritative_mb_id)
             if discogs_id is not None:
-                origins["discogs_id"] = artistresolve.ORIGIN_NAME
+                cross_ref_origins["discogs_id"] = artistresolve.ORIGIN_NAME
 
     artist_id, created = db.add_artist(
         source=source,
@@ -1597,7 +1636,7 @@ def add_and_sync_artist(
         mb_id=mb_id,
         deezer_id=deezer_id,
         monitor_mode=monitor_mode,
-        origins=origins,
+        origins=cross_ref_origins,
     )
 
     # An artist re-added by its exact (source, source_artist_id) with no
@@ -1627,7 +1666,8 @@ def add_and_sync_artist(
             # the reason to give it one.
             "cross_refs_written": _backfill_cross_refs(
                 db, artist_id, name, "dedup on add",
-                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id),
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
 
     try:
@@ -2985,6 +3025,10 @@ def _import_artist_list(
 
     def _do(artist: dict) -> dict:
         if artist.get("mbid"):
+            # No origins override: the feed handed us this MBID, so it is
+            # 'supplied' in the only sense the column claims — we did not
+            # guess it. Whether Last.fm guessed it is Last.fm's business and
+            # not something this row can honestly assert either way.
             result = add_and_sync_artist(
                 sources, db,
                 source="musicbrainz",
@@ -3012,6 +3056,11 @@ def _import_artist_list(
                 # is better than a row nobody can.
                 return {"status": "ambiguous", "ambiguous": ambiguous}
             if mb_id:
+                # Name-resolved a line ago, so it arrives at
+                # add_and_sync_artist looking exactly like an operator-supplied
+                # MBID. Saying so is the whole of Defect C: the row records
+                # that its identity is an inference, and the merge page can
+                # show an operator which ids to distrust.
                 result = add_and_sync_artist(
                     sources, db,
                     source="musicbrainz",
@@ -3019,6 +3068,7 @@ def _import_artist_list(
                     name=artist["name"],
                     mb_id=mb_id,
                     monitor_mode=monitor_mode,
+                    origins={"mb_id": artistresolve.ORIGIN_NAME},
                 )
             else:
                 try:
@@ -3033,6 +3083,7 @@ def _import_artist_list(
                         name=artist["name"],
                         deezer_id=deezer_id,
                         monitor_mode=monitor_mode,
+                        origins={"deezer_id": artistresolve.ORIGIN_NAME},
                     )
                 else:
                     try:
@@ -3047,6 +3098,7 @@ def _import_artist_list(
                             name=artist["name"],
                             discogs_id=discogs_id,
                             monitor_mode=monitor_mode,
+                            origins={"discogs_id": artistresolve.ORIGIN_NAME},
                         )
                     else:
                         return {"status": "unresolved"}
