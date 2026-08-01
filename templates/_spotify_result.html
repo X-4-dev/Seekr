@@ -1,4 +1,4 @@
-{% from "_import_result_row.html" import result_row, ambiguous_row %}
+{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row %}
 {% if error %}
   <div class="error-box">{{ error }}</div>
 {% elif summary is not none %}
@@ -12,6 +12,7 @@
       {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
       {{ result_row("Not found on any source (skipped)", summary.no_mbid, summary.no_mbid_names) }}
       {{ ambiguous_row(summary.ambiguous, summary.ambiguous_details) }}
+      {{ namesake_row(summary.namesakes, summary.namesake_details) }}
       {% if summary.failed %}
       <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
       {% endif %}

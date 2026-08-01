@@ -121,8 +121,14 @@ def choose_by_catalogue_size(counts: Mapping[str, int]) -> tuple[Optional[str], 
     add either — or both — by MBID once told.
     """
     ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    # Which of the losers are artists in their own right rather than parody
+    # uploads. Reported even when a winner is found: the caller imports one
+    # entity and the operator hears nothing about the others, so a real
+    # same-named artist would be passed over in silence — and knowing they
+    # exist is the whole point of holding two of them apart. Filled in once
+    # the winner is known, below.
     evidence = {"counts": dict(counts), "winner": None,
-                "reason": REASON_ONE_CATALOGUE}
+                "notable_rivals": [], "reason": REASON_ONE_CATALOGUE}
 
     def refuse(reason: str) -> tuple[Optional[str], dict]:
         evidence["reason"] = reason
@@ -139,6 +145,9 @@ def choose_by_catalogue_size(counts: Mapping[str, int]) -> tuple[Optional[str], 
         return refuse(REASON_RIVAL_CATALOGUES)
 
     evidence["winner"] = leader_id
+    evidence["notable_rivals"] = [
+        mb_id for mb_id, n in ranked[1:] if n >= CATALOGUE_FLOOR
+    ]
     return leader_id, evidence
 
 

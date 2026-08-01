@@ -14,6 +14,7 @@ missing key is an error here even though it never is in production.
 
 from __future__ import annotations
 
+import re
 import unittest
 
 import jinja2
@@ -36,6 +37,8 @@ RESULT_TEMPLATES = [
 
 PUNK = "11111111-1111-1111-1111-111111111111"
 DNB = "22222222-2222-2222-2222-222222222222"
+GRUNGE = "33333333-3333-3333-3333-333333333333"
+SIXTIES = "44444444-4444-4444-4444-444444444444"
 
 
 def _summary(**kw):
@@ -54,6 +57,7 @@ def _summary(**kw):
         "failed": 0, "errors": [], "resync_existing": False,
         "added_names": ["Someone"], "already_existing_names": [],
         "no_mbid_names": [], "ambiguous_names": [], "ambiguous_details": [],
+        "namesakes": 0, "namesake_details": [],
         "genres_albums_tagged": 0, "url": "", "tracks": 0, "skipped": 0,
         "matched": 0, "unmatched_names": [], "unmatched": 0,
     }
@@ -79,6 +83,137 @@ def _ambiguous_summary():
                           "mb_id": None}],
         }],
     )
+
+
+def _namesake_summary():
+    """A name the catalogue rule settled, passing over a real artist.
+
+    The measured shape: 'Nirvana' imports the grunge band (587 release
+    groups) and the 1960s UK band (19) is passed over in silence.
+    """
+    return _summary(
+        added=1, added_names=["Nirvana"], namesakes=1,
+        namesake_details=[{
+            "name": "Nirvana",
+            "chosen": {"mb_id": GRUNGE, "name": "Nirvana", "score": 100,
+                       "exact": True, "release_groups": 587,
+                       "disambiguation": "1980s–1990s US grunge band"},
+            "others": [
+                {"mb_id": SIXTIES, "name": "Nirvana", "score": 75,
+                 "exact": True, "release_groups": 19,
+                 "disambiguation": "60s band from the UK"},
+            ],
+        }],
+    )
+
+
+class NamesakeRowTest(unittest.TestCase):
+    """The quiet half of the ambiguity problem.
+
+    When the catalogue rule settles a name it imports the winner and says
+    nothing about the rival. Measured on 400 popular names, 22 of the 99 it
+    settled passed over an artist with a genuine catalogue — so the operator
+    who wants two same-named artists held apart is never told the second
+    exists. This row is the only thing that tells them.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        # Whitespace-normalised: the templates wrap labels across lines for
+        # readability, so a raw assertIn on a phrase is really an assertion
+        # about indentation.
+        html = self.env.get_template(name).render(
+            summary=summary, error=None, request=None,
+        )
+        return re.sub(r"\s+", " ", html)
+
+    def _namesake_block(self, html):
+        """Just the namesake row. Sibling rows carry words like "skipped" in
+        their own labels, so a page-wide assertion about wording is
+        meaningless."""
+        m = re.search(r'<details class="result-names" data-row="namesake">'
+                      r'[\s\S]*?</details>', html)
+        self.assertIsNotNone(m, "the namesake row did not render")
+        return m.group(0)
+
+    def test_every_panel_shows_the_namesake_note(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _namesake_summary())
+                self.assertIn("another artist shares the name", html)
+                self.assertIn("60s band from the UK", html)
+
+    def test_it_names_both_the_imported_one_and_the_passed_over_one(self):
+        # A note that only said "there are others" would send the operator
+        # back to MusicBrainz to work out which one they got.
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn("1980s–1990s US grunge band", html)
+        self.assertIn("587 releases", html)
+        self.assertIn("19 releases", html)
+
+    def test_the_passed_over_mbid_is_shown_for_adding_by_hand(self):
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn(SIXTIES, html)
+
+    def test_no_namesakes_renders_a_bare_count(self):
+        # The common case by far — 77 of 99 settled names pass over nothing
+        # but parody uploads, which are filtered out upstream.
+        html = self._render(RESULT_TEMPLATES[0], _summary())
+        self.assertNotIn("60s band from the UK", html)
+
+    def test_it_does_not_read_as_a_failure(self):
+        # These imports SUCCEEDED. Wording that implied otherwise would send
+        # the operator hunting for a problem that is not there.
+        block = self._namesake_block(
+            self._render(RESULT_TEMPLATES[0], _namesake_summary()))
+        for word in ("Failed", "Skipped", "skipped", "could not", "refused"):
+            self.assertNotIn(word, block)
+        self.assertIn("Imported:", block)
+
+
+class MusicBrainzLinkTest(unittest.TestCase):
+    """Candidate names link to MusicBrainz, in a new tab.
+
+    Deciding between two same-named artists means reading their MB pages.
+    Navigating away in the same tab would lose the panel — its state is in
+    memory and there is no history entry to come back to.
+    """
+
+    def setUp(self):
+        self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
+
+    def _render(self, name, summary):
+        return self.env.get_template(name).render(
+            summary=summary, error=None, request=None,
+        )
+
+    def test_a_refused_candidate_links_to_its_musicbrainz_page(self):
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertIn(
+                    f'href="https://musicbrainz.org/artist/{PUNK}"', html)
+                self.assertIn(
+                    f'href="https://musicbrainz.org/artist/{DNB}"', html)
+
+    def test_a_namesake_links_too(self):
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn(f'href="https://musicbrainz.org/artist/{SIXTIES}"', html)
+        self.assertIn(f'href="https://musicbrainz.org/artist/{GRUNGE}"', html)
+
+    def test_links_open_in_a_new_tab(self):
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('target="_blank"', html)
+
+    def test_new_tab_links_cannot_reach_back(self):
+        # target="_blank" without this hands the opened page a live handle on
+        # this one via window.opener.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('rel="noopener noreferrer"', html)
+        self.assertEqual(html.count('target="_blank"'),
+                         html.count('rel="noopener noreferrer"'))
 
 
 class AmbiguityRowTest(unittest.TestCase):

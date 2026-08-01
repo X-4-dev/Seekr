@@ -26,6 +26,23 @@
    the library. The release count is what makes this a decision rather than a
    coin flip: the guard only refuses when two candidates BOTH have real
    catalogues, so seeing "85 releases" against "63 releases" is seeing why. #}
+{# One MusicBrainz candidate, as a line the operator can actually judge: the
+   name links straight to its MB page in a NEW TAB, because deciding between
+   two same-named artists means reading their pages, and losing the import
+   panel to do it would lose the list itself — the panel's state is in memory
+   and there is no history to come back to.
+
+   rel="noopener noreferrer" because target="_blank" otherwise hands the
+   opened page a live handle on this one. #}
+{% macro mb_candidate(c) -%}
+<a href="https://musicbrainz.org/artist/{{ c.mb_id }}" target="_blank"
+   rel="noopener noreferrer">{{ c.name }}</a>
+{%- if c.disambiguation %} <em>({{ c.disambiguation }})</em>{% endif %}
+{%- if c.release_groups is not none %}
+<span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
+{%- endif %}
+{%- endmacro %}
+
 {% macro ambiguous_row(count, details) %}
   {% if details %}
   <li class="result">
@@ -38,11 +55,7 @@
           <strong>{{ d.name }}</strong>
           <ul>
             {% for c in d.candidates %}
-            <li><code>{{ c.mb_id }}</code> — {{ c.name }}{% if c.disambiguation %}
-              <em>({{ c.disambiguation }})</em>{% endif %}
-              {%- if c.release_groups is not none %}
-              <span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
-              {%- endif %}</li>
+            <li><code>{{ c.mb_id }}</code> — {{ mb_candidate(c) }}</li>
             {% endfor %}
           </ul>
           {% if d.existing %}
@@ -58,5 +71,47 @@
   {% else %}
   <li class="result"><span class="rname">Several artists share this name (add
     by MusicBrainz id)</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+
+{# The quiet half of the same problem. When MusicBrainz holds several entities
+   of a name, the guard settles it by catalogue size and imports the winner —
+   which is right for "The Beatles" against a parody upload, but means a real
+   same-named artist is passed over with nothing said. Measured on 400 popular
+   names: 99 settled that way, and 22 of them passed over an artist with a
+   genuine catalogue (the 1960s UK Nirvana, the experimental composer Chris
+   Brown, the 70s Belgian Placebo).
+
+   These imports SUCCEEDED — this is a note, not a bucket of failures, and it
+   is worded so nobody reads it as one. Fragments are filtered out upstream by
+   CATALOGUE_FLOOR, so every line here is an artist worth knowing about. #}
+{% macro namesake_row(count, details) %}
+  {% if details %}
+  <li class="result">
+    {# data-row lets a test assert about THIS row rather than the whole
+       panel — "skipped" appears in a sibling row's label, so a page-wide
+       assertion about wording proves nothing. #}
+    <details class="result-names" data-row="namesake">
+      <summary><span class="rname">Imported, but another artist shares the
+        name</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for d in details %}
+        <li>
+          <strong>{{ d.name }}</strong>
+          <ul>
+            <li>Imported: {{ mb_candidate(d.chosen) }}</li>
+            {% for c in d.others %}
+            <li class="muted">Also on MusicBrainz: {{ mb_candidate(c) }}
+              — <code>{{ c.mb_id }}</code></li>
+            {% endfor %}
+          </ul>
+        </li>
+        {% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">Imported, but another artist shares
+    the name</span><strong>{{ count }}</strong></li>
   {% endif %}
 {% endmacro %}

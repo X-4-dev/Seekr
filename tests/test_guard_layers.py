@@ -99,8 +99,9 @@ class Layer1DisabledTest(_LayerFixture):
 
     def _resolve_like_before(self, sources, db, name):
         # Exactly what _resolve_mb_anchor did before the guard: take the
-        # best-scoring exact match and report nothing.
-        return PUNK, None
+        # best-scoring exact match and report nothing — no refusal, and no
+        # namesake note either, since the old code never looked.
+        return PUNK, None, None
 
     def test_the_forced_guess_is_still_recorded_as_a_guess(self):
         # NOTE ON SCOPE. The plan's Task 8 asked Layer 3 to *refuse* to treat

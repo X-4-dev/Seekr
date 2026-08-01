@@ -1178,6 +1178,67 @@ class AnchorAmbiguityGuardTest(unittest.TestCase):
         self.assertEqual(summary["ambiguous"], 0)
         self.assertEqual(calls[0]["mb_id"], "fab-four")
 
+    def test_a_settled_name_reports_the_artist_it_passed_over(self):
+        # The quiet half. 'Nirvana' imports the grunge band on catalogue
+        # size, but the 1960s UK band is a real artist — and the operator who
+        # wants two same-named artists held apart can only decide to hold
+        # them if something says the second one exists.
+        artists = [{"name": "Nirvana", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("grunge", "Nirvana", 100,
+                                   disambiguation="US grunge band"),
+                        _candidate("sixties", "Nirvana", 75,
+                                   disambiguation="60s band from the UK")],
+            rg_counts={"grunge": 587, "sixties": 19},
+        )
+        with patch.object(sync, "add_and_sync_artist",
+                          return_value={"status": "ok", "existed_by": None,
+                                        "artist_id": 5, "albums_synced": 1,
+                                        "tracks_fetched": 0}):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "grunge", 25)
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["ambiguous"], 0)
+        self.assertEqual(summary["namesakes"], 1)
+        note = summary["namesake_details"][0]
+        self.assertEqual(note["chosen"]["mb_id"], "grunge")
+        self.assertEqual([o["mb_id"] for o in note["others"]], ["sixties"])
+        self.assertEqual(note["others"][0]["release_groups"], 19)
+
+    def test_a_fragment_is_not_reported_as_a_namesake(self):
+        # 77 of the 99 settled names passed over nothing but parody uploads
+        # and one-single acts. Reporting those would bury the 22 that matter.
+        artists = [{"name": "The Beatles", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("fab", "The Beatles", 100),
+                        _candidate("parody", "The Beatles", 56,
+                                   disambiguation="SiIvaGunner collab")],
+            rg_counts={"fab": 1042, "parody": 1},
+        )
+        with patch.object(sync, "add_and_sync_artist",
+                          return_value={"status": "ok", "existed_by": None,
+                                        "artist_id": 6, "albums_synced": 1,
+                                        "tracks_fetched": 0}):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "rock", 25)
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["namesakes"], 0)
+        self.assertEqual(summary["namesake_details"], [])
+
+    def test_an_unambiguous_name_reports_no_namesakes(self):
+        # Nothing searched for rivals, so nothing may claim there are none
+        # OR that there are some. The bucket stays empty.
+        artists = [{"name": "NoId", "mbid": None}]
+        sources = self._sources(artists)
+        sources.musicbrainz = _FakeResolver(
+            candidates=[_candidate("only-one", "NoId", 100)])
+        with patch.object(sync, "add_and_sync_artist",
+                          return_value={"status": "ok", "existed_by": None,
+                                        "artist_id": 7, "albums_synced": 0,
+                                        "tracks_fetched": 0}):
+            summary = sync.import_lastfm_tag(sources, _FakeDb(), "x", 25)
+        self.assertEqual(summary["namesakes"], 0)
+
     def test_two_real_artists_sharing_a_name_still_refuse(self):
         # The operator's own case: they own BOTH Justices and want them kept
         # apart. Auto-picking one here would not just guess — the other would
