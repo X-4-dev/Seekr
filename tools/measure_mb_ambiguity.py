@@ -57,10 +57,14 @@ import requests
 # Import from the repo root, the same way the other tools do.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import artistresolve                               # noqa: E402
 from sources.lastfm import LastfmClient           # noqa: E402
 from sources.musicbrainz import MusicBrainzClient  # noqa: E402
 
 USER_AGENT = "seekr-mb-ambiguity-measure/1.0 (+https://github.com/seekr)"
+
+# Matches sync._MB_CANDIDATE_PROBE_CAP.
+PROBE_CAP = 5
 
 # Same sitewide chart tools/import_listenbrainz.py loads, and one of the six
 # importers that funnel through _import_artist_list._do — so its artists are a
@@ -128,7 +132,8 @@ def _measure(
     started = time.time()
     rows: list[dict] = []
     counts = {"searched": 0, "ambiguous": 0, "one_exact": 0,
-              "no_exact": 0, "failed": 0, "skipped_has_mbid": 0}
+              "no_exact": 0, "failed": 0, "skipped_has_mbid": 0,
+              "settled_by_catalogue": 0}
 
     for artist in artists:
         name = artist["name"]
@@ -144,9 +149,24 @@ def _measure(
             continue
 
         counts["searched"] += 1
-        exact = [c for c in candidates if c["exact"]]
+        # The guard's own rule, imported rather than restated: a measurement
+        # that reimplements the thing it measures stops being a measurement
+        # the moment either copy changes. narrow_by_punctuation is exactly
+        # what sync._resolve_mb_anchor applies before counting.
+        exact = artistresolve.narrow_by_punctuation(
+            name, [c for c in candidates if c["exact"]])
         if len(exact) >= 2:
-            verdict = "ambiguous"
+            # Same second step the guard takes: ask each candidate what it
+            # has released. Costs one request per candidate and only on an
+            # ambiguous name, which is exactly the production budget.
+            probed = exact[:PROBE_CAP]
+            rg_counts = {c["mb_id"]: mb.release_group_count(c["mb_id"])
+                         for c in probed}
+            winner, size_evidence = artistresolve.choose_by_catalogue_size(
+                rg_counts)
+            verdict = "one_exact" if winner else "ambiguous"
+            if winner:
+                counts["settled_by_catalogue"] += 1
         elif len(exact) == 1:
             verdict = "one_exact"
         else:
@@ -156,6 +176,7 @@ def _measure(
         row = {"name": name, "verdict": verdict, "exact": len(exact),
                "candidates": len(candidates)}
         if verdict == "ambiguous":
+            row["release_groups"] = rg_counts
             # The disambiguation comments are what an operator would use to
             # pick by hand, so they are the interesting part of the report.
             row["entities"] = [
@@ -212,6 +233,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     c = result["counts"]
     print(
         f"\nsearched {c['searched']} name(s) in {result['elapsed_s']}s\n"
+        f"  settled by catalogue size (imports normally):  "
+        f"{c['settled_by_catalogue']}\n"
         f"  ambiguous (would now be reported, not added): {c['ambiguous']}"
         f"  = {result['rate'] * 100:.1f}%\n"
         f"  exactly one exact match (unchanged):          {c['one_exact']}\n"
