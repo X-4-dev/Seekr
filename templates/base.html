@@ -94,7 +94,7 @@
            top-level slot of its own. #}
         {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active in ['queue', 'imports'] else '' }}">Queue</a>{% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'duplicate-artists'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'duplicate-artists', 'mixed-discography'] %}
         <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
           <div class="nav-group__menu">
@@ -105,6 +105,7 @@
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
             <a href="/ui/empty-artists" class="{{ 'active' if nav_active == 'empty-artists' else '' }}">Empty artists</a>
             <a href="/ui/duplicate-artists" class="{{ 'active' if nav_active == 'duplicate-artists' else '' }}">Duplicate artists</a>
+            <a href="/ui/mixed-discography" class="{{ 'active' if nav_active == 'mixed-discography' else '' }}">Mixed discography</a>
           </div>
         </details>
         {% endif %}

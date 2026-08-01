@@ -57,6 +57,7 @@ from fastapi.responses import (
 from fastapi.templating import Jinja2Templates
 
 import art_cache
+import artistsplit
 import downloader
 import settings as settings_catalog
 import storage
@@ -3530,6 +3531,185 @@ def duplicate_artists_merge(
         # on the next sync. Linking straight to the artist puts that one
         # click away instead of leaving the operator to find the row again.
         artist_id=survivor_id,
+    )
+
+
+# Session key for the mixed-discography page's one-shot outcome banner.
+_SPLIT_FLASH = "mixed_discography_flash"
+
+
+def _mixed_discography_redirect(
+    request: Request,
+    *, notice: Optional[str] = None, error: Optional[str] = None,
+    artist_id: Optional[int] = None,
+) -> RedirectResponse:
+    """Redirect carrying a one-shot outcome message.
+
+    In the session, not the query string, for the same reason the merge page
+    does it (see _duplicate_artists_redirect): this page authorises an
+    irreversible change, and a query-string banner has no provenance — any link
+    an admin follows could put a fake success on it. The session cookie is
+    signed. Plain text only; the artist id rides as a bare int so the template
+    builds the link and no markup passes through the flash.
+    """
+    request.session[_SPLIT_FLASH] = {
+        "notice": notice, "error": error, "artist_id": artist_id,
+    }
+    return RedirectResponse("/ui/mixed-discography", status_code=_SEE_OTHER)
+
+
+@router.get("/ui/mixed-discography", include_in_schema=False)
+def mixed_discography_page(request: Request):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    flash = request.session.pop(_SPLIT_FLASH, None) or {}
+    return templates.TemplateResponse(
+        request, "mixed_discography.html",
+        _ctx(request, nav_active="mixed-discography",
+             findings=db.split_findings(),
+             notice=flash.get("notice"), error=flash.get("error"),
+             split_artist_id=flash.get("artist_id")),
+    )
+
+
+@router.post("/ui/mixed-discography/dismiss", include_in_schema=False)
+def mixed_discography_dismiss(
+    request: Request,
+    csrf: str = Form(""),
+    artist_id: int = Form(...),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    request.app.state.db.dismiss_split_finding(artist_id)
+    return _mixed_discography_redirect(
+        request, notice="Marked as one artist. It won't be reported again "
+                        "unless one of its ids changes.")
+
+
+@router.post("/ui/mixed-discography/preview", include_in_schema=False)
+def mixed_discography_preview(
+    request: Request,
+    csrf: str = Form(""),
+    artist_id: int = Form(...),
+    move_source: str = Form(...),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if move_source not in artistsplit.XREF_OF_SOURCE:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return Response(status_code=status.HTTP_404_NOT_FOUND)
+    proposal = artistsplit.propose_split(
+        db.get_albums_for_artist(artist_id), {move_source})
+    # What choosing an existing row would cost. A moving title that row already
+    # holds is not moved but COLLAPSED into its twin (db.split_artist step 2,
+    # so the UPDATE cannot violate UNIQUE(artist_id, normalized_title)) —
+    # nothing is lost, but an album row disappears, and this page's promise is
+    # that a split deletes nothing. Named per candidate target before the
+    # operator picks one, because the choice is what decides it.
+    #
+    # db.split_artist(dry_run=True) is the exact answer, and cannot be used
+    # here: this preview renders before the target OR the album selection
+    # exists. The split route reports what actually collapsed afterwards.
+    moving_titles = {a["normalized_title"] for a in proposal["move"]}
+    same_named = [
+        row for row in db.artists_by_normalized_name(artist["normalized_name"])
+        if row["id"] != artist_id
+    ]
+    held_by_target = {}
+    for row in same_named:
+        shared = sorted(
+            a["title"] for a in db.get_albums_for_artist(row["id"])
+            if a["normalized_title"] in moving_titles)
+        if shared:
+            held_by_target[row["id"]] = shared
+    owned_moving = [a["title"] for a in proposal["move"] if a.get("owned")]
+    # Same-name MusicBrainz candidates, so the operator can anchor the new row
+    # on the right entity. Best-effort: a slow or unavailable MusicBrainz must
+    # render the preview without candidates rather than block it.
+    candidates = []
+    try:
+        candidates = request.app.state.sources.musicbrainz \
+            .search_artist_candidates(artist["name"])
+    except Exception:
+        log.exception("MB candidate lookup failed for %s", artist["name"])
+    return templates.TemplateResponse(
+        request, "_split_preview.html",
+        _ctx(request, artist=artist, proposal=proposal,
+             move_source=move_source,
+             move_xref=artistsplit.XREF_OF_SOURCE[move_source],
+             same_named=same_named, held_by_target=held_by_target,
+             owned_moving=owned_moving, candidates=candidates),
+    )
+
+
+@router.post("/ui/mixed-discography/split", include_in_schema=False)
+def mixed_discography_split(
+    request: Request,
+    csrf: str = Form(""),
+    artist_id: int = Form(...),
+    move_xrefs: list[str] = Form(default=[]),
+    album_ids: list[int] = Form(default=[]),
+    target_kind: str = Form("new"),
+    target_artist_id: str = Form(""),
+    target_mb_id: str = Form(""),
+    target_name: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if target_kind == "existing":
+        try:
+            target = {"artist_id": int(target_artist_id)}
+        except ValueError:
+            return _mixed_discography_redirect(
+                request,
+                error=f"Split refused: {target_artist_id!r} is not an artist id.")
+    else:
+        if not target_mb_id or not target_name:
+            return _mixed_discography_redirect(
+                request,
+                error="Split refused: choose the MusicBrainz artist the moved "
+                      "releases belong to.")
+        target = {"source": "musicbrainz", "source_artist_id": target_mb_id,
+                  "name": target_name}
+    db = request.app.state.db
+    # The same lock the merge and empty-artists sweeps hold: a sync running for
+    # this row mid-split could re-create the albums it is giving away.
+    if not _artist_sync_lock.acquire(blocking=False):
+        return _mixed_discography_redirect(
+            request,
+            error="An artist sync is running — try the split again once it "
+                  "finishes.")
+    try:
+        plan = db.split_artist(
+            artist_id, move_xrefs=move_xrefs, move_album_ids=album_ids,
+            target=target)
+    except ValueError as exc:
+        return _mixed_discography_redirect(request, error=f"Split refused: {exc}")
+    finally:
+        _artist_sync_lock.release()
+    # len(plan["moves"]) is what was ASKED for. Anything the target already
+    # held was collapsed into its own copy instead of arriving as a row, so
+    # reporting the request as the outcome would overstate it by exactly the
+    # albums that no longer exist — the one loss this page can inflict.
+    name = plan["target"]["name"]
+    collapsed = plan["collapsed"]
+    notice = f"Moved {len(plan['moves']) - len(collapsed)} release(s) to {name}."
+    if collapsed:
+        notice += (f" {len(collapsed)} merged into release(s) {name} already "
+                   f"had, keeping the copy that was already there.")
+    return _mixed_discography_redirect(
+        request, notice=notice + " Both artists were kept.",
+        artist_id=plan["target"]["id"],
     )
 
 

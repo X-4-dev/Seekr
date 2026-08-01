@@ -1000,6 +1000,38 @@ def _m023_artist_cross_ref_origin(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m024_artist_split_findings(conn: sqlite3.Connection) -> None:
+    """Rows that sync observed holding two artists' catalogues.
+
+    One row per artist (PK on artist_id): a later sync restates the same
+    question rather than adding a second one, so the upsert in db.py overwrites.
+    `signature` names the cross-reference id pair the finding is about, which is
+    what makes a dismissal precise — if either id changes the row is a different
+    question and the dismissal lapses (db.record_split_finding).
+
+    `evidence` is a JSON blob rather than columns: it is display-only, never
+    queried, and its shape is artistsplit's business.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS artist_split_findings (
+            artist_id    INTEGER PRIMARY KEY
+                REFERENCES artists(id) ON DELETE CASCADE,
+            signature    TEXT NOT NULL,
+            detected_at  TEXT NOT NULL,
+            evidence     TEXT NOT NULL,
+            dismissed_at TEXT
+        );
+
+        -- The page lists open findings only; this keeps that an index seek
+        -- rather than a scan of every finding ever recorded.
+        CREATE INDEX IF NOT EXISTS idx_split_findings_open
+            ON artist_split_findings(detected_at)
+            WHERE dismissed_at IS NULL;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1024,6 +1056,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("021_album_search_index", _m021_album_search_index, False),
     ("022_artists_dead_probe_index", _m022_artists_dead_probe_index, False),
     ("023_artist_cross_ref_origin", _m023_artist_cross_ref_origin, False),
+    ("024_artist_split_findings", _m024_artist_split_findings, False),
 ]
 
 

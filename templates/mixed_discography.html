@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Mixed discography</h1>
+
+{# Rows where two sources each returned a real catalogue and shared NO title.
+   That is the shape of one row holding two artists: a name-resolved id
+   attached a namesake's entity and the next sync pulled their releases in.
+   Only zero overlap is reported — partial overlap is one artist seen through
+   two catalogues, which is why the tracklist dedup cannot close these. #}
+<p class="muted">Sync found these rows holding releases from two artists that
+  share a name. Splitting keeps both artists — nothing is deleted.</p>
+
+{% if notice %}<p class="notice">{{ notice }}
+  {% if split_artist_id %}<a href="/ui/artists/{{ split_artist_id }}">View the new artist</a>{% endif %}</p>{% endif %}
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+
+{% if not findings %}
+<p class="muted">Nothing to report.</p>
+{% endif %}
+
+{% for f in findings %}
+<article class="card">
+  <h2><a href="/ui/artists/{{ f.artist_id }}">{{ f.name }}</a></h2>
+  <ul class="evidence">
+    {% for source, count in (f.evidence.counts or {}).items() %}
+    <li><strong>{{ source }}</strong> id <code>{{ f.evidence.xrefs[source] }}</code>
+      returned {{ count }} release{{ "" if count == 1 else "s" }}</li>
+    {% endfor %}
+    <li>Shared titles: <strong>{{ f.evidence.shared }}</strong></li>
+  </ul>
+
+  <form hx-post="/ui/mixed-discography/preview"
+        hx-target="#preview-{{ f.artist_id }}" hx-swap="innerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="artist_id" value="{{ f.artist_id }}">
+    <label>Move the releases of:
+      <select name="move_source">
+        {% for source in (f.evidence.counts or {}) %}
+        <option value="{{ source }}">{{ source }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="submit">Review split…</button>
+  </form>
+
+  <form method="post" action="/ui/mixed-discography/dismiss">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="artist_id" value="{{ f.artist_id }}">
+    <button type="submit" class="secondary">These are one artist</button>
+  </form>
+
+  <div id="preview-{{ f.artist_id }}"></div>
+</article>
+{% endfor %}
+{% endblock %}

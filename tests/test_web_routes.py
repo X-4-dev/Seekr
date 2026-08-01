@@ -6359,5 +6359,300 @@ class StatusStripTest(_RouteFixture):
         self.assertEqual(r.text.strip(), "")
 
 
+_SPLIT_PUNK = "11111111-1111-4111-8111-111111111111"
+_SPLIT_OTHER = "33333333-3333-4333-8333-333333333333"
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class MixedDiscographyRouteTest(_RouteFixture):
+    """/ui/mixed-discography's list, dismiss, preview and split routes.
+
+    artistsplit and db.split_artist are covered by their own modules; these
+    tests are about ROUTE and TEMPLATE wiring. Jinja renders a missing key as
+    a blank rather than raising, so the template assertions here are the only
+    thing guarding the page's evidence panel."""
+
+    def setUp(self):
+        super().setUp()
+        # The outcome banner rides in the session cookie, Secure by default
+        # (main.py:838); TestClient drops a Secure cookie over plain http.
+        self.client.base_url = "https://testserver"
+        # _RouteFixture provides self.db and self.client, but NOT _login or
+        # any user rows — those are per-class throughout this module (see
+        # RoleAccessTest). The admin-path tests below authenticate with
+        # _HEADERS; only the negative test needs a real non-admin session.
+        self.db.create_user(
+            "dl", webauth.hash_password("dlpass1234"), "downloader", "Downie")
+        self.artist_id, _ = self.db.add_artist(
+            source="deezer", source_artist_id="410770", name="Culture Shock",
+            deezer_id=410770, mb_id=_SPLIT_PUNK, monitor_mode="all")
+        self.db.record_split_finding(self.artist_id, {
+            "sources": ("deezer", "musicbrainz"),
+            "xrefs": {"deezer": 410770, "musicbrainz": _SPLIT_PUNK},
+            "counts": {"deezer": 89, "musicbrainz": 12}, "shared": 0})
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_page_lists_the_finding_with_its_counts(self):
+        r = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Culture Shock", r.text)
+        self.assertIn("89", r.text)
+        self.assertIn("12", r.text)
+
+    def test_page_is_denied_to_a_downloader(self):
+        # A real downloader session, and deliberately NO _HEADERS: the API key
+        # satisfies _require_admin, so sending it would test nothing.
+        #
+        # webauth's downloader allowlist is default-deny, so a new admin page
+        # is protected the moment it exists — the middleware bounces the GET
+        # with a 303 to /ui rather than 403ing it (403 is for mutations; see
+        # RoleAccessTest). follow_redirects MUST be off: following the bounce
+        # lands on /ui and returns 200, which is what a careless version of
+        # this test asserts against and passes for the wrong reason.
+        r = self.client.post(
+            "/login", data={"username": "dl", "password": "dlpass1234"},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        r = self.client.get("/ui/mixed-discography", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/ui", r.headers["location"])
+        # And the handler's own gate refuses too, independently of the
+        # middleware — defense in depth, the way _require_admin is meant.
+        self.assertNotIn("Mixed discography", self.client.get(
+            "/ui", follow_redirects=False).text)
+
+    def test_dismiss_hides_it(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/dismiss", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id},
+                follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        self.assertNotIn("Culture Shock", page.text)
+
+    def test_dismiss_without_csrf_is_refused(self):
+        r = self.client.post(
+            "/ui/mixed-discography/dismiss", headers=_HEADERS,
+            data={"csrf": "wrong", "artist_id": self.artist_id},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(len(self.db.split_findings()), 1)
+
+    def test_preview_renders_the_proposal(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Whatever", source="deezer", deezer_album_id=5001),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Time Flies", r.text)
+        # The Deezer-only album is not offered as moving.
+        self.assertNotIn("Whatever", r.text)
+
+    def test_preview_surfaces_an_album_carrying_both_sides(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Sequence", mb_release_group_id="rg3",
+                         deezer_album_id=88123),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertIn("Sequence", r.text)
+        # Literal template text is not autoescaped (only interpolation is),
+        # so the apostrophe reaches the page as itself.
+        self.assertIn("can't settle", r.text)
+        self.assertIn("deezer + musicbrainz", r.text)
+        # It is offered UNTICKED: an album the evidence cannot place must not
+        # move by default.
+        self.assertRegex(
+            r.text, r'name="album_ids" value="\d+">\s*\n\s*Sequence')
+
+    def test_split_refusal_reaches_the_banner_as_a_sentence(self):
+        # Moving everything is refused by db.split_artist; the operator must
+        # get a sentence, not a 500.
+        self.db.upsert_albums(
+            self.artist_id, [_route_album("Time Flies",
+                                          mb_release_group_id="rg1")])
+        albums = self.db.get_albums_for_artist(self.artist_id)
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id", "deezer_id"],
+                      "album_ids": [a["id"] for a in albums],
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        self.assertIn("nothing behind", html.unescape(page.text))
+
+    def test_split_moves_the_albums_and_reports_it(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Whatever", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        self.assertIn("Moved 1 release", html.unescape(page.text))
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(self.artist_id)],
+            ["Whatever"])
+        # And the finding it answered is gone.
+        self.assertEqual(self.db.split_findings(), [])
+
+    def test_split_needs_a_musicbrainz_choice_for_a_new_row(self):
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": [],
+                      "target_kind": "new", "target_mb_id": "",
+                      "target_name": ""},
+                follow_redirects=False)
+        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        self.assertIn("choose the MusicBrainz artist",
+                      html.unescape(page.text))
+
+    def test_split_without_csrf_is_refused(self):
+        r = self.client.post(
+            "/ui/mixed-discography/split", headers=_HEADERS,
+            data={"csrf": "wrong", "artist_id": self.artist_id,
+                  "move_xrefs": ["mb_id"], "album_ids": [],
+                  "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                  "target_name": "Culture Shock"},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
+                         _SPLIT_PUNK)
+
+    # --- Splitting INTO AN EXISTING ROW ------------------------------------
+    #
+    # The destructive path, and the one the tests above never walk. A moving
+    # title the target already holds is not moved: db.split_artist collapses
+    # it into the target's twin (_merge_album_group) so the UPDATE cannot
+    # violate UNIQUE(artist_id, normalized_title). Nothing is lost -- files,
+    # ids and genres are absorbed and the victim's title becomes an alias --
+    # but an album ROW disappears, and this page's whole promise is that a
+    # split deletes nothing. The operator has to be told, before and after.
+
+    def _existing_twin(self, *, titles=("Time Flies",)):
+        """A second same-named row already holding `titles`."""
+        twin_id, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=_SPLIT_OTHER,
+            name="Culture Shock", monitor_mode="none")
+        self.db.upsert_albums(twin_id, [
+            _route_album(t, mb_release_group_id=f"rg-twin-{i}")
+            for i, t in enumerate(titles)])
+        return twin_id
+
+    def test_preview_names_the_titles_an_existing_row_already_holds(self):
+        self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        page = html.unescape(r.text)
+        self.assertIn("already has", page)
+        # The colliding title is named; the one that moves cleanly is not
+        # dragged into the warning with it.
+        self.assertRegex(page, r"already has[^<]*Time Flies")
+        self.assertNotRegex(page, r"already has[^<]*Go Wild")
+
+    def test_preview_warns_that_owned_releases_are_moving(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1")])
+        album = self.db.get_albums_for_artist(self.artist_id)[0]
+        self.db.set_owned(album["id"], True)
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertIn("you own", html.unescape(r.text))
+
+    def test_split_into_an_existing_row_reports_what_collapsed(self):
+        twin_id = self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] in ("Time Flies", "Go Wild")]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "existing", "target_artist_id": twin_id},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+        # One relocated, one absorbed. "Moved 2" is the lie this test exists
+        # to prevent -- only one album row actually arrived.
+        self.assertIn("Moved 1 release", page)
+        self.assertIn("merged into", page)
+        self.assertEqual(
+            sorted(a["title"] for a in self.db.get_albums_for_artist(twin_id)),
+            ["Go Wild", "Time Flies"])
+
+    def test_split_refuses_a_candidate_that_contradicts_the_moving_id(self):
+        # The candidate radio anchors the NEW row; mb_id moving across sets
+        # the same row's mb_id. If they disagree the row would claim one
+        # MusicBrainz artist and sync another, silently.
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_OTHER,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+        self.assertIn("Split refused", page)
+        # And nothing moved.
+        self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
+                         _SPLIT_PUNK)
+        self.assertEqual(
+            sorted(a["title"]
+                   for a in self.db.get_albums_for_artist(self.artist_id)),
+            ["Sequence", "Time Flies"])
+
+
 if __name__ == "__main__":
     unittest.main()

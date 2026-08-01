@@ -27,6 +27,7 @@ from typing import Optional
 
 import art_cache
 import artistresolve
+import artistsplit
 import settings
 from db import Database
 from matching import normalize_title, strip_disambiguation
@@ -779,6 +780,29 @@ def _refresh_similar_safe(
         return 0
 
 
+def _record_split_finding(db: Database, artist_id: int, catalogues: dict) -> None:
+    """Compare what each source returned for this row and record a finding.
+
+    Best-effort, exactly like `_warm_art_for_artist`: this is an observation
+    about a row, and no observation is worth failing a sync or withholding the
+    `synced_at` stamp for. It never raises.
+
+    Nothing is mutated but the finding — detection and the split are separate
+    acts on purpose. Automatic row-splitting would reverse the standing ruling
+    that merging rows is authorised by an operator and not by a catalogue
+    proof, and a systematic false positive run unattended across the library
+    would scatter real discographies silently.
+    """
+    try:
+        finding = artistsplit.catalogue_disagreement(catalogues)
+        if finding is None:
+            db.clear_split_finding(artist_id)
+        else:
+            db.record_split_finding(artist_id, finding)
+    except Exception:
+        log.exception("split detection failed for artist %s", artist_id)
+
+
 def sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -810,6 +834,14 @@ def sync_artist(
 
     report = SyncReport(artist_name=artist["name"])
 
+    # What each source returned for this row's own id, before upsert_albums
+    # flattens them into one artist. This is the only place the per-source
+    # split exists: upsert COALESCEs every source's id onto one album row, so
+    # afterwards "MB returned this" and "both returned this" are the same.
+    # A source whose fetch raised is deliberately absent — an outage must
+    # never read as a disagreement.
+    catalogues: dict[str, dict] = {}
+
     # ----- Presentation metadata (images, bio) -----
     # Staleness-gated and best-effort: its failures log inside and never
     # reach report.errors, so metadata trouble can't block the synced_at
@@ -826,6 +858,10 @@ def sync_artist(
             discogs_records = _collect_discogs(sources, artist["discogs_id"])
             db.upsert_albums(artist_id, discogs_records)
             report.albums_synced += len(discogs_records)
+            catalogues["discogs"] = {
+                "xref": artist["discogs_id"],
+                "titles": {normalize_title(r["title"]) for r in discogs_records},
+            }
         except Exception as exc:
             log.exception("discogs sync failed for %s", artist["name"])
             report.errors.append(f"discogs: {exc}")
@@ -836,6 +872,10 @@ def sync_artist(
             mb_records = _collect_musicbrainz(sources, artist["mb_id"])
             db.upsert_albums(artist_id, mb_records)
             report.albums_synced += len(mb_records)
+            catalogues["musicbrainz"] = {
+                "xref": artist["mb_id"],
+                "titles": {normalize_title(r["title"]) for r in mb_records},
+            }
             # A real artist with a valid mb_id virtually always has at least
             # one release group. Zero here is a strong signal of a config or
             # API-shape bug (e.g. a server-side type filter MB doesn't accept),
@@ -859,9 +899,17 @@ def sync_artist(
             )
             db.upsert_albums(artist_id, dz_records)
             report.albums_synced += len(dz_records)
+            catalogues["deezer"] = {
+                "xref": artist["deezer_id"],
+                "titles": {normalize_title(r["title"]) for r in dz_records},
+            }
         except Exception as exc:
             log.exception("deezer sync failed for %s", artist["name"])
             report.errors.append(f"deezer: {exc}")
+
+    # Every source has answered. Compare them before the track fetch, so a
+    # slow track pass cannot delay recording what is already known.
+    _record_split_finding(db, artist_id, catalogues)
 
     # Re-load artist after possible updates, and fetch tracks. The
     # synced_at stamp is deliberately placed AFTER track fetching so it

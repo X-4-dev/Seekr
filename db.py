@@ -14,6 +14,7 @@ instead of relying on busy_timeout retries.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -23,6 +24,7 @@ from typing import Iterator, Optional
 
 import artistmerge
 import artistresolve
+import artistsplit
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -1026,6 +1028,90 @@ class Database:
             r["album_count"] = stat["album_count"] if stat else 0
             r["owned_count"] = stat["owned_count"] if stat else 0
         return artistmerge.build_candidates(rows, shared)
+
+    # ------------------------------------------------------------------
+    # Split findings — rows sync observed holding two artists
+    # ------------------------------------------------------------------
+
+    def record_split_finding(self, artist_id: int, finding: dict) -> None:
+        """Record (or restate) that this row's sources disagree.
+
+        The dismissal is preserved only while the id pair is unchanged. An
+        operator who ruled "these are one artist" must not be asked again on
+        every nightly sync; but if either cross-reference id moves, the row is
+        a different question and the ruling lapses. The CASE reads the
+        pre-update `signature`, which is what makes that comparison work — so
+        `signature` must be assigned AFTER it, or it would compare a column to
+        itself.
+        """
+        sig = artistsplit.signature(finding)
+        payload = json.dumps(finding, default=str, sort_keys=True)
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO artist_split_findings
+                    (artist_id, signature, detected_at, evidence)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(artist_id) DO UPDATE SET
+                    detected_at  = excluded.detected_at,
+                    evidence     = excluded.evidence,
+                    dismissed_at = CASE
+                        WHEN artist_split_findings.signature = excluded.signature
+                        THEN artist_split_findings.dismissed_at
+                        ELSE NULL END,
+                    signature    = excluded.signature
+                """,
+                (artist_id, sig, _now(), payload),
+            )
+
+    def clear_split_finding(self, artist_id: int) -> None:
+        """Drop the finding entirely — the disagreement is gone (the row was
+        split, or a later sync found the catalogues agree)."""
+        with self._tx() as conn:
+            conn.execute(
+                "DELETE FROM artist_split_findings WHERE artist_id = ?",
+                (artist_id,),
+            )
+
+    def dismiss_split_finding(self, artist_id: int) -> None:
+        """Operator ruling: this really is one artist. Keep the row, hide it."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE artist_split_findings SET dismissed_at = ? "
+                "WHERE artist_id = ?",
+                (_now(), artist_id),
+            )
+
+    def split_findings(self) -> list[dict]:
+        """Open findings, newest first, for /ui/mixed-discography.
+
+        Joins `artists` for the name only. The column list is explicit and
+        **never includes `profile`** — that column holds ~31 MiB of bio text
+        across the table and selecting it turns a page view into a full table
+        read (the trap _m022_artists_dead_probe_index records).
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.artist_id, f.detected_at, f.evidence,
+                       ar.name, ar.mb_id, ar.deezer_id, ar.discogs_id
+                  FROM artist_split_findings f
+                  JOIN artists ar ON ar.id = f.artist_id
+                 WHERE f.dismissed_at IS NULL
+                 ORDER BY f.detected_at DESC, f.artist_id
+                """
+            ).fetchall()
+        out = []
+        for r in rows:
+            row = dict(r)
+            try:
+                row["evidence"] = json.loads(row["evidence"])
+            except ValueError:
+                # A finding we cannot parse must not take the page down; it is
+                # display data, and the artist link still works without it.
+                row["evidence"] = {}
+            out.append(row)
+        return out
 
     def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
         """Rows already holding this folded name, for an importer's ambiguity
@@ -3788,4 +3874,248 @@ class Database:
         # counts both shifted — same invalidation as dedupe_artist.
         self._genre_cache = None
         self._stats_cache = None
+        return plan
+
+    def split_artist(
+        self,
+        artist_id: int,
+        *,
+        move_xrefs: list[str],
+        move_album_ids: list[int],
+        target: dict,
+        dry_run: bool = False,
+    ) -> dict:
+        """Move a namesake's releases and ids off `artist_id` onto their own row.
+
+        The mirror of merge_artists, and the remedy merge_artists cannot
+        provide: a row that holds two artists needs separating, not collapsing.
+        Neither artist is ever deleted — the source keeps every album and id
+        not named here, which is why a split that would move *everything* is
+        refused rather than silently emptying a row.
+
+        `move_xrefs` names the `artists` columns moving across; `target` is
+        either {"artist_id": int} for an existing row or
+        {"source", "source_artist_id", "name"} to create one.
+
+        **The ordering is load-bearing.** idx_artists_mb_id,
+        idx_artists_deezer_id and idx_artists_discogs_id are UNIQUE partial
+        indexes, so the source must release an id before the target can take
+        it — identity moves last, and in that order.
+
+        With `dry_run` nothing is written and the plan is returned, built by
+        this same call so a caller that already knows its target and its albums
+        cannot drift from what the write would do. The Mixed discography page's
+        preview is NOT such a caller — it renders before the operator has
+        chosen either — so it derives its own view from artistsplit and warns
+        about collisions per candidate target instead.
+        """
+        bad = set(move_xrefs) - set(artistmerge.XREF_COLUMNS)
+        if bad:
+            # Interpolated into SQL below, so validated rather than trusted.
+            raise ValueError(f"unknown cross-reference column(s): {sorted(bad)}")
+
+        source_row = self.get_artist(artist_id)
+        if source_row is None:
+            raise ValueError(f"artist {artist_id} not found")
+
+        for col in move_xrefs:
+            if not source_row.get(col):
+                raise ValueError(
+                    f"{col} cannot move: artist {artist_id} does not hold one")
+
+        album_ids = list(dict.fromkeys(move_album_ids))
+        all_albums = self.get_albums_for_artist(artist_id)
+        by_id = {a["id"]: a for a in all_albums}
+        for aid in album_ids:
+            if aid not in by_id:
+                raise ValueError(
+                    f"album {aid} does not belong to artist {artist_id}")
+
+        moving_set = set(album_ids)
+        remaining_albums = [a for a in all_albums if a["id"] not in moving_set]
+        remaining_xrefs = [
+            c for c in artistmerge.XREF_COLUMNS
+            if source_row.get(c) and c not in move_xrefs
+        ]
+        if not remaining_albums and not remaining_xrefs:
+            raise ValueError(
+                "this split would leave nothing behind — every album and every "
+                "cross-reference id would move. Use the merge page if the two "
+                "rows are one artist, or move fewer releases.")
+
+        existing_target_id = target.get("artist_id")
+        if existing_target_id == artist_id:
+            raise ValueError("an artist cannot be split into itself")
+
+        plan: dict = {
+            "source": source_row,
+            "target": None,
+            "moves": [{"album_id": i, "title": by_id[i]["title"]}
+                      for i in album_ids],
+            "collisions": [],
+            # What step 2 below actually collapsed, filled by the write.
+            # `collisions` is the prediction; this is the record, and it is
+            # what the operator must be told -- a collapsed album is the one
+            # case where a "split" removes an album row.
+            "collapsed": [],
+            "xrefs": [{"column": c, "value": source_row[c]} for c in move_xrefs],
+            "created": existing_target_id is None,
+            "warnings": [],
+        }
+
+        # Collisions are computed against the target's current titles, so the
+        # preview names them before anything is written.
+        if existing_target_id is not None:
+            target_row = self.get_artist(existing_target_id)
+            if target_row is None:
+                raise ValueError(f"artist {existing_target_id} not found")
+            for col in move_xrefs:
+                if target_row.get(col) and target_row[col] != source_row[col]:
+                    raise ValueError(
+                        f"{col} cannot move: artist {existing_target_id} "
+                        f"already holds {target_row[col]!r}")
+            plan["target"] = target_row
+            target_titles = {
+                a["normalized_title"]: a
+                for a in self.get_albums_for_artist(existing_target_id)
+            }
+            plan["collisions"] = [
+                {"source_album": by_id[i],
+                 "target_album": target_titles[by_id[i]["normalized_title"]]}
+                for i in album_ids
+                if by_id[i]["normalized_title"] in target_titles
+            ]
+        else:
+            # A new row is anchored on target["source_artist_id"]. When that
+            # same source's artist id is ALSO moving across, the two have to be
+            # the same id: step 5 stamps the source row's value onto the target
+            # afterwards, so a different anchor leaves a row whose provenance
+            # names one entity while every sync fetches another. Both are
+            # namesakes by construction here, so nothing downstream would look
+            # wrong — which is exactly why it must be refused rather than
+            # resolved.
+            anchor = artistsplit.XREF_OF_SOURCE.get(target["source"])
+            if anchor in move_xrefs and (
+                str(source_row[anchor]) != str(target["source_artist_id"])
+            ):
+                raise ValueError(
+                    f"the chosen {target['source']} artist "
+                    f"{target['source_artist_id']!r} is not the id being moved "
+                    f"({source_row[anchor]!r}). Pick the artist that id belongs "
+                    f"to, or leave {anchor} where it is.")
+            plan["target"] = {
+                "id": None,
+                "name": target["name"],
+                "source": target["source"],
+                "source_artist_id": target["source_artist_id"],
+            }
+
+        owned_moving = [i for i in album_ids if by_id[i].get("owned")]
+        if owned_moving:
+            plan["warnings"].append(
+                f"{len(owned_moving)} release(s) you own are moving; the files "
+                "stay where they are and the next scan re-binds them.")
+
+        if dry_run:
+            return plan
+
+        now = _now()
+        with self._tx() as conn:
+            # 1. Create the target row if needed. monitor_mode is inherited so
+            #    the moved albums keep behaving as they did.
+            monitor_mode = source_row.get("monitor_mode") or "all"
+            if existing_target_id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO artists
+                        (source, source_artist_id, name, normalized_name,
+                         monitor_mode, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (target["source"], str(target["source_artist_id"]),
+                     target["name"], _normalize_search(target["name"]) or "",
+                     monitor_mode, now),
+                )
+                target_id = cur.lastrowid
+            else:
+                target_id = existing_target_id
+                monitor_mode = (
+                    plan["target"].get("monitor_mode") or "all")
+
+            # 2. Collapse colliding titles first, so the UPDATE below can never
+            #    violate UNIQUE(artist_id, normalized_title).
+            moving = [by_id[i] for i in album_ids]
+            target_titles = {
+                r["normalized_title"]: dict(r) for r in conn.execute(
+                    "SELECT * FROM albums WHERE artist_id = ?", (target_id,))
+            }
+            collapsed: set[int] = set()
+            for album in moving:
+                twin = target_titles.get(album["normalized_title"])
+                if twin is None:
+                    continue
+                self._merge_album_group(conn, twin, [album], now)
+                collapsed.add(album["id"])
+                plan["collapsed"].append(
+                    {"album_id": album["id"], "title": album["title"]})
+
+            # 3. Move what is left, by UPDATE. Never delete-and-insert: the
+            #    album id is the album_search FTS rowid and the parent of
+            #    album_files, album_genres, tracks and album_aliases. The m021
+            #    album_search_au trigger fires on UPDATE OF artist_id, so the
+            #    moved rows reindex under the target's name automatically.
+            remaining_ids = [a["id"] for a in moving if a["id"] not in collapsed]
+            if remaining_ids:
+                ph = ",".join("?" * len(remaining_ids))
+                conn.execute(
+                    f"UPDATE albums SET artist_id = ?, updated_at = ? "
+                    f"WHERE id IN ({ph})",
+                    [target_id, now, *remaining_ids],
+                )
+
+                # 4. Aliases follow their album, or the source's next sync
+                #    recreates the release it just gave away. UPDATE OR IGNORE
+                #    because the target may already answer that title; the
+                #    loser stays under the source, which is the intended
+                #    outcome — the target already has an answer.
+                conn.execute(
+                    f"UPDATE OR IGNORE album_aliases SET artist_id = ? "
+                    f"WHERE album_id IN ({ph})",
+                    [target_id, *remaining_ids],
+                )
+
+            # 5. Identity last — the source releases each id before the target
+            #    takes it, because the unique partial indexes forbid overlap.
+            #    The origin is 'supplied': an operator chose this id, which is
+            #    a stronger claim than anything a name search produces.
+            for col in move_xrefs:
+                value = source_row[col]
+                conn.execute(
+                    f"UPDATE artists SET {col} = NULL WHERE id = ?",
+                    (artist_id,),
+                )
+                conn.execute(
+                    f"UPDATE artists SET {col} = ?, {col}_origin = ? "
+                    f"WHERE id = ?",
+                    (value, artistresolve.ORIGIN_SUPPLIED, target_id),
+                )
+
+            # Monitor mode and albums.monitored move together (see
+            # _write_monitor_mode). This must run even when the mode is
+            # unchanged: albums that just arrived carry the SOURCE's monitored
+            # state, which is wrong the moment the target's mode differs.
+            self._write_monitor_mode(conn, target_id, monitor_mode, now)
+
+            # 6. The finding is answered.
+            conn.execute(
+                "DELETE FROM artist_split_findings WHERE artist_id = ?",
+                (artist_id,),
+            )
+
+            self._refresh_artist_genres_for(conn, artist_id)
+            self._refresh_artist_genres_for(conn, target_id)
+
+        self._genre_cache = None
+        self._stats_cache = None
+        plan["target"] = self.get_artist(target_id)
         return plan
