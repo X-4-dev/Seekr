@@ -3902,8 +3902,12 @@ class Database:
         indexes, so the source must release an id before the target can take
         it — identity moves last, and in that order.
 
-        With `dry_run` nothing is written and the plan is returned for preview,
-        built by this same call so the preview and the execution cannot drift.
+        With `dry_run` nothing is written and the plan is returned, built by
+        this same call so a caller that already knows its target and its albums
+        cannot drift from what the write would do. The Mixed discography page's
+        preview is NOT such a caller — it renders before the operator has
+        chosen either — so it derives its own view from artistsplit and warns
+        about collisions per candidate target instead.
         """
         bad = set(move_xrefs) - set(artistmerge.XREF_COLUMNS)
         if bad:
@@ -3949,6 +3953,11 @@ class Database:
             "moves": [{"album_id": i, "title": by_id[i]["title"]}
                       for i in album_ids],
             "collisions": [],
+            # What step 2 below actually collapsed, filled by the write.
+            # `collisions` is the prediction; this is the record, and it is
+            # what the operator must be told -- a collapsed album is the one
+            # case where a "split" removes an album row.
+            "collapsed": [],
             "xrefs": [{"column": c, "value": source_row[c]} for c in move_xrefs],
             "created": existing_target_id is None,
             "warnings": [],
@@ -3977,6 +3986,23 @@ class Database:
                 if by_id[i]["normalized_title"] in target_titles
             ]
         else:
+            # A new row is anchored on target["source_artist_id"]. When that
+            # same source's artist id is ALSO moving across, the two have to be
+            # the same id: step 5 stamps the source row's value onto the target
+            # afterwards, so a different anchor leaves a row whose provenance
+            # names one entity while every sync fetches another. Both are
+            # namesakes by construction here, so nothing downstream would look
+            # wrong — which is exactly why it must be refused rather than
+            # resolved.
+            anchor = artistsplit.XREF_OF_SOURCE.get(target["source"])
+            if anchor in move_xrefs and (
+                str(source_row[anchor]) != str(target["source_artist_id"])
+            ):
+                raise ValueError(
+                    f"the chosen {target['source']} artist "
+                    f"{target['source_artist_id']!r} is not the id being moved "
+                    f"({source_row[anchor]!r}). Pick the artist that id belongs "
+                    f"to, or leave {anchor} where it is.")
             plan["target"] = {
                 "id": None,
                 "name": target["name"],
@@ -4030,6 +4056,8 @@ class Database:
                     continue
                 self._merge_album_group(conn, twin, [album], now)
                 collapsed.add(album["id"])
+                plan["collapsed"].append(
+                    {"album_id": album["id"], "title": album["title"]})
 
             # 3. Move what is left, by UPDATE. Never delete-and-insert: the
             #    album id is the album_search FTS rowid and the parent of

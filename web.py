@@ -3608,6 +3608,29 @@ def mixed_discography_preview(
         return Response(status_code=status.HTTP_404_NOT_FOUND)
     proposal = artistsplit.propose_split(
         db.get_albums_for_artist(artist_id), {move_source})
+    # What choosing an existing row would cost. A moving title that row already
+    # holds is not moved but COLLAPSED into its twin (db.split_artist step 2,
+    # so the UPDATE cannot violate UNIQUE(artist_id, normalized_title)) —
+    # nothing is lost, but an album row disappears, and this page's promise is
+    # that a split deletes nothing. Named per candidate target before the
+    # operator picks one, because the choice is what decides it.
+    #
+    # db.split_artist(dry_run=True) is the exact answer, and cannot be used
+    # here: this preview renders before the target OR the album selection
+    # exists. The split route reports what actually collapsed afterwards.
+    moving_titles = {a["normalized_title"] for a in proposal["move"]}
+    same_named = [
+        row for row in db.artists_by_normalized_name(artist["normalized_name"])
+        if row["id"] != artist_id
+    ]
+    held_by_target = {}
+    for row in same_named:
+        shared = sorted(
+            a["title"] for a in db.get_albums_for_artist(row["id"])
+            if a["normalized_title"] in moving_titles)
+        if shared:
+            held_by_target[row["id"]] = shared
+    owned_moving = [a["title"] for a in proposal["move"] if a.get("owned")]
     # Same-name MusicBrainz candidates, so the operator can anchor the new row
     # on the right entity. Best-effort: a slow or unavailable MusicBrainz must
     # render the preview without candidates rather than block it.
@@ -3622,9 +3645,8 @@ def mixed_discography_preview(
         _ctx(request, artist=artist, proposal=proposal,
              move_source=move_source,
              move_xref=artistsplit.XREF_OF_SOURCE[move_source],
-             same_named=db.artists_by_normalized_name(
-                 artist["normalized_name"]),
-             candidates=candidates),
+             same_named=same_named, held_by_target=held_by_target,
+             owned_moving=owned_moving, candidates=candidates),
     )
 
 
@@ -3675,10 +3697,18 @@ def mixed_discography_split(
         return _mixed_discography_redirect(request, error=f"Split refused: {exc}")
     finally:
         _artist_sync_lock.release()
+    # len(plan["moves"]) is what was ASKED for. Anything the target already
+    # held was collapsed into its own copy instead of arriving as a row, so
+    # reporting the request as the outcome would overstate it by exactly the
+    # albums that no longer exist — the one loss this page can inflict.
+    name = plan["target"]["name"]
+    collapsed = plan["collapsed"]
+    notice = f"Moved {len(plan['moves']) - len(collapsed)} release(s) to {name}."
+    if collapsed:
+        notice += (f" {len(collapsed)} merged into release(s) {name} already "
+                   f"had, keeping the copy that was already there.")
     return _mixed_discography_redirect(
-        request,
-        notice=(f"Moved {len(plan['moves'])} release(s) to "
-                f"{plan['target']['name']}. Both artists were kept."),
+        request, notice=notice + " Both artists were kept.",
         artist_id=plan["target"]["id"],
     )
 

@@ -6360,6 +6360,7 @@ class StatusStripTest(_RouteFixture):
 
 
 _SPLIT_PUNK = "11111111-1111-4111-8111-111111111111"
+_SPLIT_OTHER = "33333333-3333-4333-8333-333333333333"
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -6545,6 +6546,112 @@ class MixedDiscographyRouteTest(_RouteFixture):
         self.assertEqual(r.status_code, 403)
         self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
                          _SPLIT_PUNK)
+
+    # --- Splitting INTO AN EXISTING ROW ------------------------------------
+    #
+    # The destructive path, and the one the tests above never walk. A moving
+    # title the target already holds is not moved: db.split_artist collapses
+    # it into the target's twin (_merge_album_group) so the UPDATE cannot
+    # violate UNIQUE(artist_id, normalized_title). Nothing is lost -- files,
+    # ids and genres are absorbed and the victim's title becomes an alias --
+    # but an album ROW disappears, and this page's whole promise is that a
+    # split deletes nothing. The operator has to be told, before and after.
+
+    def _existing_twin(self, *, titles=("Time Flies",)):
+        """A second same-named row already holding `titles`."""
+        twin_id, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=_SPLIT_OTHER,
+            name="Culture Shock", monitor_mode="none")
+        self.db.upsert_albums(twin_id, [
+            _route_album(t, mb_release_group_id=f"rg-twin-{i}")
+            for i, t in enumerate(titles)])
+        return twin_id
+
+    def test_preview_names_the_titles_an_existing_row_already_holds(self):
+        self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        page = html.unescape(r.text)
+        self.assertIn("already has", page)
+        # The colliding title is named; the one that moves cleanly is not
+        # dragged into the warning with it.
+        self.assertRegex(page, r"already has[^<]*Time Flies")
+        self.assertNotRegex(page, r"already has[^<]*Go Wild")
+
+    def test_preview_warns_that_owned_releases_are_moving(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1")])
+        album = self.db.get_albums_for_artist(self.artist_id)[0]
+        self.db.set_owned(album["id"], True)
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/mixed-discography/preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertIn("you own", html.unescape(r.text))
+
+    def test_split_into_an_existing_row_reports_what_collapsed(self):
+        twin_id = self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] in ("Time Flies", "Go Wild")]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "existing", "target_artist_id": twin_id},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+        # One relocated, one absorbed. "Moved 2" is the lie this test exists
+        # to prevent -- only one album row actually arrived.
+        self.assertIn("Moved 1 release", page)
+        self.assertIn("merged into", page)
+        self.assertEqual(
+            sorted(a["title"] for a in self.db.get_albums_for_artist(twin_id)),
+            ["Go Wild", "Time Flies"])
+
+    def test_split_refuses_a_candidate_that_contradicts_the_moving_id(self):
+        # The candidate radio anchors the NEW row; mb_id moving across sets
+        # the same row's mb_id. If they disagree the row would claim one
+        # MusicBrainz artist and sync another, silently.
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/mixed-discography/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_OTHER,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+        self.assertIn("Split refused", page)
+        # And nothing moved.
+        self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
+                         _SPLIT_PUNK)
+        self.assertEqual(
+            sorted(a["title"]
+                   for a in self.db.get_albums_for_artist(self.artist_id)),
+            ["Sequence", "Time Flies"])
 
 
 if __name__ == "__main__":

@@ -4,15 +4,26 @@
   <input type="hidden" name="move_xrefs" value="{{ move_xref }}">
 
   <h3>Move the {{ move_source }} releases to</h3>
-  {% set others = same_named | rejectattr("id", "equalto", artist.id) | list %}
-  {% if others %}
+  {% if same_named %}
   <label><input type="radio" name="target_kind" value="existing"> an existing row:
     <select name="target_artist_id">
-      {% for r in others %}
+      {% for r in same_named %}
       <option value="{{ r.id }}">{{ r.id }} — {{ r.name }}</option>
       {% endfor %}
     </select>
   </label>
+  {# A title the chosen row already holds is merged into its copy rather than
+     moved, and the moving album's row goes away. Nothing is lost — files, ids
+     and genres are absorbed and the title becomes an alias — but this page
+     promises a split deletes nothing, so the exception is named up front. #}
+  {% if held_by_target %}
+  <ul class="warn collision-warning">
+    {% for target_id, titles in held_by_target.items() %}
+    <li>Row {{ target_id }} already has {{ titles | join(", ") }} — merged into
+      its copy rather than moved.</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
   {% endif %}
   <label><input type="radio" name="target_kind" value="new" checked>
     a new row from MusicBrainz</label>
@@ -30,6 +41,10 @@
   </ul>
 
   <h3>Releases moving ({{ proposal.move | length }})</h3>
+  {% if owned_moving %}
+  <p class="warn">{{ owned_moving | length }} of these you own; the files stay
+    where they are and the next scan re-binds them.</p>
+  {% endif %}
   <ul class="albums">
     {% for a in proposal.move %}
     <li><label><input type="checkbox" name="album_ids" value="{{ a.id }}" checked>
