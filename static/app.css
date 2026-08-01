@@ -818,6 +818,18 @@ select { cursor: pointer; }
   border-color: rgba(230, 169, 60, 0.45);
   background: rgba(230, 169, 60, 0.10);
 }
+/* Provenance marker on /ui/duplicate-artists: a cross-reference id that was
+   resolved from a name search and never confirmed (artists.*_origin = 'name').
+   Gold, not coral — it is a caution about which id to keep, not a failure.
+   On an <abbr>, so the UA's dotted underline is dropped in favour of the pill
+   and `cursor: help` carries the "there is a tooltip" affordance instead. */
+.badge.guess {
+  color: var(--gold-2);
+  border-color: rgba(230, 169, 60, 0.45);
+  background: rgba(230, 169, 60, 0.10);
+  text-decoration: none;
+  cursor: help;
+}
 .badge.err {
   color: var(--coral-2);
   border-color: rgba(226, 103, 74, 0.45);

@@ -225,6 +225,31 @@ class DuplicateCandidatesPlanTest(_DbFixture):
         self.assertIn("idx_artists_normalized_name", plan)
         self.assertIn("COVERING INDEX", plan)
 
+    def test_the_member_fetch_seeks_rather_than_scanning_artists(self):
+        # Task 7 added the three origin columns to this SELECT. Adding columns
+        # is exactly what can flip SQLite off an index, and it regresses
+        # silently — the page just gets slow on a table carrying ~31 MiB of
+        # bio text. The statement is captured from the real call rather than
+        # retyped, so the assertion cannot drift away from what runs.
+        for i in range(3):
+            self.db.add_artist(source="deezer", source_artist_id=str(i),
+                               name="Culture Shock", deezer_id=i + 1)
+        seen = []
+        conn = self.db._connect()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.db.duplicate_artist_candidates()
+        finally:
+            conn.set_trace_callback(None)
+        member = [s for s in seen if "mb_id_origin" in s]
+        self.assertEqual(len(member), 1, "the member fetch did not run")
+        plan = "\n".join(
+            r["detail"] for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + member[0])
+        )
+        self.assertIn("idx_artists_normalized_name", plan)
+        self.assertNotIn("SCAN artists", plan)
+
     def test_the_page_query_still_runs_and_excludes_profile(self):
         for i in range(2):
             self.db.add_artist(source="deezer", source_artist_id=str(i),

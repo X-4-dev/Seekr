@@ -952,6 +952,12 @@ class Database:
         its columns explicitly and **must never select `profile`**, which holds
         ~31 MiB of bio text across the table and would turn a page view into a
         full table read (the same trap _m022_artists_dead_probe_index records).
+        The `*_origin` columns ride along so the page can mark an id that was
+        resolved from a name search rather than supplied — the evidence that
+        says *how* a row came to hold an id, which is finer than what
+        classify() can infer. They are three narrow TEXT columns on rows
+        already being read; the plan is asserted in tests/test_cross_ref_origin
+        because adding columns can silently change what SQLite picks.
         The album queries are scoped to the collided rows, so they seek through
         idx_albums_artist_owned_monitored instead of scanning the catalogue the
         way empty_artists() does.
@@ -973,7 +979,8 @@ class Database:
                 f"""
                 SELECT id, name, normalized_name, source, source_artist_id,
                        mb_id, deezer_id, discogs_id, monitor_mode,
-                       added_at, synced_at
+                       added_at, synced_at,
+                       mb_id_origin, deezer_id_origin, discogs_id_origin
                   FROM artists WHERE normalized_name IN ({ph})
                 """,
                 names,

@@ -4769,6 +4769,80 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             ["Sequence", "Troubled Mind"],
         )
 
+    # -- Task 7: provenance on the page -----------------------------------
+
+    def _id_cell(self, page, artist_id, column):
+        """The one table cell holding `column` for this row.
+
+        Sliced out of the row rather than searched for page-wide, because the
+        whole question is WHICH id carries the marker: a page-wide `assertIn`
+        would pass on a marker attached to the other artist's id, which is the
+        exact mistake this test exists to catch.
+        """
+        row = re.search(
+            rf'<tr>\s*<td><input type="radio" name="survivor_id" '
+            rf'value="{artist_id}"[\s\S]*?</tr>', page,
+        )
+        self.assertIsNotNone(row, f"artist {artist_id} is not on the page")
+        cells = re.findall(r"<td[^>]*>([\s\S]*?)</td>", row.group(0))
+        # Keep / Merge / ID / Anchor / Albums / Owned / MB / Deezer / Discogs.
+        return cells[{"mb_id": 6, "deezer_id": 7, "discogs_id": 8}[column]]
+
+    # The marker's markup, not its word. Asserting on "guessed" alone is how
+    # the first draft of these tests passed with the template mutated: an id
+    # of "mb-guessed" contains the word, so the assertion held whether or not
+    # the marker rendered at all.
+    MARKER = 'class="badge guess"'
+
+    def test_a_name_resolved_id_is_marked_and_a_supplied_one_is_not(self):
+        # Layer 4. Jinja renders a missing key as an empty string rather than
+        # raising, so nothing but a rendered assertion guards this: reading
+        # r.mb_id_orgin, or dropping the column from the SELECT, would leave
+        # every other test on this page green and the marker silently gone.
+        guessed = self._artist(
+            "Culture Shock", sid="cs-guess", mb_id="mb-1111",
+            origins={"mb_id": "name"},
+        )
+        supplied = self._artist(
+            "Culture Shock", sid="cs-supplied", mb_id="mb-2222",
+            origins={"mb_id": "supplied"},
+        )
+        page = self.client.get(
+            "/ui/duplicate-artists", headers=_HEADERS).text
+        self.assertIn(self.MARKER, self._id_cell(page, guessed, "mb_id"))
+        self.assertNotIn(self.MARKER, self._id_cell(page, supplied, "mb_id"))
+
+    def test_an_unknown_origin_is_not_marked_a_guess(self):
+        # Every row added before m023 has a NULL origin. Absence of provenance
+        # is not evidence of a guess, and marking it would make the one signal
+        # this page adds meaningless on a library that is almost all NULL.
+        legacy = self._artist("Culture Shock", sid="cs-legacy", mb_id="mb-old")
+        self._artist("Culture Shock", sid="cs-other", mb_id="mb-other")
+        page = self.client.get(
+            "/ui/duplicate-artists", headers=_HEADERS).text
+        cell = self._id_cell(page, legacy, "mb_id")
+        self.assertIn("mb-old", cell)
+        self.assertNotIn(self.MARKER, cell)
+
+    def test_each_id_column_carries_its_own_origin(self):
+        # Three columns, three origins — a macro called with the wrong pairing
+        # (deezer's id against mb's origin) renders a page that still looks
+        # right in a one-column test.
+        mixed = self._artist(
+            "Culture Shock", sid="cs-mixed", mb_id="mb-fact",
+            deezer_id=410770, discogs_id=6197,
+            origins={"mb_id": "supplied", "deezer_id": "name",
+                     "discogs_id": "overlap"},
+        )
+        self._artist("Culture Shock", sid="cs-other2", mb_id="mb-other")
+        page = self.client.get(
+            "/ui/duplicate-artists", headers=_HEADERS).text
+        self.assertNotIn(self.MARKER, self._id_cell(page, mixed, "mb_id"))
+        self.assertIn(self.MARKER, self._id_cell(page, mixed, "deezer_id"))
+        # 'overlap' is name-resolved but catalogue-confirmed — evidence, so
+        # not a guess.
+        self.assertNotIn(self.MARKER, self._id_cell(page, mixed, "discogs_id"))
+
     def test_merge_error_banner_is_escaped(self):
         # The refusal message quotes the operator's own input back, so the
         # banner is the one place on this page where caller-controlled text
