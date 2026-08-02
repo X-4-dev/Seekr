@@ -57,6 +57,14 @@ services:
       - DAEMON_MODE=true
       - SCRIPT_INTERVAL=300
       - API_ENABLED=true
+      # run.sh substitutes this into the beets config it seeds on FIRST BOOT
+      # (and only then). Without it the seeded config keeps `user_token: ""`,
+      # beets' discogs plugin falls through to interactive OAuth, raises
+      # "stdin stream ended while input required", and is dropped from the
+      # plugin set — silently, since that traceback is logged at DEBUG. One of
+      # three metadata sources then goes missing from every match decision.
+      # Value comes from .env, which compose reads automatically.
+      - DISCOGS_TOKEN=${DISCOGS_TOKEN:-}
     user: "1000:1000"
     # Loopback publish for host-side profiling/verification (curl /api/stats).
     # Seekr itself reaches Soularr over profile-net at http://soularr:8265, not
@@ -108,6 +116,15 @@ services:
       - XDG_CACHE_HOME=/data/cache
       # Downloader panel reads Soularr's /api/status and /api/stats here.
       - SOULARR_URL=http://soularr:8265
+      # The collection as SEEKR sees it, matching the read-only /music mount
+      # below. Without this pair Seekr has no view of the albums beets files
+      # into media/completed: the imported -> owned half of the pipeline is
+      # untestable, and every owned-album byte path (audition, Range streaming,
+      # per-album ZIP, download_log accounting) is hidden because the download
+      # links are suppressed when SEEKR_MUSIC_ROOT is blank.
+      # `seekr scan` itself is NOT in this image — run it from a one-off
+      # collection-agent container against the same tree (README §13).
+      - SEEKR_MUSIC_ROOT=/music
       # DB on the named volume, NOT ./data — concurrent SQLite opens
       # (Soularr's wanted-list reads + the sync worker) wedge Docker Desktop's
       # Windows file-share locking on a bind mount.
@@ -118,6 +135,10 @@ services:
       # SEEKR_DB_PATH points at the named volume below.
       - ../data:/data
       - seekr-profile-db:/db
+      # The imported collection, read-only — the same media/completed tree
+      # beets files confident matches into. Read-only because Seekr only ever
+      # serves these bytes; Soularr owns writing them.
+      - ./media/completed:/music:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 30s

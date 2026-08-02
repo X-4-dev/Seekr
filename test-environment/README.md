@@ -84,6 +84,7 @@ Tracked (edit these):
 test-environment/
 ├── docker-compose.yml       # the stack definition (3 services, 1 network, 1 named volume)
 ├── docker-compose.agent.yml # OPT-IN overlay: adds the collection-agent + remote mode (§12)
+├── prepare-env.sh           # first-run: media/ perms + a VERIFIED beets config (§4) — run before seed-db.sh
 ├── seed-db.sh               # one-time: copy the real DB into the named volume + mark ~300 wanted
 ├── mark-wanted.sh           # curate the wanted list against the live container (repeatable)
 ├── mark_wanted.py           # the marker that runs *inside* the seekr container (invoked by ↑)
@@ -143,24 +144,75 @@ good profiling load. Run everything **from inside `test-environment/`** in a bas
 ```bash
 cd test-environment
 
-# 1. Seed the DB. Copies ../data/seekr.db into the named volume `seekr-profile-db`
+# 1. Build the images (prepare-env.sh reads the beets config and the `beet`
+#    binary out of the soularr image, so it must exist first).
+docker compose build
+
+# 2. Prepare media/ permissions and the beets config, then VERIFY both.
+#    Idempotent; safe to re-run any time. See "What prepare-env.sh fixes" below —
+#    both failures it prevents are silent, and one of them is a 0% import rate.
+./prepare-env.sh
+
+# 3. Seed the DB. Copies ../data/seekr.db into the named volume `seekr-profile-db`
 #    and flags ~300 albums wanted. Idempotent — re-run to reset the volume from scratch.
 ./seed-db.sh
 
-# 2. Build Seekr + Soularr from local source, pull slskd, start all three.
-docker compose up -d --build
+# 4. Start all three services.
+docker compose up -d
 
-# 3. (Recommended) Replace the wanted list with a curated popular set that actually
+# 5. (Recommended) Replace the wanted list with a curated popular set that actually
 #    produces transfers, then apply it immediately.
 ./mark-wanted.sh
 docker compose restart soularr
 ```
 
-**Why step 3 matters:** `seed-db.sh` flags the *first ~300 unowned rows*, which are mostly
+**Why step 5 matters:** `seed-db.sh` flags the *first ~300 unowned rows*, which are mostly
 obscure Discogs releases that fail Soulseek searches — that gives you *search* load but
 almost no *transfer* load. `mark-wanted.sh` instead flags studio albums by household-name
 artists that reliably download, which is what you want for transfer-path profiling. See
 [§6](#6-controlling-the-load).
+
+### What `prepare-env.sh` fixes
+
+Both are setup faults with no error message — the stack comes up healthy and
+appears to work.
+
+1. **`media/` permissions.** Docker Desktop surfaces the bind-mounted host dirs
+   as `root:root 0755`, but soularr and slskd run as uid 1000. The first symptom
+   is a completed album that cannot be moved into `to_review` — and soularr's
+   park is followed by `delete_from_wanted`, so the album ends up in neither the
+   library, the wanted list, nor the review queue, with its audio stranded in
+   the hidden `.staging/` dir. (Measured once: 598 MB across two albums.) The
+   script chowns the four dirs and then *proves* a uid-1000 container can write
+   to each.
+
+2. **`soularr/beets/config.yaml`.** `run.sh` seeds this from the image **only
+   when it is absent** and never reconciles it afterwards, and the image's copy
+   carries `directory: /processed` — a path this stack does not mount. So:
+
+   - A config left from before 2026-07-11 has `plugins: []`. Under beets 2.12
+     **MusicBrainz is a plugin**, so beets ends up with no metadata source at
+     all: every album scores zero candidates and parks in needs-review. A **0%
+     import rate**, reported per album as *"no confident MusicBrainz match"* —
+     which reads like a problem with that album's metadata.
+   - `directory: /processed` files confident matches into a container path with
+     no bind mount, so imported albums vanish on `docker compose down`, and the
+     move becomes a cross-mount byte copy instead of a rename (defeating the
+     single-parent `media/` mount, [delta 8](#production-fidelity-deltas)).
+
+   The script writes the config with `directory: /media/completed` and the
+   `DISCOGS_TOKEN` from `.env`, then asserts `beet version` actually loads the
+   `musicbrainz` plugin. It **fails loudly** rather than leaving a config that
+   cannot import. Re-run with `--force` to replace an existing config (the old
+   one is kept as `config.yaml.bak.<timestamp>`).
+
+   Diagnose by hand at any time:
+
+   ```bash
+   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W)/soularr:/data:ro" \
+     -e BEETSDIR=/data/beets --entrypoint beet seekr-soularr:latest version
+   # "no plugins loaded"  => broken, nothing can ever import
+   ```
 
 Then confirm it's actually working — see [§8 Verifying end-to-end](#8-verifying-end-to-end).
 
@@ -707,10 +759,25 @@ docker exec seekr sh -c 'sqlite3 -header -column "$SEEKR_DB_PATH" \
     WHERE al.owned=1 GROUP BY al.id ORDER BY ar.name, al.title;"'
 ```
 
-Now browse the owned albums in the UI (http://127.0.0.1:8000/ui). To serve their bytes over
-the collection-agent, point the agent's `agent-music/` at the same `media/completed` tree and
-follow [§12](#12-remote-collection-mode-the-collection-agent) — the manifests this import
-wrote are exactly what remote mode serves.
+Now browse the owned albums in the UI (http://127.0.0.1:8000/ui). Their **bytes are served
+in LOCAL mode out of the box**: the seekr service mounts `./media/completed` read-only at
+`/music` and sets `SEEKR_MUSIC_ROOT=/music`, which is what enables audition, HTTP-Range
+streaming, the per-album and discography ZIPs, and `download_log` accounting. (Blank
+`SEEKR_MUSIC_ROOT` suppresses every download link, so the symptom of that pair being absent
+is not an error — it is a UI with no download controls at all.) Confirm:
+
+```bash
+docker exec seekr sh -c 'ls /music | head'          # artist dirs, not empty
+curl -s -o /dev/null -w '%{http_code} %{size_download}\n' \
+  -H 'Range: bytes=100000-200000' -b "$JAR" \
+  'http://127.0.0.1:8000/ui/albums/<owned_album_id>/stream?index=0'
+# expect: 206 100001
+```
+
+To serve the same bytes over the collection-agent instead, point the agent's `agent-music/`
+at the same `media/completed` tree and follow
+[§12](#12-remote-collection-mode-the-collection-agent) — the manifests this import wrote are
+exactly what remote mode serves.
 
 ---
 

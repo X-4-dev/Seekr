@@ -42,6 +42,16 @@ agent-music/*
 # the real local collection (e.g. ./media/completed). Local wiring, not scaffolding.
 docker-compose.agent.local.yml
 
+# e2e-harness: the scripts are tracked, everything they PRODUCE is not.
+#   beets-scratch/ holds copies of real albums (copyrighted audio, ~365MB per
+#     probe) written by beets_probe.py's isolated-import runs
+#   screenshots/ is browser output, regenerable and full of library contents
+#   transfers_*.json are slskd snapshots carrying real Soulseek peer usernames
+e2e-harness/beets-scratch/
+e2e-harness/screenshots/
+e2e-harness/transfers_*.json
+e2e-harness/*.bak.*
+
 # Keep the empty shared dirs present on a fresh checkout so compose's bind
 # mount resolves.
 !media/slskd_downloads/.gitkeep
