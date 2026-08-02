@@ -226,6 +226,25 @@ class ListAlbumsTest(unittest.TestCase):
         ])
         self.assertEqual(result[0][0].release_type, "Single")
 
+    def test_classify_false_skips_the_detail_request(self):
+        # _anchor_titles islices 100 items purely for their titles. Paying a
+        # release lookup per master there would turn a bounded probe into up
+        # to 100 extra requests on the artist-add path.
+        client = _make_client()
+        page = {
+            "releases": [_master(i, f"R{i}", main_release=900 + i)
+                         for i in range(5)],
+            "pagination": {"pages": 1},
+        }
+        with patch.object(client, "get", side_effect=[page]) as g:
+            result = list(client.list_albums(123, classify=False))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(len(result), 5)
+        # The release id is still resolved — it costs nothing and callers
+        # that store it must not get a different answer.
+        self.assertEqual(result[0][0].source_album_id, "900")
+        self.assertTrue(all(a.release_type == "Album" for a, _ in result))
+
     def test_master_without_main_release_makes_no_extra_request(self):
         client = _make_client()
         page = {"releases": [_master(1, "A")], "pagination": {"pages": 1}}

@@ -255,7 +255,9 @@ class DiscogsClient(BaseClient):
             return "Demo"
         return "Album"
 
-    def list_albums(self, artist_id: int) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
+    def list_albums(
+        self, artist_id: int, *, classify: bool = True,
+    ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
         Yield (album, master_id) tuples for an artist's releases.
 
@@ -277,6 +279,13 @@ class DiscogsClient(BaseClient):
         skipped when the item carries no main_release, and a failed lookup
         degrades to 'Album' rather than raising — unlike a failed listing
         page, it is not evidence of a truncated discography.
+
+        `classify=False` suppresses that lookup for callers that only want
+        titles, so a bounded probe stays bounded — sync._anchor_titles walks
+        100 items and would otherwise pay 100 release lookups on the
+        artist-add path. Everything else about the yielded album, including
+        source_album_id, is unchanged; only release_type falls back to
+        'Album'.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
@@ -320,7 +329,7 @@ class DiscogsClient(BaseClient):
                 # Masters carry no format data anywhere but their release
                 # page; standalone releases already carry the `format` string.
                 detail = None
-                if is_master and release_id:
+                if classify and is_master and release_id:
                     detail = self.get(f"/releases/{release_id}")
 
                 yield (

@@ -1357,10 +1357,17 @@ def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
     client = getattr(sources, source, None)
     if client is None:
         return set()
+    # Only titles are wanted here. Discogs otherwise pays a release lookup
+    # per master to type it (see DiscogsClient.list_albums), which would turn
+    # this bounded probe into up to _ANCHOR_TITLE_PROBE extra requests on the
+    # add path. Source-specific because Deezer's list_albums has no such
+    # parameter — and no such cost.
+    kwargs = {"classify": False} if source == "discogs" else {}
     try:
         titles = set()
         for item in itertools.islice(
-            client.list_albums(int(source_artist_id)), _ANCHOR_TITLE_PROBE,
+            client.list_albums(int(source_artist_id), **kwargs),
+            _ANCHOR_TITLE_PROBE,
         ):
             # Discogs yields (album, master_id); Deezer yields the album.
             album = item[0] if isinstance(item, tuple) else item

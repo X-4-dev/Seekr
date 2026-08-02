@@ -99,6 +99,9 @@ class _FakeDiscogs:
         self._albums = albums or []
         self._tracks = tracks or {}
         self._release_tracks = release_tracks or {}
+        # Records the `classify` flag of each list_albums call, so a caller
+        # that only wants titles can be held to not paying for typing.
+        self.classify_calls: list[bool] = []
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
         # resolve_map: {name -> discogs_id} for resolve_artist; unknown -> None.
@@ -110,9 +113,10 @@ class _FakeDiscogs:
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
 
-    def list_albums(self, discogs_id):
+    def list_albums(self, discogs_id, *, classify=True):
         if self._raises:
             raise RuntimeError("discogs boom")
+        self.classify_calls.append(classify)
         return iter(self._albums)
 
     def fetch_tracks(self, master_id):
@@ -282,6 +286,26 @@ class CollectHelpersTest(unittest.TestCase):
         recs = sync._collect_discogs(reg, 10)
         self.assertEqual(recs[0]["discogs_master_id"], 100)
         self.assertEqual(recs[0]["discogs_release_id"], 424930)
+
+    def test_anchor_probe_does_not_pay_for_release_typing(self):
+        # The probe wants titles only. Discogs types a master by fetching its
+        # main_release, so classifying here would cost one extra request per
+        # item across the whole probe window on the artist-add path.
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        from matching import normalize_title
+        reg = _FakeRegistry(discogs=dc)
+        titles = sync._anchor_titles(reg, "discogs", "10")
+        self.assertEqual(titles, {normalize_title("Alpha")})
+        self.assertEqual(dc.classify_calls, [False])
+
+    def test_collect_discogs_asks_for_typing(self):
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        sync._collect_discogs(_FakeRegistry(discogs=dc), 10)
+        self.assertEqual(dc.classify_calls, [True])
 
     def test_collect_discogs_tolerates_master_without_main_release(self):
         reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
