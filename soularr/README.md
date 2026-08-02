@@ -116,6 +116,8 @@ python -m soularr.api --config-dir /path/to/config --var-dir /path/to/data
 | `--daemon` | off | Run as a long-lived daemon instead of once-and-exit. |
 | `--no-lock-file` | off | Disable the single-instance lock (not needed in Docker daemon mode). |
 
+The parser also accepts `--summary`, `--divert-duplicates` and `--apply`. These belong to the **review tool** (`import-missing` / `python -m soularr.review`), not to a normal run, which ignores them — see [Import backend (beets)](#import-backend-beets).
+
 ---
 
 ## Environment variables
@@ -175,6 +177,19 @@ host_url = http://localhost:5030
 download_dir = /path/to/slskd/downloads
 url_base = /
 delete_searches = true
+
+# Seconds before an slskd HTTP call is abandoned. Do not remove this: slskd_api
+# defaults to NO timeout, and the adapter it installs discards any timeout a
+# call site passes — so with this unset, an slskd that accepts the connection
+# and then stops answering blocks the caller forever. Every stall and retry
+# budget in Soularr sits ABOVE the HTTP call, so a hang underneath stops the
+# monitor's poll loop, holds the directory-fetch semaphore against every other
+# worker, and prevents a clean shutdown. Generous on purpose — a peer browse is
+# proxied through slskd and can be slow, and a timeout counts as a transient
+# fetch error (retried, then negative-cached), so too low a value quietly costs
+# matches. 0 disables it entirely; only do that if you know you need an
+# unbounded call. Not hot-reloaded (see "Reloading Configuration").
+timeout = 300
 
 # Optional. After an album is fully downloaded, validated, and tagged, move
 # its folder out of download_dir into this directory. A downstream importer
@@ -620,7 +635,7 @@ python -m soularr.api --config-dir /data --var-dir /data
 |---|---|---|---|
 | `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
 | `GET` | `/api/queue` | key¹ | Live per-album download state (**new in this version**) |
-| `GET` | `/api/stats` | key¹ | Stats DB overview (requires `enable_stats = true`) |
+| `GET` | `/api/stats` | key¹ | Stats DB overview — windowed totals plus `quality`, `peers`, `runs` (the per-run history, including the in-progress run), `imports`, `review` and `failures`. Requires `enable_stats = true`; reports `exists: false` with empty sections when the DB isn't there, rather than erroring. |
 | `GET` | `/stream` | key¹ | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
@@ -631,8 +646,8 @@ require a matching `X-API-Key` whenever `[API] api_key` is set, and are open
 when it is not — no key configured means no secret to enforce. `/api/status` is
 the exception and is always open: it carries only counts and a heartbeat, which
 is what makes it usable as a health probe. The mutating endpoints marked `key`
-are refused outright when no key is configured, unless `allow_open_control` opts
-in. (Earlier revisions of this table described `/api/stats` and `/stream` as
+are refused outright when no key is configured, unless
+`allow_unauthenticated_control` opts in. (Earlier revisions of this table described `/api/stats` and `/stream` as
 open; that has not been true since they were gated, and `/api/queue` is gated
 for the same reason — it carries artist and album titles.)
 
