@@ -122,6 +122,32 @@ the bind mounts resolve. The Seekr **database itself does not live in any of the
 it lives on a named Docker volume (`seekr-profile-db`), for the reason in
 [delta #1](#production-fidelity-deltas).
 
+### Where to find a real production database
+
+Two different databases get called "the production DB" and they are not interchangeable:
+
+| Path | What it is |
+|---|---|
+| `../data/seekr.db` | The **seed** for this env — what `seed-db.sh` copies into the volume. A point-in-time snapshot (~1.3 GB, 1.27M albums, 16k artists). Fine for load and build testing; **stale** for anything about current data. |
+| `../beets-diagnostics/seekr.db` | A **current** copy of the live production DB. Kept refreshed by the operator; there will always be a copy here. This is the one to reconcile against when a question is about production's actual state — residue counts, ownership gaps, what a sync really did. |
+
+`beets-diagnostics/` is **gitignored** (repo-root `.gitignore`) and holds several GB of
+production data — `seekr.db`, a `beets.db` library, scan logs and one-off analysis scripts.
+Never `git add -f` it, and never quote a figure from `../data/seekr.db` as a statement about
+production. *(If this copy later moves to its own location, update this table.)*
+
+Three rules when you open either of them:
+
+- **Read-only, and from inside a container.** Opening a WAL database from the Windows host
+  unlinks its `-wal`/`-shm` and leaves it unreadable to every other process until a restart.
+  Use `sqlite3.connect('file:/path?mode=ro&immutable=1', uri=True)` via `docker exec`.
+- **`immutable=1` ignores any sidecar**, which is what you want for a static forensic copy —
+  but it also means a stale `-wal` sitting next to the file is silently skipped. Check the
+  `.db` mtime against the sidecars before trusting freshness.
+- **A raw file copy of a live DB drops the WAL.** A clean container stop does *not*
+  checkpoint. To take your own snapshot, use `sqlite3`'s `.backup` from inside the running
+  container — the result is one self-contained file with no sidecars to carry.
+
 ---
 
 ## 4. First-time setup
@@ -829,28 +855,46 @@ these manually. Items 1–3 are forced by this Windows test box.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
    `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
    any prod build args.
-4. **Outbound source throughput is ~6× SLOWER here than prod, not faster.** The env sets
-   `PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15` and `RATE_LIMIT_PROFILE=default`.
-   **`PROXY_IP_COUNT` is inert unless the profile is `proxy`** — under `default` every source
-   client runs **one lane** at single-IP citizen rates no matter how many IPs the pool has.
-   Verified on the running container: `discogs lanes=1, musicbrainz lanes=1, deezer lanes=1`.
-   Measured effect: a Discogs discography listing plus per-master type lookups ran at
-   **~0.5 req/s** here, against the ~15 req/s a prod run of 13,738 artists in ~7 h implies.
+4. **Proxy pool size** — this env routes Seekr's outbound source traffic through a **15-IP**
+   tailnet proxy rotator (`PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15`,
+   `RATE_LIMIT_PROFILE=proxy`). Prod runs a **6-IP** rotator, so this box has ~2.5× the
+   egress headroom: per-IP rate-limit math is the same, but the aggregate ceiling is higher
+   and a sync finishes proportionally sooner. Set `PROXY_IP_COUNT` to match whichever pool
+   you are profiling against before quoting a wall-clock figure at prod.
 
-   So **do not extrapolate sync or import wall-clock from this env to prod** — an estimate
-   taken here overstates prod by roughly an order of magnitude. To profile throughput
-   realistically, set `RATE_LIMIT_PROFILE=proxy` and `PROXY_IP_COUNT` to the pool you are
-   modelling (prod runs a **6-IP** rotator, this box has 15), then confirm the lane count:
+   **`RATE_LIMIT_PROFILE` must stay `proxy` for any of that to apply.** Under `default`,
+   `PROXY_IP_COUNT` is inert and every source client runs **one lane** at single-IP citizen
+   rates however many IPs the pool has. That was this env's setting until 2026-08-02 and it
+   is worth knowing what it cost: measured at one lane, a Discogs discography listing plus
+   its per-master type lookups ran at **~0.5 req/s**, against the ~15 req/s a prod run of
+   13,738 artists in ~7 h implies — roughly an order of magnitude slow, in the direction
+   where an estimate taken here looks comfortable and is wrong. A full sync was not viable.
+
+   `.env` is **not tracked**, so a fresh checkout does not inherit this. Confirm the lane
+   count on any environment you did not set up yourself — one lane per source means the
+   profile is wrong, not that the pool is small:
 
    ```bash
    docker exec seekr python -c "
    import sync; reg = sync.build_sources_from_env()
    for n in ('discogs','musicbrainz','deezer'):
        print(n, len(getattr(reg, n)._pool._lanes))"
+   # expect: 15 each (PROXY_IP_COUNT), NOT 1
    ```
 
-   Leave it on `default` for functional and build testing, where one lane is plenty and
-   politer to the upstreams.
+   **Lanes only pay off under concurrency, so measure it that way.** A lane still throttles
+   at the source's per-IP floor, and one thread borrows one lane at a time — so a
+   *sequential* loop is no faster on 15 lanes than on 1 and will look like the change did
+   nothing. Measured on this box against Discogs `/releases/{id}`, same 15 lanes throughout:
+
+   | Shape | Rate |
+   |---|---|
+   | sequential, one thread | 0.35 req/s |
+   | 15 threads over 15 lanes | **3.54 req/s** (30/30, no 429s) |
+
+   The ceiling here is round-trip latency through the tailnet proxy (~4 s per call), not the
+   rate limiter — so throughput scales with worker count until the per-IP floor binds.
+   `MAX_WORKERS` unset auto-tracks `PROXY_IP_COUNT`, which is what you want.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
 6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's

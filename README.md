@@ -1309,6 +1309,8 @@ To restore: stop the container, replace the file, restart. The schema migration 
 
 There's no separate config to back up — settings live in environment variables (your `.env`) plus any overrides saved from the web UI's Settings page, which are stored in the same SQLite file and ride along with the DB backup. Sensitive values (tokens, passwords, secrets, `PROXY_URL`) stay env-only and are never written to the DB.
 
+**Working copies in this repo.** A current copy of the live production database is kept at `beets-diagnostics/seekr.db`, and `data/seekr.db` holds the older, smaller snapshot that seeds the test environment. Both directories are gitignored; the two are **not** interchangeable, and quoting a figure from the seed as a statement about production is the easiest mistake to make here. See [`test-environment/README.md`](test-environment/README.md#where-to-find-a-real-production-database) for which to use and how to open either one safely — a WAL database opened from a Windows host is left unreadable to every other process until a restart.
+
 ---
 
 ## Project structure
