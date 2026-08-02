@@ -257,6 +257,18 @@ def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict
     }
 
 
+def _int_or_none(value) -> Optional[int]:
+    """RemoteAlbum.source_album_id is a str for uniformity across sources;
+    the Discogs id columns are INTEGER. Junk becomes None rather than
+    poisoning the row."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _collect_discogs(
     sources: SourceRegistry,
     discogs_id: int,
@@ -264,6 +276,10 @@ def _collect_discogs(
     priority = sources.priority("discogs")
     out: list[dict] = []
     for album, master_id in sources.discogs.list_albums(discogs_id):
+        # Both Discogs ids are kept. master_id is None for standalone
+        # releases (type='release'), which is roughly half a large artist's
+        # catalogue, and the release id is then the only handle the track
+        # fetch has — see _fetch_tracks_for_album and m025.
         out.append({
             "title": album.title,
             "year": album.year,
@@ -272,6 +288,7 @@ def _collect_discogs(
             "source": "discogs",
             "source_priority": priority,
             "discogs_master_id": master_id,
+            "discogs_release_id": _int_or_none(album.source_album_id),
             "mb_release_group_id": None,
             "deezer_album_id": None,
         })
@@ -293,6 +310,7 @@ def _collect_musicbrainz(
             "source": "musicbrainz",
             "source_priority": priority,
             "discogs_master_id": None,
+            "discogs_release_id": None,
             "mb_release_group_id": album.source_album_id,
             "deezer_album_id": None,
         })
@@ -316,6 +334,7 @@ def _collect_deezer(
             "source": "deezer",
             "source_priority": priority,
             "discogs_master_id": None,
+            "discogs_release_id": None,
             "mb_release_group_id": None,
             "deezer_album_id": deezer_album_id,
         })
@@ -360,9 +379,19 @@ def _fetch_tracks_for_album(
                 tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
 
         elif source_name == "discogs":
+            # The master's merged tracklist is preferred. A standalone
+            # release has no master at all, and a master can still come back
+            # empty, so the release page is the fallback in both cases —
+            # without it those albums produced no tracks and, because no
+            # request was ever made, no failure to log either.
             master_id = album.get("discogs_master_id")
             if master_id:
                 tracks = sources.discogs.fetch_tracks(int(master_id))
+            release_id = album.get("discogs_release_id")
+            if not tracks and release_id:
+                tracks = sources.discogs.fetch_tracks_for_release(
+                    int(release_id),
+                )
 
         elif source_name == "musicbrainz":
             mb_rg_id = album.get("mb_release_group_id")

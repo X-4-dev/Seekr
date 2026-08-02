@@ -321,7 +321,27 @@ class DiscogsClient(BaseClient):
     # ------------------------------------------------------------------
 
     def fetch_tracks(self, master_id: int) -> Optional[list[RemoteTrack]]:
-        data = self.get(f"/masters/{master_id}")
+        """Tracks from a master's canonical, de-duplicated tracklist."""
+        return self._tracks_from(f"/masters/{master_id}")
+
+    def fetch_tracks_for_release(
+        self, release_id: int,
+    ) -> Optional[list[RemoteTrack]]:
+        """Tracks from a single release page.
+
+        The fallback for Discogs items of type='release' — standalone
+        editions with no master page, which /masters/{id} cannot serve at
+        all. Same response shape, so the same parser applies.
+
+        A release page is one physical edition rather than the merged view a
+        master gives, so it can carry edition-specific extras (bonus discs,
+        regional bonus tracks). That is why the master is still preferred
+        wherever one exists; this is what the album has instead of nothing.
+        """
+        return self._tracks_from(f"/releases/{release_id}")
+
+    def _tracks_from(self, path: str) -> Optional[list[RemoteTrack]]:
+        data = self.get(path)
         if not data:
             return None
 
@@ -329,7 +349,7 @@ class DiscogsClient(BaseClient):
         if not tracklist:
             return None
 
-        return _parse_tracklist(tracklist)
+        return _parse_tracklist(tracklist) or None
 
 
 # ---------------------------------------------------------------------------
@@ -380,9 +400,43 @@ def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
         return default_medium, None
 
 
+# Depth bound for the sub_tracks walk below. Real Discogs data nests one
+# level (occasionally two, for staged works); the bound exists only so
+# malformed remote data can't drive unbounded recursion.
+_MAX_SUBTRACK_DEPTH = 4
+
+
+def _iter_track_entries(
+    entries: Optional[list[dict]], depth: int = 0,
+) -> Iterator[dict]:
+    """Yield the playable ('track') entries of a Discogs tracklist.
+
+    Work-structured releases — classical above all — put nothing playable
+    at the top level: it is headings and 'index' entries, and every real
+    track hangs off an index's `sub_tracks`. Skipping non-track entries
+    without descending returns zero tracks for such a release, which
+    fetch_tracks cannot tell apart from "no tracklist", so the album is
+    never stamped tracks_synced_at and its artist reports
+    incomplete_tracks on every sync forever.
+
+    A 'track' entry is yielded and NOT descended into: when one carries
+    sub_tracks they are a movement break-down of that same track, so
+    taking both would count the music twice.
+    """
+    for entry in entries or []:
+        if entry.get("type_") == "track":
+            yield entry
+        elif depth < _MAX_SUBTRACK_DEPTH:
+            yield from _iter_track_entries(entry.get("sub_tracks"), depth + 1)
+
+
 def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
     """
     Parse a Discogs tracklist into normalized RemoteTrack entries.
+
+    Tracks nested under 'index' entries are pulled up and parsed in place
+    — see _iter_track_entries. Their positions ('1-1', '2-3') carry the
+    disc, so a nested release still resolves its media correctly.
 
     Medium is derived from track positions ('2-03' -> medium 2, 'C1' ->
     medium 2). Headings are NOT used to bump the medium counter: on
@@ -400,11 +454,7 @@ def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
     """
     tracks: list[RemoteTrack] = []
 
-    for entry in tracklist:
-        if entry.get("type_") != "track":
-            # headings, index entries, etc. — skipped, never counted.
-            continue
-
+    for entry in _iter_track_entries(tracklist):
         medium, pos = _parse_position(entry.get("position", ""), 1)
         tracks.append(RemoteTrack(
             medium_number=medium,

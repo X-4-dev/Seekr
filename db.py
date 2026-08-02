@@ -1441,8 +1441,12 @@ class Database:
         Each record must have the keys:
             title, year (or None), thumb (or None), release_type,
             source, source_priority,
-            discogs_master_id (or None), mb_release_group_id (or None),
-            deezer_album_id (or None)
+            discogs_master_id (or None), discogs_release_id (or None),
+            mb_release_group_id (or None), deezer_album_id (or None)
+
+        Discogs contributes two ids because its listing has two item types:
+        a master (canonical, de-duplicated tracklist) and a standalone
+        release with no master page. Both are stored — see m025.
         """
         if not records:
             return
@@ -1493,6 +1497,7 @@ class Database:
                 # track sync can use it; the canonical title/metadata stand.
                 aliased.append((
                     rec.get("discogs_master_id"),
+                    rec.get("discogs_release_id"),
                     rec.get("mb_release_group_id"),
                     rec.get("deezer_album_id"),
                     now,
@@ -1513,6 +1518,7 @@ class Database:
                 now,
                 now,
                 rec.get("discogs_master_id"),
+                rec.get("discogs_release_id"),
                 rec.get("mb_release_group_id"),
                 rec.get("deezer_album_id"),
             ))
@@ -1527,6 +1533,8 @@ class Database:
                     UPDATE albums SET
                         discogs_master_id =
                             COALESCE(discogs_master_id, ?),
+                        discogs_release_id =
+                            COALESCE(discogs_release_id, ?),
                         mb_release_group_id =
                             COALESCE(mb_release_group_id, ?),
                         deezer_album_id =
@@ -1548,9 +1556,10 @@ class Database:
                     owned, monitored, monitor_override,
                     added_at, updated_at,
                     tracks_synced_at,
-                    discogs_master_id, mb_release_group_id, deezer_album_id
+                    discogs_master_id, discogs_release_id,
+                    mb_release_group_id, deezer_album_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
 
                 ON CONFLICT(artist_id, normalized_title) DO UPDATE SET
                     title = CASE
@@ -1582,6 +1591,8 @@ class Database:
                         MIN(albums.source_priority, excluded.source_priority),
                     discogs_master_id =
                         COALESCE(excluded.discogs_master_id, albums.discogs_master_id),
+                    discogs_release_id =
+                        COALESCE(excluded.discogs_release_id, albums.discogs_release_id),
                     mb_release_group_id =
                         COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id),
                     deezer_album_id =
@@ -3151,7 +3162,10 @@ class Database:
         column: str,
         value,
     ) -> None:
-        valid = {"discogs_master_id", "mb_release_group_id", "deezer_album_id"}
+        valid = {
+            "discogs_master_id", "discogs_release_id",
+            "mb_release_group_id", "deezer_album_id",
+        }
         if column not in valid:
             raise ValueError(f"invalid column: {column}")
         with self._tx() as conn:
@@ -3463,6 +3477,7 @@ class Database:
                 monitor_override    = ?,
                 path                = ?,
                 discogs_master_id   = ?,
+                discogs_release_id  = ?,
                 mb_release_group_id = ?,
                 deezer_album_id     = ?,
                 updated_at          = ?
@@ -3481,6 +3496,7 @@ class Database:
                 1 if any(a.get("monitor_override") for a in members) else 0,
                 merged_path,
                 first("discogs_master_id"),
+                first("discogs_release_id"),
                 first("mb_release_group_id"),
                 first("deezer_album_id"),
                 now,

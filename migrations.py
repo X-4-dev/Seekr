@@ -1032,6 +1032,41 @@ def _m024_artist_split_findings(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m025_album_discogs_release_id(conn: sqlite3.Connection) -> None:
+    """The Discogs release id, for releases that have no master page.
+
+    Discogs `/artists/{id}/releases` returns two item types. A `master` has a
+    master page and a canonical, de-duplicated tracklist at /masters/{id}. A
+    `release` is a standalone edition — singles, splits, promos — with no
+    master, and its tracklist lives only at /releases/{id}. On a large artist
+    the second kind is roughly half the catalogue.
+
+    sync only ever stored the master id, so a standalone release landed with
+    no source id in any column. _fetch_tracks_for_album then had nothing to
+    call: it made no request, logged nothing, and returned no tracks, which
+    left the album's tracks_synced_at NULL forever. Because
+    artist_needs_track_sync counts such a row as outstanding work, the artist
+    could never be stamped synced_at — defeating --skip-synced-within and
+    making every sync redo the whole library.
+
+    Nothing is back-filled: the id is not derivable from what is already
+    stored, and the next sync of each artist fills it from the listing that
+    was already being fetched. Existing rows stay NULL until then.
+
+    The index mirrors m019's: partial, because most rows will never carry
+    this id (MusicBrainz- and Deezer-anchored albums never do).
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN discogs_release_id INTEGER;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_discogs_release_id
+            ON albums(discogs_release_id)
+            WHERE discogs_release_id IS NOT NULL;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1057,6 +1092,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("022_artists_dead_probe_index", _m022_artists_dead_probe_index, False),
     ("023_artist_cross_ref_origin", _m023_artist_cross_ref_origin, False),
     ("024_artist_split_findings", _m024_artist_split_findings, False),
+    ("025_album_discogs_release_id", _m025_album_discogs_release_id, False),
 ]
 
 

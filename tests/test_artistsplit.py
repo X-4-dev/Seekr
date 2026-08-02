@@ -95,6 +95,19 @@ class ProposeSplitTest(unittest.TestCase):
         plan = artistsplit.propose_split(self._albums(), {"musicbrainz"})
         self.assertIn(4, [a["id"] for a in plan["stay"]])
 
+    def test_standalone_release_id_attributes_to_discogs(self):
+        # A Discogs standalone release carries discogs_release_id and no
+        # master id. Without it in SOURCE_OF_COLUMN the row reads as carrying
+        # no source at all, so a split that moves discogs would leave it
+        # behind on the wrong artist.
+        albums = [
+            {"id": 9, "title": "Single", "mb_release_group_id": None,
+             "deezer_album_id": None, "discogs_master_id": None,
+             "discogs_release_id": 1469870, "owned": 0},
+        ]
+        plan = artistsplit.propose_split(albums, {"discogs"})
+        self.assertEqual([a["id"] for a in plan["move"]], [9])
+
     def test_moving_every_source_leaves_nothing_behind(self):
         plan = artistsplit.propose_split(
             self._albums(), {"musicbrainz", "deezer", "discogs"})

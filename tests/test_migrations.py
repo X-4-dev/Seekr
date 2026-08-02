@@ -105,6 +105,39 @@ class SchemaTest(unittest.TestCase):
         self.assertIsNone(row["image"])
         self.assertIsNone(row["meta_synced_at"])
 
+    def test_m025_adds_discogs_release_id(self):
+        conn = _conn()
+        migrations.run(conn)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(albums)")}
+        self.assertIn("discogs_release_id", cols)
+        names = {
+            r["name"] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        self.assertIn("idx_albums_discogs_release_id", names)
+
+    def test_m025_applies_to_pre_existing_db_with_rows(self):
+        # An existing library gains the column as NULL; nothing is back-filled
+        # here, the next sync fills it from the Discogs listing.
+        conn = _conn()
+        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:24]):
+            migrations.run(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO artists (source, source_artist_id, name, "
+                "added_at) VALUES ('discogs', '1', 'A', 't')"
+            )
+            conn.execute(
+                "INSERT INTO albums (artist_id, title, normalized_title, "
+                "release_type, source, source_priority, added_at) "
+                "VALUES (1, 'Alb', 'alb', 'Album', 'discogs', 0, 't')"
+            )
+        migrations.run(conn)
+        row = conn.execute("SELECT * FROM albums").fetchone()
+        self.assertEqual(row["title"], "Alb")
+        self.assertIsNone(row["discogs_release_id"])
+
     def test_m009_renames_users_role_to_user(self):
         # A DB from the build that shipped the middle role as "users" must
         # have those rows renamed, or the auth middleware (which logs out

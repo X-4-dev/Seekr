@@ -28,6 +28,9 @@ SOURCE_OF_COLUMN = {
     "mb_release_group_id": "musicbrainz",
     "deezer_album_id": "deezer",
     "discogs_master_id": "discogs",
+    # Standalone Discogs releases carry no master id, so without this a
+    # split would read them as carrying no source and leave them behind.
+    "discogs_release_id": "discogs",
 }
 
 # Which artists column carries each source's artist-level id.

@@ -281,6 +281,72 @@ class ParseTracklistTest(unittest.TestCase):
         self.assertEqual([t.position for t in tracks], [1, 2])
         self.assertTrue(all(t.medium_number == 1 for t in tracks))
 
+    def test_index_sub_tracks_are_parsed(self):
+        # Real shape of Discogs master 1000017 (Mahler 8): the whole album
+        # lives in sub_tracks under 'index' entries. Skipping the index
+        # without descending yields zero tracks, so the album is never
+        # stamped and its artist reports incomplete_tracks forever.
+        tl = [
+            {"type_": "heading", "title": "Symphonie No. 8", "position": ""},
+            {
+                "type_": "index", "title": "Erster Teil", "position": "",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Veni", "position": "1-1"},
+                    {"type_": "track", "title": "Imple", "position": "1-2"},
+                ],
+            },
+            {
+                "type_": "index", "title": "Zweiter Teil", "position": "",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Poco Adagio", "position": "2-1"},
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual(
+            [(t.medium_number, t.position, t.title) for t in tracks],
+            [(1, 1, "Veni"), (1, 2, "Imple"), (2, 1, "Poco Adagio")],
+        )
+
+    def test_track_with_sub_tracks_counted_once(self):
+        # A playable track that also carries sub_tracks (movement break-down)
+        # must not be emitted twice — once for itself and once per child.
+        tl = [
+            {
+                "type_": "track", "title": "Suite", "position": "1",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Movement I", "position": ""},
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Suite"])
+
+    def test_nested_index_sub_tracks_are_parsed(self):
+        tl = [
+            {
+                "type_": "index", "title": "Act I", "position": "",
+                "sub_tracks": [
+                    {
+                        "type_": "index", "title": "Scene 1", "position": "",
+                        "sub_tracks": [
+                            {"type_": "track", "title": "Aria", "position": "1-1"},
+                        ],
+                    },
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Aria"])
+
+    def test_index_without_sub_tracks_still_skipped(self):
+        tl = [
+            {"type_": "index", "title": "Untracked section", "position": ""},
+            {"type_": "track", "title": "Song", "position": "1"},
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Song"])
+
 
 # ---------------------------------------------------------------------------
 # fetch_tracks
@@ -305,6 +371,48 @@ class FetchTracksTest(unittest.TestCase):
             {"type_": "track", "title": "Outro", "position": "2"},
         ]})
         self.assertEqual([t.title for t in tracks], ["Intro", "Outro"])
+
+    def test_master_endpoint(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"tracklist": []}) as g:
+            client.fetch_tracks(42)
+        self.assertEqual(g.call_args.args[0], "/masters/42")
+
+
+class FetchTracksForReleaseTest(unittest.TestCase):
+    """Standalone Discogs releases (type='release') have no master page, so
+    /masters/{id} cannot serve them. They are a large share of any artist's
+    catalogue — singles, splits, promos — and their tracklists live at
+    /releases/{id}."""
+
+    def _fetch(self, response):
+        client = _make_client()
+        with patch.object(client, "get", return_value=response) as g:
+            tracks = client.fetch_tracks_for_release(1469870)
+        return tracks, g
+
+    def test_uses_release_endpoint(self):
+        _, g = self._fetch({"tracklist": []})
+        self.assertEqual(g.call_args.args[0], "/releases/1469870")
+
+    def test_none_on_transport_failure(self):
+        tracks, _ = self._fetch(None)
+        self.assertIsNone(tracks)
+
+    def test_none_on_empty_tracklist(self):
+        tracks, _ = self._fetch({"tracklist": []})
+        self.assertIsNone(tracks)
+
+    def test_parses_tracklist(self):
+        # Real shape of Discogs release 1469870 ('Shake Dog Shake'): a 7"
+        # single whose sides carry the medium.
+        tracks, _ = self._fetch({"tracklist": [
+            {"type_": "track", "title": "Shake Dog Shake", "position": "A"},
+            {"type_": "track", "title": "The Top", "position": "B"},
+        ]})
+        self.assertEqual([t.title for t in tracks],
+                         ["Shake Dog Shake", "The Top"])
+        self.assertTrue(all(t.medium_number == 1 for t in tracks))
 
 
 # ---------------------------------------------------------------------------

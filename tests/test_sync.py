@@ -93,10 +93,12 @@ from sources import RemoteAlbum, RemoteArtistMeta, RemoteTrack  # noqa: E402
 
 class _FakeDiscogs:
     def __init__(self, albums=None, tracks=None, raises=False, meta=None,
-                 resolve_map=None):
+                 resolve_map=None, release_tracks=None):
         # albums: list of (RemoteAlbum, master_id); tracks: {master_id: [RemoteTrack]}
+        # release_tracks: {release_id: [RemoteTrack]} for standalone releases.
         self._albums = albums or []
         self._tracks = tracks or {}
+        self._release_tracks = release_tracks or {}
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
         # resolve_map: {name -> discogs_id} for resolve_artist; unknown -> None.
@@ -115,6 +117,9 @@ class _FakeDiscogs:
 
     def fetch_tracks(self, master_id):
         return self._tracks.get(int(master_id))
+
+    def fetch_tracks_for_release(self, release_id):
+        return self._release_tracks.get(int(release_id))
 
 
 class _FakeMB:
@@ -252,6 +257,30 @@ class CollectHelpersTest(unittest.TestCase):
         self.assertEqual(recs[0]["discogs_master_id"], 100)
         self.assertEqual(recs[0]["source"], "discogs")
         self.assertEqual(recs[0]["source_priority"], 0)
+
+    def test_collect_discogs_keeps_standalone_release_id(self):
+        # A Discogs type='release' item has no master page, so master_id is
+        # None — but it does carry a release id, and /releases/{id} serves its
+        # tracklist. Dropping it left the row with no source id at all, which
+        # made the album permanently untrackable and its artist permanently
+        # unstampable.
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Single", 1984, "Single", source_album_id="1469870"),
+             None),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertIsNone(recs[0]["discogs_master_id"])
+        self.assertEqual(recs[0]["discogs_release_id"], 1469870)
+
+    def test_collect_discogs_keeps_release_id_for_masters_too(self):
+        # A master item carries both ids; keeping the release id costs nothing
+        # and gives the track fetch a fallback if the master ever 404s.
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="555"), 100),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertEqual(recs[0]["discogs_master_id"], 100)
+        self.assertEqual(recs[0]["discogs_release_id"], 555)
 
     def test_collect_musicbrainz_uses_source_album_id_as_rg(self):
         reg = _FakeRegistry(musicbrainz=_FakeMB(albums=[
@@ -1028,6 +1057,64 @@ class FetchTracksForAlbumFallbackTest(_SyncDBFixture):
         self.assertEqual(len(tracks), 1)
         # The resolved deezer_album_id was persisted on the row.
         self.assertEqual(self.db.get_album(album["id"])["deezer_album_id"], 55)
+
+    def _discogs_album(self, *, master_id, release_id):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="A",
+            discogs_id=10, monitor_mode="all",
+        )
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0,
+            "discogs_master_id": master_id, "discogs_release_id": release_id,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return (
+            self.db.get_albums_for_artist(aid)[0],
+            self.db.get_artist(aid),
+        )
+
+    def test_standalone_release_falls_back_to_release_endpoint(self):
+        # No master id: the album is only reachable via /releases/{id}.
+        # Before the fallback existed no request was made at all, so the
+        # album returned no tracks without ever logging a failure.
+        album, artist = self._discogs_album(master_id=None, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                release_tracks={1469870: [RemoteTrack(1, 1, "Shake Dog Shake")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["Shake Dog Shake"])
+
+    def test_master_id_preferred_over_release_id(self):
+        # The master is the canonical, de-duplicated tracklist; the release id
+        # is only a fallback. Both present -> the master is used.
+        album, artist = self._discogs_album(master_id=100, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                tracks={100: [RemoteTrack(1, 1, "From Master")]},
+                release_tracks={1469870: [RemoteTrack(1, 1, "From Release")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["From Master"])
+
+    def test_release_id_used_when_master_returns_nothing(self):
+        # A master with an unparseable or absent tracklist must not strand the
+        # album when the release page has one.
+        album, artist = self._discogs_album(master_id=100, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                tracks={},  # master yields nothing
+                release_tracks={1469870: [RemoteTrack(1, 1, "From Release")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["From Release"])
 
     def test_one_album_fetch_swallows_exception(self):
         aid, _ = self.db.add_artist(

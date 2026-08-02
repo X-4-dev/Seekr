@@ -26,6 +26,7 @@ def _album_record(
     source: str = "discogs",
     source_priority: int = 0,
     discogs_master_id: int | None = None,
+    discogs_release_id: int | None = None,
     mb_release_group_id: str | None = None,
     deezer_album_id: int | None = None,
     thumb: str | None = None,
@@ -39,6 +40,7 @@ def _album_record(
         "source": source,
         "source_priority": source_priority,
         "discogs_master_id": discogs_master_id,
+        "discogs_release_id": discogs_release_id,
         "mb_release_group_id": mb_release_group_id,
         "deezer_album_id": deezer_album_id,
     }
@@ -408,6 +410,23 @@ class UpsertAlbumsTest(_DBFixture):
             albums[0]["mb_release_group_id"],
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         )
+
+    def test_discogs_release_id_persisted_and_coalesced(self):
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_release_id=1469870),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(albums[0]["discogs_release_id"], 1469870)
+        self.assertIsNone(albums[0]["discogs_master_id"])
+
+        # A later pass that learns the master must not erase the release id.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_master_id=100),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["discogs_master_id"], 100)
+        self.assertEqual(albums[0]["discogs_release_id"], 1469870)
 
     def test_year_validation_drops_non_numeric(self):
         # The hardening from PR1 #7: a non-numeric `year` must drop
@@ -933,6 +952,14 @@ class UpdateAlbumSourceIdTest(_DBFixture):
     def test_sets_valid_column(self):
         self.db.update_album_source_id(self.album_id, "deezer_album_id", 999)
         self.assertEqual(self.db.get_album(self.album_id)["deezer_album_id"], 999)
+
+    def test_sets_discogs_release_id(self):
+        self.db.update_album_source_id(
+            self.album_id, "discogs_release_id", 1469870,
+        )
+        self.assertEqual(
+            self.db.get_album(self.album_id)["discogs_release_id"], 1469870,
+        )
 
     def test_rejects_unknown_column(self):
         with self.assertRaises(ValueError):
