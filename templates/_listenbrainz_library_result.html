@@ -1,4 +1,4 @@
-{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row %}
+{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row with context %}
 {% if error %}
   <div class="error-box">{{ error }}</div>
 {% elif summary is not none %}

@@ -48,6 +48,17 @@ _KEY = "testkey"
 _HEADERS = {"X-API-Key": _KEY}
 
 
+class _FakeRequest:
+    """Minimal stand-in for starlette's Request for panel-render tests.
+
+    _ctx only reads request.session and request.url.path.
+    """
+
+    def __init__(self):
+        self.session = {}
+        self.url = SimpleNamespace(path="/ui/lastfm")
+
+
 class _FakeDiscogs:
     def search_artists(self, q):
         return [{"discogs_id": 1, "name": "Result", "thumb": None}]
@@ -1231,6 +1242,86 @@ class DownloaderUiTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportPanelSettingsContextTest(_RouteFixture):
+    """The panel must remember the settings its import ran with.
+
+    A one-click add from the refusal list has to reproduce them, and they
+    were previously reachable only from inside the job lambda's closure.
+    """
+
+    def test_render_exposes_the_settings_from_state(self):
+        panel = web._ImportPanel("_lastfm_status.html")
+        panel.state = {"tag": "electro", "summary": None, "error": None,
+                       "monitor_mode": "selected", "want_scope": "popular",
+                       "popular_top_n": 7}
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "selected")
+        self.assertEqual(captured["import_want_scope"], "popular")
+        self.assertEqual(captured["import_popular_top_n"], 7)
+
+    def test_defaults_when_a_panel_never_recorded_them(self):
+        # Every panel state predating this change, and the idle state built
+        # in __init__. Must not raise, and must not silently claim "popular".
+        panel = web._ImportPanel("_lastfm_status.html")
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "all")
+        self.assertEqual(captured["import_want_scope"], "none")
+        self.assertIsNone(captured["import_popular_top_n"])
+
+    def test_every_importer_records_its_settings(self):
+        # Seven importers share this list; one that forgets would silently
+        # give its one-click adds the safe defaults instead of the settings
+        # the operator chose.
+        starts = []
+
+        # Patched onto the CLASS, so the panel arrives as `self` — the plain
+        # function becomes a bound method. A four-positional-arg signature
+        # here would be a TypeError, not a failing assertion.
+        def _fake_start(panel, bg, request, run_state, **kw):
+            starts.append(run_state)
+            return web.Response("ok")
+
+        posts = [
+            ("/ui/lastfm", {"tag": "electro"}),
+            # The form field is `artist`, not `seed_artist` (web.py:1340) —
+            # the run_state key is what differs, not the parameter.
+            ("/ui/lastfm-similar", {"artist": "Justice"}),
+            ("/ui/listenbrainz-library", {}),
+            ("/ui/listenbrainz-chart", {"range": "week"}),
+            ("/ui/listenbrainz-releases-chart", {"range": "week"}),
+            ("/ui/listenbrainz-fresh", {"days": "7"}),
+        ]
+        for path, form in posts:
+            with self.subTest(path=path):
+                starts.clear()
+                with patch.object(web._ImportPanel, "start", _fake_start), \
+                     patch.multiple(
+                         web,
+                         _csrf_header_ok=lambda request: True,
+                         _csrf_value_ok=lambda request, token: True):
+                    self.client.post(path, data={"csrf": "x", **form},
+                                     headers=_HEADERS)
+                self.assertTrue(starts, f"{path} did not start a panel")
+                self.assertIn("monitor_mode", starts[0])
+                self.assertIn("want_scope", starts[0])
+                self.assertIn("popular_top_n", starts[0])
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class LastfmImportRouteTest(_RouteFixture):
     """POST /ui/lastfm runs the import as a background task (it can take
     minutes — far past browser timeouts) and parks the outcome in
@@ -1957,6 +2048,195 @@ class ConfirmDialogTest(_RouteFixture):
         self.assertNoNativeConfirm(r.text)
         self.assertIn('data-confirm="Delete user ev&amp;e?', r.text)
         self.assertIn('data-confirm="Disable user ev&amp;e?', r.text)
+
+
+# A summary carrying one refused name with two real candidates -- the shape
+# _resolve_mb_anchor reports when it will not guess between namesakes.
+_AMBIGUOUS_SUMMARY = {
+    "tag": "punk", "requested": 1, "added": 0, "already_existing": 0,
+    "no_mbid": 0, "ambiguous": 1, "failed": 0, "errors": [],
+    "resync_existing": False, "added_names": [], "already_existing_names": [],
+    "no_mbid_names": [], "ambiguous_names": ["Culture Shock"],
+    "ambiguous_details": [{
+        "name": "Culture Shock",
+        "candidates": [
+            {"mb_id": "punk-uuid", "name": "Culture Shock", "score": 100,
+             "exact": True, "release_groups": 12,
+             "disambiguation": "ex Subhumans, UK punk band"},
+            {"mb_id": "dnb-uuid", "name": "Culture Shock", "score": 90,
+             "exact": True, "release_groups": 9,
+             "disambiguation": "Drum & Bass Producer"},
+        ],
+        "existing": [],
+    }],
+    "namesakes": 0, "namesake_details": [],
+}
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class AmbiguousAddRouteTest(_RouteFixture):
+    """One-click add of a candidate the importer refused to choose between."""
+
+    FORM = {"csrf": "x", "mb_id": "dnb-uuid", "name": "Justice",
+            "monitor_mode": "all", "want_scope": "popular",
+            "popular_top_n": "7"}
+
+    # Shaped as _import_artist_list really builds one: the bucket is
+    # `already_existing`, and there is NO `added_ids` key (sync.py:3038).
+    _SUMMARY = {"artist": "Justice", "requested": 1, "added": 1,
+                "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
+                "failed": 0, "errors": [], "resync_existing": False,
+                "added_names": ["Justice"], "already_existing_names": [],
+                "no_mbid_names": [], "ambiguous_names": [],
+                "ambiguous_details": [], "namesakes": 0,
+                "namesake_details": []}
+
+    def setUp(self):
+        super().setUp()
+        web._ambiguous_add_panel.state = {"summary": None, "error": None}
+
+    def _post(self, **over):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True):
+            return self.client.post("/ui/imports/add-candidate",
+                                    data={**self.FORM, **over},
+                                    headers=_HEADERS)
+
+    def _status(self):
+        # Whitespace-normalised: the template wraps its sentences for
+        # readability, so a raw assertIn on a phrase is really an assertion
+        # about indentation.
+        return re.sub(r"\s+", " ", self.client.get(
+            "/ui/partials/ambiguous-add-status", headers=_HEADERS).text)
+
+    def test_the_chosen_candidate_is_imported_as_itself(self):
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append((name, mb_id, kw))
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        name, mb_id, kw = calls[0]
+        # The operator's own choice, passed straight through: nothing here
+        # re-resolves the ambiguous name.
+        self.assertEqual((name, mb_id), ("Justice", "dnb-uuid"))
+        self.assertEqual(kw["monitor_mode"], "all")
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 7)
+
+    def test_a_bad_csrf_is_refused(self):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/add-candidate",
+                                 data=self.FORM, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+        imp.assert_not_called()
+
+    def test_a_missing_mb_id_is_refused_without_importing(self):
+        with patch.object(web, "import_chosen_artist") as imp:
+            r = self._post(mb_id="")
+        imp.assert_not_called()
+        self.assertNotEqual(r.status_code, 500)
+
+    def test_an_unknown_want_scope_falls_back_to_none(self):
+        # The form is operator-supplied. An unvalidated value reaching
+        # _import_artist_list would be a want scope nothing recognises.
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(want_scope="everything")
+        self.assertEqual(calls[0]["want_scope"], "none")
+
+    def test_the_operator_is_told_the_add_succeeded(self):
+        # Rendered, not dict-level: Jinja resolves a missing key to blank, so
+        # an assertion about the summary proves nothing about the page. This
+        # branch has been burned by that twice.
+        with patch.object(web, "import_chosen_artist",
+                          return_value=dict(self._SUMMARY)):
+            self._post()
+        page = self._status()
+        self.assertIn("Added Justice", page)
+        self.assertIn("/ui?q=Justice", page)
+
+    def test_an_artist_already_held_is_not_reported_as_a_failure(self):
+        # The bucket is `already_existing`. Reading a key that does not
+        # exist would send this down the "could not be added" branch and
+        # tell the operator a successful no-op had failed.
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "already_existing": 1,
+                   "already_existing_names": ["Justice"]}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        page = self._status()
+        self.assertIn("already in your library", page)
+        self.assertNotIn("could not be added", page)
+
+    def test_a_real_panel_render_carries_a_usable_csrf_token(self):
+        """The token has to survive _ctx AND the macro import.
+
+        The panels import _import_result_row.html `with context`; without it
+        the macro sees no `csrf` at all and Jinja renders the hidden field
+        blank, so every Add button 403s with nothing on screen to say why.
+        Neither the panel nor the macro is exercised by the route tests
+        above, which supply the context by hand -- so this drives the real
+        _ImportPanel through the real template chain.
+        """
+        from starlette.requests import Request as _Request
+
+        panel = web._lastfm_panel
+        saved = panel.state
+        panel.state = {"tag": "punk", "summary": _AMBIGUOUS_SUMMARY,
+                       "error": None, "monitor_mode": "all",
+                       "want_scope": "popular", "popular_top_n": 7}
+        try:
+            req = _Request({
+                "type": "http", "method": "GET", "path": "/ui/lastfm",
+                "headers": [], "query_string": b"", "app": main.app,
+                "router": main.app.router,
+                "session": {"csrf": "real-token", "role": "admin",
+                            "authed": True},
+            })
+            body = panel.poll_response(req, 0).body.decode()
+        finally:
+            panel.state = saved
+
+        self.assertIn('name="csrf" value="real-token"', body)
+        self.assertNotIn('name="csrf" value=""', body)
+        # And the settings the panel recorded, not the route's defaults.
+        self.assertIn('name="want_scope" value="popular"', body)
+        self.assertIn('name="popular_top_n" value="7"', body)
+
+    def test_dismiss_removes_the_row_and_changes_nothing(self):
+        # View-only: it must not touch the library, and it must not pretend
+        # a decision was recorded -- the artist is simply still not added.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+        imp.assert_not_called()
+
+    def test_dismiss_refuses_a_bad_csrf(self):
+        # It changes nothing, but it is still a POST: leaving it unguarded
+        # would be one route in the set that any other origin may drive.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False):
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_failed_add_says_so(self):
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "failed": 1}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        self.assertIn("could not be added", self._status())
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

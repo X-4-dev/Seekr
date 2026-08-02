@@ -107,6 +107,17 @@ def _namesake_summary():
     )
 
 
+def _ctx_base():
+    """Context every panel really renders with.
+
+    The Add form reads all four. Jinja resolves a missing one to blank in
+    production -- a blank csrf means the button 403s -- so the tests render
+    under StrictUndefined and supply them explicitly.
+    """
+    return {"import_monitor_mode": "all", "import_want_scope": "popular",
+            "import_popular_top_n": 7, "csrf": "tok"}
+
+
 class NamesakeRowTest(unittest.TestCase):
     """The quiet half of the ambiguity problem.
 
@@ -125,7 +136,7 @@ class NamesakeRowTest(unittest.TestCase):
         # readability, so a raw assertIn on a phrase is really an assertion
         # about indentation.
         html = self.env.get_template(name).render(
-            summary=summary, error=None, request=None,
+            summary=summary, error=None, request=None, **_ctx_base(),
         )
         return re.sub(r"\s+", " ", html)
 
@@ -163,6 +174,21 @@ class NamesakeRowTest(unittest.TestCase):
         html = self._render(RESULT_TEMPLATES[0], _summary())
         self.assertNotIn("60s band from the UK", html)
 
+    def test_only_the_passed_over_artist_gets_an_add_button(self):
+        # d.chosen is already in the library. Offering to add it again is the
+        # kind of control that teaches an operator the panel is lying.
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertEqual(html.count('name="mb_id"'), 1)
+        self.assertIn(f'name="mb_id" value="{SIXTIES}"', html)
+        self.assertNotIn(f'name="mb_id" value="{GRUNGE}"', html)
+
+    def test_the_namesake_button_posts_the_operators_name(self):
+        # Same reason as the ambiguity list: MB's spelling of the namesake
+        # can differ from the name the import asked for, and posting MB's
+        # would file the new row under a name the operator never used.
+        html = self._render(RESULT_TEMPLATES[0], _namesake_summary())
+        self.assertIn('name="name" value="Nirvana"', html)
+
     def test_it_does_not_read_as_a_failure(self):
         # These imports SUCCEEDED. Wording that implied otherwise would send
         # the operator hunting for a problem that is not there.
@@ -184,9 +210,10 @@ class MusicBrainzLinkTest(unittest.TestCase):
     def setUp(self):
         self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
 
-    def _render(self, name, summary):
+    def _render(self, name, summary, **ctx):
         return self.env.get_template(name).render(
             summary=summary, error=None, request=None,
+            **{**_ctx_base(), **ctx},
         )
 
     def test_a_refused_candidate_links_to_its_musicbrainz_page(self):
@@ -222,9 +249,10 @@ class AmbiguityRowTest(unittest.TestCase):
         # error here so a template that names the wrong key cannot pass.
         self.env = web.templates.env.overlay(undefined=jinja2.StrictUndefined)
 
-    def _render(self, name, summary):
+    def _render(self, name, summary, **ctx):
         return self.env.get_template(name).render(
             summary=summary, error=None, request=None,
+            **{**_ctx_base(), **ctx},
         )
 
     def test_every_panel_shows_the_ambiguity_bucket(self):
@@ -281,6 +309,73 @@ class AmbiguityRowTest(unittest.TestCase):
                 html = self._render(name, _ambiguous_summary())
                 self.assertIn("Already in your library", html)
                 self.assertIn('/ui/artists/7', html)
+
+    def test_every_candidate_gets_its_own_add_button(self):
+        # One button per candidate, so adding BOTH same-named artists is two
+        # clicks and neither is a default the operator has to notice.
+        for name in RESULT_TEMPLATES:
+            with self.subTest(template=name):
+                html = self._render(name, _ambiguous_summary())
+                self.assertEqual(html.count('name="mb_id"'), 2)
+                self.assertIn(f'name="mb_id" value="{PUNK}"', html)
+                self.assertIn(f'name="mb_id" value="{DNB}"', html)
+                self.assertIn("/ui/imports/add-candidate", html)
+
+    def test_the_form_carries_the_imports_own_settings(self):
+        # The whole point of Task 1: the add must reproduce the import. A
+        # missing hidden field renders blank and the route would silently
+        # fall back to its defaults.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('name="want_scope" value="popular"', html)
+        self.assertIn('name="popular_top_n" value="7"', html)
+        self.assertIn('name="monitor_mode" value="all"', html)
+
+    def test_the_form_carries_the_csrf_token(self):
+        # Reaches the macro only because the panels import it `with context`.
+        # A blank token here means every Add button 403s.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('name="csrf" value="tok"', html)
+
+    def test_the_artist_name_is_posted_not_the_candidates_name(self):
+        # The row is stored under the name the operator asked for. MB's
+        # spelling of the candidate can differ ("Oomph!" vs "OOMPH!"), and
+        # posting MB's would quietly rename the artist.
+        summary = _ambiguous_summary()
+        for c in summary["ambiguous_details"][0]["candidates"]:
+            c["name"] = "CULTURE SHOCK"
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertIn('name="name" value="Culture Shock"', html)
+        self.assertNotIn('name="name" value="CULTURE SHOCK"', html)
+
+    def test_the_button_swaps_itself_not_a_shared_region(self):
+        # A shared region rendered by one of the two candidate lists would
+        # sometimes not exist (namesakes can appear with no ambiguous names),
+        # and htmx targeting a missing element does nothing, silently.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn('hx-target="this"', html)
+        self.assertNotIn("ambiguous-add-status", html)
+
+    def test_each_name_can_be_dismissed(self):
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn("/ui/imports/dismiss-candidate", html)
+        # Labelled as hiding, not as rejecting: nothing is recorded.
+        self.assertIn("Hide", html)
+
+    def test_dismiss_does_not_claim_a_decision_was_recorded(self):
+        # Rejecting has no server-side meaning -- the artist is not added
+        # either way -- so a label implying one would be a lie the operator
+        # only discovers by re-running the import.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        for word in ("Reject", "Ignore", "Dismiss", "Never"):
+            self.assertNotIn(word, html)
+
+    def test_hiding_takes_the_whole_name_not_one_candidate(self):
+        # One Hide per refused NAME, targeting its row. A per-candidate Hide
+        # would leave a half-handled name on screen with no way to tell it
+        # from an untouched one.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertEqual(html.count("/ui/imports/dismiss-candidate"), 1)
+        self.assertIn('hx-target="closest li"', html)
 
     def test_a_clean_import_renders_a_zero_not_an_empty_row(self):
         for name in RESULT_TEMPLATES:

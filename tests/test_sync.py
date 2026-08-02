@@ -1909,5 +1909,89 @@ class CrossRefOriginThreadingTest(_SyncDBFixture):
             )
 
 
+
+class ImportChosenArtistTest(unittest.TestCase):
+    """The operator resolving an ambiguity by hand.
+
+    The importer refused because the NAME was ambiguous. The operator has
+    now supplied an MBID, so nothing may consult that name again -- this must
+    take the supplied-mbid branch and never re-run the guard that refused.
+    """
+
+    def test_it_imports_exactly_the_supplied_mbid(self):
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls["artists"] = artists
+            calls["kw"] = kw
+            return {"added": 1}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            out = sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid",
+                monitor_mode="all", want_scope="popular", popular_top_n=7)
+        self.assertEqual(out, {"added": 1})
+        self.assertEqual(calls["artists"],
+                         [{"name": "Justice", "mbid": "dnb-uuid"}])
+        self.assertEqual(calls["kw"]["want_scope"], "popular")
+        self.assertEqual(calls["kw"]["popular_top_n"], 7)
+        self.assertEqual(calls["kw"]["monitor_mode"], "all")
+
+    def test_the_default_want_scope_is_none(self):
+        # A one-click add must not silently want a discography the operator
+        # did not ask for; the caller passes the import's own scope.
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid")
+        self.assertEqual(calls["want_scope"], "none")
+
+
+
+class ImportChosenArtistRealPathTest(_SyncDBFixture):
+    """The claim the mocked tests above cannot make.
+
+    The wrapper's whole point is that the guard never sees the name again.
+    Patching _import_artist_list proves the mbid reaches its argument list;
+    it proves nothing about which branch _do then takes. This drives the
+    REAL _import_artist_list with _resolve_mb_anchor booby-trapped, so the
+    name-resolution branch cannot be entered without failing the test.
+    """
+
+    def test_the_refused_name_is_never_resolved_again(self):
+        anchored = {}
+
+        def _explode(*a, **kw):
+            raise AssertionError(
+                "_resolve_mb_anchor was called -- _do took the "
+                "name-resolution branch, so the guard can refuse the "
+                "operator's own choice")
+
+        def _fake_add(sources, db, **kw):
+            anchored.update(kw)
+            return {"status": "ok", "artist_id": 1}
+
+        with patch.object(sync, "_resolve_mb_anchor", _explode),              patch.object(sync, "add_and_sync_artist", _fake_add):
+            summary = sync.import_chosen_artist(
+                object(), self.db, name="Culture Shock", mb_id="dnb-uuid")
+
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["added_names"], ["Culture Shock"])
+        # Anchored on MusicBrainz at the operator's id, under the name the
+        # operator asked for -- not MusicBrainz's spelling of it.
+        self.assertEqual(anchored["source"], "musicbrainz")
+        self.assertEqual(anchored["source_artist_id"], "dnb-uuid")
+        self.assertEqual(anchored["mb_id"], "dnb-uuid")
+        self.assertEqual(anchored["name"], "Culture Shock")
+        # No origins override: 'supplied' is add_and_sync_artist's default
+        # and is the truth here -- a human picked this id off a list.
+        self.assertNotIn("origins", anchored)
+
+
 if __name__ == "__main__":
     unittest.main()

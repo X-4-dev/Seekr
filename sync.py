@@ -1840,6 +1840,39 @@ def import_lastfm_tag(
     )
 
 
+def import_chosen_artist(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    name: str,
+    mb_id: str,
+    monitor_mode: str = "all",
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
+) -> dict:
+    """Import one artist the operator picked out of an ambiguity report.
+
+    `_resolve_mb_anchor` refuses a name MusicBrainz holds several real artists
+    for, and reports the candidates instead. This is the other half: the
+    operator has chosen, so the choice is honoured directly.
+
+    Routed through `_import_artist_list` rather than `add_and_sync_artist` so
+    the result is the import that would have happened anyway — same anchor,
+    same monitor mode, same want scope, same summary shape. `_do` takes the
+    supplied-mbid branch, which means **the ambiguous name is never resolved
+    again**: the guard cannot refuse a decision the operator has already made.
+
+    The MBID's origin is left at `add_and_sync_artist`'s 'supplied' default,
+    which is the truth — a human picked it off a list of candidates.
+    """
+    return _import_artist_list(
+        sources, db, [{"name": name, "mbid": mb_id}],
+        seed_key="artist", seed_value=name,
+        monitor_mode=monitor_mode,
+        want_scope=want_scope, popular_top_n=popular_top_n,
+    )
+
+
 # ---------------------------------------------------------------------------
 # ListenBrainz sitewide top-artists importer
 # ---------------------------------------------------------------------------
