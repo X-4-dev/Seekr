@@ -81,6 +81,7 @@ from sync import (
     enrich_library_genres,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    import_chosen_artist,
     import_lastfm_similar,
     import_lastfm_tag,
     import_listenbrainz_chart,
@@ -342,6 +343,11 @@ _lb_fresh_panel = _ImportPanel("_listenbrainz_fresh_status.html",
                                extra_ctx={"fresh_days": "days"})
 _spotify_panel = _ImportPanel("_spotify_status.html",
                               extra_ctx={"playlist": "playlist"})
+# One-click add of a candidate an importer refused to choose between. Its own
+# lock, so it neither blocks nor is blocked by a running import — the operator
+# works through the refusal list while the next import runs.
+_ambiguous_add_panel = _ImportPanel("_ambiguous_add_status.html",
+                                    extra_ctx={"added_name": "name"})
 # The Lock objects under their historical names — tests hold these.
 _lastfm_import_lock = _lastfm_panel.lock
 _lastfm_similar_import_lock = _lastfm_similar_panel.lock
@@ -350,6 +356,7 @@ _lb_chart_import_lock = _lb_chart_panel.lock
 _lb_releases_chart_import_lock = _lb_releases_chart_panel.lock
 _lb_fresh_import_lock = _lb_fresh_panel.lock
 _spotify_import_lock = _spotify_panel.lock
+_ambiguous_add_lock = _ambiguous_add_panel.lock
 
 # ListenBrainz library-wide genre backfill — admin-only, one job at a time.
 # progress holds {done, total, albums_tagged} while running.
@@ -1864,6 +1871,85 @@ def spotify_import(
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
 def partial_spotify_status(request: Request, poll: int = 0):
     return _spotify_panel.poll_response(request, poll)
+
+
+# ---------------------------------------------------------------------------
+# One-click add from an importer's ambiguity report
+#
+# Shared by every panel above, because the report they render is the same one.
+# When a name is ambiguous the importer refuses to guess and lists the
+# candidates instead; these two routes are what turn that list from something
+# the operator must retype MusicBrainz ids out of into something they can
+# click.
+# ---------------------------------------------------------------------------
+
+
+@router.post("/ui/imports/add-candidate", include_in_schema=False)
+def imports_add_candidate(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    csrf: str = Form(""),
+    mb_id: str = Form(""),
+    name: str = Form(""),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
+):
+    """Add one candidate the importer refused to choose between.
+
+    The importer stopped because the NAME was ambiguous; the operator has now
+    resolved that by picking an MBID off the list. Handing that id back to
+    _import_artist_list as a one-artist list is what makes this identical to
+    the import that would have happened otherwise: _do takes the supplied-mbid
+    branch, anchors on MusicBrainz, applies the same monitor/want settings,
+    and records the origin as 'supplied' — which it is, a human chose it.
+
+    Deliberately NOT a re-run of the ambiguous resolve: nothing here consults
+    the name again, so the guard cannot refuse the operator's own decision.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    mb_id = (mb_id or "").strip()
+    name = (name or "").strip()
+    if not mb_id or not name:
+        return _ambiguous_add_panel.error_response(
+            request, "Nothing to add — reload the page and try again.")
+
+    # Form values are operator-supplied and reach sync directly, so they are
+    # clamped here exactly as the import handlers clamp their own.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    # Junk falls back to "none", as the release-oriented importers do, not to
+    # the "all" the four artist-oriented ones use. Their fallback restates a
+    # choice the operator made at a visible form control; this value arrives
+    # from a hidden field, so an unreadable one is a bug rather than a choice,
+    # and the safe reading of a bug is to want nothing.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    top_n = _clamp_popular_top_n(popular_top_n)
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+    return _ambiguous_add_panel.start(
+        background_tasks, request,
+        {"name": name, "monitor_mode": monitor_mode,
+         "want_scope": want_scope, "popular_top_n": top_n},
+        job=lambda: import_chosen_artist(
+            sources, db, name=name, mb_id=mb_id,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope, popular_top_n=top_n,
+        ),
+        fail_log=f"one-click add failed for {name!r} ({mb_id})",
+    )
+
+
+@router.get("/ui/partials/ambiguous-add-status", include_in_schema=False)
+def partial_ambiguous_add_status(request: Request, poll: int = 0):
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _ambiguous_add_panel.poll_response(request, poll)
 
 
 # ---------------------------------------------------------------------------

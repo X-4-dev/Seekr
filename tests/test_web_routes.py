@@ -2051,6 +2051,119 @@ class ConfirmDialogTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class AmbiguousAddRouteTest(_RouteFixture):
+    """One-click add of a candidate the importer refused to choose between."""
+
+    FORM = {"csrf": "x", "mb_id": "dnb-uuid", "name": "Justice",
+            "monitor_mode": "all", "want_scope": "popular",
+            "popular_top_n": "7"}
+
+    # Shaped as _import_artist_list really builds one: the bucket is
+    # `already_existing`, and there is NO `added_ids` key (sync.py:3038).
+    _SUMMARY = {"artist": "Justice", "requested": 1, "added": 1,
+                "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
+                "failed": 0, "errors": [], "resync_existing": False,
+                "added_names": ["Justice"], "already_existing_names": [],
+                "no_mbid_names": [], "ambiguous_names": [],
+                "ambiguous_details": [], "namesakes": 0,
+                "namesake_details": []}
+
+    def setUp(self):
+        super().setUp()
+        web._ambiguous_add_panel.state = {"summary": None, "error": None}
+
+    def _post(self, **over):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True):
+            return self.client.post("/ui/imports/add-candidate",
+                                    data={**self.FORM, **over},
+                                    headers=_HEADERS)
+
+    def _status(self):
+        # Whitespace-normalised: the template wraps its sentences for
+        # readability, so a raw assertIn on a phrase is really an assertion
+        # about indentation.
+        return re.sub(r"\s+", " ", self.client.get(
+            "/ui/partials/ambiguous-add-status", headers=_HEADERS).text)
+
+    def test_the_chosen_candidate_is_imported_as_itself(self):
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append((name, mb_id, kw))
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        name, mb_id, kw = calls[0]
+        # The operator's own choice, passed straight through: nothing here
+        # re-resolves the ambiguous name.
+        self.assertEqual((name, mb_id), ("Justice", "dnb-uuid"))
+        self.assertEqual(kw["monitor_mode"], "all")
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 7)
+
+    def test_a_bad_csrf_is_refused(self):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/add-candidate",
+                                 data=self.FORM, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+        imp.assert_not_called()
+
+    def test_a_missing_mb_id_is_refused_without_importing(self):
+        with patch.object(web, "import_chosen_artist") as imp:
+            r = self._post(mb_id="")
+        imp.assert_not_called()
+        self.assertNotEqual(r.status_code, 500)
+
+    def test_an_unknown_want_scope_falls_back_to_none(self):
+        # The form is operator-supplied. An unvalidated value reaching
+        # _import_artist_list would be a want scope nothing recognises.
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(want_scope="everything")
+        self.assertEqual(calls[0]["want_scope"], "none")
+
+    def test_the_operator_is_told_the_add_succeeded(self):
+        # Rendered, not dict-level: Jinja resolves a missing key to blank, so
+        # an assertion about the summary proves nothing about the page. This
+        # branch has been burned by that twice.
+        with patch.object(web, "import_chosen_artist",
+                          return_value=dict(self._SUMMARY)):
+            self._post()
+        page = self._status()
+        self.assertIn("Added Justice", page)
+        self.assertIn("/ui?q=Justice", page)
+
+    def test_an_artist_already_held_is_not_reported_as_a_failure(self):
+        # The bucket is `already_existing`. Reading a key that does not
+        # exist would send this down the "could not be added" branch and
+        # tell the operator a successful no-op had failed.
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "already_existing": 1,
+                   "already_existing_names": ["Justice"]}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        page = self._status()
+        self.assertIn("already in your library", page)
+        self.assertNotIn("could not be added", page)
+
+    def test_a_failed_add_says_so(self):
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "failed": 1}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        self.assertIn("could not be added", self._status())
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     """POST /ui/spotify mirrors the Last.fm importer shell: background task,
     module-global lock/state, polled status partial. import_spotify_playlist
