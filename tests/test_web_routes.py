@@ -2050,6 +2050,29 @@ class ConfirmDialogTest(_RouteFixture):
         self.assertIn('data-confirm="Disable user ev&amp;e?', r.text)
 
 
+# A summary carrying one refused name with two real candidates -- the shape
+# _resolve_mb_anchor reports when it will not guess between namesakes.
+_AMBIGUOUS_SUMMARY = {
+    "tag": "punk", "requested": 1, "added": 0, "already_existing": 0,
+    "no_mbid": 0, "ambiguous": 1, "failed": 0, "errors": [],
+    "resync_existing": False, "added_names": [], "already_existing_names": [],
+    "no_mbid_names": [], "ambiguous_names": ["Culture Shock"],
+    "ambiguous_details": [{
+        "name": "Culture Shock",
+        "candidates": [
+            {"mb_id": "punk-uuid", "name": "Culture Shock", "score": 100,
+             "exact": True, "release_groups": 12,
+             "disambiguation": "ex Subhumans, UK punk band"},
+            {"mb_id": "dnb-uuid", "name": "Culture Shock", "score": 90,
+             "exact": True, "release_groups": 9,
+             "disambiguation": "Drum & Bass Producer"},
+        ],
+        "existing": [],
+    }],
+    "namesakes": 0, "namesake_details": [],
+}
+
+
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class AmbiguousAddRouteTest(_RouteFixture):
     """One-click add of a candidate the importer refused to choose between."""
@@ -2153,6 +2176,41 @@ class AmbiguousAddRouteTest(_RouteFixture):
         page = self._status()
         self.assertIn("already in your library", page)
         self.assertNotIn("could not be added", page)
+
+    def test_a_real_panel_render_carries_a_usable_csrf_token(self):
+        """The token has to survive _ctx AND the macro import.
+
+        The panels import _import_result_row.html `with context`; without it
+        the macro sees no `csrf` at all and Jinja renders the hidden field
+        blank, so every Add button 403s with nothing on screen to say why.
+        Neither the panel nor the macro is exercised by the route tests
+        above, which supply the context by hand -- so this drives the real
+        _ImportPanel through the real template chain.
+        """
+        from starlette.requests import Request as _Request
+
+        panel = web._lastfm_panel
+        saved = panel.state
+        panel.state = {"tag": "punk", "summary": _AMBIGUOUS_SUMMARY,
+                       "error": None, "monitor_mode": "all",
+                       "want_scope": "popular", "popular_top_n": 7}
+        try:
+            req = _Request({
+                "type": "http", "method": "GET", "path": "/ui/lastfm",
+                "headers": [], "query_string": b"", "app": main.app,
+                "router": main.app.router,
+                "session": {"csrf": "real-token", "role": "admin",
+                            "authed": True},
+            })
+            body = panel.poll_response(req, 0).body.decode()
+        finally:
+            panel.state = saved
+
+        self.assertIn('name="csrf" value="real-token"', body)
+        self.assertNotIn('name="csrf" value=""', body)
+        # And the settings the panel recorded, not the route's defaults.
+        self.assertIn('name="want_scope" value="popular"', body)
+        self.assertIn('name="popular_top_n" value="7"', body)
 
     def test_a_failed_add_says_so(self):
         summary = {**self._SUMMARY, "added": 0, "added_names": [],

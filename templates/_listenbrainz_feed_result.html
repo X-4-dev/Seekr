@@ -2,7 +2,7 @@
    releases + sitewide album chart). Both hand _import_release_feed the same
    summary shape (neutral feed_* tally keys), so they render identically apart
    from the lead sentence and the "marked wanted" label. #}
-{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row %}
+{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row with context %}
 {% macro feed_result(summary, error, lead, marked_label) %}
 {% if error %}
   <div class="error-box">{{ error }}</div>

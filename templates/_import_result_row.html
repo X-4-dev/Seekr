@@ -1,7 +1,12 @@
 {# Shared row macro for every importer result panel (Last.fm, ListenBrainz,
    Spotify): a labeled count that expands into the per-artist name list when
    one was collected. Pull it in with
-   {% from "_import_result_row.html" import result_row %} #}
+   {% from "_import_result_row.html" import result_row with context %}
+
+   `with context` is not optional. The candidate macros below read `csrf` and
+   the import_* settings off the panel's context, and an import without it
+   gives them none: Jinja renders the missing names as blank, so the Add
+   buttons post no token and 403, with nothing on screen to say why. #}
 {% macro result_row(label, count, names) %}
   {% if names %}
   <li class="result">
@@ -33,13 +38,47 @@
    and there is no history to come back to.
 
    rel="noopener noreferrer" because target="_blank" otherwise hands the
-   opened page a live handle on this one. #}
-{% macro mb_candidate(c) -%}
+   opened page a live handle on this one.
+
+   `add_name` turns the line into something the operator can act on: one Add
+   button per candidate, so holding both same-named artists is two clicks with
+   no pre-selected default to misread. It is the name the OPERATOR asked for,
+   not MusicBrainz's spelling of the candidate — posting MB's would file the
+   row under a name the import never used. Callers pass it for every candidate
+   that is NOT already in the library; omitting it (the namesake row's chosen
+   artist) renders the line with no button, because offering to add something
+   already held is the kind of control that teaches an operator the panel is
+   lying.
+
+   The form swaps ITSELF (hx-target="this"). Not a shared status region: a
+   summary can carry namesakes with no ambiguous names at all, so a region
+   rendered by one of the two candidate lists would sometimes not exist, and
+   htmx pointed at a missing element does nothing whatsoever — silently. The
+   clicked control is the one target that cannot be absent, the rest of the
+   list survives, and the second same-named artist is still one click away.
+
+   csrf and the three import_* settings come from the panel's context, which
+   macros only see because every panel imports this file `with context`. Drop
+   that and they render blank: the settings silently revert to the route's
+   defaults and the blank token makes every button 403. #}
+{% macro mb_candidate(c, add_name=None) -%}
 <a href="https://musicbrainz.org/artist/{{ c.mb_id }}" target="_blank"
    rel="noopener noreferrer">{{ c.name }}</a>
 {%- if c.disambiguation %} <em>({{ c.disambiguation }})</em>{% endif %}
 {%- if c.release_groups is not none %}
 <span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
+{%- endif %}
+{%- if add_name %}
+<form hx-post="/ui/imports/add-candidate" hx-target="this"
+      hx-swap="outerHTML" class="candidate-add">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="mb_id" value="{{ c.mb_id }}">
+  <input type="hidden" name="name" value="{{ add_name }}">
+  <input type="hidden" name="monitor_mode" value="{{ import_monitor_mode }}">
+  <input type="hidden" name="want_scope" value="{{ import_want_scope }}">
+  <input type="hidden" name="popular_top_n" value="{{ import_popular_top_n or 0 }}">
+  <button type="submit">Add</button>
+</form>
 {%- endif %}
 {%- endmacro %}
 
@@ -55,7 +94,7 @@
           <strong>{{ d.name }}</strong>
           <ul>
             {% for c in d.candidates %}
-            <li><code>{{ c.mb_id }}</code> — {{ mb_candidate(c) }}</li>
+            <li><code>{{ c.mb_id }}</code> — {{ mb_candidate(c, d.name) }}</li>
             {% endfor %}
           </ul>
           {% if d.existing %}
@@ -99,10 +138,14 @@
         <li>
           <strong>{{ d.name }}</strong>
           <ul>
+            {# No add_name on the chosen one: it is already in the library. #}
             <li>Imported: {{ mb_candidate(d.chosen) }}</li>
+            {# The id moves ahead of the name so this reads like the ambiguity
+               list above and, more to the point, so the Add button the macro
+               appends lands at the end of the line rather than mid-sentence. #}
             {% for c in d.others %}
-            <li class="muted">Also on MusicBrainz: {{ mb_candidate(c) }}
-              — <code>{{ c.mb_id }}</code></li>
+            <li class="muted">Also on MusicBrainz: <code>{{ c.mb_id }}</code>
+              — {{ mb_candidate(c, d.name) }}</li>
             {% endfor %}
           </ul>
         </li>
