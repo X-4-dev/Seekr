@@ -358,6 +358,24 @@ Then exercise the change via the UI (http://127.0.0.1:8000/ui) or the API docs
 (http://127.0.0.1:8000/docs). The `verify` skill in this repo documents driving a Seekr
 instance for end-to-end checks and applies directly here.
 
+**Run the unit suite (host, not the container):**
+
+```bash
+# From the repo root. ~2.3k tests, about 5 minutes.
+./.venv/Scripts/python.exe -m unittest discover -s tests    # Linux/macOS: .venv/bin/python
+./.venv/Scripts/python.exe -m pytest tests/ -q              # pytest also works if installed
+```
+
+Two traps worth knowing before you lose time to either:
+
+- **The suite cannot run inside the container.** The Seekr image ships server modules only —
+  there is no `/app/tests` and no `pytest`. `docker exec seekr python -m pytest` fails with
+  `No module named pytest`, which reads like a broken environment and isn't.
+- **Use the repo's `.venv`, not a bare `python`/`py -3.14`.** A system interpreter without
+  `Pillow` fails *collection* on 16 test modules (`art_cache` imports `PIL` at module scope),
+  so you get a wall of import errors that look nothing like a test failure. `requirements-dev.txt`
+  on top of `requirements.txt` is what makes the suite runnable.
+
 **Test a Soularr change:**
 
 ```bash
@@ -374,14 +392,28 @@ docker compose logs -f soularr
   crashes on import (see the `dockerfile-explicit-copy-list` memory). Testing here catches
   that immediately — the container won't reach `healthy`.
 - Seekr runs schema migrations on every boot against the seeded 1.3 GB DB; the healthcheck
-  `start_period` is a generous 40 s to allow for it. A migration bug shows up as a boot
-  failure in `docker compose logs seekr`.
+  `start_period` is **90 s** to allow for it, deliberately matched to prod's (raised
+  2026-07-29 after m021's FTS backfill measured 29 s over 1.41M albums). Keeping the two
+  the same is the point of this stack, so change both or neither. A migration bug shows up
+  as a boot failure in `docker compose logs seekr`. For scale: a single `CREATE INDEX` over
+  the ~1.8M-album production DB measures ~33 s even when the indexed column is entirely
+  NULL and the resulting index is empty — SQLite still scans every row to evaluate a
+  partial index's `WHERE`. Budget accordingly before assuming an added index is free.
 - **A stale image runs stale migrations.** The DB is only ever as current as the *image* that
   booted it — `docker compose up -d` (no `--build`) reuses a cached `seekr-seekr:latest`, so a
   migration you just added to source won't run and its table will be silently absent (this bit
   us: `album_files`/m017 missing until a rebuild). Always `up -d --build seekr` after touching
   `migrations.py` or any server module you rely on, and confirm the tail of
   `docker compose logs seekr` lists the new `Applying migration:` line.
+- **Iterating on a module without a rebuild:** `docker cp db.py seekr:/app/db.py` (and so on)
+  drops changed modules straight into the running container, which is much faster than a
+  rebuild when you only want to exercise a function. Two caveats, both easy to be caught by:
+  the **running uvicorn has already imported the old modules**, so the live API keeps the old
+  behaviour until restart — this only helps for `docker exec seekr python -c ...` style checks
+  in a fresh process; and **a restart silently reverts to the image's copies**, so a result you
+  cannot reproduce after a restart was never really tested. Rebuild (`up -d --build seekr`)
+  before believing any end-to-end result. Note that copying in `migrations.py` means an
+  unexpected restart will apply the new migrations to the seeded volume.
 - The **`seekr` CLI is not in the server image** (the Dockerfile ships server modules only).
   To run `seekr scan` / `import-collection` / `own` etc., use the `seekr-collection-agent`
   image, which bundles the CLI ([§13](#13-building-a-real-owned-collection-from-mediacompleted)).
@@ -797,11 +829,28 @@ these manually. Items 1–3 are forced by this Windows test box.
 3. **Images built from local source** for seekr/soularr vs prod's pre-built
    `registry.example/seekr:latest` / `registry.example/soularr:latest`. Same source; verify the tag and
    any prod build args.
-4. **Proxy pool size** — the test env routes Seekr's outbound source traffic through a **15-IP
-   tailnet proxy rotator** (`PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15`,
-   `RATE_LIMIT_PROFILE=default`). Prod runs a **6-IP** rotator, so per-IP rate-limit math and
-   egress headroom differ — the test env can drive sync/import harder. Set `PROXY_IP_COUNT` to
-   match whichever pool you're profiling against.
+4. **Outbound source throughput is ~6× SLOWER here than prod, not faster.** The env sets
+   `PROXY_URL=http://100.64.10.26:3128`, `PROXY_IP_COUNT=15` and `RATE_LIMIT_PROFILE=default`.
+   **`PROXY_IP_COUNT` is inert unless the profile is `proxy`** — under `default` every source
+   client runs **one lane** at single-IP citizen rates no matter how many IPs the pool has.
+   Verified on the running container: `discogs lanes=1, musicbrainz lanes=1, deezer lanes=1`.
+   Measured effect: a Discogs discography listing plus per-master type lookups ran at
+   **~0.5 req/s** here, against the ~15 req/s a prod run of 13,738 artists in ~7 h implies.
+
+   So **do not extrapolate sync or import wall-clock from this env to prod** — an estimate
+   taken here overstates prod by roughly an order of magnitude. To profile throughput
+   realistically, set `RATE_LIMIT_PROFILE=proxy` and `PROXY_IP_COUNT` to the pool you are
+   modelling (prod runs a **6-IP** rotator, this box has 15), then confirm the lane count:
+
+   ```bash
+   docker exec seekr python -c "
+   import sync; reg = sync.build_sources_from_env()
+   for n in ('discogs','musicbrainz','deezer'):
+       print(n, len(getattr(reg, n)._pool._lanes))"
+   ```
+
+   Leave it on `default` for functional and build testing, where one lane is plenty and
+   politer to the upstreams.
 5. **Secrets** — test env uses the known dev `SEEKR_API_KEY` / `SEEKR_UI_PASSWORD` and the test
    Soulseek account; prod uses real secrets.
 6. **Soularr API is keyless** — `config.ini` has no `[WebUI] api_key`, so Soularr's
