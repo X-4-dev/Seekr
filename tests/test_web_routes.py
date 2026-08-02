@@ -1319,6 +1319,9 @@ class ImportPanelSettingsContextTest(_RouteFixture):
                 self.assertIn("monitor_mode", starts[0])
                 self.assertIn("want_scope", starts[0])
                 self.assertIn("popular_top_n", starts[0])
+                # Only the ListenBrainz importers offer genre enrichment.
+                if "listenbrainz" in path:
+                    self.assertIn("fetch_genres", starts[0])
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -2134,10 +2137,13 @@ class AmbiguousAddRouteTest(_RouteFixture):
         imp.assert_not_called()
 
     def test_a_missing_mb_id_is_refused_without_importing(self):
+        # assertNotEqual(500) would pass for almost any response, including
+        # one that says nothing. The operator has to be told.
         with patch.object(web, "import_chosen_artist") as imp:
             r = self._post(mb_id="")
         imp.assert_not_called()
-        self.assertNotEqual(r.status_code, 500)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nothing to add", re.sub(r"\s+", " ", r.text))
 
     def test_an_unknown_want_scope_falls_back_to_none(self):
         # The form is operator-supplied. An unvalidated value reaching
@@ -2211,6 +2217,65 @@ class AmbiguousAddRouteTest(_RouteFixture):
         # And the settings the panel recorded, not the route's defaults.
         self.assertIn('name="want_scope" value="popular"', body)
         self.assertIn('name="popular_top_n" value="7"', body)
+
+    def test_a_second_add_while_one_runs_names_what_was_clicked(self):
+        """The panel has one lock, so the second click is refused. What it
+        must NOT do is narrate the FIRST add in the second candidate's place.
+
+        With hx-target="this" the response replaces the button that was
+        clicked. Rendering the running add's name there tells the operator
+        their artist is being added when it never will be -- and takes away
+        the button they would retry with. Both halves are the silent-failure
+        mode this whole feature exists to remove.
+        """
+        panel = web._ambiguous_add_panel
+        panel.state = {"name": "Culture Shock", "monitor_mode": "all",
+                       "want_scope": "none", "popular_top_n": None,
+                       "summary": None, "error": None}
+        self.assertTrue(panel.lock.acquire(blocking=False))
+        try:
+            with patch.object(web, "import_chosen_artist") as imp:
+                r = self._post(name="Nirvana", mb_id="sixties-uuid",
+                               label="Nirvana (60s band from the UK)")
+        finally:
+            panel.lock.release()
+        imp.assert_not_called()
+        body = re.sub(r"\s+", " ", r.text)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nirvana", body)
+        # The other add's artist must not appear where Nirvana was clicked.
+        self.assertNotIn("Culture Shock", body)
+        # The button survives, so the operator can retry.
+        self.assertIn('name="mb_id" value="sixties-uuid"', body)
+        self.assertIn("<button", body)
+        # And it must never poll: a polling element here would later render
+        # the OTHER add's outcome in this candidate's place.
+        self.assertNotIn("hx-trigger", body)
+
+    def test_the_genre_setting_travels_with_the_add(self):
+        # Four ListenBrainz importers can fetch genres. Without this, a
+        # one-click add from such an import lands an artist with no genres
+        # while every peer from the same run has them.
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(fetch_genres="1")
+        self.assertIs(calls[0]["fetch_genres"], True)
+
+    def test_the_genre_setting_defaults_off(self):
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(fetch_genres="")
+        self.assertIs(calls[0]["fetch_genres"], False)
 
     def test_dismiss_removes_the_row_and_changes_nothing(self):
         # View-only: it must not touch the library, and it must not pretend

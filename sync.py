@@ -1849,6 +1849,7 @@ def import_chosen_artist(
     monitor_mode: str = "all",
     want_scope: str = "none",
     popular_top_n: Optional[int] = None,
+    fetch_genres: bool = False,
 ) -> dict:
     """Import one artist the operator picked out of an ambiguity report.
 
@@ -1864,12 +1865,18 @@ def import_chosen_artist(
 
     The MBID's origin is left at `add_and_sync_artist`'s 'supplied' default,
     which is the truth — a human picked it off a list of candidates.
+
+    `fetch_genres` rides along for the same reason the monitor/want settings
+    do: four of the ListenBrainz importers can enrich genres, and an add that
+    dropped the flag would land an artist visibly unlike every peer that came
+    out of the same run.
     """
     return _import_artist_list(
         sources, db, [{"name": name, "mbid": mb_id}],
         seed_key="artist", seed_value=name,
         monitor_mode=monitor_mode,
         want_scope=want_scope, popular_top_n=popular_top_n,
+        fetch_genres=fetch_genres,
     )
 
 

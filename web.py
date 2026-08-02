@@ -258,6 +258,7 @@ class _ImportPanel:
                  import_monitor_mode=state.get("monitor_mode") or "all",
                  import_want_scope=state.get("want_scope") or "none",
                  import_popular_top_n=state.get("popular_top_n"),
+                 import_fetch_genres=bool(state.get("fetch_genres")),
                  **extra),
         )
 
@@ -294,14 +295,28 @@ class _ImportPanel:
     def start(self, background_tasks: BackgroundTasks, request: Request,
               run_state: dict, job: Callable[[], dict], fail_log: str,
               friendly_error: Optional[
-                  Callable[[Exception], Optional[str]]] = None) -> Response:
+                  Callable[[Exception], Optional[str]]] = None,
+              busy_response: Optional[Callable[[], Response]] = None,
+              ) -> Response:
         """Begin a run, or show the already-running panel if one is active.
 
         `friendly_error` maps an expected exception to a user-facing message
         (logged at WARNING, not as a traceback); return None to fall through
         to the generic failed-run handling. The Spotify importer uses it for
-        SpotifyScrapeError."""
+        SpotifyScrapeError.
+
+        `busy_response` replaces the default already-running render. The six
+        importer panels want the default: they have one form, the response
+        lands in the panel itself, and showing the running import's status is
+        exactly right. The one-click add does not — its response replaces the
+        individual button that was clicked, so naming the *running* add there
+        would tell the operator a different artist is being added in place of
+        the one they chose. Taken inside the failed acquire, so there is no
+        window between testing the lock and answering.
+        """
         if not self.lock.acquire(blocking=False):
+            if busy_response is not None:
+                return busy_response()
             # An import is already running; show its status and keep polling.
             return self._render(request, running=True,
                                 **self._extra(self.state))
@@ -1454,7 +1469,7 @@ def listenbrainz_library_import(
     return _lb_library_panel.start(
         background_tasks, request, {
             "monitor_mode": monitor_mode, "want_scope": want_scope,
-            "popular_top_n": popular_top_n},
+            "popular_top_n": popular_top_n, "fetch_genres": genres},
         job=lambda: import_listenbrainz_similar_from_library(
             sources, db,
             per_seed=per_seed,
@@ -1538,7 +1553,8 @@ def listenbrainz_chart_import(
     return _lb_chart_panel.start(
         background_tasks, request, {
             "range": range, "monitor_mode": monitor_mode,
-            "want_scope": want_scope, "popular_top_n": popular_top_n},
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
         job=lambda: import_listenbrainz_chart(
             sources, db, count,
             range_=range,
@@ -1605,7 +1621,8 @@ def listenbrainz_releases_chart_import(
     return _lb_releases_chart_panel.start(
         background_tasks, request, {
             "range": range, "monitor_mode": monitor_mode,
-            "want_scope": want_scope, "popular_top_n": popular_top_n},
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
         job=lambda: import_listenbrainz_releases_chart(
             sources, db, count,
             range_=range,
@@ -1669,7 +1686,8 @@ def listenbrainz_fresh_import(
     return _lb_fresh_panel.start(
         background_tasks, request, {
             "days": days, "monitor_mode": monitor_mode,
-            "want_scope": want_scope, "popular_top_n": popular_top_n},
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
         job=lambda: import_listenbrainz_fresh(
             sources, db,
             days=days, sort=sort, past=True, future=future_flag,
@@ -1894,6 +1912,8 @@ def imports_add_candidate(
     monitor_mode: str = Form("all"),
     want_scope: str = Form("none"),
     popular_top_n: int = Form(0),
+    fetch_genres: str = Form(""),
+    label: str = Form(""),
 ):
     """Add one candidate the importer refused to choose between.
 
@@ -1929,19 +1949,44 @@ def imports_add_candidate(
     if want_scope not in _WANT_SCOPES:
         want_scope = "none"
     top_n = _clamp_popular_top_n(popular_top_n)
+    # Unchecked checkboxes aren't posted at all; the macro sends "1" or "".
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
 
     sources = request.app.state.sources
     db = request.app.state.db
+
+    def _busy() -> Response:
+        """One add at a time — but say so about the RIGHT artist.
+
+        This response replaces the button that was clicked, so it re-renders
+        that button (the operator can retry once the running add finishes)
+        with the refusal beside it, and it never polls: a polling element
+        here would resolve to the other add's outcome in this candidate's
+        place, reporting an artist as added that was not.
+        """
+        return templates.TemplateResponse(
+            request, "_ambiguous_add_busy.html",
+            _ctx(request, mb_id=mb_id, add_name=name,
+                 candidate_label=label or name,
+                 import_monitor_mode=monitor_mode,
+                 import_want_scope=want_scope,
+                 import_popular_top_n=top_n,
+                 import_fetch_genres=genres),
+        )
+
     return _ambiguous_add_panel.start(
         background_tasks, request,
         {"name": name, "monitor_mode": monitor_mode,
-         "want_scope": want_scope, "popular_top_n": top_n},
+         "want_scope": want_scope, "popular_top_n": top_n,
+         "fetch_genres": genres},
         job=lambda: import_chosen_artist(
             sources, db, name=name, mb_id=mb_id,
             monitor_mode=monitor_mode,
             want_scope=want_scope, popular_top_n=top_n,
+            fetch_genres=genres,
         ),
         fail_log=f"one-click add failed for {name!r} ({mb_id})",
+        busy_response=_busy,
     )
 
 

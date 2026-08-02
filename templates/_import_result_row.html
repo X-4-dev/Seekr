@@ -69,17 +69,37 @@
 <span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
 {%- endif %}
 {%- if add_name %}
+{%- set label = c.name ~ (" (" ~ c.disambiguation ~ ")" if c.disambiguation else "") %}
+{{ add_form(c.mb_id, add_name, label) }}
+{%- endif %}
+{%- endmacro %}
+
+{# The Add control itself, extracted so the busy response can re-render the
+   exact same button rather than keeping a second copy of these fields in
+   step. `note` is set only on that path.
+
+   `label` is MusicBrainz's own name-plus-disambiguation for the candidate.
+   It is the button's accessible name -- three buttons all reading "Add"
+   would give a screen-reader user "Add, Add, Add" on the one control whose
+   whole purpose is telling two identically-named artists apart -- and it
+   rides in a hidden field so the busy re-render can name the candidate back
+   to the operator; the route has no candidate dict of its own. #}
+{% macro add_form(mb_id, add_name, label, note=None) -%}
 <form hx-post="/ui/imports/add-candidate" hx-target="this"
       hx-swap="outerHTML" class="candidate-add">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <input type="hidden" name="mb_id" value="{{ c.mb_id }}">
+  <input type="hidden" name="mb_id" value="{{ mb_id }}">
   <input type="hidden" name="name" value="{{ add_name }}">
   <input type="hidden" name="monitor_mode" value="{{ import_monitor_mode }}">
   <input type="hidden" name="want_scope" value="{{ import_want_scope }}">
   <input type="hidden" name="popular_top_n" value="{{ import_popular_top_n or 0 }}">
-  <button type="submit">Add</button>
+  <input type="hidden" name="fetch_genres" value="{{ "1" if import_fetch_genres else "" }}">
+  <input type="hidden" name="label" value="{{ label }}">
+  <button type="submit" aria-label="Add {{ label }}">Add</button>
+  {%- if note %}
+  <span class="error-box" role="alert">{{ note }}</span>
+  {%- endif %}
 </form>
-{%- endif %}
 {%- endmacro %}
 
 {% macro ambiguous_row(count, details) %}

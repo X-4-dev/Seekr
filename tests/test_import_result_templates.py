@@ -115,7 +115,8 @@ def _ctx_base():
     under StrictUndefined and supply them explicitly.
     """
     return {"import_monitor_mode": "all", "import_want_scope": "popular",
-            "import_popular_top_n": 7, "csrf": "tok"}
+            "import_popular_top_n": 7, "import_fetch_genres": False,
+            "csrf": "tok"}
 
 
 class NamesakeRowTest(unittest.TestCase):
@@ -329,6 +330,34 @@ class AmbiguityRowTest(unittest.TestCase):
         self.assertIn('name="want_scope" value="popular"', html)
         self.assertIn('name="popular_top_n" value="7"', html)
         self.assertIn('name="monitor_mode" value="all"', html)
+
+    def test_each_add_button_names_the_candidate_it_adds(self):
+        # Three buttons all reading "Add" give a screen-reader user
+        # "Add, Add, Add" on the one control whose entire purpose is telling
+        # two identically-named artists apart.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn(
+            'aria-label="Add Culture Shock (ex Subhumans, UK punk band)"',
+            html)
+        self.assertIn('aria-label="Add Culture Shock (Drum &amp; Bass Producer)"',
+                      html)
+
+    def test_a_candidate_with_no_disambiguation_still_gets_a_label(self):
+        summary = _ambiguous_summary()
+        for c in summary["ambiguous_details"][0]["candidates"]:
+            c["disambiguation"] = ""
+        html = self._render(RESULT_TEMPLATES[0], summary)
+        self.assertIn('aria-label="Add Culture Shock"', html)
+
+    def test_the_form_carries_the_genre_setting(self):
+        # An add from a genre-fetching ListenBrainz import must fetch genres
+        # too, or the artist is visibly unlike its peers from the same run.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary(),
+                            import_fetch_genres=True)
+        self.assertIn('name="fetch_genres" value="1"', html)
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary(),
+                            import_fetch_genres=False)
+        self.assertIn('name="fetch_genres" value=""', html)
 
     def test_the_form_carries_the_csrf_token(self):
         # Reaches the macro only because the panels import it `with context`.

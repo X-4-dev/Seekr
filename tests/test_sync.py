@@ -1937,6 +1937,33 @@ class ImportChosenArtistTest(unittest.TestCase):
         self.assertEqual(calls["kw"]["popular_top_n"], 7)
         self.assertEqual(calls["kw"]["monitor_mode"], "all")
 
+    def test_the_genre_setting_is_passed_through(self):
+        # The import it is reproducing may have been fetching genres; an add
+        # that drops the flag lands an artist unlike its own peers.
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid",
+                fetch_genres=True)
+        self.assertIs(calls["fetch_genres"], True)
+
+    def test_genres_are_not_fetched_unless_asked(self):
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid")
+        self.assertIs(calls["fetch_genres"], False)
+
     def test_the_default_want_scope_is_none(self):
         # A one-click add must not silently want a discography the operator
         # did not ask for; the caller passes the import's own scope.
