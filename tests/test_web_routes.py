@@ -48,6 +48,17 @@ _KEY = "testkey"
 _HEADERS = {"X-API-Key": _KEY}
 
 
+class _FakeRequest:
+    """Minimal stand-in for starlette's Request for panel-render tests.
+
+    _ctx only reads request.session and request.url.path.
+    """
+
+    def __init__(self):
+        self.session = {}
+        self.url = SimpleNamespace(path="/ui/lastfm")
+
+
 class _FakeDiscogs:
     def search_artists(self, q):
         return [{"discogs_id": 1, "name": "Result", "thumb": None}]
@@ -1228,6 +1239,86 @@ class DownloaderUiTest(_RouteFixture):
         with self._no_csrf():
             r = self.client.post("/ui/downloader/explode", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportPanelSettingsContextTest(_RouteFixture):
+    """The panel must remember the settings its import ran with.
+
+    A one-click add from the refusal list has to reproduce them, and they
+    were previously reachable only from inside the job lambda's closure.
+    """
+
+    def test_render_exposes_the_settings_from_state(self):
+        panel = web._ImportPanel("_lastfm_status.html")
+        panel.state = {"tag": "electro", "summary": None, "error": None,
+                       "monitor_mode": "selected", "want_scope": "popular",
+                       "popular_top_n": 7}
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "selected")
+        self.assertEqual(captured["import_want_scope"], "popular")
+        self.assertEqual(captured["import_popular_top_n"], 7)
+
+    def test_defaults_when_a_panel_never_recorded_them(self):
+        # Every panel state predating this change, and the idle state built
+        # in __init__. Must not raise, and must not silently claim "popular".
+        panel = web._ImportPanel("_lastfm_status.html")
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "all")
+        self.assertEqual(captured["import_want_scope"], "none")
+        self.assertIsNone(captured["import_popular_top_n"])
+
+    def test_every_importer_records_its_settings(self):
+        # Seven importers share this list; one that forgets would silently
+        # give its one-click adds the safe defaults instead of the settings
+        # the operator chose.
+        starts = []
+
+        # Patched onto the CLASS, so the panel arrives as `self` — the plain
+        # function becomes a bound method. A four-positional-arg signature
+        # here would be a TypeError, not a failing assertion.
+        def _fake_start(panel, bg, request, run_state, **kw):
+            starts.append(run_state)
+            return web.Response("ok")
+
+        posts = [
+            ("/ui/lastfm", {"tag": "electro"}),
+            # The form field is `artist`, not `seed_artist` (web.py:1340) —
+            # the run_state key is what differs, not the parameter.
+            ("/ui/lastfm-similar", {"artist": "Justice"}),
+            ("/ui/listenbrainz-library", {}),
+            ("/ui/listenbrainz-chart", {"range": "week"}),
+            ("/ui/listenbrainz-releases-chart", {"range": "week"}),
+            ("/ui/listenbrainz-fresh", {"days": "7"}),
+        ]
+        for path, form in posts:
+            with self.subTest(path=path):
+                starts.clear()
+                with patch.object(web._ImportPanel, "start", _fake_start), \
+                     patch.multiple(
+                         web,
+                         _csrf_header_ok=lambda request: True,
+                         _csrf_value_ok=lambda request, token: True):
+                    self.client.post(path, data={"csrf": "x", **form},
+                                     headers=_HEADERS)
+                self.assertTrue(starts, f"{path} did not start a panel")
+                self.assertIn("monitor_mode", starts[0])
+                self.assertIn("want_scope", starts[0])
+                self.assertIn("popular_top_n", starts[0])
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")

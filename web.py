@@ -240,9 +240,23 @@ class _ImportPanel:
     def _render(self, request: Request, *, running: bool,
                 summary: Optional[dict] = None,
                 error: Optional[str] = None, **extra) -> Response:
+        # The settings this panel's import ran with, so a one-click add from
+        # the ambiguity list can reproduce them exactly. First-class rather
+        # than per-panel extra_ctx: every importer that reaches
+        # _import_artist_list has all three, so mapping them seven times
+        # would be seven chances to forget one.
+        #
+        # The defaults are the SAFE reading of "this panel never recorded
+        # them", not the common one: monitor everything, want nothing. A
+        # default of want_scope="all" would turn a missing key into a
+        # library-wide download.
+        state = self.state
         return templates.TemplateResponse(
             request, self._template,
             _ctx(request, running=running, summary=summary, error=error,
+                 import_monitor_mode=state.get("monitor_mode") or "all",
+                 import_want_scope=state.get("want_scope") or "none",
+                 import_popular_top_n=state.get("popular_top_n"),
                  **extra),
         )
 
@@ -1281,7 +1295,9 @@ def lastfm_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lastfm_panel.start(
-        background_tasks, request, {"tag": tag},
+        background_tasks, request, {
+            "tag": tag, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_lastfm_tag(
             sources, db, tag, count,
             monitor_mode=monitor_mode,
@@ -1363,7 +1379,9 @@ def lastfm_similar_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lastfm_similar_panel.start(
-        background_tasks, request, {"seed_artist": artist},
+        background_tasks, request, {
+            "seed_artist": artist, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_lastfm_similar(
             sources, db, artist, count,
             monitor_mode=monitor_mode,
@@ -1427,7 +1445,9 @@ def listenbrainz_library_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_library_panel.start(
-        background_tasks, request, {},
+        background_tasks, request, {
+            "monitor_mode": monitor_mode, "want_scope": want_scope,
+            "popular_top_n": popular_top_n},
         job=lambda: import_listenbrainz_similar_from_library(
             sources, db,
             per_seed=per_seed,
@@ -1509,7 +1529,9 @@ def listenbrainz_chart_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_chart_panel.start(
-        background_tasks, request, {"range": range},
+        background_tasks, request, {
+            "range": range, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_listenbrainz_chart(
             sources, db, count,
             range_=range,
@@ -1574,7 +1596,9 @@ def listenbrainz_releases_chart_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_releases_chart_panel.start(
-        background_tasks, request, {"range": range},
+        background_tasks, request, {
+            "range": range, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_listenbrainz_releases_chart(
             sources, db, count,
             range_=range,
@@ -1636,7 +1660,9 @@ def listenbrainz_fresh_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_fresh_panel.start(
-        background_tasks, request, {"days": days},
+        background_tasks, request, {
+            "days": days, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_listenbrainz_fresh(
             sources, db,
             days=days, sort=sort, past=True, future=future_flag,
@@ -1817,7 +1843,9 @@ def spotify_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _spotify_panel.start(
-        background_tasks, request, {"playlist": pid},
+        background_tasks, request, {
+            "playlist": pid, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
         job=lambda: import_spotify_playlist(
             sources, db, pid,
             mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
