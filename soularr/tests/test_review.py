@@ -9,6 +9,7 @@ directly.
 import json
 import os
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from soularr import review
 
@@ -284,6 +285,22 @@ class TestDivertDuplicates:
         assert rc == 1
         assert (review_dir / "A - One (2020)").is_dir()
         assert "duplicates_dir" in capsys.readouterr().out
+
+    def test_a_failed_move_is_not_counted_as_diverted(self, s, tmp_path, capsys,
+                                                      monkeypatch):
+        # _relocate_album_folder reports a failure as None, and `None != source`,
+        # so a naive "did the path change?" test counts a move that never happened.
+        # The operator reads that count to decide the queue is clear.
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        log.write_text("duplicate-keep /downloads/.staging/1/A - One (2020)\n")
+        monkeypatch.setattr(s.shutil, "move",
+                            MagicMock(side_effect=OSError("no space")))
+        review.run_divert_duplicates(str(log), str(review_dir), str(dupes),
+                                     apply=True)
+        assert "Moved 0 of 1" in capsys.readouterr().out
+        # And the album is still in the queue, where it can be retried.
+        assert (review_dir / "A - One (2020)").is_dir()
 
     def test_a_disambiguated_sibling_is_diverted_too(self, s, tmp_path):
         # Two albums whose folder names collide are parked as "<name>" and

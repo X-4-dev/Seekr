@@ -605,7 +605,11 @@ def run_divert_duplicates(log_path, needs_review_dir, duplicates_dir, apply=Fals
     for name in names:
         source = os.path.join(needs_review_dir, name)
         final = soularr._relocate_album_folder(source, duplicates_dir, "duplicates")
-        if final != source:
+        # None is a FAILED move, not a moved-somewhere-else path — and `None !=
+        # source`, so testing only for a changed path would report an album as
+        # diverted when it is still sitting in the queue. The operator reads this
+        # count to decide the queue is clear.
+        if final is not None and final != source:
             moved += 1
     print(f"\nMoved {moved} of {len(names)} to {duplicates_dir}. "
           f"Nothing was deleted — confirm the library copies, then remove them.")
