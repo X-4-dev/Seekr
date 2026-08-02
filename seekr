@@ -1150,8 +1150,8 @@ def fetch_mb_release(c: SeekrClient, mb_release_id: str) -> Any:
 
 
 def fetch_mb_release_group_xref(c: SeekrClient, release_group_id: str) -> Any:
-    """200 -> {id, title, deezer_album_id|None, discogs_master_id|None};
-    404 -> None; else _RequestFailed."""
+    """200 -> {id, title, deezer_album_id|None, discogs_master_id|None,
+    discogs_release_id|None}; 404 -> None; else _RequestFailed."""
     return _fetch_source_artist(
         c, f"/sources/musicbrainz/release-groups/{release_group_id}")
 
@@ -4084,7 +4084,8 @@ def _resolve_album_tag_id(
 
 
 def _release_group_xref(ctx: _CollectionCtx, rg_id: str) -> Optional[dict]:
-    """{deezer_album_id, discogs_master_id} for a release group, memoised.
+    """{deezer_album_id, discogs_master_id, discogs_release_id} for a release
+    group, memoised.
 
     Negative results are cached too: a release group with no external links
     would otherwise be looked up once per album folder that carries it, and
@@ -4142,7 +4143,11 @@ def _match_album_via_xref(
         xref = _release_group_xref(ctx, rg_id)
         if not xref:
             continue
-        for key in ("deezer_album_id", "discogs_master_id"):
+        # discogs_release_id is a release identity, so unlike the master id
+        # it is safe to bind on — see the §14.4 note in
+        # _match_album_by_tag_ids for why a MASTER id is not, and stays out.
+        for key in ("deezer_album_id", "discogs_master_id",
+                    "discogs_release_id"):
             want = xref.get(key)
             if want is None:
                 continue

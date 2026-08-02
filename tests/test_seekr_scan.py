@@ -449,6 +449,61 @@ class RunScanTest(unittest.TestCase):
                          "mb_release_group_id": rg}]}),
         ])
 
+    def test_xref_bridge_binds_on_a_discogs_release_id(self):
+        # A Discogs standalone release has no master, so before m025 stored
+        # discogs_release_id the bridge dropped MB's /release/ link and this
+        # folder could not be bound at all.
+        _music_tree(self.root, {"The Cure": ["Killing An Arab (1978)"]})
+        rg = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "The Cure"}],
+            albums_by_id={1: [{"id": 10, "title": "A Different Spelling",
+                               "year": 1978, "owned": 0,
+                               "mb_release_group_id": None,
+                               "discogs_master_id": None,
+                               "discogs_release_id": 424930}]},
+        )
+        fake.xref = {"deezer_album_id": None, "discogs_master_id": None,
+                     "discogs_release_id": 424930}
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([rg], [])):
+            rc = cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(rc, 0)
+        own = [p for p in fake.post_payloads if p[0] == "/albums/own"]
+        self.assertEqual(own, [
+            ("/albums/own",
+             {"items": [{"album_id": 10,
+                         "path": "The Cure/Killing An Arab (1978)",
+                         "mb_release_group_id": rg}]}),
+        ])
+
+    def test_xref_bridge_will_not_cross_the_discogs_id_spaces(self):
+        # MB reports a release id; the candidate row holds the SAME number as
+        # a master id. They are unrelated records and must not bind.
+        _music_tree(self.root, {"The Cure": ["Killing An Arab (1978)"]})
+        rg = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+        fake = _FakeClient(
+            artists=[{"id": 1, "name": "The Cure"}],
+            albums_by_id={1: [{"id": 10, "title": "A Different Spelling",
+                               "year": 1978, "owned": 0,
+                               "mb_release_group_id": None,
+                               "discogs_master_id": 21070,
+                               "discogs_release_id": None}]},
+        )
+        fake.xref = {"deezer_album_id": None, "discogs_master_id": None,
+                     "discogs_release_id": 21070}
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception)), \
+             patch.object(cli, "_read_album_ids_from_file",
+                          return_value=([rg], [])):
+            cli._run_scan(self.root, dry_run=False)
+        self.assertEqual(
+            [p for p in fake.post_payloads if p[0] == "/albums/own"], [])
+
     def test_a_title_match_does_not_carry_a_release_group_id(self):
         # Only the bridge has something to write back. An album bound by title
         # must not claim a release-group id it never resolved.

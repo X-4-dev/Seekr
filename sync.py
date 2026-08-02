@@ -272,10 +272,14 @@ def _int_or_none(value) -> Optional[int]:
 def _collect_discogs(
     sources: SourceRegistry,
     discogs_id: int,
+    *,
+    known_types: Optional[Mapping[str, str]] = None,
 ) -> list[dict]:
     priority = sources.priority("discogs")
     out: list[dict] = []
-    for album, master_id in sources.discogs.list_albums(discogs_id):
+    for album, master_id in sources.discogs.list_albums(
+        discogs_id, known_types=known_types,
+    ):
         # Both Discogs ids are kept. master_id is None for standalone
         # releases (type='release'), which is roughly half a large artist's
         # catalogue, and the release id is then the only handle the track
@@ -884,7 +888,12 @@ def sync_artist(
     # therefore always present.
     if artist.get("discogs_id"):
         try:
-            discogs_records = _collect_discogs(sources, artist["discogs_id"])
+            # Types already resolved for this artist, so a master's type
+            # lookup is paid once per album instead of on every sync.
+            discogs_records = _collect_discogs(
+                sources, artist["discogs_id"],
+                known_types=db.discogs_known_types(artist_id),
+            )
             db.upsert_albums(artist_id, discogs_records)
             report.albums_synced += len(discogs_records)
             catalogues["discogs"] = {

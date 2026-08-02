@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import db as db_module
+from matching import normalize_title
 import migrations
 from db import VALID_RELEASE_TYPES, Database
 from matching import normalize_title
@@ -427,6 +428,28 @@ class UpsertAlbumsTest(_DBFixture):
         self.assertEqual(len(albums), 1)
         self.assertEqual(albums[0]["discogs_master_id"], 100)
         self.assertEqual(albums[0]["discogs_release_id"], 1469870)
+
+    def test_discogs_known_types_only_reports_typed_rows(self):
+        # Only a row carrying a discogs_release_id has been through the
+        # collector that types masters; anything else has never been asked,
+        # and reusing its default 'Album' would freeze the wrong answer in.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Typed", 1984, discogs_release_id=424930,
+                          release_type="Single"),
+            _album_record("Untyped", 1985, release_type="Album"),
+        ])
+        known = self.db.discogs_known_types(self.aid)
+        self.assertEqual(known, {normalize_title("Typed"): "Single"})
+
+    def test_discogs_known_types_scoped_to_the_artist(self):
+        other, _ = self.db.add_artist(
+            source="discogs", source_artist_id="999", name="Other",
+        )
+        self.db.upsert_albums(other, [
+            _album_record("Theirs", 1990, discogs_release_id=1,
+                          release_type="EP"),
+        ])
+        self.assertEqual(self.db.discogs_known_types(self.aid), {})
 
     def test_year_validation_drops_non_numeric(self):
         # The hardening from PR1 #7: a non-numeric `year` must drop
@@ -964,6 +987,39 @@ class UpdateAlbumSourceIdTest(_DBFixture):
     def test_rejects_unknown_column(self):
         with self.assertRaises(ValueError):
             self.db.update_album_source_id(self.album_id, "evil_column", 1)
+
+
+class FindAlbumsByDiscogsReleaseIdTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_release_id=424930),
+            _album_record("Other", 1985, discogs_release_id=999),
+        ])
+
+    def test_finds_by_release_id(self):
+        rows = self.db.find_albums_by_source_id(discogs_release_id=424930)
+        self.assertEqual([r["title"] for r in rows], ["Single"])
+
+    def test_release_id_is_not_matched_against_the_master_column(self):
+        # The two id spaces overlap: master 21070 and release 21070 are
+        # unrelated records. Matching across them would bind the wrong row.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Master-keyed", 1990, discogs_master_id=21070),
+        ])
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_release_id=21070), [])
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_master_id=424930), [])
+
+    def test_ored_with_the_other_criteria(self):
+        rows = self.db.find_albums_by_source_id(
+            discogs_release_id=424930, deezer_album_id=None,
+        )
+        self.assertEqual(len(rows), 1)
 
 
 class FindAlbumsBySourceIdTest(_DBFixture):

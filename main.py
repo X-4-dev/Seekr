@@ -1502,13 +1502,18 @@ def lookup_musicbrainz_release(release_id: str):
 #
 # The paths carry optional locale segments (deezer.com/en/album/123) and Discogs
 # appends a title slug (master/751852-Artist-Title), so both are matched loosely
-# up to the id. A Discogs *release* link is deliberately NOT accepted: Seekr
-# stores masters, and the two are different id spaces — treating one as the other
-# would bind an unrelated row.
+# up to the id. Discogs master and release links are captured into SEPARATE
+# fields and must never be conflated: the two are different id spaces that
+# overlap (master 21070 and release 21070 are unrelated records), so treating
+# one as the other would bind the wrong row. Seekr stores both since m025,
+# which is what makes the release link usable at all — before that a /release/
+# link had nowhere to match and was simply dropped.
 _DEEZER_ALBUM_URL_RE = re.compile(
     r"deezer\.com/(?:[a-z]{2}/)?album/(\d+)", re.IGNORECASE)
 _DISCOGS_MASTER_URL_RE = re.compile(
     r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", re.IGNORECASE)
+_DISCOGS_RELEASE_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?release/(\d+)", re.IGNORECASE)
 
 
 @app.get("/sources/musicbrainz/release-groups/{release_group_id}")
@@ -1527,7 +1532,7 @@ def lookup_musicbrainz_release_group(release_group_id: str):
     if not body:
         raise HTTPException(404, "Release group not found on source")
 
-    deezer_id = discogs_id = None
+    deezer_id = discogs_id = discogs_release = None
     for rel in body.get("relations") or []:
         url = ((rel or {}).get("url") or {}).get("resource") or ""
         if deezer_id is None:
@@ -1538,6 +1543,10 @@ def lookup_musicbrainz_release_group(release_group_id: str):
             m = _DISCOGS_MASTER_URL_RE.search(url)
             if m:
                 discogs_id = int(m.group(1))
+        if discogs_release is None:
+            m = _DISCOGS_RELEASE_URL_RE.search(url)
+            if m:
+                discogs_release = int(m.group(1))
     # No links is a valid answer ("this release group can't be bridged"), not a
     # missing release group — a 404 here would read as a bad id to the caller.
     return {
@@ -1545,6 +1554,7 @@ def lookup_musicbrainz_release_group(release_group_id: str):
         "title": body.get("title"),
         "deezer_album_id": deezer_id,
         "discogs_master_id": discogs_id,
+        "discogs_release_id": discogs_release,
     }
 
 
@@ -1606,6 +1616,7 @@ def artist_albums(artist_id: int):
 def albums_by_source_id(
     mb_release_group_id: Optional[str] = None,
     discogs_master_id: Optional[int] = None,
+    discogs_release_id: Optional[int] = None,
     deezer_album_id: Optional[int] = None,
 ):
     """Find albums by source id across the whole library, unbound by artist.
@@ -1626,11 +1637,12 @@ def albums_by_source_id(
         # MusicBrainz-named release-group field, so junk arrives here often.
         raise HTTPException(422, "Invalid MusicBrainz release group id")
     if (mb_release_group_id is None and discogs_master_id is None
-            and deezer_album_id is None):
+            and discogs_release_id is None and deezer_album_id is None):
         raise HTTPException(422, "Supply at least one source id")
     return db.find_albums_by_source_id(
         mb_release_group_id=mb_release_group_id,
         discogs_master_id=discogs_master_id,
+        discogs_release_id=discogs_release_id,
         deezer_album_id=deezer_album_id,
     )
 

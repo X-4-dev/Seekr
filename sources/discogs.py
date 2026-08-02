@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Iterator, Optional
+from typing import Iterator, Mapping, Optional
 
 from matching import normalize_title
 
@@ -257,6 +257,7 @@ class DiscogsClient(BaseClient):
 
     def list_albums(
         self, artist_id: int, *, classify: bool = True,
+        known_types: Optional[Mapping[str, str]] = None,
     ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
         Yield (album, master_id) tuples for an artist's releases.
@@ -286,6 +287,16 @@ class DiscogsClient(BaseClient):
         artist-add path. Everything else about the yielded album, including
         source_album_id, is unchanged; only release_type falls back to
         'Album'.
+
+        `known_types` maps an already-stored album's normalized title to its
+        release_type, and is what stops the lookup being paid on every sync
+        forever: a master listed there is yielded with the stored answer and
+        costs no request. The stored value is REPLAYED rather than replaced
+        by the 'Album' default, because db.upsert_albums lets a Discogs
+        record overwrite release_type — yielding the default would clobber a
+        correct Single on every sync. Standalone releases are never taken
+        from the map: their `format` string types them for free and is more
+        current than anything stored.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
@@ -325,18 +336,24 @@ class DiscogsClient(BaseClient):
 
                 is_master = item_type == "master"
                 release_id = item.get("main_release") if is_master else item_id
+                title = item.get("title", "Unknown")
 
-                # Masters carry no format data anywhere but their release
-                # page; standalone releases already carry the `format` string.
-                detail = None
-                if classify and is_master and release_id:
-                    detail = self.get(f"/releases/{release_id}")
+                stored = (known_types or {}).get(normalize_title(title))
+                if is_master and stored:
+                    release_type = stored
+                else:
+                    # Masters carry no format data anywhere but their release
+                    # page; standalone releases already carry `format`.
+                    detail = None
+                    if classify and is_master and release_id:
+                        detail = self.get(f"/releases/{release_id}")
+                    release_type = self._classify_release(item, detail)
 
                 yield (
                     RemoteAlbum(
-                        title=item.get("title", "Unknown"),
+                        title=title,
                         year=year,
-                        release_type=self._classify_release(item, detail),
+                        release_type=release_type,
                         thumb=item.get("thumb"),
                         source_album_id=str(release_id) if release_id else None,
                     ),

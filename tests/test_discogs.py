@@ -24,6 +24,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from matching import normalize_title
 from sources.discogs import (
     DiscogsClient,
     DiscogsError,
@@ -244,6 +245,66 @@ class ListAlbumsTest(unittest.TestCase):
         # that store it must not get a different answer.
         self.assertEqual(result[0][0].source_album_id, "900")
         self.assertTrue(all(a.release_type == "Album" for a, _ in result))
+
+    def test_known_type_skips_the_master_lookup(self):
+        # The typing lookup is one request per master on EVERY sync. Once a
+        # row has been typed, the stored answer is reused instead.
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "Killing An Arab", main_release=424930)],
+            "pagination": {"pages": 1},
+        }
+        with patch.object(client, "get", side_effect=[page]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Killing An Arab"): "Single"},
+            ))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_known_type_is_replayed_not_downgraded(self):
+        # upsert_albums lets Discogs overwrite release_type, so a skipped
+        # lookup must re-send the stored value. Yielding the 'Album' default
+        # would clobber a correct Single on every sync.
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "Comp", main_release=5)],
+            "pagination": {"pages": 1},
+        }
+        with patch.object(client, "get", side_effect=[page]):
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Comp"): "Compilation"},
+            ))
+        self.assertEqual(result[0][0].release_type, "Compilation")
+
+    def test_unknown_title_still_pays_for_the_lookup(self):
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "New Record", main_release=7)],
+            "pagination": {"pages": 1},
+        }
+        detail = {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]}
+        with patch.object(client, "get", side_effect=[page, detail]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Other"): "Single"},
+            ))
+        self.assertEqual(g.call_count, 2)
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_known_type_does_not_suppress_free_standalone_typing(self):
+        # A standalone release costs nothing to type, and its live `format`
+        # string is more current than whatever was stored.
+        client = _make_client()
+        page = {
+            "releases": [{"id": 9, "title": "S", "type": "release",
+                          "role": "Main", "format": '7", Single'}],
+            "pagination": {"pages": 1},
+        }
+        with patch.object(client, "get", side_effect=[page]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("S"): "Album"},
+            ))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Single")
 
     def test_master_without_main_release_makes_no_extra_request(self):
         client = _make_client()

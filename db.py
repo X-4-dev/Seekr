@@ -1648,7 +1648,8 @@ class Database:
     # Columns the global lookup will search. Fixed allow-list, never
     # interpolated from caller input — these names go straight into SQL.
     _SOURCE_ID_COLUMNS = (
-        "mb_release_group_id", "discogs_master_id", "deezer_album_id",
+        "mb_release_group_id", "discogs_master_id", "discogs_release_id",
+        "deezer_album_id",
     )
 
     def find_albums_by_source_id(
@@ -1656,6 +1657,7 @@ class Database:
         *,
         mb_release_group_id: Optional[str] = None,
         discogs_master_id: Optional[int] = None,
+        discogs_release_id: Optional[int] = None,
         deezer_album_id: Optional[int] = None,
         limit: int = 50,
     ) -> list[dict]:
@@ -1683,6 +1685,11 @@ class Database:
         if discogs_master_id is not None:
             clauses.append("discogs_master_id = ?")
             params.append(int(discogs_master_id))
+        # Deliberately its own column, never OR-ed against the master one:
+        # the two Discogs id spaces overlap and resolve to unrelated records.
+        if discogs_release_id is not None:
+            clauses.append("discogs_release_id = ?")
+            params.append(int(discogs_release_id))
         if deezer_album_id is not None:
             clauses.append("deezer_album_id = ?")
             params.append(int(deezer_album_id))
@@ -1778,6 +1785,31 @@ class Database:
                 (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def discogs_known_types(self, artist_id: int) -> dict[str, str]:
+        """{normalized_title: release_type} for this artist's typed Discogs rows.
+
+        Feeds DiscogsClient.list_albums so a master's type lookup is paid once
+        per album rather than on every sync. Restricted to rows carrying a
+        discogs_release_id, which is the marker that the row has been through
+        the collector that types masters: a row without one has never been
+        asked, and replaying its default 'Album' would freeze the wrong
+        answer in permanently.
+
+        A lookup that failed transiently leaves 'Album' stored and, having
+        set the release id, will not be retried. That is the accepted cost of
+        not re-fetching the whole catalogue every sync; a re-sync of a
+        recreated row still resolves it. Read-only.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT normalized_title, release_type FROM albums
+                WHERE artist_id = ? AND discogs_release_id IS NOT NULL
+                """,
+                (artist_id,),
+            ).fetchall()
+            return {r["normalized_title"]: r["release_type"] for r in rows}
 
     def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
         return self.get_track_candidates(artist_id, "missing")

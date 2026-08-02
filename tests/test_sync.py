@@ -102,6 +102,7 @@ class _FakeDiscogs:
         # Records the `classify` flag of each list_albums call, so a caller
         # that only wants titles can be held to not paying for typing.
         self.classify_calls: list[bool] = []
+        self.known_types_calls: list = []
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
         # resolve_map: {name -> discogs_id} for resolve_artist; unknown -> None.
@@ -113,10 +114,11 @@ class _FakeDiscogs:
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
 
-    def list_albums(self, discogs_id, *, classify=True):
+    def list_albums(self, discogs_id, *, classify=True, known_types=None):
         if self._raises:
             raise RuntimeError("discogs boom")
         self.classify_calls.append(classify)
+        self.known_types_calls.append(known_types)
         return iter(self._albums)
 
     def fetch_tracks(self, master_id):
@@ -306,6 +308,14 @@ class CollectHelpersTest(unittest.TestCase):
         ])
         sync._collect_discogs(_FakeRegistry(discogs=dc), 10)
         self.assertEqual(dc.classify_calls, [True])
+
+    def test_collect_discogs_forwards_known_types(self):
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        known = {"alpha": "Single"}
+        sync._collect_discogs(_FakeRegistry(discogs=dc), 10, known_types=known)
+        self.assertEqual(dc.known_types_calls, [known])
 
     def test_collect_discogs_tolerates_master_without_main_release(self):
         reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[

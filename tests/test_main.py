@@ -587,13 +587,29 @@ class MusicBrainzReleaseGroupXrefTest(_MainFixture):
         self.assertEqual(got["discogs_master_id"], 751852)
 
     def test_a_discogs_release_link_is_not_a_master(self):
-        # Seekr only stores masters; a /release/ link is a different id space
-        # and matching it against discogs_master_id would bind the wrong row.
+        # The id spaces are different, so a /release/ link must never reach
+        # discogs_master_id. It is now reported separately instead.
         main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
             "https://www.discogs.com/release/751852",
         )))
         got = main.lookup_musicbrainz_release_group(self.UUID)
         self.assertIsNone(got["discogs_master_id"])
+        self.assertEqual(got["discogs_release_id"], 751852)
+
+    def test_release_link_tolerates_locale_and_slug(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/de/release/751852-Alesso-Forever",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["discogs_release_id"], 751852)
+
+    def test_master_link_does_not_populate_the_release_id(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/master/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["discogs_master_id"], 751852)
+        self.assertIsNone(got["discogs_release_id"])
 
     def test_no_links_yields_nulls_not_404(self):
         # A release group with no external links is a valid answer: the bridge
@@ -602,6 +618,7 @@ class MusicBrainzReleaseGroupXrefTest(_MainFixture):
         got = main.lookup_musicbrainz_release_group(self.UUID)
         self.assertIsNone(got["deezer_album_id"])
         self.assertIsNone(got["discogs_master_id"])
+        self.assertIsNone(got["discogs_release_id"])
 
     def test_invalid_uuid_400(self):
         with self.assertRaises(HTTPException) as cm:
