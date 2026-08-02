@@ -320,17 +320,23 @@ class DeezerClient(BaseClient):
         params: Optional[dict] = {"limit": 200}
         tracks: list[RemoteTrack] = []
 
+        first_page = True
         while url:
             data = self.get(url, params=params)
             if not data:
-                return None
+                # A failure on page 1 has collected nothing, so the album
+                # payload's capped tracklist cannot truncate anything. Later
+                # pages already hold a partial list — see the fallback's own
+                # docstring for why it must not be used there.
+                return self._inline_tracks(deezer_album_id) if first_page else None
             err = data.get("error")
             if isinstance(err, dict):
                 log.warning(
                     "Deezer /album/%s/tracks returned an error: %s",
                     deezer_album_id, err.get("message") or err,
                 )
-                return None
+                return self._inline_tracks(deezer_album_id) if first_page else None
+            first_page = False
             for item in data.get("data") or []:
                 tracks.append(RemoteTrack(
                     medium_number=int(item.get("disk_number") or 1),
@@ -340,7 +346,51 @@ class DeezerClient(BaseClient):
             url = data.get("next")
             params = None
 
-        return tracks if tracks else None
+        # A well-formed but empty page is the other way Deezer withholds a
+        # tracklist it will still serve inline.
+        return tracks if tracks else self._inline_tracks(deezer_album_id)
+
+    def _inline_tracks(
+        self, deezer_album_id: int,
+    ) -> Optional[list[RemoteTrack]]:
+        """Tracks from the album payload, when /album/{id}/tracks gave none.
+
+        Deezer answers the tracks endpoint with a DataException for albums
+        whose tracklist it nonetheless hands over inline on /album/{id}
+        (album 10543632, 'Touched', 5 tracks). Without this those albums
+        never got tracks, so `tracks_synced_at` stayed NULL and their artist
+        could never stamp `synced_at`.
+
+        Only used when nothing has been collected yet. The inline list is
+        capped by Deezer and carries no `next`, so applying it after a
+        mid-pagination failure would swap a known-partial list for a
+        differently-partial one and stamp it as complete.
+
+        The inline items carry no disk_number or track_position, so tracks
+        are numbered sequentially on one medium. `db.save_tracks` renumbers
+        anyway; doing it here keeps the source data honest.
+        """
+        album = self.get(f"/album/{deezer_album_id}")
+        if not album:
+            return None
+        err = album.get("error")
+        if isinstance(err, dict):
+            log.warning(
+                "Deezer /album/%s returned an error: %s",
+                deezer_album_id, err.get("message") or err,
+            )
+            return None
+
+        items = (album.get("tracks") or {}).get("data") or []
+        tracks = [
+            RemoteTrack(
+                medium_number=int(item.get("disk_number") or 1),
+                position=int(item.get("track_position") or 0) or i,
+                title=item.get("title", "Unknown"),
+            )
+            for i, item in enumerate(items, start=1)
+        ]
+        return tracks or None
 
     def top_tracks(
         self, deezer_artist_id: int, limit: int = 10,

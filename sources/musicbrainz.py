@@ -19,6 +19,13 @@ log = logging.getLogger(__name__)
 API_BASE = "https://musicbrainz.org/ws/2"
 SOURCE_NAME = "musicbrainz"
 
+# How many of a release group's releases fetch_tracks will try before giving
+# up. Empty-media releases are common and the ranked-best one is frequently
+# among them, but a group can carry dozens; at MB's 1 req/s floor, walking all
+# of them would stall the sync on one album. Three covers the observed cases
+# while capping the worst album at four requests.
+_MAX_RELEASE_ATTEMPTS = 3
+
 
 class MusicBrainzError(RuntimeError):
     """Raised when an MB call that should have data fails at the transport
@@ -413,8 +420,23 @@ class MusicBrainzClient(BaseClient):
 
     def fetch_tracks(self, release_group_id: str) -> Optional[list[RemoteTrack]]:
         """
-        Fetch tracks for a release group by picking the earliest Official
-        release (avoids reissue bonus tracks).
+        Fetch tracks for a release group, preferring the earliest Official
+        release (which avoids reissue bonus tracks).
+
+        Ranked releases are tried in order until one yields tracks. MB
+        routinely carries a release whose `media` is empty next to a sibling
+        in the same group holding the full tracklist — release group
+        013fdcb2 ('Musica Poetica') ranks an empty 1976 Official release
+        ahead of a sibling with 136 tracks. Taking only the top-ranked
+        release and giving up left those albums with no tracks on every
+        sync, which kept `tracks_synced_at` NULL and so kept their artists
+        from ever stamping `synced_at`.
+
+        The preference order is unchanged and the extra requests only happen
+        when the better release yields nothing, so a healthy album still
+        costs exactly two requests. Attempts are capped: a group can carry
+        dozens of empty releases, and at MB's 1 req/s floor walking all of
+        them would stall the sync on a single album.
         """
         rg = self.get(
             f"/release-group/{release_group_id}",
@@ -433,11 +455,23 @@ class MusicBrainzClient(BaseClient):
             date = r.get("date") or "9999"
             return (status != "Official", date)
 
-        releases_sorted = sorted(releases, key=_release_sort_key)
-        release_id = releases_sorted[0].get("id")
-        if not release_id:
-            return None
+        attempted = 0
+        for release in sorted(releases, key=_release_sort_key):
+            release_id = release.get("id")
+            if not release_id:
+                continue
+            if attempted >= _MAX_RELEASE_ATTEMPTS:
+                break
+            attempted += 1
+            tracks = self._tracks_from_release(release_id)
+            if tracks:
+                return tracks
 
+        return None
+
+    def _tracks_from_release(
+        self, release_id: str,
+    ) -> Optional[list[RemoteTrack]]:
         rel = self.get(
             f"/release/{release_id}",
             params={"inc": "recordings+media"},

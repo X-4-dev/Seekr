@@ -249,6 +249,72 @@ class FetchTracksTest(unittest.TestCase):
         # Second request follows the absolute `next` URL verbatim.
         self.assertEqual(get.call_args.args[0], page1["next"])
 
+    def test_falls_back_to_the_album_payloads_inline_tracklist(self):
+        # Deezer answers /album/{id}/tracks with a DataException for albums
+        # whose tracklist it will still hand over inline on /album/{id}.
+        # Real case: album 10543632 ('Touched'), 5 tracks.
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"error": {"type": "DataException", "message": "no data",
+                                  "code": 800}}
+            return {"nb_tracks": 2, "tracks": {"data": [
+                {"title": "You Mean So Much To Me"},
+                {"title": "Second"},
+            ]}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            tracks = client.fetch_tracks(10543632)
+        self.assertEqual([t.title for t in tracks],
+                         ["You Mean So Much To Me", "Second"])
+        # The inline payload carries no disk/position, so number sequentially.
+        self.assertEqual([t.position for t in tracks], [1, 2])
+        self.assertTrue(all(t.medium_number == 1 for t in tracks))
+
+    def test_fallback_returns_none_when_album_has_no_inline_tracks(self):
+        # Album resolves and even reports nb_tracks, but Deezer holds no
+        # tracklist for it anywhere. Not recoverable — must stay None so the
+        # album is retried rather than stamped empty.
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"data": []}
+            return {"nb_tracks": 4, "tracks": {"data": []}}
+
+        with patch.object(client, "get", side_effect=fake_get):
+            self.assertIsNone(client.fetch_tracks(1265503))
+
+    def test_fallback_returns_none_when_album_itself_is_gone(self):
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            return {"error": {"type": "DataException", "message": "no data",
+                              "code": 800}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            self.assertIsNone(client.fetch_tracks(1023156811))
+
+    def test_no_fallback_request_when_the_tracks_endpoint_succeeds(self):
+        client = _make_client()
+        body = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}]}
+        with patch.object(client, "get", return_value=body) as g:
+            client.fetch_tracks(1)
+        self.assertEqual(g.call_count, 1)
+
+    def test_no_fallback_after_a_partial_pagination_failure(self):
+        # A mid-pagination failure means we already hold a partial list; the
+        # inline payload is capped and would silently truncate the album.
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        with patch.object(client, "get", side_effect=[page1, None]) as g:
+            self.assertIsNone(client.fetch_tracks(1))
+        self.assertEqual(g.call_count, 2)
+
     def test_partial_page_failure_returns_none(self):
         """A failed page mid-pagination must yield None, not a truncated
         list — a partial save would be stamped tracks_synced_at and the

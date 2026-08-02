@@ -19,6 +19,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from sources import musicbrainz
 from sources.musicbrainz import MusicBrainzClient, MusicBrainzError
 
 
@@ -254,6 +255,103 @@ class FetchTracksTest(unittest.TestCase):
         client = _make_client()
         with patch.object(client, "get", return_value={"releases": []}):
             self.assertIsNone(client.fetch_tracks("rg"))
+
+    def test_falls_through_a_release_with_no_media(self):
+        # MB routinely carries a release whose media list is empty while a
+        # sibling in the same group has the full tracklist. Taking only the
+        # best-ranked release and giving up left the album with no tracks
+        # forever, which kept its artist from ever stamping synced_at.
+        # Real case: release group 013fdcb2 ('Musica Poetica'), whose first
+        # 1976 Official release has media=[] and whose sibling has 136 tracks.
+        client = _make_client()
+        rg_body = {"releases": [
+            {"id": "rel-empty", "status": "Official", "date": "1976"},
+            {"id": "rel-full", "status": "Official", "date": "1976"},
+        ]}
+        bodies = {
+            "/release/rel-empty": {"media": []},
+            "/release/rel-full": {"media": [
+                {"position": 1, "tracks": [{"position": 1, "title": "Real"}]},
+            ]},
+        }
+        captured = []
+
+        def fake_get(path, params=None):
+            captured.append(path)
+            if path.startswith("/release-group/"):
+                return rg_body
+            return bodies[path]
+
+        with patch.object(client, "get", side_effect=fake_get):
+            tracks = client.fetch_tracks("rg-id")
+
+        self.assertEqual([t.title for t in tracks], ["Real"])
+        self.assertIn("/release/rel-empty", captured)
+        self.assertIn("/release/rel-full", captured)
+
+    def test_release_fetch_failure_tries_the_next_release(self):
+        client = _make_client()
+        rg_body = {"releases": [
+            {"id": "a", "status": "Official", "date": "1990"},
+            {"id": "b", "status": "Official", "date": "1991"},
+        ]}
+
+        def fake_get(path, params=None):
+            if path.startswith("/release-group/"):
+                return rg_body
+            if path == "/release/a":
+                return None  # transport failure
+            return {"media": [
+                {"position": 1, "tracks": [{"position": 1, "title": "B1"}]},
+            ]}
+
+        with patch.object(client, "get", side_effect=fake_get):
+            tracks = client.fetch_tracks("rg-id")
+        self.assertEqual([t.title for t in tracks], ["B1"])
+
+    def test_release_attempts_are_bounded(self):
+        # A release group can carry dozens of empty releases; at MB's 1 req/s
+        # floor, trying them all would stall the whole sync on one album.
+        client = _make_client()
+        rg_body = {"releases": [
+            {"id": f"r{i}", "status": "Official", "date": "1990"}
+            for i in range(20)
+        ]}
+        calls = []
+
+        def fake_get(path, params=None):
+            calls.append(path)
+            if path.startswith("/release-group/"):
+                return rg_body
+            return {"media": []}
+
+        with patch.object(client, "get", side_effect=fake_get):
+            self.assertIsNone(client.fetch_tracks("rg-id"))
+        release_calls = [c for c in calls if c.startswith("/release/")]
+        self.assertEqual(len(release_calls), musicbrainz._MAX_RELEASE_ATTEMPTS)
+
+    def test_still_prefers_the_earliest_official(self):
+        # The fall-through must not change which release wins when the best
+        # one does have media — reissue bonus tracks stay excluded.
+        client = _make_client()
+        rg_body = {"releases": [
+            {"id": "late", "status": "Official", "date": "2010"},
+            {"id": "early", "status": "Official", "date": "1994"},
+        ]}
+        captured = []
+
+        def fake_get(path, params=None):
+            captured.append(path)
+            if path.startswith("/release-group/"):
+                return rg_body
+            return {"media": [
+                {"position": 1, "tracks": [{"position": 1, "title": "T"}]},
+            ]}
+
+        with patch.object(client, "get", side_effect=fake_get):
+            client.fetch_tracks("rg-id")
+        self.assertEqual(captured[1], "/release/early")
+        self.assertEqual(len(captured), 2)  # no needless second release fetch
 
 
 class SearchArtistCandidatesTest(unittest.TestCase):
