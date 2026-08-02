@@ -2212,6 +2212,24 @@ class AmbiguousAddRouteTest(_RouteFixture):
         self.assertIn('name="want_scope" value="popular"', body)
         self.assertIn('name="popular_top_n" value="7"', body)
 
+    def test_dismiss_removes_the_row_and_changes_nothing(self):
+        # View-only: it must not touch the library, and it must not pretend
+        # a decision was recorded -- the artist is simply still not added.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+        imp.assert_not_called()
+
+    def test_dismiss_refuses_a_bad_csrf(self):
+        # It changes nothing, but it is still a POST: leaving it unguarded
+        # would be one route in the set that any other origin may drive.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False):
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+
     def test_a_failed_add_says_so(self):
         summary = {**self._SUMMARY, "added": 0, "added_names": [],
                    "failed": 1}

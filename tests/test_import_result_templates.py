@@ -355,6 +355,28 @@ class AmbiguityRowTest(unittest.TestCase):
         self.assertIn('hx-target="this"', html)
         self.assertNotIn("ambiguous-add-status", html)
 
+    def test_each_name_can_be_dismissed(self):
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertIn("/ui/imports/dismiss-candidate", html)
+        # Labelled as hiding, not as rejecting: nothing is recorded.
+        self.assertIn("Hide", html)
+
+    def test_dismiss_does_not_claim_a_decision_was_recorded(self):
+        # Rejecting has no server-side meaning -- the artist is not added
+        # either way -- so a label implying one would be a lie the operator
+        # only discovers by re-running the import.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        for word in ("Reject", "Ignore", "Dismiss", "Never"):
+            self.assertNotIn(word, html)
+
+    def test_hiding_takes_the_whole_name_not_one_candidate(self):
+        # One Hide per refused NAME, targeting its row. A per-candidate Hide
+        # would leave a half-handled name on screen with no way to tell it
+        # from an untouched one.
+        html = self._render(RESULT_TEMPLATES[0], _ambiguous_summary())
+        self.assertEqual(html.count("/ui/imports/dismiss-candidate"), 1)
+        self.assertIn('hx-target="closest li"', html)
+
     def test_a_clean_import_renders_a_zero_not_an_empty_row(self):
         for name in RESULT_TEMPLATES:
             with self.subTest(template=name):

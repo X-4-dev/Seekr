@@ -794,6 +794,12 @@ select { cursor: pointer; }
    same line for the same reason. */
 .ambiguous-add { display: inline; margin-left: 0.4rem; }
 
+/* Hide-this-name, at the foot of a refused name's block. Its own line (a
+   name-level action, not a candidate-level one) and set small and quiet so it
+   never competes with the Add buttons above it. */
+.candidate-hide { margin-top: 0.35rem; }
+.candidate-hide button { font-size: 0.8rem; }
+
 /* The page search field */
 .search {
   width: 100%;

@@ -1945,6 +1945,26 @@ def imports_add_candidate(
     )
 
 
+@router.post("/ui/imports/dismiss-candidate", include_in_schema=False)
+def imports_dismiss_candidate(request: Request, csrf: str = Form("")):
+    """Remove one refused name from the panel. View-only, by construction.
+
+    There is nothing to record: the artist was never added, and the panel's
+    state is replaced wholesale by the next run anyway. This exists so an
+    operator working down an eleven-name list can clear the ones they have
+    handled. It returns an empty body, which htmx swaps in place of the row.
+
+    Still CSRF-gated. It changes nothing, but it is a POST, and leaving one
+    route in the set unguarded is how the next one written beside it ends up
+    unguarded too.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return Response("", media_type="text/html")
+
+
 @router.get("/ui/partials/ambiguous-add-status", include_in_schema=False)
 def partial_ambiguous_add_status(request: Request, poll: int = 0):
     if not _is_member(request):

@@ -102,6 +102,22 @@
             {% for r in d.existing %}<a href="/ui/artists/{{ r.id }}">{{ r.id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
           </p>
           {% endif %}
+          {# Hides this NAME — the whole row, both candidates — from the list,
+             so an operator working down a long refusal list can see what they
+             have left. Nothing is recorded: the artist is not added either
+             way, and the panel's state is replaced wholesale by the next run.
+             The label says "Hide" rather than "Reject" for exactly that
+             reason; a word implying a decision was stored would be a lie the
+             operator only discovers by re-running the import. #}
+          <form hx-post="/ui/imports/dismiss-candidate"
+                hx-target="closest li" hx-swap="outerHTML"
+                class="candidate-hide">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            {# button.link is the codebase's quiet text button (nav sign-out,
+               table row actions). Hiding is a minor housekeeping action and
+               must not compete with the Add buttons above it. #}
+            <button type="submit" class="link">Hide</button>
+          </form>
         </li>
         {% endfor %}
       </ul>
