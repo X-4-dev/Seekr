@@ -64,6 +64,43 @@ class SplitArtistTest(unittest.TestCase):
             sorted(a["title"] for a in self.db.get_albums_for_artist(self.src)),
             ["Sequence", "Whatever"])
 
+    def test_a_new_target_is_anchored_by_its_own_cross_ref_column(self):
+        # The new row records source='musicbrainz' + source_artist_id=<mbid>,
+        # but the INSERT only ever wrote those two, so mb_id stayed NULL unless
+        # the operator happened to be moving mb_id as well. Everything keyed on
+        # mb_id then cannot see the row — the merge page's identity display and
+        # disambiguation fetch, and cross-source resolution — and it becomes a
+        # prime candidate to have an mb_id GUESSED onto it by name later, which
+        # is the exact hazard fix/mb-resolution-guard exists to prevent.
+        #
+        # This is the shape that produced artist 18799 in production: the split
+        # moved discogs_id onto a MusicBrainz-anchored target, so nothing ever
+        # set mb_id. It was the only MB-sourced row of 17,430 with a NULL mb_id.
+        plan = self.db.split_artist(
+            self.src,
+            move_xrefs=["deezer_id"],
+            move_album_ids=[self.ids["Whatever"]],
+            target={"source": "musicbrainz", "source_artist_id": DNB,
+                    "name": "Culture Shock"},
+        )
+        target = self.db.get_artist(plan["target"]["id"])
+        self.assertEqual(target["source"], "musicbrainz")
+        self.assertEqual(target["source_artist_id"], DNB)
+        self.assertEqual(target["mb_id"], DNB)
+
+    def test_a_deezer_anchored_target_gets_its_deezer_id(self):
+        # Same rule, other source: the anchor column is whichever one names the
+        # target's source, not mb_id specifically.
+        plan = self.db.split_artist(
+            self.src,
+            move_xrefs=["mb_id"],
+            move_album_ids=[self.ids["Time Flies"]],
+            target={"source": "deezer", "source_artist_id": "99001",
+                    "name": "Culture Shock"},
+        )
+        target = self.db.get_artist(plan["target"]["id"])
+        self.assertEqual(target["deezer_id"], 99001)
+
     def test_neither_artist_is_deleted(self):
         plan = self._split_to_new()
         self.assertIsNotNone(self.db.get_artist(self.src))

@@ -4025,16 +4025,39 @@ class Database:
             #    the moved albums keep behaving as they did.
             monitor_mode = source_row.get("monitor_mode") or "all"
             if existing_target_id is None:
+                # Anchor the row on its own source's cross-ref column as well
+                # as source_artist_id. Writing only the latter left the row
+                # invisible to everything keyed on mb_id/deezer_id/discogs_id
+                # — the merge page's identity display and disambiguation
+                # fetch, and cross-source resolution — and made it a prime
+                # candidate to have that id GUESSED onto it by name later,
+                # which is the hazard fix/mb-resolution-guard exists to
+                # prevent. In production it produced the only MB-sourced row
+                # of 17,430 with a NULL mb_id.
+                #
+                # Skipped when the same column is moving: step 5 stamps the
+                # source row's value on afterwards, and it must release the id
+                # first because the cross-ref indexes are UNIQUE partial ones.
+                # The guard above has already refused the case where the two
+                # ids disagree, so both paths land the same value.
+                anchor = artistsplit.XREF_OF_SOURCE.get(target["source"])
+                anchor_cols = {}
+                if anchor and anchor not in move_xrefs:
+                    raw = target["source_artist_id"]
+                    anchor_cols[anchor] = (
+                        str(raw) if anchor == "mb_id" else int(raw))
+                extra = "".join(f", {c}" for c in anchor_cols)
+                extra_ph = ", ?" * len(anchor_cols)
                 cur = conn.execute(
-                    """
+                    f"""
                     INSERT INTO artists
                         (source, source_artist_id, name, normalized_name,
-                         monitor_mode, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                         monitor_mode, added_at{extra})
+                    VALUES (?, ?, ?, ?, ?, ?{extra_ph})
                     """,
                     (target["source"], str(target["source_artist_id"]),
                      target["name"], _normalize_search(target["name"]) or "",
-                     monitor_mode, now),
+                     monitor_mode, now, *anchor_cols.values()),
                 )
                 target_id = cur.lastrowid
             else:
