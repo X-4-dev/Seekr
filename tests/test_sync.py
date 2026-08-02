@@ -273,14 +273,23 @@ class CollectHelpersTest(unittest.TestCase):
         self.assertEqual(recs[0]["discogs_release_id"], 1469870)
 
     def test_collect_discogs_keeps_release_id_for_masters_too(self):
-        # A master item carries both ids; keeping the release id costs nothing
-        # and gives the track fetch a fallback if the master ever 404s.
+        # For a master, list_albums resolves source_album_id to the master's
+        # main_release — a real release id, NOT the master id, which belongs
+        # to a separate id space and would fetch an unrelated record.
         reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
-            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="555"), 100),
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="424930"), 100),
         ]))
         recs = sync._collect_discogs(reg, 10)
         self.assertEqual(recs[0]["discogs_master_id"], 100)
-        self.assertEqual(recs[0]["discogs_release_id"], 555)
+        self.assertEqual(recs[0]["discogs_release_id"], 424930)
+
+    def test_collect_discogs_tolerates_master_without_main_release(self):
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id=None), 100),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertEqual(recs[0]["discogs_master_id"], 100)
+        self.assertIsNone(recs[0]["discogs_release_id"])
 
     def test_collect_musicbrainz_uses_source_album_id_as_rg(self):
         reg = _FakeRegistry(musicbrainz=_FakeMB(albums=[

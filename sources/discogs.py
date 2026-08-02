@@ -195,32 +195,53 @@ class DiscogsClient(BaseClient):
     # Release listing
     # ------------------------------------------------------------------
 
-    def _classify_release(self, item: dict) -> str:
+    def _classify_release(
+        self, item: dict, release: Optional[dict] = None,
+    ) -> str:
         """
-        Best-effort release-type detection from /artists/{id}/releases.
+        Best-effort release-type detection for a /artists/{id}/releases item.
 
-        Discogs's format data on master entries is sparse, but format
-        descriptions occasionally carry category hints like 'Compilation',
-        'Live', 'Remix', 'Mixtape', 'Soundtrack', 'Demo'. We sniff those
-        when present; fall back to Album otherwise. MusicBrainz takes
-        precedence on merged records via the source-priority override in
-        db.upsert_albums.
+        The listing exposes format data in exactly one shape, and it is not
+        the one this function originally read:
 
-        Order matters: Single/EP are checked first because they're the
-        most format-specific. The richer categories (Live, Remix, …) come
-        next so e.g. a 'Live Album' wins as Live rather than Album.
+          - type='release' items carry a flat `format` STRING
+            ('7", 45 RPM, Single'), never a `formats` list.
+          - type='master' items carry neither. Nor does /masters/{id}. Only
+            the release page has `formats`, which is what `release` is: the
+            already-fetched /releases/{main_release} payload, or None.
+
+        Reading only `formats` on the listing item therefore matched nothing
+        and every Discogs album in the library came out as 'Album' — 557,856
+        of them, without a single EP, Single or Compilation.
+
+        Order matters: Single/EP are checked first because they're the most
+        format-specific. The richer categories (Live, Remix, …) come next so
+        e.g. a 'Live Album' wins as Live rather than Album.
+
+        MusicBrainz still takes precedence on merged records via the
+        source-priority override in db.upsert_albums.
         """
         descs: list[str] = []
         names: list[str] = []
-        for fmt in item.get("formats") or []:
-            names.append((fmt.get("name") or "").lower())
-            descs.extend(d.lower() for d in (fmt.get("descriptions") or []))
+        for source in (item, release or {}):
+            for fmt in source.get("formats") or []:
+                names.append((fmt.get("name") or "").lower())
+                descs.extend(d.lower() for d in (fmt.get("descriptions") or []))
 
-        if "single" in descs or "single" in names:
+        # The flat string is comma-separated and mixes the medium with the
+        # descriptors: '7", Promo, Smplr, Single'.
+        raw_format = item.get("format")
+        if isinstance(raw_format, str):
+            descs.extend(part.strip().lower() for part in raw_format.split(","))
+
+        if "single" in descs or "maxi-single" in descs or "single" in names:
             return "Single"
         if "ep" in descs or "ep" in names:
             return "EP"
-        if "compilation" in descs:
+        # 'Comp' is how the flat `format` string spells Compilation, and it
+        # is the second most common descriptor after Promo. Matching is on
+        # whole tokens, never substrings — 'ep' would otherwise hit 'Deep'.
+        if "compilation" in descs or "comp" in descs:
             return "Compilation"
         if "live" in descs:
             return "Live"
@@ -242,8 +263,20 @@ class DiscogsClient(BaseClient):
         track fetching but isn't part of the canonical RemoteAlbum shape.
         master_id is None for standalone releases (Discogs type="release"):
         these are real releases with no master page, usually older singles.
-        Track fetching is skipped for them; they are still stored so the
-        scanner can match local folders against them.
+
+        `album.source_album_id` is the RELEASE this album maps to — the item's
+        own id for a standalone release, and `main_release` for a master.
+        Never the master id: the two id spaces overlap and resolve to
+        unrelated records (master 21070 is The Cure's 'Killing An Arab';
+        release 21070 is a Maas record), so treating one as the other would
+        attach another artist's tracklist. It is what /releases/{id} serves,
+        which is both the only tracklist a standalone release has and the
+        only place a master's format data can be read.
+
+        A master costs one extra request for that format lookup. It is
+        skipped when the item carries no main_release, and a failed lookup
+        degrades to 'Album' rather than raising — unlike a failed listing
+        page, it is not evidence of a truncated discography.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
@@ -281,15 +314,24 @@ class DiscogsClient(BaseClient):
                 if year is not None and not (1900 <= year <= 2100):
                     year = None
 
+                is_master = item_type == "master"
+                release_id = item.get("main_release") if is_master else item_id
+
+                # Masters carry no format data anywhere but their release
+                # page; standalone releases already carry the `format` string.
+                detail = None
+                if is_master and release_id:
+                    detail = self.get(f"/releases/{release_id}")
+
                 yield (
                     RemoteAlbum(
                         title=item.get("title", "Unknown"),
                         year=year,
-                        release_type=self._classify_release(item),
+                        release_type=self._classify_release(item, detail),
                         thumb=item.get("thumb"),
-                        source_album_id=str(item_id) if item_id else None,
+                        source_album_id=str(release_id) if release_id else None,
                     ),
-                    item_id if item_type == "master" else None,
+                    item_id if is_master else None,
                 )
 
             # The page count is what tells "that was everything" apart from

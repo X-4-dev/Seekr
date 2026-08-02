@@ -38,8 +38,8 @@ def _make_client() -> DiscogsClient:
     return DiscogsClient(token="", user_agent="seekr-test/1.0 ( test@example.com )")
 
 
-def _master(id_, title, year=2000, role="Main", formats=None):
-    return {
+def _master(id_, title, year=2000, role="Main", formats=None, main_release=None):
+    item = {
         "id": id_,
         "title": title,
         "year": year,
@@ -47,6 +47,9 @@ def _master(id_, title, year=2000, role="Main", formats=None):
         "role": role,
         "formats": formats or [],
     }
+    if main_release is not None:
+        item["main_release"] = main_release
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +120,11 @@ class ListAlbumsTest(unittest.TestCase):
         self.assertEqual(master_id, 555)
         self.assertEqual(album.title, "The Record")
         self.assertEqual(album.year, 1999)
-        self.assertEqual(album.source_album_id, "555")
+        # source_album_id is the RELEASE this album maps to, which for a
+        # master is its main_release. A master id is NOT a release id — the
+        # two id spaces overlap and resolve to unrelated records — so a
+        # master with no main_release has no release id at all.
+        self.assertIsNone(album.source_album_id)
 
     def test_skips_non_main_role(self):
         # Standalone releases (type="release") with role=Main ARE now included;
@@ -149,6 +156,93 @@ class ListAlbumsTest(unittest.TestCase):
         self.assertIsNone(master_id)
         self.assertEqual(album.title, "Old Single")
         self.assertEqual(album.source_album_id, "99")
+
+    def _standalone_type(self, fmt):
+        """release_type of a type='release' listing item carrying `format`."""
+        result = self._list([{
+            "releases": [
+                {"id": 99, "title": "R", "type": "release", "role": "Main",
+                 "format": fmt},
+            ],
+            "pagination": {"pages": 1},
+        }])
+        return result[0][0].release_type
+
+    def test_standalone_release_typed_from_its_format_string(self):
+        # type='release' listing items carry a flat `format` STRING, never
+        # the `formats` list the classifier used to read — which is why every
+        # Discogs-sourced album in the library came out as 'Album'. No extra
+        # request is needed for these.
+        self.assertEqual(self._standalone_type('7", 45 RPM, Single'), "Single")
+        self.assertEqual(self._standalone_type('12", 33 ⅓ RPM, EP'), "EP")
+        self.assertEqual(self._standalone_type("CD, Album, Compilation"),
+                         "Compilation")
+        self.assertEqual(self._standalone_type("CD, Album"), "Album")
+
+    def test_format_string_promo_single_still_reads_as_single(self):
+        # The real shape of Discogs release 10477295.
+        self.assertEqual(self._standalone_type('7", Promo, Smplr, Single'),
+                         "Single")
+
+    def test_missing_format_string_falls_back_to_album(self):
+        self.assertEqual(self._standalone_type(None), "Album")
+
+    def test_format_string_abbreviations(self):
+        # The flat string abbreviates: 'Comp' is the second most common
+        # descriptor in a real catalogue after 'Promo'.
+        self.assertEqual(self._standalone_type("CD, Comp, Promo"),
+                         "Compilation")
+        self.assertEqual(self._standalone_type('12", Maxi-Single'), "Single")
+
+    def test_medium_alone_does_not_imply_a_type(self):
+        # A 7" is usually a single but Discogs says so explicitly when it is;
+        # guessing from the medium would mistype EPs and one-sided oddities.
+        self.assertEqual(self._standalone_type('7", Promo'), "Album")
+
+    def test_ep_matches_whole_tokens_only(self):
+        self.assertEqual(self._standalone_type("CD, Deep Listening"), "Album")
+
+    def test_master_maps_to_its_main_release_not_its_own_id(self):
+        # Discogs master ids and release ids are separate spaces that
+        # overlap: master 21070 is The Cure's 'Killing An Arab' while
+        # release 21070 is an unrelated Maas record. Storing a master id as
+        # a release id would fetch another artist's tracklist.
+        result = self._list([
+            {"releases": [_master(21070, "Killing An Arab", main_release=424930)],
+             "pagination": {"pages": 1}},
+            {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]},
+        ])
+        album, master_id = result[0]
+        self.assertEqual(master_id, 21070)
+        self.assertEqual(album.source_album_id, "424930")
+
+    def test_master_type_comes_from_its_main_release(self):
+        # The listing carries no format data for masters, and the master page
+        # has no `formats` either — only the release page does.
+        result = self._list([
+            {"releases": [_master(1, "Single Record", main_release=99)],
+             "pagination": {"pages": 1}},
+            {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]},
+        ])
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_master_without_main_release_makes_no_extra_request(self):
+        client = _make_client()
+        page = {"releases": [_master(1, "A")], "pagination": {"pages": 1}}
+        with patch.object(client, "get", side_effect=[page]) as g:
+            result = list(client.list_albums(123))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Album")
+
+    def test_master_detail_failure_falls_back_to_album(self):
+        # Enrichment must never raise: a failed detail fetch is not evidence
+        # of a truncated discography, unlike a failed listing page.
+        result = self._list([
+            {"releases": [_master(1, "A", main_release=99)],
+             "pagination": {"pages": 1}},
+            None,
+        ])
+        self.assertEqual(result[0][0].release_type, "Album")
 
     def test_bad_year_clamped_to_none(self):
         result = self._list([{
