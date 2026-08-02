@@ -54,9 +54,11 @@ def _summary(**kw):
         "feed_releases_matched": 0, "feed_releases_unmatched": 0,
         "seed": "seed", "requested": 3,
         "added": 1, "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
+        "empty": 0,
         "failed": 0, "errors": [], "resync_existing": False,
         "added_names": ["Someone"], "already_existing_names": [],
         "no_mbid_names": [], "ambiguous_names": [], "ambiguous_details": [],
+        "empty_names": [],
         "namesakes": 0, "namesake_details": [],
         "genres_albums_tagged": 0, "url": "", "tracks": 0, "skipped": 0,
         "matched": 0, "unmatched_names": [], "unmatched": 0,
@@ -296,7 +298,12 @@ class AmbiguityRowTest(unittest.TestCase):
             c["release_groups"] = None
         html = self._render(RESULT_TEMPLATES[0], summary)
         self.assertNotIn("None release", html)
-        self.assertNotIn("releases", html)
+        # Scoped to the count span the candidate macro emits, not the whole
+        # page: "releases" legitimately appears in bucket labels elsewhere
+        # (the empty-resolution row says "no releases"), so a page-wide check
+        # would pass or fail on copy that has nothing to do with this.
+        self.assertNotIn("release</span>", html)
+        self.assertNotIn("releases</span>", html)
 
     def test_one_release_is_not_pluralised(self):
         summary = _ambiguous_summary()

@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import art_cache
 import artistresolve
@@ -413,6 +413,86 @@ class AddAndSyncArtistFusionTest(_SyncDBFixture):
         # deezer 999 still attached → add_artist dedups into the owner row.
         self.assertEqual(result["status"], "exists")
         self.assertEqual(result["artist_id"], owner)
+
+
+class AddAndSyncArtistEmptyResolutionTest(_SyncDBFixture):
+    """An add whose initial sync succeeds and finds NOTHING resolved to the
+    wrong identity.
+
+    add_and_sync_artist only rolled the new row back when sync_artist *raised*.
+    A sync that completed cleanly with zero albums returned "ok", so the row was
+    kept — and because it had no errors, synced_at was stamped, which puts it
+    permanently outside --skip-synced-within. The result is a shell row nothing
+    ever revisits, for an identity with no catalogue: exactly what the importers
+    produced (an MB entity of the right name holding no release groups).
+
+    The distinction that must survive: zero albums *with* errors is a transient
+    source failure, not a bad identity. synced_at is withheld there, so the next
+    sync heals it, and the row must be kept.
+    """
+
+    MB = "33333333-3333-4333-8333-333333333333"
+
+    def _registry(self, albums=(), explode_deezer=False):
+        deezer = _FakeDeezer(resolve_map={})
+        if explode_deezer:
+            def _boom(_name):
+                raise RuntimeError("deezer down")
+            deezer.resolve_artist = _boom
+        return _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(
+                albums=list(albums),
+                tracks={"rg1": [RemoteTrack(1, 1, "t")]}),
+            deezer=deezer,
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+
+    def test_clean_sync_finding_no_releases_is_not_persisted(self):
+        reg = self._registry(albums=())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "empty")
+        # The row is gone: an identity with no catalogue is a failed
+        # resolution, not an artist.
+        self.assertIsNone(self.db.get_artist(result["artist_id"]))
+
+    def test_a_sync_that_found_releases_is_kept(self):
+        reg = self._registry(albums=[
+            RemoteAlbum("Real Record", 2020, "Album", source_album_id="rg1")])
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(self.db.get_artist(result["artist_id"]))
+
+    def test_zero_releases_after_a_source_error_is_kept_for_retry(self):
+        # Nothing was found because a source failed, not because the identity is
+        # wrong. sync_artist withholds synced_at when it has errors, so a later
+        # sync fills this row in — dropping it would discard a real artist over
+        # a transient outage.
+        reg = self._registry(albums=(), explode_deezer=True)
+        reg.musicbrainz.list_albums = MagicMock(
+            side_effect=RuntimeError("mb down"))
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        row = self.db.get_artist(result["artist_id"])
+        self.assertIsNotNone(row)
+        self.assertIsNone(row["synced_at"])   # so a later sync revisits it
+
+    def test_default_keeps_the_row_so_the_add_page_is_unchanged(self):
+        # POST /artists and the Add page hand over an artist the operator picked
+        # deliberately; refusing it is a separate product decision. The guard is
+        # opt-in and only the importers ask for it.
+        reg = self._registry(albums=())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(self.db.get_artist(result["artist_id"]))
 
 
 class AddAndSyncArtistCrossRefBackfillTest(_SyncDBFixture):

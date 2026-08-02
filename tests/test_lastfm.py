@@ -475,6 +475,50 @@ class ImportLastfmTagTest(unittest.TestCase):
             discogs=_FakeResolver(dc_rv),
         )
 
+    def test_an_identity_with_no_releases_is_reported_not_added(self):
+        # add_and_sync_artist drops a row whose sync succeeded and found nothing
+        # (the identity has no catalogue, so the name resolved to the wrong
+        # entity). The importer must tally that as its own outcome: counting it
+        # as "added" tells the operator they gained an artist they did not, and
+        # folding it into no_mbid would say nothing resolved when something did.
+        artists = [{"name": "Real", "mbid": "uuid-1"},
+                   {"name": "Shell", "mbid": "uuid-2"}]
+
+        def _fake_add(sources, db, **kw):
+            if kw["name"] == "Shell":
+                return {"status": "empty", "existed_by": None, "artist_id": 9,
+                        "albums_synced": 0, "tracks_fetched": 0}
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 3, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["added_names"], ["Real"])
+        self.assertEqual(summary["empty"], 1)
+        self.assertEqual(summary["empty_names"], ["Shell"])
+        self.assertEqual(summary["no_mbid"], 0)
+        self.assertEqual(summary["failed"], 0)
+
+    def test_importers_ask_for_the_empty_resolution_guard(self):
+        # The guard is opt-in, so an importer that forgets to ask for it goes on
+        # creating shell rows. Assert the request is actually made.
+        artists = [{"name": "Real", "mbid": "uuid-1"}]
+        calls = []
+
+        def _fake_add(sources, db, **kw):
+            calls.append(kw)
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+            )
+        self.assertTrue(calls[0].get("drop_if_empty"))
+
     def test_no_mbid_falls_through_to_no_mbid_bucket_when_all_resolvers_fail(self):
         # An artist without a LastFM-supplied MBID is tried against all three
         # source resolvers; if all return None it lands in no_mbid, never added.

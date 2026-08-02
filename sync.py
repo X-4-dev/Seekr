@@ -1612,6 +1612,7 @@ def add_and_sync_artist(
     monitor_mode: str = "all",
     resolve_cross_refs: bool = True,
     origins: Optional[dict] = None,
+    drop_if_empty: bool = False,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1623,6 +1624,10 @@ def add_and_sync_artist(
         HTTP contract use this to choose 409 vs 200.
       - ``"ok"`` after a fresh add + successful initial sync (``existed_by`` is
         ``None``).
+      - ``"empty"`` when ``drop_if_empty`` is set and the initial sync completed
+        cleanly but found no releases at all. The row is removed again and the
+        caller should treat it as a failed resolution, not an add. ``artist_id``
+        is the id the row briefly held, for logging only — it no longer exists.
 
     The result also carries ``artist_id`` and (for ``"ok"``) ``albums_synced``
     / ``tracks_fetched``. On a sync failure the freshly-added artist is rolled
@@ -1783,6 +1788,40 @@ def add_and_sync_artist(
         db.remove_artist(artist_id)
         log.exception("initial sync failed for %s, rolled back", name)
         raise
+
+    # A sync that SUCCEEDED and found nothing did not fail — it resolved the
+    # wrong identity. Rolling back only on an exception left those rows behind:
+    # an MB entity carrying the right name and no release groups produces a
+    # shell artist with nothing to want and nothing to own, and because the
+    # sync had no errors synced_at is stamped, which puts the row permanently
+    # outside --skip-synced-within. Nothing ever revisits it.
+    #
+    # Both conditions matter. Zero albums WITH errors is a source outage, not a
+    # bad identity: sync_artist withholds synced_at in that case precisely so a
+    # later pass fills the row in, and dropping it would discard a real artist
+    # over a transient failure.
+    #
+    # Opt-in, because "found nothing" only means "wrong artist" when something
+    # guessed the identity. The importers resolve names in bulk and are where
+    # the shells came from; POST /artists and the Add page were handed an
+    # artist a human picked, and refusing that is a separate decision.
+    if drop_if_empty and not report.albums_synced and not report.errors:
+        db.remove_artist(artist_id)
+        log.warning(
+            "Not adding %s: its sources returned no releases at all "
+            "(mb=%s deezer=%s discogs=%s). The name resolved to an identity "
+            "with no catalogue, so the row was dropped rather than left as an "
+            "empty artist.",
+            name, mb_id, deezer_id, discogs_id,
+        )
+        return {
+            "status": "empty",
+            "existed_by": None,
+            "artist_id": artist_id,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+            "cross_refs_written": {},
+        }
 
     return {
         "status": "ok",
@@ -3086,6 +3125,13 @@ def _import_artist_list(
         # a decision only the operator can make, so it is tallied separately
         # rather than folded into no_mbid.
         "ambiguous": 0,
+        # Names that DID resolve, to an identity whose sources hold no releases
+        # at all. Its own bucket for the same reason as `ambiguous`: counting it
+        # as added claims an artist the operator did not gain, and folding it
+        # into no_mbid says nothing resolved when something did. The row is not
+        # kept (see add_and_sync_artist's drop_if_empty), so this is the only
+        # record that the name was tried.
+        "empty": 0,
         "failed": 0,
         "errors": [],
         "resync_existing": resync_existing,
@@ -3096,6 +3142,7 @@ def _import_artist_list(
         "already_existing_names": [],
         "no_mbid_names": [],
         "ambiguous_names": [],
+        "empty_names": [],
         # Full evidence per ambiguous name (candidates with their MB
         # disambiguation comments, plus any same-named rows already held), so
         # the UI can show what the operator has to choose between.
@@ -3196,6 +3243,7 @@ def _import_artist_list(
                 name=artist["name"],
                 mb_id=artist["mbid"],
                 monitor_mode=monitor_mode,
+                drop_if_empty=True,
             )
         else:
             # LastFM didn't supply an MBID — try name-based resolution across
@@ -3230,6 +3278,7 @@ def _import_artist_list(
                     mb_id=mb_id,
                     monitor_mode=monitor_mode,
                     origins={"mb_id": artistresolve.ORIGIN_NAME},
+                    drop_if_empty=True,
                 )
             else:
                 try:
@@ -3245,6 +3294,7 @@ def _import_artist_list(
                         deezer_id=deezer_id,
                         monitor_mode=monitor_mode,
                         origins={"deezer_id": artistresolve.ORIGIN_NAME},
+                        drop_if_empty=True,
                     )
                 else:
                     try:
@@ -3260,10 +3310,18 @@ def _import_artist_list(
                             discogs_id=discogs_id,
                             monitor_mode=monitor_mode,
                             origins={"discogs_id": artistresolve.ORIGIN_NAME},
+                            drop_if_empty=True,
                         )
                     else:
                         return {"status": "unresolved"}
 
+        if result["status"] == "empty":
+            # The row was rolled back, so artist_id names nothing. Everything
+            # below this point works on that id — the resync branch would raise
+            # "artist not found" (landing the name in `failed`, which is the
+            # wrong story) and the want branches would mark albums on a row that
+            # no longer exists. Report it and stop.
+            return {"status": "empty", "namesakes": namesakes}
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -3339,6 +3397,9 @@ def _import_artist_list(
             elif result["status"] == "unresolved":
                 summary["no_mbid"] += 1
                 summary["no_mbid_names"].append(artist["name"])
+            elif result["status"] == "empty":
+                summary["empty"] += 1
+                summary["empty_names"].append(artist["name"])
             elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])
@@ -3383,6 +3444,7 @@ def _import_artist_list(
     summary["added_names"].sort()
     summary["already_existing_names"].sort()
     summary["no_mbid_names"].sort()
+    summary["empty_names"].sort()
     if want_scope == "popular":
         summary["popular_no_data_names"].sort()
     return summary

@@ -27,6 +27,7 @@ from unittest.mock import patch
 import artistresolve
 import sync
 from db import Database
+from sources import RemoteAlbum
 from tests.test_sync import (
     _FakeDeezer, _FakeDiscogs, _FakeMB, _FakeRegistry, _mb_candidate,
 )
@@ -65,10 +66,18 @@ class _LayerFixture(unittest.TestCase):
         self._tmp.cleanup()
 
     def _sources(self, artists, *, candidates=(), rg_titles=None,
-                 deezer_albums=(), deezer_resolve=None):
+                 deezer_albums=(), deezer_resolve=None, mb_albums=None):
+        # Both namesakes carry a catalogue, because both are real artists —
+        # that is the whole premise of these layers. It also has to be true for
+        # the rows to survive add_and_sync_artist's drop_if_empty guard, which
+        # discards an identity whose sources return no releases at all.
+        if mb_albums is None:
+            mb_albums = [RemoteAlbum("Layer Test Record", 2020, "Album",
+                                     source_album_id="rg-layer")]
         return _FakeRegistry(
             order=("musicbrainz", "deezer"),
             musicbrainz=_FakeMB(
+                albums=list(mb_albums),
                 candidate_map={"Culture Shock": list(candidates)},
                 rg_titles=rg_titles or {},
             ),
