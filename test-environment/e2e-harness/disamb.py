@@ -31,7 +31,11 @@ def connect():
 
 
 def groups(conn):
-    """Exactly db.duplicate_artist_candidates(), read-only and raw."""
+    """Exactly db.duplicate_artist_candidates(), read-only and raw.
+
+    Mirrors the shipped query including the tracklist confirmation, so a probe
+    sees the same buckets the page renders.
+    """
     names = [r["normalized_name"] for r in conn.execute(
         "SELECT normalized_name FROM artists WHERE normalized_name != ''"
         " GROUP BY normalized_name HAVING COUNT(*) > 1")]
@@ -53,20 +57,52 @@ def groups(conn):
         ids)}
     by_id = {r["id"]: r for r in rows}
     title_rows = conn.execute(
-        f"SELECT artist_id, normalized_title FROM albums"
+        f"SELECT id, artist_id, normalized_title FROM albums"
         f" WHERE artist_id IN ({iph})", ids).fetchall()
     per_group = {}
     for r in title_rows:
         key = by_id[r["artist_id"]]["normalized_name"]
         per_group.setdefault(key, {}).setdefault(
-            r["normalized_title"], set()).add(r["artist_id"])
+            r["normalized_title"], {}).setdefault(
+                r["artist_id"], []).append(r["id"])
     shared = {name: sorted(t for t, o in titles.items() if len(o) > 1)
               for name, titles in per_group.items()}
+
+    contested = [aid for name, titles in per_group.items()
+                 for t in (shared.get(name) or ())
+                 for album_ids in titles[t].values() for aid in album_ids]
+    tracks = {}
+    for i in range(0, len(contested), 400):
+        chunk = contested[i:i + 400]
+        ph = ",".join("?" * len(chunk))
+        for r in conn.execute(
+                f"SELECT album_id, title FROM tracks"
+                f" WHERE album_id IN ({ph})", chunk):
+            t = normalize_title(r["title"] or "")
+            if t:
+                tracks.setdefault(r["album_id"], set()).add(t)
+
+    depths = {}
+    for name, titles in per_group.items():
+        found = []
+        for t in shared.get(name) or ():
+            sides = [set().union(*(tracks.get(a) or set() for a in album_ids))
+                     for album_ids in titles[t].values()]
+            best = None
+            for i in range(len(sides)):
+                for j in range(i + 1, len(sides)):
+                    d = artistmerge.release_depth(sides[i], sides[j])
+                    if d is not None and (best is None or d > best):
+                        best = d
+            if best is not None:
+                found.append(best)
+        depths[name] = found
+
     for r in rows:
         st = stats.get(r["id"])
         r["album_count"] = st["album_count"] if st else 0
         r["owned_count"] = st["owned_count"] if st else 0
-    return artistmerge.build_candidates(rows, shared)
+    return artistmerge.build_candidates(rows, shared, depths)
 
 
 # ---------------------------------------------------------------------------

@@ -354,12 +354,16 @@ def main():
     for action, n in sorted(tally.items(), key=lambda kv: -kv[1]):
         print(f"  {action:<24} {n:>4}")
 
+    # Whatever buckets the running image actually produces, rather than a
+    # hard-coded list: the shipped names changed when the rule was inverted
+    # (likely/possible/unlikely -> contaminated/undetermined/distinct), and a
+    # fixed list silently prints an empty table against the other image.
     print("\nagainst the shipped classifier (artistmerge.classify)")
-    print(f"  {'its bucket':<12} {'this prototype says':<24} count")
-    for bucket in ("likely", "possible", "unlikely"):
-        for action, n in sorted(versus.get(bucket, {}).items(),
+    print(f"  {'its bucket':<14} {'this prototype says':<24} count")
+    for bucket in sorted(versus):
+        for action, n in sorted(versus[bucket].items(),
                                 key=lambda kv: -kv[1]):
-            print(f"  {bucket:<12} {action:<24} {n:>4}")
+            print(f"  {bucket:<14} {action:<24} {n:>4}")
 
     split = tally.get("SPLIT / STRIP", 0)
     print(f"\nsplits with a provenance-determined direction: {directed}/{split}")

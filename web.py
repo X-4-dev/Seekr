@@ -3574,7 +3574,7 @@ def duplicate_artists_page(request: Request):
             candidates=candidates,
             counts={
                 bucket: sum(1 for c in candidates if c["bucket"] == bucket)
-                for bucket in ("likely", "possible", "unlikely")
+                for bucket in ("contaminated", "undetermined", "distinct")
             },
             notice=flash.get("notice"),
             error=flash.get("error"),

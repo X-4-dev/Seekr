@@ -22,7 +22,7 @@ db.Database.merge_artists.
 
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Optional, Sequence
 
 # The cross-reference columns a merge can carry over. `source_artist_id` is not
 # one: it is the row's anchor and moves only when the anchor's own id changes.
@@ -35,35 +35,81 @@ ANCHOR_COLUMN = {
     "discogs": "discogs_id",
 }
 
-# Bucket order for display: the buckets worth acting on come first.
-_BUCKET_RANK = {"likely": 0, "possible": 1, "unlikely": 2}
+# Bucket order for display: the buckets worth acting on come first. A merge, if
+# the group holds one, is in `undetermined`, so it outranks the bucket whose
+# whole message is "leave these alone".
+_BUCKET_RANK = {"contaminated": 0, "undetermined": 1, "distinct": 2}
+
+# Tracklist containment at which two same-titled releases are the same record.
+# Not 1.0: sources disagree about bonus tracks, and a deluxe edition of a
+# record is still that record.
+SAME_RELEASE = 0.7
+# One agreement is only evidence if the release has some depth — two different
+# artists can each have a single whose only track shares the release title.
+MIN_DEEP_TRACKS = 3
+# ...but that reasoning is about ONE match, and it does not survive being
+# applied repeatedly. Enough shallow agreements are proof on their own: nine
+# one-track singles matching track for track is not a coincidence. Gating each
+# pair on MIN_DEEP_TRACKS instead of gating the aggregate is what hid the
+# clearest duplicate in the operator's library behind "no overlap".
+MIN_SHALLOW_AGREEMENTS = 3
 
 
-def has_side_xrefs(row: Mapping) -> bool:
-    """Whether a row carries a Deezer or Discogs id.
+def release_depth(
+    tracks_a: Sequence[str] | set, tracks_b: Sequence[str] | set,
+) -> Optional[int]:
+    """How deep the agreement between two tracklists for one shared title is,
+    or None when they are not the same release.
 
-    `mb_id` is deliberately excluded: nearly every row has one, so it cannot
-    discriminate. The Deezer/Discogs ids are the ones a *name* search attaches,
-    which is why their presence on exactly one row of a pair is the fingerprint
-    of a mis-resolved cross-ref.
+    The depth is the shorter tracklist's length, which is both the denominator
+    the containment is measured against and the weight the agreement carries.
     """
-    return any(row.get(col) for col in ("deezer_id", "discogs_id"))
+    a, b = set(tracks_a), set(tracks_b)
+    if not a or not b:
+        # Absence of evidence. Treating a missing tracklist as a match would
+        # confirm every title collision in the library.
+        return None
+    depth = min(len(a), len(b))
+    if len(a & b) / depth < SAME_RELEASE:
+        return None
+    return depth
 
 
-def classify(rows: Sequence[Mapping], shared_titles: Sequence[str]) -> str:
-    """Bucket a same-named group by how likely it is to be one artist.
-
-    - "likely": catalogues overlap AND exactly one row carries side cross-refs.
-      In the operator's library 61 of the 73 overlapping groups have this shape.
-    - "possible": catalogues overlap in some other shape.
-    - "unlikely": no shared release titles at all. Usually genuinely different
-      artists — MusicBrainz holds many distinct entities of the same name.
+def overlap_confirmed(depths: Iterable[int]) -> bool:
+    """Whether a group's agreeing shared releases amount to proof that the two
+    rows hold the same records — one deep agreement, or several shallow ones.
     """
-    if not shared_titles:
-        return "unlikely"
-    if sum(1 for r in rows if has_side_xrefs(r)) == 1:
-        return "likely"
-    return "possible"
+    depths = list(depths)
+    return (any(d >= MIN_DEEP_TRACKS for d in depths)
+            or len(depths) >= MIN_SHALLOW_AGREEMENTS)
+
+
+def classify(
+    shared_titles: Sequence[str], agreement_depths: Iterable[int] = (),
+) -> str:
+    """Bucket a same-named group by what its catalogues say.
+
+    The rule is the inverse of the one that shipped, and the inversion is the
+    point. Overlap between two same-named rows is the signature of
+    *contamination* — one row absorbed part of the other's catalogue through a
+    cross-reference id resolved onto a namesake — so it is evidence against
+    merging, not for it. A genuine duplicate has no overlap at all, because two
+    rows for one artist divide a catalogue rather than duplicate it.
+
+    - "contaminated": shared releases agree track for track. One row is holding
+      records that belong to the other. This wants a split, not a merge.
+    - "distinct": titles collide but the releases behind them differ. Two
+      artists who happen to share a name and a record title.
+    - "undetermined": the catalogues are disjoint. Usually two namesakes, but
+      this is also the only shape a real duplicate can have, and nothing
+      available at page-render time separates them — that takes the
+      MusicBrainz identity check the preview already performs.
+    """
+    if overlap_confirmed(agreement_depths):
+        return "contaminated"
+    if shared_titles:
+        return "distinct"
+    return "undetermined"
 
 
 def default_survivor(rows: Sequence[Mapping]) -> int:
@@ -81,12 +127,18 @@ def default_survivor(rows: Sequence[Mapping]) -> int:
 def build_candidates(
     rows: Sequence[Mapping],
     shared_by_name: Mapping[str, Sequence[str]],
+    depths_by_name: Mapping[str, Sequence[int]],
 ) -> list[dict]:
     """Group artist rows into same-name candidates, most actionable first.
 
     `shared_by_name` maps a normalized_name to the normalized album titles more
     than one row in that group holds. A name held by a single row is not a
     candidate and is dropped.
+
+    `depths_by_name` maps the same key to one `release_depth` per shared title
+    whose tracklists actually agree — the evidence classify() reads. A title
+    collision alone says nothing; two artists share a name *and* a record title
+    often enough that the shipped rule mistook it for a duplicate 60 times.
     """
     groups: dict[str, list[Mapping]] = {}
     for row in rows:
@@ -101,12 +153,14 @@ def build_candidates(
             continue
         members = sorted(members, key=lambda r: r["id"])
         shared = list(shared_by_name.get(key) or ())
+        depths = list(depths_by_name.get(key) or ())
         out.append({
             "normalized_name": key,
             "name": members[0]["name"],
             "rows": members,
             "shared_titles": shared,
-            "bucket": classify(members, shared),
+            "confirmed_releases": len(depths),
+            "bucket": classify(shared, depths),
             "default_survivor": default_survivor(members),
         })
     out.sort(key=lambda c: (

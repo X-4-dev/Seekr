@@ -64,20 +64,75 @@ class _MergeFixture(unittest.TestCase):
 
 
 class DuplicateCandidatesTest(_MergeFixture):
-    def test_overlapping_catalogues_are_likely(self):
+    def _tracks(self, artist_id, title, names):
+        album_id = self._album_id(artist_id, title)
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": i + 1, "title": t}
+            for i, t in enumerate(names)
+        ])
+
+    def test_agreeing_tracklists_are_contamination(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        for aid in (self.survivor, self.victim):
+            self._tracks(aid, "Sequence", ["One", "Two", "Three", "Four"])
+        cands = self.db.duplicate_artist_candidates()
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["bucket"], "contaminated")
+        self.assertEqual(cands[0]["shared_titles"], ["sequence"])
+        self.assertEqual(cands[0]["confirmed_releases"], 1)
+        self.assertEqual(cands[0]["default_survivor"], self.survivor)
+
+    def test_a_colliding_title_with_different_tracks_is_distinct(self):
+        # The case the shipped rule could not see: two artists share a name AND
+        # a record title. Reading the collision alone made this "likely one
+        # artist" and put a pre-ticked merge two clicks away.
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        self._tracks(self.survivor, "Sequence", ["One", "Two", "Three"])
+        self._tracks(self.victim, "Sequence", ["Alpha", "Beta", "Gamma"])
+        cands = self.db.duplicate_artist_candidates()
+        self.assertEqual(cands[0]["bucket"], "distinct")
+        self.assertEqual(cands[0]["shared_titles"], ["sequence"])
+        self.assertEqual(cands[0]["confirmed_releases"], 0)
+
+    def test_many_one_track_singles_agreeing_is_contamination(self):
+        # Videoclub. Nine one-track singles matching track for track; the
+        # per-pair MIN_TRACKS rule discarded every one and the group read as
+        # "no overlap at all".
+        for i in range(3):
+            self.db.upsert_albums(self.survivor, [_album(f"Single {i}")])
+            self.db.upsert_albums(self.victim, [_album(f"Single {i}")])
+            for aid in (self.survivor, self.victim):
+                self._tracks(aid, f"Single {i}", [f"Single {i}"])
+        cands = self.db.duplicate_artist_candidates()
+        self.assertEqual(cands[0]["bucket"], "contaminated")
+        self.assertEqual(cands[0]["confirmed_releases"], 3)
+
+    def test_one_agreeing_single_is_not_enough(self):
+        self.db.upsert_albums(self.survivor, [_album("Sequence")])
+        self.db.upsert_albums(self.victim, [_album("Sequence")])
+        for aid in (self.survivor, self.victim):
+            self._tracks(aid, "Sequence", ["Sequence"])
+        cands = self.db.duplicate_artist_candidates()
+        self.assertEqual(cands[0]["bucket"], "distinct")
+
+    def test_a_collision_with_no_tracklists_is_not_confirmed(self):
+        # Nothing was fetched, so nothing is known. Absence of evidence must
+        # not read as agreement.
         self.db.upsert_albums(self.survivor, [_album("Sequence")])
         self.db.upsert_albums(self.victim, [_album("Sequence")])
         cands = self.db.duplicate_artist_candidates()
-        self.assertEqual(len(cands), 1)
-        self.assertEqual(cands[0]["bucket"], "likely")
-        self.assertEqual(cands[0]["shared_titles"], ["sequence"])
-        self.assertEqual(cands[0]["default_survivor"], self.survivor)
+        self.assertEqual(cands[0]["bucket"], "distinct")
+        self.assertEqual(cands[0]["confirmed_releases"], 0)
 
-    def test_no_overlap_is_unlikely(self):
+    def test_no_overlap_is_undetermined(self):
+        # Where a genuine duplicate lives: two rows for one artist divide a
+        # catalogue rather than duplicate it.
         self.db.upsert_albums(self.survivor, [_album("Sequence")])
         self.db.upsert_albums(self.victim, [_album("Something Else")])
         cands = self.db.duplicate_artist_candidates()
-        self.assertEqual(cands[0]["bucket"], "unlikely")
+        self.assertEqual(cands[0]["bucket"], "undetermined")
         self.assertEqual(cands[0]["shared_titles"], [])
 
     def test_unique_names_are_not_offered(self):
@@ -112,7 +167,7 @@ class DuplicateCandidatesTest(_MergeFixture):
         by_name = {c["name"]: c for c in self.db.duplicate_artist_candidates()}
         self.assertEqual(by_name["Culture Shock"]["shared_titles"], ["sequence"])
         self.assertEqual(by_name["Foo Bar"]["shared_titles"], [])
-        self.assertEqual(by_name["Foo Bar"]["bucket"], "unlikely")
+        self.assertEqual(by_name["Foo Bar"]["bucket"], "undetermined")
 
 
 class MergeArtistsAlbumsTest(_MergeFixture):

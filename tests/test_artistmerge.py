@@ -31,29 +31,79 @@ def _row(rid, **kw):
     return row
 
 
+class ReleaseDepthTest(unittest.TestCase):
+    def test_identical_tracklists_agree_at_their_size(self):
+        t = {"one", "two", "three", "four"}
+        self.assertEqual(artistmerge.release_depth(t, set(t)), 4)
+
+    def test_depth_is_the_smaller_tracklist(self):
+        # A deluxe edition of the same record is still the same record, so the
+        # containment is measured against the shorter side.
+        deluxe = {"one", "two", "three", "bonus"}
+        plain = {"one", "two", "three"}
+        self.assertEqual(artistmerge.release_depth(deluxe, plain), 3)
+
+    def test_different_records_sharing_a_title_do_not_agree(self):
+        self.assertIsNone(
+            artistmerge.release_depth({"a", "b", "c"}, {"x", "y", "z"}))
+
+    def test_a_missing_tracklist_is_not_agreement(self):
+        # Absence of evidence: 1.4% of albums in these groups have no tracks,
+        # and treating that as a match would confirm every title collision.
+        self.assertIsNone(artistmerge.release_depth(set(), {"a"}))
+
+
+class OverlapConfirmedTest(unittest.TestCase):
+    def test_one_deep_agreement_is_proof(self):
+        self.assertTrue(artistmerge.overlap_confirmed([5]))
+
+    def test_one_shallow_agreement_is_not(self):
+        # Two different artists can each have a single whose only track shares
+        # the release title. One such match proves nothing.
+        self.assertFalse(artistmerge.overlap_confirmed([1]))
+
+    def test_enough_shallow_agreements_are_proof(self):
+        # Videoclub: nine one-track singles matching track-for-track, same
+        # years. The per-pair MIN_TRACKS rule discarded every one of them and
+        # the group fell through as "no overlap" — which is how the library's
+        # clearest duplicate stayed invisible. The reasoning behind the rule is
+        # about ONE match; it does not survive being applied nine times.
+        self.assertTrue(artistmerge.overlap_confirmed([1] * 9))
+
+    def test_the_shallow_threshold_is_three(self):
+        self.assertFalse(artistmerge.overlap_confirmed([1, 1]))
+        self.assertTrue(artistmerge.overlap_confirmed([1, 1, 1]))
+
+    def test_no_agreements_is_not_proof(self):
+        self.assertFalse(artistmerge.overlap_confirmed([]))
+
+
 class ClassifyTest(unittest.TestCase):
-    def test_no_shared_titles_is_unlikely(self):
-        rows = [_row(1, deezer_id=5), _row(2)]
-        self.assertEqual(artistmerge.classify(rows, []), "unlikely")
+    """The rule is INVERTED from what shipped.
 
-    def test_one_row_with_side_xrefs_is_likely(self):
-        # The 61-of-73 signature: exactly one row carries Deezer/Discogs ids.
-        rows = [_row(1, deezer_id=410770, discogs_id=57105), _row(2)]
-        self.assertEqual(artistmerge.classify(rows, ["sequence"]), "likely")
+    Overlap between two same-named rows is the signature of contamination —
+    one row absorbed part of the other's catalogue through a cross-reference
+    id resolved by name — so it is evidence AGAINST merging. The shipped rule
+    read it as evidence for, and promoted 60 groups to a pre-ticked two-click
+    merge. A genuine duplicate has NO overlap, because two rows for one artist
+    divide a catalogue rather than duplicate it.
+    """
 
-    def test_several_rows_with_side_xrefs_is_possible(self):
-        rows = [_row(1, deezer_id=1), _row(2, discogs_id=2)]
-        self.assertEqual(artistmerge.classify(rows, ["sequence"]), "possible")
+    def test_confirmed_overlap_is_contamination(self):
+        self.assertEqual(
+            artistmerge.classify(["sequence"], [5]), "contaminated")
 
-    def test_no_row_with_side_xrefs_is_possible(self):
-        rows = [_row(1), _row(2)]
-        self.assertEqual(artistmerge.classify(rows, ["sequence"]), "possible")
+    def test_colliding_titles_that_are_different_records_are_distinct(self):
+        self.assertEqual(artistmerge.classify(["sequence"], []), "distinct")
 
-    def test_mb_id_alone_does_not_count_as_a_side_xref(self):
-        # Nearly every row carries an mb_id, so it cannot discriminate.
-        self.assertFalse(artistmerge.has_side_xrefs(_row(1, mb_id="uuid-x")))
-        self.assertTrue(artistmerge.has_side_xrefs(_row(1, deezer_id=1)))
-        self.assertTrue(artistmerge.has_side_xrefs(_row(1, discogs_id=1)))
+    def test_disjoint_catalogues_are_undetermined(self):
+        # Where the genuine duplicates live (OGUZ), alongside the namesakes.
+        # Only the MusicBrainz identity check in the preview can tell them
+        # apart, so the page must not claim to know.
+        self.assertEqual(artistmerge.classify([], []), "undetermined")
+
+    def test_a_lone_shallow_agreement_does_not_reach_contamination(self):
+        self.assertEqual(artistmerge.classify(["sequence"], [1]), "distinct")
 
 
 class DefaultSurvivorTest(unittest.TestCase):
@@ -77,7 +127,7 @@ class DefaultSurvivorTest(unittest.TestCase):
 
 
 class BuildCandidatesTest(unittest.TestCase):
-    def test_groups_by_normalized_name_and_sorts_likely_first(self):
+    def test_groups_by_normalized_name_and_sorts_contamination_first(self):
         rows = [
             _row(1, normalized_name="aaa", name="Aaa"),
             _row(2, normalized_name="aaa", name="Aaa", album_count=30, deezer_id=7),
@@ -85,14 +135,15 @@ class BuildCandidatesTest(unittest.TestCase):
             _row(4, normalized_name="zzz", name="Zzz"),
         ]
         shared = {"aaa": ["one"], "zzz": ["two", "three"]}
-        out = artistmerge.build_candidates(rows, shared)
-        self.assertEqual([c["bucket"] for c in out], ["likely", "possible"])
+        depths = {"aaa": [7], "zzz": []}
+        out = artistmerge.build_candidates(rows, shared, depths)
+        self.assertEqual([c["bucket"] for c in out], ["contaminated", "distinct"])
         self.assertEqual(out[0]["normalized_name"], "aaa")
         self.assertEqual(out[0]["default_survivor"], 2)
 
     def test_singleton_names_are_not_candidates(self):
         rows = [_row(1, normalized_name="solo")]
-        self.assertEqual(artistmerge.build_candidates(rows, {}), [])
+        self.assertEqual(artistmerge.build_candidates(rows, {}, {}), [])
 
     def test_more_shared_titles_sorts_first_within_a_bucket(self):
         rows = [
@@ -102,8 +153,24 @@ class BuildCandidatesTest(unittest.TestCase):
             _row(4, normalized_name="bbb", name="Bbb"),
         ]
         shared = {"aaa": ["x"], "bbb": ["x", "y", "z"]}
-        out = artistmerge.build_candidates(rows, shared)
+        depths = {"aaa": [4], "bbb": [4, 4, 4]}
+        out = artistmerge.build_candidates(rows, shared, depths)
         self.assertEqual([c["normalized_name"] for c in out], ["bbb", "aaa"])
+
+    def test_undetermined_outranks_distinct(self):
+        # A merge, if there is one, lives in `undetermined` — disjoint
+        # catalogues. `distinct` is the bucket that says "leave these alone",
+        # so it must not sit above the one the operator has work in.
+        rows = [
+            _row(1, normalized_name="aaa", name="Aaa"),
+            _row(2, normalized_name="aaa", name="Aaa"),
+            _row(3, normalized_name="zzz", name="Zzz"),
+            _row(4, normalized_name="zzz", name="Zzz"),
+        ]
+        out = artistmerge.build_candidates(
+            rows, {"aaa": ["x"], "zzz": []}, {"aaa": [], "zzz": []})
+        self.assertEqual([c["bucket"] for c in out],
+                         ["undetermined", "distinct"])
 
 
 def _album(aid, artist_id, title, normalized_title, owned=0, path=None):

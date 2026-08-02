@@ -4,13 +4,21 @@
 <h1>Duplicate artists</h1>
 <p class="lead">
   Artist names held by more than one row. MusicBrainz genuinely holds distinct
-  artists of the same name, so most of these are not duplicates — but when the
-  two rows share releases, they are usually one artist split in two by a
-  cross-reference id that was resolved by name onto a namesake. Merging
-  consolidates the catalogue and lets you keep the correct ids. An id marked
+  artists of the same name, so most of these are two different acts. When two
+  rows hold the <em>same release</em>, that is not a sign they are one artist —
+  it is the opposite: one row has absorbed part of the other's catalogue
+  through a cross-reference id resolved by name onto a namesake, and what it
+  needs is stripping, not merging. A real duplicate looks the other way round —
+  two rows dividing one catalogue, with nothing in common. An id marked
   <abbr class="badge guess" title="Resolved from a name search and never confirmed.">guessed</abbr>
   was picked by a name search and never confirmed — it is the likeliest one to
   be wrong. Rows added before this was recorded show nothing either way.
+</p>
+<p class="lead muted">
+  Nothing here is pre-selected. No evidence available on this page amounts to
+  “these are one artist”, so choosing the row to keep and the rows to fold into
+  it is yours — “Review merge” then fetches each row's MusicBrainz
+  disambiguation, which is the check that can actually tell them apart.
 </p>
 
 {% if notice %}
@@ -45,9 +53,17 @@
 <section class="env-section bucket">
   {# h3, not h2: the bucket headings below are the h2s, so a group card is a
      child of its bucket in the screen-reader outline, not a sibling. #}
+  {# The count that matters is how many collisions the TRACKLISTS confirm, not
+     how many titles collide: two artists sharing a name and a record title is
+     common, and reading the raw collision as a shared release is what made
+     this page recommend merging different artists. Both are shown, because
+     "5 titles collide, 0 are the same release" is itself the finding. #}
   <header class="env-section__head">
     <h3>{{ c.name }}</h3>
-    <span class="env-count">{{ c.shared_titles|length }} shared release(s)</span>
+    <span class="env-count">
+      {{ c.confirmed_releases }} of {{ c.shared_titles|length }} colliding
+      title(s) are the same release
+    </span>
   </header>
   {# The two choices that decide what a merge does are made HERE, on the
      evidence table, not in the preview: the plan depends on both, so it can
@@ -61,6 +77,17 @@
      included; the route subtracts the survivor to get the victims. A
      checkbox named victim_ids would go wrong the moment the survivor radio
      moved, because without JS the boxes cannot follow it.
+
+     NOTHING is pre-selected, and that is deliberate. The defaults used to
+     reproduce one-click behaviour — survivor radio on default_survivor, every
+     row ticked — which made a merge two clicks away from a bucket headed
+     "Likely one artist". That bucket was wrong 60 times out of 60: overlap is
+     the signature of contamination, not of a duplicate. Since no verdict this
+     page can compute is a confident merge, none of them earns a pre-tick.
+     `required` on the radio is what makes that safe: the browser refuses the
+     submit until a row is picked, instead of FastAPI 422-ing on the missing
+     survivor_id. default_survivor is still computed and still used — by the
+     preview, and by anything that wants a suggestion — just not pre-applied.
 
      hx-indicator because the preview fetches a MusicBrainz disambiguation
      per row that has an mb_id, through the rate-limited proxy — the same
@@ -80,11 +107,9 @@
       {% for r in c.rows %}
         <tr>
           <td><input type="radio" name="survivor_id" value="{{ r.id }}"
-                     aria-label="Keep artist {{ r.id }}"
-                     {% if r.id == c.default_survivor %}checked{% endif %}></td>
+                     aria-label="Keep artist {{ r.id }}" required></td>
           <td><input type="checkbox" name="row_ids" value="{{ r.id }}"
-                     aria-label="Include artist {{ r.id }} in the merge"
-                     checked></td>
+                     aria-label="Include artist {{ r.id }} in the merge"></td>
           <td><a href="/ui/artists/{{ r.id }}">{{ r.id }}</a></td>
           <td class="muted">{{ r.source }}</td>
           <td class="num">{{ r.album_count }}</td>
@@ -98,8 +123,8 @@
       </tbody>
     </table>
     </div>
-    <p class="muted">Keep the row you want to survive; untick any row that is
-      a genuinely different artist. Only ticked rows are merged.</p>
+    <p class="muted">Pick the row you want to survive, then tick every row that
+      is the same artist. Only ticked rows are merged.</p>
     <button type="submit">Review merge</button>
   </form>
   <p id="busy-{{ slug }}" class="htmx-indicator muted">Checking MusicBrainz…</p>
@@ -107,21 +132,28 @@
 </section>
 {% endmacro %}
 
-<h2>Likely one artist ({{ counts.likely }})</h2>
-<p class="muted">Catalogues overlap and exactly one row carries the
-  Deezer/Discogs ids — the fingerprint of a cross-reference resolved onto a
-  namesake.</p>
-{% for c in candidates if c.bucket == "likely" %}{{ group_card(c) }}{% endfor %}
+<h2>One row is holding the other's releases ({{ counts.contaminated }})</h2>
+<p class="muted">Releases on both rows match track for track. That means a
+  cross-reference id resolved onto a namesake dragged one row's catalogue onto
+  the other — these are two artists, and merging them fuses two discographies
+  that then cannot be told apart. What this needs is the wrong id stripped and
+  those releases dropped, on the
+  <a href="/ui/mixed-discography">Mixed discography</a> page.</p>
+{% for c in candidates if c.bucket == "contaminated" %}{{ group_card(c) }}{% endfor %}
 
-<h2>Possibly one artist ({{ counts.possible }})</h2>
-<p class="muted">Catalogues overlap in some other shape. Check the shared
-  releases and the MusicBrainz disambiguation before merging.</p>
-{% for c in candidates if c.bucket == "possible" %}{{ group_card(c) }}{% endfor %}
+<h2>Catalogues do not overlap ({{ counts.undetermined }})</h2>
+<p class="muted">These rows have no release in common. Usually two different
+  artists who share a name — but this is also the only shape a genuine
+  duplicate can have, because two rows for one artist divide a catalogue
+  instead of duplicating it. Use “Review merge” to see what MusicBrainz says
+  each row is before deciding.</p>
+{% for c in candidates if c.bucket == "undetermined" %}{{ group_card(c) }}{% endfor %}
 
 <details>
-  <summary>Probably different artists ({{ counts.unlikely }})</summary>
-  <p class="muted">These rows share no releases at all. Usually genuinely
-    distinct artists that happen to share a name — leave them alone.</p>
-  {% for c in candidates if c.bucket == "unlikely" %}{{ group_card(c) }}{% endfor %}
+  <summary>Different releases, same title ({{ counts.distinct }})</summary>
+  <p class="muted">Titles collide but the tracklists behind them disagree —
+    two artists who share a name and happen to share a record title. Leave
+    them alone.</p>
+  {% for c in candidates if c.bucket == "distinct" %}{{ group_card(c) }}{% endfor %}
 </details>
 {% endblock %}

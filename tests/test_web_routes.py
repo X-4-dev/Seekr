@@ -4952,12 +4952,38 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                     r.text,
                     rf'<input type="checkbox" name="row_ids"'
                     rf' value="{artist_id}"')
-        # default_survivor (the catalogue holder) is the pre-selected one, so
-        # the common two-row case stays a single click.
-        self.assertIn(
-            "checked", self._radio_tag(r.text, "survivor_id", big))
-        self.assertNotIn(
-            "checked", self._radio_tag(r.text, "survivor_id", small))
+
+    def test_nothing_is_pre_ticked_for_a_merge(self):
+        # The other half of D3. No verdict this page can compute is a
+        # confident "one artist": overlap means contamination, and the shape a
+        # real duplicate has — disjoint catalogues — is indistinguishable from
+        # two namesakes without the MusicBrainz identity check the preview
+        # performs. Pre-selecting a survivor and pre-ticking every row put a
+        # two-click merge under 60 groups that needed splitting instead.
+        big = self._artist("Culture Shock", sid="cs-big")
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(big, [_route_album("One")])
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        for artist_id in (big, small):
+            with self.subTest(artist_id=artist_id):
+                self.assertNotIn(
+                    "checked", self._radio_tag(r.text, "survivor_id", artist_id))
+                box = re.search(
+                    rf'<input type="checkbox" name="row_ids"'
+                    rf' value="{artist_id}"[\s\S]*?>', r.text).group(0)
+                self.assertNotIn("checked", box)
+
+    def test_the_survivor_radio_is_required(self):
+        # Nothing is pre-selected, and survivor_id is a required form field, so
+        # without this the operator's first submit is a 422 from FastAPI rather
+        # than a browser telling them to pick a row.
+        self._artist("Culture Shock", sid="cs-big")
+        self._artist("Culture Shock", sid="cs-small")
+        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.assertIn("required", r.text)
+        self.assertRegex(
+            r.text, r'<input type="radio" name="survivor_id"[^>]*required')
 
     def test_operator_can_keep_a_row_other_than_the_default_survivor(self):
         # default_survivor picks the row holding the catalogue, but the row

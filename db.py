@@ -20,7 +20,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Optional
+from typing import Iterator, Optional, Sequence
 
 import artistmerge
 import artistresolve
@@ -1002,32 +1002,90 @@ class Database:
             }
             by_id = {r["id"]: r for r in rows}
             title_rows = conn.execute(
-                f"SELECT artist_id, normalized_title FROM albums"
+                f"SELECT id, artist_id, normalized_title FROM albums"
                 f" WHERE artist_id IN ({iph})",
                 ids,
             ).fetchall()
 
-        # Grouped per NAME GROUP, not across the whole collided set. Two
-        # unrelated same-name groups can each hold a generic title ("Greatest
-        # Hits", a self-titled record); counting them together reports a shared
-        # release for a group whose rows share nothing, and classify() turns
-        # that straight into a false "likely" — on the page that exists to keep
-        # genuinely different artists apart.
-        per_group: dict[str, dict[str, set[int]]] = {}
-        for r in title_rows:
-            key = by_id[r["artist_id"]]["normalized_name"]
-            per_group.setdefault(key, {}).setdefault(
-                r["normalized_title"], set()).add(r["artist_id"])
-        shared = {
-            name: sorted(t for t, owners in titles.items() if len(owners) > 1)
-            for name, titles in per_group.items()
-        }
+            # Grouped per NAME GROUP, not across the whole collided set. Two
+            # unrelated same-name groups can each hold a generic title
+            # ("Greatest Hits", a self-titled record); counting them together
+            # reports a shared release for a group whose rows share nothing,
+            # and classify() turns that straight into a verdict — on the page
+            # that exists to keep genuinely different artists apart.
+            per_group: dict[str, dict[str, dict[int, list[int]]]] = {}
+            for r in title_rows:
+                key = by_id[r["artist_id"]]["normalized_name"]
+                per_group.setdefault(key, {}).setdefault(
+                    r["normalized_title"], {}).setdefault(
+                        r["artist_id"], []).append(r["id"])
+            shared = {
+                name: sorted(t for t, owners in titles.items()
+                             if len(owners) > 1)
+                for name, titles in per_group.items()
+            }
+
+            # A colliding TITLE is not a shared release — two artists share a
+            # name and a record title often enough that reading the collision
+            # alone mis-called 60 of the operator's 115 groups. So the
+            # tracklists decide, and they are fetched ONLY for the albums
+            # behind a collision: a few hundred albums, not the ~18k the
+            # collided rows hold between them.
+            contested: list[int] = []
+            for name, titles in per_group.items():
+                for t in shared.get(name) or ():
+                    for album_ids in titles[t].values():
+                        contested.extend(album_ids)
+            tracks = self._tracks_for_albums(conn, contested)
+
+        depths: dict[str, list[int]] = {}
+        for name, titles in per_group.items():
+            found: list[int] = []
+            for t in shared.get(name) or ():
+                sides = [
+                    set().union(*(tracks.get(a) or set() for a in album_ids))
+                    for album_ids in titles[t].values()
+                ]
+                # Three-row groups exist, so take the best agreeing pair
+                # rather than assuming there are only two sides.
+                best = None
+                for i in range(len(sides)):
+                    for j in range(i + 1, len(sides)):
+                        d = artistmerge.release_depth(sides[i], sides[j])
+                        if d is not None and (best is None or d > best):
+                            best = d
+                if best is not None:
+                    found.append(best)
+            depths[name] = found
 
         for r in rows:
             stat = stats.get(r["id"])
             r["album_count"] = stat["album_count"] if stat else 0
             r["owned_count"] = stat["owned_count"] if stat else 0
-        return artistmerge.build_candidates(rows, shared)
+        return artistmerge.build_candidates(rows, shared, depths)
+
+    @staticmethod
+    def _tracks_for_albums(
+        conn: sqlite3.Connection, album_ids: Sequence[int],
+    ) -> dict[int, set[str]]:
+        """album_id -> its normalized track titles, for a bounded id list.
+
+        Chunked because the caller's list is however many albums sit behind a
+        title collision, which is unbounded in principle and would otherwise
+        run into SQLITE_MAX_VARIABLE_NUMBER on a library with many namesakes.
+        """
+        out: dict[int, set[str]] = {}
+        for i in range(0, len(album_ids), 400):
+            chunk = album_ids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT album_id, title FROM tracks WHERE album_id IN ({ph})",
+                list(chunk),
+            ):
+                t = normalize_title(r["title"] or "")
+                if t:
+                    out.setdefault(r["album_id"], set()).add(t)
+        return out
 
     # ------------------------------------------------------------------
     # Split findings — rows sync observed holding two artists
