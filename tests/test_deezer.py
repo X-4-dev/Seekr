@@ -23,6 +23,7 @@ import unittest
 from unittest.mock import patch
 
 from sources import SourceUnavailable
+from sources.lookupcache import clear_all_caches
 from sources.deezer import DeezerClient, DeezerError
 from tests.test_base_client import _FakeResp, _FakeSession
 
@@ -479,7 +480,20 @@ _QUOTA_BODY = {
 }
 
 
-class TrackByIsrcTest(unittest.TestCase):
+class _CacheIsolated(unittest.TestCase):
+    """Base for tests of the cached identifier lookups.
+
+    Lookup results are cached process-wide (sources/lookupcache.py), so a
+    value cached by one test would be served to the next and the fake `get`
+    would never run -- making a test pass while asserting nothing. Clearing
+    per test keeps each one honest about the requests it actually makes.
+    """
+
+    def setUp(self):
+        clear_all_caches()
+
+
+class TrackByIsrcTest(_CacheIsolated):
     """Deezer's only Stage 1 key -- /album/upc: was dropped at 46.7%.
     Measured 100% answered at n=30."""
 
@@ -541,7 +555,7 @@ class TrackByIsrcTest(unittest.TestCase):
             self.assertIsNone(client.track_by_isrc("GBDUW0000059"))
 
 
-class GetTrackTest(unittest.TestCase):
+class GetTrackTest(_CacheIsolated):
     def test_returns_normalized_track(self):
         client = _make_client()
         with patch.object(client, "get", return_value=_TRACK_BODY):
@@ -560,7 +574,7 @@ class GetTrackTest(unittest.TestCase):
                 client.get_track(1)
 
 
-class SearchTrackTest(unittest.TestCase):
+class SearchTrackTest(_CacheIsolated):
     """The first half of the section 5.10 bridge. Returns CANDIDATES: the
     caller accepts one only if its duration is within tolerance, which is
     what keeps the decision a countable threshold rather than a name

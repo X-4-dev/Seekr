@@ -13,6 +13,8 @@ from typing import Iterator, Optional
 
 from matching import normalize_title
 
+from .lookupcache import cached_lookup
+
 from . import (
     BaseClient,
     RateLimiter,
@@ -492,6 +494,7 @@ class DeezerClient(BaseClient):
             )
         return data
 
+    @cached_lookup()
     def track_by_isrc(self, isrc: str) -> Optional[dict]:
         """The Deezer track carrying this ISRC, or None if it holds none.
 
@@ -505,6 +508,7 @@ class DeezerClient(BaseClient):
             self.get(f"/track/isrc:{key}"), f"ISRC lookup {key}")
         return _normalize_track(body)
 
+    @cached_lookup()
     def get_track(self, track_id: int) -> Optional[dict]:
         """One track by id — the second half of the bridge, which searches by
         title and duration and then reads the ISRC off the matched track."""
@@ -512,6 +516,7 @@ class DeezerClient(BaseClient):
             self.get(f"/track/{int(track_id)}"), f"track {track_id}")
         return _normalize_track(body)
 
+    @cached_lookup()
     def search_track(
         self, title: str, artist: str, limit: int = 10,
     ) -> list[dict]:

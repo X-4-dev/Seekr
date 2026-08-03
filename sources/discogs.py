@@ -17,6 +17,8 @@ from typing import Iterator, Mapping, Optional
 
 from matching import normalize_title
 
+from .lookupcache import cached_lookup
+
 from . import (
     BaseClient,
     RateLimiter,
@@ -438,6 +440,7 @@ class DiscogsClient(BaseClient):
     # (not names)".
     # ------------------------------------------------------------------
 
+    @cached_lookup()
     def get_release(self, release_id: int) -> Optional[dict]:
         """One release, flattened to its ids and global identifiers.
 
@@ -498,6 +501,7 @@ class DiscogsClient(BaseClient):
                 return int(result["id"])
         return None
 
+    @cached_lookup()
     def search_by_barcode(self, barcode: str) -> Optional[dict]:
         """The release carrying this barcode, trying each padding variant.
 
@@ -510,6 +514,7 @@ class DiscogsClient(BaseClient):
                 return self.get_release(release_id)
         return None
 
+    @cached_lookup()
     def search_by_catno_label(
         self, catno: str, label: str,
     ) -> Optional[dict]:

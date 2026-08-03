@@ -26,6 +26,7 @@ from unittest.mock import patch
 
 from matching import normalize_title
 from sources import SourceUnavailable
+from sources.lookupcache import clear_all_caches
 from sources.discogs import (
     DiscogsClient,
     DiscogsError,
@@ -748,7 +749,20 @@ _RELEASE_BODY = {
 }
 
 
-class GetReleaseTest(unittest.TestCase):
+class _CacheIsolated(unittest.TestCase):
+    """Base for tests of the cached identifier lookups.
+
+    Lookup results are cached process-wide (sources/lookupcache.py), so a
+    value cached by one test would be served to the next and the fake `get`
+    would never run -- making a test pass while asserting nothing. Clearing
+    per test keeps each one honest about the requests it actually makes.
+    """
+
+    def setUp(self):
+        clear_all_caches()
+
+
+class GetReleaseTest(_CacheIsolated):
     """Discogs search results name an artist only as text inside
     "Artist - Title". Stage 1's entire output is an artist ID, so the release
     itself has to be fetched -- which is exactly what the probe did to score
@@ -796,7 +810,7 @@ class GetReleaseTest(unittest.TestCase):
                 client.get_release(1)
 
 
-class SearchByBarcodeTest(unittest.TestCase):
+class SearchByBarcodeTest(_CacheIsolated):
     """Measured 63.3% answered at n=30 -- the weakest route kept, and kept
     because Discogs has only two."""
 
@@ -863,7 +877,7 @@ class SearchByBarcodeTest(unittest.TestCase):
                 client.search_by_barcode("724384960614")
 
 
-class SearchByCatnoLabelTest(unittest.TestCase):
+class SearchByCatnoLabelTest(_CacheIsolated):
     """Measured 90.0% answered at n=30 -- Discogs' strongest Stage 1 route."""
 
     def test_sends_both_as_real_fields(self):

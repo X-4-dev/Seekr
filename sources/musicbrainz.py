@@ -13,6 +13,8 @@ from typing import Iterator, Optional
 
 from matching import normalize_title
 
+from .lookupcache import cached_lookup
+
 from . import (
     BaseClient,
     RateLimiter,
@@ -370,6 +372,7 @@ class MusicBrainzClient(BaseClient):
     # Every answer is a hypothesis until Stage 2 corroborates it.
     # ------------------------------------------------------------------
 
+    @cached_lookup()
     def release_by_isrc(self, isrc: str) -> Optional[dict]:
         """The artist credited with the recording carrying this ISRC.
 
@@ -426,6 +429,7 @@ class MusicBrainzClient(BaseClient):
                 return normalized
         return None
 
+    @cached_lookup()
     def release_by_barcode(self, barcode: str) -> Optional[dict]:
         """The release carrying this barcode, trying each padding variant.
 
@@ -437,6 +441,7 @@ class MusicBrainzClient(BaseClient):
                 return found
         return None
 
+    @cached_lookup()
     def release_by_catno_label(
         self, catno: str, label: str,
     ) -> Optional[dict]:
@@ -463,6 +468,7 @@ class MusicBrainzClient(BaseClient):
     # Stage 1b — follow a proved id to an editor-curated link
     # ------------------------------------------------------------------
 
+    @cached_lookup()
     def artist_url_rels(self, mb_artist_id: str) -> dict:
         """Sibling Deezer / Discogs / Spotify ids MB links to this artist.
 
@@ -508,6 +514,7 @@ class MusicBrainzClient(BaseClient):
                     found["spotify_id"] = match.group(1)
         return found
 
+    @cached_lookup()
     def artist_by_url(self, url: str) -> Optional[dict]:
         """The MB artist an external URL is linked to, or None if unlinked.
 

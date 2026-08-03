@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from sources import SourceUnavailable, musicbrainz
+from sources.lookupcache import clear_all_caches
 from sources.musicbrainz import (
     MusicBrainzClient,
     MusicBrainzError,
@@ -638,7 +639,20 @@ _ISRC_BODY = {
 }
 
 
-class ReleaseByIsrcTest(unittest.TestCase):
+class _CacheIsolated(unittest.TestCase):
+    """Base for tests of the cached identifier lookups.
+
+    Lookup results are cached process-wide (sources/lookupcache.py), so a
+    value cached by one test would be served to the next and the fake `get`
+    would never run -- making a test pass while asserting nothing. Clearing
+    per test keeps each one honest about the requests it actually makes.
+    """
+
+    def setUp(self):
+        clear_all_caches()
+
+
+class ReleaseByIsrcTest(_CacheIsolated):
     """Patches get_json_strict, not get: this route must tell MB's 404 for an
     ISRC it does not hold from an outage."""
 
@@ -712,7 +726,7 @@ _SEARCH_BODY = {
 }
 
 
-class ReleaseByBarcodeTest(unittest.TestCase):
+class ReleaseByBarcodeTest(_CacheIsolated):
     def test_first_variant_that_answers_wins(self):
         client = _make_client()
         queries = []
@@ -762,7 +776,7 @@ class ReleaseByBarcodeTest(unittest.TestCase):
         get.assert_not_called()
 
 
-class ReleaseByCatnoLabelTest(unittest.TestCase):
+class ReleaseByCatnoLabelTest(_CacheIsolated):
     def test_quotes_both_terms(self):
         """A catalogue number like 'WAP 300' contains a space; unquoted it
         parses as two Lucene terms and matches the wrong release."""
@@ -830,7 +844,7 @@ _URL_RELS_BODY = {
 }
 
 
-class ArtistUrlRelsTest(unittest.TestCase):
+class ArtistUrlRelsTest(_CacheIsolated):
     """Stage 1b: follow a PROVED MB id to an editor-curated link. Name-free,
     and measured 82.5% Deezer / 90.0% Discogs at n=80."""
 
@@ -906,7 +920,7 @@ class ArtistUrlRelsTest(unittest.TestCase):
         get.assert_not_called()
 
 
-class ArtistByUrlTest(unittest.TestCase):
+class ArtistByUrlTest(_CacheIsolated):
     """The Spotify route: one request turns a Spotify artist id into an
     authoritative MBID with no name involved. Measured 85.7% (n=56) and
     75.3% (n=300) on two real playlists."""
