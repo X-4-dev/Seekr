@@ -1789,6 +1789,71 @@ class Database:
                 (album_id,),
             )]
 
+    def albums_under_provenance(
+        self, source: str, source_artist_id: str,
+    ) -> list[int]:
+        """Album ids that arrived under this (source, source_artist_id)."""
+        with self._ro() as conn:
+            return [r["album_id"] for r in conn.execute(
+                "SELECT album_id FROM album_provenance "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )]
+
+    def set_provenance_quarantined(
+        self, album_id: int, source: str, source_artist_id: str,
+        *, quarantined: bool,
+    ) -> None:
+        """Flag or clear one provenance row (R3)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE album_provenance SET quarantined = ? "
+                "WHERE album_id = ? AND source = ? AND source_artist_id = ?",
+                (1 if quarantined else 0, album_id, source,
+                 str(source_artist_id)),
+            )
+
+    def _rehome_provenance(
+        self,
+        conn: sqlite3.Connection,
+        survivor_id: int,
+        victim_ids: list[int],
+    ) -> None:
+        """Move the victims' provenance onto the survivor before they are
+        deleted, inside the caller's transaction.
+
+        m026 cascades on album delete and _merge_album_group has the survivor
+        absorb the victims' source ids just before deleting them — so without
+        this the survivor ends up holding an id whose provenance no longer
+        exists, and a later retraction of that id finds nothing. The id
+        outlives the evidence for it. Same failure the `quarantined` flag would
+        have had if it lived on `albums`; this is that argument applied to the
+        merge path.
+
+        DO NOTHING on conflict: when both rows arrived under the same id the
+        survivor's row already says so, and it holds the older first_seen.
+        `quarantined` is carried across per row rather than promoted — a
+        quarantined provenance landing on a proved album is the coexistence
+        the design defines, not evidence.
+        """
+        if not victim_ids:
+            return
+        placeholders = ",".join("?" * len(victim_ids))
+        conn.execute(
+            f"""
+            INSERT INTO album_provenance (
+                album_id, source, source_artist_id, origin, quarantined,
+                first_seen
+            )
+            SELECT ?, source, source_artist_id, origin, quarantined,
+                   first_seen
+            FROM album_provenance
+            WHERE album_id IN ({placeholders})
+            ON CONFLICT(album_id, source, source_artist_id) DO NOTHING
+            """,
+            [survivor_id, *victim_ids],
+        )
+
     # ------------------------------------------------------------------
     # Album reads
     # ------------------------------------------------------------------
@@ -3764,6 +3829,10 @@ class Database:
             f"WHERE album_id IN ({placeholders})",
             [survivor["id"], *victim_ids],
         )
+
+        # Provenance moves before the delete, or m026's cascade destroys it
+        # while the survivor keeps the source ids absorbed above.
+        self._rehome_provenance(conn, survivor["id"], victim_ids)
 
         conn.execute(
             f"DELETE FROM albums WHERE id IN ({placeholders})", victim_ids,
