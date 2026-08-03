@@ -132,6 +132,24 @@ def barcode_variants(barcode: Optional[str]) -> list[str]:
     return unique
 
 
+# Artist-level URL relationships. main.py carries the release-group-level
+# equivalents of these; the path segment differs and must not be loosened,
+# because Discogs' artist / master / release id spaces overlap and are
+# unrelated records (master 21070 and release 21070 have nothing to do with
+# each other), so a regex that matched "some discogs URL with a number"
+# would bind the wrong row. The optional locale segment is how MB stores
+# localised links (deezer.com/en/artist/123).
+#
+# Identical to the expressions probe_mb_url_rels.py used to measure Stage 1b
+# coverage at 82.5% Deezer / 90.0% Discogs.
+_DEEZER_ARTIST_URL_RE = re.compile(
+    r"deezer\.com/(?:[a-z]{2}/)?artist/(\d+)", re.IGNORECASE)
+_DISCOGS_ARTIST_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?artist/(\d+)", re.IGNORECASE)
+_SPOTIFY_ARTIST_URL_RE = re.compile(
+    r"open\.spotify\.com/(?:[a-z-]+/)?artist/([A-Za-z0-9]+)", re.IGNORECASE)
+
+
 def _credited_artist(entity: dict) -> dict:
     """The first artist credited on a recording or release, or {}."""
     credits = entity.get("artist-credit") or []
@@ -473,6 +491,85 @@ class MusicBrainzClient(BaseClient):
         safe_label = label.replace('"', '\\"')
         return self._search_release(
             f'catno:"{safe_catno}" AND label:"{safe_label}"')
+
+    # ------------------------------------------------------------------
+    # Stage 1b — follow a proved id to an editor-curated link
+    # ------------------------------------------------------------------
+
+    def artist_url_rels(self, mb_artist_id: str) -> dict:
+        """Sibling Deezer / Discogs / Spotify ids MB links to this artist.
+
+        Stage 1 reaches MusicBrainz for 97.8% of owned artists but Deezer for
+        only 67.6% and Discogs for 76%. Once an MB id is *proved*, MB's own
+        URL relationships close most of that gap without a name search —
+        measured 82.5% Deezer / 90.0% Discogs at n=80.
+
+        Name-free, and still a hypothesis: an editor's link is evidence, not
+        proof, so the result goes through Stage 2 like everything else.
+
+        Always returns all three keys. An artist with no links is a real
+        answer — collapsing that to None would invite a caller to retry an
+        artist that will never have one. A transport failure raises instead,
+        because "MB did not answer" and "MB says there is no link" send the
+        caller in opposite directions.
+        """
+        found: dict = {"deezer_id": None, "discogs_id": None,
+                       "spotify_id": None}
+        if not mb_artist_id:
+            return found
+
+        body = self.get(
+            f"/artist/{mb_artist_id}", params={"inc": "url-rels"})
+        if body is None:
+            raise SourceUnavailable(
+                f"musicbrainz: url-rels lookup for {mb_artist_id} "
+                f"did not answer")
+
+        for relation in body.get("relations") or []:
+            resource = ((relation.get("url") or {}).get("resource")) or ""
+            if found["deezer_id"] is None:
+                match = _DEEZER_ARTIST_URL_RE.search(resource)
+                if match:
+                    found["deezer_id"] = int(match.group(1))
+            if found["discogs_id"] is None:
+                match = _DISCOGS_ARTIST_URL_RE.search(resource)
+                if match:
+                    found["discogs_id"] = int(match.group(1))
+            if found["spotify_id"] is None:
+                match = _SPOTIFY_ARTIST_URL_RE.search(resource)
+                if match:
+                    found["spotify_id"] = match.group(1)
+        return found
+
+    def artist_by_url(self, url: str) -> Optional[dict]:
+        """The MB artist an external URL is linked to, or None if unlinked.
+
+        This is the Spotify route. Spotify carries no MusicBrainz ids, but MB
+        editors link streaming services on *artist* pages far more
+        consistently than on releases — measured 85.7% (n=56) and 75.3%
+        (n=300) on two real playlists, against 26.7% for the album-level
+        equivalent. One request turns a Spotify artist id into an
+        authoritative MBID with no name ever being used.
+
+        A 404 means no editor has linked that URL, which is an answer: those
+        artists fall to the track bridge, never to a bare name search.
+        """
+        if not url:
+            return None
+        body = self.get_json_strict(
+            f"{API_BASE}/url",
+            params={"fmt": "json", "resource": url, "inc": "artist-rels"},
+        )
+        if not body:
+            return None
+        for relation in body.get("relations") or []:
+            artist = relation.get("artist") or {}
+            if artist.get("id"):
+                return {
+                    "artist_id": artist["id"],
+                    "artist_name": artist.get("name"),
+                }
+        return None
 
     def search_artists(self, query: str, limit: int = 10) -> list[dict]:
         """Search for artists by name and return up to `limit` candidates.

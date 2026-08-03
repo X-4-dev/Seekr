@@ -813,5 +813,160 @@ class ReleaseByCatnoLabelTest(unittest.TestCase):
         self.assertIn('\\"', seen["query"])
 
 
+_URL_RELS_BODY = {
+    "id": "art-1",
+    "name": "Boards of Canada",
+    "relations": [
+        {"type": "free streaming",
+         "url": {"resource": "https://www.deezer.com/artist/1234"}},
+        {"type": "discogs",
+         "url": {"resource":
+                 "https://www.discogs.com/artist/5678-Boards-Of-Canada"}},
+        {"type": "streaming",
+         "url": {"resource": "https://open.spotify.com/artist/spot99"}},
+        {"type": "wikidata",
+         "url": {"resource": "https://www.wikidata.org/wiki/Q123"}},
+    ],
+}
+
+
+class ArtistUrlRelsTest(unittest.TestCase):
+    """Stage 1b: follow a PROVED MB id to an editor-curated link. Name-free,
+    and measured 82.5% Deezer / 90.0% Discogs at n=80."""
+
+    def test_extracts_siblings(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_URL_RELS_BODY):
+            self.assertEqual(client.artist_url_rels("art-1"), {
+                "deezer_id": 1234,
+                "discogs_id": 5678,
+                "spotify_id": "spot99",
+            })
+
+    def test_locale_segment_is_tolerated(self):
+        """MB stores localised links: deezer.com/en/artist/1234."""
+        client = _make_client()
+        body = {"relations": [
+            {"url": {"resource": "https://www.deezer.com/en/artist/1234"}}]}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(client.artist_url_rels("art-1")["deezer_id"], 1234)
+
+    def test_no_links_returns_all_none_not_none(self):
+        """An artist with no streaming links is a real answer. Returning None
+        would invite the caller to retry an artist that will never have one."""
+        client = _make_client()
+        with patch.object(client, "get", return_value={"relations": []}):
+            self.assertEqual(client.artist_url_rels("art-1"), {
+                "deezer_id": None, "discogs_id": None, "spotify_id": None,
+            })
+
+    def test_discogs_release_url_is_not_read_as_an_artist(self):
+        """discogs.com/release/5678 and discogs.com/artist/5678 are unrelated
+        records. Conflating those id spaces binds the wrong row -- the same
+        trap main.py's release-group regexes call out."""
+        client = _make_client()
+        body = {"relations": [
+            {"url": {"resource": "https://www.discogs.com/release/5678"}},
+            {"url": {"resource": "https://www.discogs.com/master/999"}},
+        ]}
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.artist_url_rels("art-1")["discogs_id"])
+
+    def test_deezer_album_url_is_not_read_as_an_artist(self):
+        client = _make_client()
+        body = {"relations": [
+            {"url": {"resource": "https://www.deezer.com/album/1234"}}]}
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.artist_url_rels("art-1")["deezer_id"])
+
+    def test_first_match_wins_per_source(self):
+        client = _make_client()
+        body = {"relations": [
+            {"url": {"resource": "https://www.deezer.com/artist/111"}},
+            {"url": {"resource": "https://www.deezer.com/artist/222"}},
+        ]}
+        with patch.object(client, "get", return_value=body):
+            self.assertEqual(client.artist_url_rels("art-1")["deezer_id"], 111)
+
+    def test_outage_raises_rather_than_reporting_no_links(self):
+        """get() returns None on transport failure. Reporting that as "this
+        artist has no Deezer link" would refuse a sibling id permanently --
+        and Stage 1b is what rescues 5,275 Deezer-less artists."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.artist_url_rels("art-1")
+
+    def test_blank_id_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertEqual(client.artist_url_rels(""), {
+                "deezer_id": None, "discogs_id": None, "spotify_id": None,
+            })
+        get.assert_not_called()
+
+
+class ArtistByUrlTest(unittest.TestCase):
+    """The Spotify route: one request turns a Spotify artist id into an
+    authoritative MBID with no name involved. Measured 85.7% (n=56) and
+    75.3% (n=300) on two real playlists."""
+
+    def test_resolves_a_spotify_artist_url(self):
+        client = _make_client()
+        body = {"relations": [{"artist": {"id": "art-7", "name": "Four Tet"}}]}
+        with patch.object(client, "get_json_strict", return_value=body):
+            self.assertEqual(
+                client.artist_by_url("https://open.spotify.com/artist/x"),
+                {"artist_id": "art-7", "artist_name": "Four Tet"},
+            )
+
+    def test_unlinked_url_returns_none(self):
+        """MB 404s a URL no editor has linked -- ~25% of a real playlist.
+        That is an answer; the track bridge picks those up."""
+        client = _make_client()
+        with patch.object(client, "get_json_strict", return_value=None):
+            self.assertIsNone(
+                client.artist_by_url("https://open.spotify.com/artist/x"))
+
+    def test_url_known_but_no_artist_relation_returns_none(self):
+        """The probe counts this separately from "no MB url": the resource
+        exists but relates to something that is not an artist."""
+        client = _make_client()
+        body = {"relations": [{"release": {"id": "rel-1"}}]}
+        with patch.object(client, "get_json_strict", return_value=body):
+            self.assertIsNone(
+                client.artist_by_url("https://open.spotify.com/artist/x"))
+
+    def test_sends_resource_and_artist_rels(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None, **kw):
+            seen.update({"url": url, "params": params})
+            return {"relations": []}
+
+        with patch.object(client, "get_json_strict", side_effect=fake):
+            client.artist_by_url("https://open.spotify.com/artist/abc")
+        self.assertTrue(seen["url"].endswith("/url"))
+        self.assertEqual(
+            seen["params"]["resource"], "https://open.spotify.com/artist/abc")
+        self.assertEqual(seen["params"]["inc"], "artist-rels")
+
+    def test_blank_url_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get_json_strict") as strict:
+            self.assertIsNone(client.artist_by_url(""))
+        strict.assert_not_called()
+
+    def test_outage_propagates(self):
+        client = _make_client()
+        with patch.object(
+            client, "get_json_strict",
+            side_effect=SourceUnavailable("musicbrainz: 503"),
+        ):
+            with self.assertRaises(SourceUnavailable):
+                client.artist_by_url("https://open.spotify.com/artist/x")
+
+
 if __name__ == "__main__":
     unittest.main()
