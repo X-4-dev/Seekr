@@ -158,10 +158,12 @@ class ListenBrainzClient(BaseClient):
 
         Backed by GET /1/stats/sitewide/artists, whose ``payload.artists`` is a
         ranking of ``{artist_name, artist_mbid, listen_count}``. Each entry is
-        mapped to ``{"name": str, "mbid": str | None}`` — the shape
+        mapped to ``{"name", "mbid", "tags", "seed_artist"}`` — the shape
         ``_import_artist_list`` consumes. ListenBrainz leaves ``artist_mbid``
-        empty for some entries; those come back with ``mbid=None`` and are the
-        caller's to resolve by name.
+        empty for some entries (measured 2.8% across four ranges); those come
+        back with ``mbid=None`` and **must not be resolved by name** — see
+        R17 and ``sync._partition_by_identifier``. A popularity rank is not
+        identity, and this chart carries no tag or seed to fall back on.
 
         ``range_`` selects the time window (see ``SITEWIDE_RANGES``); an
         unknown value falls back to ``all_time``. As with the Last.fm importers,
@@ -198,7 +200,13 @@ class ListenBrainzClient(BaseClient):
             if not name:
                 continue
             mbid = (item.get("artist_mbid") or "").strip() or None
-            out.append({"name": name, "mbid": mbid})
+            # Shape kept uniform with the other import paths so the resolver
+            # takes one entry type. This chart has no tag and no seed -- it is
+            # a popularity rank, which is exactly why R17 refuses to
+            # name-resolve an entry that arrives without an MBID.
+            out.append({
+                "name": name, "mbid": mbid, "tags": [], "seed_artist": None,
+            })
         return out[offset : offset + limit]
 
     def top_release_groups_sitewide(
@@ -447,10 +455,11 @@ class ListenBrainzClient(BaseClient):
         is no name lookup — so a blank `mbid` returns ``[]``; the caller resolves
         a name to an mbid first (e.g. MusicBrainzClient.resolve_artist).
 
-        Each entry is ``{"name": str, "mbid": str | None}`` — the same shape
-        Last.fm's `similar_artists` returns and what `_import_artist_list`
-        consumes — so the two providers' results union cleanly. Because LB is
-        MBID-native, `mbid` is virtually always populated here (unlike Last.fm).
+        Each entry is ``{"name", "mbid", "tags", "seed_artist"}`` — the same
+        shape Last.fm's `similar_artists` returns and what
+        `_import_artist_list` consumes — so the two providers' results union
+        cleanly. Because LB is MBID-native, `mbid` is virtually always
+        populated here (measured 100% across three seeds), unlike Last.fm.
 
         ``offset`` skips that many of the most-similar artists before the
         returned window, matching the Last.fm importer's semantics. Returns
@@ -482,5 +491,10 @@ class ListenBrainzClient(BaseClient):
             out.append({
                 "name": name,
                 "mbid": (e.get("artist_mbid") or "").strip() or None,
+                "tags": [],
+                # A similar-artist result is similar TO something; here the
+                # seed is itself an MBID, which is a stronger constraint than
+                # Last.fm's name-shaped one.
+                "seed_artist": mbid,
             })
         return out[offset : offset + limit]

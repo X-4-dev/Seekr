@@ -22,6 +22,18 @@ from sources import RemoteTopTrack
 from sources.listenbrainz import ListenBrainzClient
 
 
+def _ids(entries):
+    """Project importer entries to the fields these tests are about.
+
+    A4 widened the entry dicts with `tags` and `seed_artist` (the reference
+    set the importers used to discard). These tests are about name/mbid
+    parsing, offsets and null tolerance -- the new keys have their own
+    coverage in tests/test_importer_reference_sets.py -- so they compare the
+    projection rather than the whole dict.
+    """
+    return [{"name": e["name"], "mbid": e["mbid"]} for e in entries]
+
+
 def _rec(name, listens, users=0):
     """One popularity/top-recordings-for-artist entry."""
     return {
@@ -135,7 +147,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
                    _sim("Low", "l", 10)]
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("seed-mbid", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Top", "mbid": "t"},
             {"name": "Mid", "mbid": "m"},
             {"name": "Low", "mbid": "l"},
@@ -151,7 +163,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         c = self._client()
         payload = [_sim("NoMbid", "", 5)]
         with patch.object(c, "get_json", return_value=payload):
-            self.assertEqual(c.similar_artists("seed"),
+            self.assertEqual(_ids(c.similar_artists("seed")),
                              [{"name": "NoMbid", "mbid": None}])
 
     def test_offset_and_limit_window(self):
@@ -528,7 +540,7 @@ class TopArtistsSitewideParseTest(unittest.TestCase):
         payload = _stats_payload(("Radiohead", "rh", 100), ("Muse", "mu", 50))
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_sitewide("all_time", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Radiohead", "mbid": "rh"},
             {"name": "Muse", "mbid": "mu"},
         ])
@@ -537,7 +549,7 @@ class TopArtistsSitewideParseTest(unittest.TestCase):
         c = self._client()
         payload = _stats_payload(("NoMbid", "", 5))
         with patch.object(c, "get_json", return_value=payload):
-            self.assertEqual(c.top_artists_sitewide(),
+            self.assertEqual(_ids(c.top_artists_sitewide()),
                              [{"name": "NoMbid", "mbid": None}])
 
     def test_offset_and_limit_window(self):

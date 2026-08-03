@@ -2034,7 +2034,21 @@ def import_listenbrainz_chart(
     artists = (
         lb.top_artists_sitewide(range_, count, offset=offset) if lb else []
     )
-    return _import_artist_list(
+    # R17: this chart is a popularity ranking, and an entry without an MBID
+    # carries no tag, no seed and no track to fall back on. Name-resolving one
+    # is the exact path that produces fusion, so it is skipped and counted
+    # instead. Measured cost: 2.8% of entries.
+    artists, skipped_no_mbid = _partition_by_identifier(
+        artists, require_mbid=True)
+    if skipped_no_mbid:
+        log.info(
+            "R17: skipped %d ListenBrainz chart entries with no artist_mbid "
+            "(a popularity rank is not identity): %s",
+            len(skipped_no_mbid),
+            ", ".join(sorted(e.get("name", "?") for e in skipped_no_mbid)),
+        )
+
+    report = _import_artist_list(
         sources, db, artists,
         seed_key="chart", seed_value=range_,
         monitor_mode=monitor_mode,
@@ -2044,6 +2058,11 @@ def import_listenbrainz_chart(
         max_workers=max_workers,
         fetch_genres=fetch_genres,
     )
+    # A count plus a log, never a work queue (R18/R19). The operator can see
+    # what the rule cost without being handed anything to act on.
+    if skipped_no_mbid:
+        report["skipped_no_identifier"] = len(skipped_no_mbid)
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -3128,6 +3147,33 @@ def enrich_library_genres(
             if progress:
                 progress(done, len(chunks), summary["albums_tagged"])
     return summary
+
+
+def _partition_by_identifier(
+    entries: list[dict], *, require_mbid: bool,
+) -> tuple[list[dict], list[dict]]:
+    """Split feed entries into (resolvable, skipped) — R17.
+
+    A ListenBrainz sitewide-chart entry with no ``artist_mbid`` is skipped and
+    reported, never name-resolved. A popularity rank is not identity, and
+    name-resolving a chart entry is the exact path that produces *fusion*:
+    two genuinely different artists both resolve to the same most-popular
+    MBID, the second is never added at all, and the loss is reported as a
+    success. Measured cost of the rule: 2.8% of chart entries.
+
+    LB's popularity API is MBID-only, so there is nothing to bridge these to
+    either — this is the one residue section 5.10 cannot escalate. Every other
+    import path carries a tag, a seed or a track, so `require_mbid` is False
+    for them and they keep their fallbacks.
+    """
+    if not require_mbid:
+        return list(entries), []
+    keep: list[dict] = []
+    skipped: list[dict] = []
+    for entry in entries:
+        target = keep if (entry.get("mbid") or "").strip() else skipped
+        target.append(entry)
+    return keep, skipped
 
 
 def _import_artist_list(

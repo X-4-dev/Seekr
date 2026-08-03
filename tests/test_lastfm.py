@@ -20,6 +20,18 @@ import sync
 from sources.lastfm import LastfmClient
 
 
+def _ids(entries):
+    """Project importer entries to the fields these tests are about.
+
+    A4 widened the entry dicts with `tags` and `seed_artist` (the reference
+    set the importers used to discard). These tests are about name/mbid
+    parsing, offsets and null tolerance -- the new keys have their own
+    coverage in tests/test_importer_reference_sets.py -- so they compare the
+    projection rather than the whole dict.
+    """
+    return [{"name": e["name"], "mbid": e["mbid"]} for e in entries]
+
+
 # ---------------------------------------------------------------------------
 # Response parsing
 # ---------------------------------------------------------------------------
@@ -37,7 +49,7 @@ class TopArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Slowdive", "mbid": "abc-123"},
             {"name": "Ride", "mbid": "def-456"},
         ])
@@ -47,7 +59,7 @@ class TopArtistsParseTest(unittest.TestCase):
         payload = {"topartists": {"artist": [{"name": "Nobody", "mbid": ""}]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze")
-        self.assertEqual(out, [{"name": "Nobody", "mbid": None}])
+        self.assertEqual(_ids(out), [{"name": "Nobody", "mbid": None}])
 
     def test_drops_nameless_entries(self):
         c = self._client()
@@ -59,7 +71,7 @@ class TopArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze")
-        self.assertEqual(out, [{"name": "Real", "mbid": "z"}])
+        self.assertEqual(_ids(out), [{"name": "Real", "mbid": "z"}])
 
     def test_missing_or_malformed_response_returns_empty(self):
         c = self._client()
@@ -101,7 +113,7 @@ class TopArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze", 3, offset=2)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "A2", "mbid": "m2"},
             {"name": "A3", "mbid": "m3"},
             {"name": "A4", "mbid": "m4"},
@@ -139,7 +151,7 @@ class TopArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze", 2, offset=-5)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
         ])
 
@@ -150,7 +162,7 @@ class TopArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_for_tag("shoegaze", 5, offset=10)
-        self.assertEqual(out, [])
+        self.assertEqual(_ids(out), [])
 
     def test_enabled_flag(self):
         self.assertTrue(LastfmClient("key", "ua").enabled)
@@ -172,7 +184,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("Slowdive", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Ride", "mbid": "def-456"},
             {"name": "Lush", "mbid": "ghi-789"},
         ])
@@ -182,7 +194,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         payload = {"similarartists": {"artist": [{"name": "Nobody", "mbid": ""}]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("Slowdive")
-        self.assertEqual(out, [{"name": "Nobody", "mbid": None}])
+        self.assertEqual(_ids(out), [{"name": "Nobody", "mbid": None}])
 
     def test_drops_nameless_entries(self):
         c = self._client()
@@ -194,7 +206,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("Slowdive")
-        self.assertEqual(out, [{"name": "Real", "mbid": "z"}])
+        self.assertEqual(_ids(out), [{"name": "Real", "mbid": "z"}])
 
     def test_missing_or_malformed_response_returns_empty(self):
         c = self._client()
@@ -237,7 +249,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("Slowdive", 3, offset=2)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "S2", "mbid": "m2"},
             {"name": "S3", "mbid": "m3"},
             {"name": "S4", "mbid": "m4"},
@@ -274,7 +286,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         ]}}
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("Slowdive", 2, offset=-5)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "First", "mbid": "a"}, {"name": "Second", "mbid": "b"},
         ])
 
