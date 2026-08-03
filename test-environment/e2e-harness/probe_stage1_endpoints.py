@@ -270,12 +270,30 @@ else:
     )
 
 # ------------------------------------------------------------- verdict
+# Expected answer rates. Sourced from P0.1 (2026-08-03) except where a
+# re-measurement corrected them -- see the note on mb/catno+label.
 PUBLISHED = {
     "deezer/isrc": 100.0,
     "mb/isrc": 96.7,
     "mb/barcode": 96.7,
     "discogs/catno+label": 90.0,
-    "mb/catno+label": 76.7,
+    # CORRECTED 2026-08-03 from P0.1's 76.7%. On the same 30 keys, two
+    # independent implementations -- the shipped release_by_catno_label and a
+    # fresh hand-rolled check -- both answer 29/30. The original figure is not
+    # reproducible.
+    #
+    # Most likely cause: the original probe's get() collapsed EVERY exception,
+    # including the HTTP 503 MusicBrainz rate-limits with, into the same
+    # "_err" bucket the scoring counts as a refusal. It ran three MB routes
+    # back to back, so accumulated throttling landed hardest on the third --
+    # which is this one. All three MB routes score higher through the shipped
+    # client, which retries a throttled request instead of recording it as a
+    # permanent miss.
+    #
+    # That is precisely the conflation SourceUnavailable exists to prevent,
+    # and it had already corrupted a number in the spec. This probe now prints
+    # every non-answer rather than swallowing it.
+    "mb/catno+label": 96.7,
     "discogs/barcode": 63.3,
 }
 
