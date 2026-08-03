@@ -33,6 +33,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
 import pathsafe
+import referenceset
 import settings as settings_catalog
 import storage
 from db import Database
@@ -297,6 +298,38 @@ CrossRefColumn = Literal["mb_id", "discogs_id", "deezer_id"]
 CrossRefOrigin = Literal["supplied", "name", "overlap"]
 
 
+class ReferenceReleaseModel(BaseModel):
+    """One release attributable to the artist by something other than a name
+    search. Every field optional: a door supplies what it has.
+
+    Mirrors `referenceset.normalize`'s output. The `seekr` CLI builds the same
+    shape by hand -- it ships standalone and cannot import this module -- and
+    tests/test_reference_set_contract.py is what keeps the two in step.
+    """
+    title: Optional[str] = None
+    year: Optional[int] = None
+    # Which namespace issued the ids and the catalogue-number spelling. A
+    # catno is only a key inside its own source (spec 13.28), so A5 must not
+    # fan one string at all three sources.
+    source: Optional[str] = None
+    artist_id: Optional[str] = None
+    release_id: Optional[str] = None
+    release_group_id: Optional[str] = None
+    isrc: Optional[str] = None
+    barcode: Optional[str] = None
+    catalognum: Optional[str] = None
+    label: Optional[str] = None
+    track_titles: Optional[list[str]] = None
+    track_durations: Optional[list[int]] = None
+
+
+class ReferenceSetModel(BaseModel):
+    """The evidence one artist arrives with (spec section 5.2)."""
+    version: int = referenceset.SCHEMA_VERSION
+    origin: str = "files"
+    releases: list[ReferenceReleaseModel] = []
+
+
 class ArtistAddRequest(BaseModel):
     """Add an artist anchored on a specific source.
 
@@ -337,6 +370,10 @@ class ArtistAddRequest(BaseModel):
     want: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
     origins: Optional[dict[CrossRefColumn, CrossRefOrigin]] = None
+    # The evidence this artist arrives with (spec A3/D12). Optional so an
+    # older CLI keeps working; threaded through add_and_sync_artist but not
+    # consulted by anything until A5's identityproof.
+    reference_set: Optional[ReferenceSetModel] = None
 
 
 class MonitorModeRequest(BaseModel):
