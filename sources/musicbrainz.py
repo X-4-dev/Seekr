@@ -8,11 +8,18 @@ in the rate limiter, and use long-form User-Agent headers per their TOS.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Iterator, Optional
 
 from matching import normalize_title
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteTrack
+from . import (
+    BaseClient,
+    RateLimiter,
+    RemoteAlbum,
+    RemoteTrack,
+    SourceUnavailable,
+)
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +93,72 @@ def _search_score(artist: dict) -> int:
         return int(artist.get("score") or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def barcode_variants(barcode: Optional[str]) -> list[str]:
+    """A barcode's plausible spellings, most-likely first.
+
+    UPC-12 and EAN-13 are the same number with different zero padding, and
+    real tags carry it spaced ("7 2438 49606 1 4") or with the leading zero
+    stripped. Trying each is not a fallback chain — it is one lookup
+    expressed several ways, which is why a miss on all of them is a genuine
+    "not found" rather than a partial answer.
+
+    This is deliberately identical to the helper
+    `probe_stage1_endpoints.py` used to measure barcode reach at 96.7% on
+    MusicBrainz and 63.3% on Discogs. If the shipped list differed, those
+    numbers would no longer describe the shipped code — and the probe is the
+    only evidence these routes work at all.
+
+    Non-digits are stripped, so a tag reading "none" yields no variants and
+    costs no request.
+    """
+    digits = re.sub(r"\D", "", barcode or "")
+    if not digits:
+        return []
+    out = [digits]
+    if len(digits) < 13:
+        out.append(digits.zfill(13))
+    if len(digits) < 12:
+        out.append(digits.zfill(12))
+    out.append(digits.lstrip("0") or digits)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for variant in out:
+        if variant not in seen:
+            seen.add(variant)
+            unique.append(variant)
+    return unique
+
+
+def _credited_artist(entity: dict) -> dict:
+    """The first artist credited on a recording or release, or {}."""
+    credits = entity.get("artist-credit") or []
+    if not credits:
+        return {}
+    return (credits[0] or {}).get("artist") or {}
+
+
+def _normalize_release(release: dict) -> Optional[dict]:
+    """Flatten one MB release into the shape identification consumes.
+
+    Returns None unless the release names an artist. Stage 1's entire purpose
+    is to read an artist id off a release found by identifier, so a release
+    with no credit is not an answer — which is also how the probe counted
+    "answered", and this must agree with it.
+    """
+    artist = _credited_artist(release)
+    if not release.get("id") or not artist.get("id"):
+        return None
+    return {
+        "recording_id": None,
+        "release_id": release["id"],
+        "release_group_id": (release.get("release-group") or {}).get("id"),
+        "artist_id": artist["id"],
+        "artist_name": artist.get("name"),
+        "title": release.get("title"),
+    }
 
 
 class MusicBrainzClient(BaseClient):
@@ -302,6 +375,104 @@ class MusicBrainzClient(BaseClient):
             return max(0, int(data.get("release-group-count") or 0))
         except (TypeError, ValueError):
             return 0
+
+    # ------------------------------------------------------------------
+    # Stage 1 — release-first lookup by a global identifier
+    #
+    # These never ask "who is the artist called X?". They ask which artist
+    # id's catalogue contains a release we can already attribute to this
+    # artist, keyed on an identifier that is the same in every namespace.
+    # Every answer is a hypothesis until Stage 2 corroborates it.
+    # ------------------------------------------------------------------
+
+    def release_by_isrc(self, isrc: str) -> Optional[dict]:
+        """The artist credited with the recording carrying this ISRC.
+
+        Measured 96.7% answered at n=30, agreeing with beets' own record on
+        26 of 27 checkable cases.
+
+        An ISRC identifies a RECORDING, not a release, so `release_id` and
+        `release_group_id` are None here and the credit is the *track's*.
+        That credit can be a featured guest rather than the album artist —
+        measured: 2 of the first 3 ISRCs probed returned a collaborator —
+        which is exactly why corroboration is mandatory and why this returns
+        a hypothesis rather than an identity.
+
+        Returns None when MB holds no such ISRC; raises SourceUnavailable
+        when MB did not answer, because a refusal derived from an outage
+        would delete a real artist further up the add path.
+        """
+        key = (isrc or "").strip().upper().replace("-", "")
+        if not key:
+            return None
+        body = self.get_json_strict(
+            f"{API_BASE}/isrc/{key}",
+            params={"fmt": "json", "inc": "artist-credits"},
+        )
+        if not body:
+            return None
+        for recording in body.get("recordings") or []:
+            artist = _credited_artist(recording)
+            if artist.get("id"):
+                return {
+                    "recording_id": recording.get("id"),
+                    "release_id": None,
+                    "release_group_id": None,
+                    "artist_id": artist["id"],
+                    "artist_name": artist.get("name"),
+                    "title": recording.get("title"),
+                }
+        return None
+
+    def _search_release(self, query: str) -> Optional[dict]:
+        """First credited release matching a Lucene query, normalized.
+
+        MB's search endpoint has no 404: a miss is a 200 carrying an empty
+        list. So a None from get() here is unambiguously an outage and must
+        raise — returning it as "not found" would turn a 503 into evidence.
+        """
+        body = self.get("/release", params={"query": query, "limit": 5})
+        if body is None:
+            raise SourceUnavailable(
+                f"musicbrainz: release search did not answer ({query})")
+        for release in body.get("releases") or []:
+            normalized = _normalize_release(release)
+            if normalized:
+                return normalized
+        return None
+
+    def release_by_barcode(self, barcode: str) -> Optional[dict]:
+        """The release carrying this barcode, trying each padding variant.
+
+        Measured 96.7% answered at n=30, agreeing on 28 of 29.
+        """
+        for variant in barcode_variants(barcode):
+            found = self._search_release(f"barcode:{variant}")
+            if found:
+                return found
+        return None
+
+    def release_by_catno_label(
+        self, catno: str, label: str,
+    ) -> Optional[dict]:
+        """The release matching a catalogue number on a given label.
+
+        Both terms are required: a catalogue number alone collides across
+        labels ("001" is thousands of releases). Measured 76.7% answered at
+        n=30 and 23 of 23 agreeing — the lowest reach of the MB routes and
+        the highest precision.
+
+        Terms are quoted because catalogue numbers contain spaces ("WAP 300")
+        and would otherwise parse as two Lucene terms and match elsewhere.
+        """
+        catno = (catno or "").strip()
+        label = (label or "").strip()
+        if not catno or not label:
+            return None
+        safe_catno = catno.replace('"', '\\"')
+        safe_label = label.replace('"', '\\"')
+        return self._search_release(
+            f'catno:"{safe_catno}" AND label:"{safe_label}"')
 
     def search_artists(self, query: str, limit: int = 10) -> list[dict]:
         """Search for artists by name and return up to `limit` candidates.

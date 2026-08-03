@@ -19,8 +19,12 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from sources import musicbrainz
-from sources.musicbrainz import MusicBrainzClient, MusicBrainzError
+from sources import SourceUnavailable, musicbrainz
+from sources.musicbrainz import (
+    MusicBrainzClient,
+    MusicBrainzError,
+    barcode_variants,
+)
 
 
 def _make_client() -> MusicBrainzClient:
@@ -570,6 +574,243 @@ class ReleaseGroupCountTest(unittest.TestCase):
         with patch.object(client, "get",
                           return_value={"release-group-count": "42"}):
             self.assertEqual(client.release_group_count("mb-1"), 42)
+
+
+class BarcodeVariantsTest(unittest.TestCase):
+    """UPC-12 and EAN-13 are one number with different padding, and real tags
+    carry it spaced or zero-stripped. The variant list is deliberately
+    identical to the one probe_stage1_endpoints.py used to measure barcode
+    reach at 96.7% -- if the shipped list differed, the probe's numbers would
+    no longer describe the shipped code.
+    """
+
+    def test_ean13_drops_only_its_leading_zero(self):
+        self.assertEqual(
+            barcode_variants("0075678164125"),
+            ["0075678164125", "75678164125"],
+        )
+
+    def test_upc12_gains_the_ean13_padding(self):
+        self.assertEqual(
+            barcode_variants("075678164125"),
+            ["075678164125", "0075678164125", "75678164125"],
+        )
+
+    def test_short_code_pads_to_both_widths(self):
+        self.assertEqual(
+            barcode_variants("12345"),
+            ["12345", "0000000012345", "000000012345"],
+        )
+
+    def test_separators_are_stripped(self):
+        """Catalogues store '7 2438 49606 1 4'; the digits are the barcode."""
+        self.assertEqual(
+            barcode_variants("7 2438 49606 1 4"),
+            ["724384960614", "0724384960614"],
+        )
+
+    def test_non_numeric_yields_nothing(self):
+        """A tag reading 'none' is not a barcode. Returning it would spend a
+        request proving that."""
+        self.assertEqual(barcode_variants("none"), [])
+
+    def test_empty_yields_nothing(self):
+        self.assertEqual(barcode_variants(""), [])
+        self.assertEqual(barcode_variants(None), [])
+
+    def test_order_is_stable_and_deduped(self):
+        for raw in ("0075678164125", "075678164125", "12345"):
+            variants = barcode_variants(raw)
+            self.assertEqual(len(variants), len(set(variants)))
+            self.assertEqual(variants[0], "".join(c for c in raw if c.isdigit()))
+
+
+# One recording, credited, as /ws/2/isrc/{isrc}?inc=artist-credits returns it.
+# The ISRC identifies a RECORDING, so the credit is the track's -- which is
+# why a featured guest can answer here and why Stage 2 is mandatory.
+_ISRC_BODY = {
+    "isrc": "GBAYE0601498",
+    "recordings": [{
+        "id": "rec-1",
+        "title": "Bitter Sweet Symphony",
+        "artist-credit": [{"artist": {"id": "art-1", "name": "The Verve"}}],
+    }],
+}
+
+
+class ReleaseByIsrcTest(unittest.TestCase):
+    """Patches get_json_strict, not get: this route must tell MB's 404 for an
+    ISRC it does not hold from an outage."""
+
+    def test_returns_the_credited_artist(self):
+        client = _make_client()
+        with patch.object(client, "get_json_strict", return_value=_ISRC_BODY):
+            self.assertEqual(client.release_by_isrc("GBAYE0601498"), {
+                "recording_id": "rec-1",
+                "release_id": None,
+                "release_group_id": None,
+                "artist_id": "art-1",
+                "artist_name": "The Verve",
+                "title": "Bitter Sweet Symphony",
+            })
+
+    def test_unknown_isrc_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get_json_strict", return_value=None):
+            self.assertIsNone(client.release_by_isrc("ZZZZZ0000000"))
+
+    def test_no_recordings_returns_none(self):
+        client = _make_client()
+        with patch.object(
+            client, "get_json_strict", return_value={"recordings": []}
+        ):
+            self.assertIsNone(client.release_by_isrc("GBAYE0601498"))
+
+    def test_recording_without_a_credit_returns_none(self):
+        """The probe counts a route as answered only when a credit is
+        present, because the artist id is the entire payload."""
+        client = _make_client()
+        body = {"recordings": [{"id": "rec-1", "artist-credit": []}]}
+        with patch.object(client, "get_json_strict", return_value=body):
+            self.assertIsNone(client.release_by_isrc("GBAYE0601498"))
+
+    def test_outage_propagates(self):
+        client = _make_client()
+        with patch.object(
+            client, "get_json_strict",
+            side_effect=SourceUnavailable("musicbrainz: 503"),
+        ):
+            with self.assertRaises(SourceUnavailable):
+                client.release_by_isrc("GBAYE0601498")
+
+    def test_isrc_is_normalized_before_the_request(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None, **kw):
+            seen["url"] = url
+            return _ISRC_BODY
+
+        with patch.object(client, "get_json_strict", side_effect=fake):
+            client.release_by_isrc(" gbaye-0601498 ")
+        self.assertTrue(seen["url"].endswith("/isrc/GBAYE0601498"))
+
+    def test_blank_isrc_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get_json_strict") as strict:
+            self.assertIsNone(client.release_by_isrc("  "))
+        strict.assert_not_called()
+
+
+_SEARCH_BODY = {
+    "releases": [{
+        "id": "rel-9",
+        "title": "Mezzanine",
+        "release-group": {"id": "rg-9"},
+        "artist-credit": [{"artist": {"id": "art-9", "name": "Massive Attack"}}],
+    }],
+}
+
+
+class ReleaseByBarcodeTest(unittest.TestCase):
+    def test_first_variant_that_answers_wins(self):
+        client = _make_client()
+        queries = []
+
+        def fake(path, params=None):
+            queries.append(params["query"])
+            if params["query"] == "barcode:75678164125":
+                return _SEARCH_BODY
+            return {"releases": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.release_by_barcode("0075678164125")
+        self.assertEqual(got["artist_id"], "art-9")
+        self.assertEqual(
+            queries, ["barcode:0075678164125", "barcode:75678164125"])
+
+    def test_stops_at_the_first_hit(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_SEARCH_BODY) as get:
+            client.release_by_barcode("0075678164125")
+        self.assertEqual(get.call_count, 1)
+
+    def test_all_variants_miss_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"releases": []}):
+            self.assertIsNone(client.release_by_barcode("0075678164125"))
+
+    def test_release_without_a_credit_is_not_an_answer(self):
+        client = _make_client()
+        body = {"releases": [{"id": "rel-9", "title": "X"}]}
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.release_by_barcode("0075678164125"))
+
+    def test_search_transport_failure_raises(self):
+        """MB's search endpoint has no 404 -- a miss is 200 with an empty
+        list. So a None from get() is always an outage, and returning it as
+        'not found' would let a 503 become evidence."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.release_by_barcode("0075678164125")
+
+    def test_unusable_barcode_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.release_by_barcode("none"))
+        get.assert_not_called()
+
+
+class ReleaseByCatnoLabelTest(unittest.TestCase):
+    def test_quotes_both_terms(self):
+        """A catalogue number like 'WAP 300' contains a space; unquoted it
+        parses as two Lucene terms and matches the wrong release."""
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            seen["query"] = params["query"]
+            return _SEARCH_BODY
+
+        with patch.object(client, "get", side_effect=fake):
+            client.release_by_catno_label("WAP 300", "Warp Records")
+        self.assertEqual(
+            seen["query"], 'catno:"WAP 300" AND label:"Warp Records"')
+
+    def test_returns_the_normalized_release(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_SEARCH_BODY):
+            self.assertEqual(
+                client.release_by_catno_label("WAP 300", "Warp"), {
+                    "recording_id": None,
+                    "release_id": "rel-9",
+                    "release_group_id": "rg-9",
+                    "artist_id": "art-9",
+                    "artist_name": "Massive Attack",
+                    "title": "Mezzanine",
+                })
+
+    def test_missing_either_term_makes_no_request(self):
+        """'001' is thousands of releases across labels, so a catalogue
+        number alone is not a key."""
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.release_by_catno_label("", "Warp"))
+            self.assertIsNone(client.release_by_catno_label("WAP 300", ""))
+        get.assert_not_called()
+
+    def test_embedded_quotes_are_escaped(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            seen["query"] = params["query"]
+            return {"releases": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            client.release_by_catno_label('CAT"1', "Label")
+        self.assertIn('\\"', seen["query"])
 
 
 if __name__ == "__main__":
