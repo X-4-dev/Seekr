@@ -22,13 +22,34 @@ from unittest.mock import patch
 
 import sync
 from db import Database
-from sources.spotify_scrape import SpotifyPlaylist
+from sources.spotify_scrape import SpotifyPlaylist, SpotifyTrack
 
 _PID = "37i9dQZF1DXcBWIGoYBM5M"
 
 
+def _as_tracks(items):
+    """Accept the legacy (artist_names, title) fixture shape.
+
+    A4 turned playlist entries into SpotifyTrack so the artist/track/album
+    uris and the duration stop being discarded. Converting here keeps every
+    fixture literal in this file unchanged and focused on what it tests --
+    dedup, primary-artist selection and want-scope routing -- while the new
+    identifiers get their own coverage in tests/test_spotify_scrape.py.
+    """
+    out = []
+    for item in items:
+        if isinstance(item, SpotifyTrack):
+            out.append(item)
+        else:
+            artist_names, title = item
+            out.append(SpotifyTrack(artist_names=list(artist_names),
+                                    title=title))
+    return out
+
+
 class _FakeSpotify:
     def __init__(self, tracks, name="Test Mix", total=None, truncated=False):
+        tracks = _as_tracks(tracks)
         self.playlist = SpotifyPlaylist(
             playlist_id=_PID, name=name, tracks=tracks,
             total=total if total is not None else len(tracks),

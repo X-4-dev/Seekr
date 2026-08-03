@@ -1110,6 +1110,39 @@ def _m026_album_provenance(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m027_import_drops(conn: sqlite3.Connection) -> None:
+    """Entries an import could not place, and what was tried (R19).
+
+    R18 drops them rather than queueing them: an artist no source can place
+    has no discography to fetch, and a row with no releases is an empty shell
+    the operator has to delete by hand, which defeats the point of adding it.
+    But a drop with no record makes the rule unfalsifiable -- the residue
+    would be discarded with no way to ever check the assumption that
+    justifies discarding it.
+
+    Deliberately NOT a work queue. No status, no dismissed_at, no assignee.
+    Recording is not escalating; the moment this grows an actionable column
+    it has become the review list R18 exists to forbid.
+
+    Keyed on (name, door) so a recurring import does not multiply rows --
+    which door failed is part of the evidence, since an entry Spotify cannot
+    place may be trivially placeable from Last.fm.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS import_drops (
+            name               TEXT NOT NULL,
+            door               TEXT NOT NULL,
+            identifiers_tried  TEXT NOT NULL DEFAULT '',
+            first_seen         TEXT NOT NULL,
+            last_seen          TEXT NOT NULL,
+            times_seen         INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (name, door)
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1137,6 +1170,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("024_artist_split_findings", _m024_artist_split_findings, False),
     ("025_album_discogs_release_id", _m025_album_discogs_release_id, False),
     ("026_album_provenance", _m026_album_provenance, False),
+    ("027_import_drops", _m027_import_drops, False),
 ]
 
 

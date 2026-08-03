@@ -30,10 +30,16 @@ import artistresolve
 import artistsplit
 import referenceset
 import settings
+import trackbridge
 from db import Database
 from matching import normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
-from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
+from sources import (
+    RemoteAlbum,
+    RemoteTrack,
+    SourceUnavailable,
+    probe_exit_ips,
+)
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.lastfm import LastfmClient
@@ -2861,15 +2867,34 @@ def import_spotify_playlist(
     # user's own curation order), first-seen casing wins. In tracks mode each
     # artist dict also accumulates the titles it must match afterwards.
     by_key: dict[str, dict] = {}
-    for artist_names, title in pl.tracks:
+    for track in pl.tracks:
+        artist_names = track.artist_names
         names = artist_names if mode == "artists" else artist_names[:1]
-        for name in names:
+        for i, name in enumerate(names):
             key = normalize_title(name) or name.casefold()
-            entry = by_key.setdefault(
-                key, {"name": name, "mbid": None, "track_titles": []}
-            )
+            entry = by_key.setdefault(key, {
+                "name": name, "mbid": None, "track_titles": [],
+                "tags": [], "seed_artist": None,
+                # A4: the identifiers the playlist response carries. The
+                # spotify artist id is what resolves 85.7% of a playlist to
+                # an MBID with no name search; the tracks are what the 5.10
+                # bridge rescues the rest with.
+                "spotify_artist_ids": [],
+                "reference_tracks": [],
+            })
+            uris = track.artist_ids
+            if i < len(uris) and uris[i] not in entry["spotify_artist_ids"]:
+                entry["spotify_artist_ids"].append(uris[i])
+            # Every track this artist appears on, for the bridge. Kept in
+            # both modes: 'artists' mode still needs them if the artist
+            # cannot be resolved by id.
+            entry["reference_tracks"].append({
+                "title": track.title,
+                "artist": name,
+                "duration_s": track.duration_s,
+            })
             if mode == "tracks":
-                entry["track_titles"].append(title)
+                entry["track_titles"].append(track.title)
     artist_dicts = list(by_key.values())
 
     tally_lock = threading.Lock()
@@ -3149,6 +3174,107 @@ def enrich_library_genres(
     return summary
 
 
+def _reference_tracks_for(sources, artist: dict) -> list:
+    """Tracks the bridge can try for one feed entry.
+
+    Spotify already carries them (the playlist response has a title, an
+    artist credit and a duration per entry, all of which used to be
+    discarded). Last.fm does not, but exposes `top_tracks`, so they are
+    fetched — ten of them, of which one resolving track settles the artist.
+
+    ListenBrainz has nothing to offer here: its popularity API is MBID-only,
+    which is why R17 skips a chart entry with no MBID rather than trying to
+    rescue it.
+    """
+    supplied = artist.get("reference_tracks")
+    if supplied:
+        return list(supplied)
+
+    # MEASURED WHILE BUILDING THIS, and it corrects the spec's section 5.10
+    # table: Last.fm's `top_tracks` returns RemoteTopTrack(title, rank) with
+    # NO DURATION, and duration is the bridge's entire guard. Fetching ten
+    # titles would buy nothing — accepting a Deezer hit on title + artist
+    # alone, with no reference duration to compare against, IS a name search,
+    # which rule 2 forbids however it is dressed up.
+    #
+    # So a Last.fm entry with no MBID is not bridgeable today. It is dropped
+    # and recorded (R18/R19) rather than name-resolved, and the drop record
+    # is what makes the gap visible instead of silent. Closing it needs a
+    # duration source for those tracks, not a looser acceptance rule.
+    return []
+
+
+def bridge_artist_from_tracks(sources, tracks: list) -> Optional[tuple]:
+    """Resolve an artist from its tracks — the section 5.10 bridge.
+
+    Takes ``[{"title", "artist", "duration_s"}]`` and returns
+    ``("musicbrainz", mbid)`` or ``("deezer", id)``, or None.
+
+    A named track answers the release-first question of section 5.1 without
+    ever asking "who is the artist called X": the title finds candidates, the
+    duration decides between them, and the matched track's ISRC is a global
+    identifier that resolves to an artist. Nothing here compares names.
+
+    Reach compounds per artist: an artist normally offers several tracks and
+    one resolving track settles it, so every usable track is tried rather
+    than the first. The measured per-TRACK rates are therefore a floor on the
+    per-artist rate.
+
+    A SourceUnavailable is allowed to propagate. The caller must not read an
+    outage as "cannot be placed" -- that turns a transient 503 into a dropped
+    artist, which is the most dangerous confusion in this phase.
+    """
+    for track in tracks or []:
+        if not trackbridge.is_usable_track(track):
+            continue
+        want = track["duration_s"]
+        for title in trackbridge.title_variants(track["title"]):
+            hits = sources.deezer.search_track(
+                title=title, artist=track["artist"],
+            )
+            for hit in hits or []:
+                if not trackbridge.accept_candidate(want, hit.get("duration")):
+                    continue
+                track_id = hit.get("id")
+                if not track_id:
+                    continue
+                full = sources.deezer.get_track(track_id)
+                isrc = (full or {}).get("isrc")
+                if not isrc:
+                    continue
+                # MusicBrainz first: an MBID is the anchor every other path
+                # produces, so preferring it keeps one artist from landing
+                # under two different source anchors depending on the door.
+                credited = sources.musicbrainz.release_by_isrc(isrc)
+                mb_artist = (credited or {}).get("artist_id")
+                if mb_artist:
+                    return ("musicbrainz", str(mb_artist))
+                dz_artist = ((full.get("artist") or {}).get("id"))
+                if dz_artist:
+                    return ("deezer", str(dz_artist))
+    return None
+
+
+def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):
+    """Spotify artist id -> MusicBrainz artist id, via A0's artist_by_url.
+
+    One request, name-free, authoritative: MusicBrainz editors link streaming
+    services on ARTIST pages far more consistently than on releases (measured
+    85.7% and 75.3% on two real playlists, against 26.7% for the album-level
+    route, which is why the album route is not used).
+
+    Returns None when MB holds no such link. A SourceUnavailable propagates:
+    the caller must not read an outage as "no link", because that turns a
+    transient 503 into a dropped artist.
+    """
+    spotify_artist_id = (spotify_artist_id or "").strip()
+    if not spotify_artist_id:
+        return None
+    url = f"https://open.spotify.com/artist/{spotify_artist_id}"
+    artist = sources.musicbrainz.artist_by_url(url)
+    return (artist or {}).get("id") or None
+
+
 def _partition_by_identifier(
     entries: list[dict], *, require_mbid: bool,
 ) -> tuple[list[dict], list[dict]]:
@@ -3404,39 +3530,78 @@ def _import_artist_list(
                     drop_if_empty=True,
                 )
             else:
+                # A4b replaces what used to stand here: bare Deezer-then-
+                # Discogs NAME searches, section 1.3's third door and the
+                # worst of the three. A name search returns the most popular
+                # namesake, so it either pollutes the row with someone else's
+                # discography or fuses two real artists into one.
+                #
+                # The entry is still holding tracks, and a track answers the
+                # release-first question without ever asking who an artist
+                # called X is.
+                tried = [f"name:{resolve_name}"]
+                spotify_ids = artist.get("spotify_artist_ids") or []
+                tried += [f"spotify_artist:{s}" for s in spotify_ids]
+
+                bridged = None
                 try:
-                    deezer_id = sources.deezer.resolve_artist(resolve_name)
-                except Exception:
-                    log.exception("Deezer resolve_artist failed for %s", resolve_name)
-                if deezer_id:
-                    result = add_and_sync_artist(
-                        sources, db,
-                        source="deezer",
-                        source_artist_id=str(deezer_id),
-                        name=artist["name"],
-                        deezer_id=deezer_id,
-                        monitor_mode=monitor_mode,
-                        origins={"deezer_id": artistresolve.ORIGIN_NAME},
-                        drop_if_empty=True,
-                    )
-                else:
+                    # Route A: the Spotify artist id, when the door supplied
+                    # one. One MB request, name-free, and it resolves ~75-86%
+                    # of a real playlist on its own.
+                    for spotify_id in spotify_ids:
+                        mb_from_spotify = _mb_artist_from_spotify_id(
+                            sources, spotify_id)
+                        if mb_from_spotify:
+                            bridged = ("musicbrainz", mb_from_spotify)
+                            break
+                    # Route B: the track bridge. It rescues ~93% of route A's
+                    # residue, because the two fail for unrelated reasons.
+                    if bridged is None:
+                        reference_tracks = _reference_tracks_for(
+                            sources, artist)
+                        tried += [
+                            f"track:{t.get('title')}"
+                            for t in reference_tracks[:5]
+                        ]
+                        bridged = bridge_artist_from_tracks(
+                            sources, reference_tracks)
+                except SourceUnavailable as exc:
+                    # An outage is NOT a refusal. Reporting it as an error
+                    # keeps the entry out of the drop record and lets a later
+                    # run retry it; swallowing it here would turn a transient
+                    # 503 into a permanently dropped artist.
+                    log.warning("bridge unavailable for %s: %s",
+                                artist["name"], exc)
+                    return {"status": "source_unavailable"}
+
+                if bridged is None:
+                    # R18: dropped, not queued. An artist no source can place
+                    # has no discography to fetch, and a row with no releases
+                    # is an empty shell the operator must delete by hand.
+                    # R19: but recorded, so the rule stays falsifiable.
                     try:
-                        discogs_id = sources.discogs.resolve_artist(resolve_name)
-                    except Exception:
-                        log.exception("Discogs resolve_artist failed for %s", resolve_name)
-                    if discogs_id:
-                        result = add_and_sync_artist(
-                            sources, db,
-                            source="discogs",
-                            source_artist_id=str(discogs_id),
-                            name=artist["name"],
-                            discogs_id=discogs_id,
-                            monitor_mode=monitor_mode,
-                            origins={"discogs_id": artistresolve.ORIGIN_NAME},
-                            drop_if_empty=True,
+                        db.record_import_drop(
+                            name=artist["name"], door=seed_key,
+                            identifiers_tried=tried,
                         )
-                    else:
-                        return {"status": "unresolved"}
+                    except Exception:
+                        log.exception("could not record import drop for %s",
+                                      artist["name"])
+                    return {"status": "unresolved"}
+
+                bridged_source, bridged_id = bridged
+                result = add_and_sync_artist(
+                    sources, db,
+                    source=bridged_source,
+                    source_artist_id=bridged_id,
+                    name=artist["name"],
+                    mb_id=(bridged_id if bridged_source == "musicbrainz"
+                           else None),
+                    deezer_id=(int(bridged_id)
+                               if bridged_source == "deezer" else None),
+                    monitor_mode=monitor_mode,
+                    drop_if_empty=True,
+                )
 
         if result["status"] == "empty":
             # The row was rolled back, so artist_id names nothing. Everything

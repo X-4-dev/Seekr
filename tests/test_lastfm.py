@@ -585,8 +585,17 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(calls[0]["source_artist_id"], "mb-uuid-99")
         self.assertEqual(calls[0]["mb_id"], "mb-uuid-99")
 
-    def test_no_mbid_resolved_via_deezer(self):
-        # When MB returns None but Deezer resolves, artist anchors on Deezer.
+    def test_no_mbid_and_no_bridge_is_dropped_not_name_resolved(self):
+        """A4b replaced the Deezer-then-Discogs NAME fallback that used to
+        stand here. It was section 1.3's third door and the worst of the
+        three: a name search returns the most popular namesake, so it either
+        pollutes the row with someone else's discography or fuses two real
+        artists into one and reports success.
+
+        Last.fm supplies no track durations (top_tracks is title + rank), so
+        an entry with no MBID cannot be bridged either -- it is dropped and
+        RECORDED (R18/R19), never resolved by name.
+        """
         artists = [{"name": "NoId", "mbid": None}]
         calls = []
 
@@ -595,39 +604,33 @@ class ImportLastfmTagTest(unittest.TestCase):
             return {"status": "ok", "existed_by": None, "artist_id": 6,
                     "albums_synced": 1, "tracks_fetched": 0}
 
+        db = _FakeDb()
         with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
             summary = sync.import_lastfm_tag(
-                self._sources(artists, mb_rv=None, dz_rv=42),
-                _FakeDb(), "ambient", 25,
+                self._sources(artists, mb_rv=None, dz_rv=42, dc_rv=99),
+                db, "ambient", 25,
             )
-        self.assertEqual(summary["added"], 1)
-        self.assertEqual(summary["no_mbid"], 0)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["source"], "deezer")
-        self.assertEqual(calls[0]["source_artist_id"], "42")
-        self.assertEqual(calls[0]["deezer_id"], 42)
+        self.assertEqual(summary["added"], 0)
+        self.assertEqual(calls, [], "no artist may be added from a name")
 
-    def test_no_mbid_resolved_via_discogs(self):
-        # MB and Deezer return None; Discogs exact-match resolves the artist.
-        artists = [{"name": "NoId", "mbid": None}]
-        calls = []
+    def test_a_dropped_entry_is_recorded(self):
+        """R19: recording is not escalating. Without it the residue is
+        discarded with no way to ever check the rule that discarded it."""
+        drops = []
 
-        def _fake_add(sources, db, **kw):
-            calls.append(kw)
-            return {"status": "ok", "existed_by": None, "artist_id": 7,
-                    "albums_synced": 3, "tracks_fetched": 0}
+        class _RecordingDb(_FakeDb):
+            def record_import_drop(self, *, name, door, identifiers_tried):
+                drops.append((name, door, identifiers_tried))
 
-        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
-            summary = sync.import_lastfm_tag(
-                self._sources(artists, mb_rv=None, dz_rv=None, dc_rv=99),
-                _FakeDb(), "drone", 25,
+        with patch.object(sync, "add_and_sync_artist"):
+            sync.import_lastfm_tag(
+                self._sources([{"name": "NoId", "mbid": None}],
+                              mb_rv=None, dz_rv=None, dc_rv=None),
+                _RecordingDb(), "ambient", 25,
             )
-        self.assertEqual(summary["added"], 1)
-        self.assertEqual(summary["no_mbid"], 0)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["source"], "discogs")
-        self.assertEqual(calls[0]["source_artist_id"], "99")
-        self.assertEqual(calls[0]["discogs_id"], 99)
+        self.assertEqual(len(drops), 1)
+        self.assertEqual(drops[0][0], "NoId")
+        self.assertTrue(any(t.startswith("name:") for t in drops[0][2]))
 
     # -- Task 6b: which of the importer's ids are guesses -------------------
 
@@ -660,6 +663,12 @@ class ImportLastfmTagTest(unittest.TestCase):
         calls = self._capture([{"name": "Has", "mbid": "uuid-1"}])
         self.assertEqual(self._effective_origin(calls[0], "mb_id"), "supplied")
 
+    # The deezer/discogs name-resolution origin tests that used to sit below
+    # were removed with the path itself (A4b): the importer no longer
+    # name-resolves either source, so there is no guessed id left to mark.
+    # The MBID case survives because _resolve_mb_anchor is catalogue-checked
+    # rather than a bare name search.
+
     def test_a_name_resolved_mbid_is_marked_a_guess(self):
         # Defect C: without this the id reaches add_and_sync_artist looking
         # exactly like an operator-supplied MBID, and nothing downstream —
@@ -667,16 +676,6 @@ class ImportLastfmTagTest(unittest.TestCase):
         calls = self._capture([{"name": "NoId", "mbid": None}],
                               mb_rv="mb-uuid-99")
         self.assertEqual(self._effective_origin(calls[0], "mb_id"), "name")
-
-    def test_a_name_resolved_deezer_id_is_marked_a_guess(self):
-        calls = self._capture([{"name": "NoId", "mbid": None}],
-                              mb_rv=None, dz_rv=42)
-        self.assertEqual(self._effective_origin(calls[0], "deezer_id"), "name")
-
-    def test_a_name_resolved_discogs_id_is_marked_a_guess(self):
-        calls = self._capture([{"name": "NoId", "mbid": None}],
-                              mb_rv=None, dz_rv=None, dc_rv=99)
-        self.assertEqual(self._effective_origin(calls[0], "discogs_id"), "name")
 
     def test_empty_artist_list_returns_early(self):
         # An empty list exits before the thread pool is constructed.
@@ -1441,9 +1440,15 @@ class AnchorAmbiguityGuardTest(unittest.TestCase):
         self.assertEqual(calls[0]["source"], "musicbrainz")
         self.assertEqual(calls[0]["mb_id"], DNB)
 
-    def test_no_exact_match_still_falls_through_to_deezer(self):
-        # Near-matches only: MB has no confident answer, so the chain
-        # continues exactly as it always did.
+    def test_no_exact_match_no_longer_falls_through_to_deezer(self):
+        """Near-matches only: MB has no confident answer. The chain used to
+        continue into a bare Deezer name search; A4b removed it.
+
+        The guard's own job is unchanged -- this is NOT ambiguous, because
+        the name matched nothing MusicBrainz holds -- but "not ambiguous" is
+        no longer a licence to guess. With nothing to bridge (Last.fm carries
+        no durations) the entry is dropped and recorded instead.
+        """
         artists = [{"name": "Culture Shock", "mbid": None}]
         calls = []
 
@@ -1456,7 +1461,8 @@ class AnchorAmbiguityGuardTest(unittest.TestCase):
         with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
             summary = sync.import_lastfm_tag(sources, _FakeDb(), "punk", 25)
         self.assertEqual(summary["ambiguous"], 0)
-        self.assertEqual(calls[0]["source"], "deezer")
+        self.assertEqual(calls, [],
+                         "a Deezer name search is exactly what A4b removed")
 
     def test_a_supplied_mbid_skips_the_guard_entirely(self):
         # Last.fm gave us the identity, so there is nothing to disambiguate.

@@ -1789,6 +1789,45 @@ class Database:
                 (album_id,),
             )]
 
+    def record_import_drop(
+        self, *, name: str, door: str, identifiers_tried: list,
+    ) -> None:
+        """Record an entry no source could place (R19).
+
+        Keyed on (name, door) so a recurring import does not multiply rows --
+        the record is evidence that this entry cannot be placed, not a tally
+        of how often we retried it. times_seen still counts, because an entry
+        that keeps reappearing is a stronger argument the drop rule is wrong.
+
+        first_seen never moves: it is when this entry first defeated us.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO import_drops
+                    (name, door, identifiers_tried, first_seen, last_seen,
+                     times_seen)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(name, door) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = import_drops.times_seen + 1,
+                    identifiers_tried = excluded.identifiers_tried
+                """,
+                (name, door, "\n".join(identifiers_tried or []), now, now),
+            )
+
+    def import_drop_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded drop, most recent first. A log, not a queue —
+        deliberately without a status or dismissed column (R18)."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, door, identifiers_tried, first_seen, last_seen,"
+                " times_seen FROM import_drops "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
     def albums_under_provenance(
         self, source: str, source_artist_id: str,
     ) -> list[int]:
