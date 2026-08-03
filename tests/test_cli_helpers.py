@@ -10,6 +10,7 @@ import importlib.util
 import logging
 import os
 import sys
+import tempfile
 import threading
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -879,6 +880,158 @@ class RequestTolerateLogLevelTest(unittest.TestCase):
             res = c.get("/sources/discogs/artists/1", tolerate=(404,))
         self.assertEqual(res.status_code, 500)
         self.assertIn(logging.ERROR, self._levels_for(cm.records, "discogs/artists/1"))
+
+
+# A real, syncable MP3: MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding
+# gives 417-byte frames, and mutagen needs several CONSECUTIVE valid frames
+# before it will report a duration. A lone header followed by zeros raises
+# HeaderNotFoundError -- and since duration is read from the decoded audio
+# header rather than a tag, a fixture that cannot be decoded silently tests
+# nothing.
+_MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
+_SILENT_MP3 = _MP3_FRAME * 40      # ~1.04 s
+
+
+class ReleaseKeyReadingTest(unittest.TestCase):
+    """Frame names verified against beets' own MediaFile, not assumed.
+
+    isrc -> TSRC, barcode -> TXXX:BARCODE, catalognum -> TXXX:CATALOGNUMBER
+    *or* TXXX:CATALOGID *or* TXXX:DISCOGS_CATALOG, label -> TPUB and
+    TXXX:label. Duration is not a tag at all -- TLEN is absent everywhere --
+    so it comes from the decoded audio header.
+    """
+
+    @staticmethod
+    def _tagged(directory, **frames):
+        """Write a minimal MP3 carrying the requested frames."""
+        from mutagen.id3 import ID3, TPUB, TSRC, TXXX
+        path = Path(directory) / "01 Track.mp3"
+        path.write_bytes(_SILENT_MP3)
+        tags = ID3()
+        if "isrc" in frames:
+            tags.add(TSRC(encoding=3, text=[frames["isrc"]]))
+        if "label_tpub" in frames:
+            tags.add(TPUB(encoding=3, text=[frames["label_tpub"]]))
+        for desc in ("BARCODE", "CATALOGNUMBER", "CATALOGID",
+                     "DISCOGS_CATALOG", "label"):
+            if desc in frames:
+                tags.add(TXXX(encoding=3, desc=desc, text=[frames[desc]]))
+        tags.save(str(path))
+        return path
+
+    def _keys(self, path):
+        from mutagen.id3 import ID3, ID3NoHeaderError
+        return cli._read_release_keys_from_file(path, ID3, ID3NoHeaderError)
+
+    def test_reads_isrc_from_tsrc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, isrc="GBDUW0000059")
+            self.assertEqual(self._keys(p).get("isrc"), "GBDUW0000059")
+
+    def test_reads_barcode_and_catalognumber_from_txxx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, BARCODE="724384960629",
+                             CATALOGNUMBER="7243 8496062 9", label="Virgin")
+            keys = self._keys(p)
+            self.assertEqual(keys.get("barcode"), "724384960629")
+            self.assertEqual(keys.get("catalognum"), "7243 8496062 9")
+            self.assertEqual(keys.get("label"), "Virgin")
+
+    def test_reads_the_discogs_catalogue_spellings(self):
+        """P0.7: beets writes CATALOGID and DISCOGS_CATALOG too. A reader
+        matching only CATALOGNUMBER silently misses the Discogs-sourced
+        releases -- the population the catno route is weakest for anyway."""
+        for desc in ("CATALOGID", "DISCOGS_CATALOG"):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = self._tagged(tmp, **{desc: "WAP 300"}, label="Warp")
+                self.assertEqual(
+                    self._keys(p).get("catalognum"), "WAP 300",
+                    f"{desc} must be read as a catalogue number")
+
+    def test_label_falls_back_to_tpub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, label_tpub="Warp")
+            self.assertEqual(self._keys(p).get("label"), "Warp")
+
+    def test_no_label_sentinel_is_not_a_label(self):
+        """Measured in the wild: TPUB carries the literal '[no label]'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, label_tpub="[no label]")
+            self.assertIsNone(self._keys(p).get("label"))
+
+    def test_multi_valued_isrc_is_reduced_to_one(self):
+        """beets joins multi-values with ';' and a track legitimately carries
+        several ISRCs. A joined string is not an identifier -- /ws/2/isrc/
+        and /track/isrc: each resolve ONE and would 404 on the pair."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, isrc="GBAHT1305744;GBDUW0000053")
+            self.assertEqual(self._keys(p).get("isrc"), "GBAHT1305744")
+
+    def test_catno_without_a_label_is_dropped(self):
+        """'001' is thousands of releases across labels; the pair is the key."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp, CATALOGNUMBER="001")
+            self.assertIsNone(self._keys(p).get("catalognum"))
+
+    def test_missing_frames_return_an_empty_dict_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._tagged(tmp)
+            self.assertEqual(self._keys(p), {})
+
+    def test_unreadable_file_degrades_to_empty(self):
+        """mutagen is a hard dep of import-collection but only best-effort
+        for scan; the reference set must degrade to absent, never crash."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "not-audio.mp3"
+            p.write_bytes(b"definitely not an mp3")
+            self.assertEqual(self._keys(p), {})
+
+    def test_absent_id3_module_degrades_to_empty(self):
+        """scan() passes ID3=None when mutagen is missing."""
+        self.assertEqual(
+            cli._read_release_keys_from_file(Path("/nope"), None, None), {})
+
+
+class TrackSignalTest(unittest.TestCase):
+    def _album(self, directory, count=2):
+        from mutagen.id3 import ID3, TIT2
+        for i in range(1, count + 1):
+            path = Path(directory) / f"{i:02d} Track.mp3"
+            path.write_bytes(_SILENT_MP3)
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[f"Song {i}"]))
+            tags.save(str(path))
+        return Path(directory)
+
+    def test_reads_titles_and_durations_for_every_file(self):
+        from mutagen import File as MutagenFile
+        with tempfile.TemporaryDirectory() as tmp:
+            album = self._album(tmp, count=3)
+            titles, durations = cli._read_track_signal(album, MutagenFile)
+        self.assertEqual(titles, ["Song 1", "Song 2", "Song 3"])
+        self.assertEqual(len(durations), 3)
+        self.assertTrue(all(d > 0 for d in durations),
+                        "duration comes from the audio header, not a tag")
+
+    def test_returns_paired_lists_or_nothing(self):
+        """The bridge matches title and duration together, so a partial read
+        must not return lists that do not line up."""
+        from mutagen import File as MutagenFile
+        with tempfile.TemporaryDirectory() as tmp:
+            album = self._album(tmp, count=2)
+            (Path(tmp) / "junk.mp3").write_bytes(b"not audio at all")
+            titles, durations = cli._read_track_signal(album, MutagenFile)
+        self.assertEqual(len(titles), len(durations))
+
+    def test_missing_mutagen_degrades_to_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(cli._read_track_signal(Path(tmp), None), ([], []))
+
+    def test_unreadable_directory_degrades_to_empty(self):
+        from mutagen import File as MutagenFile
+        self.assertEqual(
+            cli._read_track_signal(Path("/definitely/not/here"), MutagenFile),
+            ([], []))
 
 
 if __name__ == "__main__":

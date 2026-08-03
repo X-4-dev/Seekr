@@ -2882,9 +2882,54 @@ _ALBUM_RELEASE_GROUP_ID_DESC = "musicbrainz release group id"
 _ALBUM_ID_DESC = "musicbrainz album id"
 
 
-def _require_collection_deps() -> tuple[Any, Any, Any]:
-    """Lazy-import mutagen + tqdm; print install hint and exit if missing."""
+# Wire-schema version for the reference set sent with POST /artists. MUST
+# equal referenceset.SCHEMA_VERSION on the server; the CLI ships standalone
+# and cannot import that module, so tests/test_reference_set_contract.py is
+# what fails the build when the two drift.
+REFERENCE_SET_VERSION = 1
+
+REFERENCE_RELEASE_KEYS = (
+    "title", "year", "source", "artist_id", "release_id", "release_group_id",
+    "isrc", "barcode", "catalognum", "label",
+    "track_titles", "track_durations",
+)
+
+#: A release carrying only a title is not evidence -- a title is what the
+#: name search already gives us. Mirrors referenceset._EVIDENCE_KEYS.
+_EVIDENCE_KEYS = ("artist_id", "release_id", "release_group_id", "isrc",
+                  "barcode", "catalognum", "track_titles")
+
+#: Values that mean "no label". Kept as a label they would make every such
+#: release agree on catno+label, which is the opposite of an identifier.
+#: Mirrors referenceset._SENTINEL_LABELS.
+_SENTINEL_LABELS = {
+    "", "[no label]", "no label", "not on label", "none", "n/a", "unknown",
+    "[none]", "-",
+}
+
+# Frame names read out of beets' own MediaFile rather than assumed:
+#   isrc       -> TSRC
+#   barcode    -> TXXX:BARCODE
+#   catalognum -> TXXX:CATALOGNUMBER | CATALOGID | DISCOGS_CATALOG
+#   label      -> TPUB and TXXX:label
+# The extra catalogue spellings matter: a reader matching only CATALOGNUMBER
+# silently misses the Discogs-sourced releases.
+_BARCODE_DESCS = ("barcode", "upc", "ean")
+_CATNO_DESCS = ("catalognumber", "catalogid", "discogs_catalog",
+                "catalog number", "catalognum")
+_LABEL_DESCS = ("label", "publisher")
+
+
+def _require_collection_deps() -> tuple[Any, Any, Any, Any]:
+    """Lazy-import mutagen + tqdm; print install hint and exit if missing.
+
+    Returns (ID3, ID3NoHeaderError, tqdm, MutagenFile). The fourth is
+    mutagen's format-sniffing loader, which is the only way to get a track's
+    DURATION: TLEN is absent in practice, so duration comes from the decoded
+    audio header rather than from any tag.
+    """
     try:
+        from mutagen import File as MutagenFile  # noqa: WPS433
         from mutagen.id3 import ID3, ID3NoHeaderError  # noqa: WPS433
         from tqdm import tqdm  # noqa: WPS433
     except ImportError as exc:
@@ -2893,7 +2938,7 @@ def _require_collection_deps() -> tuple[Any, Any, Any]:
             f"`seekr import-collection` needs the `{missing}` package.\n"
             f"  Install both with:  pip install mutagen tqdm"
         )
-    return ID3, ID3NoHeaderError, tqdm
+    return ID3, ID3NoHeaderError, tqdm, MutagenFile
 
 
 def _split_multi_value(raw: str) -> list[str]:
@@ -2908,6 +2953,214 @@ def _split_multi_value(raw: str) -> list[str]:
     else:
         parts = [raw.strip()]
     return [p for p in parts if p]
+
+
+def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
+    """The same release keys from a non-ID3 file (FLAC, Ogg, Opus).
+
+    FLAC stores these in Vorbis comments under their plain names -- `isrc`,
+    `barcode`, `catalognumber`, `label` -- rather than in ID3 frames, so the
+    ID3 reader sees nothing at all on one. The rest of this CLI's tag readers
+    are ID3-only by design (the collection is 99.97% MP3), but the release
+    keys are worth reading wherever they are: every album the download
+    pipeline imports arrives in whatever format the peer had, and in practice
+    that is mostly FLAC.
+    """
+    if MutagenFile is None:
+        return {}
+    try:
+        handle = MutagenFile(str(path))
+        tags = getattr(handle, "tags", None)
+        if not tags:
+            return {}
+        flat: dict[str, str] = {}
+        for key in tags.keys():
+            name = str(key).strip().lower()
+            value = tags.get(key)
+            if isinstance(value, list):
+                value = ";".join(str(v) for v in value)
+            value = str(value or "").strip()
+            if value and name not in flat:
+                flat[name] = value
+    except Exception:
+        return {}
+
+    out: dict = {}
+    if flat.get("isrc"):
+        out["isrc"] = flat["isrc"]
+    for name in _BARCODE_DESCS:
+        if flat.get(name):
+            out["barcode"] = flat[name]
+            break
+    for name in _CATNO_DESCS:
+        if flat.get(name):
+            out["catalognum"] = flat[name]
+            break
+    for name in _LABEL_DESCS:
+        if flat.get(name):
+            out["label"] = flat[name]
+            break
+    return out
+
+
+def _read_release_keys_from_file(
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> dict:
+    """Global release identifiers from one file's tags.
+
+    Returns any of ``isrc`` / ``barcode`` / ``catalognum`` / ``label``; an
+    absent or untrustworthy value is simply omitted. Never raises: mutagen is
+    a hard dependency of import-collection but only best-effort for scan, so
+    the reference set must degrade to "absent" rather than abort a scan.
+
+    ID3 first (the collection is 99.97% MP3), falling back to Vorbis comments
+    when the file is not an MP3 or its ID3 tags carry none of these.
+    """
+    tags = None
+    if ID3 is not None:
+        try:
+            tags = ID3(str(path))
+        except (ID3NoHeaderError, Exception):
+            tags = None
+    if tags is None:
+        return _sanitize_release_keys(
+            _read_release_keys_from_vorbis(path, MutagenFile))
+
+    out: dict = {}
+
+    try:
+        isrc = next((str(t).strip()
+                     for frame in tags.getall("TSRC") for t in frame.text
+                     if str(t).strip()), None)
+        if isrc:
+            out["isrc"] = isrc
+    except Exception:
+        pass
+
+    txxx: dict[str, str] = {}
+    try:
+        for frame in tags.getall("TXXX"):
+            desc = (frame.desc or "").strip().lower()
+            value = ";".join(str(t) for t in frame.text).strip()
+            if desc and value and desc not in txxx:
+                txxx[desc] = value
+    except Exception:
+        pass
+
+    for desc in _BARCODE_DESCS:
+        if txxx.get(desc):
+            out["barcode"] = txxx[desc]
+            break
+    for desc in _CATNO_DESCS:
+        if txxx.get(desc):
+            out["catalognum"] = txxx[desc]
+            break
+
+    label = None
+    for desc in _LABEL_DESCS:
+        if txxx.get(desc):
+            label = txxx[desc]
+            break
+    if label is None:
+        try:
+            label = next((str(t).strip()
+                          for frame in tags.getall("TPUB") for t in frame.text
+                          if str(t).strip()), None)
+        except Exception:
+            label = None
+    if label:
+        out["label"] = label
+
+    if not out:
+        # An MP3 with no ID3 release keys, or a file whose ID3 block exists
+        # but is empty of them: still worth a Vorbis look before giving up.
+        vorbis = _read_release_keys_from_vorbis(path, MutagenFile)
+        if vorbis:
+            out = vorbis
+
+    return _sanitize_release_keys(out)
+
+
+def _sanitize_release_keys(keys: dict) -> dict:
+    """Drop values that are present but not usable as identifiers.
+
+    Mirrors referenceset.normalize server-side, and runs in this order for a
+    reason: the sentinel scrub must happen BEFORE the catno+label pairing
+    check, or a catalogue number whose only label is "[no label]" survives
+    alone -- and a bare catno is thousands of releases across labels.
+    """
+    out = dict(keys)
+
+    # beets joins multi-valued tags with ';' -- a track legitimately carries
+    # several ISRCs. A joined string is not an identifier: /ws/2/isrc/ and
+    # /track/isrc: both resolve ONE, and would 404 on the pair. Take the
+    # first, which is beets' own primary.
+    for key in ("isrc", "barcode", "catalognum"):
+        value = out.get(key)
+        if value:
+            parts = _split_multi_value(str(value))
+            if parts:
+                out[key] = parts[0]
+
+    label = out.get("label")
+    if label and label.strip().lower() in _SENTINEL_LABELS:
+        out.pop("label")
+    if "catalognum" in out and "label" not in out:
+        out.pop("catalognum")
+    return {k: v for k, v in out.items() if v}
+
+
+def _read_track_signal(album_dir: Path, MutagenFile) -> tuple:
+    """(titles, durations) for every audio file in one album folder.
+
+    THE EXPENSIVE ONE. Everything else here reads a single sample file per
+    album; this reads them all, turning ~68k parses into ~800k across a full
+    collection. Call it only when the cheap keys produced nothing.
+
+    Duration is NOT a tag -- TLEN is absent in practice -- so it comes from
+    the decoded audio header. Titles and durations are returned as a pair or
+    not at all: the bridge matches them together, and a list that does not
+    line up is worse than no list.
+    """
+    if MutagenFile is None:
+        return [], []
+    try:
+        files = sorted(p for p in album_dir.iterdir()
+                       if p.is_file() and p.suffix.lower() in MUSIC_EXTENSIONS)
+    except (PermissionError, OSError):
+        return [], []
+
+    titles: list[str] = []
+    durations: list[int] = []
+    for path in files:
+        try:
+            handle = MutagenFile(str(path))
+            if handle is None:
+                continue
+            title = ""
+            tag_map = getattr(handle, "tags", None)
+            if tag_map:
+                for key in ("TIT2", "title", "\xa9nam"):
+                    try:
+                        value = tag_map.get(key)
+                    except Exception:
+                        value = None
+                    if value:
+                        first = value[0] if isinstance(value, list) else value
+                        title = str(first).strip()
+                        if title:
+                            break
+            length = int(round(getattr(getattr(handle, "info", None),
+                                       "length", 0) or 0))
+        except Exception:
+            continue
+        if title and length > 0:
+            titles.append(title)
+            durations.append(length)
+
+    if len(titles) != len(durations):
+        return [], []
+    return titles, durations
 
 
 def _classify_id(value: str) -> str:
@@ -3151,6 +3404,17 @@ class AlbumMeta:
     # iTunes "Part of a compilation" flag (ID3 TCMP). Various-artists albums
     # aren't a single artist's release; the importer skips them.
     is_compilation: bool = False
+    # Global release identifiers read off the audio (A3). Absent when the
+    # tagger did not write them. beets writes all four on a confident import.
+    barcode: Optional[str] = None
+    catalognum: Optional[str] = None
+    label: Optional[str] = None
+    isrc: Optional[str] = None
+    # Track titles + durations, populated ONLY when the cheap keys above
+    # produced nothing -- reading them costs one parse per FILE rather than
+    # one per album (~68k becoming ~800k across a collection).
+    track_titles: list[str] = field(default_factory=list)
+    track_durations: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -3173,7 +3437,7 @@ class ResolvedArtist:
 
 
 def _parse_collection(
-    root: Path, ID3, ID3NoHeaderError,
+    root: Path, ID3, ID3NoHeaderError, MutagenFile=None,
 ) -> dict[str, dict[str, AlbumMeta]]:
     collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
 
@@ -3228,12 +3492,16 @@ def _parse_collection(
                 )
                 genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError)
                 is_comp = _read_is_compilation(sample, ID3, ID3NoHeaderError)
+                release_keys = _read_release_keys_from_file(
+                    sample, ID3, ID3NoHeaderError, MutagenFile,
+                )
             else:
                 artist_ids = []
                 rg_ids = []
                 tag_album_ids = []
                 genres = []
                 is_comp = False
+                release_keys = {}
 
             existing = collection[artist_name].get(title)
             cand = AlbumMeta(
@@ -3243,9 +3511,26 @@ def _parse_collection(
                 tag_album_ids=tag_album_ids,
                 genres=genres,
                 is_compilation=is_comp,
+                barcode=release_keys.get("barcode"),
+                catalognum=release_keys.get("catalognum"),
+                label=release_keys.get("label"),
+                isrc=release_keys.get("isrc"),
             )
             if existing is None or (existing.year is None and year is not None):
                 collection[artist_name][title] = cand
+
+        # The expensive read, deferred: an album that already carries a global
+        # identifier needs no tracklist, and most do (beets writes all four
+        # keys on a confident import). This keeps a full import at roughly one
+        # parse per ALBUM instead of one per FILE -- ~68k against ~800k.
+        if MutagenFile is not None:
+            for meta in collection.get(artist_name, {}).values():
+                if (meta.isrc or meta.barcode or meta.catalognum
+                        or meta.mb_release_group_ids or meta.tag_album_ids):
+                    continue
+                meta.track_titles, meta.track_durations = _read_track_signal(
+                    Path(meta.path), MutagenFile,
+                )
 
         if artist_name not in collection or not collection[artist_name]:
             collection.pop(artist_name, None)
@@ -3273,9 +3558,13 @@ def _parse_collection(
 # (read from the TCON frame), and 3 -> 4 when it gained `is_compilation`
 # (the TCMP flag — a cache without it would let cached runs force-fit
 # compilation folders under a single contributor, the very bug the flag
-# prevents). An older cache is missing the newer fields and is silently
-# rejected by _load_scan_cache, forcing a fresh filesystem scan.
-_SCAN_CACHE_VERSION = 4
+# prevents), and 4 -> 5 when it gained the release keys and track signal
+# (barcode/catalognum/label/isrc, track_titles/track_durations — a cache
+# without them would send an EMPTY reference set with every add, which looks
+# exactly like a collection whose files carry no identifiers). An older cache
+# is missing the newer fields and is silently rejected by _load_scan_cache,
+# forcing a fresh filesystem scan.
+_SCAN_CACHE_VERSION = 5
 
 
 def _scan_cache_path(music_root: Path) -> Path:
@@ -3418,6 +3707,12 @@ def _load_scan_cache(
                 tag_album_ids=list(meta.get("tag_album_ids") or []),
                 genres=list(meta.get("genres") or []),
                 is_compilation=bool(meta.get("is_compilation")),
+                barcode=meta.get("barcode"),
+                catalognum=meta.get("catalognum"),
+                label=meta.get("label"),
+                isrc=meta.get("isrc"),
+                track_titles=list(meta.get("track_titles") or []),
+                track_durations=list(meta.get("track_durations") or []),
             )
     return collection
 
@@ -3442,6 +3737,12 @@ def _save_scan_cache(
                     "tag_album_ids": list(meta.tag_album_ids),
                     "genres": list(meta.genres),
                     "is_compilation": meta.is_compilation,
+                    "barcode": meta.barcode,
+                    "catalognum": meta.catalognum,
+                    "label": meta.label,
+                    "isrc": meta.isrc,
+                    "track_titles": list(meta.track_titles),
+                    "track_durations": list(meta.track_durations),
                 }
                 for title, meta in albums.items()
             }
@@ -4647,7 +4948,7 @@ def _run_import_collection(
     music_root: Path, *, dry_run: bool, workers: int, monitor_mode: str,
     rebuild_cache: bool = False, summary_file: Optional[Path] = None,
 ) -> int:
-    ID3, ID3NoHeaderError, tqdm = _require_collection_deps()
+    ID3, ID3NoHeaderError, tqdm, MutagenFile = _require_collection_deps()
 
     collection: Optional[dict[str, dict[str, AlbumMeta]]] = None
     if not rebuild_cache:
@@ -4658,7 +4959,9 @@ def _run_import_collection(
 
     if collection is None:
         log.info("scanning: %s", music_root)
-        collection = _parse_collection(music_root, ID3, ID3NoHeaderError)
+        collection = _parse_collection(
+            music_root, ID3, ID3NoHeaderError, MutagenFile,
+        )
         if collection:
             _save_scan_cache(music_root, collection)
 
