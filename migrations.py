@@ -1067,6 +1067,49 @@ def _m025_album_discogs_release_id(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m026_album_provenance(conn: sqlite3.Connection) -> None:
+    """Which (source, source_artist_id) each album arrived under.
+
+    upsert_albums merges by (artist_id, normalized_title) and COALESCEs every
+    source's ids onto one row, so after the merge "MusicBrainz returned this"
+    and "Deezer returned this" are indistinguishable on `albums`. That is why
+    a mis-resolved Deezer id was untraceable: 95.7% of album rows come from a
+    sync, and nothing recorded which id fetched them.
+
+    The key includes source_artist_id so an album keeps a record of EVERY id
+    it has arrived under. That is not the collaboration case — albums.artist_id
+    is a single FK with UNIQUE(artist_id, normalized_title), so a collaboration
+    produces separate rows and could never collide here. The real cases are an
+    artist's id changing, a quarantine promote/discard, and a merge re-homing
+    albums.
+
+    `quarantined` lives here rather than on `albums` for the same reason the
+    table exists: a flag on `albums` would be laundered away by the COALESCE
+    merge, while a flag per (album, source, source_artist_id) survives it.
+
+    Nothing is back-filled. Which existing rows came from a guess is not
+    knowable retroactively — m023's origin columns are NULL for all 18,188
+    artists — so provenance starts accumulating from the next sync forward.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_provenance (
+            album_id          INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            source            TEXT    NOT NULL,
+            source_artist_id  TEXT    NOT NULL,
+            origin            TEXT    NOT NULL,
+            quarantined       INTEGER NOT NULL DEFAULT 0,
+            first_seen        TEXT    NOT NULL,
+            PRIMARY KEY (album_id, source, source_artist_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_provenance_artist
+            ON album_provenance(source, source_artist_id);
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1093,6 +1136,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("023_artist_cross_ref_origin", _m023_artist_cross_ref_origin, False),
     ("024_artist_split_findings", _m024_artist_split_findings, False),
     ("025_album_discogs_release_id", _m025_album_discogs_release_id, False),
+    ("026_album_provenance", _m026_album_provenance, False),
 ]
 
 
