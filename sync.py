@@ -894,7 +894,10 @@ def sync_artist(
                 sources, artist["discogs_id"],
                 known_types=db.discogs_known_types(artist_id),
             )
-            db.upsert_albums(artist_id, discogs_records)
+            db.upsert_albums(
+                artist_id, discogs_records,
+                source_artist_id=str(artist["discogs_id"]),
+            )
             report.albums_synced += len(discogs_records)
             catalogues["discogs"] = {
                 "xref": artist["discogs_id"],
@@ -908,7 +911,10 @@ def sync_artist(
     if artist.get("mb_id"):
         try:
             mb_records = _collect_musicbrainz(sources, artist["mb_id"])
-            db.upsert_albums(artist_id, mb_records)
+            db.upsert_albums(
+                artist_id, mb_records,
+                source_artist_id=str(artist["mb_id"]),
+            )
             report.albums_synced += len(mb_records)
             catalogues["musicbrainz"] = {
                 "xref": artist["mb_id"],
@@ -935,7 +941,10 @@ def sync_artist(
             dz_records, deezer_catalog = _collect_deezer(
                 sources, artist["deezer_id"],
             )
-            db.upsert_albums(artist_id, dz_records)
+            db.upsert_albums(
+                artist_id, dz_records,
+                source_artist_id=str(artist["deezer_id"]),
+            )
             report.albums_synced += len(dz_records)
             catalogues["deezer"] = {
                 "xref": artist["deezer_id"],

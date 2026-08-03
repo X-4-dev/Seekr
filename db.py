@@ -1492,6 +1492,9 @@ class Database:
         self,
         artist_id: int,
         records: list[dict],
+        *,
+        source_artist_id: Optional[str] = None,
+        origin: str = "sync",
     ) -> None:
         """
         Upsert a batch of albums in a single transaction.
@@ -1505,12 +1508,19 @@ class Database:
         Discogs contributes two ids because its listing has two item types:
         a master (canonical, de-duplicated tracklist) and a standalone
         release with no master page. Both are stored — see m025.
+
+        `source_artist_id` is the id on the artist row that fetched this
+        batch — every record in one call comes from a single source, which is
+        how the three call sites in sync.py are shaped. Supplying it records
+        provenance (m026); omitting it keeps the old behaviour, so existing
+        callers and tests are unaffected.
         """
         if not records:
             return
 
         rows = []
         aliased: list[tuple] = []
+        aliased_album_ids: list[int] = []
         now = _now()
 
         with self._ro() as conn:
@@ -1553,6 +1563,7 @@ class Database:
                 # Known duplicate title: don't create a second row. Just fold
                 # this source's cross-ref id into the canonical album so its
                 # track sync can use it; the canonical title/metadata stand.
+                aliased_album_ids.append(canonical_id)
                 aliased.append((
                     rec.get("discogs_master_id"),
                     rec.get("discogs_release_id"),
@@ -1659,6 +1670,16 @@ class Database:
                     """,
                     rows,
                 )
+            if source_artist_id is not None:
+                self._record_provenance(
+                    conn,
+                    self._provenance_rows_for_batch(
+                        conn, artist_id, rows, aliased_album_ids, records,
+                        source_artist_id,
+                    ),
+                    origin=origin,
+                    now=now,
+                )
         # New rows move the masthead's album tally (conflict-updates never
         # touch `owned`, but they don't change the count either — only the
         # insert arm matters, and telling them apart costs more than the
@@ -1674,6 +1695,50 @@ class Database:
     # per (album, source, source_artist_id) regardless of origin — so the
     # writer enforces it explicitly or a later sync silently demotes a fact.
     _PROVENANCE_RANK = {"sync": 0, "import": 1, "files": 2}
+
+    def _provenance_rows_for_batch(
+        self,
+        conn: sqlite3.Connection,
+        artist_id: int,
+        rows: list[tuple],
+        aliased_album_ids: list[int],
+        records: list[dict],
+        source_artist_id: str,
+    ) -> list[tuple]:
+        """Resolve the album ids this batch just wrote, for provenance.
+
+        executemany returns no row ids — no lastrowid, no usable RETURNING —
+        so the ids are recovered with one indexed SELECT per chunk on
+        UNIQUE(artist_id, normalized_title), the same index the upsert itself
+        used. A per-row INSERT ... RETURNING loop would give them directly and
+        was rejected: this path carries 1.77M rows and the loop would add a
+        Python round trip to each one.
+
+        Every record in one call comes from a single source — that is how the
+        three sync.py call sites are shaped — so one source_artist_id covers
+        the batch.
+        """
+        source = records[0]["source"] if records else None
+        if source is None:
+            return []
+
+        # rows[] holds the insert/conflict arm; index 2 is normalized_title.
+        titles = [r[2] for r in rows]
+        found: list[tuple] = []
+        for start in range(0, len(titles), 500):
+            chunk = titles[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            found.extend(
+                (r["id"], source, source_artist_id)
+                for r in conn.execute(
+                    f"SELECT id FROM albums WHERE artist_id = ? "
+                    f"AND normalized_title IN ({placeholders})",
+                    [artist_id, *chunk],
+                )
+            )
+        found.extend(
+            (aid, source, source_artist_id) for aid in aliased_album_ids)
+        return found
 
     def _record_provenance(
         self,
