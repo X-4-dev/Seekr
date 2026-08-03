@@ -272,5 +272,221 @@ class MergeRehomesProvenanceTest(_Fixture):
         )
 
 
+class _RetractionFixture(_Fixture):
+    # SourceRegistry's default ordering, lower = better (sync.py:125).
+    PRIORITIES = {"discogs": 0, "musicbrainz": 1, "deezer": 2}
+
+    def _retract(self, source="deezer", sid="dz-99", **kw):
+        return self.db.retract_provenance(
+            source, sid, priorities=self.PRIORITIES, **kw)
+
+    def _album_with(self, title, provenances, *, owned=False):
+        # The record's OWN source decides the provenance row's source --
+        # _provenance_rows_for_batch reads records[0]["source"], not the
+        # caller's intent. Passing the default (musicbrainz) alongside a
+        # deezer source_artist_id would write a phantom
+        # ("musicbrainz", "dz-99") row, and that row is non-quarantined and
+        # not the refuted pair, so it would satisfy the NOT EXISTS guard and
+        # keep every album alive -- making test_owned_album_is_never_deleted
+        # pass for the wrong reason.
+        self.db.upsert_albums(
+            self.artist_id, [_album(title, source=provenances[0][0])],
+            source_artist_id=provenances[0][1], origin="sync")
+        album = [a for a in self.db.get_albums_for_artist(self.artist_id)
+                 if a["title"] == title][0]
+        with self.db._tx() as conn:
+            for source, sid in provenances:
+                conn.execute(
+                    "INSERT OR IGNORE INTO album_provenance VALUES "
+                    "(?,?,?,'sync',0,'x')", (album["id"], source, sid))
+            conn.execute(
+                "UPDATE albums SET deezer_album_id = 555, owned = ? "
+                "WHERE id = ?", (1 if owned else 0, album["id"]))
+        return album["id"]
+
+
+class RetractionTest(_RetractionFixture):
+    def test_album_with_another_proved_source_survives(self):
+        """23% of album rows carry ids from two or more sources. Deleting
+        them on a single refutation is the bug this rule exists to prevent."""
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        result = self._retract()
+        self.assertEqual(result["albums_deleted"], 0)
+        self.assertEqual(result["albums_kept"], 1)
+        self.assertTrue(self.db.get_album(album_id))
+
+    def test_survivor_loses_the_refuted_sources_id(self):
+        """Leaving it lets track sync keep fetching from the refuted id --
+        the retraction would remove the evidence and keep the behaviour."""
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        self._retract()
+        self.assertIsNone(self.db.get_album(album_id)["deezer_album_id"])
+
+    def test_sole_provenance_and_unowned_is_deleted(self):
+        album_id = self._album_with("Only Deezer", [("deezer", "dz-99")])
+        result = self._retract()
+        self.assertEqual(result["albums_deleted"], 1)
+        self.assertIsNone(self.db.get_album(album_id))
+
+    def test_owned_album_is_never_deleted(self):
+        """An owned album is backed by audio on disk. Deleting one is the
+        single thing this design must never do."""
+        album_id = self._album_with(
+            "Owned", [("deezer", "dz-99")], owned=True)
+        result = self._retract()
+        self.assertEqual(result["albums_deleted"], 0)
+        self.assertTrue(self.db.get_album(album_id))
+
+    def test_quarantined_sibling_does_not_rescue_an_album(self):
+        """A quarantined provenance is not evidence (R3), so it cannot be the
+        thing that keeps an album alive."""
+        album_id = self._album_with(
+            "Both Unproved",
+            [("deezer", "dz-99"), ("discogs", "dg-77")])
+        self.db.set_provenance_quarantined(
+            album_id, "discogs", "dg-77", quarantined=True)
+        result = self._retract()
+        self.assertEqual(result["albums_deleted"], 1)
+
+    def test_provenance_row_is_removed_even_when_the_album_survives(self):
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        self._retract()
+        self.assertNotIn(("deezer", "dz-99"), self._prov(album_id))
+
+    def test_dry_run_changes_nothing(self):
+        album_id = self._album_with("Only Deezer", [("deezer", "dz-99")])
+        result = self._retract(dry_run=True)
+        self.assertEqual(result["albums_deleted"], 1)
+        self.assertTrue(self.db.get_album(album_id))
+        self.assertIn(("deezer", "dz-99"), self._prov(album_id))
+
+    def test_deleted_albums_take_their_tracks(self):
+        album_id = self._album_with("Only Deezer", [("deezer", "dz-99")])
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "T"}])
+        self._retract()
+        with self.db._ro() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM tracks WHERE album_id = ?",
+                             (album_id,)).fetchone()[0], 0)
+
+    def test_surviving_album_keeps_its_tracks(self):
+        """The other half of the spec's acceptance, and the one an
+        over-eager cascade would break silently."""
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        self.db.save_tracks(album_id, [
+            {"medium_number": 1, "position": 1, "title": "Angel"}])
+        self._retract()
+        self.assertEqual(len(self.db.get_album_tracks(album_id)), 1)
+
+    def test_unknown_id_is_a_no_op(self):
+        self._album_with("Mezzanine", [("musicbrainz", "mb-art-1")])
+        result = self._retract(sid="nobody")
+        self.assertEqual(result["albums_deleted"], 0)
+        self.assertEqual(result["provenance_rows_removed"], 0)
+
+    def test_deleting_an_album_clears_its_fts_row(self):
+        """m021's album_search_ad trigger fires on delete; a stale FTS row
+        would keep a retracted album searchable."""
+        album_id = self._album_with("Only Deezer", [("deezer", "dz-99")])
+        self._retract()
+        with self.db._ro() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM album_search WHERE rowid = ?",
+                    (album_id,)).fetchone()[0], 0)
+
+
+class RetractionQueryPlanTest(_RetractionFixture):
+    def test_candidates_query_uses_the_reverse_index(self):
+        """Asserted on Database._RETRACTION_CANDIDATES_SQL itself, not on a
+        hand-written copy: a plan checked against a simplified query proves
+        nothing about the one that runs, and composite indexes regress
+        silently. A SCAN here walks a ~1.9M-row table."""
+        with self.db._ro() as conn:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN " + self.db._RETRACTION_CANDIDATES_SQL,
+                ("deezer", "dz-99"),
+            ).fetchall()
+        detail = " ".join(str(tuple(r)) for r in plan)
+        self.assertIn("idx_album_provenance_artist", detail)
+        self.assertNotIn("SCAN album_provenance", detail)
+
+
+class RetractionRelabelTest(_RetractionFixture):
+    """source and source_priority are written as a pair on every upsert arm,
+    so a retraction must recompute them as a pair. A row labelled with the
+    refuted source is a row that lies about where it came from."""
+
+    def _mixed(self):
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET source = 'deezer', source_priority = 2 "
+                "WHERE id = ?", (album_id,))
+        return album_id
+
+    def test_survivor_is_relabelled_to_a_surviving_source(self):
+        album_id = self._mixed()
+        self._retract()
+        self.assertEqual(self.db.get_album(album_id)["source"], "musicbrainz")
+
+    def test_source_priority_moves_with_the_label(self):
+        """Relabelling to musicbrainz while leaving priority 2 makes the row
+        sort as deezer everywhere source_priority is used."""
+        album_id = self._mixed()
+        self._retract()
+        self.assertEqual(
+            self.db.get_album(album_id)["source_priority"],
+            self.PRIORITIES["musicbrainz"])
+
+    def test_the_refuted_source_is_never_chosen_as_the_new_label(self):
+        """Regression for the ordering bug: recomputing BEFORE deleting the
+        refuted provenance rows lets the subquery pick the refuted source
+        itself, and the relabel becomes a no-op that looks like success."""
+        album_id = self._mixed()
+        self._retract()
+        self.assertNotEqual(self.db.get_album(album_id)["source"], "deezer")
+
+    def test_a_row_not_labelled_with_the_refuted_source_is_left_alone(self):
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")])
+        before = self.db.get_album(album_id)
+        self._retract()
+        after = self.db.get_album(album_id)
+        self.assertEqual(after["source"], before["source"])
+        self.assertEqual(after["source_priority"], before["source_priority"])
+
+    def test_a_quarantined_survivor_is_not_used_as_the_new_label(self):
+        """Quarantined provenance is not evidence, so it cannot supply a
+        label either. The album is owned so it survives the retraction on
+        that ground alone -- otherwise nothing non-quarantined remains and
+        it would be deleted rather than relabelled."""
+        album_id = self._album_with(
+            "Mezzanine",
+            [("musicbrainz", "mb-art-1"), ("deezer", "dz-99")], owned=True)
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE albums SET source = 'deezer', source_priority = 2 "
+                "WHERE id = ?", (album_id,))
+        self.db.set_provenance_quarantined(
+            album_id, "musicbrainz", "mb-art-1", quarantined=True)
+        self._retract()
+        album = self.db.get_album(album_id)
+        self.assertIsNotNone(album)
+        self.assertEqual(album["source"], "deezer")
+
+
 if __name__ == "__main__":
     unittest.main()

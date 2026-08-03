@@ -20,7 +20,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, Mapping, Optional, Sequence
 
 import artistmerge
 import artistresolve
@@ -1812,6 +1812,178 @@ class Database:
                 (1 if quarantined else 0, album_id, source,
                  str(source_artist_id)),
             )
+
+    # Which cross-ref column on `albums` each source populates. A retraction
+    # must clear the refuted source's id from a surviving row, or track sync
+    # keeps fetching from an id we have just declared wrong.
+    _SOURCE_ALBUM_ID_COLUMNS = {
+        "musicbrainz": ("mb_release_group_id",),
+        "deezer": ("deezer_album_id",),
+        "discogs": ("discogs_master_id", "discogs_release_id"),
+    }
+
+    # The retraction's entry query, and the reason idx_album_provenance_artist
+    # exists. Named so the query-plan test asserts on the string the method
+    # actually runs — a partial or composite index regresses silently, and a
+    # plan checked against a hand-simplified query proves nothing about this
+    # one. album_provenance is the order of `albums` itself (~1.9M rows), so a
+    # SCAN here is not a slow path, it is an unusable one.
+    _RETRACTION_CANDIDATES_SQL = (
+        "SELECT album_id FROM album_provenance "
+        "WHERE source = ? AND source_artist_id = ?"
+    )
+
+    def retract_provenance(
+        self,
+        source: str,
+        source_artist_id: str,
+        *,
+        priorities: Mapping[str, int],
+        dry_run: bool = False,
+    ) -> dict:
+        """Remove what arrived under a refuted (source, source_artist_id).
+
+        NOT "delete every album carrying this provenance": upsert_albums
+        COALESCEs several sources' ids onto one row, and 23.0% of album rows
+        carry ids from two or more sources. Deleting those would take out
+        albums still legitimately in a proved source's catalogue.
+
+        An album is deleted only when the refuted id is its SOLE surviving
+        non-quarantined provenance AND it is not owned. An owned album is
+        backed by audio on disk and is never deleted. Everything else keeps
+        its row, loses the refuted source's cross-ref id, and has its
+        source/source_priority recomputed from the provenance that remains.
+
+        `priorities` maps source -> rank, lower = better, as SourceRegistry
+        builds it from SOURCE_PRIORITY. It has to be supplied: priority is
+        user-configured at runtime, and albums.source_priority is already
+        MIN-ed across sources so it cannot be decomposed back into one here.
+        """
+        source_artist_id = str(source_artist_id)
+        with self._tx() as conn:
+            candidates = [r["album_id"] for r in conn.execute(
+                self._RETRACTION_CANDIDATES_SQL,
+                (source, source_artist_id),
+            )]
+            if not candidates:
+                return {"albums_deleted": 0, "albums_kept": 0,
+                        "provenance_rows_removed": 0, "artists_touched": []}
+
+            placeholders = ",".join("?" * len(candidates))
+            doomed = [r["id"] for r in conn.execute(
+                f"""
+                SELECT a.id FROM albums a
+                WHERE a.id IN ({placeholders})
+                  AND a.owned = 0
+                  AND NOT EXISTS (
+                    SELECT 1 FROM album_provenance q
+                    WHERE q.album_id = a.id
+                      AND NOT (q.source = ? AND q.source_artist_id = ?)
+                      AND q.quarantined = 0
+                  )
+                """,
+                [*candidates, source, source_artist_id],
+            )]
+            kept = [aid for aid in candidates if aid not in set(doomed)]
+
+            # Collected before the delete — afterwards the rows are gone.
+            artists = [r["artist_id"] for r in conn.execute(
+                f"SELECT DISTINCT artist_id FROM albums "
+                f"WHERE id IN ({placeholders})", candidates,
+            )]
+
+            if dry_run:
+                return {
+                    "albums_deleted": len(doomed),
+                    "albums_kept": len(kept),
+                    "provenance_rows_removed": len(candidates),
+                    "artists_touched": artists,
+                }
+
+            if doomed:
+                doomed_ph = ",".join("?" * len(doomed))
+                # tracks, album_genres, album_aliases and album_files cascade;
+                # m021's album_search_ad trigger clears the FTS row.
+                conn.execute(
+                    f"DELETE FROM albums WHERE id IN ({doomed_ph})", doomed)
+
+            # Delete the refuted provenance BEFORE recomputing the survivors'
+            # labels, so "the provenance that survives" is literally what the
+            # table holds. Recomputing first would let the subquery below pick
+            # the refuted source as the new label, since its row is still
+            # there. This also runs whether or not the album survived.
+            conn.execute(
+                "DELETE FROM album_provenance "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, source_artist_id),
+            )
+
+            if kept:
+                kept_ph = ",".join("?" * len(kept))
+                for column in self._SOURCE_ALBUM_ID_COLUMNS.get(source, ()):
+                    conn.execute(
+                        f"UPDATE albums SET {column} = NULL "
+                        f"WHERE id IN ({kept_ph})", kept)
+
+                # The row's source label and its priority rank are written as
+                # a pair on every upsert arm, so they are recomputed as a pair
+                # here. Ordering is by the caller's configured priority, NOT
+                # by first_seen: first_seen is arrival order, while
+                # source_priority is a preference ranking, and sorting a
+                # preference by arrival time silently inverts it.
+                #
+                # Source names are bound, not interpolated: they arrive from a
+                # caller-supplied mapping, and this is the one place here that
+                # would otherwise build SQL from a dict key.
+                ranked = sorted(priorities.items(), key=lambda kv: kv[1])
+                case_sql = (
+                    "CASE p.source "
+                    + " ".join("WHEN ? THEN ?" for _ in ranked)
+                    + " ELSE 99 END"
+                )
+                case_params = [
+                    value for src, rank in ranked for value in (src, rank)]
+                conn.execute(
+                    f"""
+                    UPDATE albums SET
+                        source = COALESCE((
+                            SELECT p.source FROM album_provenance p
+                             WHERE p.album_id = albums.id
+                               AND p.quarantined = 0
+                             ORDER BY {case_sql} LIMIT 1
+                        ), albums.source),
+                        source_priority = COALESCE((
+                            SELECT {case_sql} FROM album_provenance p
+                             WHERE p.album_id = albums.id
+                               AND p.quarantined = 0
+                             ORDER BY {case_sql} LIMIT 1
+                        ), albums.source_priority)
+                    WHERE id IN ({kept_ph}) AND source = ?
+                    """,
+                    # Three copies: the first subquery's ORDER BY, then the
+                    # second's SELECT and its ORDER BY, in textual order.
+                    [*case_params, *case_params, *case_params,
+                     *kept, source],
+                )
+
+            # artist_genres is materialised and nothing refreshes it when an
+            # album's genre links cascade away. Done INSIDE the transaction,
+            # matching every existing caller — so the deletion and the
+            # re-derivation commit together and a crash between them cannot
+            # leave the table describing albums that no longer exist.
+            for artist_id in artists:
+                self._refresh_artist_genres_for(conn, artist_id)
+
+        # Album rows and their genre links moved, so both caches are stale.
+        self._genre_cache = None
+        self._stats_cache = None
+
+        return {
+            "albums_deleted": len(doomed),
+            "albums_kept": len(kept),
+            "provenance_rows_removed": len(candidates),
+            "artists_touched": artists,
+        }
 
     def _rehome_provenance(
         self,
