@@ -14,7 +14,12 @@ from unittest.mock import patch
 
 import requests
 
-from sources import MAX_RETRY_AFTER, BaseClient, RateLimiter
+from sources import (
+    MAX_RETRY_AFTER,
+    BaseClient,
+    RateLimiter,
+    SourceUnavailable,
+)
 
 
 class _FakeResp:
@@ -245,6 +250,125 @@ class RateLimiterTest(unittest.TestCase):
             rl.acquire()
         # window_seconds + 5 second backoff when out of budget.
         self.assertGreaterEqual(slept.call_args.args[0], 60)
+
+
+class GetJsonStrictTest(unittest.TestCase):
+    """get_json collapses 404, 500, timeouts and non-JSON bodies all into
+    None. Identification has to tell "the source answered, nothing found"
+    from "the source did not answer": the first is evidence, the second is an
+    outage, and treating an outage as a refusal is what silently deletes a
+    real artist on the add path (drop_if_empty removes a row that synced zero
+    albums *without errors*)."""
+
+    def test_200_returns_body(self):
+        c = _client([_FakeResp(200, {"id": "abc"})])
+        self.assertEqual(c.get_json_strict("http://x"), {"id": "abc"})
+
+    def test_404_returns_none(self):
+        c = _client([_FakeResp(404, text="not found")])
+        self.assertIsNone(c.get_json_strict("http://x"))
+
+    def test_500_raises(self):
+        c = _client([_FakeResp(500, text="boom")])
+        with self.assertRaises(SourceUnavailable):
+            c.get_json_strict("http://x")
+
+    def test_read_timeout_raises(self):
+        c = _client([requests.exceptions.ReadTimeout("slow")])
+        with self.assertRaises(SourceUnavailable):
+            c.get_json_strict("http://x")
+
+    def test_connect_timeout_raises(self):
+        c = _client([requests.exceptions.ConnectTimeout("slow")])
+        with self.assertRaises(SourceUnavailable):
+            c.get_json_strict("http://x")
+
+    def test_non_json_body_raises(self):
+        """A 200 carrying HTML is an edge/WAF interstitial, not an answer."""
+        c = _client([_FakeResp(200, raise_json=True, text="<html>")])
+        with self.assertRaises(SourceUnavailable):
+            c.get_json_strict("http://x")
+
+    def test_not_found_statuses_is_configurable(self):
+        """Some endpoints answer an unknown key with 400 rather than 404."""
+        c = _client([_FakeResp(400, text="bad key")])
+        self.assertIsNone(
+            c.get_json_strict("http://x", not_found_statuses=(400, 404)))
+
+    def test_default_does_not_swallow_400(self):
+        c = _client([_FakeResp(400, text="bad key")])
+        with self.assertRaises(SourceUnavailable):
+            c.get_json_strict("http://x")
+
+    def test_message_names_the_source_and_status(self):
+        """The exception is the only trace of a lookup we refused to trust."""
+        c = _client([_FakeResp(503, text="down")])
+        with self.assertRaises(SourceUnavailable) as caught:
+            c.get_json_strict("http://x")
+        self.assertIn("503", str(caught.exception))
+
+    def test_throttle_retry_is_still_honoured(self):
+        """A 429 must back off and retry on the same lane before any verdict
+        is reached — get_json_strict must not bypass that by reading the
+        first status it sees."""
+        c = _client([
+            _FakeResp(429, headers={"Retry-After": "0"}),
+            _FakeResp(200, {"ok": True}),
+        ])
+        with patch("sources.time.sleep"):
+            self.assertEqual(c.get_json_strict("http://x"), {"ok": True})
+
+    def test_get_json_contract_is_unchanged(self):
+        """get_json_strict is built by extracting a shared implementation, so
+        this pins the old behaviour: still None for every failure mode."""
+        for outcome in (
+            _FakeResp(404, text="missing"),
+            _FakeResp(500, text="boom"),
+            _FakeResp(200, raise_json=True),
+            requests.exceptions.ReadTimeout("slow"),
+        ):
+            self.assertIsNone(_client([outcome]).get_json("http://x"))
+
+
+class GetJsonStrictConcurrencyTest(unittest.TestCase):
+    """BaseClient is driven from up to max_workers threads through the lane
+    pool, so no per-call state may live on the instance. An earlier design
+    stashed a status callback on `self`; two threads would have clobbered
+    each other and a plain get_json on a third would have fired the wrong
+    one."""
+
+    def test_concurrent_strict_and_plain_calls_do_not_interfere(self):
+        import threading
+
+        results = []
+        errors = []
+
+        def hammer(fn, expected):
+            for _ in range(50):
+                try:
+                    c = _client([_FakeResp(*expected)])
+                    results.append(fn(c))
+                except Exception as exc:  # noqa: BLE001 - recorded, asserted below
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(
+                target=hammer,
+                args=(lambda c: c.get_json("http://x"), (200, {"a": 1}))),
+            threading.Thread(
+                target=hammer,
+                args=(lambda c: c.get_json_strict("http://x"), (200, {"a": 1}))),
+            threading.Thread(
+                target=hammer,
+                args=(lambda c: c.get_json("http://x"), (404, None))),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 150)
 
 
 if __name__ == "__main__":

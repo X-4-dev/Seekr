@@ -59,6 +59,19 @@ DEFAULT_READ_TIMEOUT = 30
 MAX_RETRY_AFTER = 300
 
 
+class SourceUnavailable(RuntimeError):
+    """A source did not answer: transport failure, 5xx, a throttle that
+    outlived its retry, or a body that was not JSON.
+
+    Deliberately distinct from a 404. `get_json` returns None for both, which
+    is the right contract for a sync loop that just skips the album — but
+    identification treats "not found" as *evidence*, and evidence must never
+    be derived from an outage. A refused id is recorded and the artist may be
+    dropped, so a 503 read as "this release does not exist" deletes a real
+    artist. See get_json_strict.
+    """
+
+
 @dataclass(slots=True)
 class RemoteAlbum:
     """Normalized release record returned by a source's list_albums()."""
@@ -348,6 +361,72 @@ class BaseClient:
         lane's rate limiter and logs + returns None on permanent failures
         rather than raising, so sync loops stay resilient to single-call
         failures.
+
+        Every failure mode collapses to None, which is the right contract for
+        a sync loop that just skips the album. Callers that must tell "the
+        source answered, nothing found" from "the source did not answer" —
+        identification does — use get_json_strict instead.
+        """
+        body, _status = self._get_json_with_status(
+            url, params=params, headers=headers,
+            rate_limit_header=rate_limit_header,
+        )
+        return body
+
+    def get_json_strict(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        rate_limit_header: Optional[str] = None,
+        not_found_statuses: tuple[int, ...] = (404,),
+    ) -> Optional[dict]:
+        """
+        GET a URL, distinguishing "answered, nothing found" from "did not
+        answer".
+
+        Returns the parsed body on success, None when the response carried a
+        status in `not_found_statuses`, and raises SourceUnavailable for
+        everything else — 5xx, transport failure, a non-JSON body, or a
+        throttle that outlived its retry.
+
+        This exists because identification treats "not found" as *evidence*.
+        A refused id is recorded and the artist may be dropped (the add path's
+        drop_if_empty deletes a row that synced zero albums without errors),
+        so an outage read as a refusal deletes a real artist. get_json cannot
+        make that distinction: it maps 404, 500 and a read timeout all to None.
+        """
+        body, status = self._get_json_with_status(
+            url, params=params, headers=headers,
+            rate_limit_header=rate_limit_header,
+        )
+        if body is not None:
+            return body
+        if status is not None and status in not_found_statuses:
+            return None
+        raise SourceUnavailable(
+            f"{self.source_name}: GET {url} did not answer "
+            f"(status={status if status is not None else 'transport failure'})"
+        )
+
+    def _get_json_with_status(
+        self,
+        url: str,
+        params: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        rate_limit_header: Optional[str] = None,
+    ) -> tuple[Optional[dict], Optional[int]]:
+        """The shared implementation behind get_json and get_json_strict.
+
+        Returns (body, status). `status` is the HTTP status of the response
+        that produced the verdict — after any throttle retry, so it describes
+        the attempt that actually counted — or None when no response was
+        obtained at all (connect/read timeout, connection error).
+
+        The status is returned rather than stashed on the instance: this
+        client is driven from up to max_workers threads through the lane
+        pool, so any per-call state on `self` would be clobbered by a
+        concurrent caller.
         """
         with self._pool.borrow() as lane:
             lane.limiter.acquire()
@@ -364,13 +443,13 @@ class BaseClient:
                     "[%s] GET %s connect timeout (limit=%ss): %s",
                     self.source_name, url, self.timeout[0], exc,
                 )
-                return None
+                return None, None
             except requests.exceptions.ReadTimeout as exc:
                 log.error(
                     "[%s] GET %s read timeout (limit=%ss): %s",
                     self.source_name, url, self.timeout[1], exc,
                 )
-                return None
+                return None, None
             except requests.RequestException as exc:
                 # urllib3 wraps MaxRetryError around the underlying cause; check
                 # it so we can log a useful timeout value even after retries.
@@ -391,7 +470,7 @@ class BaseClient:
                     kind = "read timeout (all retries exhausted)"
                     limit_str = f" (per-attempt limit={self.timeout[1]}s)"
                 log.error("[%s] GET %s %s%s: %s", self.source_name, url, kind, limit_str, exc)
-                return None
+                return None, None
 
             if resp.status_code in self._throttle_statuses:
                 hits = self._record_rate_limit()
@@ -418,7 +497,7 @@ class BaseClient:
                     )
                 except requests.RequestException as exc:
                     log.error("[%s] GET %s retry failed: %s", self.source_name, url, exc)
-                    return None
+                    return None, None
 
             if rate_limit_header:
                 lane.limiter.update_from_headers(resp.headers.get(rate_limit_header))
@@ -428,13 +507,16 @@ class BaseClient:
                     "[%s] GET %s -> %s: %s",
                     self.source_name, url, resp.status_code, resp.text[:200],
                 )
-                return None
+                return None, resp.status_code
 
             try:
-                return resp.json()
+                return resp.json(), resp.status_code
             except ValueError:
                 log.warning("[%s] GET %s returned non-JSON body", self.source_name, url)
-                return None
+                # Status deliberately dropped: a 200 carrying HTML is an
+                # edge/WAF interstitial, not an answer, and reporting the 200
+                # would let get_json_strict treat it as one.
+                return None, None
 
 
 # ---------------------------------------------------------------------------
