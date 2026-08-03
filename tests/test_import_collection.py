@@ -606,5 +606,122 @@ class ProcessCollectionArtistPathTest(unittest.TestCase):
             [p for p in client.posts if p[0].endswith("/own")], [])
 
 
+class ReferenceSetPayloadTest(unittest.TestCase):
+    """A3: the evidence an owned artist arrives with, built from every folder
+    it has rather than only the album being resolved."""
+
+    def test_build_uses_every_album_the_artist_has(self):
+        """R9's two-release corroboration needs more than the album being
+        resolved, and _process_collection_artist already holds them all."""
+        albums = {
+            "Discovery": cli.AlbumMeta(
+                title="Discovery", year=2001, path="/a",
+                mb_release_group_ids=["rg-1"]),
+            "Homework": cli.AlbumMeta(
+                title="Homework", year=1997, path="/b", barcode="724384960629"),
+        }
+        payload = cli._build_reference_set(albums)
+        self.assertEqual(payload["version"], cli.REFERENCE_SET_VERSION)
+        self.assertEqual(payload["origin"], "files")
+        self.assertEqual(len(payload["releases"]), 2)
+
+    def test_compilations_are_excluded(self):
+        """Spec 5.8 trap 1: a various-artists release resolves to 'Various
+        Artists' or an arbitrary contributor and would argue for the wrong
+        artist."""
+        albums = {
+            "Now 42": cli.AlbumMeta(
+                title="Now 42", year=1999, path="/a",
+                is_compilation=True, barcode="724384960629"),
+        }
+        self.assertEqual(cli._build_reference_set(albums)["releases"], [])
+
+    def test_a_release_with_no_evidence_is_omitted(self):
+        """A title alone is what the name search already gives us."""
+        albums = {"X": cli.AlbumMeta(title="X", year=2000, path="/a")}
+        self.assertEqual(cli._build_reference_set(albums)["releases"], [])
+
+    def test_track_signal_alone_counts_as_evidence(self):
+        """It is the bridge's input, and an owned folder with no release key
+        still supplies it."""
+        albums = {"X": cli.AlbumMeta(
+            title="X", year=2000, path="/a",
+            track_titles=["A", "B"], track_durations=[100, 200])}
+        releases = cli._build_reference_set(albums)["releases"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0]["track_titles"], ["A", "B"])
+
+    def test_namespace_travels_with_the_keys(self):
+        """13.28: a catno is a key only inside its own source's namespace, so
+        A5 must know which source issued the spelling."""
+        albums = {"Discovery": cli.AlbumMeta(
+            title="Discovery", year=2001, path="/a",
+            artist_ids=["c8b03190-306c-4120-bb0b-6f2ebfc06ea9"],
+            catalognum="7243 8496062 9", label="Virgin")}
+        release = cli._build_reference_set(albums)["releases"][0]
+        self.assertEqual(release["source"], "musicbrainz")
+        self.assertEqual(release["artist_id"],
+                         "c8b03190-306c-4120-bb0b-6f2ebfc06ea9")
+
+    def test_a_numeric_artist_id_gets_no_namespace(self):
+        """Numeric means Deezer OR Discogs and the tag does not say which.
+        Unset makes A5 skip the catno route; a wrong guess makes it look up
+        nonsense in the wrong namespace."""
+        albums = {"X": cli.AlbumMeta(
+            title="X", year=2000, path="/a", artist_ids=["4085"],
+            catalognum="ABC 1", label="Verve")}
+        release = cli._build_reference_set(albums)["releases"][0]
+        self.assertNotIn("source", release)
+        self.assertEqual(release["artist_id"], "4085")
+
+    def test_empty_collection_yields_an_empty_envelope(self):
+        payload = cli._build_reference_set({})
+        self.assertEqual(payload["releases"], [])
+        self.assertEqual(payload["version"], cli.REFERENCE_SET_VERSION)
+
+
+class ReferenceSetIsSentTest(unittest.TestCase):
+    def test_reference_set_rides_along_with_post_artists(self):
+        client = _FakeClient(post_map={"/artists": {"artist_id": 7}})
+        ctx = _ctx(client)
+        resolved = cli.ResolvedArtist(
+            source="musicbrainz", source_artist_id="mb-1", name="Daft Punk",
+            mb_id="mb-1",
+            reference_set={"version": cli.REFERENCE_SET_VERSION,
+                           "origin": "files",
+                           "releases": [{"barcode": "724384960629"}]},
+        )
+        cli._add_resolved_artist(ctx, resolved)
+        body = [p[1] for p in client.posts if p[0] == "/artists"][0]
+        self.assertEqual(body["reference_set"]["releases"][0]["barcode"],
+                         "724384960629")
+
+    def test_an_empty_reference_set_is_not_sent(self):
+        """Omitted rather than sent as an empty envelope: a server too old to
+        know the field ignores it, so a new CLI against an old server loses
+        the evidence and nothing else."""
+        client = _FakeClient(post_map={"/artists": {"artist_id": 7}})
+        ctx = _ctx(client)
+        resolved = cli.ResolvedArtist(
+            source="musicbrainz", source_artist_id="mb-1", name="Daft Punk",
+            mb_id="mb-1",
+            reference_set={"version": cli.REFERENCE_SET_VERSION,
+                           "origin": "files", "releases": []},
+        )
+        cli._add_resolved_artist(ctx, resolved)
+        body = [p[1] for p in client.posts if p[0] == "/artists"][0]
+        self.assertNotIn("reference_set", body)
+
+    def test_no_reference_set_at_all_is_not_sent(self):
+        client = _FakeClient(post_map={"/artists": {"artist_id": 7}})
+        ctx = _ctx(client)
+        resolved = cli.ResolvedArtist(
+            source="musicbrainz", source_artist_id="mb-1", name="Daft Punk",
+            mb_id="mb-1")
+        cli._add_resolved_artist(ctx, resolved)
+        body = [p[1] for p in client.posts if p[0] == "/artists"][0]
+        self.assertNotIn("reference_set", body)
+
+
 if __name__ == "__main__":
     unittest.main()

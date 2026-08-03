@@ -3434,6 +3434,72 @@ class ResolvedArtist:
     # the most popular namesake, and stored unmarked that guess is
     # indistinguishable from an id an operator supplied.
     origins: dict = field(default_factory=dict)
+    # The artist's whole reference set (A3), attached by
+    # _process_collection_artist, which holds every folder before resolving.
+    reference_set: Optional[dict] = None
+
+
+def _reference_release_from_album(meta: AlbumMeta) -> dict:
+    """One AlbumMeta as a wire-shaped reference release.
+
+    The namespace travels with the keys: a catalogue number is only a key
+    inside the source that issued its spelling, so A5 must never fan one
+    string at all three sources. beets writes a whole id triple from exactly
+    one namespace, so classifying the artist id classifies the row.
+    """
+    artist_id = meta.artist_ids[0] if meta.artist_ids else None
+    source = None
+    if artist_id and _classify_id(artist_id) == "musicbrainz":
+        source = "musicbrainz"
+    # A numeric id is Deezer OR Discogs and the tag does not say which. Left
+    # unset rather than guessed: unset makes the server skip the namespaced
+    # routes, a wrong guess makes it look up nonsense in the wrong namespace.
+
+    release: dict = {
+        "title": meta.title,
+        "year": meta.year,
+        "source": source,
+        "artist_id": artist_id,
+        "release_id": meta.tag_album_ids[0] if meta.tag_album_ids else None,
+        "release_group_id": (meta.mb_release_group_ids[0]
+                             if meta.mb_release_group_ids else None),
+        "isrc": meta.isrc,
+        "barcode": meta.barcode,
+        "catalognum": meta.catalognum,
+        "label": meta.label,
+    }
+    if meta.track_titles:
+        release["track_titles"] = list(meta.track_titles)
+        if meta.track_durations:
+            release["track_durations"] = list(meta.track_durations)
+    return {k: v for k, v in release.items() if v not in (None, "", [], {})}
+
+
+def _build_reference_set(albums: dict) -> dict:
+    """Every folder this artist has, as a reference set (A3).
+
+    Not just the album being resolved: _process_collection_artist holds the
+    whole artist directory before anything is resolved, which is what makes
+    the strict two-release corroboration reachable at add time rather than
+    only the single-release fallback.
+
+    Compilations are excluded -- a various-artists release resolves to
+    "Various Artists" or an arbitrary contributor, so including one would
+    argue for the wrong artist. A release carrying only a title is omitted,
+    because a title is what a name search already gives us.
+    """
+    releases = []
+    for meta in albums.values():
+        if getattr(meta, "is_compilation", False):
+            continue
+        release = _reference_release_from_album(meta)
+        if any(key in release for key in _EVIDENCE_KEYS):
+            releases.append(release)
+    return {
+        "version": REFERENCE_SET_VERSION,
+        "origin": "files",
+        "releases": releases,
+    }
 
 
 def _parse_collection(
@@ -4224,6 +4290,12 @@ def _add_resolved_artist(
         # know the field it is ignored (the model does not forbid extras), so
         # a new CLI against an old server loses the origin, nothing else.
         payload["origins"] = resolved.origins
+    if resolved.reference_set and resolved.reference_set.get("releases"):
+        # Omitted when it carries nothing rather than sent as an empty
+        # envelope: a server too old to know the field ignores it (the model
+        # does not forbid extras), so a new CLI against an old server loses
+        # the evidence and nothing else.
+        payload["reference_set"] = resolved.reference_set
 
     created = ctx.client.post("/artists", payload)
     if request_failed(created):
@@ -4265,9 +4337,14 @@ def _add_resolved_artist(
 
 def _resolve_or_add_for_album(
     ctx: _CollectionCtx, artist_dir_name: str, album: AlbumMeta,
+    *, reference_set: Optional[dict] = None,
 ) -> list[int]:
     """For one album: resolve contributing artist(s) and ensure each is
-    monitored. Returns the list of local artist_ids to link the album to."""
+    monitored. Returns the list of local artist_ids to link the album to.
+
+    `reference_set` is the whole artist's evidence (A3), built once by
+    _process_collection_artist from every folder it holds and attached to any
+    artist this call actually adds."""
     resolved_list: list[ResolvedArtist] = []
     if album.artist_ids:
         resolved_list = _resolve_from_tags(ctx, album.artist_ids, artist_dir_name)
@@ -4291,6 +4368,12 @@ def _resolve_or_add_for_album(
                 _bump(ctx, "artists_already_monitored")
                 artist_ids.append(existing.artist_id)
                 continue
+            # One chokepoint for all six ResolvedArtist construction sites:
+            # the evidence belongs to the ARTIST, not to whichever album
+            # happened to resolve it, so it is attached here rather than
+            # threaded through every resolver.
+            if reference_set is not None:
+                resolved.reference_set = reference_set
             added_id = _add_resolved_artist(ctx, resolved)
             if added_id is not None:
                 artist_ids.append(added_id)
@@ -4848,6 +4931,11 @@ def _process_collection_artist(
 
     albums_by_artist: dict[int, list[dict]] = {}
 
+    # Built once, from EVERY folder this artist has. That is what makes the
+    # strict two-release corroboration reachable at add time -- building it
+    # per album would hand the resolver one release and throw the rest away.
+    reference_set = _build_reference_set(albums)
+
     for album in albums.values():
         if album.is_compilation:
             # Various-artists / compilation release: not a single artist's, so
@@ -4855,7 +4943,9 @@ def _process_collection_artist(
             # per-track "could not resolve" warning + unmatched record).
             _bump(ctx, "albums_skipped_compilation_tag")
             continue
-        artist_ids = _resolve_or_add_for_album(ctx, artist_name, album)
+        artist_ids = _resolve_or_add_for_album(
+            ctx, artist_name, album, reference_set=reference_set,
+        )
         if not artist_ids:
             log.warning("could not resolve any artist for %s — %s",
                         artist_name, album.title)
