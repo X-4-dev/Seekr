@@ -3229,17 +3229,31 @@ def bridge_artist_from_tracks(sources, tracks: list) -> Optional[tuple]:
             continue
         want = track["duration_s"]
         for title in trackbridge.title_variants(track["title"]):
+            # Fielded first (precise), then unfielded. Deezer's fielded
+            # syntax answers zero for tracks it plainly has -- measured live:
+            # artist:"Daft Punk" track:"One More Time" returns nothing while
+            # the unfielded form returns the exact recording, duration and
+            # all. Treating the fielded miss as "not on Deezer" would have
+            # silently halved the bridge's reach.
             hits = sources.deezer.search_track(
                 title=title, artist=track["artist"],
+            ) or sources.deezer.search_track(
+                title=title, artist=track["artist"], fielded=False,
             )
             for hit in hits or []:
                 if not trackbridge.accept_candidate(want, hit.get("duration")):
                     continue
-                track_id = hit.get("id")
-                if not track_id:
-                    continue
-                full = sources.deezer.get_track(track_id)
-                isrc = (full or {}).get("isrc")
+                # A0 normalizes a search hit to
+                # {track_id, isrc, title, duration, artist_id, artist_name,
+                #  album_id} -- the ISRC is ALREADY THERE. Fetching the track
+                # again to read it is a wasted request per candidate; only a
+                # hit that somehow lacks one needs get_track.
+                isrc = hit.get("isrc")
+                dz_artist = hit.get("artist_id")
+                if not isrc and hit.get("track_id"):
+                    full = sources.deezer.get_track(hit["track_id"]) or {}
+                    isrc = full.get("isrc")
+                    dz_artist = dz_artist or full.get("artist_id")
                 if not isrc:
                     continue
                 # MusicBrainz first: an MBID is the anchor every other path
@@ -3249,7 +3263,6 @@ def bridge_artist_from_tracks(sources, tracks: list) -> Optional[tuple]:
                 mb_artist = (credited or {}).get("artist_id")
                 if mb_artist:
                     return ("musicbrainz", str(mb_artist))
-                dz_artist = ((full.get("artist") or {}).get("id"))
                 if dz_artist:
                     return ("deezer", str(dz_artist))
     return None
@@ -3271,8 +3284,11 @@ def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):
     if not spotify_artist_id:
         return None
     url = f"https://open.spotify.com/artist/{spotify_artist_id}"
+    # artist_by_url returns {"artist_id", "artist_name"} -- NOT {"id"}.
+    # Reading the wrong key returns None for every artist MusicBrainz does
+    # link, which looks exactly like "no editor linked this one".
     artist = sources.musicbrainz.artist_by_url(url)
-    return (artist or {}).get("id") or None
+    return (artist or {}).get("artist_id") or None
 
 
 def _partition_by_identifier(

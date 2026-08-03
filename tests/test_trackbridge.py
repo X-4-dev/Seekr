@@ -133,14 +133,18 @@ class UsableTrackTest(unittest.TestCase):
 
 
 class _FakeDeezer:
-    def __init__(self, hits=None, track=None, raises=None):
+    def __init__(self, hits=None, track=None, raises=None,
+                 unfielded_hits=None):
         self._hits, self._track, self._raises = hits or [], track, raises
+        self._unfielded = unfielded_hits
         self.searches = []
 
-    def search_track(self, title, artist, limit=10):
-        self.searches.append((title, artist))
+    def search_track(self, title, artist, limit=10, *, fielded=True):
+        self.searches.append((title, artist, fielded))
         if self._raises:
             raise self._raises
+        if not fielded:
+            return self._unfielded or []
         return self._hits
 
     def get_track(self, track_id):
@@ -162,6 +166,59 @@ class _Sources:
         self.deezer, self.musicbrainz = deezer, musicbrainz
 
 
+class SpotifyRouteTest(unittest.TestCase):
+    """Route A: spotify artist id -> MBID via MusicBrainz url relationships.
+
+    The return-shape assertions are the point. artist_by_url answers
+    {"artist_id", "artist_name"}, and reading "id" instead returned None for
+    every artist MusicBrainz DOES link -- indistinguishable from "no editor
+    linked this one", and caught only by driving it against the live API.
+    """
+
+    class _Mb:
+        def __init__(self, result=None, raises=None):
+            self.result, self.raises, self.urls = result, raises, []
+
+        def artist_by_url(self, url):
+            self.urls.append(url)
+            if self.raises:
+                raise self.raises
+            return self.result
+
+    def test_reads_artist_id_not_id(self):
+        import sync
+        mb = self._Mb(result={"artist_id": "056e4f3e", "artist_name": "Daft"})
+        got = sync._mb_artist_from_spotify_id(
+            _Sources(None, mb), "4tZwfgrHOc3mvqYlEYSvVi")
+        self.assertEqual(got, "056e4f3e")
+
+    def test_builds_the_open_spotify_url(self):
+        import sync
+        mb = self._Mb(result=None)
+        sync._mb_artist_from_spotify_id(_Sources(None, mb), "abc123")
+        self.assertEqual(mb.urls,
+                         ["https://open.spotify.com/artist/abc123"])
+
+    def test_unlinked_is_none(self):
+        import sync
+        self.assertIsNone(sync._mb_artist_from_spotify_id(
+            _Sources(None, self._Mb(result=None)), "abc123"))
+
+    def test_blank_id_asks_nothing(self):
+        import sync
+        mb = self._Mb()
+        self.assertIsNone(sync._mb_artist_from_spotify_id(_Sources(None, mb), ""))
+        self.assertEqual(mb.urls, [])
+
+    def test_an_outage_propagates(self):
+        import sync
+        from sources import SourceUnavailable
+        with self.assertRaises(SourceUnavailable):
+            sync._mb_artist_from_spotify_id(
+                _Sources(None, self._Mb(raises=SourceUnavailable("down"))),
+                "abc123")
+
+
 class BridgeIOTest(unittest.TestCase):
     """sync.bridge_artist_from_tracks -- the IO half. The pure rules are
     above; this is about what it asks and what it refuses to conclude."""
@@ -171,17 +228,16 @@ class BridgeIOTest(unittest.TestCase):
 
     def test_resolves_through_isrc_to_a_musicbrainz_artist(self):
         import sync
-        dz = _FakeDeezer(hits=[{"id": 7, "duration": 321}],
-                         track={"isrc": "GBDUW0000059",
-                                "artist": {"id": 27}})
+        dz = _FakeDeezer(hits=[{"track_id": 7, "duration": 321,
+                                "isrc": "GBDUW0000059", "artist_id": 27}])
         mb = _FakeMb(credited={"artist_id": "mb-daft"})
         got = sync.bridge_artist_from_tracks(_Sources(dz, mb), [self.TRACK])
         self.assertEqual(got, ("musicbrainz", "mb-daft"))
 
     def test_falls_back_to_the_deezer_artist_when_mb_has_no_isrc(self):
         import sync
-        dz = _FakeDeezer(hits=[{"id": 7, "duration": 321}],
-                         track={"isrc": "X", "artist": {"id": 27}})
+        dz = _FakeDeezer(hits=[{"track_id": 7, "duration": 321,
+                                "isrc": "X", "artist_id": 27}])
         got = sync.bridge_artist_from_tracks(
             _Sources(dz, _FakeMb(credited=None)), [self.TRACK])
         self.assertEqual(got, ("deezer", "27"))
@@ -190,8 +246,8 @@ class BridgeIOTest(unittest.TestCase):
         """The gate is the whole point: a same-titled track by another act
         must not resolve just because the title matched."""
         import sync
-        dz = _FakeDeezer(hits=[{"id": 7, "duration": 401}],
-                         track={"isrc": "GBDUW0000059"})
+        dz = _FakeDeezer(hits=[{"track_id": 7, "duration": 401,
+                                "isrc": "GBDUW0000059"}])
         got = sync.bridge_artist_from_tracks(
             _Sources(dz, _FakeMb(credited={"artist_id": "mb-x"})),
             [self.TRACK])
@@ -204,8 +260,9 @@ class BridgeIOTest(unittest.TestCase):
         sync.bridge_artist_from_tracks(_Sources(dz, _FakeMb()), [{
             "title": "Do I Do - Extended Mix", "artist": "A",
             "duration_s": 200}])
-        self.assertEqual([t for t, _ in dz.searches],
-                         ["Do I Do - Extended Mix", "Do I Do"])
+        self.assertEqual([t for t, _, _ in dz.searches],
+                         ["Do I Do - Extended Mix", "Do I Do - Extended Mix",
+                          "Do I Do", "Do I Do"])
 
     def test_various_artists_is_never_searched(self):
         import sync
@@ -227,12 +284,14 @@ class BridgeIOTest(unittest.TestCase):
         """Reach compounds per artist: one resolving track settles it, so the
         per-track rates are a floor on the per-artist rate."""
         import sync
-        dz = _FakeDeezer(hits=[{"id": 7, "duration": 999}], track=None)
+        dz = _FakeDeezer(hits=[{"track_id": 7, "duration": 999}], track=None)
         sync.bridge_artist_from_tracks(_Sources(dz, _FakeMb()), [
             {"title": "A", "artist": "X", "duration_s": 100},
             {"title": "B", "artist": "X", "duration_s": 200},
         ])
-        self.assertEqual([t for t, _ in dz.searches], ["A", "B"])
+        # Two searches, not four: the fielded query returned hits, so the
+        # unfielded fallback short-circuits and is never spent.
+        self.assertEqual([t for t, _, _ in dz.searches], ["A", "B"])
 
     def test_an_outage_propagates_rather_than_reading_as_absence(self):
         """The most dangerous confusion in this phase: an outage read as
@@ -243,6 +302,21 @@ class BridgeIOTest(unittest.TestCase):
         with self.assertRaises(SourceUnavailable):
             sync.bridge_artist_from_tracks(
                 _Sources(dz, _FakeMb()), [self.TRACK])
+
+    def test_falls_back_to_an_unfielded_search(self):
+        """Deezer's fielded syntax answers ZERO for tracks it plainly has --
+        measured live on Daft Punk's One More Time, which the unfielded form
+        returns first with the right duration. Treating the fielded miss as
+        "not on Deezer" would have silently halved the bridge's reach."""
+        import sync
+        dz = _FakeDeezer(hits=[],
+                         unfielded_hits=[{"track_id": 7, "duration": 320,
+                                          "isrc": "GBDUW0000059"}])
+        got = sync.bridge_artist_from_tracks(
+            _Sources(dz, _FakeMb(credited={"artist_id": "mb-daft"})),
+            [self.TRACK])
+        self.assertEqual(got, ("musicbrainz", "mb-daft"))
+        self.assertEqual([f for _, _, f in dz.searches], [True, False])
 
     def test_no_tracks_is_simply_unresolved(self):
         import sync

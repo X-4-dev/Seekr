@@ -518,7 +518,8 @@ class DeezerClient(BaseClient):
 
     @cached_lookup()
     def search_track(
-        self, title: str, artist: str, limit: int = 10,
+        self, title: str, artist: str, limit: int = 10, *,
+        fielded: bool = True,
     ) -> list[dict]:
         """Candidate tracks for a title + artist credit, most relevant first.
 
@@ -537,11 +538,22 @@ class DeezerClient(BaseClient):
             return []
         safe_title = title.replace('"', " ").strip()
         safe_artist = artist.replace('"', " ").strip()
+        # `fielded` picks the query shape, and BOTH are needed. Deezer's
+        # fielded syntax is exact and brittle: measured live,
+        # artist:"Radiohead" track:"Creep" answers 3 while
+        # artist:"Daft Punk" track:"One More Time" answers ZERO -- for a
+        # track Deezer plainly has, which the unfielded form returns first
+        # with the right duration. Fielded is the precise shape and is tried
+        # first; the caller falls back to unfielded rather than concluding
+        # the track does not exist.
+        if fielded:
+            query = f'artist:"{safe_artist}" track:"{safe_title}"'
+        else:
+            query = f"{safe_artist} {safe_title}"
         body = self._answered(
             self.get(
                 "/search/track",
-                params={"q": f'artist:"{safe_artist}" track:"{safe_title}"',
-                        "limit": limit},
+                params={"q": query, "limit": limit},
             ),
             "track search",
         )
