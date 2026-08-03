@@ -20,6 +20,7 @@ from . import (
     RemoteArtistMeta,
     RemoteTopTrack,
     RemoteTrack,
+    SourceUnavailable,
 )
 
 log = logging.getLogger(__name__)
@@ -75,6 +76,30 @@ _DEEZER_PER_IP_FLOOR = 0.1
 # proxy, so there is no division by IP count.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=0.2, max_sleep=1.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_DEEZER_PER_IP_FLOOR, max_sleep=1.0, headroom=0)
+
+
+def _normalize_track(raw: Optional[dict]) -> Optional[dict]:
+    """Flatten one Deezer track object into the shape identification uses.
+
+    Returns None for a row carrying no id or no artist. The bridge's entire
+    output is an artist, so a track that cannot name one is not a candidate —
+    and one malformed row in a search page must not lose the good ones.
+    """
+    if not raw or not raw.get("id"):
+        return None
+    artist = raw.get("artist") or {}
+    if not artist.get("id"):
+        return None
+    album = raw.get("album") or {}
+    return {
+        "track_id": int(raw["id"]),
+        "isrc": raw.get("isrc"),
+        "title": raw.get("title"),
+        "duration": int(raw.get("duration") or 0),
+        "artist_id": int(artist["id"]),
+        "artist_name": artist.get("name"),
+        "album_id": int(album["id"]) if album.get("id") else None,
+    }
 
 
 class DeezerClient(BaseClient):
@@ -436,3 +461,90 @@ class DeezerClient(BaseClient):
             params = None
 
         return out[:limit]
+
+    # ------------------------------------------------------------------
+    # Stage 1 / the track bridge — identifier-first lookups
+    # ------------------------------------------------------------------
+
+    def _answered(self, data: Optional[dict], what: str) -> Optional[dict]:
+        """Separate "no such item" from "Deezer did not answer".
+
+        Deezer reports every application-level fault as HTTP 200 with an
+        `error` envelope, so `get` hands them back looking like data. Code
+        800 (DataException) genuinely means the item does not exist — an
+        answer. Every other code is a fault, quota exhaustion being the
+        common one, and must NOT be read as "this identifier is unknown":
+        identification records a refusal and may drop the artist, so an
+        outage mistaken for evidence deletes something real.
+
+        Returns None for a clean not-found, the body when it is usable, and
+        raises otherwise.
+        """
+        if data is None:
+            raise SourceUnavailable(f"deezer: {what} did not answer")
+        err = data.get("error")
+        if isinstance(err, dict):
+            if err.get("code") == _DEEZER_DATA_NOT_FOUND:
+                return None
+            raise SourceUnavailable(
+                f"deezer: {what} returned an error: "
+                f"{err.get('message') or err}"
+            )
+        return data
+
+    def track_by_isrc(self, isrc: str) -> Optional[dict]:
+        """The Deezer track carrying this ISRC, or None if it holds none.
+
+        Deezer's only Stage 1 key: P0.1 dropped `/album/upc:` at 46.7%,
+        while this route answered 100% of 30 real keys.
+        """
+        key = (isrc or "").strip().upper().replace("-", "")
+        if not key:
+            return None
+        body = self._answered(
+            self.get(f"/track/isrc:{key}"), f"ISRC lookup {key}")
+        return _normalize_track(body)
+
+    def get_track(self, track_id: int) -> Optional[dict]:
+        """One track by id — the second half of the bridge, which searches by
+        title and duration and then reads the ISRC off the matched track."""
+        body = self._answered(
+            self.get(f"/track/{int(track_id)}"), f"track {track_id}")
+        return _normalize_track(body)
+
+    def search_track(
+        self, title: str, artist: str, limit: int = 10,
+    ) -> list[dict]:
+        """Candidate tracks for a title + artist credit, most relevant first.
+
+        Deliberately returns *candidates*, not a decision. The caller accepts
+        one only if its duration is within tolerance, which is what keeps the
+        bridge a countable threshold rather than a name judgement — and the
+        measured precision of that gate is ~100% (106/106 on ground truth).
+
+        Quotes in either term are neutralized: an unescaped quote breaks the
+        fielded query and Deezer answers with unrelated results rather than
+        an error, which is a wrong answer instead of a visible failure.
+        """
+        title = (title or "").strip()
+        artist = (artist or "").strip()
+        if not title or not artist:
+            return []
+        safe_title = title.replace('"', " ").strip()
+        safe_artist = artist.replace('"', " ").strip()
+        body = self._answered(
+            self.get(
+                "/search/track",
+                params={"q": f'artist:"{safe_artist}" track:"{safe_title}"',
+                        "limit": limit},
+            ),
+            "track search",
+        )
+        if not body:
+            return []
+        out = []
+        for raw in body.get("data") or []:
+            normalized = _normalize_track(raw)
+            if normalized:
+                out.append(normalized)
+        return out

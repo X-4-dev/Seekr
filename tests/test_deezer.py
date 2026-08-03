@@ -22,6 +22,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from sources import SourceUnavailable
 from sources.deezer import DeezerClient, DeezerError
 from tests.test_base_client import _FakeResp, _FakeSession
 
@@ -452,6 +453,192 @@ class GetArtistMetaTest(unittest.TestCase):
 
     def test_none_on_transport_failure(self):
         self.assertIsNone(self._meta(None))
+
+
+_TRACK_BODY = {
+    "id": 3135556,
+    "isrc": "GBDUW0000059",
+    "title": "Harder Better Faster Stronger",
+    "duration": 224,
+    "artist": {"id": 27, "name": "Daft Punk"},
+    "album": {"id": 302127},
+}
+
+# Deezer reports "no such item" as HTTP 200 with this envelope, so get_json
+# hands it back as a success. Code 800 is DataException -- a real answer.
+_NOT_FOUND_BODY = {
+    "error": {"type": "DataException", "message": "no data", "code": 800},
+}
+
+# Any OTHER error code is a fault, not an answer. Quota exhaustion arrives
+# this way, and reading it as "this ISRC does not exist" would turn an outage
+# into evidence -- the exact failure mode Stage 1 must never have.
+_QUOTA_BODY = {
+    "error": {"type": "Exception", "message": "Quota limit exceeded",
+              "code": 4},
+}
+
+
+class TrackByIsrcTest(unittest.TestCase):
+    """Deezer's only Stage 1 key -- /album/upc: was dropped at 46.7%.
+    Measured 100% answered at n=30."""
+
+    def test_returns_normalized_track(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_TRACK_BODY):
+            self.assertEqual(client.track_by_isrc("GBDUW0000059"), {
+                "track_id": 3135556,
+                "isrc": "GBDUW0000059",
+                "title": "Harder Better Faster Stronger",
+                "duration": 224,
+                "artist_id": 27,
+                "artist_name": "Daft Punk",
+                "album_id": 302127,
+            })
+
+    def test_data_not_found_envelope_is_a_clean_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertIsNone(client.track_by_isrc("ZZZZZ0000000"))
+
+    def test_other_error_envelope_raises(self):
+        """Quota exhaustion is an outage wearing a 200. Treating it as "no
+        such ISRC" would let Stage 1 record a refusal it never earned."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=_QUOTA_BODY):
+            with self.assertRaises(SourceUnavailable):
+                client.track_by_isrc("GBDUW0000059")
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.track_by_isrc("GBDUW0000059")
+
+    def test_isrc_is_normalized_before_the_request(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen["url"] = url
+            return _TRACK_BODY
+
+        with patch.object(client, "get", side_effect=fake):
+            client.track_by_isrc(" gbduw-0000059 ")
+        self.assertEqual(seen["url"], "/track/isrc:GBDUW0000059")
+
+    def test_blank_isrc_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.track_by_isrc(""))
+        get.assert_not_called()
+
+    def test_track_without_an_artist_is_not_an_answer(self):
+        """The artist id is the whole payload of the bridge."""
+        client = _make_client()
+        body = dict(_TRACK_BODY, artist={})
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.track_by_isrc("GBDUW0000059"))
+
+
+class GetTrackTest(unittest.TestCase):
+    def test_returns_normalized_track(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_TRACK_BODY):
+            self.assertEqual(
+                client.get_track(3135556)["isrc"], "GBDUW0000059")
+
+    def test_not_found_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertIsNone(client.get_track(1))
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.get_track(1)
+
+
+class SearchTrackTest(unittest.TestCase):
+    """The first half of the section 5.10 bridge. Returns CANDIDATES: the
+    caller accepts one only if its duration is within tolerance, which is
+    what keeps the decision a countable threshold rather than a name
+    judgement."""
+
+    def test_builds_the_fielded_query_the_probe_measured(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen.update({"url": url, "params": params})
+            return {"data": [_TRACK_BODY]}
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_track("Da Funk", "Daft Punk")
+        self.assertEqual(seen["url"], "/search/track")
+        self.assertEqual(
+            seen["params"]["q"], 'artist:"Daft Punk" track:"Da Funk"')
+
+    def test_returns_every_usable_candidate_in_order(self):
+        client = _make_client()
+        second = dict(_TRACK_BODY, id=2, duration=300)
+        with patch.object(
+            client, "get", return_value={"data": [_TRACK_BODY, second]}
+        ):
+            got = client.search_track("x", "y")
+        self.assertEqual([t["track_id"] for t in got], [3135556, 2])
+
+    def test_quotes_are_neutralized(self):
+        """An unescaped quote breaks the fielded query and Deezer silently
+        returns unrelated results -- a wrong answer, not an error."""
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen["params"] = params
+            return {"data": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_track('12" Mix', 'The "Band"')
+        self.assertNotIn('12" Mix', seen["params"]["q"])
+        self.assertEqual(seen["params"]["q"].count('"'), 4)
+
+    def test_no_results_returns_empty_list(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": []}):
+            self.assertEqual(client.search_track("x", "y"), [])
+
+    def test_data_not_found_envelope_returns_empty_list(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertEqual(client.search_track("x", "y"), [])
+
+    def test_other_error_envelope_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_QUOTA_BODY):
+            with self.assertRaises(SourceUnavailable):
+                client.search_track("x", "y")
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.search_track("x", "y")
+
+    def test_malformed_entry_does_not_lose_the_good_ones(self):
+        client = _make_client()
+        body = {"data": [{"id": None}, {"id": 5, "artist": {}}, _TRACK_BODY]}
+        with patch.object(client, "get", return_value=body):
+            got = client.search_track("x", "y")
+        self.assertEqual([t["track_id"] for t in got], [3135556])
+
+    def test_blank_terms_make_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertEqual(client.search_track("", "Artist"), [])
+            self.assertEqual(client.search_track("Title", ""), [])
+        get.assert_not_called()
 
 
 if __name__ == "__main__":
