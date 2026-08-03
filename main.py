@@ -1097,6 +1097,11 @@ def add_artist(body: ArtistAddRequest):
             deezer_id=body.deezer_id,
             monitor_mode=body.monitor_mode,
             origins=dict(body.origins) if body.origins else None,
+            # exclude_none keeps the payload the shape referenceset.normalize
+            # produces: a key present-but-null is not the same as absent, and
+            # A5 reads presence.
+            reference_set=(body.reference_set.model_dump(exclude_none=True)
+                           if body.reference_set else None),
         )
     except HTTPException:
         raise

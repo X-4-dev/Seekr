@@ -1239,5 +1239,63 @@ class DownloaderRouteTest(_MainFixture):
         self.assertEqual(resp.status_code, 502)
 
 
+class ReferenceSetAcceptanceTest(unittest.TestCase):
+    """A3/D12: POST /artists is where identity is decided, so it is where the
+    evidence has to arrive. Threaded through and logged here; A5 is what will
+    actually consult it."""
+
+    def _post(self, **body):
+        payload = {"source": "musicbrainz", "source_artist_id": "mb-1",
+                   "name": "Videoclub"}
+        payload.update(body)
+        with patch.object(main, "add_and_sync_artist") as add:
+            add.return_value = {"status": "added", "artist_id": 7,
+                                "albums_synced": 0}
+            main.add_artist(main.ArtistAddRequest(**payload))
+        return add.call_args.kwargs
+
+    def test_a_reference_set_reaches_add_and_sync_artist(self):
+        kwargs = self._post(reference_set={
+            "version": 1, "origin": "files",
+            "releases": [{"title": "Euphories", "barcode": "724384960629"}],
+        })
+        self.assertEqual(
+            kwargs["reference_set"]["releases"][0]["barcode"], "724384960629")
+
+    def test_absent_reference_set_passes_none(self):
+        """Every existing caller omits it; they must be unaffected."""
+        self.assertIsNone(self._post()["reference_set"])
+
+    def test_none_valued_fields_are_stripped_before_the_hop(self):
+        """exclude_none keeps the payload the shape referenceset.normalize
+        produces -- a key present-but-null is not the same as absent, and A5
+        reads presence."""
+        kwargs = self._post(reference_set={
+            "version": 1, "origin": "files",
+            "releases": [{"title": "X", "isrc": "GBDUW0000059"}],
+        })
+        release = kwargs["reference_set"]["releases"][0]
+        self.assertNotIn("barcode", release)
+        self.assertEqual(release["isrc"], "GBDUW0000059")
+
+    def test_a_junk_reference_set_is_rejected_by_validation(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="musicbrainz", source_artist_id="mb-1", name="V",
+                reference_set={"releases": "not-a-list"})
+
+
+class ReferenceSetThreadingTest(unittest.TestCase):
+    """add_and_sync_artist accepts the parameter without consulting it."""
+
+    def test_signature_accepts_reference_set(self):
+        import inspect
+        params = inspect.signature(sync.add_and_sync_artist).parameters
+        self.assertIn("reference_set", params)
+        self.assertIsNone(params["reference_set"].default,
+                          "must default to None so existing callers are safe")
+
+
 if __name__ == "__main__":
     unittest.main()

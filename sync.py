@@ -28,6 +28,7 @@ from typing import Optional
 import art_cache
 import artistresolve
 import artistsplit
+import referenceset
 import settings
 from db import Database
 from matching import normalize_title, strip_disambiguation
@@ -1667,6 +1668,7 @@ def add_and_sync_artist(
     resolve_cross_refs: bool = True,
     origins: Optional[dict] = None,
     drop_if_empty: bool = False,
+    reference_set: Optional[dict] = None,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1701,6 +1703,14 @@ def add_and_sync_artist(
     `'name'`. The origin must come from the caller and never be inferred here
     from `source == "musicbrainz"` — that inference is the defect (a guess
     arriving indistinguishable from a fact), not a shortcut around it.
+
+    `reference_set` is the evidence the caller holds for this artist —
+    releases, tracks and tags attributable to it by something other than our
+    own name search. It is threaded through and logged here but **not yet
+    consulted**: A5's identityproof is what will prove an id against it, and
+    it replaces the `resolve_cross_refs` block below rather than adding to it.
+    Wiring it now keeps A5 a change to one function rather than to every
+    caller. Shape: `referenceset.SCHEMA_VERSION` / `origin` / `releases[]`.
     """
     # Every id present as an argument is 'supplied' unless the caller says
     # otherwise; ids resolved further down add their own origin as they are
@@ -1737,6 +1747,19 @@ def add_and_sync_artist(
                 discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
                 origins=cross_ref_origins),
         }
+
+    # The evidence the caller holds for this artist (A3/D12). Recorded here and
+    # NOT consulted: A5's identityproof is what will prove an id against it,
+    # and it replaces the resolve_cross_refs block immediately below. Logging
+    # it now makes the whole path observable end to end before the part that
+    # can refuse an artist exists, and leaves A5 an obvious seam.
+    if reference_set is not None and not referenceset.is_empty(reference_set):
+        log.info(
+            "reference set for %s: %d releases (origin=%s) — not yet "
+            "consulted, see A5",
+            name, len(reference_set.get("releases") or []),
+            reference_set.get("origin"),
+        )
 
     # If the caller didn't supply cross-refs for the other sources, fall back
     # to name-based resolution so the initial sync has IDs to work with — and
