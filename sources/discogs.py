@@ -17,7 +17,15 @@ from typing import Iterator, Mapping, Optional
 
 from matching import normalize_title
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
+from . import (
+    BaseClient,
+    RateLimiter,
+    RemoteAlbum,
+    RemoteArtistMeta,
+    RemoteTrack,
+    SourceUnavailable,
+    barcode_variants,
+)
 
 log = logging.getLogger(__name__)
 
@@ -418,6 +426,111 @@ class DiscogsClient(BaseClient):
             return None
 
         return _parse_tracklist(tracklist) or None
+
+    # ------------------------------------------------------------------
+    # Stage 1 — release-first lookup by a global identifier
+    #
+    # Discogs takes two requests per lookup, unavoidably. Its search results
+    # name the artist only as text inside a "Artist - Title" string, and
+    # Stage 1's entire output is an artist ID — so the matched release has to
+    # be fetched. That is what probe_stage1_endpoints.py did to score
+    # agreement, in its own words: "resolve the release to its artist ids
+    # (not names)".
+    # ------------------------------------------------------------------
+
+    def get_release(self, release_id: int) -> Optional[dict]:
+        """One release, flattened to its ids and global identifiers.
+
+        Returns None when the release names no artist: the artist id is the
+        whole point of the lookup, and a release we cannot attribute is not
+        an answer. Raises SourceUnavailable when Discogs did not respond.
+
+        `barcode`, `catno` and `label` come back too — they are what the
+        pre-insert dedup tier compares when two sources spell one release's
+        title differently.
+        """
+        data = self.get(f"/releases/{int(release_id)}")
+        if data is None:
+            raise SourceUnavailable(
+                f"discogs: release {release_id} did not answer")
+        artists = data.get("artists") or []
+        artist = artists[0] if artists else {}
+        if not data.get("id") or not artist.get("id"):
+            return None
+
+        labels = data.get("labels") or []
+        label = labels[0] if labels else {}
+        barcode = None
+        for identifier in data.get("identifiers") or []:
+            # The identifiers list mixes barcodes with matrix/runout strings,
+            # rights-society codes and mould SIDs. Only one of them is a
+            # global identifier.
+            if (identifier.get("type") or "").strip().lower() == "barcode":
+                barcode = identifier.get("value")
+                break
+
+        master_id = data.get("master_id") or None
+        return {
+            "release_id": int(data["id"]),
+            "master_id": int(master_id) if master_id else None,
+            "artist_id": int(artist["id"]),
+            "artist_name": artist.get("name"),
+            "title": data.get("title"),
+            "label": label.get("name"),
+            "catno": label.get("catno"),
+            "barcode": barcode,
+        }
+
+    def _search_release_id(self, params: dict) -> Optional[int]:
+        """First release id matching a search, or None if nothing matched.
+
+        Discogs answers an unmatched search with 200 and an empty `results`
+        list, so a None from get() is unambiguously an outage and raises
+        rather than reading as "no such release".
+        """
+        merged = {"type": "release", "per_page": 5}
+        merged.update(params)
+        body = self.get("/database/search", params=merged)
+        if body is None:
+            raise SourceUnavailable("discogs: search did not answer")
+        for result in body.get("results") or []:
+            if result.get("id"):
+                return int(result["id"])
+        return None
+
+    def search_by_barcode(self, barcode: str) -> Optional[dict]:
+        """The release carrying this barcode, trying each padding variant.
+
+        Measured 63.3% answered at n=30 — the weakest route kept, and kept
+        because Discogs has only two.
+        """
+        for variant in barcode_variants(barcode):
+            release_id = self._search_release_id({"barcode": variant})
+            if release_id:
+                return self.get_release(release_id)
+        return None
+
+    def search_by_catno_label(
+        self, catno: str, label: str,
+    ) -> Optional[dict]:
+        """The release matching a catalogue number on a label.
+
+        Discogs exposes `catno` and `label` as real search fields, so this
+        narrows at search time rather than after. Measured 90.0% answered at
+        n=30 — Discogs' strongest Stage 1 route.
+
+        Both terms are required: a catalogue number alone collides across
+        labels ("001" is thousands of releases).
+        """
+        catno = (catno or "").strip()
+        label = (label or "").strip()
+        if not catno or not label:
+            return None
+        release_id = self._search_release_id(
+            {"catno": catno, "label": label})
+        if not release_id:
+            return None
+        return self.get_release(release_id)
 
 
 # ---------------------------------------------------------------------------

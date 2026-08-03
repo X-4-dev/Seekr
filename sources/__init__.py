@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,6 +71,45 @@ class SourceUnavailable(RuntimeError):
     dropped, so a 503 read as "this release does not exist" deletes a real
     artist. See get_json_strict.
     """
+
+
+def barcode_variants(barcode: Optional[str]) -> list[str]:
+    """A barcode's plausible spellings, most-likely first.
+
+    UPC-12 and EAN-13 are the same number with different zero padding, and
+    real tags carry it spaced ("7 2438 49606 1 4") or with the leading zero
+    stripped. Trying each is not a fallback chain — it is one lookup
+    expressed several ways, which is why a miss on all of them is a genuine
+    "not found" rather than a partial answer.
+
+    Lives here rather than on a client because it is a fact about barcodes,
+    and both the MusicBrainz and Discogs barcode routes need it.
+
+    Deliberately identical to the helper `probe_stage1_endpoints.py` used to
+    measure barcode reach at 96.7% on MusicBrainz and 63.3% on Discogs. If
+    the shipped list differed, those numbers would no longer describe the
+    shipped code — and the probe is the only evidence these routes work.
+
+    Non-digits are stripped, so a tag reading "none" yields no variants and
+    costs no request.
+    """
+    digits = re.sub(r"\D", "", barcode or "")
+    if not digits:
+        return []
+    out = [digits]
+    if len(digits) < 13:
+        out.append(digits.zfill(13))
+    if len(digits) < 12:
+        out.append(digits.zfill(12))
+    out.append(digits.lstrip("0") or digits)
+
+    seen: set[str] = set()
+    unique: list[str] = []
+    for variant in out:
+        if variant not in seen:
+            seen.add(variant)
+            unique.append(variant)
+    return unique
 
 
 @dataclass(slots=True)

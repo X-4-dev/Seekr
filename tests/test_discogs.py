@@ -25,6 +25,7 @@ import unittest
 from unittest.mock import patch
 
 from matching import normalize_title
+from sources import SourceUnavailable
 from sources.discogs import (
     DiscogsClient,
     DiscogsError,
@@ -726,6 +727,186 @@ class ResolveArtistTest(unittest.TestCase):
         client = _make_client()
         with patch.object(client, "get", return_value=None):
             self.assertIsNone(client.resolve_artist("Anyone"))
+
+
+_SEARCH_HIT = {"results": [{"id": 249504, "master_id": 96559,
+                            "title": "Daft Punk - Discovery"}]}
+
+# A Discogs release. The identifiers/labels shape is what A2b will compare;
+# `artists` is the only place an artist ID appears -- search results carry
+# just an "Artist - Title" string.
+_RELEASE_BODY = {
+    "id": 249504,
+    "master_id": 96559,
+    "title": "Discovery",
+    "artists": [{"id": 1289, "name": "Daft Punk"}],
+    "labels": [{"name": "Virgin", "catno": "7243 8 49606 1 4"}],
+    "identifiers": [
+        {"type": "Barcode", "value": "7 24384 96061 4"},
+        {"type": "Matrix / Runout", "value": "irrelevant"},
+    ],
+}
+
+
+class GetReleaseTest(unittest.TestCase):
+    """Discogs search results name an artist only as text inside
+    "Artist - Title". Stage 1's entire output is an artist ID, so the release
+    itself has to be fetched -- which is exactly what the probe did to score
+    agreement ("resolve the release to its artist ids (not names)")."""
+
+    def test_returns_ids_and_identifiers(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_RELEASE_BODY):
+            self.assertEqual(client.get_release(249504), {
+                "release_id": 249504,
+                "master_id": 96559,
+                "artist_id": 1289,
+                "artist_name": "Daft Punk",
+                "title": "Discovery",
+                "label": "Virgin",
+                "catno": "7243 8 49606 1 4",
+                "barcode": "7 24384 96061 4",
+            })
+
+    def test_master_id_zero_becomes_none(self):
+        """Discogs writes 0 for "no master", which is not an id."""
+        client = _make_client()
+        body = dict(_RELEASE_BODY, master_id=0)
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1)["master_id"])
+
+    def test_release_without_artists_returns_none(self):
+        client = _make_client()
+        body = dict(_RELEASE_BODY, artists=[])
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1))
+
+    def test_only_barcode_identifiers_are_read(self):
+        """Matrix/runout strings live in the same list and are not barcodes."""
+        client = _make_client()
+        body = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Matrix / Runout", "value": "ABC-123"}])
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1)["barcode"])
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.get_release(1)
+
+
+class SearchByBarcodeTest(unittest.TestCase):
+    """Measured 63.3% answered at n=30 -- the weakest route kept, and kept
+    because Discogs has only two."""
+
+    def test_tries_each_padding_variant(self):
+        client = _make_client()
+        seen = []
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return _RELEASE_BODY
+            seen.append(params["barcode"])
+            if params["barcode"] == "75678164125":
+                return _SEARCH_HIT
+            return {"results": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0075678164125")
+        self.assertEqual(seen, ["0075678164125", "75678164125"])
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_resolves_the_release_for_its_artist_id(self):
+        client = _make_client()
+        calls = []
+
+        def fake(path, params=None):
+            calls.append(path)
+            return _RELEASE_BODY if path.startswith("/releases/") \
+                else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("724384960614")
+        self.assertEqual(calls, ["/database/search", "/releases/249504"])
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_searches_releases_only(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return _RELEASE_BODY
+            seen.update(params)
+            return _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_by_barcode("724384960614")
+        self.assertEqual(seen["type"], "release")
+
+    def test_no_results_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"results": []}):
+            self.assertIsNone(client.search_by_barcode("724384960614"))
+
+    def test_unusable_barcode_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.search_by_barcode("none"))
+        get.assert_not_called()
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.search_by_barcode("724384960614")
+
+
+class SearchByCatnoLabelTest(unittest.TestCase):
+    """Measured 90.0% answered at n=30 -- Discogs' strongest Stage 1 route."""
+
+    def test_sends_both_as_real_fields(self):
+        """Discogs takes catno= and label= as search fields, so this narrows
+        at search time rather than after."""
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return _RELEASE_BODY
+            seen.update(params)
+            return _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_by_catno_label("7243 8 49606 1 4", "Virgin")
+        self.assertEqual(seen["catno"], "7243 8 49606 1 4")
+        self.assertEqual(seen["label"], "Virgin")
+        self.assertEqual(seen["type"], "release")
+
+    def test_returns_the_resolved_artist(self):
+        client = _make_client()
+
+        def fake(path, params=None):
+            return _RELEASE_BODY if path.startswith("/releases/") \
+                else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_catno_label("CAT1", "Virgin")
+        self.assertEqual(got["artist_id"], 1289)
+        self.assertEqual(got["master_id"], 96559)
+
+    def test_missing_either_term_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.search_by_catno_label("", "Virgin"))
+            self.assertIsNone(client.search_by_catno_label("CAT1", ""))
+        get.assert_not_called()
+
+    def test_no_results_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"results": []}):
+            self.assertIsNone(client.search_by_catno_label("CAT1", "Virgin"))
 
 
 if __name__ == "__main__":

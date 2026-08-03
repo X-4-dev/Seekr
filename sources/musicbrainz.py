@@ -19,6 +19,10 @@ from . import (
     RemoteAlbum,
     RemoteTrack,
     SourceUnavailable,
+    # Imported for use below AND deliberately re-exported: barcode_variants
+    # moved to sources/__init__.py once the Discogs barcode route needed it
+    # too, and `from sources.musicbrainz import barcode_variants` stays valid.
+    barcode_variants,
 )
 
 log = logging.getLogger(__name__)
@@ -93,43 +97,6 @@ def _search_score(artist: dict) -> int:
         return int(artist.get("score") or 0)
     except (TypeError, ValueError):
         return 0
-
-
-def barcode_variants(barcode: Optional[str]) -> list[str]:
-    """A barcode's plausible spellings, most-likely first.
-
-    UPC-12 and EAN-13 are the same number with different zero padding, and
-    real tags carry it spaced ("7 2438 49606 1 4") or with the leading zero
-    stripped. Trying each is not a fallback chain — it is one lookup
-    expressed several ways, which is why a miss on all of them is a genuine
-    "not found" rather than a partial answer.
-
-    This is deliberately identical to the helper
-    `probe_stage1_endpoints.py` used to measure barcode reach at 96.7% on
-    MusicBrainz and 63.3% on Discogs. If the shipped list differed, those
-    numbers would no longer describe the shipped code — and the probe is the
-    only evidence these routes work at all.
-
-    Non-digits are stripped, so a tag reading "none" yields no variants and
-    costs no request.
-    """
-    digits = re.sub(r"\D", "", barcode or "")
-    if not digits:
-        return []
-    out = [digits]
-    if len(digits) < 13:
-        out.append(digits.zfill(13))
-    if len(digits) < 12:
-        out.append(digits.zfill(12))
-    out.append(digits.lstrip("0") or digits)
-
-    seen: set[str] = set()
-    unique: list[str] = []
-    for variant in out:
-        if variant not in seen:
-            seen.add(variant)
-            unique.append(variant)
-    return unique
 
 
 # Artist-level URL relationships. main.py carries the release-group-level
