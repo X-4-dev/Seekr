@@ -817,10 +817,14 @@ class SearchByBarcodeTest(_CacheIsolated):
     def test_tries_each_padding_variant(self):
         client = _make_client()
         seen = []
+        # The release must actually carry the barcode, or the verification
+        # added after Discogs was found not to filter will refuse it.
+        matching = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "0075678164125"}])
 
         def fake(path, params=None):
             if path.startswith("/releases/"):
-                return _RELEASE_BODY
+                return matching
             seen.append(params["barcode"])
             if params["barcode"] == "75678164125":
                 return _SEARCH_HIT
@@ -863,6 +867,81 @@ class SearchByBarcodeTest(_CacheIsolated):
         client = _make_client()
         with patch.object(client, "get", return_value={"results": []}):
             self.assertIsNone(client.search_by_barcode("724384960614"))
+
+    def test_release_not_carrying_the_barcode_is_refused(self):
+        """Discogs' barcode= parameter does NOT filter. Verified live against
+        the API: searching barcode=000000000000 returns three real releases
+        whose own barcodes are '0 56775 09082 1', None and '886979846029'.
+
+        Accepting the top hit would attribute an artist from a release we
+        never matched -- the "silence means yes" inversion this whole design
+        exists to remove. The release is fetched anyway for its artist id, so
+        checking its barcode costs nothing.
+        """
+        client = _make_client()
+        wrong = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "886979846029"}])
+
+        def fake(path, params=None):
+            return wrong if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            self.assertIsNone(client.search_by_barcode("000000000000"))
+
+    def test_release_with_no_barcode_at_all_is_refused(self):
+        """Unverifiable is not the same as matching. Discogs returned exactly
+        this shape live."""
+        client = _make_client()
+        no_barcode = dict(_RELEASE_BODY, identifiers=[])
+
+        def fake(path, params=None):
+            return no_barcode if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            self.assertIsNone(client.search_by_barcode("724384960614"))
+
+    def test_padding_differences_still_match(self):
+        """The release's own barcode is spaced and the search key is not;
+        they are the same barcode and must not be refused."""
+        client = _make_client()
+        spaced = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "7 24384 96061 4"}])
+
+        def fake(path, params=None):
+            return spaced if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0724384960614")
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_keeps_searching_variants_after_refusing_a_mismatch(self):
+        """A refusal on one padding variant must not end the lookup.
+
+        The two variants must resolve to DIFFERENT releases, as they would
+        in reality -- get_release is cached, so asking twice for the same id
+        correctly returns the same answer both times.
+        """
+        client = _make_client()
+        wrong = dict(_RELEASE_BODY, id=999, identifiers=[
+            {"type": "Barcode", "value": "111111111111"}])
+        good = dict(_RELEASE_BODY, id=249504, identifiers=[
+            {"type": "Barcode", "value": "75678164125"}])
+        seen = []
+
+        def fake(path, params=None):
+            if path == "/releases/999":
+                return wrong
+            if path == "/releases/249504":
+                return good
+            seen.append(params["barcode"])
+            hit_id = 999 if params["barcode"] == "0075678164125" else 249504
+            return {"results": [{"id": hit_id, "master_id": 0, "title": "A - B"}]}
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0075678164125")
+        self.assertIsNotNone(got)
+        self.assertEqual(got["release_id"], 249504)
+        self.assertEqual(seen, ["0075678164125", "75678164125"])
 
     def test_unusable_barcode_makes_no_request(self):
         client = _make_client()

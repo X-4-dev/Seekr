@@ -86,6 +86,18 @@ _RATE_PROFILE_PER_LANE = dict(
 )
 
 
+def _barcode_matches(requested: str, found: Optional[str]) -> bool:
+    """Whether two barcode spellings are the same barcode.
+
+    Compared through barcode_variants, so UPC-12 vs EAN-13 padding and the
+    spacing real catalogues use ("7 24384 96061 4") do not read as a
+    mismatch. A missing barcode never matches: unverifiable is not equal.
+    """
+    if not found:
+        return False
+    return bool(set(barcode_variants(requested)) & set(barcode_variants(found)))
+
+
 class DiscogsClient(BaseClient):
     def __init__(
         self,
@@ -505,13 +517,37 @@ class DiscogsClient(BaseClient):
     def search_by_barcode(self, barcode: str) -> Optional[dict]:
         """The release carrying this barcode, trying each padding variant.
 
-        Measured 63.3% answered at n=30 — the weakest route kept, and kept
-        because Discogs has only two.
+        **Discogs' `barcode=` parameter does not filter**, which was found by
+        running this method against the live API: searching
+        `barcode=000000000000` returns three real releases whose own barcodes
+        are '0 56775 09082 1', None and '886979846029'. Meanwhile a barcode
+        that IS in the catalogue can return zero hits. The parameter is a
+        hint, not a constraint.
+
+        So the returned release is verified to actually carry the barcode
+        before it is accepted. Without that check this route would attribute
+        an artist from a release it never matched — "silence means yes",
+        the inversion §5.8 exists to remove. The release is fetched anyway
+        for its artist id, so the check costs no extra request.
+
+        A release carrying no barcode is refused: unverifiable is not the
+        same as matching.
+
+        Note the catno/label route needs no such guard — those parameters do
+        filter, verified live against three nonsense combinations, all of
+        which returned zero hits.
+
+        P0.1 measured 63.3% answered for this route with agreement n/a: no
+        sample was checkable, so its precision was never measured and this
+        hole was invisible.
         """
         for variant in barcode_variants(barcode):
             release_id = self._search_release_id({"barcode": variant})
-            if release_id:
-                return self.get_release(release_id)
+            if not release_id:
+                continue
+            found = self.get_release(release_id)
+            if found and _barcode_matches(variant, found.get("barcode")):
+                return found
         return None
 
     @cached_lookup()
