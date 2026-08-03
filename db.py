@@ -1666,6 +1666,65 @@ class Database:
         self._stats_cache = None
 
     # ------------------------------------------------------------------
+    # Album provenance (m026)
+    # ------------------------------------------------------------------
+
+    # Precedence for R4: a fact from the audio outranks an import's claim,
+    # which outranks a sync's. The PK does not encode this — it allows one row
+    # per (album, source, source_artist_id) regardless of origin — so the
+    # writer enforces it explicitly or a later sync silently demotes a fact.
+    _PROVENANCE_RANK = {"sync": 0, "import": 1, "files": 2}
+
+    def _record_provenance(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[tuple],
+        *,
+        origin: str,
+        now: str,
+    ) -> None:
+        """Write provenance for (album_id, source, source_artist_id) triples
+        inside the caller's transaction.
+
+        Re-recording an existing key keeps its first_seen — that timestamp is
+        when the album first arrived under this id, and a re-sync is not a new
+        arrival. The origin only ever moves UP the precedence ladder.
+        """
+        if not rows:
+            return
+        rank = self._PROVENANCE_RANK.get(origin, 0)
+        conn.executemany(
+            """
+            INSERT INTO album_provenance (
+                album_id, source, source_artist_id, origin, quarantined,
+                first_seen
+            )
+            VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT(album_id, source, source_artist_id) DO UPDATE SET
+                origin = CASE
+                    WHEN ? > (
+                        CASE album_provenance.origin
+                            WHEN 'files'  THEN 2
+                            WHEN 'import' THEN 1
+                            ELSE 0
+                        END
+                    ) THEN excluded.origin
+                    ELSE album_provenance.origin
+                END
+            """,
+            [(a, s, str(sid), origin, now, rank) for (a, s, sid) in rows],
+        )
+
+    def get_album_provenance(self, album_id: int) -> list[dict]:
+        """Every (source, source_artist_id) this album has arrived under."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM album_provenance WHERE album_id = ? "
+                "ORDER BY source, source_artist_id",
+                (album_id,),
+            )]
+
+    # ------------------------------------------------------------------
     # Album reads
     # ------------------------------------------------------------------
 
