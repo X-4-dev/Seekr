@@ -269,3 +269,139 @@ class CollectTest(unittest.TestCase):
             ("deezer", "27", "urlrel:mb-1", "stage1b"),
         ])
         self.assertEqual(cands[0].stage, "stage1")
+
+
+class TracklistAgreementTest(unittest.TestCase):
+    def _tl(self, *pairs):
+        return [{"title": t, "duration_s": d} for t, d in pairs]
+
+    def test_identical_tracklists_agree(self):
+        ours = self._tl(("One More Time", 320), ("Aerodynamic", 212),
+                        ("Digital Love", 301))
+        self.assertTrue(identityproof.tracklists_agree(ours, list(ours)))
+
+    def test_a_same_titled_track_with_a_different_duration_does_not_count(self):
+        """Durations are the workhorse: two artists with a same-titled track
+        rarely agree within a couple of seconds."""
+        ours = self._tl(("Intro", 60), ("Theme", 200), ("Outro", 90))
+        theirs = self._tl(("Intro", 180), ("Theme", 400), ("Outro", 250))
+        self.assertFalse(identityproof.tracklists_agree(ours, theirs))
+
+    def test_containment_not_equality(self):
+        """A candidate's release legitimately carries bonus tracks, and our
+        folder can be missing one. Requiring equality would reject the right
+        artist for a reissue."""
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
+        theirs = self._tl(("A", 100), ("B", 200), ("C", 300),
+                          ("Bonus", 150), ("Live", 400))
+        self.assertTrue(identityproof.tracklists_agree(ours, theirs))
+
+    def test_below_the_containment_threshold_disagrees(self):
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400))
+        theirs = self._tl(("A", 100), ("Z", 999))
+        self.assertFalse(identityproof.tracklists_agree(ours, theirs))
+
+    def test_too_few_tracks_never_agrees(self):
+        """10,829 owned albums have <=2 tracks. A one-track tracklist matching
+        proves almost nothing, so it is refused rather than trusted."""
+        ours = self._tl(("A", 100))
+        self.assertFalse(identityproof.tracklists_agree(ours, list(ours)))
+
+    def test_empty_input_never_agrees(self):
+        self.assertFalse(identityproof.tracklists_agree([], []))
+        self.assertFalse(identityproof.tracklists_agree(
+            self._tl(("A", 1), ("B", 2), ("C", 3)), []))
+
+    def test_a_track_with_no_duration_cannot_match(self):
+        """Without a duration the comparison is title-only, which is a name
+        judgement wearing a tracklist's clothes."""
+        ours = [{"title": "A", "duration_s": None},
+                {"title": "B", "duration_s": None},
+                {"title": "C", "duration_s": None}]
+        self.assertFalse(identityproof.tracklists_agree(ours, list(ours)))
+
+    def test_thresholds_are_named_constants_not_literals(self):
+        self.assertEqual(identityproof.TRACK_DURATION_TOLERANCE_S, 3)
+        self.assertEqual(identityproof.MIN_TRACKLIST_CONTAINMENT, 0.6)
+        self.assertEqual(identityproof.MIN_TRACKS_TO_COMPARE, 3)
+
+    def test_it_does_not_share_the_bridge_constant(self):
+        """Section 5.7 is explicit that these are different thresholds on
+        different populations, and conflating them caused a contradiction in
+        an earlier draft. They hold the same VALUE today, so the assertion is
+        that each module owns its own name -- importing the bridge's constant
+        here would couple two unrelated tunings, and P0.3 moves them apart."""
+        import trackbridge
+        self.assertIn("TRACK_DURATION_TOLERANCE_S", vars(identityproof))
+        self.assertIn("BRIDGE_DURATION_TOLERANCE_S", vars(trackbridge))
+        self.assertNotIn("BRIDGE_DURATION_TOLERANCE_S", vars(identityproof))
+
+    def test_titles_are_compared_case_and_whitespace_insensitively(self):
+        ours = self._tl(("One More Time", 320), ("Aerodynamic", 212),
+                        ("Digital Love", 301))
+        theirs = self._tl(("ONE  MORE TIME", 320), ("  aerodynamic ", 212),
+                          ("Digital Love", 301))
+        self.assertTrue(identityproof.tracklists_agree(ours, theirs))
+
+    def test_the_tolerance_boundary_is_inclusive_and_bounded(self):
+        """Exactly at the tolerance is the same recording; one second beyond
+        it is not. Asserting both sides pins the comparison, so P0.3 can move
+        the number and see what moves with it."""
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
+        at = self._tl(("A", 103), ("B", 203), ("C", 303))
+        beyond = self._tl(("A", 104), ("B", 204), ("C", 304))
+        self.assertTrue(identityproof.tracklists_agree(ours, at))
+        self.assertFalse(identityproof.tracklists_agree(ours, beyond))
+
+    def test_our_undurationed_tracks_do_not_dilute_the_share(self):
+        """Containment is measured over the tracks that COULD be compared. A
+        folder where half the files lost their length tags would otherwise
+        fail against its own correct release -- punishing the artist for our
+        tagger rather than judging the candidate."""
+        ours = (self._tl(("A", 100), ("B", 200), ("C", 300))
+                + [{"title": "D", "duration_s": None},
+                   {"title": "E", "duration_s": None}])
+        theirs = self._tl(("A", 100), ("B", 200), ("C", 300))
+        self.assertTrue(identityproof.tracklists_agree(ours, theirs))
+
+    def test_but_too_few_COMPARABLE_tracks_still_refuses(self):
+        """The guard is on what was actually compared, not on what we hold --
+        otherwise a 12-track folder with two usable durations would clear a
+        floor that exists to stop exactly that."""
+        ours = (self._tl(("A", 100), ("B", 200))
+                + [{"title": f"T{i}", "duration_s": None} for i in range(10)])
+        theirs = self._tl(("A", 100), ("B", 200), ("C", 300))
+        self.assertFalse(identityproof.tracklists_agree(ours, theirs))
+
+    def test_verify_candidate_is_the_agreement_and_nothing_more(self):
+        """It must never rank, and never return "the best" -- corroborate is
+        what refuses two survivors."""
+        c = identityproof.Candidate(source="deezer", artist_id="27",
+                                    stage="stage3")
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
+        self.assertTrue(identityproof.verify_candidate(c, ours, list(ours)))
+        self.assertFalse(identityproof.verify_candidate(
+            c, ours, self._tl(("Z", 1), ("Y", 2), ("X", 3))))
+
+
+class TracksFromReleaseTest(unittest.TestCase):
+    """referenceset stores parallel lists; tracklists_agree wants dicts. One
+    named conversion, because a pairing that slipped by an index would compare
+    real titles against other tracks' durations and agree with nothing."""
+
+    def test_it_zips_the_parallel_lists(self):
+        got = identityproof.tracks_from_release(
+            {"track_titles": ["A", "B"], "track_durations": [100, 200]})
+        self.assertEqual(got, [{"title": "A", "duration_s": 100},
+                               {"title": "B", "duration_s": 200}])
+
+    def test_titles_without_durations_yield_no_comparable_tracks(self):
+        """referenceset keeps titles when NO durations were supplied (they are
+        still weak evidence elsewhere), so this shape is real -- and stage 3
+        must get nothing from it rather than titles paired with nothing."""
+        self.assertEqual(
+            identityproof.tracks_from_release({"track_titles": ["A", "B"]}), [])
+
+    def test_a_release_with_no_tracklist_is_empty_not_fatal(self):
+        self.assertEqual(identityproof.tracks_from_release({}), [])
+        self.assertEqual(identityproof.tracks_from_release(None), [])

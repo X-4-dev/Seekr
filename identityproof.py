@@ -228,3 +228,117 @@ def corroborate(candidates: list) -> Verdict:
         stage=leader.stage, key=leader.evidence[0],
         evidence=list(leader.evidence),
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 - verify a name-generated candidate by its tracklist
+# ---------------------------------------------------------------------------
+
+#: Seconds of duration difference still treated as the same recording, when
+#: comparing a whole TRACKLIST against a candidate's release.
+#:
+#: PROVISIONAL. P0.3 derives this from a labelled sample of ~100 release
+#: pairs, half known-same and half known-different. Picking it up front is
+#: the invention this design exists to avoid, so it ships named rather than
+#: as a literal, and P0.3 tunes a number instead of redesigning anything.
+#:
+#: This is NOT trackbridge.BRIDGE_DURATION_TOLERANCE_S. That one matches a
+#: single track against a search hit; this compares a tracklist against a
+#: release. Same value today, different questions, different populations --
+#: they must never share a constant (5.7).
+TRACK_DURATION_TOLERANCE_S = 3
+
+#: Share of OUR COMPARABLE tracks that must appear in the candidate's
+#: release. Containment, not equality: a reissue legitimately carries bonus
+#: tracks and our folder can be missing one. PROVISIONAL -- P0.3 derives it.
+MIN_TRACKLIST_CONTAINMENT = 0.6
+
+#: Below this, a tracklist match is not evidence. 10,829 owned albums have
+#: two tracks or fewer, and a one-track "tracklist" agreeing proves almost
+#: nothing. PROVISIONAL -- P0.3 derives it.
+MIN_TRACKS_TO_COMPARE = 3
+
+
+def _norm_title(value: Optional[str]) -> str:
+    return " ".join((value or "").strip().lower().split())
+
+
+def _durationed(tracks: list) -> list[tuple[str, int]]:
+    """(normalized title, duration) for tracks carrying both.
+
+    A track missing either half cannot participate: without a duration the
+    comparison is title-only, which is a name judgement wearing a tracklist's
+    clothes.
+    """
+    out: list[tuple[str, int]] = []
+    for track in tracks or []:
+        if not isinstance(track, dict):
+            continue
+        duration = track.get("duration_s")
+        title = _norm_title(track.get("title"))
+        if not duration or not title:
+            continue
+        try:
+            out.append((title, int(duration)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def tracklists_agree(ours: list, theirs: list) -> bool:
+    """Does the candidate's release contain enough of our tracks?
+
+    Title AND duration together. Durations are the workhorse: two artists
+    with a same-titled track rarely agree within a couple of seconds, and a
+    title-only comparison is a name judgement wearing a tracklist's clothes.
+
+    Containment is measured over the tracks that COULD be compared, not over
+    everything we hold. A folder where half the files lost their length tags
+    would otherwise fail against its own correct release -- which judges our
+    tagger rather than the candidate. The floor moves onto that same
+    comparable set, so a 12-track folder with two usable durations still
+    refuses; the guard exists for exactly that case.
+    """
+    ours_index = _durationed(ours)
+    theirs_index = _durationed(theirs)
+    if len(ours_index) < MIN_TRACKS_TO_COMPARE or not theirs_index:
+        return False
+
+    matched = sum(
+        1 for title, duration in ours_index
+        if any(title == other_title
+               and abs(duration - other_duration) <= TRACK_DURATION_TOLERANCE_S
+               for other_title, other_duration in theirs_index)
+    )
+    return (matched / len(ours_index)) >= MIN_TRACKLIST_CONTAINMENT
+
+
+def verify_candidate(candidate: Candidate, reference_tracks: list,
+                     candidate_tracks: list) -> bool:
+    """Stage 3's decision for ONE candidate. A decisive tracklist match
+    promotes it; anything less leaves it where it was.
+
+    Note what this does NOT do: it never compares names to break a tie, and
+    it never returns "the best" candidate. The caller collects the ones that
+    pass and hands them to `corroborate`, which refuses when two survive.
+    """
+    return tracklists_agree(reference_tracks, candidate_tracks)
+
+
+def tracks_from_release(release: dict) -> list[dict]:
+    """A reference-set release's parallel title/duration lists, as tracks.
+
+    referenceset.normalize stores `track_titles[]` and `track_durations[]`
+    side by side and guarantees they line up or that neither survives, so
+    zipping them is safe here and only here. tracklists_agree wants one dict
+    per track because a candidate's release arrives that way, and having the
+    conversion in one named place stops each caller inventing its own -- a
+    pairing that slipped by one index would compare real titles against real
+    durations belonging to other tracks, and agree with nothing at all.
+    """
+    if not isinstance(release, dict):
+        return []
+    titles = release.get("track_titles") or []
+    durations = release.get("track_durations") or []
+    return [{"title": title, "duration_s": duration}
+            for title, duration in zip(titles, durations)]
