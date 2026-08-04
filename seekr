@@ -3736,7 +3736,21 @@ def _parse_collection(
 # exactly like a collection whose files carry no identifiers). An older cache
 # is missing the newer fields and is silently rejected by _load_scan_cache,
 # forcing a fresh filesystem scan.
-_SCAN_CACHE_VERSION = 5
+#
+# 5 -> 6 when the tag readers gained their Vorbis fallback (2026-08-04). This
+# bump is NOT about new fields — the shape is unchanged — it is about the same
+# fields now holding DIFFERENT VALUES for the same files. A v5 cache was built
+# by ID3-only readers, so every FLAC album in it carries `artist_ids: []`,
+# empty `genres`, and `is_compilation: false`. Reusing one silently reproduces
+# the exact defect the Vorbis readers fixed: measured 3 of 34 albums resolvable
+# against 34 of 34, i.e. a ~91% name-search fallback that is a property of the
+# CACHE rather than of the collection.
+#
+# That makes this the most dangerous of the five bumps so far. The others
+# failed loudly-ish, by omitting a field. This one returns a complete,
+# well-formed, confident answer that is wrong — and P0.4's whole decision
+# rests on that number.
+_SCAN_CACHE_VERSION = 6
 
 
 def _scan_cache_path(music_root: Path) -> Path:
