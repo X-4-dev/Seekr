@@ -1753,6 +1753,83 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
             "contradicted": contradicted}
 
 
+def reverify_proved_ids(sources, db: Database, *, limit: int = 500) -> dict:
+    """Report a proved id whose catalogue no longer holds a reference release
+    (A8, R14).
+
+    D3 trusts a proved id **wholesale** — once proved, its catalogue is
+    ingested whole and nothing questions it again. R14 is what makes that
+    trust revocable, and this is the pass that exercises it.
+
+    The signal is catalogue overlap against the artist's **owned** albums,
+    and both halves are load-bearing:
+
+    - *Owned* albums are backed by audio on disk, so they are not downstream
+      of the cross-reference being tested. §13's recurring trap is that every
+      signal derived from a mis-resolved id agrees with the contamination; a
+      file existing is not an opinion, so it cannot.
+    - *Overlap* is an established tier here (`artistresolve.choose_by_overlap`
+      and `ORIGIN_OVERLAP`), not the forbidden "who is the artist called X?".
+      The question is whether a catalogue contains records we hold — not
+      whether two names look alike.
+
+    **Reports; never acts.** Retracting a catalogue on an automated overlap
+    check would fire D8's machinery from a weaker signal than D8 requires,
+    and §0.5 forbids that kind of initiative. The finding is the output.
+
+    **Bounded.** One catalogue fetch per proved id, and 18k artists' worth is
+    not a background job, it is an outage — hence `limit`.
+
+    A `SourceUnavailable` is counted and skipped rather than propagated: this
+    pass is unattended and reports rather than deciding, so one flaky source
+    must not abort the sweep — but it must never become a finding either,
+    which would be §13.26 with consequences.
+    """
+    findings: list[dict] = []
+    checked = 0
+    errors = 0
+    if limit <= 0:
+        return {"checked": 0, "findings": findings, "errors": 0}
+
+    for artist in db.artists_with_proved_ids_and_owned_albums(limit=limit):
+        owned = db.owned_album_titles(artist["id"])
+        if not owned:
+            continue
+        for column, source in _CROSS_REF_SOURCES:
+            if artist[f"{column}_origin"] != artistresolve.ORIGIN_PROVED:
+                continue
+            value = artist[column]
+            if value is None:
+                continue
+            client = getattr(sources, source, None)
+            if client is None:
+                continue
+            checked += 1
+            try:
+                catalogue = {normalize_title(album.title)
+                             for album in client.list_albums(value)
+                             if album.title}
+            except SourceUnavailable as exc:
+                errors += 1
+                log.warning("R14: %s catalogue for %s did not answer: %s",
+                            source, artist["name"], exc)
+                continue
+            if owned & catalogue:
+                continue
+            findings.append({
+                "artist_id": artist["id"], "name": artist["name"],
+                "column": column, "value": str(value),
+                "owned_titles": len(owned), "catalogue_titles": len(catalogue),
+            })
+            log.warning(
+                "R14: %s holds a PROVED %s=%s whose catalogue (%d releases) "
+                "contains none of its %d owned albums — reporting, not "
+                "retracting", artist["name"], column, value,
+                len(catalogue), len(owned))
+
+    return {"checked": checked, "findings": findings, "errors": errors}
+
+
 def _maybe_reprove(sources, db: Database, artist, reference_set, *,
                    name: str) -> dict:
     """`reprove_existing_artist` behind the gate, for the two exists-paths.

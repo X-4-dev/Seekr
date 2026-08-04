@@ -1980,6 +1980,50 @@ class Database:
             )
             return cur.rowcount
 
+    def artists_with_proved_ids_and_owned_albums(
+        self, *, limit: int = 500,
+    ) -> list[dict]:
+        """Rows holding a `proved` cross-ref AND at least one owned album.
+
+        The population R14's re-verification can say anything about. Both
+        halves are required: an unproved id was never given D3's wholesale
+        trust, and an artist owning nothing offers no files-backed reference
+        to overlap a catalogue against — checking those would spend a request
+        each to learn nothing and would drown the result in 95.7% of the
+        library.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                f"""
+                SELECT id, name, mb_id, mb_id_origin, deezer_id,
+                       deezer_id_origin, discogs_id, discogs_id_origin
+                  FROM artists
+                 WHERE ({" OR ".join(f"{c}_origin = ?"
+                                     for c in self._ARTIST_CROSS_REFS)})
+                   AND EXISTS (SELECT 1 FROM albums a
+                                WHERE a.artist_id = artists.id AND a.owned = 1)
+                 ORDER BY id
+                 LIMIT ?
+                """,
+                (*([artistresolve.ORIGIN_PROVED] * len(self._ARTIST_CROSS_REFS)),
+                 limit),
+            )]
+
+    def owned_album_titles(self, artist_id: int) -> set:
+        """Normalized titles of the albums this artist owns on disk.
+
+        `normalized_title` is already stored, so this compares what
+        `upsert_albums` compares rather than re-normalizing at read time —
+        two spellings of one normalization would make a real overlap look
+        like none.
+        """
+        with self._ro() as conn:
+            return {r["normalized_title"] for r in conn.execute(
+                "SELECT normalized_title FROM albums "
+                "WHERE artist_id = ? AND owned = 1",
+                (artist_id,),
+            ) if r["normalized_title"]}
+
     def promote_provenance(self, source: str, source_artist_id: str) -> int:
         """Clear the quarantine on every row that arrived under this id.
 
