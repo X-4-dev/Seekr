@@ -1961,6 +1961,25 @@ def add_and_sync_artist(
     # the shells came from; POST /artists and the Add page were handed an
     # artist a human picked, and refusing that is a separate decision.
     if drop_if_empty and not report.albums_synced and not report.errors:
+        # An owned artist is never dropped: the row is backed by audio on
+        # disk, and deleting one is the single thing this design must never
+        # do. import-collection does not pass drop_if_empty today, so this
+        # changes no behaviour — it makes an invariant out of a convention,
+        # before A5 gives something new the power to return "nothing proved".
+        #
+        # Inside the empty-sync branch on purpose: asking on every add would
+        # spend a query per artist answering a question nobody asked.
+        if db.artist_has_owned_albums(artist_id):
+            log.warning(
+                "not dropping %s despite an empty sync: it owns albums", name)
+            return {
+                "status": "ok",
+                "existed_by": None,
+                "artist_id": artist_id,
+                "albums_synced": report.albums_synced,
+                "tracks_fetched": report.tracks_fetched,
+                "cross_refs_written": {},
+            }
         db.remove_artist(artist_id)
         log.warning(
             "Not adding %s: its sources returned no releases at all "

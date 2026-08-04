@@ -538,3 +538,55 @@ class QuarantineBulkTest(_Fixture):
             self.artist_id, [_album("A")],
             source_artist_id="12345", origin="sync")
         self.assertEqual(self.db.quarantine_provenance("musicbrainz", 12345), 1)
+
+
+class ArtistHasOwnedAlbumsTest(_Fixture):
+    """The drop_if_empty guard. Deleting a row backed by audio on disk is the
+    one thing this design must never do."""
+
+    def _add_album(self, title, *, owned):
+        self.db.upsert_albums(
+            self.artist_id, [_album(title)],
+            source_artist_id="mb-art-1", origin="sync")
+        album_id = self.db.get_albums_for_artist(self.artist_id)[-1]["id"]
+        if owned:
+            with self.db._tx() as conn:
+                conn.execute("UPDATE albums SET owned = 1 WHERE id = ?",
+                             (album_id,))
+        return album_id
+
+    def test_false_when_the_artist_owns_nothing(self):
+        self._add_album("A", owned=False)
+        self.assertFalse(self.db.artist_has_owned_albums(self.artist_id))
+
+    def test_true_when_one_album_is_owned(self):
+        self._add_album("A", owned=False)
+        self._add_album("B", owned=True)
+        self.assertTrue(self.db.artist_has_owned_albums(self.artist_id))
+
+    def test_false_for_an_artist_with_no_albums_at_all(self):
+        self.assertFalse(self.db.artist_has_owned_albums(self.artist_id))
+
+    def test_another_artists_owned_album_does_not_count(self):
+        other, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id="mb-art-2",
+            name="Someone Else", mb_id="mb-art-2")
+        self.db.upsert_albums(other, [_album("A")],
+                              source_artist_id="mb-art-2", origin="sync")
+        with self.db._tx() as conn:
+            conn.execute("UPDATE albums SET owned = 1 WHERE artist_id = ?",
+                         (other,))
+        self.assertFalse(self.db.artist_has_owned_albums(self.artist_id))
+
+    def test_it_uses_an_index_rather_than_scanning_albums(self):
+        """`albums` is ~1.9M rows in production and this runs on the add
+        path. A SCAN here is not a slow path, it is an unusable one -- and an
+        index regresses silently, so the plan is asserted on the real SQL."""
+        with self.db._ro() as conn:
+            plan = " ".join(
+                r["detail"] for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT 1 FROM albums "
+                    "WHERE artist_id = ? AND owned = 1 LIMIT 1", (1,))
+            )
+        self.assertIn("idx_albums_artist_owned_monitored", plan)
+        self.assertNotIn("SCAN albums", plan)

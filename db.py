@@ -1839,6 +1839,21 @@ class Database:
                 (source, str(source_artist_id)),
             )]
 
+    def artist_has_owned_albums(self, artist_id: int) -> bool:
+        """Does this artist own any audio on disk?
+
+        The guard on `drop_if_empty`. A row backed by files must never be
+        deleted for having synced nothing — the sync failing to find a
+        catalogue says something about the sources, not about whether the
+        music exists.
+        """
+        with self._ro() as conn:
+            return conn.execute(
+                "SELECT 1 FROM albums WHERE artist_id = ? AND owned = 1 "
+                "LIMIT 1",
+                (artist_id,),
+            ).fetchone() is not None
+
     def quarantine_provenance(self, source: str, source_artist_id: str) -> int:
         """Flag every provenance row that arrived under this id (R3/D4).
 

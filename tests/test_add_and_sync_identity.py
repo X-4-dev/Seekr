@@ -425,3 +425,65 @@ class QuarantineProvisionalTest(unittest.TestCase):
         db = self._add(_by_target(deezer=_provisional("deezer", "27")),
                        report=_Report(albums=0), drop_if_empty=True)
         self.assertEqual(db.quarantined, [])
+
+
+class OwnedArtistIsNeverDroppedTest(unittest.TestCase):
+    """Deleting a row backed by audio on disk is the single thing this design
+    must never do. import-collection does not pass drop_if_empty today, so
+    this asserts the OUTCOME rather than trusting that convention to survive
+    a future caller."""
+
+    class _OwningDb(_CapturingDb):
+        def artist_has_owned_albums(self, artist_id):
+            return True
+
+    def test_an_owned_artist_survives_an_empty_sync(self):
+        db = self._OwningDb()
+        with patch.object(sync, "sync_artist", return_value=_Report(albums=0)), \
+             _gate(False):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, drop_if_empty=True,
+                resolve_cross_refs=False)
+        self.assertEqual(db.removed, [])
+        self.assertNotEqual(result["status"], "empty")
+
+    def test_an_unowned_artist_is_still_dropped(self):
+        """The guard must be narrow: it exempts owned rows, not every row."""
+        db = _CapturingDb()
+        with patch.object(sync, "sync_artist", return_value=_Report(albums=0)), \
+             _gate(False):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, drop_if_empty=True,
+                resolve_cross_refs=False)
+        self.assertEqual(result["status"], "empty")
+        self.assertEqual(db.removed, [1])
+
+    def test_the_guard_holds_with_the_gate_on_too(self):
+        """A5 is what gives something new the power to return "nothing
+        proved", so the guard must not depend on which branch ran."""
+        db = self._OwningDb()
+        with patch.object(sync, "prove_identity", side_effect=_by_target()), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=0)), \
+             _gate(True):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, drop_if_empty=True,
+                reference_set=_REF_SET)
+        self.assertEqual(db.removed, [])
+        self.assertNotEqual(result["status"], "empty")
+
+    def test_ownership_is_not_consulted_when_the_sync_found_albums(self):
+        """The guard sits inside the empty-sync branch. Asking on every add
+        would spend a query per artist to answer a question nobody asked."""
+        asked = []
+        db = _CapturingDb()
+        db.artist_has_owned_albums = lambda aid: asked.append(aid) or False
+        with patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(False):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, drop_if_empty=True,
+                resolve_cross_refs=False)
+        self.assertEqual(asked, [])
