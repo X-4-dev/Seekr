@@ -40,3 +40,4 @@ htmlcov/
 *.swo
 .docs/
 beets-diagnostics/
+import-diagnostics/
