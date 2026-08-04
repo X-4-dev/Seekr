@@ -110,6 +110,16 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
+      # TAILNET BIND — for P0.4 only. The collection server runs
+      # `import-collection --dry-run` against this instance, and --dry-run
+      # skips POST /artists but still resolves against /sources/..., so it
+      # needs to reach the server. Loopback-only is the deliberate default
+      # and matches prod.
+      #
+      # REVERT AFTER THE P0.4 RUN: delete this line, `docker compose up -d
+      # seekr`. Binding a tailnet address exposes the instance to every node
+      # on the tailnet, and this stack's API key is the dev one in .env.
+      - "100.64.10.20:8000:8000"
     env_file:
       - .env
     environment:

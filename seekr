@@ -3814,6 +3814,50 @@ def _render_import_summary(
     for k, v in stats.items():
         lines.append(f"{k.replace('_', ' ').title():35} {v}")
 
+    # P0.4's decision rules, computed here rather than left to whoever reads
+    # the counters. A long rate-limited run that hands back arithmetic
+    # homework is a run someone gets wrong at 2am, and both of these rules
+    # were fixed IN ADVANCE precisely so the answer could not be argued
+    # about afterwards.
+    by_tags = stats.get("albums_resolved_via_tags", 0)
+    unresolvable = stats.get("albums_tag_ids_unresolvable", 0)
+    by_name = stats.get("albums_resolved_via_name_search", 0)
+    tagged = by_tags + unresolvable
+    resolved = by_tags + by_name
+    lines.append("-" * 60)
+    lines.append("P0.4 DECISION FIGURES")
+    if tagged:
+        share = 100.0 * by_tags / tagged
+        lines.append(
+            f"{'Bound to the id their tags name':35} "
+            f"{share:.1f}%  ({by_tags}/{tagged})")
+        lines.append(
+            "    ^ B2 turns on this. It is NOT albums_resolved_via_tags over "
+            "everything:")
+        lines.append(
+            "      the denominator is folders whose tags DID name an id.")
+    else:
+        lines.append(f"{'Bound to the id their tags name':35} n/a (no tagged folders)")
+    if resolved:
+        fallback = 100.0 * by_name / resolved
+        lines.append(
+            f"{'Name-search fallback rate':35} "
+            f"{fallback:.1f}%  ({by_name}/{resolved})")
+        verdict = ("D1 IN QUESTION - B2' becomes the default plan"
+                   if fallback > 20 else
+                   "B0 becomes a project" if fallback > 5 else
+                   "within tolerance")
+        lines.append(f"    ^ rule fixed in advance: >5% / >20%  ->  {verdict}")
+    failures = sum(v for k, v in stats.items()
+                   if k.startswith(("tag_resolve_api_failures",
+                                    "name_search_api_failures",
+                                    "album_tag_resolve_api_failures")))
+    if failures:
+        lines.append(
+            f"{'!! API failures':35} {failures}  "
+            f"- an outage counted as a refusal INVALIDATES the run; re-run "
+            f"rather than reporting the rates above")
+
     if unmatched:
         lines.append("")
         lines.append("UNMATCHED ALBUMS")
@@ -4069,16 +4113,29 @@ def _resolve_tag_id(
         )
 
         if deezer_ok and not discogs_ok:
+            # P0.4 asks how often the numeric branch settles on exactly one
+            # source. Numeric means Deezer OR Discogs and the tag does not
+            # say which, so this is the share of the ambiguity the name
+            # check actually resolves -- and the rest is the population a
+            # rebuild has to decide some other way.
+            _bump(ctx, "tag_resolve_numeric_one_source")
             return ResolvedArtist(
                 source="deezer", source_artist_id=str(n),
                 name=deezer_body["name"], deezer_id=n,
             )
         if discogs_ok and not deezer_ok:
+            _bump(ctx, "tag_resolve_numeric_one_source")
             return ResolvedArtist(
                 source="discogs", source_artist_id=str(n),
                 name=discogs_body["name"], discogs_id=n,
             )
         if discogs_ok and deezer_ok:
+            # BOTH namespaces hold an artist of this number whose name
+            # matches the folder. The tag cannot say which was meant, so the
+            # Discogs preference below is a coin flip that happens to be
+            # deterministic -- exactly the guess A5 refuses at the other
+            # doors. Counted so P0.4 can say how large that population is.
+            _bump(ctx, "tag_resolve_numeric_ambiguous")
             log.warning("tag id %s matches on both Discogs and Deezer for %s; "
                         "preferring Discogs", tag_id, dir_name)
             return ResolvedArtist(
@@ -4456,10 +4513,31 @@ def _resolve_or_add_for_album(
         resolved_list = _resolve_from_tags(ctx, album.artist_ids, artist_dir_name)
         if resolved_list:
             _bump(ctx, "albums_resolved_via_tags")
+            if len(resolved_list) > 1:
+                # A folder crediting several artists. P0.4 asks how often
+                # this happens because every such folder is one the rebuild
+                # cannot treat as belonging to a single act.
+                _bump(ctx, "albums_with_several_contributors")
 
     if not resolved_list:
         if not album.artist_ids:
             _bump(ctx, "albums_with_no_tag_ids")
+        else:
+            # The folder's tags DO name an artist id and we could not bind to
+            # it, so whatever the name search returns below is an artist the
+            # tags did not name. This is P0.4's load-bearing figure and the
+            # criterion B2 turns on:
+            #
+            #   share bound to the id their tags name
+            #     = albums_resolved_via_tags
+            #     / (albums_resolved_via_tags + albums_tag_ids_unresolvable)
+            #
+            # It cannot be derived from the counters that existed:
+            # albums_resolved_via_name_search is not bumped at all when the
+            # name search itself returns None (the early return below), so
+            # subtracting albums_with_no_tag_ids from it undercounts by
+            # exactly the folders that failed hardest.
+            _bump(ctx, "albums_tag_ids_unresolvable")
         resolved_one = _resolve_from_name(ctx, artist_dir_name)
         if resolved_one is None:
             return []
@@ -5205,6 +5283,16 @@ def _run_import_collection(
                 "albums_resolved_via_tags": 0,
                 "albums_resolved_via_name_search": 0,
                 "albums_with_no_tag_ids": 0,
+                # P0.4 / B2: folders whose tags name an artist id that we
+                # could NOT bind to, so the name search decided instead.
+                "albums_tag_ids_unresolvable": 0,
+                # P0.4: how often a folder credits more than one artist, and
+                # how often the numeric (Deezer-or-Discogs) branch settles on
+                # exactly one source. Both were listed as "needs checking" in
+                # the P0.4 run book and neither existed.
+                "albums_with_several_contributors": 0,
+                "tag_resolve_numeric_one_source": 0,
+                "tag_resolve_numeric_ambiguous": 0,
                 "albums_skipped_various_artists": 0,
                 "albums_skipped_compilation_tag": 0,
                 "albums_skipped_compilation_name": 0,
