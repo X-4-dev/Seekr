@@ -670,3 +670,86 @@ class CollisionIsRecordedNotMergedTest(unittest.TestCase):
                                      discogs=_proved("discogs", "5")))
         self.assertEqual(sorted(c["column"] for c in db.collisions),
                          ["deezer_id", "discogs_id"])
+
+
+class R15TwoArtistsOneNameTest(unittest.TestCase):
+    """The fusion case: two genuinely different artists sharing a name.
+    Today the second is never added at all and the loss is reported as
+    success (section 1.3).
+
+    Against a REAL database on purpose. Section 4's claim is that the
+    cross-ref UNIQUE indexes are what unify a genuine duplicate and what let
+    two distinct artists coexist -- so a fake db that hand-waves those
+    indexes would be testing the fake's opinion, not the schema's.
+    """
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from db import Database
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self.tmp.name) / "t.db"))
+        self.db.init()
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _add(self, source_artist_id, verdicts, *, name="Justice"):
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(**verdicts)), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(True):
+            return sync.add_and_sync_artist(
+                _Sources(), self.db, source="musicbrainz",
+                source_artist_id=source_artist_id, name=name,
+                reference_set=_REF_SET)
+
+    def _rows(self):
+        with self.db._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, source_artist_id, name, deezer_id FROM artists "
+                "ORDER BY id")]
+
+    def test_distinct_reference_sets_prove_distinct_ids(self):
+        """Both rows are created because nothing collapses them: each proved
+        its own id, and the pre-check only fires on a SUPPLIED id."""
+        self._add("mb-A", {"deezer": _proved("deezer", "27")})
+        self._add("mb-B", {"deezer": _proved("deezer", "99")})
+        rows = self._rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["deezer_id"] for r in rows], [27, 99])
+
+    def test_the_second_artist_is_not_reported_as_exists(self):
+        """The specific defect: a status of 'exists' is how the loss is
+        reported as a success."""
+        self._add("mb-A", {"deezer": _proved("deezer", "27")})
+        result = self._add("mb-B", {"deezer": _proved("deezer", "99")})
+        self.assertEqual(result["status"], "ok")
+
+    def test_an_artist_that_genuinely_shares_an_id_still_collapses(self):
+        """R15 must not become 'never dedupe'. One act reached through two
+        namespaces is ONE artist (R6), and the cross-ref indexes are what
+        unify it -- no component pass anywhere."""
+        self._add("mb-A", {"deezer": _proved("deezer", "27")})
+        result = self._add("mb-B", {"deezer": _proved("deezer", "27")})
+        self.assertEqual(len(self._rows()), 1)
+        self.assertEqual(result["status"], "exists")
+
+    def test_two_refused_artists_of_one_name_are_still_two_rows(self):
+        """The commonest shape once the gate is on: nothing proved for
+        either. With no ids to collide on, the UNIQUE indexes cannot fuse
+        them -- which is R15 satisfied by the refusal itself."""
+        self._add("mb-A", {})
+        self._add("mb-B", {})
+        self.assertEqual(len(self._rows()), 2)
+
+    def test_the_collapse_is_recorded_as_a_proved_collision(self):
+        """R6's collapse and R20's population are the same event seen from
+        two sides, so the one that fuses two rows must leave a record."""
+        self._add("mb-A", {"deezer": _proved("deezer", "27")})
+        self._add("mb-B", {"deezer": _proved("deezer", "27")})
+        rows = self.db.proved_collision_summary()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["column"], "deezer_id")
+        self.assertEqual(rows[0]["value"], "27")
