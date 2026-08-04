@@ -28,6 +28,7 @@ from typing import Optional
 import art_cache
 import artistresolve
 import artistsplit
+import identityproof
 import referenceset
 import settings
 import trackbridge
@@ -3266,6 +3267,107 @@ def bridge_artist_from_tracks(sources, tracks: list) -> Optional[tuple]:
                 if dz_artist:
                     return ("deezer", str(dz_artist))
     return None
+
+
+# ---------------------------------------------------------------------------
+# A5 — prove an artist id against a reference set (the IO half)
+# ---------------------------------------------------------------------------
+
+
+def _stage1_lookups(sources, release: dict, target_source: str) -> list:
+    """(callable,) entries worth asking the target about for one release.
+
+    ISRC and barcode are GLOBAL identifiers and may be asked of any source.
+    A catalogue number is NOT: it is a key only inside the namespace that
+    issued its spelling -- MusicBrainz writes Daft Punk's Discovery as
+    '7243 8496062 9' and Discogs as '7243 8 49606 1 4', and each returns
+    nothing for the other's. Fanning one at all three sources spends requests
+    to learn nothing and can only mislead (13.28).
+
+    Every argument is bound as a DEFAULT rather than closed over. A closure
+    would capture the name, and the barcode and catno branches below would
+    otherwise share one `method` binding -- so a release carrying both would
+    call the catno lookup with a barcode and get a confident nothing.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return []
+    out = []
+
+    isrc = release.get("isrc")
+    if isrc:
+        if target_source == "musicbrainz":
+            out.append(lambda i=isrc: client.release_by_isrc(i))
+        elif target_source == "deezer":
+            # Deezer's ONLY stage 1 key: P0.1 dropped /album/upc: at 46.7%.
+            out.append(lambda i=isrc: client.track_by_isrc(i))
+
+    barcode = release.get("barcode")
+    if barcode and target_source in ("musicbrainz", "discogs"):
+        barcode_lookup = (client.release_by_barcode
+                          if target_source == "musicbrainz"
+                          else client.search_by_barcode)
+        out.append(lambda b=barcode, f=barcode_lookup: f(b))
+
+    catno, label = release.get("catalognum"), release.get("label")
+    if catno and label and release.get("source") == target_source:
+        catno_lookup = (client.release_by_catno_label
+                        if target_source == "musicbrainz"
+                        else getattr(client, "search_by_catno_label", None))
+        if catno_lookup is not None:
+            out.append(lambda c=catno, la=label, f=catno_lookup: f(c, la))
+    return out
+
+
+def prove_identity(sources, reference_set, target_source: str, *,
+                   name: Optional[str] = None,
+                   proved_mb_id: Optional[str] = None):
+    """Prove ONE source's artist id against a reference set (A5).
+
+    Returns an identityproof.Verdict. Never picks silently, never compares
+    names to decide, and never converts a source outage into a refusal --
+    SourceUnavailable propagates, because add_and_sync_artist's drop_if_empty
+    deletes a row that synced zero albums without errors, and a refusal
+    derived from a 503 would delete a real artist.
+
+    Evidence is keyed on the RELEASE, not on the lookup that answered. One
+    record carrying both an ISRC and a barcode answers two routes, and
+    counting those as two facts would prove an id off a single release --
+    defeating R9's two-release rule one level above the guard that enforces
+    it. identityproof.release_key gives stage 0 and stage 1 the same spelling
+    for one release, so a tag and a lookup agreeing about it also count once.
+    """
+    if not reference_set or referenceset.is_empty(reference_set):
+        return identityproof.refuse("no reference set")
+
+    releases = [r for r in (reference_set.get("releases") or [])
+                if isinstance(r, dict)]
+    answers: list[tuple] = []
+
+    # Stage 0: free. An id already in the target's namespace.
+    stage0 = identityproof.stage0(reference_set, target_source)
+    if stage0 is not None:
+        verdict = identityproof.corroborate([stage0])
+        if verdict.is_proved:
+            # Two tagged releases agreeing is proof, and no request can
+            # improve on it. Anything short of proof falls through instead of
+            # short-circuiting: a single tagged release is exactly the case
+            # stage 1 exists to corroborate, and returning PROVISIONAL here
+            # would spend nothing and learn nothing.
+            return verdict
+        for key in stage0.evidence:
+            answers.append((target_source, stage0.artist_id, key, "stage0"))
+
+    # Stage 1: ask the target who made a release we already attribute here.
+    for release in releases:
+        key = identityproof.release_key(release)
+        for lookup in _stage1_lookups(sources, release, target_source):
+            found = lookup()      # SourceUnavailable propagates. Deliberate.
+            artist_id = (found or {}).get("artist_id")
+            if artist_id:
+                answers.append((target_source, artist_id, key, "stage1"))
+
+    return identityproof.corroborate(identityproof.collect(answers))
 
 
 def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):
