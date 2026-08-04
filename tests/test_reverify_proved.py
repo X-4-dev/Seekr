@@ -153,6 +153,26 @@ class ReverifyTest(unittest.TestCase):
         self.assertEqual(found["checked"], 0)
         self.assertEqual(sources.deezer.calls, [])
 
+    def test_owned_album_titles_searches_on_artist_id_not_on_owned(self):
+        """Found on the production snapshot, not here: without the `+owned`
+        the planner picks idx_albums_owned_release_key and searches on
+        `owned = 1` alone -- scanning all 76,595 owned albums once PER ARTIST
+        and then filtering. Measured 256 ms/artist against 0.09 ms with the
+        fix, so reverify_proved_ids' default limit of 500 would have spent
+        ~128 seconds in SQLite before making a request.
+
+        Asserted on the string the method actually runs. A hand-retyped query
+        proves nothing about this one, and an index choice regresses in
+        silence -- this test failed to exist, which is why the defect shipped
+        to a live database before anything noticed."""
+        with self.db._ro() as conn:
+            plan = " ".join(r["detail"] for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + Database._OWNED_TITLES_SQL,
+                (self.artist_id,)))
+        self.assertIn("idx_albums_artist_owned_monitored", plan)
+        self.assertIn("artist_id=?", plan)
+        self.assertNotIn("SCAN albums", plan)
+
     def test_it_reports_rather_than_acting(self):
         """R14 says detect and report. Retracting a catalogue on an automated
         overlap check is D8's machinery fired by a weaker signal than D8

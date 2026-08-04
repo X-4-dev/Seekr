@@ -2009,6 +2009,24 @@ class Database:
                  limit),
             )]
 
+    # `+owned` is deliberate and load-bearing — do not "tidy" it away.
+    #
+    # Without it SQLite picks idx_albums_owned_release_key and searches on
+    # `owned = 1` alone, which scans every owned album in the library (76,595
+    # of them on the production snapshot) once PER ARTIST and then filters by
+    # artist_id. Measured on real data: 256 ms per artist, so
+    # reverify_proved_ids' default limit of 500 would spend ~128 seconds in
+    # SQLite before making a single request.
+    #
+    # The unary `+` makes `owned` a plain expression rather than an indexable
+    # term, so the planner is left with artist_id and uses
+    # idx_albums_artist_owned_monitored. An artist has ~97 albums; filtering
+    # `owned` over those is free.
+    _OWNED_TITLES_SQL = (
+        "SELECT normalized_title FROM albums "
+        "WHERE artist_id = ? AND +owned = 1"
+    )
+
     def owned_album_titles(self, artist_id: int) -> set:
         """Normalized titles of the albums this artist owns on disk.
 
@@ -2016,12 +2034,15 @@ class Database:
         `upsert_albums` compares rather than re-normalizing at read time —
         two spellings of one normalization would make a real overlap look
         like none.
+
+        The SQL is a named constant so the query-plan test asserts the string
+        this method actually runs: an index choice regresses silently, and a
+        plan checked against a hand-retyped query proves nothing about this
+        one.
         """
         with self._ro() as conn:
             return {r["normalized_title"] for r in conn.execute(
-                "SELECT normalized_title FROM albums "
-                "WHERE artist_id = ? AND owned = 1",
-                (artist_id,),
+                self._OWNED_TITLES_SQL, (artist_id,),
             ) if r["normalized_title"]}
 
     def promote_provenance(self, source: str, source_artist_id: str) -> int:
