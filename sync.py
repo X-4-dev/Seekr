@@ -1908,11 +1908,21 @@ def add_and_sync_artist(
 
     `reference_set` is the evidence the caller holds for this artist —
     releases, tracks and tags attributable to it by something other than our
-    own name search. It is threaded through and logged here but **not yet
-    consulted**: A5's identityproof is what will prove an id against it, and
-    it replaces the `resolve_cross_refs` block below rather than adding to it.
-    Wiring it now keeps A5 a change to one function rather than to every
-    caller. Shape: `referenceset.SCHEMA_VERSION` / `origin` / `releases[]`.
+    own name search. Shape: `referenceset.SCHEMA_VERSION` / `origin` /
+    `releases[]`.
+
+    **A5 consults it, when `SEEKR_PROVE_IDENTITY` is on** (default off). It
+    governs three things, in this order:
+
+    1. the **anchor** (`source`/`source_artist_id`), which was previously
+       taken as declared — R1's door two;
+    2. which **cross-references** get attached at all, replacing the
+       name-resolution block below — R1's door one;
+    3. for an artist that ALREADY exists, whether ids it is missing or holds
+       provisionally can now be proved — R11 / §5.11 step 5, which is what
+       makes a refusal recoverable rather than permanent.
+
+    With the gate off, none of that runs and no request is spent.
     """
     # Every id present as an argument is 'supplied' unless the caller says
     # otherwise; ids resolved further down add their own origin as they are
@@ -1957,15 +1967,13 @@ def add_and_sync_artist(
                 origins=cross_ref_origins),
         }
 
-    # The evidence the caller holds for this artist (A3/D12). Recorded here and
-    # NOT consulted: A5's identityproof is what will prove an id against it,
-    # and it replaces the resolve_cross_refs block immediately below. Logging
-    # it now makes the whole path observable end to end before the part that
-    # can refuse an artist exists, and leaves A5 an obvious seam.
+    # The evidence the caller holds for this artist (A3/D12). Logged whether
+    # or not the gate is on, because "what evidence arrived" and "what was
+    # decided from it" are different questions and the first one is the only
+    # way to tell a refusal apart from an empty-handed caller.
     if reference_set is not None and not referenceset.is_empty(reference_set):
         log.info(
-            "reference set for %s: %d releases (origin=%s) — not yet "
-            "consulted, see A5",
+            "reference set for %s: %d releases (origin=%s)",
             name, len(reference_set.get("releases") or []),
             reference_set.get("origin"),
         )
