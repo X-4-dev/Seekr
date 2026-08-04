@@ -1769,21 +1769,29 @@ def _contains_audio_files(path: Path) -> bool:
     return False
 
 
-def _try_import_id3() -> tuple[Any, Any]:
-    """Best-effort import of mutagen's ID3 reader for scan's artist-add
-    path. scan works with only `requests` installed, so a missing mutagen
-    degrades to name-search resolution rather than erroring (unlike
-    import-collection, which requires it). Returns (ID3, ID3NoHeaderError)
-    or (None, None) when mutagen isn't available."""
+def _try_import_id3() -> tuple[Any, Any, Any]:
+    """Best-effort import of mutagen's readers for scan's artist-add path.
+
+    scan works with only `requests` installed, so a missing mutagen degrades
+    to name-search resolution rather than erroring (unlike import-collection,
+    which requires it). Returns (ID3, ID3NoHeaderError, MutagenFile), or
+    (None, None, None) when mutagen isn't available.
+
+    `MutagenFile` joined the tuple when the tag readers gained their Vorbis
+    fallback: scan reads the same tags import-collection does, and leaving it
+    out here would have made the fallback work for one caller and silently
+    not the other.
+    """
     try:
+        from mutagen import File as MutagenFile  # noqa: WPS433
         from mutagen.id3 import ID3, ID3NoHeaderError  # noqa: WPS433
-        return ID3, ID3NoHeaderError
+        return ID3, ID3NoHeaderError, MutagenFile
     except ImportError:
-        return None, None
+        return None, None, None
 
 
 def _read_artist_dir_tag_ids(
-    album_dirs: list[Path], ID3, ID3NoHeaderError,
+    album_dirs: list[Path], ID3, ID3NoHeaderError, MutagenFile=None,
 ) -> list[str]:
     """Read MusicBrainz/Discogs/Deezer artist-ID tags from the first audio
     file found under an artist's album directories, so scan can resolve a
@@ -1793,7 +1801,8 @@ def _read_artist_dir_tag_ids(
         sample = _first_audio_file(album_dir)
         if sample is None:
             continue
-        tag_ids = _read_artist_ids_from_file(sample, ID3, ID3NoHeaderError)
+        tag_ids = _read_artist_ids_from_file(
+            sample, ID3, ID3NoHeaderError, MutagenFile)
         if tag_ids:
             return tag_ids
     return []
@@ -1920,7 +1929,7 @@ def _album_relpath(music_root: Optional[Path], album_dir: Path) -> Optional[str]
 def _scan_mark_owned_for_dir(
     ctx: "_CollectionCtx", artist_name: str,
     album_dirs: list[Path], artist_ids: list[int],
-    ID3=None, ID3NoHeaderError=None,
+    ID3=None, ID3NoHeaderError=None, MutagenFile=None,
 ) -> set[Path]:
     """Match each album directory against the monitored album(s) of the given
     artist_ids and mark the match owned under **every** artist that lists it.
@@ -1973,8 +1982,8 @@ def _scan_mark_owned_for_dir(
         # genres after a match. Needs mutagen; without it the id lists stay
         # empty and matching falls back to title-only, exactly as before.
         sample = _first_audio_file(album_dir)
-        if sample is not None and ID3 is not None and _read_is_compilation(
-            sample, ID3, ID3NoHeaderError,
+        if sample is not None and _read_is_compilation(
+            sample, ID3, ID3NoHeaderError, MutagenFile,
         ):
             # Various-artists / compilation album (e.g. a composer-list folder):
             # not a single artist's release, so skip rather than force-fit it
@@ -1983,9 +1992,9 @@ def _scan_mark_owned_for_dir(
             continue
         rg_ids: list[str] = []
         tag_album_ids: list[str] = []
-        if sample is not None and ID3 is not None:
+        if sample is not None:
             rg_ids, tag_album_ids = _read_album_ids_from_file(
-                sample, ID3, ID3NoHeaderError,
+                sample, ID3, ID3NoHeaderError, MutagenFile,
             )
         album_meta = AlbumMeta(
             title=title, year=year, path=str(album_dir),
@@ -1995,7 +2004,7 @@ def _scan_mark_owned_for_dir(
         # Genres read once from the folder, reused for every contributor that
         # lists the release. relpath likewise.
         genres = (
-            _read_genres_from_file(sample, ID3, ID3NoHeaderError)
+            _read_genres_from_file(sample, ID3, ID3NoHeaderError, MutagenFile)
             if sample is not None else []
         )
         relpath = _album_relpath(ctx.music_root, album_dir)
@@ -2349,7 +2358,7 @@ def _save_scan_state(music_root: Path, albums: dict[str, list]) -> None:
 def _scan_one_artist_dir(
     ctx: "_CollectionCtx", artist_dir: Path,
     state: dict[str, list], *, incremental: bool, add_artists: bool,
-    ID3=None, ID3NoHeaderError=None,
+    ID3=None, ID3NoHeaderError=None, MutagenFile=None,
 ) -> dict[str, list]:
     """Process one artist directory and return its contribution to the
     incremental-scan cache ({album_dir_str: signature}).
@@ -2414,7 +2423,8 @@ def _scan_one_artist_dir(
         # same-name collision. A uniquely-named folder under --no-add-artists
         # pays nothing, exactly as before.
         tag_ids = (
-            _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
+            _read_artist_dir_tag_ids(
+                changed_dirs, ID3, ID3NoHeaderError, MutagenFile)
             if ID3 is not None and (add_artists or len(same_named) > 1)
             else []
         )
@@ -2449,7 +2459,8 @@ def _scan_one_artist_dir(
         return contributions
     else:
         tag_ids = (
-            _read_artist_dir_tag_ids(changed_dirs, ID3, ID3NoHeaderError)
+            _read_artist_dir_tag_ids(
+                changed_dirs, ID3, ID3NoHeaderError, MutagenFile)
             if ID3 is not None else []
         )
         artist_ids = _scan_resolve_and_add(ctx, artist_name, tag_ids)
@@ -2472,6 +2483,7 @@ def _scan_one_artist_dir(
 
     matched_dirs = _scan_mark_owned_for_dir(
         ctx, artist_name, changed_dirs, artist_ids, ID3, ID3NoHeaderError,
+        MutagenFile,
     )
     # Record only matched dirs (retry-on-no-match): a no-match or a failed
     # POST stays out of the cache so the next run retries it.
@@ -2536,7 +2548,7 @@ def _run_scan(
     # tag-based artist resolution) we still read each album's genre frame to
     # populate genres on owned rows. It stays best-effort — a missing mutagen
     # yields (None, None) and genre reading silently no-ops.
-    ID3, ID3NoHeaderError = _try_import_id3()
+    ID3, ID3NoHeaderError, MutagenFile = _try_import_id3()
     if add_artists and ID3 is None:
         log.warning("mutagen not installed — new artists will be resolved by "
                     "name search only, and genres won't be read "
@@ -2570,6 +2582,7 @@ def _run_scan(
                 _scan_one_artist_dir, ctx, artist_dir, state,
                 incremental=incremental, add_artists=add_artists,
                 ID3=ID3, ID3NoHeaderError=ID3NoHeaderError,
+                MutagenFile=MutagenFile,
             ): artist_dir
             for artist_dir in artist_dirs
         }
@@ -2955,16 +2968,20 @@ def _split_multi_value(raw: str) -> list[str]:
     return [p for p in parts if p]
 
 
-def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
-    """The same release keys from a non-ID3 file (FLAC, Ogg, Opus).
+def _flatten_vorbis_tags(path: Path, MutagenFile) -> dict:
+    """One file's Vorbis comments as `{lowercase name: value}`.
 
-    FLAC stores these in Vorbis comments under their plain names -- `isrc`,
-    `barcode`, `catalognumber`, `label` -- rather than in ID3 frames, so the
-    ID3 reader sees nothing at all on one. The rest of this CLI's tag readers
-    are ID3-only by design (the collection is 99.97% MP3), but the release
-    keys are worth reading wherever they are: every album the download
-    pipeline imports arrives in whatever format the peer had, and in practice
-    that is mostly FLAC.
+    Shared by every Vorbis reader below. Multi-values are joined with ';' —
+    the separator `_split_multi_value` expects — and EMPTY values are dropped,
+    which is not a nicety: beets writes the full field set on every file, so a
+    FLAC it tagged carries `isrc=['']`, `barcode=['']`, `catalognumber=['']`
+    and `label=['']` whether or not it knows any of them. A reader that kept
+    those would hand empty strings to the resolver as though they were keys.
+    (Verified against a beets-tagged FLAC from the download pipeline, not
+    assumed.)
+
+    Never raises: mutagen is a hard dependency of import-collection but only
+    best-effort for scan, so a tag read must degrade to "absent".
     """
     if MutagenFile is None:
         return {}
@@ -2982,7 +2999,75 @@ def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
             value = str(value or "").strip()
             if value and name not in flat:
                 flat[name] = value
+        return flat
     except Exception:
+        return {}
+
+
+#: Vorbis comment names for the MusicBrainz ids, in preference order. These
+#: are the plain Picard/beets spellings and differ from the ID3 TXXX
+#: descriptions, which are spaced ("musicbrainz album artist id"). Verified
+#: against a real beets-tagged FLAC.
+_VORBIS_ALBUM_ARTIST_ID = "musicbrainz_albumartistid"
+_VORBIS_TRACK_ARTIST_ID = "musicbrainz_artistid"
+_VORBIS_RELEASE_GROUP_ID = "musicbrainz_releasegroupid"
+_VORBIS_ALBUM_ID = "musicbrainz_albumid"
+
+
+def _read_artist_ids_from_vorbis(path: Path, MutagenFile) -> list[str]:
+    """Artist ids from a non-ID3 file. Album artist preferred, as in ID3."""
+    flat = _flatten_vorbis_tags(path, MutagenFile)
+    return (_split_multi_value(flat.get(_VORBIS_ALBUM_ARTIST_ID, ""))
+            or _split_multi_value(flat.get(_VORBIS_TRACK_ARTIST_ID, "")))
+
+
+def _read_album_ids_from_vorbis(path: Path, MutagenFile) -> tuple:
+    """(release_group_ids, album_ids) from a non-ID3 file."""
+    flat = _flatten_vorbis_tags(path, MutagenFile)
+    return (_split_multi_value(flat.get(_VORBIS_RELEASE_GROUP_ID, "")),
+            _split_multi_value(flat.get(_VORBIS_ALBUM_ID, "")))
+
+
+def _read_is_compilation_from_vorbis(path: Path, MutagenFile) -> bool:
+    """The compilation flag from a non-ID3 file.
+
+    beets writes `compilation=0` rather than omitting it, so this must test
+    for "1" rather than for presence — a truthiness check would mark every
+    beets-tagged FLAC a compilation and skip the entire album.
+    """
+    return _flatten_vorbis_tags(path, MutagenFile).get("compilation") == "1"
+
+
+def _read_genres_from_vorbis(path: Path, MutagenFile) -> list[str]:
+    """Genres from a non-ID3 file.
+
+    Also splits on COMMA, which the ID3 path does not. Measured on a real
+    beets-tagged FLAC: `genre=['Dance, Électronique']`. `_split_multi_value`
+    knows ';' and '/', so without this the pair arrives as one invented genre
+    that matches nothing.
+    """
+    raw = _flatten_vorbis_tags(path, MutagenFile).get("genre", "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in _split_multi_value(raw):
+        for piece in part.split(","):
+            piece = piece.strip()
+            key = piece.casefold()
+            if piece and key not in seen:
+                seen.add(key)
+                out.append(piece)
+    return out
+
+
+def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
+    """The same release keys from a non-ID3 file (FLAC, Ogg, Opus).
+
+    FLAC stores these in Vorbis comments under their plain names -- `isrc`,
+    `barcode`, `catalognumber`, `label` -- rather than in ID3 frames, so the
+    ID3 reader sees nothing at all on one.
+    """
+    flat = _flatten_vorbis_tags(path, MutagenFile)
+    if not flat:
         return {}
 
     out: dict = {}
@@ -3185,13 +3270,26 @@ def _first_audio_file(album_dir: Path) -> Optional[Path]:
         return None
 
 
-def _read_artist_ids_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
-    """Extract MusicBrainz Album Artist Id (preferred) or Artist Id from
-    an MP3's ID3v2 tags. Only handles MP3; other formats return []."""
+def _read_artist_ids_from_file(
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> list[str]:
+    """MusicBrainz Album Artist Id (preferred) or Artist Id from one file.
+
+    ID3 first — the collection is 99.97% MP3 (C16) — falling back to Vorbis
+    comments when the file is not an MP3.
+
+    That fallback is why this is no longer ID3-only. The download pipeline
+    emits whatever format the peer had, and in this environment that is ~90%
+    FLAC, so the collection's format mix drifts. Without it,
+    `import-collection` degrades toward 100% name-search resolution as it
+    does — which is §1.2's defect arriving by attrition rather than by a bug.
+    """
+    if ID3 is None:
+        return _read_artist_ids_from_vorbis(path, MutagenFile)
     try:
         tags = ID3(str(path))
     except (ID3NoHeaderError, Exception):
-        return []
+        return _read_artist_ids_from_vorbis(path, MutagenFile)
 
     album_artist: list[str] = []
     track_artist: list[str] = []
@@ -3211,7 +3309,7 @@ def _read_artist_ids_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
 
 
 def _read_album_ids_from_file(
-    path: Path, ID3, ID3NoHeaderError,
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
 ) -> tuple[list[str], list[str]]:
     """Extract album-level IDs from an MP3's ID3v2 tags.
 
@@ -3225,10 +3323,12 @@ def _read_album_ids_from_file(
     Deezer album ID depending on which source beets imported from. The
     importer resolves these via the server's source-lookup endpoints.
     """
+    if ID3 is None:
+        return _read_album_ids_from_vorbis(path, MutagenFile)
     try:
         tags = ID3(str(path))
     except (ID3NoHeaderError, Exception):
-        return [], []
+        return _read_album_ids_from_vorbis(path, MutagenFile)
 
     rg_ids: list[str] = []
     album_ids: list[str] = []
@@ -3247,7 +3347,9 @@ def _read_album_ids_from_file(
     return rg_ids, album_ids
 
 
-def _read_is_compilation(path: Path, ID3, ID3NoHeaderError) -> bool:
+def _read_is_compilation(
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> bool:
     """True if the file carries the iTunes "Part of a compilation" flag
     (ID3 TCMP == "1"), which beets sets for various-artists / compilation
     releases. Lets importers skip multi-artist compilation folders that aren't
@@ -3255,11 +3357,11 @@ def _read_is_compilation(path: Path, ID3, ID3NoHeaderError) -> bool:
     would otherwise be force-fit under a single contributing artist. Missing
     mutagen / unreadable file / no flag all return False."""
     if ID3 is None:
-        return False
+        return _read_is_compilation_from_vorbis(path, MutagenFile)
     try:
         tags = ID3(str(path))
     except (ID3NoHeaderError, Exception):
-        return False
+        return _read_is_compilation_from_vorbis(path, MutagenFile)
     for frame in tags.getall("TCMP"):
         try:
             if any(str(t).strip() == "1" for t in frame.text):
@@ -3269,7 +3371,9 @@ def _read_is_compilation(path: Path, ID3, ID3NoHeaderError) -> bool:
     return False
 
 
-def _read_genres_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
+def _read_genres_from_file(
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> list[str]:
     """Extract album genre(s) from an MP3's ID3v2 genre frame (TCON), which
     is where beets writes the genre. Only handles MP3; other formats / a
     missing mutagen / an unreadable file all return [].
@@ -3280,11 +3384,11 @@ def _read_genres_from_file(path: Path, ID3, ID3NoHeaderError) -> list[str]:
     result is de-duplicated case-insensitively while preserving order — the
     server normalizes again, but a clean payload keeps logs readable."""
     if ID3 is None:
-        return []
+        return _read_genres_from_vorbis(path, MutagenFile)
     try:
         tags = ID3(str(path))
     except (ID3NoHeaderError, Exception):
-        return []
+        return _read_genres_from_vorbis(path, MutagenFile)
 
     raw: list[str] = []
     for frame in tags.getall("TCON"):
@@ -3551,13 +3655,15 @@ def _parse_collection(
             sample = _first_audio_file(album_dir)
             if sample:
                 artist_ids = _read_artist_ids_from_file(
-                    sample, ID3, ID3NoHeaderError,
+                    sample, ID3, ID3NoHeaderError, MutagenFile,
                 )
                 rg_ids, tag_album_ids = _read_album_ids_from_file(
-                    sample, ID3, ID3NoHeaderError,
+                    sample, ID3, ID3NoHeaderError, MutagenFile,
                 )
-                genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError)
-                is_comp = _read_is_compilation(sample, ID3, ID3NoHeaderError)
+                genres = _read_genres_from_file(
+                    sample, ID3, ID3NoHeaderError, MutagenFile)
+                is_comp = _read_is_compilation(
+                    sample, ID3, ID3NoHeaderError, MutagenFile)
                 release_keys = _read_release_keys_from_file(
                     sample, ID3, ID3NoHeaderError, MutagenFile,
                 )

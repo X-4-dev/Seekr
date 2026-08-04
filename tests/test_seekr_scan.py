@@ -314,7 +314,11 @@ class _StubID3:
     is not in the CI test image (mutagen is a CLI-only dependency). Patching
     _try_import_id3 to return this stub makes such tests hermetic: the
     per-test patches of _read_is_compilation / _read_album_ids_from_file drive
-    the behaviour, and the unpatched genre read stays a clean no-op here."""
+    the behaviour, and the unpatched genre read stays a clean no-op here.
+
+    The stub is returned as (ID3, ID3NoHeaderError, MutagenFile) since the
+    readers gained their Vorbis fallback; MutagenFile is None here, which is
+    what a caller without mutagen sees and what keeps these hermetic."""
 
     def __init__(self, *_args, **_kwargs):
         pass
@@ -404,7 +408,7 @@ class RunScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=(["rg-elo-debut"], [])):
             rc = cli._run_scan(self.root, dry_run=False)
@@ -437,7 +441,7 @@ class RunScanTest(unittest.TestCase):
         fake.xref = {"deezer_album_id": 8244766, "discogs_master_id": None}
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=([rg], [])):
             rc = cli._run_scan(self.root, dry_run=False)
@@ -467,7 +471,7 @@ class RunScanTest(unittest.TestCase):
                      "discogs_release_id": 424930}
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=([rg], [])):
             rc = cli._run_scan(self.root, dry_run=False)
@@ -497,7 +501,7 @@ class RunScanTest(unittest.TestCase):
                      "discogs_release_id": 21070}
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=([rg], [])):
             cli._run_scan(self.root, dry_run=False)
@@ -579,7 +583,7 @@ class RunScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_is_compilation", return_value=True):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
@@ -678,7 +682,8 @@ class RunScanTest(unittest.TestCase):
         _music_tree(self.root, {"Unknown Artist": ["Some Album (2000)"]})
         fake = _FakeClient(artists=[], albums_by_id={}, search=[])
         with patch.object(cli, "client", return_value=fake), \
-             patch.object(cli, "_try_import_id3", return_value=(None, None)):
+             patch.object(cli, "_try_import_id3",
+                          return_value=(None, None, None)):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
         self.assertEqual(fake.added_payloads, [])
@@ -697,7 +702,8 @@ class RunScanTest(unittest.TestCase):
             add_response={"artist_id": 2, "albums_synced": 1},
         )
         with patch.object(cli, "client", return_value=fake), \
-             patch.object(cli, "_try_import_id3", return_value=(None, None)):
+             patch.object(cli, "_try_import_id3",
+                          return_value=(None, None, None)):
             rc = cli._run_scan(self.root, dry_run=False)
         self.assertEqual(rc, 0)
         self.assertEqual(len(fake.added_payloads), 1)
@@ -722,7 +728,8 @@ class RunScanTest(unittest.TestCase):
             search=[{"name": "Boards of Canada", "discogs_id": 20}],
         )
         with patch.object(cli, "client", return_value=fake), \
-             patch.object(cli, "_try_import_id3", return_value=(None, None)):
+             patch.object(cli, "_try_import_id3",
+                          return_value=(None, None, None)):
             rc = cli._run_scan(self.root, dry_run=True)
         self.assertEqual(rc, 0)
         self.assertEqual(fake.added_payloads, [])
@@ -1717,7 +1724,7 @@ class SameNamedArtistScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=([], [])), \
              patch.object(cli, "_read_artist_dir_tag_ids",
@@ -1741,7 +1748,7 @@ class SameNamedArtistScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_album_ids_from_file",
                           return_value=([], [])), \
              patch.object(cli, "_read_artist_dir_tag_ids",
@@ -1768,7 +1775,7 @@ class SameNamedArtistScanTest(unittest.TestCase):
         )
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
-                          return_value=(_StubID3, Exception)), \
+                          return_value=(_StubID3, Exception, None)), \
              patch.object(cli, "_read_artist_dir_tag_ids",
                           return_value=["410770"]), \
              patch.object(cli, "_read_album_ids_from_file",

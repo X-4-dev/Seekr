@@ -1036,3 +1036,213 @@ class TrackSignalTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+#: A 42-byte FLAC: the "fLaC" marker plus a last-block STREAMINFO. It decodes
+#: to no audio, which is fine -- these tests are about the tag block, and
+#: mutagen will happily attach and re-read a real VorbisComment on it. Using a
+#: real file rather than a fake MutagenFile is deliberate: the fakes in this
+#: repo have twice verified an assumption instead of the code, and "how does a
+#: Vorbis comment come back" is exactly the kind of question a fake answers
+#: with whatever the author believed.
+def _minimal_flac_bytes():
+    import struct
+    si = bytearray(34)
+    struct.pack_into(">HH", si, 0, 4096, 4096)      # min/max blocksize
+    rate, channels, bps, total_samples = 44100, 2, 16, 0
+    packed = ((rate << 44) | ((channels - 1) << 41)
+              | ((bps - 1) << 36) | total_samples)
+    si[10:18] = packed.to_bytes(8, "big")
+    return b"fLaC" + bytes([0x80]) + (34).to_bytes(3, "big") + bytes(si)
+
+
+class VorbisTagReadersTest(unittest.TestCase):
+    """The CLI's tag readers, on FLAC.
+
+    They were ID3-only. Production is 99.97% MP3 (C16) so that cost nothing
+    today, but the download pipeline emits whatever format the peer had -- in
+    the test environment 90% FLAC -- so the collection's mix drifts and
+    `import-collection` degrades toward 100% name-search resolution, which is
+    §1.2's defect arriving by attrition rather than by a bug.
+
+    Field names were read off a real beets-tagged FLAC from the download
+    pipeline, not assumed. Two findings from doing that are asserted below:
+    beets writes the FULL field set, so absent values arrive as empty strings
+    rather than missing keys; and `genre` is comma-separated.
+    """
+
+    def _flac(self, directory, **tags):
+        from mutagen.flac import FLAC
+        path = Path(directory) / "01 Track.flac"
+        path.write_bytes(_minimal_flac_bytes())
+        handle = FLAC(str(path))
+        for key, value in tags.items():
+            handle[key] = value if isinstance(value, list) else [value]
+        handle.save()
+        return path
+
+    @staticmethod
+    def _mutagen_file():
+        from mutagen import File as MutagenFile
+        return MutagenFile
+
+    # -- artist ids ----------------------------------------------------
+
+    def test_reads_the_album_artist_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, musicbrainz_albumartistid="mb-album-artist")
+            self.assertEqual(
+                cli._read_artist_ids_from_file(p, None, None,
+                                               self._mutagen_file()),
+                ["mb-album-artist"])
+
+    def test_album_artist_id_is_preferred_over_the_track_artist_id(self):
+        """Same precedence as the ID3 reader: a featured guest on one track
+        must not become the folder's artist."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, musicbrainz_albumartistid="album-artist",
+                           musicbrainz_artistid="track-artist")
+            self.assertEqual(
+                cli._read_artist_ids_from_file(p, None, None,
+                                               self._mutagen_file()),
+                ["album-artist"])
+
+    def test_falls_back_to_the_track_artist_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, musicbrainz_artistid="track-artist")
+            self.assertEqual(
+                cli._read_artist_ids_from_file(p, None, None,
+                                               self._mutagen_file()),
+                ["track-artist"])
+
+    def test_an_empty_artist_id_is_not_an_id(self):
+        """beets writes the whole field set, so a FLAC it tagged carries
+        musicbrainz_albumartistid='' when it knows none. Measured on a real
+        file -- a reader keeping those hands empty strings to the resolver."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, musicbrainz_albumartistid="",
+                           musicbrainz_artistid="")
+            self.assertEqual(
+                cli._read_artist_ids_from_file(p, None, None,
+                                               self._mutagen_file()), [])
+
+    # -- album ids -----------------------------------------------------
+
+    def test_reads_the_release_group_and_album_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, musicbrainz_releasegroupid="rg-1",
+                           musicbrainz_albumid="alb-1")
+            self.assertEqual(
+                cli._read_album_ids_from_file(p, None, None,
+                                              self._mutagen_file()),
+                (["rg-1"], ["alb-1"]))
+
+    def test_missing_album_ids_are_two_empty_lists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, title="x")
+            self.assertEqual(
+                cli._read_album_ids_from_file(p, None, None,
+                                              self._mutagen_file()),
+                ([], []))
+
+    # -- compilation ---------------------------------------------------
+
+    def test_the_compilation_flag_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, compilation="1")
+            self.assertTrue(cli._read_is_compilation(
+                p, None, None, self._mutagen_file()))
+
+    def test_compilation_zero_is_NOT_a_compilation(self):
+        """beets writes compilation=0 rather than omitting it. A truthiness
+        check would mark every beets-tagged FLAC a compilation and make scan
+        skip the whole album -- measured on a real file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, compilation="0")
+            self.assertFalse(cli._read_is_compilation(
+                p, None, None, self._mutagen_file()))
+
+    # -- genres --------------------------------------------------------
+
+    def test_reads_a_single_genre(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, genre="Trip-Hop")
+            self.assertEqual(
+                cli._read_genres_from_file(p, None, None,
+                                           self._mutagen_file()), ["Trip-Hop"])
+
+    def test_a_comma_separated_genre_is_split(self):
+        """Measured on a real beets-tagged FLAC: genre='Dance, Électronique'.
+        _split_multi_value knows ';' and '/', so without the comma split the
+        pair arrives as one invented genre that matches nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, genre="Dance, Electronique")
+            self.assertEqual(
+                cli._read_genres_from_file(p, None, None,
+                                           self._mutagen_file()),
+                ["Dance", "Electronique"])
+
+    def test_genres_are_deduplicated_case_insensitively(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, genre="Rock, rock, Pop")
+            self.assertEqual(
+                cli._read_genres_from_file(p, None, None,
+                                           self._mutagen_file()),
+                ["Rock", "Pop"])
+
+    def test_an_empty_genre_is_no_genre(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, genre="")
+            self.assertEqual(
+                cli._read_genres_from_file(p, None, None,
+                                           self._mutagen_file()), [])
+
+    # -- degradation ---------------------------------------------------
+
+    def test_release_keys_still_work_on_the_same_file(self):
+        """A3 built this one; it must keep working through the refactor that
+        gave the other four the same fallback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._flac(tmp, isrc="GBDUW0000059", barcode="724384960629",
+                           catalognumber="7243 8496062 9", label="Virgin")
+            keys = cli._read_release_keys_from_file(
+                p, None, None, self._mutagen_file())
+            self.assertEqual(keys.get("isrc"), "GBDUW0000059")
+            self.assertEqual(keys.get("barcode"), "724384960629")
+            self.assertEqual(keys.get("label"), "Virgin")
+
+    def test_no_mutagen_degrades_to_empty_for_every_reader(self):
+        """scan runs with only `requests` installed and must not crash."""
+        nowhere = Path("/definitely/not/here.flac")
+        self.assertEqual(
+            cli._read_artist_ids_from_file(nowhere, None, None, None), [])
+        self.assertEqual(
+            cli._read_album_ids_from_file(nowhere, None, None, None), ([], []))
+        self.assertFalse(
+            cli._read_is_compilation(nowhere, None, None, None))
+        self.assertEqual(
+            cli._read_genres_from_file(nowhere, None, None, None), [])
+
+    def test_an_unreadable_file_degrades_to_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "not-audio.flac"
+            p.write_bytes(b"definitely not a flac")
+            self.assertEqual(
+                cli._read_artist_ids_from_file(p, None, None,
+                                               self._mutagen_file()), [])
+
+    def test_an_mp3_still_goes_down_the_id3_path(self):
+        """The fallback must not shadow ID3. The collection is 99.97% MP3 and
+        that is still where these readers earn their keep."""
+        from mutagen.id3 import ID3, ID3NoHeaderError, TXXX
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "01 Track.mp3"
+            path.write_bytes(_SILENT_MP3)
+            tags = ID3()
+            tags.add(TXXX(encoding=3, desc="MusicBrainz Album Artist Id",
+                          text=["from-id3"]))
+            tags.save(str(path))
+            self.assertEqual(
+                cli._read_artist_ids_from_file(
+                    path, ID3, ID3NoHeaderError, self._mutagen_file()),
+                ["from-id3"])
