@@ -1828,6 +1828,113 @@ class Database:
                 (limit,),
             )]
 
+    def record_anchor_dispute(
+        self, *, name: str, source: str, declared: str, proved: str,
+        evidence: list,
+    ) -> None:
+        """The reference set proves an anchor id other than the declared one.
+
+        R1's door two. An import is refused outright; an owned artist keeps
+        its row -- it is backed by files on disk -- and the contradiction is
+        recorded here instead, so a later pass and any human reader can see
+        that the row's identity is disputed.
+
+        Keyed on (source, declared, proved) so a recurring import does not
+        multiply rows. Both ids are kept because WHICH id was proved is the
+        evidence; a record saying only "these disagreed" could not be checked
+        against anything. Two different proved answers for one declared
+        anchor are two findings, not one seen twice.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO anchor_disputes
+                    (name, source, declared, proved, evidence, first_seen,
+                     last_seen, times_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(source, declared, proved) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = anchor_disputes.times_seen + 1,
+                    evidence = excluded.evidence,
+                    name = excluded.name
+                """,
+                (name, source, str(declared), str(proved),
+                 "\n".join(evidence or []), now, now),
+            )
+
+    def anchor_dispute_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded anchor dispute, most recent first. A log, not a
+        queue — deliberately without a status or dismissed column (R18)."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, source, declared, proved, evidence, first_seen,"
+                " last_seen, times_seen FROM anchor_disputes "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
+    def record_proved_collision(
+        self, *, name: str, column: str, value: str,
+        held_by_artist_id: Optional[int], evidence: list,
+    ) -> None:
+        """An id A5 proved is already held by another row.
+
+        Under the old rules this was two guesses disagreeing. Under A5 it is
+        evidence the two rows are one artist — which is why it is worth
+        counting, and why nothing is merged on it here. R20 says merge; A9
+        says report when both rows own albums; those contradict for exactly
+        the population with the strongest evidence, so this makes the
+        population countable and the rule gets chosen from data.
+
+        Note what a collision actually looks like: `add_artist` catches the
+        UNIQUE violation and returns the conflicting row with created=False,
+        so the second artist is silently bound to the first and the caller is
+        told "already known". This table is the only trace that it happened.
+
+        `column` is validated against the fixed cross-ref tuple rather than
+        trusted. It is stored, not interpolated, so this is not an injection
+        guard — it is a counting guard: a junk column name makes the tally
+        this table exists to produce meaningless.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO proved_collisions
+                    (name, column_name, value, held_by_artist_id, evidence,
+                     first_seen, last_seen, times_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(column_name, value) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = proved_collisions.times_seen + 1,
+                    evidence = excluded.evidence,
+                    name = excluded.name,
+                    held_by_artist_id = excluded.held_by_artist_id
+                """,
+                (name, column, str(value), held_by_artist_id,
+                 "\n".join(evidence or []), now, now),
+            )
+
+    def proved_collision_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded proved-id collision, most recent first. A log, not
+        a queue — deliberately without a status or dismissed column (R18).
+
+        `column_name` is aliased back to `column` because that is the word
+        every caller and the spec use; the table spells it differently only
+        because `column` is a reserved-ish word in SQL and reads badly.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, column_name AS \"column\", value, "
+                " held_by_artist_id, evidence, first_seen, last_seen, "
+                " times_seen FROM proved_collisions "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
     def albums_under_provenance(
         self, source: str, source_artist_id: str,
     ) -> list[int]:

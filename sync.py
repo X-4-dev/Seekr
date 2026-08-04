@@ -1784,6 +1784,49 @@ def add_and_sync_artist(
     #: Ids attached on ONE reference release, whose catalogues are quarantined
     #: after the initial sync (D4). (source, source_artist_id) pairs.
     provisional_ids: list[tuple] = []
+    #: Ids A5 PROVED, so a later collision on one is evidence rather than a
+    #: guess disagreeing. {column: value}.
+    proved_ids: dict[str, str] = {}
+
+    gate_on = bool(settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"))
+
+    # R1, door two — the anchor the row is CREATED under, which task 6's
+    # cross-reference door does not touch. add_and_sync_artist has never
+    # validated the incoming source/source_artist_id; it is taken as
+    # declared, and the collection importer reaches it with a guessed anchor
+    # whenever tag resolution fails, because _resolve_or_add_for_album falls
+    # through to _resolve_from_name — a bare Discogs name search whose top
+    # hit becomes the artist's identity (§1.2).
+    if gate_on and reference_set and not referenceset.is_empty(reference_set):
+        anchor = prove_identity(
+            sources, reference_set, source, name=strip_disambiguation(name))
+        # ONLY a proved DISAGREEMENT is a contradiction. Silence is not:
+        # 6.6% of owned artists carry no release key at all, and refusing
+        # every anchor A5 cannot prove would refuse most adds. A PROVISIONAL
+        # disagreement is not one either — refusing an import on one
+        # reference release is the guessing this design removes.
+        if anchor.is_proved and str(anchor.artist_id) != str(source_artist_id):
+            db.record_anchor_dispute(
+                name=name, source=source, declared=str(source_artist_id),
+                proved=str(anchor.artist_id), evidence=anchor.evidence)
+            if drop_if_empty:
+                # An import: refuse. A row created under a guessed anchor
+                # would carry someone else's discography, and drop_if_empty
+                # is what marks the caller as an importer rather than a
+                # human who picked this artist.
+                log.warning(
+                    "A5 refused the anchor for %s: declared %s:%s but the "
+                    "reference set proves %s",
+                    name, source, source_artist_id, anchor.artist_id)
+                return {"status": "anchor_refused", "existed_by": None,
+                        "artist_id": None, "albums_synced": 0,
+                        "tracks_fetched": 0, "cross_refs_written": {}}
+            # An owned artist is never dropped: it owns files, so the row
+            # must exist. The dispute is recorded rather than acted on.
+            log.warning(
+                "anchor dispute for %s (declared %s:%s, proved %s) — keeping "
+                "the row because it may own albums",
+                name, source, source_artist_id, anchor.artist_id)
 
     if resolve_cross_refs and settings.resolve_typed(
             db, "SEEKR_PROVE_IDENTITY"):
@@ -1813,6 +1856,7 @@ def add_and_sync_artist(
                 cross_ref_origins["mb_id"] = _origin_for(verdict)
                 if verdict.is_proved:
                     proved_mb_id = verdict.artist_id
+                    proved_ids["mb_id"] = str(verdict.artist_id)
                 else:
                     # NOT followed to its siblings: laundering one hypothesis
                     # into three is the fusion this design removes.
@@ -1839,7 +1883,9 @@ def add_and_sync_artist(
             else:
                 discogs_id = value
             cross_ref_origins[column] = _origin_for(verdict)
-            if not verdict.is_proved:
+            if verdict.is_proved:
+                proved_ids[column] = str(verdict.artist_id)
+            else:
                 # D4: attached so its catalogue is FETCHED, then quarantined.
                 # Withholding the id would discard the catalogue, which is
                 # what section 0.3 forbids.
@@ -1911,6 +1957,31 @@ def add_and_sync_artist(
     # recognises the existing row and reports created=False. The discography is
     # already present, so re-running sync would just burn rate-limited calls.
     if not created:
+        # A5: this is also where a PROVED id collides with another row, and
+        # it is worth recording precisely because it does not look like a
+        # failure. add_artist catches the UNIQUE violation and hands back the
+        # conflicting row (verified against real sqlite — it does NOT raise),
+        # so the new artist is silently bound to the existing one and the
+        # caller is told "already known".
+        #
+        # Under the old rules that was two guesses disagreeing and there was
+        # nothing to learn from it. Under A5 a proved id landing on another
+        # row is evidence the two rows are ONE artist.
+        #
+        # Nothing is merged here on purpose. R20 says merge; A9 says report
+        # when both rows own albums; those contradict for exactly the
+        # population with the strongest evidence. m028 makes that population
+        # countable so the rule can be chosen from a number.
+        #
+        # Only PROVED ids are recorded. A provisional id is a hypothesis that
+        # was worth fetching, and counting its collisions would fill the
+        # table with the weakest evidence — the opposite of its purpose.
+        for _column, _value in proved_ids.items():
+            db.record_proved_collision(
+                name=name, column=_column, value=_value,
+                held_by_artist_id=artist_id,
+                evidence=[f"{_column}={_value} proved by A5"],
+            )
         return {
             "status": "exists",
             "existed_by": "exact",
@@ -3647,6 +3718,14 @@ def _import_artist_list(
         # kept (see add_and_sync_artist's drop_if_empty), so this is the only
         # record that the name was tried.
         "empty": 0,
+        # Names whose declared anchor the reference set PROVED wrong (A5,
+        # R1 door two). Its own bucket for the same reason as `empty`: the
+        # name resolved to something, and adding it would have created a row
+        # carrying another artist's discography. Counting it as
+        # already_existing — where the catch-all below used to send it —
+        # would report a refusal as a success, which is the exact shape of
+        # loss §1.3 is about. Only ever non-zero with SEEKR_PROVE_IDENTITY on.
+        "anchor_refused": 0,
         "failed": 0,
         "errors": [],
         "resync_existing": resync_existing,
@@ -3658,6 +3737,7 @@ def _import_artist_list(
         "no_mbid_names": [],
         "ambiguous_names": [],
         "empty_names": [],
+        "anchor_refused_names": [],
         # Full evidence per ambiguous name (candidates with their MB
         # disambiguation comments, plus any same-named rows already held), so
         # the UI can show what the operator has to choose between.
@@ -3869,13 +3949,18 @@ def _import_artist_list(
                     drop_if_empty=True,
                 )
 
-        if result["status"] == "empty":
-            # The row was rolled back, so artist_id names nothing. Everything
-            # below this point works on that id — the resync branch would raise
-            # "artist not found" (landing the name in `failed`, which is the
-            # wrong story) and the want branches would mark albums on a row that
-            # no longer exists. Report it and stop.
-            return {"status": "empty", "namesakes": namesakes}
+        if result["status"] in ("empty", "anchor_refused"):
+            # The row was rolled back or never created, so artist_id names
+            # nothing. Everything below this point works on that id — the
+            # resync branch would raise "artist not found" (landing the name
+            # in `failed`, which is the wrong story) and the want branches
+            # would mark albums on a row that no longer exists. Report it and
+            # stop.
+            #
+            # anchor_refused joins it because A5 returns artist_id=None: the
+            # add was refused before db.add_artist, so there is even less of a
+            # row here than in the empty case.
+            return {"status": result["status"], "namesakes": namesakes}
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -3954,6 +4039,9 @@ def _import_artist_list(
             elif result["status"] == "empty":
                 summary["empty"] += 1
                 summary["empty_names"].append(artist["name"])
+            elif result["status"] == "anchor_refused":
+                summary["anchor_refused"] += 1
+                summary["anchor_refused_names"].append(artist["name"])
             elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])

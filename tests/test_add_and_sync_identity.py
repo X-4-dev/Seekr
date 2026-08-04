@@ -166,14 +166,22 @@ class IdentityGateTest(unittest.TestCase):
         db, _ = self._add(fake)
         self.assertEqual(db.added["deezer_id"], 27)
         self.assertEqual(db.added["discogs_id"], 5)
-        self.assertEqual([c[0] for c in fake.calls], ["deezer", "discogs"])
+        # musicbrainz first is the anchor check (door two), not a cross-ref.
+        self.assertEqual([c[0] for c in fake.calls],
+                         ["musicbrainz", "deezer", "discogs"])
 
-    def test_the_anchor_source_is_never_re_proved_as_a_cross_ref(self):
-        """The row is anchored on MusicBrainz and holds the caller's MBID.
-        Spending a proof on the id we were handed buys nothing."""
+    def test_the_anchor_source_is_asked_ONCE_as_an_anchor_not_as_a_cross_ref(
+            self):
+        """Rewritten when door two landed. The row is anchored on
+        MusicBrainz and holds the caller's MBID, so there is no MB
+        cross-reference left to prove -- but the ANCHOR itself is now
+        validated, which is a different question about the same source.
+
+        Once, not twice: proving it as a cross-ref afterwards would spend a
+        second round of lookups to re-answer what door two just answered."""
         fake = _by_target()
         self._add(fake)
-        self.assertNotIn("musicbrainz", [c[0] for c in fake.calls])
+        self.assertEqual([c[0] for c in fake.calls].count("musicbrainz"), 1)
 
     def test_the_gate_off_preserves_todays_behaviour(self):
         """SEEKR_PROVE_IDENTITY defaults off, so the change lands dark and
@@ -269,8 +277,10 @@ class IdentityGateTest(unittest.TestCase):
             sync.add_and_sync_artist(
                 _Sources(), db, source="discogs", source_artist_id="12345",
                 name="Videoclub", reference_set=_REF_SET)
+        # discogs first is the anchor check (door two); the cross-ref order
+        # that matters is musicbrainz before deezer.
         self.assertEqual([c[0] for c in fake.calls],
-                         ["musicbrainz", "deezer"])
+                         ["discogs", "musicbrainz", "deezer"])
 
     def test_a_refusal_lets_drop_if_empty_remove_the_row(self):
         """Nothing proved, no ids attached, sync legitimately returns zero
@@ -331,9 +341,14 @@ class IdentityGateTest(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertIsNone(db.added["deezer_id"])
 
-    def test_resolve_cross_refs_false_disables_the_gate_too(self):
+    def test_resolve_cross_refs_false_attaches_no_cross_reference(self):
         """The flag means "do not go looking for other sources' ids". Under
-        the gate that must still mean no lookups, not proved ones."""
+        the gate that must still mean no cross-ref lookups, not proved ones.
+
+        Rewritten when door two landed: the ANCHOR is still validated. The
+        flag governs cross-references, and the anchor is not one -- it is the
+        id the row is created under, and R1 covers all three doors or none.
+        No production caller passes this flag today."""
         db = _CapturingDb()
         fake = _by_target(deezer=_proved("deezer", "27"))
         with patch.object(sync, "prove_identity", side_effect=fake), \
@@ -343,7 +358,7 @@ class IdentityGateTest(unittest.TestCase):
                 _Sources(), db, source="musicbrainz", source_artist_id=MB,
                 name="Videoclub", mb_id=MB, reference_set=_REF_SET,
                 resolve_cross_refs=False)
-        self.assertEqual(fake.calls, [])
+        self.assertEqual([c[0] for c in fake.calls], ["musicbrainz"])
         self.assertIsNone(db.added["deezer_id"])
 
 
@@ -487,3 +502,171 @@ class OwnedArtistIsNeverDroppedTest(unittest.TestCase):
                 name="Videoclub", mb_id=MB, drop_if_empty=True,
                 resolve_cross_refs=False)
         self.assertEqual(asked, [])
+
+
+class AnchorDoorTest(unittest.TestCase):
+    """Door two. A5 must not close the cross-reference door and leave the
+    door the collection importer actually walks through wide open."""
+
+    class _RecordingDb(_CapturingDb):
+        def __init__(self):
+            super().__init__()
+            self.disputes = []
+
+        def record_anchor_dispute(self, **kw):
+            self.disputes.append(kw)
+
+    def _add(self, anchor_verdict, *, db=None, **kw):
+        db = db if db is not None else self._RecordingDb()
+        fake = _by_target(discogs=anchor_verdict)
+        with patch.object(sync, "prove_identity", side_effect=fake), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             _gate(True):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="discogs", source_artist_id="12345",
+                name="Justice", reference_set=_REF_SET, **kw)
+        return db, result
+
+    def test_an_anchor_the_reference_set_contradicts_refuses_an_import(self):
+        """The importer's guessed anchor is section 1.2's defect: a bare
+        Discogs name search whose top hit becomes the artist's identity."""
+        db, result = self._add(_proved("discogs", "99999"),
+                               drop_if_empty=True)
+        self.assertEqual(result["status"], "anchor_refused")
+        self.assertIsNone(db.added)
+
+    def test_the_refused_import_is_recorded_with_both_ids(self):
+        db, _ = self._add(_proved("discogs", "99999"), drop_if_empty=True)
+        self.assertEqual(len(db.disputes), 1)
+        self.assertEqual(db.disputes[0]["declared"], "12345")
+        self.assertEqual(db.disputes[0]["proved"], "99999")
+
+    def test_an_owned_artist_keeps_its_row_and_records_the_dispute(self):
+        """Never drop a row backed by audio on disk. Record instead."""
+        db, result = self._add(_proved("discogs", "99999"))
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(db.added)
+        self.assertEqual(len(db.disputes), 1)
+
+    def test_an_anchor_the_reference_set_agrees_with_is_untouched(self):
+        db, result = self._add(_proved("discogs", "12345"),
+                               drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(db.disputes, [])
+
+    def test_the_anchor_id_is_compared_as_a_string(self):
+        """Discogs ids arrive as ints from some callers and strings from
+        others. A type mismatch here would make every anchor look disputed
+        and refuse every import."""
+        db = self._RecordingDb()
+        fake = _by_target(discogs=_proved("discogs", "12345"))
+        with patch.object(sync, "prove_identity", side_effect=fake), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             _gate(True):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="discogs", source_artist_id=12345,
+                name="Justice", reference_set=_REF_SET, drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(db.disputes, [])
+
+    def test_an_unprovable_anchor_is_left_alone(self):
+        """Silence is not a contradiction. Refusing every anchor A5 cannot
+        prove would refuse most adds -- 6.6% of owned artists have no release
+        key at all, and an import may have only a name."""
+        db, result = self._add(_refused(), drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(db.disputes, [])
+
+    def test_a_PROVISIONAL_anchor_is_not_a_contradiction_either(self):
+        """One reference release disagreeing is a hypothesis, and refusing an
+        import on a hypothesis is the guessing this design removes."""
+        db, result = self._add(_provisional("discogs", "99999"),
+                               drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(db.disputes, [])
+
+    def test_the_gate_off_never_checks_the_anchor(self):
+        db = self._RecordingDb()
+        with patch.object(sync, "prove_identity") as proved, \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             _gate(False), \
+             patch.object(sync, "_resolve_distinct", return_value=None), \
+             patch.object(sync, "_resolve_mb_guarded",
+                          return_value=(None, None)):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="discogs", source_artist_id="12345",
+                name="Justice", reference_set=_REF_SET, drop_if_empty=True)
+        proved.assert_not_called()
+        self.assertEqual(result["status"], "ok")
+
+
+class CollisionIsRecordedNotMergedTest(unittest.TestCase):
+    """A proved id already held by another row. Recorded, never merged."""
+
+    class _CollidingDb(_CapturingDb):
+        """add_artist does NOT raise on a cross-ref collision -- verified
+        against real sqlite. It catches the UNIQUE violation and returns the
+        conflicting row with created=False, so the new artist is silently
+        bound to the existing one and the caller is told "already known"."""
+
+        def __init__(self):
+            super().__init__()
+            self.collisions = []
+
+        def add_artist(self, **kw):
+            self.added = kw
+            return 7, False
+
+        def record_proved_collision(self, **kw):
+            self.collisions.append(kw)
+
+    def _add(self, fake_prove, **kw):
+        db = self._CollidingDb()
+        with patch.object(sync, "prove_identity", side_effect=fake_prove), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             patch.object(sync, "_backfill_cross_refs", return_value={}), \
+             _gate(True):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Culture Shock", mb_id=MB, reference_set=_REF_SET, **kw)
+        return db, result
+
+    def test_a_proved_id_already_on_another_row_is_recorded(self):
+        db, result = self._add(_by_target(deezer=_proved("deezer", "410770")))
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(len(db.collisions), 1)
+        self.assertEqual(db.collisions[0]["column"], "deezer_id")
+        self.assertEqual(db.collisions[0]["value"], "410770")
+        self.assertEqual(db.collisions[0]["held_by_artist_id"], 7)
+
+    def test_nothing_is_merged(self):
+        """R20 says merge and A9 says report; they contradict for exactly
+        this population. Task 8 counts it so the rule comes from data."""
+        db, _ = self._add(_by_target(deezer=_proved("deezer", "410770")))
+        self.assertEqual(db.removed, [])
+
+    def test_an_unproved_collision_records_nothing(self):
+        """Section 5.8: where either id is unproved nothing is merged and the
+        unproved id is simply not attached -- so there is no collision, and
+        recording one would inflate the population the rule is chosen from."""
+        db, _ = self._add(_by_target())
+        self.assertEqual(db.collisions, [])
+
+    def test_a_provisional_collision_records_nothing(self):
+        """A provisional id is a hypothesis that was worth fetching. Counting
+        its collisions would fill the table with the weakest evidence, which
+        is the opposite of what it is for."""
+        db, _ = self._add(_by_target(deezer=_provisional("deezer", "410770")))
+        self.assertEqual(db.collisions, [])
+
+    def test_a_supplied_id_collision_records_nothing(self):
+        """The pre-existing dedup path. A5 changed nothing about it, and it
+        is not evidence of anything A5 proved."""
+        db, _ = self._add(_by_target(), deezer_id=410770)
+        self.assertEqual(db.collisions, [])
+
+    def test_every_proved_column_that_collided_is_recorded(self):
+        db, _ = self._add(_by_target(deezer=_proved("deezer", "410770"),
+                                     discogs=_proved("discogs", "5")))
+        self.assertEqual(sorted(c["column"] for c in db.collisions),
+                         ["deezer_id", "discogs_id"])

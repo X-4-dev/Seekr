@@ -1111,6 +1111,19 @@ def add_artist(body: ArtistAddRequest):
         log.exception("add + initial sync failed for %s", body.name)
         raise HTTPException(500, "Initial sync failed — check the server logs.")
 
+    if result["status"] == "anchor_refused":
+        # A5, R1 door two: the reference set PROVED an artist id other than
+        # the one this add declared, so the row would have carried another
+        # artist's discography. 422 rather than 409 — nothing conflicts, the
+        # request itself is contradicted by its own evidence — and it must
+        # not fall through to _apply_want_scope, which dereferences
+        # artist_id and would raise on the None A5 returns.
+        raise HTTPException(422, {
+            "detail": "The supplied artist id is contradicted by the "
+                      "reference set supplied with it.",
+            "artist_id": None,
+        })
+
     if result["status"] == "exists":
         # A cross-reference hit is a clean 409 (the collection importer reuses
         # the id from it). A bare re-add by the same (source, source_artist_id)

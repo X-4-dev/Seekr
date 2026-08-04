@@ -1143,6 +1143,64 @@ def _m027_import_drops(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m028_identity_findings(conn: sqlite3.Connection) -> None:
+    """Two things A5 found and deliberately did NOT act on.
+
+    Both are logs, not queues. No status, no dismissed_at, no assignee --
+    the same rule m027 carries, and for the same reason: the moment either
+    grows an actionable column it has become the review list R18 forbids, by
+    accretion rather than by decision.
+
+    `anchor_disputes` — the reference set proves an artist id that is not the
+    one the row was created under (R1, door two). For an import the add is
+    refused; for an owned artist the row must exist because it is backed by
+    files on disk, so the contradiction is recorded instead. Keyed on
+    (source, declared, proved) so a recurring import does not multiply rows,
+    and both ids are kept because "which wrong id" is the evidence.
+
+    `proved_collisions` — an id A5 PROVED is already held by another row.
+    Under the old rules that was two guesses disagreeing; under A5 it is
+    evidence the two rows are one artist. Nothing is merged on it. R20 says
+    merge and A9 says report when both rows own albums, and those contradict
+    for exactly the population with the strongest evidence — so this makes
+    the population countable and the rule gets chosen from data instead of
+    from argument.
+
+    Worth knowing what a collision looks like today, because it is not an
+    error: db.add_artist catches the UNIQUE violation and returns the
+    conflicting row with created=False, so the second artist is silently
+    bound to the first and the caller is told "already known". This table is
+    the only trace that anything happened.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS anchor_disputes (
+            name        TEXT NOT NULL,
+            source      TEXT NOT NULL,
+            declared    TEXT NOT NULL,
+            proved      TEXT NOT NULL,
+            evidence    TEXT NOT NULL DEFAULT '',
+            first_seen  TEXT NOT NULL,
+            last_seen   TEXT NOT NULL,
+            times_seen  INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (source, declared, proved)
+        );
+
+        CREATE TABLE IF NOT EXISTS proved_collisions (
+            name               TEXT NOT NULL,
+            column_name        TEXT NOT NULL,
+            value              TEXT NOT NULL,
+            held_by_artist_id  INTEGER,
+            evidence           TEXT NOT NULL DEFAULT '',
+            first_seen         TEXT NOT NULL,
+            last_seen          TEXT NOT NULL,
+            times_seen         INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (column_name, value)
+        );
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1171,6 +1229,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("025_album_discogs_release_id", _m025_album_discogs_release_id, False),
     ("026_album_provenance", _m026_album_provenance, False),
     ("027_import_drops", _m027_import_drops, False),
+    ("028_identity_findings", _m028_identity_findings, False),
 ]
 
 
