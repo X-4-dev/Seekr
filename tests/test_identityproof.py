@@ -148,3 +148,124 @@ class Stage0Test(unittest.TestCase):
                            {"source": "musicbrainz", "artist_id": "mb-1"}]}
         self.assertEqual(identityproof.stage0(rs, "musicbrainz").artist_id,
                          "mb-1")
+
+
+class CorroborationTest(unittest.TestCase):
+    def _cand(self, artist_id, *keys, source="deezer", stage="stage1"):
+        c = identityproof.Candidate(source=source, artist_id=artist_id,
+                                    stage=stage)
+        for k in keys:
+            c.add(k)
+        return c
+
+    def test_two_independent_releases_prove_an_id(self):
+        v = identityproof.corroborate([self._cand("27", "isrc:A", "isrc:B")])
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.artist_id, "27")
+        self.assertEqual(len(v.evidence), 2)
+
+    def test_one_release_is_provisional_not_proved(self):
+        """P0.2: both lookups answer only 77% of the time, so the
+        single-release path is PRIMARY, not a fallback -- but it is not proof
+        on its own either. It becomes proof when a tracklist agrees (stage 3),
+        and stays provisional otherwise so its catalogue can be quarantined
+        rather than discarded (D4)."""
+        v = identityproof.corroborate([self._cand("27", "isrc:A")])
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertEqual(v.artist_id, "27")
+
+    def test_no_candidates_is_a_refusal(self):
+        v = identityproof.corroborate([])
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_two_candidates_both_corroborated_is_a_refusal(self):
+        """Measured: Deezer holds TWO artist ids for Gustavo Santaolalla.
+        Picking one silently is what this design exists to stop; the caller
+        decides whether that is two artists (R15) or a dedupe question."""
+        v = identityproof.corroborate([
+            self._cand("27", "isrc:A", "isrc:B"),
+            self._cand("99", "isrc:C", "isrc:D"),
+        ])
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertIn("two", v.reason.lower())
+
+    def test_a_clear_leader_beats_a_single_stray_lookup(self):
+        """Four of five measured disagreements were a guest credit or a
+        collaboration -- one stray lookup against a corroborated leader. This
+        is the ONE ranking allowed, and it is a threshold, not a score: the
+        leader must clear MIN_CORROBORATION and the rival must not."""
+        v = identityproof.corroborate([
+            self._cand("27", "isrc:A", "isrc:B", "isrc:C"),
+            self._cand("99", "isrc:D"),
+        ])
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.artist_id, "27")
+
+    def test_the_verdict_names_the_key_that_decided(self):
+        v = identityproof.corroborate([self._cand("27", "isrc:A", "isrc:B")])
+        self.assertEqual(v.key, "isrc:A")
+        self.assertEqual(v.stage, "stage1")
+
+    def test_min_corroboration_is_a_named_constant(self):
+        self.assertEqual(identityproof.MIN_CORROBORATION, 2)
+
+    def test_two_uncorroborated_candidates_is_a_refusal_not_a_coin_flip(self):
+        """One lookup each for two different ids. Neither leads, so there is
+        nothing to be provisional ABOUT -- returning the first would be the
+        silent pick this design removes, and sort order is not evidence."""
+        v = identityproof.corroborate([
+            self._cand("27", "isrc:A"),
+            self._cand("99", "isrc:B"),
+        ])
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_a_provisional_verdict_carries_its_source(self):
+        """The caller attaches the id to a specific column and later
+        quarantines it by (source, artist_id); a verdict that forgot which
+        source answered would quarantine the wrong catalogue."""
+        v = identityproof.corroborate(
+            [self._cand("27", "isrc:A", source="discogs")])
+        self.assertEqual(v.source, "discogs")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_the_refusal_names_both_colliding_ids(self):
+        """Task 8 records this population from the log, so a reason that says
+        only "two candidates" leaves nothing to count."""
+        v = identityproof.corroborate([
+            self._cand("27", "isrc:A", "isrc:B"),
+            self._cand("99", "isrc:C", "isrc:D"),
+        ])
+        self.assertIn("27", v.reason)
+        self.assertIn("99", v.reason)
+
+
+class CollectTest(unittest.TestCase):
+    def test_one_id_answering_several_keys_accumulates(self):
+        cands = identityproof.collect([
+            ("deezer", "27", "isrc:A", "stage1"),
+            ("deezer", "27", "isrc:B", "stage1"),
+        ])
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].corroboration, 2)
+
+    def test_an_absent_answer_contributes_nothing(self):
+        self.assertEqual(identityproof.collect([("deezer", None, "isrc:A",
+                                                 "stage1")]), [])
+
+    def test_ids_are_compared_as_strings(self):
+        """Deezer answers with an int and stage 1b with an int from a URL,
+        while stage 0 reads a string off a tag. Two spellings of one id would
+        look like the two-candidate collision that REFUSES."""
+        cands = identityproof.collect([
+            ("deezer", 27, "isrc:A", "stage1"),
+            ("deezer", "27", "isrc:B", "stage1"),
+        ])
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0].corroboration, 2)
+
+    def test_the_stage_recorded_is_the_one_that_first_answered(self):
+        cands = identityproof.collect([
+            ("deezer", "27", "isrc:A", "stage1"),
+            ("deezer", "27", "urlrel:mb-1", "stage1b"),
+        ])
+        self.assertEqual(cands[0].stage, "stage1")
