@@ -490,3 +490,51 @@ class RetractionRelabelTest(_RetractionFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QuarantineBulkTest(_Fixture):
+    """A5's bulk quarantine: a provisional id's catalogue is FETCHED, then
+    every row it produced is flagged so it contributes no evidence."""
+
+    def test_quarantines_every_album_that_arrived_under_an_id(self):
+        self.db.upsert_albums(
+            self.artist_id, [_album("A"), _album("B")],
+            source_artist_id="mb-art-1", origin="sync")
+        n = self.db.quarantine_provenance("musicbrainz", "mb-art-1")
+        self.assertEqual(n, 2)
+        for album in self.db.get_albums_for_artist(self.artist_id):
+            self.assertEqual(
+                self._prov(album["id"])[("musicbrainz", "mb-art-1")]
+                ["quarantined"], 1)
+
+    def test_it_touches_no_other_source(self):
+        """A quarantined Deezer row and a proved MusicBrainz row coexist on
+        one album -- that is the coexistence 5.11 defines."""
+        self.db.upsert_albums(
+            self.artist_id, [_album("A")],
+            source_artist_id="mb-art-1", origin="sync")
+        album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        with self.db._tx() as conn:
+            conn.execute(
+                "INSERT INTO album_provenance "
+                "(album_id, source, source_artist_id, origin, quarantined, "
+                " first_seen) VALUES (?,'deezer','dz-9','sync',0,'x')",
+                (album_id,))
+        self.db.quarantine_provenance("deezer", "dz-9")
+        prov = self._prov(album_id)
+        self.assertEqual(prov[("deezer", "dz-9")]["quarantined"], 1)
+        self.assertEqual(prov[("musicbrainz", "mb-art-1")]["quarantined"], 0)
+
+    def test_an_id_with_no_rows_reports_zero(self):
+        """A provisional id whose catalogue turned out empty is not an error;
+        the caller logs the count."""
+        self.assertEqual(
+            self.db.quarantine_provenance("deezer", "nobody"), 0)
+
+    def test_the_id_is_matched_as_a_string(self):
+        """Verdicts carry artist ids as strings and Deezer's are numeric, so
+        a caller passing an int must still flag the rows it wrote."""
+        self.db.upsert_albums(
+            self.artist_id, [_album("A")],
+            source_artist_id="12345", origin="sync")
+        self.assertEqual(self.db.quarantine_provenance("musicbrainz", 12345), 1)

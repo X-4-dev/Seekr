@@ -345,3 +345,83 @@ class IdentityGateTest(unittest.TestCase):
                 resolve_cross_refs=False)
         self.assertEqual(fake.calls, [])
         self.assertIsNone(db.added["deezer_id"])
+
+
+class QuarantineProvisionalTest(unittest.TestCase):
+    """Without this, PROVISIONAL is functionally identical to REFUSED: the id
+    is not attached, so the catalogue is never fetched, so nothing is
+    quarantined -- it is discarded."""
+
+    def _add(self, fake_prove, *, report=None, **kw):
+        db = _CapturingDb()
+        with patch.object(sync, "prove_identity", side_effect=fake_prove), \
+             patch.object(sync, "sync_artist",
+                          return_value=report or _Report(albums=12)), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, reference_set=_REF_SET, **kw)
+        return db
+
+    def test_a_provisional_catalogue_is_fetched_then_quarantined(self):
+        """D4: visible and wantable, contributing no evidence. Fetching it is
+        the point -- this project exists to download catalogue."""
+        db = self._add(_by_target(deezer=_provisional("deezer", "27")))
+        self.assertEqual(db.quarantined, [("deezer", "27")])
+
+    def test_a_proved_catalogue_is_not_quarantined(self):
+        db = self._add(_by_target(deezer=_proved("deezer", "27")))
+        self.assertEqual(db.quarantined, [])
+
+    def test_every_provisional_source_is_quarantined(self):
+        db = self._add(_by_target(deezer=_provisional("deezer", "27"),
+                                  discogs=_provisional("discogs", "5")))
+        self.assertEqual(sorted(db.quarantined),
+                         [("deezer", "27"), ("discogs", "5")])
+
+    def test_a_provisional_mbid_is_quarantined_too(self):
+        """The MusicBrainz branch attaches on one release like the others, so
+        leaving it out would let the largest source in unflagged."""
+        db = _CapturingDb()
+        fake = _by_target(musicbrainz=_provisional("musicbrainz", MB))
+        with patch.object(sync, "prove_identity", side_effect=fake), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=12)), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="discogs", source_artist_id="12345",
+                name="Videoclub", reference_set=_REF_SET)
+        self.assertIn(("musicbrainz", MB), db.quarantined)
+
+    def test_it_runs_after_the_sync_not_before(self):
+        """upsert_albums is what creates the provenance rows, so quarantining
+        before the sync would flag an empty set and silently do nothing."""
+        order = []
+        db = _CapturingDb()
+
+        def _quarantine(source, source_artist_id):
+            order.append("quarantine")
+            return 12
+
+        db.quarantine_provenance = _quarantine
+
+        def _sync(*a, **kw):
+            order.append("sync")
+            return _Report(albums=12)
+
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(
+                              deezer=_provisional("deezer", "27"))), \
+             patch.object(sync, "sync_artist", side_effect=_sync), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Videoclub", mb_id=MB, reference_set=_REF_SET)
+        self.assertEqual(order, ["sync", "quarantine"])
+
+    def test_a_dropped_row_is_not_quarantined(self):
+        """drop_if_empty removed the row and its provenance cascaded away.
+        Flagging by (source, artist_id) afterwards would reach rows belonging
+        to whatever else shares that id."""
+        db = self._add(_by_target(deezer=_provisional("deezer", "27")),
+                       report=_Report(albums=0), drop_if_empty=True)
+        self.assertEqual(db.quarantined, [])

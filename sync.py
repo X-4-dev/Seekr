@@ -1978,6 +1978,23 @@ def add_and_sync_artist(
             "cross_refs_written": {},
         }
 
+    # D4: a catalogue fetched under a hypothesis. Every row it produced is
+    # flagged -- visible and wantable, contributing no evidence to any later
+    # identity decision. Withholding the id instead would never fetch the
+    # catalogue at all, which is discarding it, and P0.2 measured that both
+    # stage 1 lookups answer only 77% of the time.
+    #
+    # AFTER the sync, because upsert_albums is what creates the provenance
+    # rows -- flagging before it would update an empty set and silently do
+    # nothing. After the drop too: a dropped row's provenance has cascaded
+    # away, and this flags by (source, source_artist_id) across the whole
+    # table, so running it then would reach rows belonging to whatever else
+    # shares that id.
+    for prov_source, prov_id in provisional_ids:
+        flagged = db.quarantine_provenance(prov_source, prov_id)
+        log.info("quarantined %d album(s) for %s under provisional %s:%s",
+                 flagged, name, prov_source, prov_id)
+
     return {
         "status": "ok",
         "existed_by": None,

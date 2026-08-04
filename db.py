@@ -1839,6 +1839,25 @@ class Database:
                 (source, str(source_artist_id)),
             )]
 
+    def quarantine_provenance(self, source: str, source_artist_id: str) -> int:
+        """Flag every provenance row that arrived under this id (R3/D4).
+
+        The bulk form of set_provenance_quarantined, for A5: a provisional id
+        is attached so its catalogue is FETCHED -- refusing would discard real
+        downloadable catalogue -- and then every row it produced is flagged so
+        it contributes no evidence to any identity decision.
+
+        Uses idx_album_provenance_artist, the same index the retraction keys
+        on. Returns the row count so the caller can report it.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE album_provenance SET quarantined = 1 "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )
+            return cur.rowcount
+
     def set_provenance_quarantined(
         self, album_id: int, source: str, source_artist_id: str,
         *, quarantined: bool,
