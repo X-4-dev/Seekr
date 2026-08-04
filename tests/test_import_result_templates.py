@@ -54,11 +54,11 @@ def _summary(**kw):
         "feed_releases_matched": 0, "feed_releases_unmatched": 0,
         "seed": "seed", "requested": 3,
         "added": 1, "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
-        "empty": 0,
+        "empty": 0, "anchor_refused": 0,
         "failed": 0, "errors": [], "resync_existing": False,
         "added_names": ["Someone"], "already_existing_names": [],
         "no_mbid_names": [], "ambiguous_names": [], "ambiguous_details": [],
-        "empty_names": [],
+        "empty_names": [], "anchor_refused_names": [],
         "namesakes": 0, "namesake_details": [],
         "genres_albums_tagged": 0, "url": "", "tracks": 0, "skipped": 0,
         "matched": 0, "unmatched_names": [], "unmatched": 0,
@@ -119,6 +119,31 @@ def _ctx_base():
     return {"import_monitor_mode": "all", "import_want_scope": "popular",
             "import_popular_top_n": 7, "import_fetch_genres": False,
             "csrf": "tok"}
+
+
+class SummaryFixtureMatchesTheRealShapeTest(unittest.TestCase):
+    """_summary claims to be shaped exactly as _import_artist_list builds
+    one. Nothing enforced that, so it drifted -- and because the Jinja env
+    here uses StrictUndefined, the drift surfaced as 78 unrelated-looking
+    template errors rather than as "the fixture is stale".
+
+    A bucket added to the real summary and rendered by a panel must appear
+    here too, or every panel test fails at once and the cause is three
+    layers from the symptom.
+    """
+
+    def test_the_fixture_carries_every_bucket_the_real_summary_has(self):
+        import inspect
+        import sync
+        source = inspect.getsource(sync._import_artist_list)
+        # The literal the real summary is built from, keys as written.
+        real_keys = set(re.findall(r'^\s{8}"(\w+)":', source, re.M))
+        self.assertTrue(real_keys, "could not find the summary literal")
+        missing = real_keys - set(_summary())
+        self.assertEqual(
+            missing, set(),
+            f"tests/_summary() is missing {sorted(missing)} -- add them, or "
+            f"every panel test fails at once for an unrelated-looking reason")
 
 
 class NamesakeRowTest(unittest.TestCase):
