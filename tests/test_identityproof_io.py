@@ -315,3 +315,100 @@ class OutageTest(unittest.TestCase):
             "musicbrainz")
         self.assertEqual(v.status, identityproof.REFUSED)
         self.assertEqual(mb.calls, [])
+
+
+class Stage1bTest(unittest.TestCase):
+    """Following a PROVED MBID to its editor-curated streaming links."""
+
+    def test_a_proved_mbid_yields_the_sibling_deezer_id(self):
+        mb = _Mb(rels={"deezer_id": 27, "discogs_id": None,
+                       "spotify_id": None})
+        got = sync._stage1b(_Sources(musicbrainz=mb), "mb-1", "deezer")
+        self.assertEqual(got, ("deezer", "27", "urlrel:mb-1"))
+
+    def test_it_asks_nothing_without_a_proved_mbid(self):
+        """Following an UNPROVED id to its siblings would launder a guess
+        into three guesses."""
+        mb = _Mb()
+        self.assertIsNone(sync._stage1b(_Sources(musicbrainz=mb), None,
+                                        "deezer"))
+        self.assertEqual(mb.calls, [])
+
+    def test_an_absent_sibling_is_simply_none(self):
+        mb = _Mb(rels={"deezer_id": None, "discogs_id": None,
+                       "spotify_id": None})
+        self.assertIsNone(sync._stage1b(_Sources(musicbrainz=mb), "mb-1",
+                                        "deezer"))
+
+    def test_it_never_asks_musicbrainz_about_itself(self):
+        """The MBID is the input. Asking MB for its own sibling id would
+        corroborate a fact with itself."""
+        mb = _Mb(rels={"deezer_id": 27})
+        self.assertIsNone(sync._stage1b(_Sources(musicbrainz=mb), "mb-1",
+                                        "musicbrainz"))
+        self.assertEqual(mb.calls, [])
+
+    def test_an_outage_propagates(self):
+        mb = _Mb(raises=SourceUnavailable("mb down"))
+        with self.assertRaises(SourceUnavailable):
+            sync._stage1b(_Sources(musicbrainz=mb), "mb-1", "deezer")
+
+    def test_no_musicbrainz_client_is_simply_none(self):
+        self.assertIsNone(sync._stage1b(_Sources(), "mb-1", "deezer"))
+
+
+class Stage1bInProveIdentityTest(unittest.TestCase):
+    def test_stage1b_runs_only_after_stage1_failed(self):
+        """It is second-line: if stage 1 proved the id, spending a request to
+        confirm it buys nothing."""
+        mb = _Mb(rels={"deezer_id": 27})
+        dz = _Deezer(by_isrc={"A": {"artist_id": "27"},
+                              "B": {"artist_id": "27"}})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, deezer=dz),
+                                _rs({"isrc": "A"}, {"isrc": "B"}), "deezer",
+                                proved_mb_id="mb-1")
+        self.assertTrue(v.is_proved)
+        self.assertEqual(mb.calls, [])
+
+    def test_stage1b_corroborates_a_lone_stage1_answer(self):
+        """One reference release found the id and MB's editor link agrees.
+        Two independent routes, so the verdict moves from provisional to
+        proved -- which is most of what stage 1b is for."""
+        mb = _Mb(rels={"deezer_id": 27})
+        dz = _Deezer(by_isrc={"A": {"artist_id": "27"}})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, deezer=dz),
+                                _rs({"isrc": "A"}), "deezer",
+                                proved_mb_id="mb-1")
+        self.assertEqual(mb.calls, [("urlrels", "mb-1")])
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.artist_id, "27")
+
+    def test_stage1b_alone_is_provisional_not_proved(self):
+        """An editor's link is evidence, not proof. On its own it is one
+        fact, and one fact has never been enough here."""
+        mb = _Mb(rels={"deezer_id": 27})
+        dz = _Deezer()
+        v = sync.prove_identity(_Sources(musicbrainz=mb, deezer=dz),
+                                _rs({"isrc": "A"}), "deezer",
+                                proved_mb_id="mb-1")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertEqual(v.artist_id, "27")
+
+    def test_stage1b_disagreeing_with_a_corroborated_stage1_does_not_win(self):
+        """MB's link and our own lookups can disagree. A single editor link
+        does not outvote two reference releases -- and it must not silently
+        become a second candidate that refuses the whole artist either."""
+        mb = _Mb(rels={"deezer_id": 999})
+        dz = _Deezer(by_isrc={"A": {"artist_id": "27"},
+                              "B": {"artist_id": "27"}})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, deezer=dz),
+                                _rs({"isrc": "A"}, {"isrc": "B"}), "deezer",
+                                proved_mb_id="mb-1")
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.artist_id, "27")
+
+    def test_stage1b_is_not_consulted_for_musicbrainz_itself(self):
+        mb = _Mb(by_isrc={"A": {"artist_id": "mb-1"}}, rels={"deezer_id": 27})
+        sync.prove_identity(_Sources(musicbrainz=mb), _rs({"isrc": "A"}),
+                            "musicbrainz", proved_mb_id="mb-1")
+        self.assertNotIn(("urlrels", "mb-1"), mb.calls)
