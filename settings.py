@@ -160,6 +160,23 @@ SECTIONS = (
                 default="1",
             ),
             Setting(
+                "SEEKR_PROVE_IDENTITY", KIND_PLAIN, "off",
+                "Attach a cross-reference id to a new artist only when the "
+                "evidence it arrived with proves that id (A5). Off, the id is "
+                "taken from a name search and attached unless an existing row "
+                "provably contradicts it — which is how one artist's "
+                "discography ends up under a same-named artist's row. On, an "
+                "id nothing proves is simply not attached, so the artist is "
+                "added with fewer sources rather than the wrong ones. This is "
+                "the only setting that can cause an artist NOT to be added: "
+                "an import whose identity cannot be established anywhere is "
+                "dropped and recorded. Measure the verdict distribution "
+                "before turning it on.",
+                editable=True,
+                value_type="bool",
+                default="0",
+            ),
+            Setting(
                 "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",
                 "Default top-track count for the 'popular releases only' "
                 "wanted scope when adding or importing artists: the albums "

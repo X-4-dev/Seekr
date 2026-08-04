@@ -1659,6 +1659,14 @@ def _backfill_cross_refs(
     return written
 
 
+def _origin_for(verdict) -> str:
+    """A provisional id must not be stamped 'proved'. The origin column is
+    the only place a later reader can tell a verified id from a hypothesis
+    that happened to be worth fetching."""
+    return (artistresolve.ORIGIN_PROVED if verdict.is_proved
+            else artistresolve.ORIGIN_PROVISIONAL)
+
+
 def add_and_sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -1773,7 +1781,70 @@ def add_and_sync_artist(
     # so the artist's detail page can link out to every source. Resolve by the
     # de-disambiguated name: the stored name keeps the Discogs "(2)" suffix,
     # but the source catalogs don't know about it, so searching with it misses.
-    if resolve_cross_refs:
+    #: Ids attached on ONE reference release, whose catalogues are quarantined
+    #: after the initial sync (D4). (source, source_artist_id) pairs.
+    provisional_ids: list[tuple] = []
+
+    if resolve_cross_refs and settings.resolve_typed(
+            db, "SEEKR_PROVE_IDENTITY"):
+        # A5: an id is attached only when the reference set proves it (R1).
+        # Runs BEFORE db.add_artist, so the row is created holding only proved
+        # ids and the cross-ref UNIQUE indexes unify namespaces for free --
+        # that is section 4's component rule, executed by an index (D10). No
+        # component pass is needed.
+        #
+        # MUSICBRAINZ FIRST, and the order is load-bearing: stage 1b follows a
+        # PROVED MBID to its sibling Deezer and Discogs ids, and it is most of
+        # Deezer's reach (67.6% from stage 1 alone against 82.5% with it).
+        # Resolving MusicBrainz last would leave proved_mb_id None for the two
+        # sources that need it, so stage 1b would never fire.
+        resolve_name = strip_disambiguation(name)
+        # A supplied MBID is already authoritative (the 2026-08-01 ruling), so
+        # it may be followed to its siblings without being re-proved.
+        proved_mb_id = mb_id if mb_id else None
+
+        if source != "musicbrainz" and mb_id is None:
+            verdict = prove_identity(
+                sources, reference_set, "musicbrainz", name=resolve_name)
+            if verdict.status == identityproof.REFUSED:
+                log.info("A5 refused mb_id for %s: %s", name, verdict.reason)
+            else:
+                mb_id = verdict.artist_id
+                cross_ref_origins["mb_id"] = _origin_for(verdict)
+                if verdict.is_proved:
+                    proved_mb_id = verdict.artist_id
+                else:
+                    # NOT followed to its siblings: laundering one hypothesis
+                    # into three is the fusion this design removes.
+                    provisional_ids.append(("musicbrainz", verdict.artist_id))
+
+        for column, target in (("deezer_id", "deezer"),
+                               ("discogs_id", "discogs")):
+            if source == target:
+                continue
+            if (deezer_id if target == "deezer" else discogs_id) is not None:
+                # Supplied by the caller. A5 governs what gets ATTACHED; an id
+                # already in hand is not ours to take away.
+                continue
+            verdict = prove_identity(
+                sources, reference_set, target, name=resolve_name,
+                proved_mb_id=proved_mb_id)
+            if verdict.status == identityproof.REFUSED:
+                log.info("A5 refused %s for %s: %s",
+                         column, name, verdict.reason)
+                continue
+            value = int(verdict.artist_id)
+            if target == "deezer":
+                deezer_id = value
+            else:
+                discogs_id = value
+            cross_ref_origins[column] = _origin_for(verdict)
+            if not verdict.is_proved:
+                # D4: attached so its catalogue is FETCHED, then quarantined.
+                # Withholding the id would discard the catalogue, which is
+                # what section 0.3 forbids.
+                provisional_ids.append((target, verdict.artist_id))
+    elif resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         # The supplied MB id (when the caller anchors on MusicBrainz) is the
         # authoritative identity; below, an overlap-verified one joins it. A

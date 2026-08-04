@@ -30,12 +30,37 @@ from typing import AbstractSet, Mapping, Optional
 ORIGIN_SUPPLIED = "supplied"   # the caller gave it to us
 ORIGIN_NAME = "name"           # resolved from a name search — a guess
 ORIGIN_OVERLAP = "overlap"     # name-resolved, then confirmed by catalogue
-ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_NAME, ORIGIN_OVERLAP)
+
+#: An id proved against a reference set (A5): two independent reference
+#: releases resolved to it. Distinct from 'overlap', the older
+#: catalogue-overlap rule for MBIDs only, and from 'supplied', which asserts a
+#: caller was handed the id. 'proved' says THIS system verified it — which is
+#: why `main.CrossRefOrigin` deliberately does NOT offer it to API clients: a
+#: caller claiming an id is proved is the guess-arriving-as-a-fact defect this
+#: whole project exists to remove.
+ORIGIN_PROVED = "proved"
+
+#: An id ONE reference release resolved to (A5 stage 2). Attached so its
+#: catalogue is fetched and stays wantable, but its provenance rows are
+#: quarantined and it contributes no evidence to any later identity decision
+#: (D4, spec §5.11). It must never be stamped 'proved': the origin column is
+#: the only place a reader can tell a verified id from a hypothesis that was
+#: worth fetching.
+ORIGIN_PROVISIONAL = "provisional"
+
+ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_NAME, ORIGIN_OVERLAP,
+           ORIGIN_PROVED, ORIGIN_PROVISIONAL)
 
 # The origins that are evidence rather than assumption. `authoritative_mb_id`
 # may only be drawn from one of these — promoting a name-resolved guess is
 # what let a coin flip decide a row's siblings.
-VERIFIED_ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_OVERLAP)
+#
+# ORIGIN_PROVED belongs here by definition — two independent reference
+# releases is strictly stronger evidence than the catalogue overlap that put
+# ORIGIN_OVERLAP here. ORIGIN_PROVISIONAL deliberately does not: one release
+# is a hypothesis worth fetching, and granting it the power to decide a row's
+# other ids is exactly the promotion the 2026-08-01 ruling refused.
+VERIFIED_ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_OVERLAP, ORIGIN_PROVED)
 
 
 # Why a refusal happened, for the log line that is the only trace of an
