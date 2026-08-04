@@ -70,6 +70,12 @@ class _CapturingDb:
     def find_artist_by_any_cross_ref(self, **kw):
         return None
 
+    def get_artist(self, artist_id):
+        # None means "nothing to re-prove", which is what these fakes want:
+        # A8's re-proof is exercised against a REAL database in
+        # ReproveExistingArtistTest, where the origins it branches on exist.
+        return None
+
     def add_artist(self, **kw):
         self.added = kw
         self.adds.append(kw)
@@ -753,3 +759,191 @@ class R15TwoArtistsOneNameTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["column"], "deezer_id")
         self.assertEqual(rows[0]["value"], "27")
+
+
+def _prov_album(title):
+    """A Deezer-sourced album record, for the quarantine-clearing test."""
+    return {"title": title, "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "deezer",
+            "source_priority": 1, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": 1}
+
+
+class ReproveExistingArtistTest(unittest.TestCase):
+    """R11 / spec 5.11 step 5: "when a download completes and the scan runs,
+    the artist gains an owned record and section 5 re-runs with a proof-grade
+    reference set".
+
+    It did not re-run. add_and_sync_artist returns "exists" from its cross-ref
+    pre-check and "exact" from the not-created branch, BOTH before
+    prove_identity is ever called -- so a re-POST carrying a newly proof-grade
+    reference set for an artist we already hold was discarded, and a refusal
+    was permanent in practice while being recoverable in the design.
+
+    Only PROVED ids are attached here. A provisional id may only be attached
+    where the sync that fetches its catalogue is followed by the quarantine
+    that flags it (the add path); attaching one here would leave a hypothesis'
+    catalogue unflagged at the next sync.
+    """
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from db import Database
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(str(Path(self.tmp.name) / "t.db"))
+        self.db.init()
+        self.artist_id, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=MB, name="Videoclub",
+            mb_id=MB, origins={"mb_id": artistresolve.ORIGIN_SUPPLIED})
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _row(self):
+        return self.db.get_artist(self.artist_id)
+
+    def _readd(self, verdicts, **kw):
+        """Re-POST the artist we already hold, with a reference set."""
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(**verdicts)), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(True):
+            return sync.add_and_sync_artist(
+                _Sources(), self.db, source="musicbrainz",
+                source_artist_id=MB, name="Videoclub", mb_id=MB,
+                reference_set=_REF_SET, **kw)
+
+    def test_a_missing_id_is_filled_when_the_reference_set_now_proves_it(self):
+        """The recovery R11 exists for: an id unprovable at add time becomes
+        provable once the artist owns a release."""
+        self.assertIsNone(self._row()["deezer_id"])
+        result = self._readd({"deezer": _proved("deezer", "27")})
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(self._row()["deezer_id"], 27)
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_PROVED)
+
+    def test_a_still_unprovable_id_stays_absent(self):
+        self._readd({})
+        self.assertIsNone(self._row()["deezer_id"])
+
+    def test_a_provisional_verdict_does_NOT_attach_here(self):
+        """Attaching one would leave its catalogue unflagged: the quarantine
+        runs after the sync on the ADD path, and there is no sync here."""
+        self._readd({"deezer": _provisional("deezer", "27")})
+        self.assertIsNone(self._row()["deezer_id"])
+
+    def test_a_supplied_id_is_never_re_proved(self):
+        """A5 governs attachment, not what a caller handed us -- the
+        2026-08-01 ruling, which does not stop applying on a second visit."""
+        fake = _by_target()
+        with patch.object(sync, "prove_identity", side_effect=fake), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), self.db, source="musicbrainz",
+                source_artist_id=MB, name="Videoclub", mb_id=MB,
+                reference_set=_REF_SET)
+        self.assertNotIn("musicbrainz", [c[0] for c in fake.calls
+                                         if c[0] == "musicbrainz"][1:])
+        self.assertEqual(self._row()["mb_id"], MB)
+        self.assertEqual(self._row()["mb_id_origin"],
+                         artistresolve.ORIGIN_SUPPLIED)
+
+    def test_a_provisional_id_is_promoted_when_re_proof_agrees(self):
+        """5.11 step 5's "promoting": the same id, now with grown evidence."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=27,
+            origins={"deezer_id": artistresolve.ORIGIN_PROVISIONAL})
+        self._readd({"deezer": _proved("deezer", "27")})
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_PROVED)
+
+    def test_promotion_clears_the_quarantine_on_its_catalogue(self):
+        """The catalogue was flagged because the id was a hypothesis. It is
+        not one any more, and a flag nothing clears is a permanent one."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=27,
+            origins={"deezer_id": artistresolve.ORIGIN_PROVISIONAL})
+        self.db.upsert_albums(
+            self.artist_id, [_prov_album("A")],
+            source_artist_id="27", origin="sync")
+        self.db.quarantine_provenance("deezer", "27")
+        self._readd({"deezer": _proved("deezer", "27")})
+        album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        flags = {(r["source"], r["source_artist_id"]): r["quarantined"]
+                 for r in self.db.get_album_provenance(album_id)}
+        self.assertEqual(flags[("deezer", "27")], 0)
+
+    def test_a_contradicted_provisional_id_is_reported_and_NOT_overwritten(
+            self):
+        """Re-proof naming a DIFFERENT id than the provisional one held is a
+        refutation, and acting on it means retracting a catalogue (A1's
+        machinery, D8). Doing that silently on a re-POST is exactly the
+        cleverness section 0.5 forbids, so it is reported and left."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=27,
+            origins={"deezer_id": artistresolve.ORIGIN_PROVISIONAL})
+        result = self._readd({"deezer": _proved("deezer", "999")})
+        self.assertEqual(self._row()["deezer_id"], 27)
+        self.assertEqual(result["reproved"]["contradicted"],
+                         [{"column": "deezer_id", "held": "27",
+                           "proved": "999"}])
+
+    def test_a_name_origin_id_is_left_alone(self):
+        """An id the OLD path guessed. Replacing it means retracting whatever
+        arrived under it, which is B-phase work -- and leaving it is what the
+        gate already does for every row created before it existed."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=27,
+            origins={"deezer_id": artistresolve.ORIGIN_NAME})
+        self._readd({"deezer": _proved("deezer", "999")})
+        self.assertEqual(self._row()["deezer_id"], 27)
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_NAME)
+
+    def test_nothing_happens_with_the_gate_off(self):
+        db_before = dict(self._row())
+        with patch.object(sync, "prove_identity") as proved, \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(False), \
+             patch.object(sync, "_resolve_distinct", return_value=None):
+            sync.add_and_sync_artist(
+                _Sources(), self.db, source="musicbrainz",
+                source_artist_id=MB, name="Videoclub", mb_id=MB,
+                reference_set=_REF_SET)
+        proved.assert_not_called()
+        self.assertEqual(dict(self._row())["deezer_id"],
+                         db_before["deezer_id"])
+
+    def test_nothing_happens_without_a_reference_set(self):
+        """No new evidence, nothing to re-run. R11 is about a reference set
+        that GREW, and spending lookups without one is the name search this
+        design removed."""
+        with patch.object(sync, "prove_identity") as proved, \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), self.db, source="musicbrainz",
+                source_artist_id=MB, name="Videoclub", mb_id=MB)
+        proved.assert_not_called()
+
+    def test_an_outage_propagates_rather_than_silently_skipping(self):
+        """Same rule as the add path: an outage is not a refusal. Here it
+        cannot delete a row, but swallowing it would report "still
+        unprovable" for an artist nobody actually asked about."""
+        with patch.object(sync, "prove_identity",
+                          side_effect=SourceUnavailable("deezer down")), \
+             patch.object(sync, "sync_artist", return_value=_Report(albums=3)), \
+             _gate(True):
+            with self.assertRaises(SourceUnavailable):
+                sync.add_and_sync_artist(
+                    _Sources(), self.db, source="musicbrainz",
+                    source_artist_id=MB, name="Videoclub", mb_id=MB,
+                    reference_set=_REF_SET)
+
+    def test_the_result_reports_what_it_changed(self):
+        result = self._readd({"deezer": _proved("deezer", "27")})
+        self.assertEqual(result["reproved"]["filled"], ["deezer_id"])

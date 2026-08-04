@@ -1980,6 +1980,49 @@ class Database:
             )
             return cur.rowcount
 
+    def promote_provenance(self, source: str, source_artist_id: str) -> int:
+        """Clear the quarantine on every row that arrived under this id.
+
+        The inverse of `quarantine_provenance`, for §5.11 step 5's
+        *promoting*: the catalogue was flagged because the id was a
+        hypothesis, and re-proof against a grown reference set has settled
+        it. A flag nothing can clear is a permanent one, and a permanent
+        quarantine on a correct id is the completeness cost §0.3 forbids.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE album_provenance SET quarantined = 0 "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )
+            return cur.rowcount
+
+    def set_cross_ref_origin(
+        self, artist_id: int, column: str, origin: str,
+    ) -> None:
+        """Restate where a cross-ref id came from, without touching the id.
+
+        Only used to PROMOTE: a provisional id whose re-proof agreed is the
+        same id with stronger evidence, so the value does not move and the
+        origin does. `set_artist_cross_refs` cannot do this — it refuses a
+        column that already holds a value, deliberately, because an inference
+        must never overwrite a fact.
+
+        Column and origin are both validated against fixed tuples; the column
+        reaches the SQL by interpolation, so it is provably a literal set
+        rather than caller data.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        if origin not in artistresolve.ORIGINS:
+            raise ValueError(f"unknown origin: {origin!r}")
+        with self._tx() as conn:
+            conn.execute(
+                f"UPDATE artists SET {column}_origin = ? "
+                f"WHERE id = ? AND {column} IS NOT NULL",
+                (origin, artist_id),
+            )
+
     def set_provenance_quarantined(
         self, album_id: int, source: str, source_artist_id: str,
         *, quarantined: bool,

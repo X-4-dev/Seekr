@@ -1659,6 +1659,116 @@ def _backfill_cross_refs(
     return written
 
 
+#: Cross-ref column -> the source that answers for it.
+_CROSS_REF_SOURCES = (("mb_id", "musicbrainz"), ("deezer_id", "deezer"),
+                      ("discogs_id", "discogs"))
+
+
+def reprove_existing_artist(sources, db: Database, artist: Mapping,
+                            reference_set, *, name: str) -> dict:
+    """Re-run identification for an artist we already hold (A8, R11).
+
+    §5.11 step 5: *"when a download completes and the scan runs, the artist
+    gains an owned record and §5 re-runs with a proof-grade reference set,
+    promoting or discarding."* It did not re-run. `add_and_sync_artist`
+    returns "exists" from its cross-ref pre-check and "exact" from the
+    not-created branch, **both before `prove_identity` is ever called**, so a
+    re-POST carrying a newly proof-grade reference set was discarded — and a
+    refusal, recoverable by design, was permanent in practice.
+
+    This is deliberately the narrowest thing that satisfies R11:
+
+    - **Only PROVED ids are attached.** A provisional id may only be attached
+      where the sync that fetches its catalogue is followed by the quarantine
+      that flags it, which is the add path. Attaching one here would leave a
+      hypothesis' catalogue unflagged at the next sync.
+    - **A provisional id whose re-proof AGREES is promoted** — same id,
+      stronger evidence — and its quarantine is cleared.
+    - **Nothing is overwritten.** A contradicted provisional id is reported
+      and left: acting on it means retracting a catalogue (D8, A1's
+      machinery), and doing that silently on a re-POST is the cleverness
+      §0.5 forbids. A `supplied`, `proved` or `overlap` id is a fact and is
+      not re-proved at all; a `name`-origin id is the old path's guess, and
+      replacing it is B-phase work.
+
+    `SourceUnavailable` propagates, for the same reason it does everywhere
+    else: an outage is not a refusal.
+    """
+    filled: list[str] = []
+    promoted: list[str] = []
+    contradicted: list[dict] = []
+    if not reference_set or referenceset.is_empty(reference_set):
+        return {"filled": filled, "promoted": promoted,
+                "contradicted": contradicted}
+
+    artist_id = artist["id"]
+    proved_mb_id = (artist["mb_id"] if artist["mb_id"]
+                    and artist["mb_id_origin"] in artistresolve.VERIFIED_ORIGINS
+                    else None)
+
+    for column, source in _CROSS_REF_SOURCES:
+        held = artist[column]
+        origin = artist[f"{column}_origin"]
+        if held is not None and origin != artistresolve.ORIGIN_PROVISIONAL:
+            # A fact, or the old path's guess. Neither is ours to re-decide.
+            continue
+
+        verdict = prove_identity(sources, reference_set, source, name=name,
+                                 proved_mb_id=proved_mb_id)
+        if not verdict.is_proved:
+            continue
+
+        if held is None:
+            written = db.set_artist_cross_refs(
+                artist_id, **{column: (verdict.artist_id if column == "mb_id"
+                                       else int(verdict.artist_id))},
+                origins={column: artistresolve.ORIGIN_PROVED})
+            if written.get(column):
+                filled.append(column)
+                log.info("A8: proved %s=%s for %s against a grown reference "
+                         "set", column, verdict.artist_id, name)
+        elif str(held) == str(verdict.artist_id):
+            db.set_cross_ref_origin(artist_id, column,
+                                    artistresolve.ORIGIN_PROVED)
+            cleared = db.promote_provenance(source, verdict.artist_id)
+            promoted.append(column)
+            log.info("A8: promoted provisional %s=%s for %s and cleared %d "
+                     "quarantined row(s)", column, verdict.artist_id, name,
+                     cleared)
+        else:
+            contradicted.append({"column": column, "held": str(held),
+                                 "proved": str(verdict.artist_id)})
+            log.warning(
+                "A8: %s holds provisional %s=%s but the reference set now "
+                "proves %s — reporting, not retracting (D8)",
+                name, column, held, verdict.artist_id)
+
+        if column == "mb_id" and verdict.is_proved and proved_mb_id is None:
+            # Newly proved, so stage 1b can follow it for the two sources
+            # below — the same order the add path uses, and for the same
+            # reason (it is most of Deezer's reach).
+            proved_mb_id = verdict.artist_id
+
+    return {"filled": filled, "promoted": promoted,
+            "contradicted": contradicted}
+
+
+def _maybe_reprove(sources, db: Database, artist, reference_set, *,
+                   name: str) -> dict:
+    """`reprove_existing_artist` behind the gate, for the two exists-paths.
+
+    Gated by SEEKR_PROVE_IDENTITY like everything else in A5: with it off,
+    behaviour is what it was, and no request is spent.
+    """
+    empty = {"filled": [], "promoted": [], "contradicted": []}
+    if artist is None:
+        return empty
+    if not settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"):
+        return empty
+    return reprove_existing_artist(sources, db, artist, reference_set,
+                                   name=strip_disambiguation(name))
+
+
 def _origin_for(verdict) -> str:
     """A provisional id must not be stamped 'proved'. The origin column is
     the only place a later reader can tell a verified id from a hypothesis
@@ -1749,6 +1859,13 @@ def add_and_sync_artist(
             "artist_id": existing["id"],
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # A8/R11: the caller may be re-POSTing an artist we already hold
+            # with a reference set that has GROWN since — §5.11 step 5's
+            # "§5 re-runs with a proof-grade reference set". This return used
+            # to happen before prove_identity was ever reached, so that
+            # re-run never occurred and a refusal was permanent in practice.
+            "reproved": _maybe_reprove(sources, db, existing, reference_set,
+                                       name=name),
             # Every cross-ref here was supplied by the caller, so this is a
             # fact-to-fact backfill: one id found the row, the others are what
             # the same caller knows about the same artist. Note the clash guard
@@ -1988,6 +2105,11 @@ def add_and_sync_artist(
             "artist_id": artist_id,
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # A8/R11, as above. This branch is reached by a bare re-add and by
+            # a cross-ref index collision, and both can carry new evidence.
+            "reproved": _maybe_reprove(
+                sources, db, db.get_artist(artist_id), reference_set,
+                name=name),
             # This row was found by a cross-ref index collision, and some of
             # the ids that caused it were name-resolved just above rather than
             # supplied — an inference. We persist it anyway, because it is the
