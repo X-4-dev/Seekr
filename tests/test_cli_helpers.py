@@ -1352,3 +1352,108 @@ class RecordFallbackTest(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(len(ctx.fallback), 400)
+
+
+class ResolveOrAddFallbackRecordingTest(unittest.TestCase):
+    """B0: the record is written at the two sites where a folder stops
+    being tag-bound -- no tag ids at all, and tag ids that will not bind."""
+
+    def _ctx(self):
+        return SimpleNamespace(
+            client=None, stats={}, stats_lock=threading.Lock(),
+            fallback=[], fallback_lock=threading.Lock(),
+            unmatched=[], unmatched_lock=threading.Lock(),
+            monitored_by_mb={}, monitored_by_discogs={},
+            monitored_by_deezer={}, monitored_by_name={},
+            monitored_by_name_all={}, monitored_by_path_fold={},
+            monitored_lock=threading.Lock(),
+            dry_run=True, monitor_mode="all", music_root=None,
+        )
+
+    def _album(self, **kw):
+        base = dict(title="An Album", year=2001, path="/music/A/An Album")
+        base.update(kw)
+        return cli.AlbumMeta(**base)
+
+    def test_no_tag_ids_records_reason_and_outcome(self):
+        ctx = self._ctx()
+        album = self._album(artist_ids=[])
+        with patch.object(cli, "_resolve_from_name", return_value=None):
+            cli._resolve_or_add_for_album(
+                ctx, "An Artist", album, collect_fallback=True)
+        self.assertEqual(len(ctx.fallback), 1)
+        rec = ctx.fallback[0]
+        self.assertEqual(rec.reason, "no_tag_ids")
+        self.assertEqual(rec.outcome, "unresolved")
+        self.assertEqual(rec.path, "/music/A/An Album")
+        self.assertEqual(rec.tag_ids, [])
+
+    def test_unresolvable_tag_ids_carry_per_id_failures(self):
+        ctx = self._ctx()
+        album = self._album(artist_ids=["bad-one"])
+        with patch.object(cli, "_resolve_from_name", return_value=None):
+            cli._resolve_or_add_for_album(
+                ctx, "An Artist", album, collect_fallback=True)
+        rec = ctx.fallback[0]
+        self.assertEqual(rec.reason, "tag_ids_unresolvable")
+        self.assertEqual(rec.tag_ids, ["bad-one"])
+        self.assertEqual(rec.tag_failures, ["bad-one:unknown_format"])
+
+    def test_name_search_success_records_the_guess_it_bound_to(self):
+        """The whole point of B0: these are invisible today."""
+        ctx = self._ctx()
+        album = self._album(artist_ids=[])
+        guess = cli.ResolvedArtist(
+            source="discogs", source_artist_id="999",
+            name="Guessed Artist", discogs_id=999,
+            origins={"discogs_id": "name"},
+        )
+        with patch.object(cli, "_resolve_from_name", return_value=guess):
+            cli._resolve_or_add_for_album(
+                ctx, "An Artist", album, collect_fallback=True)
+        rec = ctx.fallback[0]
+        self.assertEqual(rec.outcome, "name_search")
+        self.assertEqual(rec.bound_source, "discogs")
+        self.assertEqual(rec.bound_id, "999")
+        self.assertEqual(rec.bound_name, "Guessed Artist")
+
+    def test_records_nothing_when_tags_resolve(self):
+        ctx = self._ctx()
+        album = self._album(artist_ids=["11111111-2222-3333-4444-555555555555"])
+        ok = cli.ResolvedArtist(
+            source="musicbrainz",
+            source_artist_id="11111111-2222-3333-4444-555555555555",
+            name="Real", mb_id="11111111-2222-3333-4444-555555555555",
+        )
+        with patch.object(cli, "_resolve_from_tags", return_value=[ok]):
+            cli._resolve_or_add_for_album(
+                ctx, "Real", album, collect_fallback=True)
+        self.assertEqual(ctx.fallback, [])
+
+    def test_disabled_by_default(self):
+        ctx = self._ctx()
+        album = self._album(artist_ids=[])
+        with patch.object(cli, "_resolve_from_name", return_value=None):
+            cli._resolve_or_add_for_album(ctx, "An Artist", album)
+        self.assertEqual(ctx.fallback, [])
+
+
+class BucketSkipFallbackRecordingTest(unittest.TestCase):
+    def test_skipped_bucket_folder_records_every_album(self):
+        ctx = SimpleNamespace(
+            client=None, stats={}, stats_lock=threading.Lock(),
+            fallback=[], fallback_lock=threading.Lock(),
+        )
+        albums = {
+            "V1": cli.AlbumMeta(title="V1", year=2000, path="/music/VA/V1"),
+            "V2": cli.AlbumMeta(title="V2", year=2001, path="/music/VA/V2"),
+        }
+        cli._process_collection_artist(
+            ctx, "Various Artists", albums, collect_fallback=True)
+        self.assertEqual(len(ctx.fallback), 2)
+        self.assertTrue(
+            all(r.reason == "skipped_bucket" and r.outcome == "skipped"
+                for r in ctx.fallback))
+        self.assertEqual(
+            sorted(r.path for r in ctx.fallback),
+            ["/music/VA/V1", "/music/VA/V2"])

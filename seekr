@@ -4579,16 +4579,24 @@ def _add_resolved_artist(
 def _resolve_or_add_for_album(
     ctx: _CollectionCtx, artist_dir_name: str, album: AlbumMeta,
     *, reference_set: Optional[dict] = None,
+    collect_fallback: bool = False,
 ) -> list[int]:
     """For one album: resolve contributing artist(s) and ensure each is
     monitored. Returns the list of local artist_ids to link the album to.
 
     `reference_set` is the whole artist's evidence (A3), built once by
     _process_collection_artist from every folder it holds and attached to any
-    artist this call actually adds."""
+    artist this call actually adds.
+
+    `collect_fallback` (B0) records a _FallbackRecord for every album that
+    does not bind via tags. Gated rather than always-on: it threads a list
+    through every one of ~68k albums, and nothing reads it unless
+    --fallback-report was passed."""
     resolved_list: list[ResolvedArtist] = []
+    tag_failures: Optional[list[str]] = [] if collect_fallback else None
     if album.artist_ids:
-        resolved_list = _resolve_from_tags(ctx, album.artist_ids, artist_dir_name)
+        resolved_list = _resolve_from_tags(
+            ctx, album.artist_ids, artist_dir_name, reasons=tag_failures)
         if resolved_list:
             _bump(ctx, "albums_resolved_via_tags")
             if len(resolved_list) > 1:
@@ -4600,6 +4608,7 @@ def _resolve_or_add_for_album(
     if not resolved_list:
         if not album.artist_ids:
             _bump(ctx, "albums_with_no_tag_ids")
+            reason = "no_tag_ids"
         else:
             # The folder's tags DO name an artist id and we could not bind to
             # it, so whatever the name search returns below is an artist the
@@ -4616,7 +4625,30 @@ def _resolve_or_add_for_album(
             # subtracting albums_with_no_tag_ids from it undercounts by
             # exactly the folders that failed hardest.
             _bump(ctx, "albums_tag_ids_unresolvable")
+            reason = "tag_ids_unresolvable"
         resolved_one = _resolve_from_name(ctx, artist_dir_name)
+        # Recorded BEFORE the early return below. That return is exactly the
+        # path that made albums_tag_ids_unresolvable necessary in the first
+        # place (see the comment above it); recording after it would
+        # reproduce the same blind spot in the report.
+        if collect_fallback:
+            _record_fallback(ctx, _FallbackRecord(
+                artist_dir=artist_dir_name,
+                album_title=album.title,
+                year=album.year,
+                path=album.path,
+                reason=reason,
+                outcome="unresolved" if resolved_one is None else "name_search",
+                tag_ids=list(album.artist_ids),
+                tag_failures=list(tag_failures or []),
+                bound_source=(
+                    resolved_one.source if resolved_one is not None else None),
+                bound_id=(
+                    resolved_one.source_artist_id
+                    if resolved_one is not None else None),
+                bound_name=(
+                    resolved_one.name if resolved_one is not None else None),
+            ))
         if resolved_one is None:
             return []
         resolved_list = [resolved_one]
@@ -5182,6 +5214,7 @@ def _flush_album_files(ctx: _CollectionCtx) -> None:
 
 def _process_collection_artist(
     ctx: _CollectionCtx, artist_name: str, albums: dict[str, AlbumMeta],
+    *, collect_fallback: bool = False,
 ) -> None:
     """Process one filesystem artist directory."""
     # Compilation / various-artists / non-album bucket folders aren't a single
@@ -5189,6 +5222,21 @@ def _process_collection_artist(
     # "could not resolve" warning + unmatched record for each track.
     if _is_skippable_collection_dir(artist_name):
         _bump(ctx, "artists_skipped_compilation")
+        if collect_fallback:
+            # These albums never reach resolution, so they appear in no other
+            # output. The 2026-08-05 ruling excludes them from B2's "landing
+            # on no artist" gate (strict basis) -- which is exactly why they
+            # must stay visible and countable here rather than becoming an
+            # assumption.
+            for album in albums.values():
+                _record_fallback(ctx, _FallbackRecord(
+                    artist_dir=artist_name,
+                    album_title=album.title,
+                    year=album.year,
+                    path=album.path,
+                    reason="skipped_bucket",
+                    outcome="skipped",
+                ))
         return
 
     albums_by_artist: dict[int, list[dict]] = {}
@@ -5207,6 +5255,7 @@ def _process_collection_artist(
             continue
         artist_ids = _resolve_or_add_for_album(
             ctx, artist_name, album, reference_set=reference_set,
+            collect_fallback=collect_fallback,
         )
         if not artist_ids:
             log.warning("could not resolve any artist for %s — %s",
