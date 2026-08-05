@@ -4093,19 +4093,34 @@ def _record_unmatched_album(ctx, artist: str, title: str, year: Optional[int]) -
 
 def _resolve_tag_id(
     ctx: _CollectionCtx, tag_id: str, dir_name: str,
+    *, reasons: Optional[list[str]] = None,
 ) -> Optional[ResolvedArtist]:
-    """Resolve a single tag-extracted ID to a ResolvedArtist."""
+    """Resolve a single tag-extracted ID to a ResolvedArtist.
+
+    `reasons` is B0's optional reason sink: when supplied, every rejection
+    appends one `"<tag_id>:<reason>"` entry so the caller can report WHY a
+    folder fell back to a name search rather than only that it did. The
+    vocabulary is closed -- va_uuid, api_failure, mb_404, name_mismatch,
+    unknown_format -- and a resolved id appends nothing.
+    """
+    def _reject(reason: str) -> None:
+        if reasons is not None:
+            reasons.append(f"{tag_id}:{reason}")
+
     cls = _classify_id(tag_id)
     if cls == "musicbrainz":
         if tag_id in _VA_MB_UUIDS:
             _bump(ctx, "albums_skipped_various_artists")
+            _reject("va_uuid")
             return None
         body = fetch_mb_artist(ctx.client, tag_id)
         if request_failed(body):
             _bump(ctx, "tag_resolve_api_failures")
+            _reject("api_failure")
             return None
         if body is None:
             _bump(ctx, "tag_resolve_mb_404")
+            _reject("mb_404")
             return None
         return ResolvedArtist(
             source="musicbrainz", source_artist_id=tag_id,
@@ -4159,11 +4174,14 @@ def _resolve_tag_id(
 
         if request_failed(deezer_body) or request_failed(discogs_body):
             _bump(ctx, "tag_resolve_api_failures")
+            _reject("api_failure")
         else:
             _bump(ctx, "tag_resolve_name_mismatch")
+            _reject("name_mismatch")
         return None
 
     _bump(ctx, "tag_resolve_unknown_format")
+    _reject("unknown_format")
     return None
 
 
@@ -4229,8 +4247,13 @@ def _resolved_from_cached(rec: ArtistRecord) -> ResolvedArtist:
 
 def _resolve_from_tags(
     ctx: _CollectionCtx, tag_ids: list[str], dir_name: str,
+    *, reasons: Optional[list[str]] = None,
 ) -> list[ResolvedArtist]:
-    """Resolve all IDs in a (possibly multi-value) tag."""
+    """Resolve all IDs in a (possibly multi-value) tag.
+
+    `reasons` is B0's reason sink, forwarded to _resolve_tag_id. A cache hit
+    never rejects, so it never appends.
+    """
     out: list[ResolvedArtist] = []
     seen_keys: set[tuple[str, str]] = set()
     for tag_id in tag_ids:
@@ -4242,7 +4265,7 @@ def _resolve_from_tags(
             resolved = _resolved_from_cached(cached)
             _bump(ctx, "tag_resolve_cache_hits")
         else:
-            resolved = _resolve_tag_id(ctx, tag_id, dir_name)
+            resolved = _resolve_tag_id(ctx, tag_id, dir_name, reasons=reasons)
             if resolved is None:
                 continue
         key = (resolved.source, resolved.source_artist_id)

@@ -1246,3 +1246,72 @@ class VorbisTagReadersTest(unittest.TestCase):
                 cli._read_artist_ids_from_file(
                     path, ID3, ID3NoHeaderError, self._mutagen_file()),
                 ["from-id3"])
+
+
+class ResolveTagIdReasonsTest(unittest.TestCase):
+    """B0: the reason sink. _resolve_tag_id rejects for five distinct
+    reasons and the caller could not previously tell them apart."""
+
+    def test_unknown_format_reason(self):
+        ctx = _ctx()
+        reasons: list[str] = []
+        r = cli._resolve_tag_id(ctx, "not-an-id", "Some Artist", reasons=reasons)
+        self.assertIsNone(r)
+        self.assertEqual(reasons, ["not-an-id:unknown_format"])
+
+    def test_various_artists_uuid_reason(self):
+        ctx = _ctx()
+        va = next(iter(cli._VA_MB_UUIDS))
+        reasons: list[str] = []
+        r = cli._resolve_tag_id(ctx, va, "Various Artists", reasons=reasons)
+        self.assertIsNone(r)
+        self.assertEqual(reasons, [f"{va}:va_uuid"])
+
+    def test_mb_404_reason(self):
+        ctx = _ctx()
+        uuid = "11111111-2222-3333-4444-555555555555"
+        reasons: list[str] = []
+        with patch.object(cli, "fetch_mb_artist", return_value=None):
+            r = cli._resolve_tag_id(ctx, uuid, "Nobody", reasons=reasons)
+        self.assertIsNone(r)
+        self.assertEqual(reasons, [f"{uuid}:mb_404"])
+
+    def test_numeric_name_mismatch_reason(self):
+        ctx = _ctx()
+        reasons: list[str] = []
+        with patch.object(cli, "fetch_deezer_artist",
+                          return_value={"name": "Totally Different"}), \
+             patch.object(cli, "fetch_discogs_artist",
+                          return_value={"name": "Also Different"}):
+            r = cli._resolve_tag_id(ctx, "12345", "Real Artist", reasons=reasons)
+        self.assertIsNone(r)
+        self.assertEqual(reasons, ["12345:name_mismatch"])
+
+    def test_no_reason_appended_on_success(self):
+        ctx = _ctx()
+        uuid = "11111111-2222-3333-4444-555555555555"
+        reasons: list[str] = []
+        with patch.object(cli, "fetch_mb_artist", return_value={"name": "X"}):
+            r = cli._resolve_tag_id(ctx, uuid, "X", reasons=reasons)
+        self.assertIsNotNone(r)
+        self.assertEqual(reasons, [])
+
+    def test_sink_is_optional_and_defaults_to_none(self):
+        """The three existing production call sites pass no sink."""
+        ctx = _ctx()
+        self.assertIsNone(cli._resolve_tag_id(ctx, "not-an-id", "A"))
+        self.assertEqual(ctx.stats.get("tag_resolve_unknown_format"), 1)
+
+
+class ResolveFromTagsReasonsTest(unittest.TestCase):
+    def test_collects_one_reason_per_rejected_id(self):
+        ctx = _ctx()
+        ctx.monitored_by_mb = {}
+        ctx.monitored_by_discogs = {}
+        ctx.monitored_by_deezer = {}
+        reasons: list[str] = []
+        out = cli._resolve_from_tags(
+            ctx, ["bad-one", "bad-two"], "Some Artist", reasons=reasons)
+        self.assertEqual(out, [])
+        self.assertEqual(
+            reasons, ["bad-one:unknown_format", "bad-two:unknown_format"])
