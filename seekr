@@ -3490,6 +3490,37 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
 
 
 @dataclass(slots=True)
+class _FallbackRecord:
+    """One album that did NOT bind to an artist id from its own tags (B0).
+
+    The import summary counts this population; it names almost none of it.
+    The albums that resolved via `_resolve_from_name` are the reason this
+    exists: a name search is the one resolver that returns a GUESS rather
+    than a fact (see _resolve_from_name's origins={"discogs_id": "name"}), a
+    rebuild stamps that guess on the artist row, and until now nothing
+    listed them.
+    """
+    artist_dir: str
+    album_title: str
+    year: Optional[int]
+    #: Album directory path as the scan saw it, so the operator can go retag it.
+    path: str
+    #: no_tag_ids | tag_ids_unresolvable | skipped_bucket
+    reason: str
+    #: name_search | unresolved | skipped
+    outcome: str
+    #: The raw artist-id tags the files carried (empty for no_tag_ids).
+    tag_ids: list[str] = field(default_factory=list)
+    #: One "<tag_id>:<reason>" per rejected id, from _resolve_tag_id's sink.
+    tag_failures: list[str] = field(default_factory=list)
+    #: What the name search landed on, when it landed on anything. This is
+    #: the guess a rebuild would persist.
+    bound_source: Optional[str] = None
+    bound_id: Optional[str] = None
+    bound_name: Optional[str] = None
+
+
+@dataclass(slots=True)
 class AlbumMeta:
     title: str
     year: Optional[int]
@@ -4003,6 +4034,11 @@ class _CollectionCtx:
     stats_lock: threading.Lock
     unmatched: list[tuple[str, str, Optional[int]]]
     unmatched_lock: threading.Lock
+    # B0: albums that did not bind via tags, with the reason. Workers append,
+    # so it takes a lock exactly like `unmatched` above. Only populated when
+    # --fallback-report was passed; otherwise it stays empty and costs nothing.
+    fallback: list = field(default_factory=list)
+    fallback_lock: threading.Lock = field(default_factory=threading.Lock)
     # Fallback index for artist directories whose name the filesystem forced a
     # tagger to alter (see artist_path_fold_key). Folding is lossy, so this maps
     # a key to EVERY artist that folds onto it and the lookup refuses to guess
@@ -4089,6 +4125,11 @@ def _record_no_match_diag(
 def _record_unmatched_album(ctx, artist: str, title: str, year: Optional[int]) -> None:
     with ctx.unmatched_lock:
         ctx.unmatched.append((artist, title, year))
+
+
+def _record_fallback(ctx, rec: "_FallbackRecord") -> None:
+    with ctx.fallback_lock:
+        ctx.fallback.append(rec)
 
 
 def _resolve_tag_id(

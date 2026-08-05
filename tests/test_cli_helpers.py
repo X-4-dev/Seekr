@@ -1315,3 +1315,40 @@ class ResolveFromTagsReasonsTest(unittest.TestCase):
         self.assertEqual(out, [])
         self.assertEqual(
             reasons, ["bad-one:unknown_format", "bad-two:unknown_format"])
+
+
+class RecordFallbackTest(unittest.TestCase):
+    @staticmethod
+    def _ctx():
+        return SimpleNamespace(fallback=[], fallback_lock=threading.Lock())
+
+    def test_appends_record(self):
+        ctx = self._ctx()
+        rec = cli._FallbackRecord(
+            artist_dir="A", album_title="T", year=1999, path="A/T",
+            reason="no_tag_ids", outcome="unresolved",
+            tag_ids=[], tag_failures=[],
+            bound_source=None, bound_id=None, bound_name=None,
+        )
+        cli._record_fallback(ctx, rec)
+        self.assertEqual(len(ctx.fallback), 1)
+        self.assertIs(ctx.fallback[0], rec)
+
+    def test_thread_safe_under_concurrent_appends(self):
+        ctx = self._ctx()
+
+        def worker(n):
+            for i in range(50):
+                cli._record_fallback(ctx, cli._FallbackRecord(
+                    artist_dir=f"A{n}", album_title=str(i), year=None,
+                    path=f"A{n}/{i}", reason="no_tag_ids",
+                    outcome="unresolved", tag_ids=[], tag_failures=[],
+                    bound_source=None, bound_id=None, bound_name=None,
+                ))
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(ctx.fallback), 400)
