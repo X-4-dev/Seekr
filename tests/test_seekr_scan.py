@@ -248,6 +248,9 @@ class _FakeClient:
     ):
         self._artists = artists
         self._albums = albums_by_id
+        # SeekrClient carries one and the timed-out-add recovery reports it,
+        # so the double has to as well.
+        self.timeout = cli.SeekrClient.DEFAULT_TIMEOUT
         self.posts: list[str] = []
         self.post_payloads: list[tuple[str, dict | None]] = []
         self._post_ok = post_ok
@@ -1786,6 +1789,119 @@ class SameNamedArtistScanTest(unittest.TestCase):
         self.assertEqual(
             own, [{"items": [{"album_id": 100,
                               "path": "Culture Shock/Holiday (2015)"}]}])
+
+
+class AddTimeoutRecoveryTest(unittest.TestCase):
+    """A POST /artists that times out client-side is not a failed add.
+
+    The server adds and initial-syncs inline, inserting the row BEFORE the
+    long sync, and POST is never retried (re-sending it would double-add). So
+    a read timeout leaves the row written, the CLI told nothing, and the whole
+    folder unowned -- production, 2026-08-05: the add ran 771s against a 300s
+    timeout, `artists_api_failures=1` flew a DEGRADED banner, and row 18912
+    exists with 486 albums.
+
+    The recovery asks the server what it now holds and decides on the
+    CROSS-REFERENCE, never on the name: two artists may legitimately share a
+    name, and adopting a same-named row would bind the folder to the wrong
+    artist -- the exact defect this project exists to remove.
+    """
+
+    def _ctx(self, client, **caches):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def _resolved(self):
+        return cli.ResolvedArtist(
+            source="discogs", source_artist_id="20", name="Lee Perry",
+            discogs_id=20,
+        )
+
+    def _timing_out(self, artists):
+        """A client whose POST /artists times out the way requests does --
+        _RequestFailed(0, ...) -- and whose GET reflects the server state."""
+        fake = _FakeClient(artists=artists, albums_by_id={}, post_ok=False)
+        fake._post_ok = False
+
+        def post(path, payload=None, *, tolerate=()):
+            fake.posts.append(path)
+            if path == "/artists":
+                fake.added_payloads.append(payload)
+                return cli._RequestFailed(
+                    0, "HTTPConnectionPool(host='100.64.10.10', port=8001): "
+                       "Read timed out. (read timeout=300)")
+            return {"status": "ok"}
+
+        fake.post = post
+        return fake
+
+    def test_a_timed_out_add_that_landed_is_adopted(self):
+        fake = self._timing_out(
+            [{"id": 18912, "name": "Lee Perry", "discogs_id": 20}])
+        ctx = self._ctx(fake)
+        self.assertEqual(cli._add_resolved_artist(ctx, self._resolved()), 18912)
+        self.assertEqual(ctx.stats.get("artists_add_recovered"), 1)
+        self.assertIsNone(ctx.stats.get("artists_api_failures"))
+
+    def test_an_adopted_row_is_registered_so_the_folder_can_be_owned(self):
+        """The point of the fix: without the id in the cache the whole
+        directory is skipped and its albums stay unowned."""
+        fake = self._timing_out(
+            [{"id": 18912, "name": "Lee Perry", "discogs_id": 20}])
+        ctx = self._ctx(fake)
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertEqual(ctx.monitored_by_discogs[20].artist_id, 18912)
+
+    def test_a_timed_out_add_that_did_NOT_land_still_fails(self):
+        fake = self._timing_out([])
+        ctx = self._ctx(fake)
+        self.assertIsNone(cli._add_resolved_artist(ctx, self._resolved()))
+        self.assertEqual(ctx.stats.get("artists_api_failures"), 1)
+        self.assertIsNone(ctx.stats.get("artists_add_recovered"))
+
+    def test_a_same_named_row_with_OTHER_ids_is_never_adopted(self):
+        """The row the server returns shares the name and is a different
+        artist. Adopting it would own this folder's albums under a namesake."""
+        fake = self._timing_out(
+            [{"id": 777, "name": "Lee Perry", "discogs_id": 99,
+              "mb_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}])
+        ctx = self._ctx(fake)
+        self.assertIsNone(cli._add_resolved_artist(ctx, self._resolved()))
+        self.assertEqual(ctx.stats.get("artists_api_failures"), 1)
+
+    def test_a_permanent_rejection_is_not_probed(self):
+        """A 4xx means the server decided, not that it was interrupted. Asking
+        again would turn every rejection into an extra request."""
+        fake = _FakeClient(artists=[], albums_by_id={})
+
+        def post(path, payload=None, *, tolerate=()):
+            fake.posts.append(path)
+            return cli._RequestFailed(422, "unprocessable")
+
+        fake.post = post
+        gets = []
+        real_get = fake.get
+        fake.get = lambda p, **kw: (gets.append(p), real_get(p, **kw))[1]
+        ctx = self._ctx(fake)
+        self.assertIsNone(cli._add_resolved_artist(ctx, self._resolved()))
+        self.assertEqual(gets, [])
+        self.assertEqual(ctx.stats.get("artists_add_rejected"), 1)
+
+    def test_a_failing_recovery_lookup_degrades_to_todays_behaviour(self):
+        """The server being down is the likeliest reason the POST timed out,
+        so the probe must not raise on top of it."""
+        fake = self._timing_out(cli._RequestFailed(503, "down"))
+        ctx = self._ctx(fake)
+        self.assertIsNone(cli._add_resolved_artist(ctx, self._resolved()))
+        self.assertEqual(ctx.stats.get("artists_api_failures"), 1)
 
 
 class ScanReferenceSetTest(unittest.TestCase):

@@ -156,7 +156,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable, Iterable, NamedTuple, Optional, TypeVar
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, TypeVar
 from urllib.parse import urlencode
 
 import requests
@@ -4694,6 +4694,64 @@ def _lookup_artist_by_dir_name(
     return next(iter(distinct.values()))
 
 
+def _row_holds_a_resolved_id(row: Mapping, resolved: ResolvedArtist) -> bool:
+    """Does this server row carry one of the cross-references we POSTed?
+
+    Identity is decided here on the IDS ALONE. A name match is not evidence:
+    two artists may legitimately share a name, and the whole point of the
+    request that failed was to add one of them — so a same-named row is at
+    least as likely to be the OTHER one.
+    """
+    for value, key in ((resolved.discogs_id, "discogs_id"),
+                       (resolved.deezer_id, "deezer_id"),
+                       (resolved.mb_id, "mb_id")):
+        if value is None or value == "":
+            continue
+        held = row.get(key)
+        if held is not None and str(held) == str(value):
+            return True
+    return False
+
+
+def _recover_timed_out_add(
+    ctx: _CollectionCtx, resolved: ResolvedArtist,
+) -> Optional[int]:
+    """After a transient POST /artists failure, ask whether the add landed.
+
+    It very often did. `add_and_sync_artist` inserts the row and THEN runs the
+    initial sync inline — 50-200 upstream requests, more once A5 proves ids —
+    so the client's timeout expires while the server is still working on an
+    artist it has already created. POST is deliberately never retried (a
+    re-sent import runs twice), which left the CLI with no way to find out:
+    it recorded a failure, skipped the directory, and the folder's albums
+    stayed unowned under a row that exists. Measured in production
+    2026-08-05: one add ran 771s against a 300s timeout.
+
+    A read is the right instrument. Re-POSTing would be the obvious fix and is
+    the wrong one — if the first request died BEFORE the insert, a second
+    would start a whole concurrent add+sync against rate-limited sources.
+    This asks and never writes.
+
+    `q` narrows server-side (accent- and case-folded substring on the name);
+    the DECISION is `_row_holds_a_resolved_id`. A name that folds to nothing
+    drops the filter and returns the whole list, which is wasteful but still
+    correct — the ids decide either way.
+
+    *Honest limit:* the row may be found mid-sync, with part of its
+    discography still arriving. The directory then binds correctly and any
+    album the server had not fetched yet simply does not match — and an
+    unmatched directory is never written to the incremental cache
+    (retry-on-no-match), so the next scan picks it up.
+    """
+    rows = ctx.client.get("/artists", q=resolved.name, slim=1)
+    if request_failed(rows) or not isinstance(rows, list):
+        return None
+    for row in rows:
+        if isinstance(row, Mapping) and _row_holds_a_resolved_id(row, resolved):
+            return int(row["id"])
+    return None
+
+
 def _add_resolved_artist(
     ctx: _CollectionCtx, resolved: ResolvedArtist,
 ) -> Optional[int]:
@@ -4753,6 +4811,26 @@ def _add_resolved_artist(
             _bump(ctx, "artists_already_monitored")
             return existing_id
         if created.is_transient:
+            recovered = _recover_timed_out_add(ctx, resolved)
+            if recovered is not None:
+                log.warning(
+                    "add of %s reported %s but the server holds it "
+                    "(artist_id=%d) — adopting it. Raise SEEKR_HTTP_TIMEOUT "
+                    "(currently %ds): the server finished after the client "
+                    "gave up.",
+                    resolved.name,
+                    created.detail or f"HTTP {created.status_code}",
+                    recovered, ctx.client.timeout)
+                _register_in_cache(ctx, ArtistRecord(
+                    artist_id=recovered, name=resolved.name,
+                    discogs_id=resolved.discogs_id,
+                    mb_id=resolved.mb_id, deezer_id=resolved.deezer_id,
+                ))
+                # NOT artists_api_failures: the add succeeded, so this must
+                # not fly the DEGRADED banner over a run that worked. Counted
+                # on its own because it means the timeout is too low.
+                _bump(ctx, "artists_add_recovered")
+                return recovered
             log.error("transient adding %s: %s",
                       resolved.name, created.detail or f"HTTP {created.status_code}")
             _bump(ctx, "artists_api_failures")
