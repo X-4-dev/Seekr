@@ -41,3 +41,5 @@ htmlcov/
 .docs/
 beets-diagnostics/
 import-diagnostics/
+# Probe response caches (regenerable; MB/Discogs API bodies)
+test-environment/e2e-harness/*.json
