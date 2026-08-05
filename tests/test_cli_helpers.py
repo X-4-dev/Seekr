@@ -1457,3 +1457,79 @@ class BucketSkipFallbackRecordingTest(unittest.TestCase):
         self.assertEqual(
             sorted(r.path for r in ctx.fallback),
             ["/music/VA/V1", "/music/VA/V2"])
+
+
+class RenderFallbackReportTest(unittest.TestCase):
+    def _rec(self, **kw):
+        base = dict(
+            artist_dir="A", album_title="T", year=1999, path="/m/A/T",
+            reason="no_tag_ids", outcome="unresolved",
+            tag_ids=[], tag_failures=[],
+            bound_source=None, bound_id=None, bound_name=None,
+        )
+        base.update(kw)
+        return cli._FallbackRecord(**base)
+
+    def test_header_and_column_order(self):
+        body = cli._render_fallback_report(
+            [self._rec()], music_root=Path("/m"), total_albums=100)
+        header = [ln for ln in body.splitlines() if not ln.startswith("#")][0]
+        self.assertEqual(header.split("\t"), [
+            "reason", "outcome", "artist_dir", "album_title", "year",
+            "path", "tag_ids", "tag_failures", "bound_source",
+            "bound_id", "bound_name",
+        ])
+
+    def test_row_values(self):
+        body = cli._render_fallback_report(
+            [self._rec(reason="tag_ids_unresolvable", outcome="name_search",
+                       tag_ids=["1", "2"], tag_failures=["1:mb_404"],
+                       bound_source="discogs", bound_id="999",
+                       bound_name="Guess")],
+            music_root=Path("/m"), total_albums=100)
+        row = [ln for ln in body.splitlines() if not ln.startswith("#")][1]
+        self.assertEqual(row.split("\t"), [
+            "tag_ids_unresolvable", "name_search", "A", "T", "1999",
+            "/m/A/T", "1|2", "1:mb_404", "discogs", "999", "Guess",
+        ])
+
+    def test_none_year_renders_empty(self):
+        body = cli._render_fallback_report(
+            [self._rec(year=None)], music_root=Path("/m"), total_albums=1)
+        row = [ln for ln in body.splitlines() if not ln.startswith("#")][1]
+        self.assertEqual(row.split("\t")[4], "")
+
+    def test_rows_sorted_deterministically(self):
+        body = cli._render_fallback_report(
+            [self._rec(reason="skipped_bucket", artist_dir="Z"),
+             self._rec(reason="no_tag_ids", artist_dir="M"),
+             self._rec(reason="no_tag_ids", artist_dir="B")],
+            music_root=Path("/m"), total_albums=3)
+        rows = [ln for ln in body.splitlines() if not ln.startswith("#")][1:]
+        self.assertEqual([r.split("\t")[2] for r in rows], ["B", "M", "Z"])
+
+    def test_embedded_tabs_and_newlines_are_neutralised(self):
+        """A tab in a folder name would silently shift every later column."""
+        body = cli._render_fallback_report(
+            [self._rec(artist_dir="bad\tname", album_title="two\nlines")],
+            music_root=Path("/m"), total_albums=1)
+        rows = [ln for ln in body.splitlines() if not ln.startswith("#")][1:]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].split("\t")[2], "bad name")
+        self.assertEqual(rows[0].split("\t")[3], "two lines")
+
+    def test_counts_by_reason_in_the_comment_header(self):
+        body = cli._render_fallback_report(
+            [self._rec(reason="no_tag_ids"),
+             self._rec(reason="no_tag_ids"),
+             self._rec(reason="skipped_bucket")],
+            music_root=Path("/m"), total_albums=1000)
+        self.assertIn("3 of 1000 albums", body)
+        self.assertIn("no_tag_ids=2", body)
+        self.assertIn("skipped_bucket=1", body)
+
+    def test_empty_records_still_renders_a_header(self):
+        body = cli._render_fallback_report(
+            [], music_root=Path("/m"), total_albums=10)
+        self.assertIn("reason\toutcome", body)
+        self.assertIn("0 of 10 albums", body)

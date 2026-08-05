@@ -3934,6 +3934,66 @@ def _write_summary_file(path: Path, body: str) -> Optional[Path]:
         return None
 
 
+_FALLBACK_COLUMNS = (
+    "reason", "outcome", "artist_dir", "album_title", "year",
+    "path", "tag_ids", "tag_failures", "bound_source",
+    "bound_id", "bound_name",
+)
+
+
+def _tsv_cell(value) -> str:
+    """One TSV cell. A tab or newline inside a folder or album name would
+    silently shift every later column -- and the names here come from a
+    filesystem, not from us -- so they become spaces rather than being
+    trusted or quoted."""
+    if value is None:
+        return ""
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _render_fallback_report(
+    records: list["_FallbackRecord"], *, music_root: Path, total_albums: int,
+) -> str:
+    """B0's work list: every album that did not bind to an artist id from its
+    own tags, one row each, with the album's path so it can be retagged.
+
+    TSV rather than JSON because this is an operator artifact -- it gets
+    sorted in a spreadsheet and grepped -- and the import summary next to it
+    is already plain text.
+    """
+    from datetime import datetime
+
+    by_reason: dict[str, int] = {}
+    for rec in records:
+        by_reason[rec.reason] = by_reason.get(rec.reason, 0) + 1
+    tally = " ".join(f"{k}={v}" for k, v in sorted(by_reason.items()))
+
+    lines = [
+        f"# seekr import-collection fallback report — "
+        f"{datetime.now().isoformat(timespec='seconds')} — root {music_root}",
+        f"# {len(records)} of {total_albums} albums did not bind via tags"
+        + (f"  [{tally}]" if tally else ""),
+        "\t".join(_FALLBACK_COLUMNS),
+    ]
+    for rec in sorted(
+        records, key=lambda r: (r.reason, r.artist_dir, r.album_title)
+    ):
+        lines.append("\t".join(_tsv_cell(v) for v in (
+            rec.reason,
+            rec.outcome,
+            rec.artist_dir,
+            rec.album_title,
+            rec.year,
+            rec.path,
+            "|".join(rec.tag_ids),
+            "|".join(rec.tag_failures),
+            rec.bound_source,
+            rec.bound_id,
+            rec.bound_name,
+        )))
+    return "\n".join(lines) + "\n"
+
+
 def _load_scan_cache(
     music_root: Path,
 ) -> Optional[dict[str, dict[str, AlbumMeta]]]:
