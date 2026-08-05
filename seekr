@@ -156,7 +156,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple, Optional, TypeVar
+from typing import Any, Callable, Iterable, NamedTuple, Optional, TypeVar
 from urllib.parse import urlencode
 
 import requests
@@ -1814,6 +1814,7 @@ def _read_artist_dir_tag_ids(
 
 def _scan_resolve_and_add(
     ctx: "_CollectionCtx", artist_name: str, tag_ids: list[str],
+    *, make_reference_set: Optional[Callable[[], Optional[dict]]] = None,
 ) -> list[int]:
     """Resolve an artist directory absent from the DB and add it the same
     way import-collection does — tag IDs (MB/Discogs/Deezer) first, Discogs
@@ -1831,33 +1832,67 @@ def _scan_resolve_and_add(
             return []
         resolved_list = [resolved_one]
 
-    return _add_resolved_list(ctx, resolved_list)
+    return _add_resolved_list(
+        ctx, resolved_list, make_reference_set=make_reference_set)
 
 
 def _add_resolved_list(
     ctx: "_CollectionCtx", resolved_list: list["ResolvedArtist"],
+    *, make_reference_set: Optional[Callable[[], Optional[dict]]] = None,
 ) -> list[int]:
     """Add (or dedup against) each ResolvedArtist under the monitored lock and
     return the local artist_id(s). An artist already monitored resolves to its
     existing id (no add); a new one is added via `_add_resolved_artist`. Shared
     by `_scan_resolve_and_add` (missing-artist add path) and
-    `_scan_tag_identity_override` (Mode-A rebind path)."""
+    `_scan_tag_identity_override` (Mode-A rebind path).
+
+    `make_reference_set` is called at most ONCE, and only when there is
+    actually an artist to create — the scan's mirror of
+    `_resolve_or_add_for_album`'s chokepoint, where the evidence is attached
+    to the artist rather than threaded through every resolver. It is a
+    callable rather than a value because building it reads tags off every one
+    of the folder's album directories, and the overwhelming majority of
+    folders a scan walks dedup against a monitored row without ever posting.
+    """
     artist_ids: list[int] = []
+    reference_set: Optional[dict] = None
+    built = False
     with ctx.monitored_lock:
         for resolved in resolved_list:
             existing = _lookup_existing_artist(ctx, resolved)
             if existing is not None:
+                # Counted for the same reason _resolve_or_add_for_album counts
+                # its identical branch: a name-search hit that lands on a row
+                # the scan already holds is resolution WORKING, but silently.
+                # Uncounted, the only way to size it was to subtract failures
+                # from fallbacks and assume the remainder became rows -- which
+                # overstated the 2026-08-05 run's name-search adds by 5x.
+                _bump(ctx, "artists_already_monitored")
                 artist_ids.append(existing.artist_id)
                 continue
+            if not built and make_reference_set is not None:
+                reference_set = make_reference_set()
+                built = True
+            if reference_set is not None:
+                resolved.reference_set = reference_set
             added_id = _add_resolved_artist(ctx, resolved)
             if added_id is not None:
                 artist_ids.append(added_id)
+                # The CLI never sees the server's verdict, so these two --
+                # which sum to artists_added -- are the only report a scan can
+                # make about whether A5 had anything to decide on. An add
+                # without evidence is not a failure; it is a folder whose files
+                # carry no identifier, which is B0's population.
+                _bump(ctx, "artists_added_with_reference_set"
+                      if (reference_set or {}).get("releases")
+                      else "artists_added_without_evidence")
     return artist_ids
 
 
 def _scan_tag_identity_override(
     ctx: "_CollectionCtx", artist_name: str, rec: "ArtistRecord",
     tag_ids: list[str],
+    *, make_reference_set: Optional[Callable[[], Optional[dict]]] = None,
 ) -> Optional[list[int]]:
     """Mode-A guard: when a folder binds by name to a monitored row but its
     files' authoritative `TXXX:MusicBrainz Album Artist Id` names a *different*
@@ -1897,7 +1932,8 @@ def _scan_tag_identity_override(
     if not candidates:
         return None
 
-    ids = _add_resolved_list(ctx, candidates)
+    ids = _add_resolved_list(ctx, candidates,
+                             make_reference_set=make_reference_set)
     # The server dedups POST /artists by name-resolved cross-refs, so a
     # genuinely-distinct same-named MB artist can collapse straight back into
     # the very row we're escaping (the add returns rec.artist_id with
@@ -2415,6 +2451,21 @@ def _scan_one_artist_dir(
             _bump(ctx, "artists_skipped_unchanged")
         return contributions
 
+    # The folder's own evidence (A3), for whichever of the two add paths below
+    # reaches POST /artists. Deferred rather than built here: it reads tags off
+    # every changed album dir, and a scan walks ~20k folders to add a few dozen
+    # artists. `_add_resolved_list` calls it exactly when it is about to create
+    # one.
+    #
+    # Built from `changed_dirs` rather than every album dir, which matters only
+    # under --incremental: a NEW artist has no cached signatures, so all its
+    # dirs are changed and the set is complete. A rebind on an incremental run
+    # sees only what changed -- fewer releases, never wrong ones, and A5 fails
+    # closed on thin evidence rather than open.
+    def make_reference_set() -> Optional[dict]:
+        return _scan_reference_set(
+            changed_dirs, ID3, ID3NoHeaderError, MutagenFile)
+
     rec = _lookup_artist_by_dir_name(ctx, artist_name)
     if rec is not None:
         # A name can be held by several monitored rows; pick the one(s) the
@@ -2444,7 +2495,8 @@ def _scan_one_artist_dir(
         override = None
         if add_artists and ID3 is not None and len(bound) == 1:
             override = _scan_tag_identity_override(
-                ctx, artist_name, bound[0], tag_ids)
+                ctx, artist_name, bound[0], tag_ids,
+                make_reference_set=make_reference_set)
         if override and all(i == -1 for i in override):
             # Dry-run: every rebind target is a placeholder add, so there's no
             # real row to mark albums owned against — report and move on. (A
@@ -2467,7 +2519,9 @@ def _scan_one_artist_dir(
                 changed_dirs, ID3, ID3NoHeaderError, MutagenFile)
             if ID3 is not None else []
         )
-        artist_ids = _scan_resolve_and_add(ctx, artist_name, tag_ids)
+        artist_ids = _scan_resolve_and_add(
+            ctx, artist_name, tag_ids,
+            make_reference_set=make_reference_set)
         if not artist_ids:
             log.warning("could not resolve/add artist: %s", artist_name)
             _bump(ctx, "artists_not_added")
@@ -3641,6 +3695,102 @@ def _build_reference_set(albums: dict) -> dict:
     }
 
 
+def _album_meta_from_dir(
+    album_dir: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> Optional[AlbumMeta]:
+    """One album directory as an AlbumMeta, or None when it holds no audio.
+
+    Shared by `_parse_collection` (import-collection) and
+    `_scan_reference_set` (scan) so both paths read the same tags off the same
+    file. They diverged once already, silently: only import-collection ever
+    built a reference set, so every artist `scan` added reached the A5 gate
+    empty-handed and had both its cross-references refused for want of
+    evidence the files were carrying all along.
+    """
+    if not _contains_audio_files(album_dir):
+        return None
+
+    raw = album_dir.name.strip()
+    m = YEAR_DIR_RE.match(raw)
+    if m:
+        title = m.group(1).strip()
+        year = int(m.group(2))
+    else:
+        title = raw
+        year = None
+
+    sample = _first_audio_file(album_dir)
+    if sample is None:
+        # Audio exists but only in a subdirectory (multi-disc rips), so there
+        # is nothing to read at this level. The album still counts.
+        return AlbumMeta(title=title, year=year, path=str(album_dir))
+
+    artist_ids = _read_artist_ids_from_file(
+        sample, ID3, ID3NoHeaderError, MutagenFile)
+    rg_ids, tag_album_ids = _read_album_ids_from_file(
+        sample, ID3, ID3NoHeaderError, MutagenFile)
+    genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError, MutagenFile)
+    is_comp = _read_is_compilation(sample, ID3, ID3NoHeaderError, MutagenFile)
+    release_keys = _read_release_keys_from_file(
+        sample, ID3, ID3NoHeaderError, MutagenFile)
+
+    return AlbumMeta(
+        title=title, year=year, path=str(album_dir),
+        artist_ids=artist_ids,
+        mb_release_group_ids=rg_ids,
+        tag_album_ids=tag_album_ids,
+        genres=genres,
+        is_compilation=is_comp,
+        barcode=release_keys.get("barcode"),
+        catalognum=release_keys.get("catalognum"),
+        label=release_keys.get("label"),
+        isrc=release_keys.get("isrc"),
+    )
+
+
+def _fill_track_signals(metas, MutagenFile) -> None:
+    """The expensive read, deferred: an album that already carries a global
+    identifier needs no tracklist, and most do (beets writes all four keys on
+    a confident import). This keeps a full import at roughly one parse per
+    ALBUM instead of one per FILE -- ~68k against ~800k."""
+    if MutagenFile is None:
+        return
+    for meta in metas:
+        if (meta.isrc or meta.barcode or meta.catalognum
+                or meta.mb_release_group_ids or meta.tag_album_ids):
+            continue
+        meta.track_titles, meta.track_durations = _read_track_signal(
+            Path(meta.path), MutagenFile,
+        )
+
+
+def _scan_reference_set(
+    album_dirs: list[Path], ID3, ID3NoHeaderError, MutagenFile=None,
+) -> Optional[dict]:
+    """The reference set for one artist DIRECTORY, for scan's add paths (A3).
+
+    import-collection builds this from `_parse_collection`'s output; the scan
+    walks the filesystem itself, so it builds the same thing from the album
+    dirs it is already holding. Same readers, same shape, one wire format.
+
+    None when mutagen is absent: scan runs without it (`_try_import_id3`
+    degrades to name-search resolution), and without a reader every release
+    would come back empty anyway -- so this returns before paying a
+    `_first_audio_file` walk per directory to discover that.
+    """
+    if ID3 is None and MutagenFile is None:
+        return None
+    metas = [
+        meta for meta in (
+            _album_meta_from_dir(d, ID3, ID3NoHeaderError, MutagenFile)
+            for d in album_dirs
+        )
+        if meta is not None
+    ]
+    _fill_track_signals(metas, MutagenFile)
+    return _build_reference_set({meta.title: meta for meta in metas})
+
+
 def _parse_collection(
     root: Path, ID3, ID3NoHeaderError, MutagenFile=None,
 ) -> dict[str, dict[str, AlbumMeta]]:
@@ -3675,69 +3825,17 @@ def _parse_collection(
             audio_in_root = False
 
         for album_dir in album_dirs:
-            if not _contains_audio_files(album_dir):
+            cand = _album_meta_from_dir(
+                album_dir, ID3, ID3NoHeaderError, MutagenFile)
+            if cand is None:
                 continue
+            existing = collection[artist_name].get(cand.title)
+            if existing is None or (existing.year is None
+                                    and cand.year is not None):
+                collection[artist_name][cand.title] = cand
 
-            raw = album_dir.name.strip()
-            m = YEAR_DIR_RE.match(raw)
-            if m:
-                title = m.group(1).strip()
-                year = int(m.group(2))
-            else:
-                title = raw
-                year = None
-
-            sample = _first_audio_file(album_dir)
-            if sample:
-                artist_ids = _read_artist_ids_from_file(
-                    sample, ID3, ID3NoHeaderError, MutagenFile,
-                )
-                rg_ids, tag_album_ids = _read_album_ids_from_file(
-                    sample, ID3, ID3NoHeaderError, MutagenFile,
-                )
-                genres = _read_genres_from_file(
-                    sample, ID3, ID3NoHeaderError, MutagenFile)
-                is_comp = _read_is_compilation(
-                    sample, ID3, ID3NoHeaderError, MutagenFile)
-                release_keys = _read_release_keys_from_file(
-                    sample, ID3, ID3NoHeaderError, MutagenFile,
-                )
-            else:
-                artist_ids = []
-                rg_ids = []
-                tag_album_ids = []
-                genres = []
-                is_comp = False
-                release_keys = {}
-
-            existing = collection[artist_name].get(title)
-            cand = AlbumMeta(
-                title=title, year=year, path=str(album_dir),
-                artist_ids=artist_ids,
-                mb_release_group_ids=rg_ids,
-                tag_album_ids=tag_album_ids,
-                genres=genres,
-                is_compilation=is_comp,
-                barcode=release_keys.get("barcode"),
-                catalognum=release_keys.get("catalognum"),
-                label=release_keys.get("label"),
-                isrc=release_keys.get("isrc"),
-            )
-            if existing is None or (existing.year is None and year is not None):
-                collection[artist_name][title] = cand
-
-        # The expensive read, deferred: an album that already carries a global
-        # identifier needs no tracklist, and most do (beets writes all four
-        # keys on a confident import). This keeps a full import at roughly one
-        # parse per ALBUM instead of one per FILE -- ~68k against ~800k.
-        if MutagenFile is not None:
-            for meta in collection.get(artist_name, {}).values():
-                if (meta.isrc or meta.barcode or meta.catalognum
-                        or meta.mb_release_group_ids or meta.tag_album_ids):
-                    continue
-                meta.track_titles, meta.track_durations = _read_track_signal(
-                    Path(meta.path), MutagenFile,
-                )
+        _fill_track_signals(collection.get(artist_name, {}).values(),
+                            MutagenFile)
 
         if artist_name not in collection or not collection[artist_name]:
             collection.pop(artist_name, None)

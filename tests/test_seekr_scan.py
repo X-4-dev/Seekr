@@ -1788,5 +1788,205 @@ class SameNamedArtistScanTest(unittest.TestCase):
                               "path": "Culture Shock/Holiday (2015)"}]}])
 
 
+class ScanReferenceSetTest(unittest.TestCase):
+    """A3's evidence must reach the gate from the SCAN path too.
+
+    `seekr scan` adds artists through _scan_resolve_and_add, and only
+    _process_collection_artist (import-collection) ever built a reference set.
+    So with SEEKR_PROVE_IDENTITY on, every scan-added artist reached
+    prove_identity empty-handed: both cross-references refused with "no
+    reference set", and the anchor door -- guarded on a non-empty reference
+    set -- never examined the Discogs name-search guess it was created under.
+    Measured on the 2026-08-05 production scan: 63 artists added that way, ~23
+    of them on a bare name search.
+
+    These tests assert on the POST /artists payload, because that is the only
+    place the evidence can still be lost.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _ctx(self, client, *, dry_run=False, **caches):
+        return cli._CollectionCtx(
+            client=client, dry_run=dry_run, monitor_mode="none",
+            monitored_by_discogs=caches.get("by_discogs", {}),
+            monitored_by_mb=caches.get("by_mb", {}),
+            monitored_by_deezer=caches.get("by_deezer", {}),
+            monitored_by_name=caches.get("by_name", {}),
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_album_meta_from_dir_reads_the_title_year_and_release_keys(self):
+        d = self.root / "Dummy (1994)"
+        d.mkdir(parents=True)
+        (d / "01 track.mp3").write_bytes(b"\x00")
+        with patch.object(cli, "_read_release_keys_from_file",
+                          return_value={"isrc": "GBAAA0000001",
+                                        "barcode": "042282539229"}):
+            meta = cli._album_meta_from_dir(d, None, None, None)
+        self.assertEqual((meta.title, meta.year), ("Dummy", 1994))
+        self.assertEqual(meta.isrc, "GBAAA0000001")
+        self.assertEqual(meta.barcode, "042282539229")
+        self.assertEqual(meta.path, str(d))
+
+    def test_album_meta_from_dir_is_none_without_audio(self):
+        d = self.root / "Sleeve scans"
+        d.mkdir(parents=True)
+        (d / "front.jpg").write_bytes(b"\xff\xd8\xff")
+        self.assertIsNone(cli._album_meta_from_dir(d, None, None, None))
+
+    def test_the_reference_set_carries_every_album_dir(self):
+        _music_tree(self.root, {"Videoclub": ["Euphories (2022)",
+                                              "Amour plastique (2018)"]})
+        dirs = sorted((self.root / "Videoclub").iterdir())
+        with patch.object(cli, "_read_release_keys_from_file",
+                          side_effect=lambda p, *a, **k: {
+                              "isrc": "FR" + p.parent.name[:4]}):
+            ref = cli._scan_reference_set(dirs, _StubID3, Exception, None)
+        self.assertEqual(ref["origin"], "files")
+        self.assertEqual(
+            sorted(r["title"] for r in ref["releases"]),
+            ["Amour plastique", "Euphories"])
+
+    def test_no_reference_set_without_a_tag_reader(self):
+        """Nothing to read means nothing to send -- and it must not cost a
+        filesystem walk per artist directory to discover that."""
+        _music_tree(self.root, {"Videoclub": ["Euphories (2022)"]})
+        dirs = sorted((self.root / "Videoclub").iterdir())
+        self.assertIsNone(cli._scan_reference_set(dirs, None, None, None))
+
+    def test_scan_resolve_and_add_posts_the_reference_set(self):
+        ref = {"version": 1, "origin": "files",
+               "releases": [{"title": "Euphories", "isrc": "FRX000000001"}]}
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Videoclub", "discogs_id": 5, "thumb": None}],
+            add_response={"artist_id": 42, "albums_synced": 3},
+        )
+        cli._scan_resolve_and_add(self._ctx(fake), "Videoclub", [],
+                                  make_reference_set=lambda: ref)
+        self.assertEqual(fake.added_payloads[0]["reference_set"], ref)
+
+    def test_the_reference_set_is_not_built_when_nothing_is_added(self):
+        """The build reads tags off every album dir, so it must be paid only
+        by an add. A folder whose artist is already monitored dedups against
+        the cross-ref cache without a POST."""
+        calls = []
+        rec = cli.ArtistRecord(artist_id=7, name="Videoclub", discogs_id=5)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Videoclub", "discogs_id": 5, "thumb": None}],
+        )
+        ctx = self._ctx(fake, by_discogs={5: rec})
+
+        def _build():
+            calls.append(1)
+            return {"version": 1, "origin": "files", "releases": []}
+
+        cli._scan_resolve_and_add(ctx, "Videoclub", [],
+                                  make_reference_set=_build)
+        self.assertEqual(fake.added_payloads, [])
+        self.assertEqual(calls, [])
+
+    def test_run_scan_add_carries_the_folders_reference_set(self):
+        """End to end: the production defect, at the level it was observed."""
+        _music_tree(self.root, {"Boards of Canada": ["Geogaddi (2002)"]})
+        fake = _FakeClient(
+            artists=[], albums_by_id={2: []},
+            search=[{"name": "Boards of Canada", "discogs_id": 20,
+                     "thumb": None}],
+            add_response={"artist_id": 2, "albums_synced": 1},
+        )
+        with patch.object(cli, "client", return_value=fake), \
+             patch.object(cli, "_try_import_id3",
+                          return_value=(_StubID3, Exception, None)), \
+             patch.object(cli, "_read_release_keys_from_file",
+                          return_value={"isrc": "GBAAA0000001",
+                                        "label": "Warp"}):
+            cli._run_scan(self.root, dry_run=False)
+        releases = fake.added_payloads[0]["reference_set"]["releases"]
+        self.assertEqual(len(releases), 1)
+        self.assertEqual(releases[0]["title"], "Geogaddi")
+        self.assertEqual(releases[0]["isrc"], "GBAAA0000001")
+
+    def test_reusing_a_monitored_row_is_counted(self):
+        """The scan's silent path. `_resolve_or_add_for_album` bumps
+        artists_already_monitored on exactly this branch and
+        `_add_resolved_list` bumped nothing, so a name search that landed on a
+        row the scan already holds left no trace at all.
+
+        That gap produced a wrong number in the spec: 41 fallbacks minus 18
+        failures was read as 23 rows created from a name search, and the
+        production DB has 4. The other 19 came through here."""
+        rec = cli.ArtistRecord(artist_id=7, name="Videoclub", discogs_id=5)
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Videoclub", "discogs_id": 5, "thumb": None}],
+        )
+        ctx = self._ctx(fake, by_discogs={5: rec})
+        self.assertEqual(cli._scan_resolve_and_add(ctx, "Videoclub", []), [7])
+        self.assertEqual(fake.added_payloads, [])
+        self.assertEqual(ctx.stats.get("artists_already_monitored"), 1)
+
+    def test_the_summary_decomposes_adds_by_whether_evidence_was_sent(self):
+        """`Artists Added` alone cannot say whether the gate got anything to
+        work with, and the CLI never sees the server's verdict. These two
+        counters must sum to the adds, so a production scan reports its own
+        evidence coverage."""
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Videoclub", "discogs_id": 5, "thumb": None}],
+            add_response={"artist_id": 42, "albums_synced": 3},
+        )
+        ctx = self._ctx(fake)
+        cli._scan_resolve_and_add(
+            ctx, "Videoclub", [],
+            make_reference_set=lambda: {
+                "version": 1, "origin": "files",
+                "releases": [{"title": "Euphories", "isrc": "FRX000000001"}]})
+        self.assertEqual(ctx.stats.get("artists_added_with_reference_set"), 1)
+
+        bare = _FakeClient(
+            artists=[], albums_by_id={},
+            search=[{"name": "Nobody", "discogs_id": 6, "thumb": None}],
+            add_response={"artist_id": 43, "albums_synced": 0},
+        )
+        ctx2 = self._ctx(bare)
+        cli._scan_resolve_and_add(
+            ctx2, "Nobody", [],
+            make_reference_set=lambda: {"version": 1, "origin": "files",
+                                        "releases": []})
+        self.assertEqual(ctx2.stats.get("artists_added_without_evidence"), 1)
+        self.assertIsNone(ctx2.stats.get("artists_added_with_reference_set"))
+
+    def test_a_tag_rebind_add_carries_the_reference_set(self):
+        """The scan's second add path: Mode-A rebinds a folder whose files
+        name a different MB artist than the row that captured it by name."""
+        ref = {"version": 1, "origin": "files",
+               "releases": [{"title": "Dummy", "isrc": "GBAAA0000001"}]}
+        mb_tag = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        rec = cli.ArtistRecord(
+            artist_id=7, name="Nico",
+            mb_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        fake = _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"artist_id": 8, "albums_synced": 2},
+        )
+        ctx = self._ctx(fake)
+        with patch.object(cli, "fetch_mb_artist", return_value={"name": "Nico"}):
+            out = cli._scan_tag_identity_override(
+                ctx, "Nico", rec, [mb_tag],
+                make_reference_set=lambda: ref)
+        self.assertEqual(out, [8])
+        self.assertEqual(fake.added_payloads[0]["reference_set"], ref)
+
+
 if __name__ == "__main__":
     unittest.main()
