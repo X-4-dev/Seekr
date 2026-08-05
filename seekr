@@ -115,6 +115,10 @@ Identifiers:
                                                 $XDG_CACHE_HOME/seekr/import-
                                                 summaries/ (override with
                                                 --summary-file PATH).
+                                                --fallback-report PATH also
+                                                writes a TSV naming every
+                                                album that did not bind to an
+                                                artist id from its own tags.
 
 Examples:
     seekr add "Hybrid" "Logistics" 5129
@@ -5408,6 +5412,7 @@ def _process_collection_artist(
 def _run_import_collection(
     music_root: Path, *, dry_run: bool, workers: int, monitor_mode: str,
     rebuild_cache: bool = False, summary_file: Optional[Path] = None,
+    fallback_report: Optional[Path] = None,
 ) -> int:
     ID3, ID3NoHeaderError, tqdm, MutagenFile = _require_collection_deps()
 
@@ -5515,7 +5520,8 @@ def _run_import_collection(
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futs = {
-                ex.submit(_process_collection_artist, ctx, name, albums): name
+                ex.submit(_process_collection_artist, ctx, name, albums,
+                          collect_fallback=fallback_report is not None): name
                 for name, albums in sorted(collection.items())
             }
             for fut in as_completed(futs):
@@ -5551,6 +5557,22 @@ def _run_import_collection(
         written = _write_summary_file(target, summary_body)
         if written is not None:
             print(f"\nSummary written to: {written}")
+
+        if fallback_report is not None:
+            report_body = _render_fallback_report(
+                ctx.fallback,
+                music_root=music_root,
+                total_albums=total_albums,
+            )
+            report_written = _write_summary_file(fallback_report, report_body)
+            if report_written is not None:
+                # The RESOLVED path, deliberately. The 2026-08-04 run lost its
+                # summary to `--summary-file /import/../x.txt`, where `..`
+                # escaped a :ro mount into the container's writable layer and
+                # --rm deleted it. The write succeeded and warned about
+                # nothing; printing where it actually landed is what makes
+                # that visible.
+                print(f"Fallback report written to: {report_written}")
 
         return 0
     finally:
@@ -5615,6 +5637,14 @@ def cmd_import_collection(args: list[str]) -> None:
              "timestamped file under $XDG_CACHE_HOME/seekr/import-summaries/ "
              "(or ~/.cache/seekr/import-summaries/).",
     )
+    p.add_argument(
+        "--fallback-report", metavar="PATH",
+        help="write a TSV of every album that did NOT bind to an artist id "
+             "from its own tags (B0's work list): the reason, the album's "
+             "path, and -- for albums a Discogs name search resolved -- the "
+             "guessed artist it landed on. No default: omitting this writes "
+             "no report.",
+    )
     p.add_argument("--verbose", action="store_true")
     ns = p.parse_args(args)
 
@@ -5634,6 +5664,10 @@ def cmd_import_collection(args: list[str]) -> None:
     if ns.summary_file:
         summary_file = Path(ns.summary_file).expanduser().resolve()
 
+    fallback_report: Optional[Path] = None
+    if ns.fallback_report:
+        fallback_report = Path(ns.fallback_report).expanduser().resolve()
+
     sys.exit(_run_import_collection(
         root,
         dry_run=ns.dry_run,
@@ -5641,6 +5675,7 @@ def cmd_import_collection(args: list[str]) -> None:
         monitor_mode=ns.monitor_mode,
         rebuild_cache=ns.rebuild_cache,
         summary_file=summary_file,
+        fallback_report=fallback_report,
     ))
 
 

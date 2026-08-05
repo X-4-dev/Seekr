@@ -1533,3 +1533,33 @@ class RenderFallbackReportTest(unittest.TestCase):
             [], music_root=Path("/m"), total_albums=10)
         self.assertIn("reason\toutcome", body)
         self.assertIn("0 of 10 albums", body)
+
+
+class FallbackReportWiringTest(unittest.TestCase):
+    def test_writer_round_trips_through_write_summary_file(self):
+        """The report reuses the atomic writer, so a half-written file
+        cannot be read back as a complete work list."""
+        rec = cli._FallbackRecord(
+            artist_dir="A", album_title="T", year=1999, path="/m/A/T",
+            reason="no_tag_ids", outcome="unresolved",
+        )
+        body = cli._render_fallback_report(
+            [rec], music_root=Path("/m"), total_albums=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "fallback.tsv"
+            written = cli._write_summary_file(target, body)
+            self.assertEqual(written, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), body)
+            self.assertIn("no_tag_ids", target.read_text(encoding="utf-8"))
+
+    def test_run_import_collection_accepts_fallback_report(self):
+        import inspect
+        sig = inspect.signature(cli._run_import_collection)
+        self.assertIn("fallback_report", sig.parameters)
+        self.assertIsNone(sig.parameters["fallback_report"].default)
+
+    def test_process_collection_artist_forwards_the_flag(self):
+        import inspect
+        sig = inspect.signature(cli._process_collection_artist)
+        self.assertIn("collect_fallback", sig.parameters)
+        self.assertIs(sig.parameters["collect_fallback"].default, False)
