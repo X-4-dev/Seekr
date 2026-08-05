@@ -118,6 +118,7 @@ the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
 | `SEEKR_URL` | `http://localhost:8000` | Seekr server base URL the CLI pushes to (use the tailnet IP, e.g. `http://100.64.0.x:8001`). |
 | `SEEKR_API_KEY` | *(unset)* | Seekr server API key for the CLI's pushes (the reverse direction from `SEEKR_COLLECTION_KEY`). |
 | `SEEKR_MUSIC_ROOT` | `/music` | Scan root for the CLI (so `seekr scan` needs no path arg). |
+| `SEEKR_HTTP_TIMEOUT` | `300` | Per-request timeout for the CLI's calls, seconds (floor 60). **Raise it if a scan reports `artists_api_failures`.** `POST /artists` makes the server add *and* initial-sync the artist inline, and POST is never retried — so when the client gives up first, the row is written anyway, the scan counts a failure it cannot tell from a real one, and that folder's albums go unowned. Measured in production: one add took the server **771s**. |
 | `XDG_CACHE_HOME` | `/data` | Where the incremental-scan signature cache persists (mount `/data`). |
 
 ## Endpoints

@@ -1563,3 +1563,47 @@ class FallbackReportWiringTest(unittest.TestCase):
         sig = inspect.signature(cli._process_collection_artist)
         self.assertIn("collect_fallback", sig.parameters)
         self.assertIs(sig.parameters["collect_fallback"].default, False)
+
+
+class HttpTimeoutTest(unittest.TestCase):
+    """`POST /artists` makes the server add AND initial-sync an artist inline
+    (50-200 requests, more once A5 proves ids), and POST is deliberately
+    excluded from the retry allowlist because re-sending it double-adds. So a
+    client read timeout is unrecoverable: the row is written, the CLI is told
+    nothing, and the folder goes unowned. Production hit exactly that -- one
+    add ran 771s against the 300s default.
+
+    The timeout was hardcoded with no way to raise it, which is the whole
+    point of these tests: a collection host with no .env can now pass
+    SEEKR_HTTP_TIMEOUT through `docker exec -e` or compose `environment:`.
+    """
+
+    def _resolve(self, value):
+        env = {} if value is None else {"SEEKR_HTTP_TIMEOUT": value}
+        with patch.dict(os.environ, env, clear=False):
+            if value is None:
+                os.environ.pop("SEEKR_HTTP_TIMEOUT", None)
+            return cli._default_http_timeout()
+
+    def test_absent_keeps_todays_default(self):
+        self.assertEqual(self._resolve(None), cli.SeekrClient.DEFAULT_TIMEOUT)
+
+    def test_env_raises_it(self):
+        self.assertEqual(self._resolve("900"), 900)
+
+    def test_invalid_is_warned_and_ignored(self):
+        with self.assertLogs(cli.log, level="WARNING") as caught:
+            self.assertEqual(self._resolve("fifteen minutes"),
+                             cli.SeekrClient.DEFAULT_TIMEOUT)
+        self.assertIn("SEEKR_HTTP_TIMEOUT", "".join(caught.output))
+
+    def test_nonsense_low_value_is_refused(self):
+        """A timeout below the floor is a foot-gun, not a preference: it makes
+        every add fail while looking like a setting."""
+        with self.assertLogs(cli.log, level="WARNING"):
+            self.assertEqual(self._resolve("0"), cli.SeekrClient.DEFAULT_TIMEOUT)
+
+    def test_the_shared_client_uses_it(self):
+        with patch.dict(os.environ, {"SEEKR_HTTP_TIMEOUT": "1200"}), \
+             patch.object(cli, "_client", None):
+            self.assertEqual(cli.client().timeout, 1200)

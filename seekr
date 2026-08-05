@@ -939,11 +939,47 @@ class SeekrClient:
 
 _client: Optional[SeekrClient] = None
 
+#: Below this a timeout is a foot-gun rather than a preference — `POST
+#: /artists` runs the server's whole add + initial sync inline.
+MIN_HTTP_TIMEOUT = 60
+
+
+def _default_http_timeout() -> int:
+    """Per-request timeout, from `SEEKR_HTTP_TIMEOUT` (seconds).
+
+    Exists because the default is not generous enough for the one request
+    that cannot be retried. `POST /artists` makes the server add AND
+    initial-sync the artist inline — 50–200 upstream requests, more once A5
+    proves ids — while POST is deliberately absent from the retry allowlist,
+    since re-sending it double-adds. When the client gives up first the row
+    is written anyway, the CLI records a failure it cannot distinguish from a
+    real one, and the folder goes unowned. Measured in production: one add
+    took the server 771s against this 300s default.
+
+    Raised by the environment rather than a flag so a collection host with no
+    `.env` can set it on the container (`docker exec -e`, compose
+    `environment:`), which is where scans are run from.
+    """
+    raw = os.environ.get("SEEKR_HTTP_TIMEOUT", "").strip()
+    if not raw:
+        return SeekrClient.DEFAULT_TIMEOUT
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning("ignoring invalid SEEKR_HTTP_TIMEOUT=%r", raw)
+        return SeekrClient.DEFAULT_TIMEOUT
+    if value < MIN_HTTP_TIMEOUT:
+        log.warning("ignoring SEEKR_HTTP_TIMEOUT=%d: below the %ds floor",
+                    value, MIN_HTTP_TIMEOUT)
+        return SeekrClient.DEFAULT_TIMEOUT
+    return value
+
 
 def client() -> SeekrClient:
     global _client
     if _client is None:
-        _client = SeekrClient(BASE_URL, api_key=API_KEY)
+        _client = SeekrClient(BASE_URL, api_key=API_KEY,
+                              timeout=_default_http_timeout())
     return _client
 
 
