@@ -63,11 +63,17 @@ COPY --chown=seekr:seekr sources/ ./sources/
 COPY --chown=seekr:seekr templates/ ./templates/
 COPY --chown=seekr:seekr static/ ./static/
 
-# Diagnostics suite (`docker exec seekr seekr-diag …`) plus the one
-# operational tool that needs the DB file (seekr-diag dedupe). The other
-# tools/ scripts are host-side API drivers and stay out of the image.
+# Diagnostics suite (`docker exec seekr seekr-diag …`) plus the operational
+# tools that need the DB FILE rather than the HTTP API. Those cannot run
+# host-side: opening the container's /db/*.db from the host unlinks its
+# -wal/-shm and breaks the database for every other process until restart.
+# The remaining tools/ scripts drive the API and stay out of the image.
+#
+# This list is by explicit name, so a new DB-touching tool that is not added
+# here is silently absent from the image no matter how often it is rebuilt.
 COPY --chown=seekr:seekr diagnostics/ ./diagnostics/
-COPY --chown=seekr:seekr tools/__init__.py tools/dedupe_albums.py ./tools/
+COPY --chown=seekr:seekr tools/__init__.py tools/dedupe_albums.py \
+     tools/export_residue.py ./tools/
 COPY diagnostics/seekr-diag /usr/local/bin/seekr-diag
 RUN sed -i 's/\r$//' /usr/local/bin/seekr-diag \
  && chmod +x /usr/local/bin/seekr-diag
