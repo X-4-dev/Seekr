@@ -23,6 +23,16 @@ PROVED = "proved"
 PROVISIONAL = "provisional"
 REFUSED = "refused"
 
+#: Stage 2b decided it: the candidate's CATALOGUE contains releases the
+#: reference set already attributes to this artist, and no rival matched as
+#: many. Carried on the verdict's `stage` rather than as a fourth status,
+#: because the three statuses answer "attach and trust / attach and
+#: quarantine / do not attach" and overlap is the first of those. What it must
+#: NOT be is `proved` -- that word means two independent reference releases
+#: resolved to the id, and `artistresolve` keeps the two origins apart on
+#: purpose (ORIGIN_OVERLAP vs ORIGIN_PROVED).
+STAGE_OVERLAP = "overlap"
+
 
 @dataclass
 class Candidate:
@@ -59,6 +69,19 @@ class Verdict:
     @property
     def is_proved(self) -> bool:
         return self.status == PROVED
+
+    @property
+    def is_overlap(self) -> bool:
+        """Decided by catalogue overlap rather than by corroboration.
+
+        Read by `sync._origin_for` to stamp ORIGIN_OVERLAP, and by
+        `add_and_sync_artist` to keep such ids OUT of `proved_ids` -- which
+        feeds `proved_collisions`, the table whose whole purpose is to make
+        the A5-proved population countable so R20-vs-A9 can be settled from
+        data. Filling it with a different kind of evidence would corrupt the
+        one number that decision rests on.
+        """
+        return self.status == PROVED and self.stage == STAGE_OVERLAP
 
 
 def refuse(reason: str) -> Verdict:
@@ -227,6 +250,35 @@ def corroborate(candidates: list) -> Verdict:
         status=PROVED, source=leader.source, artist_id=leader.artist_id,
         stage=leader.stage, key=leader.evidence[0],
         evidence=list(leader.evidence),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2b - break a tie by catalogue overlap (spec 5.7.2, level 1)
+# ---------------------------------------------------------------------------
+
+
+def overlap_verdict(source: str, winner_id: str, overlaps: dict) -> Verdict:
+    """A tie broken by catalogue overlap, as a Verdict.
+
+    The DECISION is not made here -- `artistresolve.choose_by_overlap` makes
+    it, and has since before A5, because it is the same question with the same
+    strict-win rule and a second implementation would drift from it. This only
+    dresses the answer.
+
+    The evidence string names every candidate and its overlap count, not just
+    the winner: an acceptance writes an id and nothing else, so this is the
+    only place a later reader can see what was rejected and by how much.
+    """
+    return Verdict(
+        status=PROVED, source=source, artist_id=str(winner_id),
+        stage=STAGE_OVERLAP,
+        key=f"overlap:{winner_id}",
+        evidence=[f"overlap={overlaps.get(str(winner_id), 0)}"] + [
+            f"rival:{cid}=overlap {n}"
+            for cid, n in sorted(overlaps.items())
+            if str(cid) != str(winner_id)
+        ],
     )
 
 

@@ -947,3 +947,107 @@ class ReproveExistingArtistTest(unittest.TestCase):
     def test_the_result_reports_what_it_changed(self):
         result = self._readd({"deezer": _proved("deezer", "27")})
         self.assertEqual(result["reproved"]["filled"], ["deezer_id"])
+
+
+def _overlap(source, artist_id):
+    """What stage 2b returns: PROVED status, `overlap` stage."""
+    return identityproof.Verdict(
+        status=identityproof.PROVED, source=source, artist_id=artist_id,
+        stage=identityproof.STAGE_OVERLAP, key=f"overlap:{artist_id}",
+        evidence=["overlap=2", "rival:999=overlap 0"])
+
+
+class OverlapWinIsAttachedButNotProvedTest(unittest.TestCase):
+    """Stage 2b attaches an id the gate would otherwise have dropped — and it
+    must not be mistaken for a proved one anywhere downstream.
+
+    Three things depend on that distinction and all three are load-bearing:
+    the `origin` column (the only place a reader can tell what kind of
+    evidence attached an id), `proved_collisions` (whose whole purpose is to
+    size the A5-PROVED population so R20-vs-A9 can be settled from data), and
+    the quarantine (which must not fire on a verified id).
+    """
+
+    def _add(self, fake_prove, **kw):
+        db = _CapturingDb()
+        kw.setdefault("mb_id", MB)
+        with patch.object(sync, "prove_identity", side_effect=fake_prove), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             patch.object(sync, "_backfill_cross_refs", return_value={}), \
+             _gate(True):
+            result = sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Culture Shock", reference_set=_REF_SET, **kw)
+        return db, result
+
+    def test_the_id_is_attached(self):
+        db, _ = self._add(_by_target(deezer=_overlap("deezer", "410770")))
+        self.assertEqual(db.added.get("deezer_id"), 410770)
+
+    def test_the_origin_is_overlap_not_proved(self):
+        db, _ = self._add(_by_target(deezer=_overlap("deezer", "410770")))
+        self.assertEqual(db.added["origins"]["deezer_id"],
+                         artistresolve.ORIGIN_OVERLAP)
+
+    def test_it_is_not_recorded_as_a_proved_collision(self):
+        """`proved_collisions` exists to make the A5-proved population
+        countable. Filling it with a different kind of evidence corrupts the
+        one number R20-vs-A9 is to be decided from."""
+        db = _CapturingDb()
+        db.collisions = []
+        db.record_proved_collision = lambda **kw: db.collisions.append(kw)
+        db.add_artist = lambda **kw: (setattr(db, "added", kw), (7, False))[1]
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(
+                              deezer=_overlap("deezer", "410770"))), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             patch.object(sync, "_backfill_cross_refs", return_value={}), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Culture Shock", mb_id=MB, reference_set=_REF_SET)
+        self.assertEqual(db.collisions, [])
+
+    def test_its_catalogue_is_NOT_quarantined(self):
+        """The quarantine marks a hypothesis worth fetching. An overlap win is
+        evidence — `ORIGIN_OVERLAP` sits in VERIFIED_ORIGINS — so quarantining
+        it would flag verified catalogue as unusable for later decisions."""
+        db, _ = self._add(_by_target(deezer=_overlap("deezer", "410770")))
+        self.assertEqual(getattr(db, "quarantined", []), [])
+
+    def test_an_overlap_won_MB_id_does_not_seed_stage_1b(self):
+        """`_stage1b` follows a PROVED MBID by rule, because following an
+        unproved one launders one guess into three. This build does not
+        loosen that: an overlap-won MBID is attached, and the other two
+        sources still get `proved_mb_id=None`."""
+        # A DEEZER-sourced add: the MB cross-ref branch is guarded by
+        # `source != "musicbrainz"`, so a musicbrainz-anchored add never
+        # reaches it and a test written that way exercises nothing.
+        db = _CapturingDb()
+        fake = _by_target(musicbrainz=_overlap("musicbrainz", MB))
+        with patch.object(sync, "prove_identity", side_effect=fake),              patch.object(sync, "sync_artist", return_value=_Report(3)),              patch.object(sync, "_backfill_cross_refs", return_value={}),              _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="deezer", source_artist_id="27",
+                name="Culture Shock", reference_set=_REF_SET)
+        seeds = {target: seed for target, seed in fake.calls}
+        self.assertEqual(db.added["origins"]["mb_id"],
+                         artistresolve.ORIGIN_OVERLAP)
+        self.assertIsNone(seeds.get("discogs"))
+
+    def test_a_genuinely_proved_id_still_records_a_collision(self):
+        """The guard must be about OVERLAP, not about turning the recording
+        off. This is the mutation that would otherwise pass silently."""
+        db = _CapturingDb()
+        db.collisions = []
+        db.record_proved_collision = lambda **kw: db.collisions.append(kw)
+        db.add_artist = lambda **kw: (setattr(db, "added", kw), (7, False))[1]
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(
+                              deezer=_proved("deezer", "410770"))), \
+             patch.object(sync, "sync_artist", return_value=_Report(3)), \
+             patch.object(sync, "_backfill_cross_refs", return_value={}), \
+             _gate(True):
+            sync.add_and_sync_artist(
+                _Sources(), db, source="musicbrainz", source_artist_id=MB,
+                name="Culture Shock", mb_id=MB, reference_set=_REF_SET)
+        self.assertEqual(len(db.collisions), 1)

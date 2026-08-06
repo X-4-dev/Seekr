@@ -1845,7 +1845,18 @@ def _maybe_reprove(sources, db: Database, artist, reference_set, *,
 def _origin_for(verdict) -> str:
     """A provisional id must not be stamped 'proved'. The origin column is
     the only place a later reader can tell a verified id from a hypothesis
-    that happened to be worth fetching."""
+    that happened to be worth fetching.
+
+    Nor may an OVERLAP-decided id be stamped 'proved'. Both are verified and
+    both sit in `artistresolve.VERIFIED_ORIGINS`, but they are different
+    evidence -- 'proved' means two independent reference releases resolved to
+    the id, 'overlap' means its catalogue holds releases we already attribute
+    here. Collapsing them would make the column unable to answer the question
+    it exists for, and would silently redefine every figure measured against
+    `origin = 'proved'`.
+    """
+    if verdict.is_overlap:
+        return artistresolve.ORIGIN_OVERLAP
     return (artistresolve.ORIGIN_PROVED if verdict.is_proved
             else artistresolve.ORIGIN_PROVISIONAL)
 
@@ -2052,7 +2063,15 @@ def add_and_sync_artist(
             else:
                 mb_id = verdict.artist_id
                 cross_ref_origins["mb_id"] = _origin_for(verdict)
-                if verdict.is_proved:
+                if verdict.is_overlap:
+                    # NOT promoted to `proved_mb_id`. Stage 1b follows a
+                    # PROVED MBID by rule, because following anything weaker
+                    # launders one judgement into three -- and this build
+                    # changes what stage 2 can decide, not what stage 1b is
+                    # allowed to follow. The id is attached; it just does not
+                    # get to choose the other two sources' ids.
+                    pass
+                elif verdict.is_proved:
                     proved_mb_id = verdict.artist_id
                     proved_ids["mb_id"] = str(verdict.artist_id)
                 else:
@@ -2081,7 +2100,16 @@ def add_and_sync_artist(
             else:
                 discogs_id = value
             cross_ref_origins[column] = _origin_for(verdict)
-            if verdict.is_proved:
+            if verdict.is_overlap:
+                # Attached and NOT quarantined -- ORIGIN_OVERLAP is in
+                # VERIFIED_ORIGINS. Deliberately kept out of `proved_ids`:
+                # that dict feeds `record_proved_collision`, and m028's whole
+                # purpose is to make the A5-PROVED population countable so
+                # R20-vs-A9 can be settled from data rather than argument.
+                # Mixing a second kind of evidence into it corrupts the one
+                # number that decision rests on.
+                pass
+            elif verdict.is_proved:
                 proved_ids[column] = str(verdict.artist_id)
             else:
                 # D4: attached so its catalogue is FETCHED, then quarantined.
@@ -3700,6 +3728,103 @@ def _stage1_lookups(sources, release: dict, target_source: str) -> list:
     return out
 
 
+#: Candidates whose discography stage 2b will fetch to break one tie. Every
+#: one is a full catalogue fetch, and a big reference set can produce many
+#: candidates, so an uncapped loop turns a single add into an outage. Four is
+#: enough for every tie measured (they are 2- and 3-way) and bounds the worst
+#: case at four fetches on a path that today spends none.
+_OVERLAP_CANDIDATE_CAP = 4
+
+#: Albums read per candidate. Same bound and same reason as
+#: `_ANCHOR_TITLE_PROBE`: the iterator is lazy, so stopping early genuinely
+#: does not request the next page.
+_OVERLAP_TITLE_PROBE = 100
+
+
+def _catalogue_titles(sources, target_source: str, artist_id) -> set:
+    """Normalized release titles from a candidate's catalogue at its own
+    source.
+
+    Best-effort: any failure returns an empty set, which
+    `artistresolve.choose_by_overlap` reads as "no evidence" rather than as a
+    reason to pick someone else. A probe that cannot answer must not decide,
+    and must not break the add it is advising -- stage 2b only ever runs when
+    the verdict is ALREADY a refusal, so a failed probe costs exactly what
+    today costs.
+
+    `classify=False` on Discogs for the reason `_anchor_titles` records: with
+    it on, Discogs pays a release lookup PER MASTER to type it, which turns a
+    bounded probe into a hundred extra requests. Titles are all this needs.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return set()
+    kwargs = {"classify": False} if target_source == "discogs" else {}
+    try:
+        titles = set()
+        for item in itertools.islice(
+            client.list_albums(int(artist_id), **kwargs),
+            _OVERLAP_TITLE_PROBE,
+        ):
+            # Discogs yields (album, master_id); Deezer yields the album.
+            album = item[0] if isinstance(item, tuple) else item
+            norm = normalize_title(getattr(album, "title", "") or "")
+            if norm:
+                titles.add(norm)
+        return titles
+    except Exception:
+        log.info("stage 2b: catalogue probe failed for %s:%s",
+                 target_source, artist_id, exc_info=True)
+        return set()
+
+
+def _stage2b_overlap(sources, target_source: str, releases: list,
+                     candidates: list):
+    """Break a tie by asking whose CATALOGUE holds our releases (5.7.2 L1).
+
+    Runs only on a refusal with two or more candidates -- the case where
+    evidence exists, nothing leads, and today the id is simply dropped. So the
+    worst outcome here is the refusal we already had.
+
+    The anchor is the reference set's own titles, which come from FILE TAGS
+    and cost no request: our name search had no hand in them, which is what
+    makes this evidence rather than a second opinion about a name (rule 2).
+
+    The rule is `artistresolve.choose_by_overlap`'s, unchanged: at least one
+    shared title AND a strict win. Two artists sharing "Greatest Hits" is
+    precisely the case that must not resolve, and a tie on overlap is evidence
+    against both rather than weak evidence for the first.
+
+    Returns a Verdict or None. None means "nothing decided" -- the caller
+    keeps its refusal.
+    """
+    anchor = {t for t in (normalize_title(r.get("title") or "")
+                          for r in releases) if t}
+    if not anchor or len(candidates) < 2:
+        return None
+
+    probed = candidates[:_OVERLAP_CANDIDATE_CAP]
+    candidate_titles = {
+        str(cid): _catalogue_titles(sources, target_source, cid)
+        for cid in probed
+    }
+    winner, evidence = artistresolve.choose_by_overlap(
+        anchor, candidate_titles)
+    if winner is None:
+        log.info(
+            "stage 2b refused for %s: %s (%d anchor titles, overlaps %s)",
+            target_source, evidence["reason"], len(anchor),
+            evidence["overlaps"],
+        )
+        return None
+    log.info(
+        "stage 2b broke a tie for %s: %s wins on catalogue overlap (%s)",
+        target_source, winner, evidence["overlaps"],
+    )
+    return identityproof.overlap_verdict(
+        target_source, winner, evidence["overlaps"])
+
+
 def prove_identity(sources, reference_set, target_source: str, *,
                    name: Optional[str] = None,
                    proved_mb_id: Optional[str] = None):
@@ -3757,6 +3882,24 @@ def prove_identity(sources, reference_set, target_source: str, *,
             answers.append((sibling[0], sibling[1], sibling[2], "stage1b"))
             verdict = identityproof.corroborate(
                 identityproof.collect(answers))
+
+    # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
+    # because nothing leads. Catalogue overlap asks a different question of the
+    # same candidates -- whose discography holds the releases our TAGS already
+    # attribute here -- and 63% of real ties have a strict winner (C85).
+    #
+    # Only on a refusal, and only with rivals: a proved id is not improved by a
+    # discography fetch, and a lone provisional is a different decision that
+    # this build deliberately does not make (its catalogue is quarantined, and
+    # un-quarantining it rests on a signal measured at 80.9% for exactly that
+    # thin-catalogue population).
+    if verdict.status == identityproof.REFUSED:
+        candidate_ids = list(dict.fromkeys(
+            str(a[1]) for a in answers if a[1]))
+        overlap = _stage2b_overlap(
+            sources, target_source, releases, candidate_ids)
+        if overlap is not None:
+            verdict = overlap
 
     return verdict
 

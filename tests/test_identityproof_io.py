@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import unittest
 
+from types import SimpleNamespace
+
+import artistresolve
 import identityproof
 import sync
 from sources import SourceUnavailable
@@ -130,6 +133,19 @@ class ClientContractTest(unittest.TestCase):
     def test_the_deezer_fake_matches_the_real_client(self):
         from sources.deezer import DeezerClient
         self._assert_matches(_Deezer, DeezerClient, ["track_by_isrc"])
+
+    def test_the_catalogue_fakes_match_list_albums(self):
+        """Stage 2b calls `list_albums`, and the two clients disagree about
+        it: Deezer takes the id alone and yields RemoteAlbum, Discogs takes
+        keyword-only `classify`/`known_types` and yields (album, master_id).
+        A fake that flattened either would verify the assumption instead of
+        the code -- which is the lesson A0-A4b paid for three times."""
+        from sources.deezer import DeezerClient
+        from sources.discogs import DiscogsClient
+        self._assert_matches(_DeezerWithCatalogue, DeezerClient,
+                             ["list_albums"])
+        self._assert_matches(_DiscogsWithCatalogue, DiscogsClient,
+                             ["list_albums"])
 
     def test_the_discogs_fake_matches_the_real_client(self):
         from sources.discogs import DiscogsClient
@@ -412,3 +428,262 @@ class Stage1bInProveIdentityTest(unittest.TestCase):
         sync.prove_identity(_Sources(musicbrainz=mb), _rs({"isrc": "A"}),
                             "musicbrainz", proved_mb_id="mb-1")
         self.assertNotIn(("urlrels", "mb-1"), mb.calls)
+
+
+# ---------------------------------------------------------------------------
+# Stage 2b — album-title catalogue overlap, for the ties stage 2 refuses
+# ---------------------------------------------------------------------------
+
+class _Catalogue:
+    """A `list_albums` surface, keyed by artist id.
+
+    Deezer yields RemoteAlbum; Discogs yields (album, master_id). The two
+    shapes are deliberately different here because they are different in the
+    real clients, and a fake that flattened them would hide the unpacking the
+    code has to do.
+    """
+
+    def __init__(self, by_artist=None, raises=None, shape="deezer"):
+        self.by_artist = by_artist or {}
+        self.raises = raises
+        self.shape = shape
+        self.calls = []
+
+    def _albums(self, artist_id):
+        self.calls.append(("list_albums", artist_id))
+        if self.raises:
+            raise self.raises
+        titles = self.by_artist.get(int(artist_id), [])
+        for t in titles:
+            album = SimpleNamespace(title=t, year=None, release_type="Album",
+                                    thumb=None, source_album_id=None)
+            yield (album, None) if self.shape == "discogs" else album
+
+
+class _DeezerWithCatalogue(_Deezer, _Catalogue):
+    def __init__(self, by_isrc=None, catalogue=None, raises=None,
+                 catalogue_raises=None):
+        _Deezer.__init__(self, by_isrc=by_isrc, raises=raises)
+        self.by_artist = catalogue or {}
+        self.catalogue_raises = catalogue_raises
+        self.shape = "deezer"
+
+    def list_albums(self, deezer_artist_id):
+        self.calls.append(("list_albums", deezer_artist_id))
+        if self.catalogue_raises:
+            raise self.catalogue_raises
+        for t in self.by_artist.get(int(deezer_artist_id), []):
+            yield SimpleNamespace(title=t, year=None, release_type="Album",
+                                  thumb=None, source_album_id=None)
+
+
+class _DiscogsWithCatalogue(_Discogs):
+    def __init__(self, by_barcode=None, catalogue=None, raises=None,
+                 catalogue_raises=None):
+        _Discogs.__init__(self, by_barcode=by_barcode, raises=raises)
+        self.by_artist = catalogue or {}
+        self.catalogue_raises = catalogue_raises
+
+    def list_albums(self, artist_id, *, classify=True, known_types=None):
+        self.calls.append(("list_albums", artist_id, classify))
+        if self.catalogue_raises:
+            raise self.catalogue_raises
+        for t in self.by_artist.get(int(artist_id), []):
+            yield (SimpleNamespace(title=t, year=None, release_type="Album",
+                                   thumb=None, source_album_id=None), None)
+
+
+def _tied_releases():
+    """Two releases whose ISRCs resolve to two DIFFERENT ids.
+
+    That is what a tie is, measured: one stage-1 answer against another
+    (C84 found the commoner shape is stage 1 against stage 1b, but either
+    way stage 2 sees two candidates holding one fact each).
+    """
+    return (
+        {"title": "Alpha", "isrc": "AAA"},
+        {"title": "Beta", "isrc": "BBB"},
+    )
+
+
+class Stage2bOverlapTest(unittest.TestCase):
+    """Level 1 of §5.7.2: the tie-breaker that costs nothing we do not
+    already spend, and refuses whenever it cannot decide."""
+
+    def _deezer(self, catalogue, **kw):
+        return _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue=catalogue, **kw))
+
+    def test_a_tie_is_broken_by_the_candidate_holding_our_releases(self):
+        sources = self._deezer({11: ["Alpha", "Beta", "Gamma"], 22: ["Zeta"]})
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.PROVED)
+        self.assertEqual(v.artist_id, "11")
+        self.assertTrue(v.is_overlap)
+
+    def test_the_winner_is_stamped_overlap_and_NOT_proved(self):
+        """`proved` means two independent reference releases resolved to the
+        id. Overlap is different evidence and must stay distinguishable in
+        the origin column, or the column stops being able to answer what it
+        exists for."""
+        sources = self._deezer({11: ["Alpha", "Beta"], 22: []})
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertEqual(sync._origin_for(v), artistresolve.ORIGIN_OVERLAP)
+
+    def test_neither_candidate_overlapping_leaves_the_refusal(self):
+        """C58's positive control, and it fired on 31% of real ties: if
+        neither catalogue contains our releases the titles cannot
+        discriminate, and the case proves nothing."""
+        sources = self._deezer({11: ["Nope"], 22: ["Also nope"]})
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_an_equal_overlap_leaves_the_refusal(self):
+        """A tie on overlap is not weak evidence for the first element, it is
+        evidence against both — the bug `b6498b9` shipped once."""
+        sources = self._deezer({11: ["Alpha"], 22: ["Alpha"]})
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_a_proved_verdict_never_reaches_the_catalogue_probe(self):
+        """Stage 2b is for ambiguity only. Spending a discography fetch on an
+        id two releases already proved is the request budget §5.7.2 says this
+        must not need."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 11}},
+            catalogue={11: ["Alpha"]})
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.PROVED)
+        self.assertFalse(v.is_overlap)
+        self.assertNotIn("list_albums", [c[0] for c in client.calls])
+
+    def test_a_single_candidate_is_left_provisional(self):
+        """This build resolves TIES only. A lone candidate stays provisional:
+        promoting it would un-quarantine its catalogue on a signal measured at
+        80.9% for exactly that thin-catalogue population."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}}, catalogue={11: ["Alpha"]})
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertNotIn("list_albums", [c[0] for c in client.calls])
+
+    def test_an_outage_during_the_probe_leaves_the_refusal_and_does_not_raise(self):
+        """An outage must never become a verdict. Leaving the refusal in
+        place is exactly today's behaviour, so a failed probe costs nothing
+        it did not already cost."""
+        sources = self._deezer({11: ["Alpha"]},
+                               catalogue_raises=SourceUnavailable("503"))
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_titles_are_compared_through_normalize_title(self):
+        """The anchor is our own tags and the candidate is the source's
+        spelling; `matching.normalize_title` is what makes 'The Alpha!' and
+        'the alpha' the same record, and it is the same folding `albums`
+        already persists."""
+        sources = self._deezer({11: ["  the ALPHA!  "], 22: ["Zeta"]})
+        v = sync.prove_identity(
+            sources, _rs({"title": "The Alpha", "isrc": "AAA"},
+                         {"title": "Beta", "isrc": "BBB"}), "deezer")
+        self.assertEqual(v.artist_id, "11")
+
+    def test_discogs_probes_without_paying_to_classify_releases(self):
+        """`classify=True` costs a release lookup PER MASTER to type it. This
+        probe wants titles only, and `_anchor_titles` already learned that
+        lesson on the add path."""
+        client = _DiscogsWithCatalogue(
+            by_barcode={"1": {"artist_id": 11}, "2": {"artist_id": 22}},
+            catalogue={11: ["Alpha", "Beta"], 22: []})
+        v = sync.prove_identity(
+            _Sources(discogs=client),
+            _rs({"title": "Alpha", "barcode": "1"},
+                {"title": "Beta", "barcode": "2"}), "discogs")
+        self.assertEqual(v.artist_id, "11")
+        probes = [c for c in client.calls if c[0] == "list_albums"]
+        self.assertTrue(probes)
+        self.assertTrue(all(c[2] is False for c in probes),
+                        f"classify must be False: {probes}")
+
+    def test_the_evidence_names_the_titles_that_decided(self):
+        """A refusal writes nothing and an acceptance writes an id; the
+        evidence string is the only record of WHY, and 'overlap=2' is what an
+        operator needs to judge it."""
+        sources = self._deezer({11: ["Alpha", "Beta"], 22: ["Zeta"]})
+        v = sync.prove_identity(sources, _rs(*_tied_releases()), "deezer")
+        self.assertTrue(any("overlap" in e for e in v.evidence), v.evidence)
+
+    def test_a_three_way_tie_still_resolves_to_a_strict_winner(self):
+        sources = _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22},
+                     "CCC": {"artist_id": 33}},
+            catalogue={11: ["Alpha"], 22: [], 33: ["Alpha", "Beta", "Gamma"]}))
+        v = sync.prove_identity(
+            sources, _rs({"title": "Alpha", "isrc": "AAA"},
+                         {"title": "Beta", "isrc": "BBB"},
+                         {"title": "Gamma", "isrc": "CCC"}), "deezer")
+        self.assertEqual(v.artist_id, "33")
+
+    def test_the_probe_is_capped_so_a_pathological_tie_cannot_stall_an_add(self):
+        """Every candidate probed is a discography fetch. `_stage1_lookups`
+        can produce many on a big reference set, and an unbounded loop here
+        turns one add into an outage."""
+        by_isrc = {f"K{i}": {"artist_id": 100 + i} for i in range(12)}
+        client = _DeezerWithCatalogue(
+            by_isrc=by_isrc, catalogue={100 + i: [] for i in range(12)})
+        sync.prove_identity(
+            _Sources(deezer=client),
+            _rs(*({"title": f"T{i}", "isrc": f"K{i}"} for i in range(12))),
+            "deezer")
+        probes = [c for c in client.calls if c[0] == "list_albums"]
+        self.assertLessEqual(len(probes), sync._OVERLAP_CANDIDATE_CAP)
+
+
+class Stage2bDirectTest(unittest.TestCase):
+    """`_stage2b_overlap` tested directly, because two of its guards cannot be
+    reached through `prove_identity`.
+
+    A single candidate holding one fact yields PROVISIONAL, not REFUSED, so
+    the caller never invokes stage 2b with one candidate — but the guard still
+    has to hold, because the function is now a named part of the module and
+    the next caller will not know that. A guard no test can fail is the one
+    that quietly stops guarding.
+    """
+
+    def _sources(self, catalogue):
+        return _Sources(deezer=_DeezerWithCatalogue(catalogue=catalogue))
+
+    def test_one_candidate_is_never_probed(self):
+        client = _DeezerWithCatalogue(catalogue={11: ["Alpha"]})
+        got = sync._stage2b_overlap(
+            _Sources(deezer=client), "deezer",
+            [{"title": "Alpha"}], ["11"])
+        self.assertIsNone(got)
+        self.assertEqual(client.calls, [])
+
+    def test_no_candidates_is_never_probed(self):
+        client = _DeezerWithCatalogue(catalogue={})
+        got = sync._stage2b_overlap(
+            _Sources(deezer=client), "deezer", [{"title": "Alpha"}], [])
+        self.assertIsNone(got)
+        self.assertEqual(client.calls, [])
+
+    def test_an_empty_anchor_is_never_probed(self):
+        """No titles on our side means nothing to compare against, and
+        `choose_by_overlap` would refuse anyway — but it would refuse AFTER
+        paying for two discography fetches."""
+        client = _DeezerWithCatalogue(catalogue={11: ["Alpha"], 22: ["Beta"]})
+        got = sync._stage2b_overlap(
+            _Sources(deezer=client), "deezer", [{"title": ""}], ["11", "22"])
+        self.assertIsNone(got)
+        self.assertEqual(client.calls, [])
+
+    def test_two_candidates_with_a_strict_winner_decides(self):
+        got = sync._stage2b_overlap(
+            self._sources({11: ["Alpha", "Beta"], 22: ["Zeta"]}),
+            "deezer", [{"title": "Alpha"}, {"title": "Beta"}], ["11", "22"])
+        self.assertIsNotNone(got)
+        self.assertEqual(got.artist_id, "11")
+        self.assertTrue(got.is_overlap)
