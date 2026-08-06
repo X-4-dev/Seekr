@@ -687,3 +687,61 @@ class Stage2bDirectTest(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(got.artist_id, "11")
         self.assertTrue(got.is_overlap)
+
+
+class Stage2bLeavesCollisionsAloneTest(unittest.TestCase):
+    """A COLLISION is not a tie, and §5.8 forbids resolving it.
+
+    A tie is two ids holding ONE fact each: nothing is proved, nothing leads,
+    and today the id is dropped. A collision is two ids each holding TWO OR
+    MORE facts — §5.8 and R15 read that as a name that genuinely resolves to
+    two verified artists, "not a refusal, and never a silent pick". Choosing
+    between them on title overlap would fuse two artists into one row, which
+    is the defect this whole design exists to remove.
+
+    Stage 2b originally ran on every refusal with two candidates, which
+    included this one. Caught by re-reading §5.8 while documenting the build.
+    """
+
+    def _collision_sources(self, catalogue):
+        # Four releases: two ISRCs resolving to 11, two to 22. Each candidate
+        # reaches MIN_CORROBORATION, so `corroborate` refuses on COLLISION.
+        return _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"A1": {"artist_id": 11}, "A2": {"artist_id": 11},
+                     "B1": {"artist_id": 22}, "B2": {"artist_id": 22}},
+            catalogue=catalogue))
+
+    _RELEASES = ({"title": "Alpha", "isrc": "A1"},
+                 {"title": "Beta", "isrc": "A2"},
+                 {"title": "Gamma", "isrc": "B1"},
+                 {"title": "Delta", "isrc": "B2"})
+
+    def test_a_collision_is_left_refused_even_when_overlap_would_decide(self):
+        sources = self._collision_sources(
+            {11: ["Alpha", "Beta", "Gamma", "Delta"], 22: ["Nothing"]})
+        v = sync.prove_identity(sources, _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertIn("two candidates are corroborated", v.reason)
+
+    def test_a_collision_is_not_even_probed(self):
+        """Not merely undecided — unasked. The requests would be spent to
+        reach a conclusion the design forbids acting on."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"A1": {"artist_id": 11}, "A2": {"artist_id": 11},
+                     "B1": {"artist_id": 22}, "B2": {"artist_id": 22}},
+            catalogue={11: ["Alpha"], 22: []})
+        sync.prove_identity(_Sources(deezer=client),
+                            _rs(*self._RELEASES), "deezer")
+        self.assertNotIn("list_albums", [c[0] for c in client.calls])
+
+    def test_a_genuine_tie_still_resolves(self):
+        """The guard must be about CORROBORATION, not about switching stage 2b
+        off — this is the mutation that would otherwise pass."""
+        sources = _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Alpha", "Beta"], 22: []}))
+        v = sync.prove_identity(
+            sources, _rs({"title": "Alpha", "isrc": "AAA"},
+                         {"title": "Beta", "isrc": "BBB"}), "deezer")
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(v.artist_id, "11")

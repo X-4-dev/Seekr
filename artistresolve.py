@@ -29,7 +29,11 @@ from typing import AbstractSet, Mapping, Optional
 # decide which sibling ids are attached, and only a fact should carry it.
 ORIGIN_SUPPLIED = "supplied"   # the caller gave it to us
 ORIGIN_NAME = "name"           # resolved from a name search — a guess
-ORIGIN_OVERLAP = "overlap"     # name-resolved, then confirmed by catalogue
+ORIGIN_OVERLAP = "overlap"     # confirmed by catalogue overlap. TWO paths
+                               # write it: the MB namesake resolve (name
+                               # search, then overlap picks) and A5 stage
+                               # 2b (evidence produced a TIE, then overlap
+                               # broke it -- no name search involved).
 
 #: An id proved against a reference set (A5): two independent reference
 #: releases resolved to it. Distinct from 'overlap', the older

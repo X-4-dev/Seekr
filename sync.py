@@ -3894,12 +3894,22 @@ def prove_identity(sources, reference_set, target_source: str, *,
     # un-quarantining it rests on a signal measured at 80.9% for exactly that
     # thin-catalogue population).
     if verdict.status == identityproof.REFUSED:
-        candidate_ids = list(dict.fromkeys(
-            str(a[1]) for a in answers if a[1]))
-        overlap = _stage2b_overlap(
-            sources, target_source, releases, candidate_ids)
-        if overlap is not None:
-            verdict = overlap
+        collected = identityproof.collect(answers)
+        # A TIE only -- never a COLLISION. Two ids each holding one fact is
+        # nothing proved and nothing leading, and today the id is simply
+        # dropped. Two ids each CORROBORATED is §5.8 and R15's "a name that
+        # genuinely resolves to two verified artists -- not a refusal, and
+        # never a silent pick": choosing between them on title overlap would
+        # fuse two artists into one row, which is the defect this design
+        # exists to remove. Not merely left undecided -- left UNASKED, because
+        # the requests would buy a conclusion we may not act on.
+        if not any(c.corroboration >= identityproof.MIN_CORROBORATION
+                   for c in collected):
+            overlap = _stage2b_overlap(
+                sources, target_source, releases,
+                [str(c.artist_id) for c in collected])
+            if overlap is not None:
+                verdict = overlap
 
     return verdict
 
