@@ -55,22 +55,32 @@ import io
 import json
 import os
 import random
+import re
 import sqlite3
 import sys
+import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
-# Half this library's artist names are unprintable on a cp1252 console, and a
-# UnicodeEncodeError 33 artists into a 25-minute run costs the run. Done here
-# rather than left to PYTHONIOENCODING, because the tool should not depend on
-# the caller remembering — this crashed twice before it was moved in-process.
-if hasattr(sys.stdout, "buffer"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
-                                  errors="replace", line_buffering=True)
+def _force_utf8_stdout() -> None:
+    """Re-wrap stdout as UTF-8, for the half of this library that is
+    unprintable on a cp1252 console.
+
+    Called from `main()`, NOT at import. At import it replaces the
+    interpreter's stdout for whatever else is running in the process — which
+    made 33 unrelated tests fail with "I/O operation on closed file" the
+    moment a test module imported this one, because the discarded wrapper
+    closes the buffer the rest of the suite was still printing to.
+    """
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8",
+                                      errors="replace", line_buffering=True)
 
 import importlib.util  # noqa: E402
 from importlib.machinery import SourceFileLoader  # noqa: E402
@@ -145,6 +155,139 @@ def reference_set_for_albums(rows) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# refusals — four findings wearing one status
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Refusal:
+    """Which refusal, and which ids it discarded.
+
+    `kind` is None for anything that is not a refusal, so a caller can ask
+    every verdict without branching first.
+    """
+    kind: str | None = None
+    rival_ids: list = field(default_factory=list)
+
+
+#: The four reasons `identityproof` can refuse for, longest-lived part first.
+#: Matched by PREFIX because two of them append the ids they refused over.
+_REFUSAL_PREFIXES = (
+    ("no reference set", "no_reference_set"),
+    ("no candidate answered", "no_answer"),
+    ("no candidate is corroborated and none leads", "tie"),
+    ("two candidates are corroborated", "collision"),
+)
+
+_RIVAL = re.compile(r"([a-z]+):([^,\s]+)")
+
+
+def classify_refusal(reason: str) -> Refusal:
+    """Split a refusal reason into a kind and the ids it threw away.
+
+    The distinction is the whole point of asking. `no_answer` means nothing
+    answered and the loss is whatever a name search would have attached;
+    `tie` and `collision` mean a candidate DID answer and was discarded, which
+    is the only population for which "should this have been provisional?" is
+    even a coherent question.
+
+    An unrecognised reason is `unknown`, never folded into a neighbour: a new
+    refusal path silently counted as an old one is a finding that never
+    surfaces.
+    """
+    text = (reason or "").strip()
+    if not text:
+        return Refusal()
+    for prefix, kind in _REFUSAL_PREFIXES:
+        if text.startswith(prefix):
+            ids = [m.group(2) for m in _RIVAL.finditer(text[len(prefix):])]
+            return Refusal(kind=kind, rival_ids=ids)
+    return Refusal(kind="unknown")
+
+
+# ---------------------------------------------------------------------------
+# output — append-only, so a long run is resumable
+# ---------------------------------------------------------------------------
+
+_WRITE_LOCK = threading.Lock()
+
+
+def append_row(path, row: dict) -> None:
+    """One artist, one line, flushed.
+
+    The whole-file rewrite this replaces is O(n^2) in bytes: at census scale
+    it rewrote ~5 MB after every one of 18,000 artists. Append also survives
+    a kill, which a rewrite does not.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(row, ensure_ascii=False)
+    with _WRITE_LOCK:
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+
+
+def already_done(path) -> set:
+    """Artist names already measured, for resuming.
+
+    A run killed mid-write leaves a half-written final line. That line is
+    dropped and the rest kept — losing one artist is correct, losing the
+    other 12,000 is not.
+    """
+    path = Path(path)
+    if not path.exists():
+        return set()
+    done = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue          # the truncated tail of a killed run
+        name = row.get("artist")
+        if name:
+            done.add(name)
+    return done
+
+
+def read_rows(path) -> list:
+    """Every complete row written so far. Partial reads are the point: a
+    census is readable at any moment, not only when it finishes."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def check_parallel_config(workers: int, proxy_url: str) -> None:
+    """Refuse threads that have no proxy behind them.
+
+    Every lane is throttled at the PER-IP floor, which is only a per-IP floor
+    when a connection-bound sticky proxy gives each lane its own exit address.
+    Without one, N workers leave from a single IP and breach that floor
+    N-fold — not a faster probe, a banned token. Exits rather than warns: a
+    warning scrolls past and the run keeps going.
+    """
+    if workers > 1 and not (proxy_url or "").strip():
+        sys.exit(
+            f"refusing {workers} workers with no PROXY_URL: every lane would "
+            f"leave from the same IP and run {workers}x the per-IP floor. "
+            f"Set --proxy-url (or PROXY_URL), or use --workers 1."
+        )
+
+
+# ---------------------------------------------------------------------------
 # tallies
 # ---------------------------------------------------------------------------
 
@@ -183,32 +326,73 @@ def sample_artists(beets_db: str, limit: int, seed: int) -> list:
     The MBID is required because it is the anchor the scan supplies and the
     input stage 1b follows; an artist without one is a different population
     (B0's) and would measure the tag gap rather than the gate.
+
+    Every album is read in ONE pass and grouped in memory rather than with a
+    query per artist. At census scale that is 18,000 round trips saved, and it
+    matters more than it looks: the API work is about to run on 15 threads, and
+    a sqlite connection cannot be shared across them. Reading everything up
+    front keeps all DB access on this thread.
+
+    The shuffle is kept for the census as well as for a sample, because a
+    census is readable while it runs — so the first 2,000 rows of an
+    unfinished run are an unbiased sample rather than an alphabetical one.
+    `limit` of 0 means every artist.
     """
     c = sqlite3.connect(f"file:{beets_db}?mode=ro", uri=True)
     c.row_factory = sqlite3.Row
-    names = [r[0] for r in c.execute("""
-        SELECT DISTINCT albumartist FROM albums
-         WHERE TRIM(COALESCE(mb_albumartistid,'')) <> ''
-           AND TRIM(COALESCE(albumartist,'')) <> ''""")]
-    random.Random(seed).shuffle(names)
-
-    out = []
-    for name in names:
-        rows = [dict(r) for r in c.execute("""
-            SELECT al.album, al.year, al.mb_albumartistid, al.mb_albumid,
-                   al.mb_releasegroupid, al.barcode, al.catalognum, al.label,
-                   (SELECT i.isrc FROM items i
-                     WHERE i.album_id = al.id
-                       AND TRIM(COALESCE(i.isrc,'')) <> ''
-                     LIMIT 1) AS isrc
-              FROM albums al WHERE al.albumartist = ?
-             ORDER BY al.year""", (name,))]
-        if rows:
-            out.append((name, rows))
-        if len(out) >= limit:
-            break
+    by_artist = defaultdict(list)
+    for row in c.execute("""
+        SELECT al.albumartist, al.album, al.year, al.mb_albumartistid,
+               al.mb_albumid, al.mb_releasegroupid, al.barcode, al.catalognum,
+               al.label,
+               (SELECT i.isrc FROM items i
+                 WHERE i.album_id = al.id
+                   AND TRIM(COALESCE(i.isrc,'')) <> ''
+                 LIMIT 1) AS isrc
+          FROM albums al
+         WHERE TRIM(COALESCE(al.mb_albumartistid,'')) <> ''
+           AND TRIM(COALESCE(al.albumartist,'')) <> ''
+         ORDER BY al.year"""):
+        by_artist[row["albumartist"]].append(dict(row))
     c.close()
-    return out
+
+    names = sorted(by_artist)
+    random.Random(seed).shuffle(names)
+    if limit:
+        names = names[:limit]
+    return [(name, by_artist[name]) for name in names]
+
+
+def measure_one(sources, sync, name: str, albums: list) -> dict:
+    """One artist's verdict for both targets. Pure of any shared state except
+    the source clients, whose LanePool is what makes it safe on a thread."""
+    rs = reference_set_for_albums(albums)
+    mb = mb_artist_id(rs)
+    rec = {
+        "artist": name,
+        "mb_artist_id": mb,
+        "n_releases": len(rs["releases"]),
+        "n_isrc": sum(1 for r in rs["releases"] if r.get("isrc")),
+        "n_barcode": sum(1 for r in rs["releases"] if r.get("barcode")),
+    }
+    for target in TARGETS:
+        try:
+            v = sync.prove_identity(sources, rs, target, name=name,
+                                    proved_mb_id=mb)
+            rec[target] = v.status
+            rec[f"{target}_stage"] = v.stage
+            rec[f"{target}_corroboration"] = len(v.evidence)
+            rec[f"{target}_artist_id"] = v.artist_id
+            if v.status == "refused":
+                # WHY it refused, which the first run did not record and
+                # without which all four refusals look like one finding.
+                refusal = classify_refusal(v.reason)
+                rec[f"{target}_refusal"] = refusal.kind
+                rec[f"{target}_rivals"] = refusal.rival_ids
+        except Exception as exc:       # a source outage is not a verdict
+            rec[target] = "error"
+            rec[f"{target}_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    return rec
 
 
 def _load_env(path: Path) -> None:
@@ -227,62 +411,70 @@ def main() -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--beets-db", default="beets-diagnostics/beets.db")
-    p.add_argument("--limit", type=int, default=60)
+    p.add_argument("--limit", type=int, default=60,
+                   help="0 = every artist (the census)")
     p.add_argument("--seed", type=int, default=20260806)
-    p.add_argument("--out", default="import-diagnostics/verdict-distribution.json")
+    p.add_argument("--out", default="import-diagnostics/verdict-census.jsonl",
+                   help="JSONL, appended one line per artist")
+    p.add_argument("--workers", type=int, default=1,
+                   help="parallel artists; needs a proxy (one lane per IP)")
+    p.add_argument("--proxy-url", default="",
+                   help="overrides PROXY_URL for this run")
     args = p.parse_args()
+    _force_utf8_stdout()
 
     _load_env(_REPO_ROOT / ".env")
+    # Set BEFORE build_sources_from_env, which reads all three from the
+    # environment. The host .env ships PROXY_URL empty, so without this the
+    # registry silently builds one direct lane and --workers would be a ban.
+    if args.proxy_url:
+        os.environ["PROXY_URL"] = args.proxy_url
+    if args.workers > 1:
+        os.environ["RATE_LIMIT_PROFILE"] = "proxy"
+        os.environ["PROXY_IP_COUNT"] = str(args.workers)
+    check_parallel_config(args.workers, os.environ.get("PROXY_URL", ""))
+
     from main import build_sources_from_env  # noqa: E402
     import sync  # noqa: E402
 
     sources = build_sources_from_env({})
     artists = sample_artists(args.beets_db, args.limit, args.seed)
-    print(f"sampled {len(artists)} artists (seed {args.seed})\n")
 
-    rows, started = [], time.time()
-    for i, (name, albums) in enumerate(artists, 1):
-        rs = reference_set_for_albums(albums)
-        mb = mb_artist_id(rs)
-        rec = {
-            "artist": name,
-            "n_releases": len(rs["releases"]),
-            "n_isrc": sum(1 for r in rs["releases"] if r.get("isrc")),
-            "n_barcode": sum(1 for r in rs["releases"] if r.get("barcode")),
-        }
-        for target in TARGETS:
+    done = already_done(args.out)
+    todo = [(name, albums) for name, albums in artists if name not in done]
+    print(f"{len(artists)} artists (seed {args.seed}), {len(done)} already "
+          f"measured, {len(todo)} to go — {args.workers} worker(s)\n")
+
+    started = time.time()
+    n = 0
+
+    def run_one(item):
+        return measure_one(sources, sync, item[0], item[1])
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(run_one, item): item[0] for item in todo}
+        for future in as_completed(futures):
+            name = futures[future]
             try:
-                v = sync.prove_identity(sources, rs, target, name=name,
-                                        proved_mb_id=mb)
-                rec[target] = v.status
-                rec[f"{target}_stage"] = v.stage
-                rec[f"{target}_corroboration"] = len(v.evidence)
-            except Exception as exc:               # a source outage is not a verdict
-                rec[target] = "error"
-                rec[f"{target}_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        rows.append(rec)
-        _write(args.out, args.seed, rows)   # after every artist, not at the end
-        print(f"  [{i:>3}/{len(artists)}] {name[:38]:<38} "
-              f"rel={rec['n_releases']:<3} isrc={rec['n_isrc']:<3} "
-              f"bc={rec['n_barcode']:<3} "
-              f"deezer={rec.get('deezer'):<12} discogs={rec.get('discogs')}")
+                rec = future.result()
+            except Exception as exc:
+                # An artist that raises outside measure_one's own guard must
+                # not take the census with it, but it must not vanish either.
+                rec = {"artist": name,
+                       "fatal": f"{type(exc).__name__}: {exc}"[:200]}
+            append_row(args.out, rec)
+            n += 1
+            if n % 25 == 0 or n == len(todo):
+                rate = n / max(time.time() - started, 1e-9)
+                left = (len(todo) - n) / rate / 60 if rate else 0
+                print(f"  [{n:>5}/{len(todo)}] {rate*60:5.1f} artists/min, "
+                      f"~{left:.0f} min left   last: {name[:34]}")
 
     elapsed = time.time() - started
-    print(f"\n{len(rows)} artists in {elapsed/60:.1f} min\n")
-    report(rows)
-
-    _write(args.out, args.seed, rows)
+    print(f"\n{n} artists in {elapsed/60:.1f} min\n")
+    report(read_rows(args.out))
     print(f"\nraw: {args.out}")
     return 0
-
-
-def _write(path: str, seed: int, rows) -> None:
-    """Rewritten after every artist, so a failure late in a long run costs the
-    last artist rather than all of them."""
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"seed": seed, "n": len(rows), "rows": rows},
-                              indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def report(rows) -> None:
