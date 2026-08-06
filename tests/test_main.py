@@ -1299,3 +1299,66 @@ class ReferenceSetThreadingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DropIfEmptyAcceptanceTest(_MainFixture):
+    """C70: the guard that drops an artist whose sync found no releases at all
+    is opt-in, and until now `POST /artists` was the one door that could not
+    ask for it. The 2026-08-05 production scan created 64 rows and 17 of them
+    are empty shells; the whole rest of the database holds none.
+
+    Opt-in stays opt-in. sync.py's recorded reason is that "found nothing"
+    only means "wrong artist" when something GUESSED the identity -- the scan
+    resolves folder names in bulk and is a guesser, the Add page was handed an
+    artist a human picked. So the flag is per-request and defaults False.
+    """
+
+    def _post(self, *, result=None, **body):
+        payload = {"source": "musicbrainz", "source_artist_id": "mb-1",
+                   "name": "Videoclub"}
+        payload.update(body)
+        with patch.object(main, "add_and_sync_artist") as add:
+            add.return_value = result or {
+                "status": "ok", "existed_by": None, "artist_id": 7,
+                "albums_synced": 3, "tracks_fetched": 0,
+            }
+            response = main.add_artist(main.ArtistAddRequest(**payload))
+        return add.call_args.kwargs, response
+
+    def test_drop_if_empty_reaches_add_and_sync_artist(self):
+        kwargs, _ = self._post(drop_if_empty=True)
+        self.assertIs(kwargs["drop_if_empty"], True)
+
+    def test_absent_drop_if_empty_defaults_false(self):
+        """Every existing caller omits it, and the Add page must keep the
+        artist a human picked. Refusing that is a separate decision."""
+        kwargs, _ = self._post()
+        self.assertIs(kwargs["drop_if_empty"], False)
+
+    def test_an_empty_verdict_is_reported_as_status_empty(self):
+        _, response = self._post(drop_if_empty=True, result={
+            "status": "empty", "existed_by": None, "artist_id": 4242,
+            "albums_synced": 0, "tracks_fetched": 0, "cross_refs_written": {},
+        })
+        self.assertEqual(response["status"], "empty")
+
+    def test_an_empty_verdict_reports_no_artist_id(self):
+        """sync returns the id the row briefly held, for logging only -- it no
+        longer exists. Handing it to a client invites a write against a
+        deleted row."""
+        _, response = self._post(drop_if_empty=True, result={
+            "status": "empty", "existed_by": None, "artist_id": 4242,
+            "albums_synced": 0, "tracks_fetched": 0, "cross_refs_written": {},
+        })
+        self.assertIsNone(response["artist_id"])
+
+    def test_an_empty_verdict_never_reaches_the_want_scope(self):
+        """_apply_want_scope dereferences artist_id and would want albums on a
+        row that was just deleted."""
+        with patch.object(main, "_apply_want_scope") as want:
+            self._post(drop_if_empty=True, want="all", result={
+                "status": "empty", "existed_by": None, "artist_id": 4242,
+                "albums_synced": 0, "tracks_fetched": 0,
+                "cross_refs_written": {},
+            })
+        want.assert_not_called()

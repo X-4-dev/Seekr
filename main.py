@@ -374,6 +374,15 @@ class ArtistAddRequest(BaseModel):
     # older CLI keeps working; threaded through add_and_sync_artist but not
     # consulted by anything until A5's identityproof.
     reference_set: Optional[ReferenceSetModel] = None
+    # C70. Drop the row again when the initial sync completes cleanly and
+    # finds no releases at all, instead of keeping a shell with nothing to
+    # want and nothing to own. Defaults False and must stay that way: sync's
+    # recorded rule is that "found nothing" only means "wrong artist" when
+    # something GUESSED the identity. The `seekr` scan resolves folder names
+    # in bulk and is such a guesser (17 of the 64 rows its 2026-08-05 run
+    # created are shells); the Add page was handed an artist a human picked,
+    # and refusing that is a separate decision.
+    drop_if_empty: bool = False
 
 
 class MonitorModeRequest(BaseModel):
@@ -1102,6 +1111,7 @@ def add_artist(body: ArtistAddRequest):
             # A5 reads presence.
             reference_set=(body.reference_set.model_dump(exclude_none=True)
                            if body.reference_set else None),
+            drop_if_empty=body.drop_if_empty,
         )
     except HTTPException:
         raise
@@ -1123,6 +1133,26 @@ def add_artist(body: ArtistAddRequest):
                       "reference set supplied with it.",
             "artist_id": None,
         })
+
+    if result["status"] == "empty":
+        # C70. `drop_if_empty` fired: the sync completed cleanly, found no
+        # releases at all, and the row has been removed again. 200 rather than
+        # 4xx — nothing failed and nothing conflicts, the server did exactly
+        # what was asked — but `artist_id` is None on purpose. sync returns the
+        # id the row briefly held for logging only, and handing it to a client
+        # invites a write against a deleted row.
+        #
+        # Returned BEFORE _apply_want_scope, which dereferences artist_id and
+        # would want albums on that deleted row. Only a caller that opted in
+        # can see this shape, so no existing client can be broken by it.
+        log.info("not adding %s: its sources returned no releases at all",
+                 body.name)
+        return {
+            "status": "empty",
+            "artist_id": None,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
 
     if result["status"] == "exists":
         # A cross-reference hit is a clean 409 (the collection importer reuses

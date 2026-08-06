@@ -4773,6 +4773,28 @@ def _add_resolved_artist(
         "name": resolved.name,
         "thumb": resolved.thumb,
         "monitor_mode": ctx.monitor_mode,
+        # C70. A folder-driven resolver guesses identities in bulk, so one
+        # whose sources hold no releases at all is a wrong guess, not an
+        # artist we failed to sync -- and keeping it stamps synced_at, which
+        # puts the shell permanently outside --skip-synced-within where
+        # nothing revisits it.
+        #
+        # This function is the single door BOTH bulk resolvers use (`scan`
+        # via _add_resolved_list, `import-collection` via
+        # _resolve_or_add_for_album), and the flag is set for both on
+        # purpose. C70 measured the scan -- 17 of its 64 adds -- but the
+        # reasoning does not distinguish them: neither is "an artist a human
+        # picked", and for both, an identity with an empty catalogue produces
+        # no album rows for the folder to bind to, so dropping the row
+        # forfeits nothing that keeping it would have provided. What it does
+        # NOT cover is the Add page (web.py), which is exactly the caller
+        # sync.py's recorded rule says must keep what a human chose.
+        #
+        # The server owns the decision and never drops a row that owns
+        # albums; this only opts in. A server too old to know the field
+        # ignores it, so a new CLI against an old server keeps today's
+        # behaviour and nothing else.
+        "drop_if_empty": True,
     }
     if resolved.discogs_id is not None:
         payload["discogs_id"] = resolved.discogs_id
@@ -4838,6 +4860,27 @@ def _add_resolved_artist(
             log.error("permanent adding %s: HTTP %d %s",
                       resolved.name, created.status_code, created.detail)
             _bump(ctx, "artists_add_rejected")
+        return None
+
+    if created.get("status") == "empty":
+        # C70. The server resolved the identity, synced it cleanly, found no
+        # releases at all, and removed the row again. There is no artist_id to
+        # read -- the endpoint sends None precisely so this cannot be missed.
+        #
+        # NOT a failure, so neither artists_api_failures nor
+        # artists_add_rejected: nothing broke and the run must not fly a
+        # DEGRADED banner over the guard working. Counted on its own because
+        # the population it names -- a folder whose name resolved to an
+        # identity with an empty catalogue -- is the one B0 retagging fixes.
+        #
+        # Deliberately NOT registered in the monitored cache: a later folder
+        # that dedups against a row which no longer exists would bind its
+        # albums to nothing.
+        log.warning(
+            "not added: %s — its sources returned no releases at all, so the "
+            "server dropped the row rather than leave an empty artist",
+            resolved.name)
+        _bump(ctx, "artists_dropped_empty")
         return None
 
     artist_id = int(created["artist_id"])

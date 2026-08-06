@@ -2106,3 +2106,93 @@ class ScanReferenceSetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanDropsEmptyArtistTest(unittest.TestCase):
+    """C70: the scan is a guesser, so it asks the server to drop a row whose
+    sync found no releases at all.
+
+    Measured on the 2026-08-05 production run: of the 64 artists it created,
+    17 hold zero albums with `synced_at` stamped -- and the other 18,188 rows
+    in the database hold none, because `drop_if_empty`'s only callers were the
+    importers. A stamped `synced_at` then puts the shell permanently outside
+    --skip-synced-within, so nothing ever revisits it.
+
+    The verdict is NOT a failure. It must not reach `artists_api_failures`,
+    which flies the DEGRADED banner over a run that did exactly the right
+    thing -- the same mistake C63 produced from a timeout.
+    """
+
+    def _ctx(self, client):
+        return cli._CollectionCtx(
+            client=client, dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={},
+            monitored_by_deezer={}, monitored_by_name={},
+            monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def _resolved(self):
+        return cli.ResolvedArtist(
+            source="discogs", source_artist_id="20", name="Galadriel",
+            discogs_id=20,
+        )
+
+    def _empty_verdict_client(self):
+        return _FakeClient(
+            artists=[], albums_by_id={},
+            add_response={"status": "empty", "artist_id": None,
+                          "albums_synced": 0, "tracks_fetched": 0},
+        )
+
+    def test_the_scan_asks_the_server_to_drop_an_empty_artist(self):
+        client = _FakeClient(artists=[], albums_by_id={})
+        ctx = self._ctx(client)
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertIs(client.added_payloads[0]["drop_if_empty"], True)
+
+    def test_an_empty_verdict_yields_no_artist_id(self):
+        ctx = self._ctx(self._empty_verdict_client())
+        self.assertIsNone(cli._add_resolved_artist(ctx, self._resolved()))
+
+    def test_an_empty_verdict_is_not_counted_as_an_add(self):
+        ctx = self._ctx(self._empty_verdict_client())
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertEqual(ctx.stats.get("artists_added", 0), 0)
+
+    def test_an_empty_verdict_is_counted_on_its_own(self):
+        ctx = self._ctx(self._empty_verdict_client())
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertEqual(ctx.stats.get("artists_dropped_empty", 0), 1)
+
+    def test_an_empty_verdict_is_not_an_api_failure(self):
+        """It must not fly DEGRADED: nothing failed."""
+        ctx = self._ctx(self._empty_verdict_client())
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertEqual(ctx.stats.get("artists_api_failures", 0), 0)
+        self.assertEqual(ctx.stats.get("artists_add_rejected", 0), 0)
+
+    def test_a_dropped_artist_is_not_registered_in_the_monitored_cache(self):
+        """A later folder must not dedup against a row that does not exist."""
+        ctx = self._ctx(self._empty_verdict_client())
+        cli._add_resolved_artist(ctx, self._resolved())
+        self.assertEqual(ctx.monitored_by_discogs, {})
+        self.assertEqual(ctx.monitored_by_name, {})
+
+    def test_the_drop_counter_is_not_a_degraded_counter(self):
+        """A dropped shell is the guard working, not an incomplete run. C63
+        is the precedent: a counter that meant 'nothing broke' flew a DEGRADED
+        banner and cost a session chasing a transport failure that was really
+        a successful add."""
+        degraded = {k for k, _, _ in cli._DEGRADED_COUNTERS}
+        self.assertNotIn("artists_dropped_empty", degraded)
+
+    def test_the_drop_counter_reaches_the_scan_summary(self):
+        """_run_scan prints every bumped key of a bare defaultdict, so a new
+        counter surfaces without being registered anywhere -- pinned because
+        an unprinted counter is invisible for a whole production run."""
+        ctx = self._ctx(self._empty_verdict_client())
+        cli._add_resolved_artist(ctx, self._resolved())
+        printed = {k.replace("_", " ").title() for k in ctx.stats}
+        self.assertIn("Artists Dropped Empty", printed)
