@@ -17,78 +17,155 @@ ever carried.
     THIS MUTATES PRODUCTION. `--run` deletes an artist row and its albums.
     The default is a read-only check that mutates nothing.
 
-Runs on the collection HOST (the box with docker). It never opens a database
-file itself — every read goes through `docker exec` into the container that
-owns it, because opening a container's SQLite from outside unlinks its
--wal/-shm and breaks it for the running process.
+## Where it runs
+
+**On the collection-agent host**, and it assumes nothing about where Seekr
+lives. Every read and write goes over HTTP through the agent's own
+`SEEKR_URL` + `SEEKR_API_KEY` — the same route the scan uses — so the database
+is never opened and it does not matter whether the server is the same box or
+across a tailnet. `GET /artists/{id}` returns the row whole, origins included.
+
+Only two things want the Seekr container directly, and the script finds it
+itself: it uses **local docker** if the container is running on this host,
+falls back to `--server-ssh USER@HOST` if given, and otherwise says so.
+
+  * the **WAL-safe backup**, mandatory before `--run`. If neither route
+    reaches the server, pass `--backup-taken` to assert you took one yourself.
+    Nothing is deleted until one of those three is true.
+  * `anchor_disputes` / `proved_collisions`, which no API exposes. Skipped with
+    a note when unreachable — they are context, not the result.
 
     # 1. read-only: validate the candidate and prove the scan plumbing
-    python3 tools/probe_a3b_one_artist.py --artist-id 309 \
-        --music-root /music
+    python3 tools/probe_a3b_one_artist.py --artist-id 309
 
-    # 2. destructive, after reading step 1's verdict
-    python3 tools/probe_a3b_one_artist.py --artist-id 309 \
-        --music-root /music --run --yes
+    # 2. destructive (co-located server: the backup is taken automatically)
+    python3 tools/probe_a3b_one_artist.py --artist-id 309 --run --yes
 
-`--music-root` is the path INSIDE the agent container, not on the host.
+    # 2b. ...server on another host
+    python3 tools/probe_a3b_one_artist.py --artist-id 309 \
+        --server-ssh user@host --run --yes
+
+`--music-root` defaults to `/music`, the agent's read-only collection mount.
+
+## Rolling the whole thing back
+
+If you already take WAL-safe snapshots, the cleanest rollback is to restore
+one: it undoes the delete and the re-add together, with no partial state.
+
+    stop seekr → replace the DB file with the snapshot → start seekr
+
+**It also undoes everything else written in that window**, so the instance has
+to be quiet: no Soularr run, no downloads landing, no other scan, nobody
+marking albums wanted. Take the snapshot immediately before `--run` and
+restore immediately after reading the result, or don't restore at all.
+
+**And consider not restoring.** If the re-add produces a *better* row — more
+source ids, or an origin reading `proved` — restoring throws that away and
+puts the guessed row back. Decide after reading the result, not before.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 import time
 
 PROBE_ROOT = "/tmp/a3b-probe"
+ID_COLUMNS = ("mb_id", "deezer_id", "discogs_id")
 
 
 # ---------------------------------------------------------------------------
-# docker plumbing
+# plumbing
 # ---------------------------------------------------------------------------
 
-def _exec(container: str, code: str, env: dict | None = None,
-          *, label: str) -> dict:
+def _exec(container: str, code: str, env: dict | None = None, *,
+          label: str, ssh: str | None = None, sudo: bool = False,
+          tolerate_failure: bool = False) -> dict | None:
     """Run `code` under python3 inside `container` and parse its JSON stdout.
 
     The code arrives on stdin and its parameters arrive as environment
     variables, so nothing has to survive shell quoting — artist names in this
-    library include Hebrew, Japanese and bracketed punctuation.
+    library include Hebrew, Japanese and bracketed punctuation. With `ssh` the
+    whole docker invocation is quoted once and handed to the remote shell,
+    which is the only place quoting is unavoidable.
     """
-    cmd = ["docker", "exec", "-i"]
+    inner = ["docker", "exec", "-i"]
+    if sudo:
+        inner.insert(0, "sudo")
     for key, value in (env or {}).items():
-        cmd += ["-e", f"{key}={value}"]
-    # Windows consoles and a plain container both default to something that
-    # raises UnicodeEncodeError on half this library's artist names.
-    cmd += ["-e", "PYTHONIOENCODING=utf-8", container, "python3", "-"]
+        inner += ["-e", f"{key}={value}"]
+    inner += ["-e", "PYTHONIOENCODING=utf-8", container, "python3", "-"]
+    cmd = ["ssh", ssh, " ".join(shlex.quote(c) for c in inner)] if ssh else inner
 
     proc = subprocess.run(cmd, input=code, capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     if proc.returncode != 0:
-        die(f"{label}: docker exec into {container!r} failed "
-            f"(exit {proc.returncode})\n{proc.stderr.strip()}")
+        where = f"{ssh}:{container}" if ssh else container
+        msg = (f"{label}: exec into {where} failed (exit {proc.returncode})\n"
+               f"{proc.stderr.strip()}")
+        if tolerate_failure:
+            say(f"      skipped — {msg.splitlines()[0]}")
+            return None
+        die(msg)
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError:
-        die(f"{label}: expected JSON from {container!r}, got:\n"
-            f"{proc.stdout.strip()[:2000]}\n{proc.stderr.strip()[:2000]}")
+        if tolerate_failure:
+            say(f"      skipped — {label}: no JSON back")
+            return None
+        die(f"{label}: expected JSON, got:\n{proc.stdout.strip()[:2000]}\n"
+            f"{proc.stderr.strip()[:2000]}")
 
 
 def _run_scan(container: str, root: str, *, dry_run: bool) -> str:
-    """Invoke the real `seekr scan` and return its output."""
+    """Invoke the real `seekr scan` in the agent and return its output."""
     cmd = ["docker", "exec", "-e", "PYTHONIOENCODING=utf-8", container,
            "seekr", "scan", root]
     if dry_run:
         cmd.append("--dry-run")
-    say(f"    $ {' '.join(cmd[cmd.index(container):])}")
+    say(f"    $ {' '.join(cmd[2:])}")
     proc = subprocess.run(cmd, capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
-    out = (proc.stdout or "") + (proc.stderr or "")
     if proc.returncode != 0:
         say(f"    scan exited {proc.returncode} (it exits 0 even when "
             f"DEGRADED, so this is unusual)")
-    return out
+    return (proc.stdout or "") + (proc.stderr or "")
+
+
+def _container_is_local(name: str) -> bool:
+    """Is `name` running under docker on THIS host?
+
+    Decides whether the Seekr container is reachable without ssh. Asked rather
+    than assumed, because the collection-agent exists for split-host setups but
+    does not imply one — the server may well be the same box.
+    """
+    try:
+        proc = subprocess.run(["docker", "ps", "--format", "{{.Names}}"],
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    return name in proc.stdout.split()
+
+
+def server_route(args) -> tuple[str | None, str]:
+    """Pick how to reach the Seekr container: (ssh_target_or_None, label).
+
+    Local docker wins over ssh — if the container is right here, an ssh hop to
+    reach it would be theatre. Returns (None, "unreachable") when neither
+    works, which is what makes `--backup-taken` necessary rather than
+    decorative.
+    """
+    if _container_is_local(args.server_container):
+        return None, f"local docker ({args.server_container})"
+    if args.server_ssh:
+        return args.server_ssh, f"ssh {args.server_ssh} ({args.server_container})"
+    return None, "unreachable"
 
 
 def die(msg: str) -> None:
@@ -101,101 +178,91 @@ def say(msg: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# in-container payloads
+# payloads that run inside the AGENT container
 # ---------------------------------------------------------------------------
 
-# Read one artist row plus its album tallies, and the current max(id) so the
-# run phase can identify whatever the rescan creates. Read-only, on the live
-# DB, from inside the container that owns it.
-READ_ARTIST = r"""
-import json, os, sqlite3
-db = os.environ["DB_PATH"]
-aid = os.environ.get("ARTIST_ID") or ""
-c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
-c.row_factory = sqlite3.Row
-out = {"max_id": c.execute("SELECT MAX(id) FROM artists").fetchone()[0]}
-if aid:
-    row = c.execute("SELECT * FROM artists WHERE id=?", (int(aid),)).fetchone()
-    if row is None:
-        out["artist"] = None
-    else:
-        r = dict(row)
-        n = c.execute(
-            "SELECT COUNT(*), COALESCE(SUM(owned),0), COALESCE(SUM(wanted),0)"
-            " FROM albums WHERE artist_id=?", (int(aid),)).fetchone()
-        same = c.execute(
-            "SELECT COUNT(*) FROM artists WHERE normalized_name=?"
-            "   AND id<>?", (r["normalized_name"], int(aid))).fetchone()[0]
-        out["artist"] = {
-            "id": r["id"], "name": r["name"], "monitor_mode": r["monitor_mode"],
-            "added_at": r["added_at"], "synced_at": r["synced_at"],
-            "mb_id": r["mb_id"], "deezer_id": r["deezer_id"],
-            "discogs_id": r["discogs_id"],
-            "mb_id_origin": r["mb_id_origin"],
-            "deezer_id_origin": r["deezer_id_origin"],
-            "discogs_id_origin": r["discogs_id_origin"],
-            "albums": n[0], "owned": n[1], "wanted": n[2],
-            "same_named_rows": same,
-        }
-print(json.dumps(out))
-"""
-
-# Rows created after a known high-water mark, i.e. whatever the rescan added.
-READ_NEW_ROWS = r"""
-import json, os, sqlite3
-c = sqlite3.connect("file:%s?mode=ro" % os.environ["DB_PATH"], uri=True)
-c.row_factory = sqlite3.Row
-rows = []
-for r in c.execute("SELECT * FROM artists WHERE id>? ORDER BY id",
-                   (int(os.environ["SINCE_ID"]),)):
-    r = dict(r)
-    n = c.execute(
-        "SELECT COUNT(*), COALESCE(SUM(owned),0) FROM albums WHERE artist_id=?",
-        (r["id"],)).fetchone()
-    rows.append({
-        "id": r["id"], "name": r["name"], "added_at": r["added_at"],
-        "synced_at": r["synced_at"],
-        "mb_id": r["mb_id"], "deezer_id": r["deezer_id"],
-        "discogs_id": r["discogs_id"],
-        "mb_id_origin": r["mb_id_origin"],
-        "deezer_id_origin": r["deezer_id_origin"],
-        "discogs_id_origin": r["discogs_id_origin"],
-        "albums": n[0], "owned": n[1],
-    })
-out = {"rows": rows}
-out["anchor_disputes"] = c.execute(
-    "SELECT COUNT(*) FROM anchor_disputes").fetchone()[0]
-out["proved_collisions"] = c.execute(
-    "SELECT COUNT(*) FROM proved_collisions").fetchone()[0]
-print(json.dumps(out))
-"""
-
-# WAL-safe backup. A plain file copy silently drops the WAL; .backup does not.
-BACKUP = r"""
-import json, os, sqlite3
-src = sqlite3.connect("file:%s?mode=ro" % os.environ["DB_PATH"], uri=True)
-dst = sqlite3.connect(os.environ["BACKUP_PATH"])
-with dst:
-    src.backup(dst)
-dst.close(); src.close()
-print(json.dumps({"path": os.environ["BACKUP_PATH"],
-                  "bytes": os.path.getsize(os.environ["BACKUP_PATH"])}))
-"""
-
-# Locate the artist's directory and build the reference set with the SAME
-# helper A3b uses, so this measures the code under test rather than a
-# reimplementation of it.
-BUILD_REFERENCE_SET = r"""
+# Every payload that talks to Seekr loads the bundled CLI and reuses its
+# client, so it inherits SEEKR_URL / SEEKR_API_KEY and the tailnet route
+# already proven to work by the scan itself.
+_LOAD_CLI = r"""
 import importlib.util, json, os, sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
-
 loader = SourceFileLoader("_seekr_cli", os.environ.get("CLI", "/usr/local/bin/seekr"))
 spec = importlib.util.spec_from_loader("_seekr_cli", loader)
 cli = importlib.util.module_from_spec(spec)
 sys.modules["_seekr_cli"] = cli
 loader.exec_module(cli)
+"""
 
+# The artist row (origins included -- GET /artists/{id} is SELECT * with only
+# the name cleaned), its album tallies, the full id set as a high-water mark,
+# and how many rows share its lookup key. That key is `artist_lookup_key`, the
+# scan's OWN name key, because the question it answers is "will the re-add
+# dedup against a sibling instead of proving anything".
+READ_STATE = _LOAD_CLI + r"""
+c = cli.client()
+aid = int(os.environ["ARTIST_ID"])
+row = c.get("/artists/%d" % aid, tolerate=(404,))
+if cli.request_failed(row) or not row:
+    print(json.dumps({"artist": None})); raise SystemExit(0)
+albums = c.get("/artists/%d/albums" % aid)
+if cli.request_failed(albums):
+    albums = []
+slim = c.get("/artists", slim=1)
+if cli.request_failed(slim):
+    slim = []
+key = cli.artist_lookup_key(row.get("name") or "")
+same = sum(1 for a in slim
+           if a.get("id") != aid
+           and cli.artist_lookup_key(a.get("name") or "") == key)
+artist = {k: row.get(k) for k in (
+    "id", "name", "monitor_mode", "added_at", "synced_at",
+    "mb_id", "deezer_id", "discogs_id",
+    "mb_id_origin", "deezer_id_origin", "discogs_id_origin")}
+artist.update({
+    "albums": len(albums),
+    "owned": sum(1 for a in albums if a.get("owned")),
+    "wanted": sum(1 for a in albums if a.get("wanted")),
+    "same_named_rows": same,
+})
+print(json.dumps({"artist": artist,
+                  "known_ids": sorted(a["id"] for a in slim if a.get("id"))}))
+"""
+
+# Whatever the rescan created: the id set diffed against the high-water mark.
+# A diff rather than max(id)+1 because it also catches the case where nothing
+# was created at all, which is a result and not an error.
+READ_NEW_ROWS = _LOAD_CLI + r"""
+c = cli.client()
+before = set(json.loads(os.environ["KNOWN_IDS"]))
+slim = c.get("/artists", slim=1)
+if cli.request_failed(slim):
+    print(json.dumps({"error": "listing failed", "rows": []})); raise SystemExit(0)
+rows = []
+for aid in sorted({a["id"] for a in slim if a.get("id")} - before):
+    row = c.get("/artists/%d" % aid, tolerate=(404,))
+    if cli.request_failed(row) or not row:
+        continue
+    albums = c.get("/artists/%d/albums" % aid)
+    if cli.request_failed(albums):
+        albums = []
+    r = {k: row.get(k) for k in (
+        "id", "name", "added_at", "synced_at",
+        "mb_id", "deezer_id", "discogs_id",
+        "mb_id_origin", "deezer_id_origin", "discogs_id_origin")}
+    r.update({"albums": len(albums),
+              "owned": sum(1 for a in albums if a.get("owned")),
+              "wanted": sum(1 for a in albums if a.get("wanted")),
+              "monitor_mode": row.get("monitor_mode")})
+    rows.append(r)
+print(json.dumps({"rows": rows}))
+"""
+
+# Locate the artist's directory and build the reference set with the SAME
+# helper A3b uses, so the pre-flight measures the code under test rather than
+# a reimplementation of it.
+BUILD_REFERENCE_SET = _LOAD_CLI + r"""
 root = Path(os.environ["MUSIC_ROOT"])
 want = os.environ["ARTIST_NAME"]
 folder = os.environ.get("FOLDER") or ""
@@ -206,7 +273,8 @@ else:
     dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")]
     matches = [d for d in dirs if d.name == want]
     if not matches:
-        matches = [d for d in dirs if d.name.casefold() == want.casefold()]
+        key = cli.artist_lookup_key(want)
+        matches = [d for d in dirs if cli.artist_lookup_key(d.name) == key]
 
 out = {"candidates": [d.name for d in matches]}
 if len(matches) == 1:
@@ -221,27 +289,23 @@ if len(matches) == 1:
     out["reference_set"] = rs
     releases = (rs or {}).get("releases") or []
     out["n_releases"] = len(releases)
-    keyed = [r for r in releases
-             if any(r.get(k) for k in
-                    ("isrc", "barcode", "catalognum", "mb_release_group_id",
-                     "mb_release_id"))]
-    out["n_keyed"] = len(keyed)
-    out["keys"] = [
-        {k: r[k] for k in
-         ("title", "isrc", "barcode", "catalognum", "mb_release_group_id",
-          "mb_release_id") if r.get(k)}
-        for r in releases]
+    keyfields = ("isrc", "barcode", "catalognum", "mb_release_group_id",
+                 "mb_release_id")
+    out["n_keyed"] = sum(1 for r in releases if any(r.get(k) for k in keyfields))
+    out["keys"] = [{k: r[k] for k in ("title",) + keyfields if r.get(k)}
+                   for r in releases]
 print(json.dumps(out, default=str))
 """
 
 # Build the temp root: one symlink, named exactly as the real folder.
 #
-# The scan takes every immediate child of its music_root as an artist dir and
-# has no per-artist filter, so this is how you scan one artist. The recorded
-# album path is `relative_to(music_root)`, and because the symlink carries the
-# SAME name as the real folder the relpath comes out identical -- no download
-# location is rewritten. The incremental cache is keyed on sha1(music_root),
-# so this writes its own cache file and leaves the collection's baseline alone.
+# `seekr scan` takes every immediate child of its music_root as an artist dir
+# and has no per-artist filter, so this is how you scan one artist. The
+# recorded album path is `relative_to(music_root)`, and because the symlink
+# carries the SAME name as the real folder the relpath comes out identical --
+# no download location is rewritten. The incremental cache is keyed on
+# sha1(music_root) (`_scan_state_path`), so this writes its own cache file and
+# leaves the collection's baseline alone.
 MAKE_PROBE_ROOT = r"""
 import json, os, shutil
 from pathlib import Path
@@ -270,17 +334,36 @@ print(json.dumps({"removed": existed}))
 """
 
 # Delete through the API, so the real cascade and the real code path run.
-DELETE_ARTIST = r"""
-import importlib.util, json, os, sys
-from importlib.machinery import SourceFileLoader
-loader = SourceFileLoader("_seekr_cli", os.environ.get("CLI", "/usr/local/bin/seekr"))
-spec = importlib.util.spec_from_loader("_seekr_cli", loader)
-cli = importlib.util.module_from_spec(spec)
-sys.modules["_seekr_cli"] = cli
-loader.exec_module(cli)
+DELETE_ARTIST = _LOAD_CLI + r"""
 resp = cli.client().delete("/artists/%s" % os.environ["ARTIST_ID"])
 print(json.dumps({"response": resp, "failed": bool(cli.request_failed(resp))},
                  default=str))
+"""
+
+
+# ---------------------------------------------------------------------------
+# payloads that run inside the SEEKR container (optional, over --server-ssh)
+# ---------------------------------------------------------------------------
+
+# WAL-safe. A plain file copy silently drops the WAL; .backup does not.
+BACKUP = r"""
+import json, os, sqlite3
+src = sqlite3.connect("file:%s?mode=ro" % os.environ["DB_PATH"], uri=True)
+dst = sqlite3.connect(os.environ["BACKUP_PATH"])
+with dst:
+    src.backup(dst)
+dst.close(); src.close()
+print(json.dumps({"path": os.environ["BACKUP_PATH"],
+                  "bytes": os.path.getsize(os.environ["BACKUP_PATH"])}))
+"""
+
+GATE_TABLES = r"""
+import json, os, sqlite3
+c = sqlite3.connect("file:%s?mode=ro" % os.environ["DB_PATH"], uri=True)
+print(json.dumps({
+    "anchor_disputes": c.execute("SELECT COUNT(*) FROM anchor_disputes").fetchone()[0],
+    "proved_collisions": c.execute("SELECT COUNT(*) FROM proved_collisions").fetchone()[0],
+}))
 """
 
 
@@ -325,14 +408,17 @@ def assess(artist: dict, probe: dict) -> tuple[list[str], list[str]]:
     if artist.get("same_named_rows"):
         warnings.append(
             f"{artist['same_named_rows']} other row(s) share this "
-            f"normalized_name — the re-add may dedup against one of them "
+            f"artist_lookup_key — the re-add may dedup against one of them "
             f"(C66's population), which is interesting but is not the test "
-            f"you meant to run")
+            f"you meant to run. NOTE the key is the scan's own "
+            f"NFC+casefold lookup key, which is what decides that dedup — "
+            f"NOT the DB's normalized_name, and C72 is what happens when "
+            f"those two get conflated")
     if artist.get("monitor_mode") != "all":
         warnings.append(
             f"monitor_mode is {artist['monitor_mode']!r}, not the default "
             f"'all'; the rescan re-adds with whatever --monitor-mode you pass")
-    n_ids = sum(1 for k in ("mb_id", "deezer_id", "discogs_id") if artist.get(k))
+    n_ids = sum(1 for k in ID_COLUMNS if artist.get(k))
     if n_ids < 2:
         warnings.append(
             f"the row holds only {n_ids} source id today, so there is little "
@@ -343,7 +429,7 @@ def assess(artist: dict, probe: dict) -> tuple[list[str], list[str]]:
 def describe(a: dict) -> str:
     ids = " ".join(
         f"{k.split('_')[0]}={a[k]}({a.get(k + '_origin') or 'NULL'})"
-        for k in ("mb_id", "deezer_id", "discogs_id") if a.get(k))
+        for k in ID_COLUMNS if a.get(k))
     return (f"id={a['id']} {a['name']!r}\n"
             f"      ids: {ids or '(none)'}\n"
             f"      albums={a['albums']} owned={a.get('owned', 0)} "
@@ -358,17 +444,24 @@ def describe(a: dict) -> str:
 def phase_check(args) -> dict:
     say("=" * 72)
     say("§6.2 PROBE — read-only check. Nothing is mutated in this phase.")
+    ssh, label = server_route(args)
+    say(f"  agent container : {args.agent_container} (this host)")
+    say(f"  seekr container : {label}")
+    if label == "unreachable":
+        say("                    all state is still readable over the API; "
+            "only the backup")
+        say("                    and the gate tables want the container")
     say("=" * 72)
 
-    say("\n[1/4] Reading the artist row from the server's live DB")
-    state = _exec(args.server_container, READ_ARTIST,
-                  {"DB_PATH": args.db_path, "ARTIST_ID": str(args.artist_id)},
+    say("\n[1/4] Reading the artist over the API (the agent's own route)")
+    state = _exec(args.agent_container, READ_STATE,
+                  {"ARTIST_ID": str(args.artist_id), "CLI": args.cli_path},
                   label="read artist")
     artist = state.get("artist")
     if artist is None:
-        die(f"no artist with id {args.artist_id} in {args.db_path}")
+        die(f"the server has no artist with id {args.artist_id}")
     say(f"      {describe(artist)}")
-    say(f"      max(id) in artists = {state['max_id']}")
+    say(f"      rows currently known to the server: {len(state['known_ids'])}")
 
     say("\n[2/4] Building the reference set with the scan's own helper")
     probe = _exec(args.agent_container, BUILD_REFERENCE_SET,
@@ -400,8 +493,8 @@ def phase_check(args) -> dict:
             "music mount does not cover that path")
 
     say("\n[4/4] Dry-run scan of the probe root (posts nothing)")
-    out = _run_scan(args.agent_container, args.probe_root, dry_run=True)
-    say(_indent(_summary_of(out)))
+    say(_indent(_summary_of(_run_scan(args.agent_container, args.probe_root,
+                                      dry_run=True))))
 
     blockers, warnings = assess(artist, probe)
     say("\n" + "=" * 72)
@@ -417,72 +510,96 @@ def phase_check(args) -> dict:
 
     if not blockers:
         say("\nTo run it for real (THIS DELETES THE ROW AND ITS ALBUMS):")
-        say(f"  python3 {sys.argv[0]} --artist-id {args.artist_id} "
-            f"--music-root {args.music_root} --run --yes")
-    return {"artist": artist, "probe": probe, "max_id": state["max_id"],
+        extra = "" if label != "unreachable" else " --server-ssh <user@host>"
+        say(f"  python3 {sys.argv[0]} --artist-id {args.artist_id}{extra} "
+            f"--run --yes")
+        if label != "unreachable":
+            say(f"  The backup is taken automatically via {label}.")
+        else:
+            say("  ...or take the backup yourself and pass --backup-taken.")
+    return {"artist": artist, "probe": probe,
+            "known_ids": state["known_ids"],
             "blockers": blockers, "warnings": warnings}
 
 
 def phase_run(args, checked: dict) -> dict:
     artist = checked["artist"]
-    before_max = checked["max_id"]
 
     say("\n" + "=" * 72)
     say("DESTRUCTIVE PHASE")
     say("=" * 72)
 
-    say("\n[1/5] WAL-safe backup")
+    say("\n[1/5] Backup")
+    ssh, label = server_route(args)
     backup_path = args.backup or f"{args.db_path}.pre62-{int(time.time())}.bak"
-    b = _exec(args.server_container, BACKUP,
-              {"DB_PATH": args.db_path, "BACKUP_PATH": backup_path},
-              label="backup")
-    say(f"      {b['path']}  ({b['bytes']:,} bytes)")
-    say(f"      restore with: docker cp / mv {b['path']} -> {args.db_path} "
-        f"(stop the container first)")
+    if label != "unreachable":
+        b = _exec(args.server_container, BACKUP,
+                  {"DB_PATH": args.db_path, "BACKUP_PATH": backup_path},
+                  label="backup", ssh=ssh, sudo=args.server_sudo)
+        say(f"      {b['path']}  ({b['bytes']:,} bytes) via {label}")
+        say("      restore = stop seekr, put this file back, start seekr — "
+            "and read the\n      module docstring on what else that window "
+            "rolls back")
+    else:
+        b = {"path": "(taken by the operator; not verified from here)"}
+        say("      --backup-taken given, and the Seekr container is not "
+            "reachable from\n      this host, so the backup is on your word")
 
-    say(f"\n[2/5] DELETE /artists/{args.artist_id}")
+    say(f"\n[2/5] DELETE /artists/{args.artist_id} (over the API)")
     d = _exec(args.agent_container, DELETE_ARTIST,
               {"ARTIST_ID": str(args.artist_id), "CLI": args.cli_path},
               label="delete artist")
     if d.get("failed"):
-        die(f"delete failed: {d.get('response')!r} — nothing else was done, "
-            f"and the backup at {b['path']} is untouched")
+        die(f"delete failed: {d.get('response')!r} — nothing else was done")
     say(f"      {d.get('response')}")
 
     say("\n[3/5] Real scan of the probe root — this is the code under test")
-    out = _run_scan(args.agent_container, args.probe_root, dry_run=False)
-    say(_indent(_summary_of(out)))
+    say(_indent(_summary_of(_run_scan(args.agent_container, args.probe_root,
+                                      dry_run=False))))
 
     say("\n[4/5] Reading what the scan created")
-    after = _exec(args.server_container, READ_NEW_ROWS,
-                  {"DB_PATH": args.db_path, "SINCE_ID": str(before_max)},
+    after = _exec(args.agent_container, READ_NEW_ROWS,
+                  {"KNOWN_IDS": json.dumps(checked["known_ids"]),
+                   "CLI": args.cli_path},
                   label="read new rows")
-    rows = after["rows"]
+    rows = after.get("rows") or []
     if not rows:
         say("      NO NEW ROW. The scan did not add the artist back.")
         say("      That is a finding, not a crash — read the scan output "
             "above for which branch it took (a dedup against a same-named "
-            "row, a refused add, or an empty verdict).")
+            "row, a refused add, or C70's empty verdict).")
     for r in rows:
-        say(f"      {describe(dict(r, wanted=0, monitor_mode='?'))}")
+        say(f"      {describe(r)}")
 
     say("\n[5/5] Gate tables")
-    say(f"      anchor_disputes   {after['anchor_disputes']}")
-    say(f"      proved_collisions {after['proved_collisions']}")
+    gate = None
+    if label != "unreachable":
+        gate = _exec(args.server_container, GATE_TABLES,
+                     {"DB_PATH": args.db_path}, label="gate tables",
+                     ssh=ssh, sudo=args.server_sudo, tolerate_failure=True)
+    if gate:
+        say(f"      anchor_disputes   {gate['anchor_disputes']}")
+        say(f"      proved_collisions {gate['proved_collisions']}")
+    else:
+        say("      skipped — no API exposes them and the Seekr host is not "
+            "reachable from here. Read them with:")
+        say(f"      docker exec {args.server_container} python3 -c \"import "
+            f"sqlite3;c=sqlite3.connect('file:{args.db_path}?mode=ro',uri=True);"
+            f"print([c.execute('SELECT COUNT(*) FROM '+t).fetchone()[0] for t "
+            f"in ('anchor_disputes','proved_collisions')])\"")
 
-    origins = [v for r in rows for k, v in r.items()
-               if k.endswith("_origin") and v]
     say("\n" + "=" * 72)
     say("RESULT")
     say("=" * 72)
-    say(f"  before: {sum(1 for k in ('mb_id', 'deezer_id', 'discogs_id') if artist.get(k))} "
-        f"source ids, origins "
-        f"{[artist.get(k + '_origin') for k in ('mb_id', 'deezer_id', 'discogs_id')]}")
+    before_ids = sum(1 for k in ID_COLUMNS if artist.get(k))
+    say(f"  before: {before_ids} source ids, origins "
+        f"{[artist.get(k + '_origin') for k in ID_COLUMNS]}")
+    origins: list[str] = []
     if rows:
         r = rows[0]
-        say(f"  after:  {sum(1 for k in ('mb_id', 'deezer_id', 'discogs_id') if r.get(k))} "
-            f"source ids, origins "
-            f"{[r.get(k + '_origin') for k in ('mb_id', 'deezer_id', 'discogs_id')]}")
+        origins = [v for k, v in r.items() if k.endswith("_origin") and v]
+        say(f"  after:  {sum(1 for k in ID_COLUMNS if r.get(k))} source ids, "
+            f"origins {[r.get(k + '_origin') for k in ID_COLUMNS]}")
         say(f"          albums {r['albums']} (was {artist['albums']}), "
             f"owned {r['owned']} (was {artist.get('owned', 0)})")
     if "proved" in origins:
@@ -491,9 +608,9 @@ def phase_run(args, checked: dict) -> dict:
     else:
         say("\n  No 'proved' origin. Read the scan output for A3b's counters: "
             "'Artists Added With Reference Set' means the evidence was SENT "
-            "and the server still declined to prove — which is a server-side "
-            "verdict and needs the seekr log, not this script (§8.1).")
-    return {"after": after, "backup": b["path"]}
+            "and the server still declined to prove — a server-side verdict, "
+            "which needs the Seekr log and not this script (§8.1).")
+    return {"after": after, "backup": b["path"], "gate": gate}
 
 
 def _summary_of(out: str) -> str:
@@ -520,23 +637,35 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--artist-id", type=int, required=True,
                    help="the artist row to delete and rebuild")
-    p.add_argument("--music-root", required=True,
-                   help="collection root as seen INSIDE the agent container")
+    p.add_argument("--music-root", default="/music",
+                   help="collection root INSIDE the agent container "
+                        "(default: /music)")
     p.add_argument("--folder",
                    help="artist directory name, if it differs from the DB name")
     p.add_argument("--run", action="store_true",
                    help="perform the destructive test (default: check only)")
     p.add_argument("--yes", action="store_true",
                    help="required with --run; confirms the production mutation")
-    p.add_argument("--server-container", default="seekr")
-    p.add_argument("--agent-container", default="collection-agent")
+    p.add_argument("--agent-container", default="collection-agent",
+                   help="container on THIS host holding the music and the CLI")
+    p.add_argument("--server-ssh", metavar="USER@HOST",
+                   help="ssh target for the Seekr host, so this can take the "
+                        "backup and read the gate tables. Without it, --run "
+                        "requires --backup-taken")
+    p.add_argument("--backup-taken", action="store_true",
+                   help="you have already taken a WAL-safe backup on the "
+                        "Seekr host; proceed without --server-ssh")
+    p.add_argument("--server-container", default="seekr",
+                   help="container name on the Seekr host (with --server-ssh)")
+    p.add_argument("--server-sudo", action="store_true",
+                   help="prefix the remote docker call with sudo")
     p.add_argument("--db-path", default="/db/seekr.db",
-                   help="SEEKR_DB_PATH inside the server container. NOT "
+                   help="SEEKR_DB_PATH inside the Seekr container. NOT "
                         "/data/seekr.db, which is a stale copy stuck at m015")
     p.add_argument("--cli-path", default="/usr/local/bin/seekr")
     p.add_argument("--probe-root", default=PROBE_ROOT)
-    p.add_argument("--backup", help="where to write the .backup (server "
-                                    "container path); default is alongside the DB")
+    p.add_argument("--backup", help="where to write the .backup, on the Seekr "
+                                    "host; default is alongside the DB")
     p.add_argument("--journal", help="write the before/after JSON here")
     p.add_argument("--keep-probe-root", action="store_true")
     args = p.parse_args()
@@ -544,6 +673,18 @@ def main() -> int:
     if args.run and not args.yes:
         die("--run mutates production (it DELETES an artist row and its "
             "albums). Re-run with --yes once you have read the check output.")
+    if args.run and not (args.backup_taken
+                         or server_route(args)[1] != "unreachable"):
+        die(f"--run needs a backup, and the Seekr container "
+            f"({args.server_container!r}) is not\n"
+            "       running on this host. Either pass --server-ssh USER@HOST, "
+            "name it with\n       --server-container, or take the backup "
+            "yourself:\n"
+            f"         docker exec {args.server_container} python3 -c "
+            f"\"import sqlite3;s=sqlite3.connect('file:{args.db_path}?mode=ro',"
+            f"uri=True);d=sqlite3.connect('{args.db_path}.pre62.bak');"
+            f"s.backup(d)\"\n"
+            "       ...and then re-run with --backup-taken.")
 
     record = {"artist_id": args.artist_id, "when": time.strftime("%FT%T%z")}
     try:
@@ -555,11 +696,9 @@ def main() -> int:
             record["run"] = phase_run(args, record["check"])
     finally:
         if not args.keep_probe_root:
-            try:
-                _exec(args.agent_container, CLEANUP_PROBE_ROOT,
-                      {"PROBE_ROOT": args.probe_root}, label="cleanup")
-            except SystemExit:
-                say(f"\n(could not remove {args.probe_root}; harmless)")
+            _exec(args.agent_container, CLEANUP_PROBE_ROOT,
+                  {"PROBE_ROOT": args.probe_root}, label="cleanup",
+                  tolerate_failure=True)
         if args.journal:
             with open(args.journal, "w", encoding="utf-8") as fh:
                 json.dump(record, fh, indent=2, default=str)

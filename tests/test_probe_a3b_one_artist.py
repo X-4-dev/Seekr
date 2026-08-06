@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import unittest
+import unittest.mock
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -95,7 +96,15 @@ class WarningTest(unittest.TestCase):
         """C66's population: the re-add may dedup against the sibling instead
         of proving anything."""
         _, warnings = probe.assess(_artist(same_named_rows=1), _probe_result())
-        self.assertTrue(any("normalized_name" in w for w in warnings))
+        self.assertTrue(any("artist_lookup_key" in w for w in warnings))
+
+    def test_the_same_name_warning_names_the_key_it_actually_used(self):
+        """The probe counts siblings with the scan's NFC+casefold lookup key,
+        which is what decides the dedup -- not the DB's normalized_name. C72
+        is the cost of letting those two blur together."""
+        _, warnings = probe.assess(_artist(same_named_rows=1), _probe_result())
+        warning = next(w for w in warnings if "artist_lookup_key" in w)
+        self.assertIn("NOT the DB's normalized_name", warning)
 
     def test_partial_ownership_warns(self):
         _, warnings = probe.assess(
@@ -144,3 +153,85 @@ class DescribeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ServerRouteTest(unittest.TestCase):
+    """How the probe decides it can reach the Seekr container.
+
+    This is what makes the backup automatic or makes `--backup-taken`
+    necessary, so it gates the mutation just as `assess` does. The topology is
+    detected rather than assumed: the collection-agent exists for split-host
+    setups but does not imply one — the server may well be the same box.
+    """
+
+    def _args(self, ssh=None, container="seekr"):
+        import argparse
+        return argparse.Namespace(server_container=container, server_ssh=ssh)
+
+    def test_a_local_container_needs_no_ssh(self):
+        with unittest.mock.patch.object(probe, "_container_is_local",
+                                        return_value=True):
+            ssh, label = probe.server_route(self._args())
+        self.assertIsNone(ssh)
+        self.assertIn("local docker", label)
+
+    def test_local_wins_over_ssh(self):
+        """An ssh hop to reach a container on this host is theatre."""
+        with unittest.mock.patch.object(probe, "_container_is_local",
+                                        return_value=True):
+            ssh, label = probe.server_route(self._args(ssh="user@host"))
+        self.assertIsNone(ssh)
+        self.assertIn("local docker", label)
+
+    def test_ssh_is_used_when_the_container_is_elsewhere(self):
+        with unittest.mock.patch.object(probe, "_container_is_local",
+                                        return_value=False):
+            ssh, label = probe.server_route(self._args(ssh="user@host"))
+        self.assertEqual(ssh, "user@host")
+        self.assertIn("ssh user@host", label)
+
+    def test_neither_route_reports_unreachable(self):
+        """The literal 'unreachable' is load-bearing: every caller branches on
+        it, and it is what forces --backup-taken."""
+        with unittest.mock.patch.object(probe, "_container_is_local",
+                                        return_value=False):
+            ssh, label = probe.server_route(self._args())
+        self.assertIsNone(ssh)
+        self.assertEqual(label, "unreachable")
+
+    def test_a_dead_docker_is_not_a_local_container(self):
+        """docker ps exiting non-zero (no daemon, no permission) must read as
+        'not here', never as a match.
+
+        The stdout deliberately CONTAINS the name: an empty-stdout fixture
+        passes whether or not the return code is checked, which is how the
+        first version of this test failed to catch its own mutation.
+        """
+        import subprocess
+        with unittest.mock.patch.object(
+                probe.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 1, "seekr\n", "cannot connect to the docker daemon")):
+            self.assertFalse(probe._container_is_local("seekr"))
+
+    def test_a_missing_docker_binary_is_not_a_local_container(self):
+        with unittest.mock.patch.object(probe.subprocess, "run",
+                                        side_effect=OSError("no docker")):
+            self.assertFalse(probe._container_is_local("seekr"))
+
+    def test_a_substring_name_does_not_count_as_a_match(self):
+        """'seekr' must not match a container called 'seekr-test'."""
+        import subprocess
+        with unittest.mock.patch.object(
+                probe.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, "seekr-test\ncollection-agent\n", "")):
+            self.assertFalse(probe._container_is_local("seekr"))
+
+    def test_an_exact_name_matches(self):
+        import subprocess
+        with unittest.mock.patch.object(
+                probe.subprocess, "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, "seekr-test\nseekr\n", "")):
+            self.assertTrue(probe._container_is_local("seekr"))
