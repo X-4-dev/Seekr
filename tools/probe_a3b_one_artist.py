@@ -289,11 +289,21 @@ if len(matches) == 1:
     out["reference_set"] = rs
     releases = (rs or {}).get("releases") or []
     out["n_releases"] = len(releases)
-    keyfields = ("isrc", "barcode", "catalognum", "mb_release_group_id",
-                 "mb_release_id")
+    # Take the field names from the CLI's own mirror of
+    # referenceset._EVIDENCE_KEYS (seekr:3006) rather than restating them: an
+    # earlier draft looked for `mb_release_id`/`mb_release_group_id`, which do
+    # not exist, so every folder scored 0 keyed and would have been blocked.
+    # `referenceset` itself is not in the agent image; the CLI's mirror is.
+    keyfields = tuple(cli._EVIDENCE_KEYS)
     out["n_keyed"] = sum(1 for r in releases if any(r.get(k) for k in keyfields))
     out["keys"] = [{k: r[k] for k in ("title",) + keyfields if r.get(k)}
                    for r in releases]
+    # NOT computed here: whether these releases can reach MIN_CORROBORATION.
+    # That is identityproof.release_key's job and it is server-side, absent
+    # from this image. Reimplementing its priority order would be a second
+    # hand-copy to drift out of step (matching.py is the precedent). The rule
+    # is in the runbook: distinct RELEASES corroborate, two rips of one record
+    # do not, and stage 1b is worth exactly one fact however many there are.
 print(json.dumps(out, default=str))
 """
 
@@ -387,9 +397,10 @@ def assess(artist: dict, probe: dict) -> tuple[list[str], list[str]]:
     if probe.get("n_keyed", 0) < 1:
         blockers.append(
             f"no release in this folder carries an evidence key "
-            f"(isrc/barcode/catalognum/mb id): {probe.get('n_releases', 0)} "
-            f"releases read, 0 keyed. A5 would refuse for want of evidence "
-            f"and the run would prove nothing about proving")
+            f"(artist_id/release_id/release_group_id/isrc/barcode/"
+            f"catalognum/track_titles): {probe.get('n_releases', 0)} releases "
+            f"read, 0 keyed. A5 would refuse for want of evidence and the run "
+            f"would prove nothing about proving")
     if artist.get("wanted"):
         blockers.append(
             f"{artist['wanted']} albums are WANTED on this artist; deleting "
