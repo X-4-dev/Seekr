@@ -1201,6 +1201,38 @@ def _m028_identity_findings(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m029_track_duration(conn: sqlite3.Connection) -> None:
+    """The per-track duration every source was already sending us.
+
+    Deezer returns `duration` (integer seconds) in the same `/album/{id}/tracks`
+    item the parser took `disk_number`, `track_position` and `title` from;
+    Discogs writes it as "m:ss" text on each tracklist entry; MusicBrainz sends
+    `length` in milliseconds on the track and again on its recording. All three
+    parsers read the other fields out of those payloads and dropped this one,
+    which is why 5.7.1 records stage 3 as unbuildable for want of durations to
+    compare -- the data was fetched and paid for the whole time.
+
+    NULL, not 0, for a track whose source gives no duration. The distinction is
+    load-bearing rather than tidy: `identityproof._durationed` drops a track
+    that carries no duration, because a title-only comparison is a name
+    judgement wearing a tracklist's clothes -- but a zero would NOT be dropped,
+    and would compare equal to every other zero. A DEFAULT 0 here would quietly
+    make every un-synced track a zero-second one.
+
+    Nothing is back-filled. The value is not derivable from what is stored, and
+    the next track sync of each album fills it from the payload already being
+    fetched -- the same rule m025 states for `discogs_release_id`.
+
+    No index. Nothing looks a track up BY its duration; stage 3 reads a whole
+    album's tracklist by `album_id`, which `idx_tracks_album_id` already serves.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE tracks ADD COLUMN duration_s INTEGER;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1230,6 +1262,7 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("026_album_provenance", _m026_album_provenance, False),
     ("027_import_drops", _m027_import_drops, False),
     ("028_identity_findings", _m028_identity_findings, False),
+    ("029_track_duration", _m029_track_duration, False),
 ]
 
 

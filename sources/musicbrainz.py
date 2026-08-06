@@ -148,6 +148,35 @@ def _normalize_release(release: dict) -> Optional[dict]:
     }
 
 
+def _duration_seconds(track: dict) -> Optional[int]:
+    """A MusicBrainz track's duration in seconds.
+
+    MB reports `length` in MILLISECONDS, and that is the whole hazard: read
+    as seconds every value is 1000x too large and agrees with nothing, which
+    is worse than an absent duration because it looks like data.
+
+    Falls back to the recording's length — a track can carry none while the
+    recording it points at does. Rounds rather than truncating, because MB
+    stores real measured lengths against sources that store whole seconds,
+    and truncation biases every comparison the same way.
+
+    None for absent or unusable, never 0.
+    """
+    for value in (track.get("length"),
+                  (track.get("recording") or {}).get("length")):
+        try:
+            ms = int(value)
+        except (TypeError, ValueError):
+            continue
+        if ms > 0:
+            # Half-UP explicitly. The stdlib `round` is banker's rounding, so
+            # 224500 ms would give 224 rather than 225 — harmless against
+            # stage 3's tolerance, but a surprise sitting under a docstring
+            # that says "rounds", and one nobody would look for twice.
+            return int(ms / 1000.0 + 0.5)
+    return None
+
+
 class MusicBrainzClient(BaseClient):
     def __init__(
         self,
@@ -745,6 +774,7 @@ class MusicBrainzClient(BaseClient):
                     medium_number=mn,
                     position=pos,
                     title=title,
+                    duration_s=_duration_seconds(track),
                 ))
 
         return tracks if tracks else None

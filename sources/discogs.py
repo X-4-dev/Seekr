@@ -652,6 +652,33 @@ def _iter_track_entries(
             yield from _iter_track_entries(entry.get("sub_tracks"), depth + 1)
 
 
+def _duration_seconds(value) -> Optional[int]:
+    """Discogs writes a duration as text — "4:32", "1:02:33", or "".
+
+    Unlike Deezer's integer seconds this needs parsing, and the hour form is
+    not optional: a DJ mix or a live set read as m:ss becomes 62 seconds and
+    agrees with nothing.
+
+    Returns None for absent or unparsable text — never 0. Discogs genuinely
+    holds no duration for a great many tracks, and a zero would be a
+    duration that compares equal to every other missing one.
+
+    Seconds past 59 ("0:75") are accepted rather than rejected: real Discogs
+    data carries them, they are unambiguous, and refusing them loses a
+    comparable track for nothing.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(p.strip().isdigit() for p in parts):
+        return None
+    total = 0
+    for part in parts:
+        total = total * 60 + int(part)
+    return total or None
+
+
 def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
     """
     Parse a Discogs tracklist into normalized RemoteTrack entries.
@@ -682,6 +709,7 @@ def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
             medium_number=medium,
             position=pos if pos is not None else 0,
             title=entry.get("title", "Unknown"),
+            duration_s=_duration_seconds(entry.get("duration")),
         ))
 
     # Renumber positions sequentially within each medium where missing/zero,

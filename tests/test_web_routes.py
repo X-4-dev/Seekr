@@ -28,6 +28,8 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+
+from sources import RemoteTrack
 from unittest.mock import patch
 
 try:
@@ -1020,9 +1022,30 @@ class UiPostTest(_RouteFixture):
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertIn("Fetch from sources", r.text)
 
+    def test_a_ui_fetch_stores_the_duration(self):
+        """The duration survives the UI's own fetch path — the one a person
+        triggers by hand, and the last of the three call sites to be
+        converted to `as_row`."""
+        album_id = self._bare_album()
+        remote = [RemoteTrack(medium_number=1, position=1, title="T1",
+                              duration_s=320)]
+        with self._no_csrf(),              patch.object(web, "fetch_tracks_for_single_album",
+                          return_value=remote):
+            self.client.post(f"/ui/albums/{album_id}/tracks/fetch",
+                             headers=_HEADERS)
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT duration_s FROM tracks WHERE album_id = ?",
+                (album_id,)).fetchone()
+        self.assertEqual(row["duration_s"], 320)
+
     def test_album_tracks_fetch_saves_and_renders(self):
         album_id = self._bare_album()
-        remote = [SimpleNamespace(medium_number=1, position=1, title="T1")]
+        # The REAL dataclass, not a SimpleNamespace stand-in. The fake had
+        # no `as_row`, which is the point: a stub that merely resembles the
+        # domain type cannot catch a field the production path relies on.
+        remote = [RemoteTrack(medium_number=1, position=1, title="T1",
+                              duration_s=320)]
         with self._no_csrf(), \
              patch.object(web, "fetch_tracks_for_single_album",
                           return_value=remote):
@@ -7027,3 +7050,4 @@ class MixedDiscographyRouteTest(_RouteFixture):
 
 if __name__ == "__main__":
     unittest.main()
+

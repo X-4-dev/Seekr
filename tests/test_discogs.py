@@ -1004,3 +1004,61 @@ class SearchByCatnoLabelTest(_CacheIsolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackDurationTest(unittest.TestCase):
+    """Discogs writes a duration as "m:ss", which is a string and not a count.
+
+    The parser read `position` and `title` out of each entry and left this
+    behind. Unlike Deezer's integer seconds it needs parsing, and the formats
+    in real data are "4:32", "1:02:33" and "" — the last is a track Discogs
+    holds no duration for, which must not become 0.
+    """
+
+    def test_minutes_and_seconds(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": "4:32"}])
+        self.assertEqual(tracks[0].duration_s, 272)
+
+    def test_hours_minutes_and_seconds(self):
+        """A DJ mix or a live set runs past an hour. Parsed as m:ss it would
+        read as 62 seconds and agree with nothing."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "Set", "duration": "1:02:33"}])
+        self.assertEqual(tracks[0].duration_s, 3753)
+
+    def test_an_empty_duration_is_None_not_zero(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": ""}])
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_a_missing_duration_is_None(self):
+        tracks = _parse_tracklist([{"type_": "track", "position": "1", "title": "A"}])
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_junk_is_None_rather_than_an_exception(self):
+        for junk in ("?", "n/a", "4:", ":32", "4:xx", "-1:00"):
+            with self.subTest(junk=junk):
+                tracks = _parse_tracklist(
+                    [{"type_": "track", "position": "1", "title": "A", "duration": junk}])
+                self.assertIsNone(tracks[0].duration_s)
+
+    def test_whitespace_is_tolerated(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": " 3:07 "}])
+        self.assertEqual(tracks[0].duration_s, 187)
+
+    def test_seconds_past_59_are_still_read(self):
+        """Real Discogs data carries "0:75". It is sloppy but unambiguous,
+        and refusing it loses a comparable track for nothing."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": "0:75"}])
+        self.assertEqual(tracks[0].duration_s, 75)
+
+    def test_a_zero_length_duration_is_None(self):
+        """"0:00" parses cleanly to 0, which is the one value that must not
+        survive as a number: it would agree with every other zero."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A",
+              "duration": "0:00"}])
+        self.assertIsNone(tracks[0].duration_s)

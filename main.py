@@ -1876,11 +1876,7 @@ def fetch_album_tracks(album_id: int):
 
     db.save_tracks(
         album_id,
-        [{
-            "medium_number": t.medium_number,
-            "position": t.position,
-            "title": t.title,
-        } for t in tracks],
+        [x.as_row() for x in tracks],
     )
     return {
         "status": "ok",

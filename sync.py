@@ -438,11 +438,7 @@ def _fetch_one_album_tracks(
             return False
         db.save_tracks(
             album["id"],
-            [{
-                "medium_number": t.medium_number,
-                "position": t.position,
-                "title": t.title,
-            } for t in tracks],
+            [x.as_row() for x in tracks],
         )
         return True
     except Exception:

@@ -3860,6 +3860,11 @@ class Database:
         Renumbering preserves input order and only kicks in for a medium
         that actually has a collision or a non-positive position — a
         clean tracklist keeps its source positions verbatim.
+
+        `duration_s` is read with `.get`, not indexed: it arrives from three
+        call sites and one of them predating the key must store NULL rather
+        than raise. NULL is also what an absent duration MEANS — 0 is a
+        duration, and would compare equal to every other missing one (m029).
         """
         # Group by medium, preserving input order within each medium.
         by_medium: dict[int, list[dict]] = {}
@@ -3875,7 +3880,8 @@ class Database:
             )
             for i, t in enumerate(items, start=1):
                 pos = i if needs_renumber else t["position"]
-                normalized.append((album_id, medium, pos, t["title"]))
+                normalized.append((album_id, medium, pos, t["title"],
+                                   t.get("duration_s")))
 
         with self._tx() as conn:
             conn.execute("DELETE FROM tracks WHERE album_id = ?", (album_id,))
@@ -3883,8 +3889,8 @@ class Database:
                 conn.executemany(
                     """
                     INSERT INTO tracks
-                        (album_id, medium_number, position, title)
-                    VALUES (?, ?, ?, ?)
+                        (album_id, medium_number, position, title, duration_s)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
                     normalized,
                 )

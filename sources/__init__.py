@@ -126,11 +126,41 @@ class RemoteAlbum:
 
 @dataclass(slots=True)
 class RemoteTrack:
-    """Normalized track record returned by a source's fetch_tracks()."""
+    """Normalized track record returned by a source's fetch_tracks().
+
+    `duration_s` is the field `identityproof.tracklists_agree` compares on,
+    and it is what durations are FOR here: two artists with a same-titled
+    track rarely agree within a couple of seconds, so a title-only comparison
+    is a name judgement wearing a tracklist's clothes.
+
+    **None means the source gave no duration. It never means zero.** A track
+    with no duration cannot participate in a comparison; a zero would
+    participate, and agree with every other zero.
+    """
 
     medium_number: int
     position: int
     title: str
+    #: Defaulted, because three parsers and their tests construct this
+    #: positionally, and a required field would have made adding it a
+    #: rewrite of every call site rather than a change to what they read.
+    duration_s: Optional[int] = None
+
+    def as_row(self) -> dict:
+        """The shape `db.save_tracks` stores.
+
+        Lives here rather than at each call site because there are THREE
+        (sync, main, web) and they were identical, field for field — so
+        adding `duration_s` meant editing all three and leaving the next one
+        to drift. `matching.py` is this project's standing example of what
+        that costs.
+        """
+        return {
+            "medium_number": self.medium_number,
+            "position": self.position,
+            "title": self.title,
+            "duration_s": self.duration_s,
+        }
 
 
 @dataclass(slots=True)

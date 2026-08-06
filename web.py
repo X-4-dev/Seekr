@@ -4108,11 +4108,7 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
         if tracks:
             db.save_tracks(
                 album_id,
-                [{
-                    "medium_number": t.medium_number,
-                    "position": t.position,
-                    "title": t.title,
-                } for t in tracks],
+                [t.as_row() for t in tracks],
             )
     return templates.TemplateResponse(
         request,

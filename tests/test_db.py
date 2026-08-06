@@ -2330,3 +2330,70 @@ class SearchCatalogueTest(_DBFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaveTracksDurationTest(_DBFixture):
+    """save_tracks persists the duration the parsers now read.
+
+    The dict key is optional on purpose: three call sites build these dicts
+    and a required key would make an older caller raise rather than simply
+    store nothing.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="A")
+        self.db.upsert_albums(self.artist_id, [_album_record("T")])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+
+    def _tracks(self):
+        with self.db._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT title, duration_s FROM tracks WHERE album_id = ? "
+                "ORDER BY position", (self.album_id,))]
+
+    def test_it_stores_the_duration(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One",
+             "duration_s": 320},
+        ])
+        self.assertEqual(self._tracks()[0]["duration_s"], 320)
+
+    def test_a_caller_that_omits_it_stores_NULL(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"},
+        ])
+        self.assertIsNone(self._tracks()[0]["duration_s"])
+
+    def test_an_explicit_None_stores_NULL(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One",
+             "duration_s": None},
+        ])
+        self.assertIsNone(self._tracks()[0]["duration_s"])
+
+    def test_the_duration_survives_renumbering(self):
+        """Renumbering rebuilds the insert tuples. A duration read from the
+        wrong index would attach one track's length to another's title —
+        which is the pairing hazard `tracks_from_release` documents."""
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 0, "title": "One",
+             "duration_s": 111},
+            {"medium_number": 1, "position": 0, "title": "Two",
+             "duration_s": 222},
+        ])
+        self.assertEqual(
+            [(t["title"], t["duration_s"]) for t in self._tracks()],
+            [("One", 111), ("Two", 222)])
+
+    def test_the_row_shape_comes_from_RemoteTrack_itself(self):
+        """The three call sites built this dict by hand and identically. The
+        conversion now lives on the dataclass so a fourth field cannot be
+        added to two of them and forgotten in the third."""
+        from sources import RemoteTrack
+        self.db.save_tracks(self.album_id, [
+            RemoteTrack(medium_number=1, position=1, title="One",
+                        duration_s=320).as_row(),
+        ])
+        self.assertEqual(self._tracks(), [{"title": "One", "duration_s": 320}])

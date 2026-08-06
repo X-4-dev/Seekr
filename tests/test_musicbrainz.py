@@ -984,3 +984,60 @@ class ArtistByUrlTest(_CacheIsolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackDurationTest(unittest.TestCase):
+    """MusicBrainz reports `length` in MILLISECONDS.
+
+    That is the one thing to get right here: taken as seconds, every MB
+    duration is 1000x too large and agrees with nothing — which is worse
+    than having no duration at all, because it looks like data.
+    """
+
+    def _release(self, track):
+        return {"media": [{"position": 1, "tracks": [track]}]}
+
+    def test_milliseconds_become_seconds(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._release(
+                {"position": 1, "title": "One More Time", "length": 320000})):
+            tracks = client._tracks_from_release("rel-1")
+        self.assertEqual(tracks[0].duration_s, 320)
+
+    def test_it_rounds_rather_than_truncating(self):
+        """MB stores real measured lengths, so 224500 ms is 224.5 s. Rounding
+        keeps it within stage 3's tolerance of a source that stores whole
+        seconds; truncating biases every comparison one way.
+
+        The exact-half input is pinned deliberately: the stdlib `round` is
+        banker's rounding and answers 224 here, so this fails if anyone
+        swaps the explicit half-up back for it."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._release(
+                {"position": 1, "title": "X", "length": 224500})):
+            tracks = client._tracks_from_release("rel-1")
+        self.assertEqual(tracks[0].duration_s, 225)
+
+    def test_it_falls_back_to_the_recordings_length(self):
+        """A track can carry no length of its own while its recording does."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._release(
+                {"position": 1, "title": "X",
+                 "recording": {"title": "X", "length": 180000}})):
+            tracks = client._tracks_from_release("rel-1")
+        self.assertEqual(tracks[0].duration_s, 180)
+
+    def test_no_length_anywhere_is_None(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._release(
+                {"position": 1, "title": "X"})):
+            tracks = client._tracks_from_release("rel-1")
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_a_null_length_is_None_not_zero(self):
+        """MB sends `"length": null` for a track whose duration is unknown."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=self._release(
+                {"position": 1, "title": "X", "length": None})):
+            tracks = client._tracks_from_release("rel-1")
+        self.assertIsNone(tracks[0].duration_s)

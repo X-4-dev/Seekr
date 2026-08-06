@@ -104,6 +104,20 @@ def _normalize_track(raw: Optional[dict]) -> Optional[dict]:
     }
 
 
+def _duration_seconds(value) -> Optional[int]:
+    """Deezer's per-track `duration`, in whole seconds.
+
+    Already an integer count in the payload, so this only guards the shape.
+    Returns None for anything unusable — never 0, which is a duration and
+    would compare equal to every other unusable track.
+    """
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
+
+
 class DeezerClient(BaseClient):
     def __init__(
         self,
@@ -369,6 +383,7 @@ class DeezerClient(BaseClient):
                     medium_number=int(item.get("disk_number") or 1),
                     position=int(item.get("track_position") or 0),
                     title=item.get("title", "Unknown"),
+                    duration_s=_duration_seconds(item.get("duration")),
                 ))
             url = data.get("next")
             params = None
@@ -414,6 +429,7 @@ class DeezerClient(BaseClient):
                 medium_number=int(item.get("disk_number") or 1),
                 position=int(item.get("track_position") or 0) or i,
                 title=item.get("title", "Unknown"),
+                duration_s=_duration_seconds(item.get("duration")),
             )
             for i, item in enumerate(items, start=1)
         ]

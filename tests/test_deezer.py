@@ -657,3 +657,64 @@ class SearchTrackTest(_CacheIsolated):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackDurationTest(unittest.TestCase):
+    """Deezer serves a duration in the very payload the parser already reads.
+
+    `/album/{id}/tracks` returns `"duration": 320` alongside `disk_number`,
+    `track_position` and `title`, and the parser took the other three and
+    dropped this one. Stage 3 was recorded as unbuildable because
+    `RemoteTrack` had no duration to compare — the data was there and paid
+    for the whole time.
+    """
+
+    def test_the_duration_is_kept(self):
+        client = _make_client()
+        body = {"data": [{"title": "One More Time", "disk_number": 1,
+                          "track_position": 1, "duration": 320}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(302127)
+        self.assertEqual(tracks[0].duration_s, 320)
+
+    def test_a_missing_duration_is_None_not_zero(self):
+        """Zero is a duration; None is the absence of one. Stage 3 skips a
+        track it cannot compare, and a zero would compare — wrongly, against
+        every other zero."""
+        client = _make_client()
+        body = {"data": [{"title": "X", "disk_number": 1, "track_position": 1}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_an_unparsable_duration_is_None_rather_than_an_exception(self):
+        client = _make_client()
+        body = {"data": [{"title": "X", "duration": "not a number"}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_the_inline_fallback_keeps_it_too(self):
+        """The fallback path is a second parser of the same shape. It dropped
+        position handling once already, which is why it has its own test."""
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"error": {"type": "DataException", "code": 800}}
+            return {"tracks": {"data": [{"title": "A", "duration": 210}]}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            tracks = client.fetch_tracks(10543632)
+        self.assertEqual(tracks[0].duration_s, 210)
+
+    def test_a_zero_duration_is_None(self):
+        """Deezer returns `"duration": 0` for tracks it has no length for.
+        Kept as 0 it would compare equal to every other zero-length track and
+        agree with all of them."""
+        client = _make_client()
+        body = {"data": [{"title": "X", "duration": 0}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)
