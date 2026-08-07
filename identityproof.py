@@ -33,6 +33,16 @@ REFUSED = "refused"
 #: purpose (ORIGIN_OVERLAP vs ORIGIN_PROVED).
 STAGE_OVERLAP = "overlap"
 
+#: Stage 3: the SAME evidence class as STAGE_OVERLAP -- the candidate's
+#: catalogue contains a release we already attribute here -- established at a
+#: higher resolution, by comparing our tracklist against theirs rather than
+#: their titles against ours. It therefore maps to the same ORIGIN_OVERLAP:
+#: inventing a fourth origin would need a migration and would split one
+#: evidence class across two column values, which is the thing
+#: `_origin_for`'s docstring warns about from the other direction. The STAGE
+#: is what distinguishes them, and it is what the census and the logs read.
+STAGE_TRACKLIST = "tracklist"
+
 
 @dataclass
 class Candidate:
@@ -81,7 +91,8 @@ class Verdict:
         data. Filling it with a different kind of evidence would corrupt the
         one number that decision rests on.
         """
-        return self.status == PROVED and self.stage == STAGE_OVERLAP
+        return (self.status == PROVED
+                and self.stage in (STAGE_OVERLAP, STAGE_TRACKLIST))
 
 
 def refuse(reason: str) -> Verdict:
@@ -258,6 +269,26 @@ def corroborate(candidates: list) -> Verdict:
 # ---------------------------------------------------------------------------
 
 
+def tracklist_verdict(source: str, winner_id: str, title: str,
+                      matched: int, of: int) -> Verdict:
+    """A tie broken at level 3: our tracklist found in their catalogue.
+
+    Reached only where level 1 tied -- both candidates hold a release with one
+    of our titles, so titles cannot discriminate and something else must. The
+    evidence names the record that decided and how much of it agreed, because
+    an acceptance writes an id and nothing else.
+
+    `is_overlap` is deliberately True: this is the same question level 1 asks,
+    answered better, and `sync._origin_for` stamps both ORIGIN_OVERLAP.
+    """
+    return Verdict(
+        status=PROVED, source=source, artist_id=str(winner_id),
+        stage=STAGE_TRACKLIST,
+        key=f"tracklist:{winner_id}",
+        evidence=[f"tracklist:{title}={matched}/{of} tracks"],
+    )
+
+
 def overlap_verdict(source: str, winner_id: str, overlaps: dict) -> Verdict:
     """A tie broken by catalogue overlap, as a Verdict.
 
@@ -289,26 +320,44 @@ def overlap_verdict(source: str, winner_id: str, overlaps: dict) -> Verdict:
 #: Seconds of duration difference still treated as the same recording, when
 #: comparing a whole TRACKLIST against a candidate's release.
 #:
-#: PROVISIONAL. P0.3 derives this from a labelled sample of ~100 release
-#: pairs, half known-same and half known-different. Picking it up front is
-#: the invention this design exists to avoid, so it ships named rather than
-#: as a literal, and P0.3 tunes a number instead of redesigning anything.
+#: DERIVED BY P0.3, 2026-08-07 (was a guess of 3). 340 labelled release
+#: pairs, three negative classes, `tools/probe_p03_thresholds.py`.
+#:
+#: Chosen by sweeping 1/2/3/5/10s and reading EVERY false positive by hand.
+#: Up to and including 5s every false positive is a corpus mislabel -- two of
+#: them, `Trailerhead: Nu Epiq` against 'Nu Epiq' by Trailerhead, and
+#: `Hangable Auto Bulb EP` against Aphex Twin's 'Hangable Auto Bulb', both
+#: the same record under a different credit. **At 10s the first genuine error
+#: appears**: `The Blues And The Abstract Truth` matched to another artist's
+#: record of the same name. So 5 is the loosest setting with no real false
+#: positive, and it is not free to be tighter -- 1s costs 9 true matches out
+#: of 74, most of them Discogs, whose durations arrive as rounded "m:ss".
 #:
 #: This is NOT trackbridge.BRIDGE_DURATION_TOLERANCE_S. That one matches a
 #: single track against a search hit; this compares a tracklist against a
-#: release. Same value today, different questions, different populations --
-#: they must never share a constant (5.7).
-TRACK_DURATION_TOLERANCE_S = 3
+#: release. Different questions, different populations -- they must never
+#: share a constant (5.7), and they no longer share a value either.
+TRACK_DURATION_TOLERANCE_S = 5
 
 #: Share of OUR COMPARABLE tracks that must appear in the candidate's
 #: release. Containment, not equality: a reissue legitimately carries bonus
-#: tracks and our folder can be missing one. PROVISIONAL -- P0.3 derives it.
-MIN_TRACKLIST_CONTAINMENT = 0.6
+#: tracks and our folder can be missing one.
+#:
+#: DERIVED BY P0.3 (was a guess of 0.6). At 0.70 with the floor below there
+#: is no genuine false positive on the corpus and recall is 60.8%; 0.60 and
+#: 0.50 each let a real one through, and 0.80 upward only costs matches.
+MIN_TRACKLIST_CONTAINMENT = 0.70
 
 #: Below this, a tracklist match is not evidence. 10,829 owned albums have
 #: two tracks or fewer, and a one-track "tracklist" agreeing proves almost
-#: nothing. PROVISIONAL -- P0.3 derives it.
-MIN_TRACKS_TO_COMPARE = 3
+#: nothing.
+#:
+#: DERIVED BY P0.3, and **this is the constant the guess got wrong**. The
+#: boundary is sharp and it does not move with the other two: at a floor of
+#: 5 or 6 the corpus yields ZERO genuine false positives at every containment
+#: from 0.70 up, and at 3 or 4 a real one leaks through at every one of them.
+#: Three tracks agreeing is not a tracklist agreeing.
+MIN_TRACKS_TO_COMPARE = 5
 
 
 def _norm_title(value: Optional[str]) -> str:

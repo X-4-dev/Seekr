@@ -23,7 +23,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, NamedTuple
 
 import art_cache
 import artistresolve
@@ -3728,6 +3728,62 @@ def _stage1_lookups(sources, release: dict, target_source: str) -> list:
     return out
 
 
+def _stage2c_composite_credit(releases: list, answers: list):
+    """Drop participation-only evidence from a composite credit (P0.6).
+
+    **The rule this implements is P0.6's, unchanged: identity comes from the
+    tag; names and credits test PARTICIPATION only.** A release whose own
+    credit names several artists -- `Moby & The Void Pacific Choir`,
+    `Edvard Grieg; Leif Ove Andsnes`, `Vangelis & Irene Papas` -- resolves at
+    a source to whichever of them that source chose to lead with. That is a
+    fact about the release. It is not evidence about which of them THIS ROW
+    is, and stage 2 was weighing it as though it were.
+
+    The row's identity is `artist_id`, the first entry of the credit, which is
+    what beets writes as the album artist and what every other stage is
+    anchored on. So a stage-1 answer keyed on a composite release is dropped
+    here, and what remains -- stage 0's tagged ids, stage 1 on single-artist
+    releases, and stage 1b's sibling of the row's own MBID -- is re-weighed by
+    the unchanged `corroborate`.
+
+    **It removes a rival; it never adds evidence.** The verdict that comes
+    back is whatever `corroborate` makes of what is left, which for the
+    commonest shape is PROVISIONAL: the id is attached and its catalogue is
+    quarantined. That is the right strength for this -- the measured cost of
+    refusing a composite credit is a 5.4% wrong-id rate against 19.5% for
+    single-name refusals, so the evidence is usually good and the quarantine
+    is the safety net for when it is not.
+
+    Returns a Verdict, or None when nothing changed -- no composite release,
+    nothing dropped, or nothing left to weigh. **Never returns a REFUSED
+    verdict**: leaving the caller's own refusal in place keeps its reason,
+    and replacing "two candidates tied" with "no candidate answered" would
+    lose why.
+    """
+    composite_keys = {
+        identityproof.release_key(r) for r in releases
+        if len(r.get("credited_artist_ids") or []) > 1
+    }
+    if not composite_keys:
+        return None
+
+    kept = [a for a in answers
+            if not (a[3] == "stage1" and a[2] in composite_keys)]
+    if len(kept) == len(answers) or not kept:
+        return None
+
+    verdict = identityproof.corroborate(identityproof.collect(kept))
+    if verdict.status == identityproof.REFUSED:
+        return None
+    log.info(
+        "stage 2c: %d stage-1 answer(s) came from composite credits and say "
+        "which artist the RELEASE leads with, not which one this row is — "
+        "%s=%s on the remaining evidence",
+        len(answers) - len(kept), verdict.source, verdict.artist_id,
+    )
+    return verdict
+
+
 #: Candidates whose discography stage 2b will fetch to break one tie. Every
 #: one is a full catalogue fetch, and a big reference set can produce many
 #: candidates, so an uncapped loop turns a single add into an outage. Four is
@@ -3741,16 +3797,56 @@ _OVERLAP_CANDIDATE_CAP = 4
 _OVERLAP_TITLE_PROBE = 100
 
 
-def _catalogue_titles(sources, target_source: str, artist_id) -> set:
-    """Normalized release titles from a candidate's catalogue at its own
-    source.
+class _ProbedCatalogue(NamedTuple):
+    """What one candidate's catalogue probe actually learned.
 
-    Best-effort: any failure returns an empty set, which
-    `artistresolve.choose_by_overlap` reads as "no evidence" rather than as a
-    reason to pick someone else. A probe that cannot answer must not decide,
-    and must not break the add it is advising -- stage 2b only ever runs when
-    the verdict is ALREADY a refusal, so a failed probe costs exactly what
-    today costs.
+    Two facts, and stage 2b is unsafe without either:
+
+    `titles` -- the normalized release titles read.
+
+    `truncated` -- whether the read stopped at `_OVERLAP_TITLE_PROBE` with
+    more possibly behind it. A truncated count is a LOWER BOUND, and the
+    difference matters because rivals are not the same size: Elton John has
+    12,756 Discogs releases against 395 for Brandi Carlile, so the same
+    hundred-album probe reads 0.8% of one catalogue and 100% of the other.
+    Treating both counts as measurements makes `choose_by_overlap` read that
+    asymmetry as evidence, and it does so in one direction -- toward whichever
+    artist has released less.
+    """
+    titles: set
+    truncated: bool
+    #: normalized title -> the id `fetch_tracks` wants for that release on
+    #: this source. Kept while the catalogue is already being walked so stage
+    #: 3 can target the ONE release a tie turns on, instead of walking again.
+    #: Required rather than defaulted: a NamedTuple default would be ONE dict
+    #: shared by every instance, and the only constructor already supplies it.
+    album_ids: dict
+
+
+def _catalogue_titles(sources, target_source: str, artist_id):
+    """A candidate's catalogue as a `_ProbedCatalogue`, or **None if the
+    source did not answer**.
+
+    That return type is the whole point. `choose_by_overlap` scores a
+    candidate by how many anchor titles its catalogue contains, so an empty
+    set is a zero -- and a zero says "we asked, and this catalogue holds none
+    of our releases". A probe that FAILED says nothing at all, and returning
+    an empty set for it makes an outage look like a tested-and-rejected
+    candidate. Its rival then wins strictly, on the add path, and a wrong
+    cross-ref id is written. Everywhere else in `prove_identity` a
+    SourceUnavailable propagates for exactly this reason; this is the one
+    place that swallowed it.
+
+    The distinction costs nothing, because all three clients already draw it:
+    an artist the source does not know yields NOTHING without raising
+    (Deezer's code-800 envelope, a Discogs/MusicBrainz 404), and only a
+    transport or quota fault raises. So an id that does not resolve at all
+    remains the free discriminator 5.7.2 names, while an id we could not
+    reach abstains.
+
+    A partial page counts as unanswered too: pagination raising at page
+    three leaves a truncated catalogue, which understates overlap in exactly
+    the direction that loses the tie.
 
     `classify=False` on Discogs for the reason `_anchor_titles` records: with
     it on, Discogs pays a release lookup PER MASTER to type it, which turns a
@@ -3758,24 +3854,148 @@ def _catalogue_titles(sources, target_source: str, artist_id) -> set:
     """
     client = getattr(sources, target_source, None)
     if client is None:
-        return set()
+        # Not a catalogue of zero releases -- a question nobody was asked.
+        return None
     kwargs = {"classify": False} if target_source == "discogs" else {}
     try:
         titles = set()
+        album_ids: dict = {}
+        read = 0
         for item in itertools.islice(
             client.list_albums(int(artist_id), **kwargs),
             _OVERLAP_TITLE_PROBE,
         ):
+            read += 1
             # Discogs yields (album, master_id); Deezer yields the album.
             album = item[0] if isinstance(item, tuple) else item
             norm = normalize_title(getattr(album, "title", "") or "")
             if norm:
                 titles.add(norm)
-        return titles
+                # Discogs' fetch_tracks takes the MASTER id, which is the
+                # second element of the tuple; source_album_id is the RELEASE
+                # and the two id spaces overlap on unrelated records
+                # (DiscogsClient.list_albums says so). Deezer's takes the
+                # album id, which is source_album_id. Getting this pair the
+                # wrong way round would fetch another artist's tracklist and
+                # compare it in good faith.
+                ident = (item[1] if isinstance(item, tuple)
+                         else getattr(album, "source_album_id", None))
+                if ident is not None:
+                    album_ids.setdefault(norm, ident)
+        # ITEMS read, not distinct titles. A back catalogue of a hundred
+        # reissues under three names is still a truncated read, and counting
+        # titles would call it complete -- reintroducing the bias on exactly
+        # the reissue-heavy discographies where it bites hardest. Reading
+        # exactly the cap is treated as truncated without spending a request
+        # to find out: the iterator is lazy, so asking for one more item
+        # fetches the next page, and an artist with exactly `cap` releases is
+        # rare enough that abstaining on it costs less than that page.
+        return _ProbedCatalogue(titles, read >= _OVERLAP_TITLE_PROBE,
+                                album_ids)
     except Exception:
         log.info("stage 2b: catalogue probe failed for %s:%s",
                  target_source, artist_id, exc_info=True)
-        return set()
+        return None
+
+
+#: Shared titles tried per candidate before stage 3 gives up. Each one is a
+#: tracklist fetch. A rival sharing ten titles must not cost ten requests, and
+#: the first comparable one is as good as the tenth -- they are all releases
+#: we already attribute here.
+_STAGE3_TITLE_PROBE = 3
+
+
+def _candidate_tracks(sources, target_source: str, album_id):
+    """A candidate release's tracklist, or None if the source did not answer.
+
+    Same contract and same reason as `_catalogue_titles`: None means we could
+    not look, and the caller must abstain rather than let the rival that DID
+    answer win by default. An empty tracklist is not evidence of disagreement
+    either -- it is a release the source holds no tracks for -- so it also
+    returns None rather than an empty list that would compare as a mismatch.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return None
+    try:
+        tracks = client.fetch_tracks(album_id)
+    except Exception:
+        log.info("stage 3: tracklist probe failed for %s:%s",
+                 target_source, album_id, exc_info=True)
+        return None
+    if not tracks:
+        return None
+    return [{"title": t.title, "duration_s": t.duration_s} for t in tracks]
+
+
+def _stage3_tracklists(sources, target_source: str, releases: list,
+                       catalogues: dict, tied: list):
+    """Break an EQUAL-overlap tie on tracklists (5.7.2 level 3).
+
+    The question is unchanged and it is still not about names: does this
+    candidate's catalogue contain OUR record? Level 1 asked it of titles and
+    both rivals answered yes, which is no evidence. This asks it of the
+    tracklist, where P0.3 measured 97.3% precision against 68.4% for titles
+    alone (C94/C95) -- durations are the whole difference, which is why
+    `_durationed` drops a track that carries none.
+
+    Returns a Verdict or None. **Two survivors returns None**, not a pick:
+    5.8's "never a silent pick" applies here exactly as it does above, and a
+    record both artists really do carry -- a split single, a shared live set
+    -- must leave the refusal standing.
+
+    An unanswered probe abstains for the whole comparison rather than
+    conceding, for the reason C86 records one level down: a rival we could not
+    read has not been beaten.
+    """
+    ours_by_title = {}
+    for release in releases:
+        title = normalize_title(release.get("title") or "")
+        if not title:
+            continue
+        tracks = identityproof.tracks_from_release(release)
+        if len(identityproof._durationed(tracks)) >= \
+                identityproof.MIN_TRACKS_TO_COMPARE:
+            ours_by_title.setdefault(title, tracks)
+    if not ours_by_title:
+        # The reference set carries no comparable tracklist. Until the
+        # 2026-08-07 change to `_fill_track_signals` this was EVERY tie
+        # (C96), so the guard is also the regression test for that.
+        log.info("stage 3 skipped for %s: no reference release carries %d "
+                 "durationed tracks", target_source,
+                 identityproof.MIN_TRACKS_TO_COMPARE)
+        return None
+
+    survivors: list = []
+    for cid in tied:
+        probe = catalogues.get(cid)
+        if probe is None:
+            continue
+        shared = sorted(probe.titles & set(ours_by_title))[:_STAGE3_TITLE_PROBE]
+        for title in shared:
+            album_id = probe.album_ids.get(title)
+            if album_id is None:
+                continue
+            theirs = _candidate_tracks(sources, target_source, album_id)
+            if theirs is None:
+                log.info("stage 3 abstained for %s: %s did not answer for "
+                         "%r, so the tie is undecided rather than decided by "
+                         "an outage", target_source, cid, title)
+                return None
+            ours = ours_by_title[title]
+            if identityproof.tracklists_agree(ours, theirs):
+                survivors.append((cid, title, len(theirs), len(ours)))
+                break
+
+    if len(survivors) != 1:
+        log.info("stage 3 refused for %s: %d of %d tied candidates match our "
+                 "tracklist", target_source, len(survivors), len(tied))
+        return None
+    cid, title, matched, of = survivors[0]
+    log.info("stage 3 broke a tie for %s: %s holds our %r tracklist",
+             target_source, cid, title)
+    return identityproof.tracklist_verdict(
+        target_source, cid, title, matched, of)
 
 
 def _stage2b_overlap(sources, target_source: str, releases: list,
@@ -3808,8 +4028,54 @@ def _stage2b_overlap(sources, target_source: str, releases: list,
         str(cid): _catalogue_titles(sources, target_source, cid)
         for cid in probed
     }
+    # ANY unanswered rival ends it. Not "drop that one and judge the rest":
+    # the catalogue we could not see is the one that might have held more of
+    # our releases, so a win over it is not a strict win over anything. The
+    # tie exists because two ids each carry a fact, and a rival that has not
+    # been looked at has not been beaten.
+    unanswered = sorted(cid for cid, titles in candidate_titles.items()
+                        if titles is None)
+    if unanswered:
+        log.info(
+            "stage 2b abstained for %s: %s did not answer, so the tie is "
+            "undecided rather than decided by an outage",
+            target_source, ", ".join(unanswered),
+        )
+        return None
+
     winner, evidence = artistresolve.choose_by_overlap(
-        anchor, candidate_titles)
+        anchor, {cid: probe.titles for cid, probe in candidate_titles.items()})
+
+    # Level 3 (5.7.2, 5.7.6): an EQUAL overlap means both rivals hold a
+    # release with one of our titles, so titles have said all they can say.
+    # That is the one refusal a tracklist can turn into an answer, and the
+    # only one it is offered: with NO shared title there is no release to
+    # fetch and finding one would be a name search.
+    if winner is None and evidence["reason"] == artistresolve.REASON_TIE:
+        decided = _stage3_tracklists(
+            sources, target_source, releases, candidate_titles,
+            [cid for cid, n in evidence["overlaps"].items()
+             if n == max(evidence["overlaps"].values())])
+        if decided is not None:
+            return decided
+
+    # A LOSER read only to the cap has not been beaten -- its count is a lower
+    # bound, and the releases the probe never reached are precisely where a
+    # collaboration or a deep-catalogue record sits. A truncated WINNER is
+    # fine: reading further can only raise the count that already won, and
+    # every rival was read to the same depth or exhausted.
+    if winner is not None:
+        blinded = sorted(cid for cid, probe in candidate_titles.items()
+                         if cid != winner and probe.truncated)
+        if blinded:
+            log.info(
+                "stage 2b abstained for %s: %s wins %s but %s was read only "
+                "to the %d-album cap, so its count is a floor and not a loss",
+                target_source, winner, evidence["overlaps"],
+                ", ".join(blinded), _OVERLAP_TITLE_PROBE,
+            )
+            return None
+
     if winner is None:
         log.info(
             "stage 2b refused for %s: %s (%d anchor titles, overlaps %s)",
@@ -3882,6 +4148,16 @@ def prove_identity(sources, reference_set, target_source: str, *,
             answers.append((sibling[0], sibling[1], sibling[2], "stage1b"))
             verdict = identityproof.corroborate(
                 identityproof.collect(answers))
+
+    # Stage 2c: a credit naming several artists makes a stage-1 answer a fact
+    # about the RELEASE, not about this row. Run BEFORE stage 2b, because it
+    # costs no request and because a tie it dissolves is one stage 2b must
+    # not then decide on catalogue size (C88's bias runs straight through
+    # this population).
+    if verdict.status == identityproof.REFUSED:
+        dissolved = _stage2c_composite_credit(releases, answers)
+        if dissolved is not None:
+            verdict = dissolved
 
     # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
     # because nothing leads. Catalogue overlap asks a different question of the

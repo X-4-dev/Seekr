@@ -277,7 +277,8 @@ class TracklistAgreementTest(unittest.TestCase):
 
     def test_identical_tracklists_agree(self):
         ours = self._tl(("One More Time", 320), ("Aerodynamic", 212),
-                        ("Digital Love", 301))
+                        ("Digital Love", 301), ("Harder Better", 224),
+                        ("Crescendolls", 231))
         self.assertTrue(identityproof.tracklists_agree(ours, list(ours)))
 
     def test_a_same_titled_track_with_a_different_duration_does_not_count(self):
@@ -291,13 +292,18 @@ class TracklistAgreementTest(unittest.TestCase):
         """A candidate's release legitimately carries bonus tracks, and our
         folder can be missing one. Requiring equality would reject the right
         artist for a reissue."""
-        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
-        theirs = self._tl(("A", 100), ("B", 200), ("C", 300),
-                          ("Bonus", 150), ("Live", 400))
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                        ("E", 500))
+        theirs = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                          ("E", 500), ("Bonus", 150), ("Live", 450))
         self.assertTrue(identityproof.tracklists_agree(ours, theirs))
 
     def test_below_the_containment_threshold_disagrees(self):
-        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400))
+        # Six comparable tracks, so this clears MIN_TRACKS_TO_COMPARE and
+        # fails on the SHARE alone -- otherwise it would pass for the floor's
+        # reason and stop testing containment at all.
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                        ("E", 500), ("F", 600))
         theirs = self._tl(("A", 100), ("Z", 999))
         self.assertFalse(identityproof.tracklists_agree(ours, theirs))
 
@@ -320,10 +326,14 @@ class TracklistAgreementTest(unittest.TestCase):
                 {"title": "C", "duration_s": None}]
         self.assertFalse(identityproof.tracklists_agree(ours, list(ours)))
 
-    def test_thresholds_are_named_constants_not_literals(self):
-        self.assertEqual(identityproof.TRACK_DURATION_TOLERANCE_S, 3)
-        self.assertEqual(identityproof.MIN_TRACKLIST_CONTAINMENT, 0.6)
-        self.assertEqual(identityproof.MIN_TRACKS_TO_COMPARE, 3)
+    def test_thresholds_are_the_ones_P0_3_DERIVED(self):
+        """Pinned to the measurement, not to a preference. P0.3 swept all
+        three over 340 labelled pairs and read every false positive by hand;
+        these are the loosest values with no genuine one. Changing them means
+        re-running `tools/probe_p03_thresholds.py`, not editing this line."""
+        self.assertEqual(identityproof.TRACK_DURATION_TOLERANCE_S, 5)
+        self.assertEqual(identityproof.MIN_TRACKLIST_CONTAINMENT, 0.70)
+        self.assertEqual(identityproof.MIN_TRACKS_TO_COMPARE, 5)
 
     def test_it_does_not_share_the_bridge_constant(self):
         """Section 5.7 is explicit that these are different thresholds on
@@ -338,18 +348,23 @@ class TracklistAgreementTest(unittest.TestCase):
 
     def test_titles_are_compared_case_and_whitespace_insensitively(self):
         ours = self._tl(("One More Time", 320), ("Aerodynamic", 212),
-                        ("Digital Love", 301))
+                        ("Digital Love", 301), ("Harder Better", 224),
+                        ("Crescendolls", 231))
         theirs = self._tl(("ONE  MORE TIME", 320), ("  aerodynamic ", 212),
-                          ("Digital Love", 301))
+                          ("Digital Love", 301), ("HARDER better", 224),
+                          ("crescendolls  ", 231))
         self.assertTrue(identityproof.tracklists_agree(ours, theirs))
 
     def test_the_tolerance_boundary_is_inclusive_and_bounded(self):
         """Exactly at the tolerance is the same recording; one second beyond
         it is not. Asserting both sides pins the comparison, so P0.3 can move
         the number and see what moves with it."""
-        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
-        at = self._tl(("A", 103), ("B", 203), ("C", 303))
-        beyond = self._tl(("A", 104), ("B", 204), ("C", 304))
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                        ("E", 500))
+        at = self._tl(("A", 105), ("B", 205), ("C", 305), ("D", 405),
+                      ("E", 505))
+        beyond = self._tl(("A", 106), ("B", 206), ("C", 306), ("D", 406),
+                          ("E", 506))
         self.assertTrue(identityproof.tracklists_agree(ours, at))
         self.assertFalse(identityproof.tracklists_agree(ours, beyond))
 
@@ -358,10 +373,12 @@ class TracklistAgreementTest(unittest.TestCase):
         folder where half the files lost their length tags would otherwise
         fail against its own correct release -- punishing the artist for our
         tagger rather than judging the candidate."""
-        ours = (self._tl(("A", 100), ("B", 200), ("C", 300))
-                + [{"title": "D", "duration_s": None},
-                   {"title": "E", "duration_s": None}])
-        theirs = self._tl(("A", 100), ("B", 200), ("C", 300))
+        ours = (self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                         ("E", 500))
+                + [{"title": "F", "duration_s": None},
+                   {"title": "G", "duration_s": None}])
+        theirs = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                          ("E", 500))
         self.assertTrue(identityproof.tracklists_agree(ours, theirs))
 
     def test_but_too_few_COMPARABLE_tracks_still_refuses(self):
@@ -378,10 +395,12 @@ class TracklistAgreementTest(unittest.TestCase):
         what refuses two survivors."""
         c = identityproof.Candidate(source="deezer", artist_id="27",
                                     stage="stage3")
-        ours = self._tl(("A", 100), ("B", 200), ("C", 300))
+        ours = self._tl(("A", 100), ("B", 200), ("C", 300), ("D", 400),
+                        ("E", 500))
         self.assertTrue(identityproof.verify_candidate(c, ours, list(ours)))
         self.assertFalse(identityproof.verify_candidate(
-            c, ours, self._tl(("Z", 1), ("Y", 2), ("X", 3))))
+            c, ours, self._tl(("Z", 1), ("Y", 2), ("X", 3), ("W", 4),
+                              ("V", 5))))
 
 
 class TracksFromReleaseTest(unittest.TestCase):

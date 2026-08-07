@@ -30,6 +30,14 @@ _SENTINEL_LABELS = {
 _STR_KEYS = ("title", "source", "artist_id", "release_id",
              "release_group_id", "isrc", "barcode", "catalognum", "label")
 
+#: Every MusicBrainz artist this release's OWN credit names, in the tagger's
+#: order, of which `artist_id` is the first. P0.6's signal: identity comes
+#: from the tag, and a credit naming several artists is a fact about the
+#: RELEASE rather than about the row. 9.7% of this collection's albums carry
+#: one. Absent for a single-artist credit, so its presence with two or more
+#: entries is the whole test.
+_LIST_ID_KEYS = ("credited_artist_ids",)
+
 #: A release carrying only a title is not evidence -- a title is what the
 #: name search already gives us, and section 0.5 rule 2 forbids evidence
 #: downstream of our own name search. Mirrored in the CLI as _EVIDENCE_KEYS.
@@ -55,6 +63,16 @@ def normalize(raw: Any) -> dict:
     out: dict = {}
     if not isinstance(raw, dict):
         return out
+
+    for key in _LIST_ID_KEYS:
+        raw_ids = raw.get(key)
+        if isinstance(raw_ids, (list, tuple)):
+            ids = [t for t in (_clean_str(v) for v in raw_ids) if t]
+            # A single-entry list says nothing a bare `artist_id` does not,
+            # and sending it would make "is this a composite credit?" a
+            # question about length rather than about presence.
+            if len(ids) > 1:
+                out[key] = ids
 
     for key in _STR_KEYS:
         cleaned = _clean_str(raw.get(key))

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import artistresolve
 import identityproof
+import referenceset
 import sync
 from sources import SourceUnavailable
 
@@ -462,32 +463,61 @@ class _Catalogue:
 
 class _DeezerWithCatalogue(_Deezer, _Catalogue):
     def __init__(self, by_isrc=None, catalogue=None, raises=None,
-                 catalogue_raises=None):
+                 catalogue_raises=None, catalogue_raises_for=None,
+                 tracks_by_album=None, tracks_raises=None):
         _Deezer.__init__(self, by_isrc=by_isrc, raises=raises)
+        self.tracks_by_album = tracks_by_album or {}
+        self.tracks_raises = tracks_raises
         self.by_artist = catalogue or {}
         self.catalogue_raises = catalogue_raises
+        # Per-id failure. The real client raises on a transport fault and
+        # yields NOTHING on a genuine "no such artist" (Deezer code 800), so
+        # a fake that can only fail globally cannot express the case that
+        # matters: one rival's catalogue unreachable while the other answers.
+        self.catalogue_raises_for = catalogue_raises_for or {}
         self.shape = "deezer"
 
     def list_albums(self, deezer_artist_id):
         self.calls.append(("list_albums", deezer_artist_id))
         if self.catalogue_raises:
             raise self.catalogue_raises
+        per_id = self.catalogue_raises_for.get(int(deezer_artist_id))
+        if per_id:
+            raise per_id
         for t in self.by_artist.get(int(deezer_artist_id), []):
-            yield SimpleNamespace(title=t, year=None, release_type="Album",
-                                  thumb=None, source_album_id=None)
+            # source_album_id is what stage 3 targets: the release carrying
+            # the shared title, fetched without a second catalogue walk.
+            yield SimpleNamespace(
+                title=t, year=None, release_type="Album", thumb=None,
+                source_album_id=f"{deezer_artist_id}:{t}")
+
+    def fetch_tracks(self, album_id):
+        self.calls.append(("fetch_tracks", album_id))
+        if self.tracks_raises:
+            raise self.tracks_raises
+        rows = self.tracks_by_album.get(str(album_id))
+        if rows is None:
+            return None
+        return [SimpleNamespace(medium_number=1, position=i + 1,
+                                title=t, duration_s=d)
+                for i, (t, d) in enumerate(rows)]
 
 
 class _DiscogsWithCatalogue(_Discogs):
     def __init__(self, by_barcode=None, catalogue=None, raises=None,
-                 catalogue_raises=None):
+                 catalogue_raises=None, catalogue_raises_for=None):
         _Discogs.__init__(self, by_barcode=by_barcode, raises=raises)
         self.by_artist = catalogue or {}
         self.catalogue_raises = catalogue_raises
+        self.catalogue_raises_for = catalogue_raises_for or {}
 
     def list_albums(self, artist_id, *, classify=True, known_types=None):
         self.calls.append(("list_albums", artist_id, classify))
         if self.catalogue_raises:
             raise self.catalogue_raises
+        per_id = self.catalogue_raises_for.get(int(artist_id))
+        if per_id:
+            raise per_id
         for t in self.by_artist.get(int(artist_id), []):
             yield (SimpleNamespace(title=t, year=None, release_type="Album",
                                    thumb=None, source_album_id=None), None)
@@ -687,6 +717,419 @@ class Stage2bDirectTest(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(got.artist_id, "11")
         self.assertTrue(got.is_overlap)
+
+
+class Stage2bOutageIsNotEvidenceTest(unittest.TestCase):
+    """A catalogue probe that did not answer must not decide the tie.
+
+    `choose_by_overlap` scores a candidate by `len(anchor & titles)`, so an
+    empty title set is a 0 — and a 0 is indistinguishable from "we asked and
+    this catalogue holds none of our releases". That equivalence was safe
+    where the function was born (MB namespace disambiguation, where every
+    candidate's titles came out of ONE already-fetched payload) and stops
+    being safe the moment each candidate costs its own request, which is
+    what stage 2b introduced.
+
+    The failure is silent and it lands on the correct id: the true artist's
+    discography 503s, the namesake answers with one matching title, and the
+    namesake wins strictly. Everywhere else in `prove_identity` a
+    SourceUnavailable propagates precisely so that an outage cannot become
+    evidence; stage 2b is the one place that caught it.
+
+    The distinction is available and free: all three clients already yield
+    NOTHING for an artist the source does not know (Deezer's code-800
+    envelope, a Discogs/MB 404) and RAISE for a transport fault. So an
+    answered-but-empty catalogue stays a real zero -- which is §5.7.2's
+    "one free discriminator, before any of this: an id that does not
+    resolve at all" -- while an unanswered one abstains.
+    """
+
+    _RELEASES = ({"title": "Alpha", "isrc": "AAA"},
+                 {"title": "Beta", "isrc": "BBB"})
+
+    def test_a_rival_that_did_not_answer_abstains_instead_of_conceding(self):
+        """The one that matters. 11 is the artist whose releases we hold;
+        its probe fails, 22 answers and happens to share one title. Before
+        the guard this returned 22 -- an outage promoted to a verdict, on
+        the add path, writing a wrong cross-ref id."""
+        sources = _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={22: ["Alpha", "Zeta"]},
+            catalogue_raises_for={11: SourceUnavailable("503")}))
+        v = sync.prove_identity(sources, _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertFalse(v.is_overlap)
+
+    def test_it_abstains_even_when_the_answering_rival_would_lose(self):
+        """Abstention is about what we could not see, not about who won. The
+        unseen catalogue is the one that might have held more of our
+        releases, so a win over it is not a strict win over anything."""
+        sources = _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Alpha", "Beta"]},
+            catalogue_raises_for={22: SourceUnavailable("503")}))
+        v = sync.prove_identity(sources, _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_an_id_the_source_does_not_know_is_still_a_real_zero(self):
+        """The other half, and it must not regress: a candidate the source
+        answers for with an EMPTY discography has been tested and found
+        wanting. That is evidence, and §5.7.2 counts it as the free
+        discriminator -- C85 saw it on 1 tie in 16."""
+        sources = _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Alpha", "Beta"], 22: []}))
+        v = sync.prove_identity(sources, _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(v.artist_id, "11")
+
+    def test_discogs_abstains_on_an_unanswered_probe_too(self):
+        client = _DiscogsWithCatalogue(
+            by_barcode={"1": {"artist_id": 11}, "2": {"artist_id": 22}},
+            catalogue={22: ["Alpha"]},
+            catalogue_raises_for={11: SourceUnavailable("503")})
+        v = sync.prove_identity(
+            _Sources(discogs=client),
+            _rs({"title": "Alpha", "barcode": "1"},
+                {"title": "Beta", "barcode": "2"}), "discogs")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_catalogue_titles_reports_not_answering_as_None(self):
+        """The distinction has to survive as a VALUE, not as a log line.
+        `None` means unanswered; `set()` means answered and empty. A helper
+        that returns `set()` for both cannot be used correctly by anyone."""
+        client = _DeezerWithCatalogue(
+            catalogue={22: []},
+            catalogue_raises_for={11: SourceUnavailable("503")})
+        sources = _Sources(deezer=client)
+        self.assertIsNone(sync._catalogue_titles(sources, "deezer", 11))
+        self.assertEqual(sync._catalogue_titles(sources, "deezer", 22).titles,
+                         set())
+
+    def test_a_missing_client_is_unanswered_not_empty(self):
+        """No client for the source is not a catalogue of zero releases."""
+        self.assertIsNone(
+            sync._catalogue_titles(_Sources(), "deezer", 11))
+
+
+class Stage2bTruncatedCatalogueTest(unittest.TestCase):
+    """A LOSER whose catalogue was truncated has not been beaten.
+
+    `_OVERLAP_TITLE_PROBE` reads the first N releases of each rival. For a
+    rival with N or fewer that is its whole catalogue; for a prolific one it
+    is a window. Measured on the ties this actually decides: Elton John has
+    12,756 Discogs releases and Moby 6,210, against 395 for Brandi Carlile
+    and 22 for The Void Pacific Choir -- so the probe read 0.8% of one
+    catalogue and 100% of the other, and `choose_by_overlap` read that
+    asymmetry as evidence.
+
+    The consequence is systematic and it favours the SMALLER catalogue: the
+    collaboration album we hold is exactly the release that sits deep in a
+    prolific artist's list, so it can only be found in the small rival. Six
+    hand-checked composite-credit decisions went that way, every loser a
+    prolific artist -- Moby beaten 6:0 by The Void Pacific Choir on a row
+    holding 107 owned Moby albums.
+
+    A truncated count is a LOWER BOUND, not a measurement. So:
+
+    - a truncated LOSER makes the comparison undecidable; reading further
+      could have raised its count past the winner's.
+    - a truncated WINNER is fine. More titles can only raise the count that
+      already won, and every rival was read to the same depth or exhausted.
+    """
+
+    _RELEASES = ({"title": "Alpha", "isrc": "AAA"},
+                 {"title": "Beta", "isrc": "BBB"})
+
+    def _sources(self, catalogue):
+        return _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue=catalogue))
+
+    def _full(self, n, *extra):
+        """A catalogue of exactly `n` items -- the probe cap, so the probe
+        cannot tell whether more follow and must assume they do."""
+        return [f"Filler {i}" for i in range(n)] + list(extra)
+
+    def test_a_losing_truncated_catalogue_abstains(self):
+        """The measured defect. 22 is small and holds one of our titles; 11
+        is prolific and its window holds none of them, which says nothing
+        about the 6,000 releases the probe never read."""
+        big = self._full(sync._OVERLAP_TITLE_PROBE)
+        v = sync.prove_identity(
+            self._sources({11: big, 22: ["Alpha"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_a_winning_truncated_catalogue_still_decides(self):
+        """Abstaining here would throw away the case stage 2b exists for: a
+        prolific artist who genuinely holds our releases. Reading further can
+        only raise a count that already won."""
+        big = self._full(sync._OVERLAP_TITLE_PROBE - 2, "Alpha", "Beta")
+        v = sync.prove_identity(
+            self._sources({11: big, 22: ["Zeta"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(v.artist_id, "11")
+
+    def test_two_short_catalogues_are_unaffected(self):
+        """The common case must not regress: both read whole, so both counts
+        are measurements and the strict win stands."""
+        v = sync.prove_identity(
+            self._sources({11: ["Alpha", "Beta"], 22: ["Zeta"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+
+    def test_truncation_is_counted_in_ITEMS_not_unique_titles(self):
+        """A catalogue of 100 releases under 3 distinct titles is still a
+        truncated read. Counting normalized titles would call it complete and
+        reintroduce the bias on exactly the reissue-heavy back catalogues
+        where it bites hardest."""
+        big = ["Same Record"] * sync._OVERLAP_TITLE_PROBE
+        v = sync.prove_identity(
+            self._sources({11: big, 22: ["Alpha"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_catalogue_titles_reports_truncation(self):
+        client = _DeezerWithCatalogue(catalogue={
+            11: self._full(sync._OVERLAP_TITLE_PROBE), 22: ["Alpha"]})
+        sources = _Sources(deezer=client)
+        self.assertTrue(sync._catalogue_titles(sources, "deezer", 11).truncated)
+        self.assertFalse(sync._catalogue_titles(sources, "deezer", 22).truncated)
+
+
+class Stage3TracklistTest(unittest.TestCase):
+    """Level 3, and it runs on exactly one thing level 1 cannot decide.
+
+    An EQUAL overlap means both candidates hold a release with one of our
+    titles -- "Greatest Hits", a self-titled record, or two artists who really
+    did both release something of that name. Titles have said all they can
+    say. Spec 5.7.4 counts 78 such ties.
+
+    P0.3 measured what the comparison is worth (C94/C95): titles AND durations
+    97.3% precision, titles alone 68.4% -- which is why `_durationed` drops a
+    track carrying no duration, and why this is level 3 and not level 2.
+
+    `no_overlap` is deliberately NOT reachable here: with no shared title
+    there is no release to fetch, and finding one would need a search, which
+    is the name lookup this design exists to remove.
+    """
+
+    _RELEASES = ({"title": "Greatest Hits", "isrc": "AAA",
+                  "track_titles": ["One", "Two", "Three", "Four", "Five"],
+                  "track_durations": [100, 200, 300, 400, 500]},
+                 {"title": "Beta", "isrc": "BBB"})
+
+    #: Both rivals hold a record called "Greatest Hits" -- a 1:1 overlap,
+    #: which level 1 reads as no evidence and refuses.
+    _TIED = {11: ["Greatest Hits"], 22: ["Greatest Hits"]}
+
+    _OURS = [("One", 100), ("Two", 200), ("Three", 300), ("Four", 400),
+             ("Five", 500)]
+
+    def _sources(self, catalogue, tracks, **kw):
+        return _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue=catalogue, tracks_by_album=tracks, **kw))
+
+    def test_the_tie_level_1_cannot_break_is_broken_by_the_tracklist(self):
+        v = sync.prove_identity(
+            self._sources(self._TIED, {
+                "11:Greatest Hits": self._OURS,
+                "22:Greatest Hits": [("Nope", 11), ("Zip", 22), ("Nada", 33),
+                                     ("Zilch", 44), ("None", 55)],
+            }), _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.artist_id, "11")
+        self.assertEqual(v.stage, identityproof.STAGE_TRACKLIST)
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(sync._origin_for(v), artistresolve.ORIGIN_OVERLAP)
+
+    def test_both_matching_refuses_rather_than_picking(self):
+        """Two survivors is 5.8's "never a silent pick". A record both really
+        do carry -- a split single, a shared live set -- must not resolve."""
+        v = sync.prove_identity(
+            self._sources(self._TIED, {"11:Greatest Hits": self._OURS,
+                                       "22:Greatest Hits": self._OURS}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_neither_matching_leaves_the_refusal(self):
+        v = sync.prove_identity(
+            self._sources(self._TIED, {
+                "11:Greatest Hits": [("A", 1), ("B", 2), ("C", 3), ("D", 4),
+                                     ("E", 5)],
+                "22:Greatest Hits": [("F", 6), ("G", 7), ("H", 8), ("I", 9),
+                                     ("J", 10)],
+            }), _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_an_unanswered_tracklist_abstains_rather_than_conceding(self):
+        """C86 again, one level up. A rival whose tracklist did not load has
+        not been beaten, and the one that did load must not win by default."""
+        v = sync.prove_identity(
+            self._sources(self._TIED, {"11:Greatest Hits": self._OURS},
+                          tracks_raises=SourceUnavailable("503")),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_our_release_without_durations_is_not_compared(self):
+        """The reference release must carry MIN_TRACKS_TO_COMPARE durationed
+        tracks. Without them this is a title-only comparison, measured at
+        68.4% precision (C95), and it must not decide -- nor pay a fetch to
+        find that out."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue=self._TIED,
+            tracks_by_album={"11:Greatest Hits": self._OURS})
+        v = sync.prove_identity(
+            _Sources(deezer=client),
+            _rs({"title": "Greatest Hits", "isrc": "AAA",
+                 "track_titles": ["One", "Two", "Three", "Four", "Five"]},
+                {"title": "Beta", "isrc": "BBB"}), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertNotIn("fetch_tracks", [c[0] for c in client.calls])
+
+    def test_a_STRICT_level_1_win_never_reaches_stage_3(self):
+        """Level 3 costs a fetch per rival. It is for what level 1 could not
+        decide, never a second opinion on what it could."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Greatest Hits"], 22: ["Nothing"]},
+            tracks_by_album={})
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.stage, identityproof.STAGE_OVERLAP)
+        self.assertNotIn("fetch_tracks", [c[0] for c in client.calls])
+
+    def test_no_overlap_at_all_never_reaches_stage_3(self):
+        """With no shared title there is no release to fetch, and finding one
+        would be a name search."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Other"], 22: ["Different"]}, tracks_by_album={})
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertNotIn("fetch_tracks", [c[0] for c in client.calls])
+
+    def test_the_fetches_are_capped_per_candidate(self):
+        """A candidate sharing many titles must not cost one fetch each."""
+        titles = [f"Shared {i}" for i in range(10)]
+        releases = [{"title": t, "isrc": f"K{i}",
+                     "track_titles": ["a", "b", "c", "d", "e"],
+                     "track_durations": [1, 2, 3, 4, 5]}
+                    for i, t in enumerate(titles)]
+        client = _DeezerWithCatalogue(
+            by_isrc={"K0": {"artist_id": 11}, "K1": {"artist_id": 22}},
+            catalogue={11: titles, 22: titles}, tracks_by_album={})
+        sync.prove_identity(_Sources(deezer=client), _rs(*releases), "deezer")
+        fetches = [c for c in client.calls if c[0] == "fetch_tracks"]
+        self.assertLessEqual(len(fetches), sync._STAGE3_TITLE_PROBE * 2)
+
+
+class Stage2cCompositeCreditTest(unittest.TestCase):
+    """P0.6's rule, applied to identification: identity comes from the tag,
+    and a credit naming several artists tests PARTICIPATION only.
+
+    A release credited `Moby & The Void Pacific Choir` resolves at a source to
+    whichever of the two that source led with. Stage 2 was weighing that as
+    evidence about which of them the ROW is, and it is not -- it is a fact
+    about the release. Measured: 9.7% of this collection's albums carry a
+    multi-artist credit, and composite-credit ties are 71% of Deezer's and 60%
+    of Discogs' (5.7.4).
+
+    Stage 2c drops those stage-1 answers and lets the unchanged `corroborate`
+    re-weigh what is left. It removes a rival; it never adds evidence.
+    """
+
+    #: One composite release and one ordinary one. The ISRCs resolve to
+    #: different ids, which is what makes the tie.
+    _RELEASES = (
+        {"title": "These Systems Are Failing", "isrc": "AAA",
+         "artist_id": "mb-moby",
+         "credited_artist_ids": ["mb-moby", "mb-choir"]},
+        {"title": "Play", "isrc": "BBB", "artist_id": "mb-moby"},
+    )
+
+    def _deezer(self, by_isrc, rels=None):
+        return _Sources(deezer=_Deezer(by_isrc=by_isrc),
+                        musicbrainz=_Mb(rels=rels))
+
+    def test_a_composite_credits_stage_1_answer_stops_outvoting_the_row(self):
+        """The shape the whole route exists for. The composite release
+        resolves to the collaborator (22); the ordinary one to the row (11).
+        Before stage 2c that was a tie and both ids were dropped."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.artist_id, "11")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_it_is_provisional_not_proved(self):
+        """Dropping a rival is not the same as gaining a fact. One release
+        still means one fact, so the catalogue is quarantined -- which is the
+        safety net for the 5.4% of composite refusals that are truly wrong."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(sync._origin_for(v), artistresolve.ORIGIN_PROVISIONAL)
+
+    def test_a_single_artist_credit_is_untouched(self):
+        """The signal is the credit, not the tie. Two ordinary releases
+        disagreeing is a real ambiguity and must still refuse."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs({"title": "One", "isrc": "AAA", "artist_id": "mb-x"},
+                {"title": "Two", "isrc": "BBB", "artist_id": "mb-x"}),
+            "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_dropping_everything_leaves_the_original_refusal(self):
+        """If the composite releases were the ONLY evidence, there is nothing
+        left to weigh -- and replacing "two candidates tied" with "no
+        candidate answered" would lose why it refused."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "CCC": {"artist_id": 11}}),
+            _rs({"title": "A", "isrc": "AAA", "artist_id": "mb-m",
+                 "credited_artist_ids": ["mb-m", "mb-c"]},
+                {"title": "B", "isrc": "CCC", "artist_id": "mb-m",
+                 "credited_artist_ids": ["mb-m", "mb-c"]}), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertIn("none leads", v.reason)
+
+    def test_a_composite_release_can_still_PROVE_via_its_own_tag(self):
+        """Stage 0 reads the tagged id for the target namespace, and that is
+        an identity fact about the row rather than a lookup about the
+        release. Stage 2c must not touch it."""
+        v = sync.prove_identity(
+            _Sources(deezer=_Deezer(by_isrc={})),
+            _rs({"title": "A", "isrc": "AAA", "source": "deezer",
+                 "artist_id": "77", "credited_artist_ids": ["77", "88"]},
+                {"title": "B", "isrc": "BBB", "source": "deezer",
+                 "artist_id": "77"}), "deezer")
+        self.assertEqual(v.artist_id, "77")
+        self.assertTrue(v.is_proved)
+
+    def test_the_row_keeps_the_FIRST_credited_artist_as_its_identity(self):
+        """`artist_id` is unchanged by this and stays the credit's first
+        entry -- what beets writes as the album artist. Pinned because the
+        whole rule rests on it: Moby not The Void Pacific Choir, Grieg not
+        Andsnes, Vangelis not Irene Papas."""
+        release = referenceset.normalize(
+            {"title": "T", "isrc": "AAA", "artist_id": "mb-moby",
+             "credited_artist_ids": ["mb-moby", "mb-choir"]})
+        self.assertEqual(release["artist_id"], "mb-moby")
+        self.assertEqual(release["credited_artist_ids"],
+                         ["mb-moby", "mb-choir"])
+
+    def test_a_one_entry_credit_is_not_sent_at_all(self):
+        """Presence is the test, so a single-entry list would make it a
+        question about length at every call site instead of one."""
+        release = referenceset.normalize(
+            {"title": "T", "isrc": "AAA", "artist_id": "mb-x",
+             "credited_artist_ids": ["mb-x"]})
+        self.assertNotIn("credited_artist_ids", release)
 
 
 class Stage2bLeavesCollisionsAloneTest(unittest.TestCase):
