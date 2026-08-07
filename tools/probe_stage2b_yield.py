@@ -434,6 +434,14 @@ def read_rows(path: Path) -> list:
             continue
         row = json.loads(line)
         row["composite"] = is_composite(row.get("artist"))
+        if row.get("log") or row.get("winner"):
+            # `outcome` is derived too, from the winner and the log line, and
+            # it went stale the same way `composite` did: a run measured
+            # before `abstained_truncated` existed stored 61 of them as
+            # `abstained_other`. The API result is the measurement; the
+            # bucket is a reading of it, so re-read it.
+            row["outcome"] = classify_outcome(row.get("winner"),
+                                              [row.get("log") or ""])
         out.append(row)
     return out
 
