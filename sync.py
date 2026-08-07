@@ -23,7 +23,7 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, NamedTuple
 
 import art_cache
 import artistresolve
@@ -3741,16 +3741,50 @@ _OVERLAP_CANDIDATE_CAP = 4
 _OVERLAP_TITLE_PROBE = 100
 
 
-def _catalogue_titles(sources, target_source: str, artist_id) -> set:
-    """Normalized release titles from a candidate's catalogue at its own
-    source.
+class _ProbedCatalogue(NamedTuple):
+    """What one candidate's catalogue probe actually learned.
 
-    Best-effort: any failure returns an empty set, which
-    `artistresolve.choose_by_overlap` reads as "no evidence" rather than as a
-    reason to pick someone else. A probe that cannot answer must not decide,
-    and must not break the add it is advising -- stage 2b only ever runs when
-    the verdict is ALREADY a refusal, so a failed probe costs exactly what
-    today costs.
+    Two facts, and stage 2b is unsafe without either:
+
+    `titles` -- the normalized release titles read.
+
+    `truncated` -- whether the read stopped at `_OVERLAP_TITLE_PROBE` with
+    more possibly behind it. A truncated count is a LOWER BOUND, and the
+    difference matters because rivals are not the same size: Elton John has
+    12,756 Discogs releases against 395 for Brandi Carlile, so the same
+    hundred-album probe reads 0.8% of one catalogue and 100% of the other.
+    Treating both counts as measurements makes `choose_by_overlap` read that
+    asymmetry as evidence, and it does so in one direction -- toward whichever
+    artist has released less.
+    """
+    titles: set
+    truncated: bool
+
+
+def _catalogue_titles(sources, target_source: str, artist_id):
+    """A candidate's catalogue as a `_ProbedCatalogue`, or **None if the
+    source did not answer**.
+
+    That return type is the whole point. `choose_by_overlap` scores a
+    candidate by how many anchor titles its catalogue contains, so an empty
+    set is a zero -- and a zero says "we asked, and this catalogue holds none
+    of our releases". A probe that FAILED says nothing at all, and returning
+    an empty set for it makes an outage look like a tested-and-rejected
+    candidate. Its rival then wins strictly, on the add path, and a wrong
+    cross-ref id is written. Everywhere else in `prove_identity` a
+    SourceUnavailable propagates for exactly this reason; this is the one
+    place that swallowed it.
+
+    The distinction costs nothing, because all three clients already draw it:
+    an artist the source does not know yields NOTHING without raising
+    (Deezer's code-800 envelope, a Discogs/MusicBrainz 404), and only a
+    transport or quota fault raises. So an id that does not resolve at all
+    remains the free discriminator 5.7.2 names, while an id we could not
+    reach abstains.
+
+    A partial page counts as unanswered too: pagination raising at page
+    three leaves a truncated catalogue, which understates overlap in exactly
+    the direction that loses the tie.
 
     `classify=False` on Discogs for the reason `_anchor_titles` records: with
     it on, Discogs pays a release lookup PER MASTER to type it, which turns a
@@ -3758,24 +3792,35 @@ def _catalogue_titles(sources, target_source: str, artist_id) -> set:
     """
     client = getattr(sources, target_source, None)
     if client is None:
-        return set()
+        # Not a catalogue of zero releases -- a question nobody was asked.
+        return None
     kwargs = {"classify": False} if target_source == "discogs" else {}
     try:
         titles = set()
+        read = 0
         for item in itertools.islice(
             client.list_albums(int(artist_id), **kwargs),
             _OVERLAP_TITLE_PROBE,
         ):
+            read += 1
             # Discogs yields (album, master_id); Deezer yields the album.
             album = item[0] if isinstance(item, tuple) else item
             norm = normalize_title(getattr(album, "title", "") or "")
             if norm:
                 titles.add(norm)
-        return titles
+        # ITEMS read, not distinct titles. A back catalogue of a hundred
+        # reissues under three names is still a truncated read, and counting
+        # titles would call it complete -- reintroducing the bias on exactly
+        # the reissue-heavy discographies where it bites hardest. Reading
+        # exactly the cap is treated as truncated without spending a request
+        # to find out: the iterator is lazy, so asking for one more item
+        # fetches the next page, and an artist with exactly `cap` releases is
+        # rare enough that abstaining on it costs less than that page.
+        return _ProbedCatalogue(titles, read >= _OVERLAP_TITLE_PROBE)
     except Exception:
         log.info("stage 2b: catalogue probe failed for %s:%s",
                  target_source, artist_id, exc_info=True)
-        return set()
+        return None
 
 
 def _stage2b_overlap(sources, target_source: str, releases: list,
@@ -3808,8 +3853,41 @@ def _stage2b_overlap(sources, target_source: str, releases: list,
         str(cid): _catalogue_titles(sources, target_source, cid)
         for cid in probed
     }
+    # ANY unanswered rival ends it. Not "drop that one and judge the rest":
+    # the catalogue we could not see is the one that might have held more of
+    # our releases, so a win over it is not a strict win over anything. The
+    # tie exists because two ids each carry a fact, and a rival that has not
+    # been looked at has not been beaten.
+    unanswered = sorted(cid for cid, titles in candidate_titles.items()
+                        if titles is None)
+    if unanswered:
+        log.info(
+            "stage 2b abstained for %s: %s did not answer, so the tie is "
+            "undecided rather than decided by an outage",
+            target_source, ", ".join(unanswered),
+        )
+        return None
+
     winner, evidence = artistresolve.choose_by_overlap(
-        anchor, candidate_titles)
+        anchor, {cid: probe.titles for cid, probe in candidate_titles.items()})
+
+    # A LOSER read only to the cap has not been beaten -- its count is a lower
+    # bound, and the releases the probe never reached are precisely where a
+    # collaboration or a deep-catalogue record sits. A truncated WINNER is
+    # fine: reading further can only raise the count that already won, and
+    # every rival was read to the same depth or exhausted.
+    if winner is not None:
+        blinded = sorted(cid for cid, probe in candidate_titles.items()
+                         if cid != winner and probe.truncated)
+        if blinded:
+            log.info(
+                "stage 2b abstained for %s: %s wins %s but %s was read only "
+                "to the %d-album cap, so its count is a floor and not a loss",
+                target_source, winner, evidence["overlaps"],
+                ", ".join(blinded), _OVERLAP_TITLE_PROBE,
+            )
+            return None
+
     if winner is None:
         log.info(
             "stage 2b refused for %s: %s (%d anchor titles, overlaps %s)",
