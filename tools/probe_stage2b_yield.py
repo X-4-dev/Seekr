@@ -171,9 +171,27 @@ def albums_by_artist(beets_db: str) -> dict:
     """
     conn = sqlite3.connect(f"file:{beets_db}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+
+    # Tracklists, for STAGE 3. Until the 2026-08-07 change to
+    # `_fill_track_signals` the reference set carried none of these for any
+    # tie artist (C96), so a replay without them measures stage 2b alone and
+    # would report stage 3 as worthless rather than as unreached.
+    tracks: dict = defaultdict(lambda: ([], []))
+    for row in conn.execute("""
+        SELECT album_id, title, length FROM items
+         WHERE album_id IS NOT NULL AND length > 0
+           AND TRIM(COALESCE(title,'')) <> ''
+         ORDER BY album_id, disc, track"""):
+        titles, durations = tracks[row["album_id"]]
+        titles.append(row["title"])
+        # int, to match RemoteTrack.duration_s and m029 -- comparing a float
+        # against an int through a `<=` tolerance would put the rounding
+        # inside the threshold P0.3 derived.
+        durations.append(int(round(row["length"])))
+
     grouped = defaultdict(list)
     for row in conn.execute("""
-        SELECT al.albumartist, al.album, al.year, al.mb_albumartistid,
+        SELECT al.id, al.albumartist, al.album, al.year, al.mb_albumartistid,
                al.mb_albumid, al.mb_releasegroupid, al.barcode, al.catalognum,
                al.label,
                (SELECT i.isrc FROM items i
@@ -183,7 +201,11 @@ def albums_by_artist(beets_db: str) -> dict:
           FROM albums al
          WHERE TRIM(COALESCE(al.albumartist,'')) <> ''
          ORDER BY al.year"""):
-        grouped[row["albumartist"]].append(dict(row))
+        record = dict(row)
+        titles, durations = tracks.get(row["id"], ([], []))
+        record["track_titles"] = list(titles)
+        record["track_durations"] = list(durations)
+        grouped[row["albumartist"]].append(record)
     conn.close()
     return grouped
 
@@ -211,11 +233,12 @@ class _ReasonCapture(logging.Handler):
         self._lock = threading.Lock()
 
     def emit(self, record):
-        if "stage 2b" not in record.getMessage():
+        message = record.getMessage()
+        if "stage 2b" not in message and "stage 3" not in message:
             return
         with self._lock:
             self._by_thread.setdefault(
-                threading.get_ident(), []).append(record.getMessage())
+                threading.get_ident(), []).append(message)
 
     def start(self):
         with self._lock:
@@ -243,6 +266,20 @@ def classify_outcome(winner, lines) -> str:
         # The truncation guard: a winner existed, but a LOSER's catalogue was
         # read only to the cap, so its count is a floor rather than a loss.
         return "abstained_truncated"
+    if "stage 3 refused" in text:
+        # "N of M matched" -- and N is the finding, not a detail. N >= 2 is
+        # §5.8's "never a silent pick" firing on a tie that is REAL: both
+        # artists genuinely hold our record (a split release, a collaboration,
+        # a compilation). N == 0 is the ordinary refusal. Folding them
+        # together reads as "level 3 does not work" when the commoner case is
+        # level 3 working and reporting that no catalogue can decide this.
+        import re as _re
+        m = _re.search(r"stage 3 refused for \w+: (\d+) of", text)
+        if m and int(m.group(1)) >= 2:
+            return "abstained_stage3_both_match"
+        return "abstained_stage3_neither_match"
+    if "stage 3 skipped" in text:
+        return "abstained_no_reference_tracklist"
     if "no_overlap" in text:
         return "abstained_no_overlap"
     if "tie" in text:
@@ -285,8 +322,13 @@ def measure_one(sources, sync, probe_mod, capture, item, albums) -> dict:
     lines = capture.take()
     rec["seconds"] = round(time.time() - started, 2)
     rec["winner"] = verdict.artist_id if verdict is not None else None
+    rec["stage"] = verdict.stage if verdict is not None else None
     rec["outcome"] = classify_outcome(rec["winner"], lines)
+    # Every stage-2b/3 line, not just the last: a decision can be preceded by
+    # the level-1 tie that produced it, and keeping only the tail loses which
+    # level actually answered.
     rec["log"] = lines[-1] if lines else ""
+    rec["log_all"] = lines
     return rec
 
 
@@ -343,6 +385,12 @@ def report(rows) -> None:
             print(f"    {outcome:<24} {n:>5}  {_pct(n, total)}")
         decided = counts.get("decided", 0)
         print(f"    {'-> DECIDED':<24} {decided:>5}  {_pct(decided, total)}")
+        by_stage = Counter(r.get("stage") for r in subset
+                           if r.get("outcome") == "decided")
+        for stage, n in by_stage.most_common():
+            label = {"overlap": "by level 1 (titles)",
+                     "tracklist": "by level 3 (tracklists)"}.get(stage, stage)
+            print(f"       {label:<28} {n:>5}  {_pct(n, total)}")
         print()
 
     print("--- split by whether the credit names one artist or several ---\n")
@@ -440,8 +488,9 @@ def read_rows(path: Path) -> list:
             # before `abstained_truncated` existed stored 61 of them as
             # `abstained_other`. The API result is the measurement; the
             # bucket is a reading of it, so re-read it.
-            row["outcome"] = classify_outcome(row.get("winner"),
-                                              [row.get("log") or ""])
+            row["outcome"] = classify_outcome(
+                row.get("winner"),
+                row.get("log_all") or [row.get("log") or ""])
         out.append(row)
     return out
 

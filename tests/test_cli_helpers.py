@@ -1034,6 +1034,89 @@ class TrackSignalTest(unittest.TestCase):
             ([], []))
 
 
+class FillTrackSignalsTest(unittest.TestCase):
+    """Stage 3's evidence has to exist before stage 3 can be built.
+
+    `_fill_track_signals` used to read a tracklist only for an album carrying
+    NO global identifier -- correct for stage 1, which is what it was written
+    for, and exactly wrong for stage 3: **a tie needs stage-1 answers and
+    stage-1 answers need a global key**, so the two conditions are
+    complements. Measured over the artists whose ties catalogue overlap leaves
+    undecided: 357 artists, 454 releases, and ZERO carried no global key. The
+    reference set therefore held no tracklist for a single member of the
+    population stage 3 exists to serve (C96).
+    """
+
+    def _album(self, directory, name, count=3):
+        from mutagen.id3 import ID3, TIT2
+        album = Path(directory) / name
+        album.mkdir()
+        for i in range(1, count + 1):
+            path = album / f"{i:02d} Track.mp3"
+            path.write_bytes(_SILENT_MP3)
+            tags = ID3()
+            tags.add(TIT2(encoding=3, text=[f"Song {i}"]))
+            tags.save(str(path))
+        return album
+
+    def test_an_album_carrying_a_global_key_STILL_gets_a_tracklist(self):
+        """The change. Before it, this album was skipped precisely because it
+        was the kind that produces ties."""
+        from mutagen import File as MutagenFile
+        with tempfile.TemporaryDirectory() as tmp:
+            album = self._album(tmp, "Record")
+            meta = cli.AlbumMeta(title="Record", year=None, path=str(album),
+                                 isrc="USEE19901213", barcode="067003120753",
+                                 mb_release_group_ids=["rg-1"])
+            cli._fill_track_signals([meta], MutagenFile)
+        self.assertEqual(meta.track_titles, ["Song 1", "Song 2", "Song 3"])
+        self.assertEqual(len(meta.track_durations), 3)
+
+    def test_an_album_with_no_key_still_gets_one(self):
+        """The old behaviour must not regress: these are the albums stage 1
+        cannot route and the track bridge exists for."""
+        from mutagen import File as MutagenFile
+        with tempfile.TemporaryDirectory() as tmp:
+            album = self._album(tmp, "Record")
+            meta = cli.AlbumMeta(title="Record", year=None, path=str(album))
+            cli._fill_track_signals([meta], MutagenFile)
+        self.assertEqual(len(meta.track_titles), 3)
+
+    def test_the_read_is_capped_per_album(self):
+        """A 200-track box set must not dominate a collection parse. Reading
+        the first N is safe for the comparison that uses this: containment is
+        measured over OUR comparable tracks, so a truncated anchor tests a
+        smaller set rather than a wrong one -- the opposite of the candidate
+        side, where truncation is a floor and abstains (5.7.3.2)."""
+        from mutagen import File as MutagenFile
+        with tempfile.TemporaryDirectory() as tmp:
+            album = self._album(tmp, "Box", count=cli._TRACK_SIGNAL_FILE_CAP + 6)
+            meta = cli.AlbumMeta(title="Box", year=None, path=str(album))
+            cli._fill_track_signals([meta], MutagenFile)
+        self.assertEqual(len(meta.track_titles), cli._TRACK_SIGNAL_FILE_CAP)
+        self.assertEqual(len(meta.track_durations),
+                         cli._TRACK_SIGNAL_FILE_CAP)
+
+    def test_the_cap_still_clears_the_stage_3_floor(self):
+        """A cap below MIN_TRACKS_TO_COMPARE would make the whole read
+        pointless, so the two constants are pinned against each other."""
+        import identityproof
+        self.assertGreaterEqual(cli._TRACK_SIGNAL_FILE_CAP,
+                                identityproof.MIN_TRACKS_TO_COMPARE)
+
+    def test_missing_mutagen_leaves_the_metas_alone(self):
+        meta = cli.AlbumMeta(title="R", year=None, path="/nope")
+        cli._fill_track_signals([meta], None)
+        self.assertEqual(meta.track_titles, [])
+
+    def test_the_scan_cache_version_moved_with_the_shape(self):
+        """A cached parse from before this change holds no track signals for
+        keyed albums, and `_load_scan_cache` rejects on version alone -- so
+        the version MUST move or every cached collection silently keeps the
+        old, stage-3-blind reference sets."""
+        self.assertGreaterEqual(cli._SCAN_CACHE_VERSION, 7)
+
+
 if __name__ == "__main__":
     unittest.main()
 

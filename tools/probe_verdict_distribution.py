@@ -137,6 +137,13 @@ def reference_set_for_albums(rows) -> dict:
             # via _SENTINEL_LABELS and then drops the catalognum left without
             # a label. A second copy of that rule is a second thing to drift.
             "label": row.get("label"),
+            # Present only when the caller loaded them. `_fill_track_signals`
+            # reads these off the files; beets' `items` carries the same two
+            # columns, and C77b established beets as a sound proxy in both
+            # directions. A caller that does not supply them gets exactly the
+            # old reference set, so the census stays reproducible.
+            "track_titles": row.get("track_titles"),
+            "track_durations": row.get("track_durations"),
         }
         artist_id = (row.get("mb_albumartistid") or "").strip()
         if artist_id:

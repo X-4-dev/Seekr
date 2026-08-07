@@ -3289,12 +3289,15 @@ def _sanitize_release_keys(keys: dict) -> dict:
     return {k: v for k, v in out.items() if v}
 
 
-def _read_track_signal(album_dir: Path, MutagenFile) -> tuple:
-    """(titles, durations) for every audio file in one album folder.
+def _read_track_signal(album_dir: Path, MutagenFile,
+                       *, max_files: Optional[int] = None) -> tuple:
+    """(titles, durations) for the audio files in one album folder.
 
     THE EXPENSIVE ONE. Everything else here reads a single sample file per
     album; this reads them all, turning ~68k parses into ~800k across a full
-    collection. Call it only when the cheap keys produced nothing.
+    collection. `max_files` caps that per album; the caller
+    (`_fill_track_signals`) supplies it, and its docstring records why the
+    read is now unconditional and why the cost is paid only once.
 
     Duration is NOT a tag -- TLEN is absent in practice -- so it comes from
     the decoded audio header. Titles and durations are returned as a pair or
@@ -3308,6 +3311,8 @@ def _read_track_signal(album_dir: Path, MutagenFile) -> tuple:
                        if p.is_file() and p.suffix.lower() in MUSIC_EXTENSIONS)
     except (PermissionError, OSError):
         return [], []
+    if max_files is not None:
+        files = files[:max_files]
 
     titles: list[str] = []
     durations: list[int] = []
@@ -3784,19 +3789,49 @@ def _album_meta_from_dir(
     )
 
 
+#: Files read per album for the tracklist signal. Bounds a 200-track box set
+#: so it cannot dominate a collection parse, and safe for the comparison that
+#: consumes this: `identityproof.tracklists_agree` measures containment over
+#: OUR comparable tracks, so a truncated anchor tests a smaller set rather
+#: than a wrong one. That is the opposite of the CANDIDATE side, where a
+#: truncated count is a floor and must abstain (spec 5.7.3.2) -- the asymmetry
+#: is real and it is worth knowing which side you are on.
+_TRACK_SIGNAL_FILE_CAP = 24
+
+
 def _fill_track_signals(metas, MutagenFile) -> None:
-    """The expensive read, deferred: an album that already carries a global
-    identifier needs no tracklist, and most do (beets writes all four keys on
-    a confident import). This keeps a full import at roughly one parse per
-    ALBUM instead of one per FILE -- ~68k against ~800k."""
+    """Read every album's tracklist, because stage 3 has no other source.
+
+    **This used to skip any album carrying a global identifier**, on the
+    reasoning that such an album needs no tracklist to be routed. That is
+    right for stage 1, which it was written for, and exactly wrong for stage
+    3: a REFUSED TIE is a tie because stage 1 answered twice, and stage 1
+    answers only where there is a global key. The two conditions are
+    complements, so the skip removed the tracklist from precisely the albums
+    whose artists would need one.
+
+    Measured before changing it (C96): over the 357 artists whose ties
+    catalogue overlap leaves undecided, **454 releases, ZERO with no global
+    key**. Not a small share -- none. `_durationed` dropped every track and
+    `tracklists_agree` returned False before comparing anything, so stage 3
+    would have been dead code on its own population.
+
+    **The cost is real and it is paid once.** This is one parse per FILE
+    rather than per album. `_parse_collection`'s result is persisted by
+    `_save_scan_cache`, which already stores `track_titles`/`track_durations`,
+    so a collection pays the full read on the parse that follows the cache
+    version bump and nothing afterwards. `_SCAN_CACHE_VERSION` MUST move with
+    this change: `_load_scan_cache` rejects on version alone, and a cache
+    written before it holds keyed albums with empty tracklists that would look
+    like "the files carry no durations".
+
+    Bounded per album by `_TRACK_SIGNAL_FILE_CAP`.
+    """
     if MutagenFile is None:
         return
     for meta in metas:
-        if (meta.isrc or meta.barcode or meta.catalognum
-                or meta.mb_release_group_ids or meta.tag_album_ids):
-            continue
         meta.track_titles, meta.track_durations = _read_track_signal(
-            Path(meta.path), MutagenFile,
+            Path(meta.path), MutagenFile, max_files=_TRACK_SIGNAL_FILE_CAP,
         )
 
 
@@ -3919,7 +3954,11 @@ def _parse_collection(
 # failed loudly-ish, by omitting a field. This one returns a complete,
 # well-formed, confident answer that is wrong — and P0.4's whole decision
 # rests on that number.
-_SCAN_CACHE_VERSION = 6
+#: 7: `_fill_track_signals` no longer skips albums carrying a global
+#: identifier, so a v6 cache holds empty tracklists for exactly the albums
+#: stage 3 needs. `_load_scan_cache` rejects on version alone (no partial
+#: merge), which is what makes a bump sufficient here.
+_SCAN_CACHE_VERSION = 7
 
 
 def _scan_cache_path(music_root: Path) -> Path:

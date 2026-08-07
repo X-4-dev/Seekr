@@ -3759,6 +3759,12 @@ class _ProbedCatalogue(NamedTuple):
     """
     titles: set
     truncated: bool
+    #: normalized title -> the id `fetch_tracks` wants for that release on
+    #: this source. Kept while the catalogue is already being walked so stage
+    #: 3 can target the ONE release a tie turns on, instead of walking again.
+    #: Required rather than defaulted: a NamedTuple default would be ONE dict
+    #: shared by every instance, and the only constructor already supplies it.
+    album_ids: dict
 
 
 def _catalogue_titles(sources, target_source: str, artist_id):
@@ -3797,6 +3803,7 @@ def _catalogue_titles(sources, target_source: str, artist_id):
     kwargs = {"classify": False} if target_source == "discogs" else {}
     try:
         titles = set()
+        album_ids: dict = {}
         read = 0
         for item in itertools.islice(
             client.list_albums(int(artist_id), **kwargs),
@@ -3808,6 +3815,17 @@ def _catalogue_titles(sources, target_source: str, artist_id):
             norm = normalize_title(getattr(album, "title", "") or "")
             if norm:
                 titles.add(norm)
+                # Discogs' fetch_tracks takes the MASTER id, which is the
+                # second element of the tuple; source_album_id is the RELEASE
+                # and the two id spaces overlap on unrelated records
+                # (DiscogsClient.list_albums says so). Deezer's takes the
+                # album id, which is source_album_id. Getting this pair the
+                # wrong way round would fetch another artist's tracklist and
+                # compare it in good faith.
+                ident = (item[1] if isinstance(item, tuple)
+                         else getattr(album, "source_album_id", None))
+                if ident is not None:
+                    album_ids.setdefault(norm, ident)
         # ITEMS read, not distinct titles. A back catalogue of a hundred
         # reissues under three names is still a truncated read, and counting
         # titles would call it complete -- reintroducing the bias on exactly
@@ -3816,11 +3834,112 @@ def _catalogue_titles(sources, target_source: str, artist_id):
         # to find out: the iterator is lazy, so asking for one more item
         # fetches the next page, and an artist with exactly `cap` releases is
         # rare enough that abstaining on it costs less than that page.
-        return _ProbedCatalogue(titles, read >= _OVERLAP_TITLE_PROBE)
+        return _ProbedCatalogue(titles, read >= _OVERLAP_TITLE_PROBE,
+                                album_ids)
     except Exception:
         log.info("stage 2b: catalogue probe failed for %s:%s",
                  target_source, artist_id, exc_info=True)
         return None
+
+
+#: Shared titles tried per candidate before stage 3 gives up. Each one is a
+#: tracklist fetch. A rival sharing ten titles must not cost ten requests, and
+#: the first comparable one is as good as the tenth -- they are all releases
+#: we already attribute here.
+_STAGE3_TITLE_PROBE = 3
+
+
+def _candidate_tracks(sources, target_source: str, album_id):
+    """A candidate release's tracklist, or None if the source did not answer.
+
+    Same contract and same reason as `_catalogue_titles`: None means we could
+    not look, and the caller must abstain rather than let the rival that DID
+    answer win by default. An empty tracklist is not evidence of disagreement
+    either -- it is a release the source holds no tracks for -- so it also
+    returns None rather than an empty list that would compare as a mismatch.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return None
+    try:
+        tracks = client.fetch_tracks(album_id)
+    except Exception:
+        log.info("stage 3: tracklist probe failed for %s:%s",
+                 target_source, album_id, exc_info=True)
+        return None
+    if not tracks:
+        return None
+    return [{"title": t.title, "duration_s": t.duration_s} for t in tracks]
+
+
+def _stage3_tracklists(sources, target_source: str, releases: list,
+                       catalogues: dict, tied: list):
+    """Break an EQUAL-overlap tie on tracklists (5.7.2 level 3).
+
+    The question is unchanged and it is still not about names: does this
+    candidate's catalogue contain OUR record? Level 1 asked it of titles and
+    both rivals answered yes, which is no evidence. This asks it of the
+    tracklist, where P0.3 measured 97.3% precision against 68.4% for titles
+    alone (C94/C95) -- durations are the whole difference, which is why
+    `_durationed` drops a track that carries none.
+
+    Returns a Verdict or None. **Two survivors returns None**, not a pick:
+    5.8's "never a silent pick" applies here exactly as it does above, and a
+    record both artists really do carry -- a split single, a shared live set
+    -- must leave the refusal standing.
+
+    An unanswered probe abstains for the whole comparison rather than
+    conceding, for the reason C86 records one level down: a rival we could not
+    read has not been beaten.
+    """
+    ours_by_title = {}
+    for release in releases:
+        title = normalize_title(release.get("title") or "")
+        if not title:
+            continue
+        tracks = identityproof.tracks_from_release(release)
+        if len(identityproof._durationed(tracks)) >= \
+                identityproof.MIN_TRACKS_TO_COMPARE:
+            ours_by_title.setdefault(title, tracks)
+    if not ours_by_title:
+        # The reference set carries no comparable tracklist. Until the
+        # 2026-08-07 change to `_fill_track_signals` this was EVERY tie
+        # (C96), so the guard is also the regression test for that.
+        log.info("stage 3 skipped for %s: no reference release carries %d "
+                 "durationed tracks", target_source,
+                 identityproof.MIN_TRACKS_TO_COMPARE)
+        return None
+
+    survivors: list = []
+    for cid in tied:
+        probe = catalogues.get(cid)
+        if probe is None:
+            continue
+        shared = sorted(probe.titles & set(ours_by_title))[:_STAGE3_TITLE_PROBE]
+        for title in shared:
+            album_id = probe.album_ids.get(title)
+            if album_id is None:
+                continue
+            theirs = _candidate_tracks(sources, target_source, album_id)
+            if theirs is None:
+                log.info("stage 3 abstained for %s: %s did not answer for "
+                         "%r, so the tie is undecided rather than decided by "
+                         "an outage", target_source, cid, title)
+                return None
+            ours = ours_by_title[title]
+            if identityproof.tracklists_agree(ours, theirs):
+                survivors.append((cid, title, len(theirs), len(ours)))
+                break
+
+    if len(survivors) != 1:
+        log.info("stage 3 refused for %s: %d of %d tied candidates match our "
+                 "tracklist", target_source, len(survivors), len(tied))
+        return None
+    cid, title, matched, of = survivors[0]
+    log.info("stage 3 broke a tie for %s: %s holds our %r tracklist",
+             target_source, cid, title)
+    return identityproof.tracklist_verdict(
+        target_source, cid, title, matched, of)
 
 
 def _stage2b_overlap(sources, target_source: str, releases: list,
@@ -3870,6 +3989,19 @@ def _stage2b_overlap(sources, target_source: str, releases: list,
 
     winner, evidence = artistresolve.choose_by_overlap(
         anchor, {cid: probe.titles for cid, probe in candidate_titles.items()})
+
+    # Level 3 (5.7.2, 5.7.6): an EQUAL overlap means both rivals hold a
+    # release with one of our titles, so titles have said all they can say.
+    # That is the one refusal a tracklist can turn into an answer, and the
+    # only one it is offered: with NO shared title there is no release to
+    # fetch and finding one would be a name search.
+    if winner is None and evidence["reason"] == artistresolve.REASON_TIE:
+        decided = _stage3_tracklists(
+            sources, target_source, releases, candidate_titles,
+            [cid for cid, n in evidence["overlaps"].items()
+             if n == max(evidence["overlaps"].values())])
+        if decided is not None:
+            return decided
 
     # A LOSER read only to the cap has not been beaten -- its count is a lower
     # bound, and the releases the probe never reached are precisely where a

@@ -33,6 +33,16 @@ REFUSED = "refused"
 #: purpose (ORIGIN_OVERLAP vs ORIGIN_PROVED).
 STAGE_OVERLAP = "overlap"
 
+#: Stage 3: the SAME evidence class as STAGE_OVERLAP -- the candidate's
+#: catalogue contains a release we already attribute here -- established at a
+#: higher resolution, by comparing our tracklist against theirs rather than
+#: their titles against ours. It therefore maps to the same ORIGIN_OVERLAP:
+#: inventing a fourth origin would need a migration and would split one
+#: evidence class across two column values, which is the thing
+#: `_origin_for`'s docstring warns about from the other direction. The STAGE
+#: is what distinguishes them, and it is what the census and the logs read.
+STAGE_TRACKLIST = "tracklist"
+
 
 @dataclass
 class Candidate:
@@ -81,7 +91,8 @@ class Verdict:
         data. Filling it with a different kind of evidence would corrupt the
         one number that decision rests on.
         """
-        return self.status == PROVED and self.stage == STAGE_OVERLAP
+        return (self.status == PROVED
+                and self.stage in (STAGE_OVERLAP, STAGE_TRACKLIST))
 
 
 def refuse(reason: str) -> Verdict:
@@ -256,6 +267,26 @@ def corroborate(candidates: list) -> Verdict:
 # ---------------------------------------------------------------------------
 # Stage 2b - break a tie by catalogue overlap (spec 5.7.2, level 1)
 # ---------------------------------------------------------------------------
+
+
+def tracklist_verdict(source: str, winner_id: str, title: str,
+                      matched: int, of: int) -> Verdict:
+    """A tie broken at level 3: our tracklist found in their catalogue.
+
+    Reached only where level 1 tied -- both candidates hold a release with one
+    of our titles, so titles cannot discriminate and something else must. The
+    evidence names the record that decided and how much of it agreed, because
+    an acceptance writes an id and nothing else.
+
+    `is_overlap` is deliberately True: this is the same question level 1 asks,
+    answered better, and `sync._origin_for` stamps both ORIGIN_OVERLAP.
+    """
+    return Verdict(
+        status=PROVED, source=source, artist_id=str(winner_id),
+        stage=STAGE_TRACKLIST,
+        key=f"tracklist:{winner_id}",
+        evidence=[f"tracklist:{title}={matched}/{of} tracks"],
+    )
 
 
 def overlap_verdict(source: str, winner_id: str, overlaps: dict) -> Verdict:
