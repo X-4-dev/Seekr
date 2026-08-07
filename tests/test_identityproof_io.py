@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import artistresolve
 import identityproof
+import referenceset
 import sync
 from sources import SourceUnavailable
 
@@ -1025,6 +1026,110 @@ class Stage3TracklistTest(unittest.TestCase):
         sync.prove_identity(_Sources(deezer=client), _rs(*releases), "deezer")
         fetches = [c for c in client.calls if c[0] == "fetch_tracks"]
         self.assertLessEqual(len(fetches), sync._STAGE3_TITLE_PROBE * 2)
+
+
+class Stage2cCompositeCreditTest(unittest.TestCase):
+    """P0.6's rule, applied to identification: identity comes from the tag,
+    and a credit naming several artists tests PARTICIPATION only.
+
+    A release credited `Moby & The Void Pacific Choir` resolves at a source to
+    whichever of the two that source led with. Stage 2 was weighing that as
+    evidence about which of them the ROW is, and it is not -- it is a fact
+    about the release. Measured: 9.7% of this collection's albums carry a
+    multi-artist credit, and composite-credit ties are 71% of Deezer's and 60%
+    of Discogs' (5.7.4).
+
+    Stage 2c drops those stage-1 answers and lets the unchanged `corroborate`
+    re-weigh what is left. It removes a rival; it never adds evidence.
+    """
+
+    #: One composite release and one ordinary one. The ISRCs resolve to
+    #: different ids, which is what makes the tie.
+    _RELEASES = (
+        {"title": "These Systems Are Failing", "isrc": "AAA",
+         "artist_id": "mb-moby",
+         "credited_artist_ids": ["mb-moby", "mb-choir"]},
+        {"title": "Play", "isrc": "BBB", "artist_id": "mb-moby"},
+    )
+
+    def _deezer(self, by_isrc, rels=None):
+        return _Sources(deezer=_Deezer(by_isrc=by_isrc),
+                        musicbrainz=_Mb(rels=rels))
+
+    def test_a_composite_credits_stage_1_answer_stops_outvoting_the_row(self):
+        """The shape the whole route exists for. The composite release
+        resolves to the collaborator (22); the ordinary one to the row (11).
+        Before stage 2c that was a tie and both ids were dropped."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.artist_id, "11")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_it_is_provisional_not_proved(self):
+        """Dropping a rival is not the same as gaining a fact. One release
+        still means one fact, so the catalogue is quarantined -- which is the
+        safety net for the 5.4% of composite refusals that are truly wrong."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(sync._origin_for(v), artistresolve.ORIGIN_PROVISIONAL)
+
+    def test_a_single_artist_credit_is_untouched(self):
+        """The signal is the credit, not the tie. Two ordinary releases
+        disagreeing is a real ambiguity and must still refuse."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "BBB": {"artist_id": 11}}),
+            _rs({"title": "One", "isrc": "AAA", "artist_id": "mb-x"},
+                {"title": "Two", "isrc": "BBB", "artist_id": "mb-x"}),
+            "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_dropping_everything_leaves_the_original_refusal(self):
+        """If the composite releases were the ONLY evidence, there is nothing
+        left to weigh -- and replacing "two candidates tied" with "no
+        candidate answered" would lose why it refused."""
+        v = sync.prove_identity(
+            self._deezer({"AAA": {"artist_id": 22}, "CCC": {"artist_id": 11}}),
+            _rs({"title": "A", "isrc": "AAA", "artist_id": "mb-m",
+                 "credited_artist_ids": ["mb-m", "mb-c"]},
+                {"title": "B", "isrc": "CCC", "artist_id": "mb-m",
+                 "credited_artist_ids": ["mb-m", "mb-c"]}), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertIn("none leads", v.reason)
+
+    def test_a_composite_release_can_still_PROVE_via_its_own_tag(self):
+        """Stage 0 reads the tagged id for the target namespace, and that is
+        an identity fact about the row rather than a lookup about the
+        release. Stage 2c must not touch it."""
+        v = sync.prove_identity(
+            _Sources(deezer=_Deezer(by_isrc={})),
+            _rs({"title": "A", "isrc": "AAA", "source": "deezer",
+                 "artist_id": "77", "credited_artist_ids": ["77", "88"]},
+                {"title": "B", "isrc": "BBB", "source": "deezer",
+                 "artist_id": "77"}), "deezer")
+        self.assertEqual(v.artist_id, "77")
+        self.assertTrue(v.is_proved)
+
+    def test_the_row_keeps_the_FIRST_credited_artist_as_its_identity(self):
+        """`artist_id` is unchanged by this and stays the credit's first
+        entry -- what beets writes as the album artist. Pinned because the
+        whole rule rests on it: Moby not The Void Pacific Choir, Grieg not
+        Andsnes, Vangelis not Irene Papas."""
+        release = referenceset.normalize(
+            {"title": "T", "isrc": "AAA", "artist_id": "mb-moby",
+             "credited_artist_ids": ["mb-moby", "mb-choir"]})
+        self.assertEqual(release["artist_id"], "mb-moby")
+        self.assertEqual(release["credited_artist_ids"],
+                         ["mb-moby", "mb-choir"])
+
+    def test_a_one_entry_credit_is_not_sent_at_all(self):
+        """Presence is the test, so a single-entry list would make it a
+        question about length at every call site instead of one."""
+        release = referenceset.normalize(
+            {"title": "T", "isrc": "AAA", "artist_id": "mb-x",
+             "credited_artist_ids": ["mb-x"]})
+        self.assertNotIn("credited_artist_ids", release)
 
 
 class Stage2bLeavesCollisionsAloneTest(unittest.TestCase):

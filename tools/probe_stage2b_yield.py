@@ -192,6 +192,7 @@ def albums_by_artist(beets_db: str) -> dict:
     grouped = defaultdict(list)
     for row in conn.execute("""
         SELECT al.id, al.albumartist, al.album, al.year, al.mb_albumartistid,
+               al.mb_albumartistids,
                al.mb_albumid, al.mb_releasegroupid, al.barcode, al.catalognum,
                al.label,
                (SELECT i.isrc FROM items i
@@ -202,6 +203,11 @@ def albums_by_artist(beets_db: str) -> dict:
          WHERE TRIM(COALESCE(al.albumartist,'')) <> ''
          ORDER BY al.year"""):
         record = dict(row)
+        # beets stores a multi-value field as backslash + U+2400. Split here
+        # rather than in the shared builder: the builder takes a list, and a
+        # separator is a beets storage detail, not part of the wire schema.
+        raw_ids = (row["mb_albumartistids"] or "").split("\␀")
+        record["credited_artist_ids"] = [i for i in (x.strip() for x in raw_ids) if i]
         titles, durations = tracks.get(row["id"], ([], []))
         record["track_titles"] = list(titles)
         record["track_durations"] = list(durations)
@@ -234,7 +240,11 @@ class _ReasonCapture(logging.Handler):
 
     def emit(self, record):
         message = record.getMessage()
-        if "stage 2b" not in message and "stage 3" not in message:
+        # Every stage that can speak. Omitting one makes it look like it never
+        # fired: "stage 2c" was missing from this list for one run and was
+        # reported as 0 of 670 while it was in fact deciding hundreds.
+        if not any(tag in message for tag in
+                   ("stage 2b", "stage 2c", "stage 3")):
             return
         with self._lock:
             self._by_thread.setdefault(
@@ -280,6 +290,8 @@ def classify_outcome(winner, lines) -> str:
         return "abstained_stage3_neither_match"
     if "stage 3 skipped" in text:
         return "abstained_no_reference_tracklist"
+    if "stage 2c" in text:
+        return "decided_by_composite_credit"
     if "no_overlap" in text:
         return "abstained_no_overlap"
     if "tie" in text:
@@ -308,6 +320,27 @@ def measure_one(sources, sync, probe_mod, capture, item, albums) -> dict:
     capture.start()
     started = time.time()
     try:
+        if item.get("whole_ladder"):
+            # THE WHOLE LADDER, through the entry point production uses.
+            # `_stage2b_overlap` is the right unit to replay when the question
+            # is "what does catalogue overlap decide", and the wrong one the
+            # moment a stage runs BEFORE it: stage 2c is pure and lives in
+            # `prove_identity`, so calling 2b directly cannot see it and would
+            # report it as having no effect.
+            proved_mb = probe_mod.mb_artist_id({"releases": releases})
+            verdict = sync.prove_identity(
+                sources, rs, item["source"], name=item["artist"],
+                proved_mb_id=proved_mb)
+            rec["status"] = verdict.status
+            rec["stage"] = verdict.stage
+            rec["winner"] = verdict.artist_id
+            rec["seconds"] = round(time.time() - started, 2)
+            lines = capture.take()
+            rec["log"] = lines[-1] if lines else ""
+            rec["log_all"] = lines
+            rec["outcome"] = ("decided" if verdict.status != "refused"
+                              else classify_outcome(None, lines))
+            return rec
         verdict = sync._stage2b_overlap(
             sources, item["source"], releases, item["rivals"])
     except Exception as exc:
@@ -525,6 +558,10 @@ def main() -> int:
     p.add_argument("--proxy-url", default="")
     p.add_argument("--report-only", action="store_true",
                    help="re-read the JSONL and reprint, spending nothing")
+    p.add_argument("--whole-ladder", action="store_true",
+                   help="replay sync.prove_identity rather than stage 2b "
+                        "alone -- the only way to see a stage that runs "
+                        "BEFORE catalogue overlap (stage 2c)")
     args = p.parse_args()
     _force_utf8_stdout()
 
@@ -566,6 +603,8 @@ def main() -> int:
             and grouped.get(t["artist"])]
     if args.limit:
         todo = todo[:args.limit]
+    for item in todo:
+        item["whole_ladder"] = args.whole_ladder
 
     print(f"{len(ties)} ties in the census, {len(done)} already measured, "
           f"{len(todo)} to go — {args.workers} worker(s)\n")

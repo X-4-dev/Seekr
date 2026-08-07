@@ -2999,6 +2999,7 @@ REFERENCE_RELEASE_KEYS = (
     "title", "year", "source", "artist_id", "release_id", "release_group_id",
     "isrc", "barcode", "catalognum", "label",
     "track_titles", "track_durations",
+    "credited_artist_ids",
 )
 
 #: A release carrying only a title is not evidence -- a title is what the
@@ -3694,6 +3695,12 @@ def _reference_release_from_album(meta: AlbumMeta) -> dict:
         "year": meta.year,
         "source": source,
         "artist_id": artist_id,
+        # The WHOLE credit, not just the artist we resolve as. `artist_id`
+        # stays the first entry and keeps its meaning -- identity -- while
+        # this records that the release names others too. Sent only when it
+        # names more than one; a single-artist credit adds nothing.
+        "credited_artist_ids": (list(meta.artist_ids)
+                                if len(meta.artist_ids) > 1 else None),
         "release_id": meta.tag_album_ids[0] if meta.tag_album_ids else None,
         "release_group_id": (meta.mb_release_group_ids[0]
                              if meta.mb_release_group_ids else None),

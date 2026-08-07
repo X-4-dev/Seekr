@@ -3728,6 +3728,62 @@ def _stage1_lookups(sources, release: dict, target_source: str) -> list:
     return out
 
 
+def _stage2c_composite_credit(releases: list, answers: list):
+    """Drop participation-only evidence from a composite credit (P0.6).
+
+    **The rule this implements is P0.6's, unchanged: identity comes from the
+    tag; names and credits test PARTICIPATION only.** A release whose own
+    credit names several artists -- `Moby & The Void Pacific Choir`,
+    `Edvard Grieg; Leif Ove Andsnes`, `Vangelis & Irene Papas` -- resolves at
+    a source to whichever of them that source chose to lead with. That is a
+    fact about the release. It is not evidence about which of them THIS ROW
+    is, and stage 2 was weighing it as though it were.
+
+    The row's identity is `artist_id`, the first entry of the credit, which is
+    what beets writes as the album artist and what every other stage is
+    anchored on. So a stage-1 answer keyed on a composite release is dropped
+    here, and what remains -- stage 0's tagged ids, stage 1 on single-artist
+    releases, and stage 1b's sibling of the row's own MBID -- is re-weighed by
+    the unchanged `corroborate`.
+
+    **It removes a rival; it never adds evidence.** The verdict that comes
+    back is whatever `corroborate` makes of what is left, which for the
+    commonest shape is PROVISIONAL: the id is attached and its catalogue is
+    quarantined. That is the right strength for this -- the measured cost of
+    refusing a composite credit is a 5.4% wrong-id rate against 19.5% for
+    single-name refusals, so the evidence is usually good and the quarantine
+    is the safety net for when it is not.
+
+    Returns a Verdict, or None when nothing changed -- no composite release,
+    nothing dropped, or nothing left to weigh. **Never returns a REFUSED
+    verdict**: leaving the caller's own refusal in place keeps its reason,
+    and replacing "two candidates tied" with "no candidate answered" would
+    lose why.
+    """
+    composite_keys = {
+        identityproof.release_key(r) for r in releases
+        if len(r.get("credited_artist_ids") or []) > 1
+    }
+    if not composite_keys:
+        return None
+
+    kept = [a for a in answers
+            if not (a[3] == "stage1" and a[2] in composite_keys)]
+    if len(kept) == len(answers) or not kept:
+        return None
+
+    verdict = identityproof.corroborate(identityproof.collect(kept))
+    if verdict.status == identityproof.REFUSED:
+        return None
+    log.info(
+        "stage 2c: %d stage-1 answer(s) came from composite credits and say "
+        "which artist the RELEASE leads with, not which one this row is — "
+        "%s=%s on the remaining evidence",
+        len(answers) - len(kept), verdict.source, verdict.artist_id,
+    )
+    return verdict
+
+
 #: Candidates whose discography stage 2b will fetch to break one tie. Every
 #: one is a full catalogue fetch, and a big reference set can produce many
 #: candidates, so an uncapped loop turns a single add into an outage. Four is
@@ -4092,6 +4148,16 @@ def prove_identity(sources, reference_set, target_source: str, *,
             answers.append((sibling[0], sibling[1], sibling[2], "stage1b"))
             verdict = identityproof.corroborate(
                 identityproof.collect(answers))
+
+    # Stage 2c: a credit naming several artists makes a stage-1 answer a fact
+    # about the RELEASE, not about this row. Run BEFORE stage 2b, because it
+    # costs no request and because a tie it dissolves is one stage 2b must
+    # not then decide on catalogue size (C88's bias runs straight through
+    # this population).
+    if verdict.status == identityproof.REFUSED:
+        dissolved = _stage2c_composite_credit(releases, answers)
+        if dissolved is not None:
+            verdict = dissolved
 
     # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
     # because nothing leads. Catalogue overlap asks a different question of the

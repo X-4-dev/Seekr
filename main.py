@@ -321,6 +321,10 @@ class ReferenceReleaseModel(BaseModel):
     label: Optional[str] = None
     track_titles: Optional[list[str]] = None
     track_durations: Optional[list[int]] = None
+    #: Every MB artist this release's own credit names, `artist_id` first.
+    #: A5 reads its LENGTH, not its members: two or more means the credit is
+    #: about the release, not about the row (P0.6).
+    credited_artist_ids: Optional[list[str]] = None
 
 
 class ReferenceSetModel(BaseModel):
