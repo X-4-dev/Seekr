@@ -37,9 +37,40 @@ from collections import Counter
 REPO = r"C:\Users\you\PycharmProjects\seekr"
 BEETS = os.path.join(REPO, "beets-diagnostics", "beets.db").replace(os.sep, "/")
 UA = {"User-Agent": "seekr-identity-probe/1.0 ( you@example.com )"}
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 60
-TOL = int(sys.argv[2]) if len(sys.argv) > 2 else 3          # seconds
 PAUSE = 0.35
+
+#: The ground-truth sample: owned tracks that already carry an ISRC, on a
+#: non-compilation album. Hiding the ISRC and asking the bridge to recover
+#: it is what makes this measurable at all.
+#:
+#: Extracted from main() so P0.3's tolerance sweep draws the SAME 120
+#: tracks by construction rather than by a re-typed query. A sweep across
+#: tolerance points is only a sweep if the population is held fixed.
+GROUND_TRUTH_SQL = """
+    SELECT i.title, i.length, i.isrc, a.albumartist, a.album
+      FROM items i JOIN albums a ON a.id = i.album_id
+     WHERE i.isrc IS NOT NULL AND i.isrc <> ''
+       AND i.length > 30 AND a.comp = 0
+       AND a.albumartist NOT LIKE '%Various%'
+"""
+SAMPLE_SEED = 20260803
+
+
+def sample_tracks(n, beets_path=None, seed=SAMPLE_SEED):
+    """The probe's ground truth, reproducibly.
+
+    Deterministic given the same beets.db and seed, which is what lets a
+    later run compare against a published figure instead of a new sample.
+    """
+    conn = sqlite3.connect(
+        f"file:{beets_path or BEETS}?mode=ro&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [dict(r) for r in conn.execute(GROUND_TRUTH_SQL)]
+    finally:
+        conn.close()
+    random.seed(seed)
+    return random.sample(rows, min(n, len(rows)))
 
 
 def dz(path, params=None):
@@ -66,8 +97,15 @@ import unicodedata
 # Split a multi-artist credit the way the CLI's _name_matches_credit does: a
 # Deezer track credits ONE contributor, while beets' albumartist carries the
 # whole credit string ("DEATHPIXIE & RezaDead").
-_CREDIT_SEP = re.compile(r"\s*[,;&x×•]\s*|\s+(?:feat|ft|featuring|vs|with|and)\s+",
-                         re.IGNORECASE)
+# `x` is a SEPARATOR ONLY BETWEEN WORDS. It used to sit in the character
+# class, where `\s*` on both sides let it match a bare letter anywhere inside
+# a name: "DEATHPIXIE" split into "DEATHPI" + "IE", so the bridge returning
+# the correct artist was scored as returning the wrong one. Punctuation is
+# safe as a bare character; a letter is not. Every other copy of this splitter
+# in the repo already had `x` in the word-delimited alternation.
+_CREDIT_SEP = re.compile(
+    r"\s*[,;&×•]\s*|\s+(?:feat|ft|featuring|vs|with|and|x)\s+",
+    re.IGNORECASE)
 
 
 def norm(s):
@@ -93,84 +131,82 @@ def isrc_set(raw):
     return {x.strip().upper() for x in (raw or "").split(";") if x.strip()}
 
 
-c = sqlite3.connect(f"file:{BEETS}?mode=ro&immutable=1", uri=True)
-c.row_factory = sqlite3.Row
-rows = [dict(r) for r in c.execute("""
-    SELECT i.title, i.length, i.isrc, a.albumartist, a.album
-      FROM items i JOIN albums a ON a.id = i.album_id
-     WHERE i.isrc IS NOT NULL AND i.isrc <> ''
-       AND i.length > 30 AND a.comp = 0
-       AND a.albumartist NOT LIKE '%Various%'
-""")]
-random.seed(20260803)
-sample = random.sample(rows, min(N, len(rows)))
-print(f"{len(sample)} owned tracks sampled (each has a known ISRC)")
-print(f"duration tolerance: +/-{TOL}s\n")
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    N = int(argv[1]) if len(argv) > 1 else 60
+    TOL = int(argv[2]) if len(argv) > 2 else 3          # seconds
+    sample = sample_tracks(N)
+    print(f"{len(sample)} owned tracks sampled (each has a known ISRC)")
+    print(f"duration tolerance: +/-{TOL}s\n")
 
-v = Counter()
-mismatch_examples = []
-artist_fail = []
+    v = Counter()
+    mismatch_examples = []
+    artist_fail = []
 
-for t in sample:
-    q = f'artist:"{t["albumartist"]}" track:"{t["title"]}"'
-    d = dz("/search/track", {"q": q, "limit": 10})
-    if d.get("_err"):
-        v["search failed"] += 1
-        continue
-    hits = d.get("data") or []
-    if not hits:
-        v["no search result"] += 1
-        continue
-    want = float(t["length"])
-    within = [h for h in hits if abs(float(h.get("duration") or 0) - want) <= TOL]
-    if not within:
-        v["result(s), but none within tolerance"] += 1
-        continue
-    pick = within[0]
-    v["candidate accepted"] += 1
+    for t in sample:
+        q = f'artist:"{t["albumartist"]}" track:"{t["title"]}"'
+        d = dz("/search/track", {"q": q, "limit": 10})
+        if d.get("_err"):
+            v["search failed"] += 1
+            continue
+        hits = d.get("data") or []
+        if not hits:
+            v["no search result"] += 1
+            continue
+        want = float(t["length"])
+        within = [h for h in hits if abs(float(h.get("duration") or 0) - want) <= TOL]
+        if not within:
+            v["result(s), but none within tolerance"] += 1
+            continue
+        pick = within[0]
+        v["candidate accepted"] += 1
 
-    # does it name the right artist?
-    got_art = ((pick.get("artist") or {}).get("name") or "")
-    artist_ok = credit_matches(got_art, t["albumartist"])
-    if artist_ok:
-        v["  -> ARTIST OK"] += 1
-    else:
-        v["  -> artist differs"] += 1
-        if len(artist_fail) < 8:
-            artist_fail.append((t["albumartist"], got_art, t["title"]))
+        # does it name the right artist?
+        got_art = ((pick.get("artist") or {}).get("name") or "")
+        artist_ok = credit_matches(got_art, t["albumartist"])
+        if artist_ok:
+            v["  -> ARTIST OK"] += 1
+        else:
+            v["  -> artist differs"] += 1
+            if len(artist_fail) < 8:
+                artist_fail.append((t["albumartist"], got_art, t["title"]))
 
-    # does it recover the ISRC?
-    full = dz(f"/track/{pick['id']}")
-    got_isrc = (full or {}).get("isrc")
-    if not got_isrc:
-        v["  -> no ISRC on the deezer track"] += 1
-        continue
-    if got_isrc.upper() in isrc_set(t["isrc"]):
-        v["  -> ISRC EXACT"] += 1
-    else:
-        v["  -> ISRC differs (other pressing?)"] += 1
-        if len(mismatch_examples) < 8:
-            mismatch_examples.append(
-                (t["albumartist"], t["title"], t["isrc"], got_isrc, artist_ok))
+        # does it recover the ISRC?
+        full = dz(f"/track/{pick['id']}")
+        got_isrc = (full or {}).get("isrc")
+        if not got_isrc:
+            v["  -> no ISRC on the deezer track"] += 1
+            continue
+        if got_isrc.upper() in isrc_set(t["isrc"]):
+            v["  -> ISRC EXACT"] += 1
+        else:
+            v["  -> ISRC differs (other pressing?)"] += 1
+            if len(mismatch_examples) < 8:
+                mismatch_examples.append(
+                    (t["albumartist"], t["title"], t["isrc"], got_isrc, artist_ok))
 
-print("results:")
-for k, n in v.most_common():
-    print(f"  {k:42} {n:4}  ({n*100/len(sample):5.1f}%)")
+    print("results:")
+    for k, n in v.most_common():
+        print(f"  {k:42} {n:4}  ({n*100/len(sample):5.1f}%)")
 
-acc = v["candidate accepted"]
-print(f"\n  reached a duration-matched candidate : {acc}/{len(sample)}"
-      f" = {acc*100/max(len(sample),1):.1f}%")
-if acc:
-    print(f"  of those, ARTIST correct            : {v['  -> ARTIST OK']}/{acc}"
-          f" = {v['  -> ARTIST OK']*100/acc:.1f}%")
-    print(f"  of those, ISRC exactly recovered    : {v['  -> ISRC EXACT']}/{acc}"
-          f" = {v['  -> ISRC EXACT']*100/acc:.1f}%")
+    acc = v["candidate accepted"]
+    print(f"\n  reached a duration-matched candidate : {acc}/{len(sample)}"
+          f" = {acc*100/max(len(sample),1):.1f}%")
+    if acc:
+        print(f"  of those, ARTIST correct            : {v['  -> ARTIST OK']}/{acc}"
+              f" = {v['  -> ARTIST OK']*100/acc:.1f}%")
+        print(f"  of those, ISRC exactly recovered    : {v['  -> ISRC EXACT']}/{acc}"
+              f" = {v['  -> ISRC EXACT']*100/acc:.1f}%")
 
-if artist_fail:
-    print("\n  artist mismatches (the failure that matters):")
-    for want, got, title in artist_fail:
-        print(f"    {want[:26]:26} -> {got[:26]:26} | {title[:30]}")
-if mismatch_examples:
-    print("\n  ISRC differs (artist ok? -> a different pressing, still usable):")
-    for art, title, a, b, aok in mismatch_examples:
-        print(f"    {art[:20]:20} {title[:24]:24} {a} -> {b}  artist_ok={aok}")
+    if artist_fail:
+        print("\n  artist mismatches (the failure that matters):")
+        for want, got, title in artist_fail:
+            print(f"    {want[:26]:26} -> {got[:26]:26} | {title[:30]}")
+    if mismatch_examples:
+        print("\n  ISRC differs (artist ok? -> a different pressing, still usable):")
+        for art, title, a, b, aok in mismatch_examples:
+            print(f"    {art[:20]:20} {title[:24]:24} {a} -> {b}  artist_ok={aok}")
+
+
+if __name__ == "__main__":
+    main()

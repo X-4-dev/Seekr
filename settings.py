@@ -160,6 +160,25 @@ SECTIONS = (
                 default="1",
             ),
             Setting(
+                "SEEKR_B2_REPORT_NAME_ORIGIN", KIND_PLAIN, "off",
+                "Report only — never writes. On a re-POST of an artist we "
+                "already hold, also re-prove the cross-reference ids that "
+                "came from the OLD path's name search, and log whether the "
+                "evidence agrees with the id held or names a different one. "
+                "This is B2′'s input: an overturn here was measured wrong "
+                "64% (Deezer) / 80% (Discogs) of the time against a 4.2% / "
+                "9.7% base rate, so the disagreements are a high-precision "
+                "work list rather than a diff to apply. Nothing is "
+                "attached, promoted or retracted whatever it finds. It "
+                "costs a full identity proof per source for most of the "
+                "library, so it is off by default and belongs on a "
+                "deliberate reporting run — not on the normal add path. "
+                "Requires SEEKR_PROVE_IDENTITY.",
+                editable=True,
+                value_type="bool",
+                default="0",
+            ),
+            Setting(
                 "SEEKR_PROVE_IDENTITY", KIND_PLAIN, "off",
                 "Attach a cross-reference id to a new artist only when the "
                 "evidence it arrived with proves that id (A5). Off, the id is "

@@ -21,18 +21,42 @@ from typing import Optional
 
 #: Seconds of duration difference still treated as the same recording.
 #:
-#: PROVISIONAL. Every published bridge figure (88.3% reach, ~100% precision
-#: over 120 ground-truth tracks) came from the probe's DEFAULT of 3 -- so
-#: precision at 3 is measured, but nothing establishes that 3 is the right
-#: point on the reach/precision curve. P0.3 sweeps 1/2/3/5/10 over the same
-#: ground truth; until then this ships as a named constant, never a literal.
+#: DERIVED, not guessed -- P0.3's second half, 2026-08-07
+#: (`tools/probe_p03_bridge_tolerance.py`), swept 1/2/3/5/10s over the same
+#: 120 ground-truth tracks C29/C30 were measured on:
+#:
+#:      tol      reach     ARTIST precision
+#:       1s      79.2%          100%
+#:       2s      84.2%          100%
+#:       3s      89.2%          100%     <- the old provisional value
+#:       5s      90.8%          100%     <- here
+#:      10s      90.8%          100%
+#:
+#: The decision rule was fixed in advance: keep the tightest tolerance whose
+#: precision is >= the +/-3s measurement, preferring reach only where
+#: precision does not fall. Precision does not fall anywhere in the swept
+#: range, so the second clause decides it -- and reach SATURATES at 5s. 10s
+#: buys nothing further and recovers two fewer exact ISRCs.
+#:
+#: **Read the flat precision column as a limit of the corpus, not as licence
+#: to widen further.** The ground truth searches `artist:"X" track:"Y"`, so
+#: the correct artist is the credited one by construction and nearly every
+#: hit is already right -- this corpus cannot punish a loose tolerance. It is
+#: the same shape as section 5.7.2's level-2 result, where a corpus with no
+#: hard negatives scored 100% and meant the opposite of what it looked like.
+#: The shipped path is looser still (it falls back to an UNFIELDED search
+#: that is not artist-scoped), so this precision is an upper bound. The
+#: sweep is authoritative on the reach curve and weak on precision, which is
+#: why 5 -- the tightest point at maximum reach -- and not 10.
 #:
 #: This is NOT section 5.7's containment tolerance and must never share a
 #: constant with it: that one compares a whole tracklist against a candidate
 #: release, this one matches a single track against a search hit. Different
 #: questions, different populations, and conflating them produced a
-#: contradiction in an earlier draft of the spec.
-BRIDGE_DURATION_TOLERANCE_S = 3
+#: contradiction in an earlier draft of the spec. **They now hold the same
+#: value, 5, having been swept independently on different corpora -- that
+#: coincidence is not evidence and is not a reason to merge them.**
+BRIDGE_DURATION_TOLERANCE_S = 5
 
 #: Suffix words that mark a remix/edit tail rather than part of the title.
 #: The measured failure mode: nearly every playlist miss was one of these.

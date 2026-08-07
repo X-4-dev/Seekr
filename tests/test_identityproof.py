@@ -338,9 +338,12 @@ class TracklistAgreementTest(unittest.TestCase):
     def test_it_does_not_share_the_bridge_constant(self):
         """Section 5.7 is explicit that these are different thresholds on
         different populations, and conflating them caused a contradiction in
-        an earlier draft. They hold the same VALUE today, so the assertion is
-        that each module owns its own name -- importing the bridge's constant
-        here would couple two unrelated tunings, and P0.3 moves them apart."""
+        an earlier draft. Both halves of P0.3 have now run, on different
+        corpora (340 release pairs here, 120 single tracks there), and both
+        landed on 5 -- so they hold the same value for INDEPENDENT reasons.
+        That is precisely when conflating them is most tempting and most
+        wrong: the assertion is that each module owns its own name, because
+        the next sweep of either can move one without the other."""
         import trackbridge
         self.assertIn("TRACK_DURATION_TOLERANCE_S", vars(identityproof))
         self.assertIn("BRIDGE_DURATION_TOLERANCE_S", vars(trackbridge))

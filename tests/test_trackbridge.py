@@ -43,7 +43,21 @@ class DurationGateTest(unittest.TestCase):
 
     def test_tolerance_is_a_named_constant(self):
         self.assertIsInstance(trackbridge.BRIDGE_DURATION_TOLERANCE_S, int)
-        self.assertEqual(trackbridge.BRIDGE_DURATION_TOLERANCE_S, 3)
+
+    def test_tolerance_is_the_one_P0_3_DERIVED(self):
+        """Pinned to the sweep, not to a preference.
+
+        P0.3's second half swept 1/2/3/5/10s over the same 120 ground-truth
+        tracks C29/C30 were measured on. Precision held at 100% across the
+        whole range, so the rule's second clause decided it: prefer reach
+        where precision does not fall. Reach saturates at 5s (90.8%, against
+        89.2% at the old 3s) and 10s buys no further reach while losing
+        exact-ISRC recovery. 5 is the tightest point at maximum reach.
+
+        Changing this means re-running
+        `tools/probe_p03_bridge_tolerance.py`, not editing this line.
+        """
+        self.assertEqual(trackbridge.BRIDGE_DURATION_TOLERANCE_S, 5)
 
     def test_junk_durations_do_not_raise(self):
         self.assertFalse(trackbridge.accept_candidate("abc", 320))

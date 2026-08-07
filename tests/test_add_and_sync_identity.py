@@ -904,6 +904,104 @@ class ReproveExistingArtistTest(unittest.TestCase):
         self.assertEqual(self._row()["deezer_id_origin"],
                          artistresolve.ORIGIN_NAME)
 
+    # -- B2' report mode: the name-origin population, which is the
+    # contaminated one and which nothing has ever re-examined ------------
+
+    def _reprove(self, verdicts, **kw):
+        """Call the function directly. B2's report driver does too -- it is
+        not an add, and there is no re-POST to hang it off."""
+        fake = _by_target(**verdicts)
+        with patch.object(sync, "prove_identity", side_effect=fake):
+            result = sync.reprove_existing_artist(
+                _Sources(), self.db, self._row(), _REF_SET,
+                name="Videoclub", **kw)
+        return result, fake
+
+    def _name_origin_deezer(self, held=27):
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=held,
+            origins={"deezer_id": artistresolve.ORIGIN_NAME})
+
+    def test_report_mode_is_OFF_by_default_and_spends_no_request(self):
+        """The add path must not silently take on a full prove_identity per
+        source for the majority of the library. Report mode is a caller's
+        decision, so the default costs exactly what it did before."""
+        self._name_origin_deezer()
+        _, fake = self._reprove({"deezer": _proved("deezer", "999")})
+        self.assertNotIn("deezer", [c[0] for c in fake.calls])
+
+    def test_a_name_origin_overturn_is_REPORTED_and_never_written(self):
+        """C81: where A5's evidence names a DIFFERENT id from the one the
+        name search attached, the held id is wrong 64% (Deezer) / 80%
+        (Discogs) of the time against a 4.2% / 10.3% base rate. That is
+        B2's highest-precision input. It is still only a report: acting on
+        it retracts a catalogue, which is B-phase work (D8)."""
+        self._name_origin_deezer()
+        result, _ = self._reprove({"deezer": _proved("deezer", "999")},
+                                  report_name_origin=True)
+        self.assertEqual(result["name_origin"],
+                         [{"column": "deezer_id", "held": "27",
+                           "proved": "999", "agrees": False}])
+        self.assertEqual(self._row()["deezer_id"], 27)
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_NAME)
+
+    def test_a_name_origin_re_proof_that_AGREES_is_reported_separately(self):
+        """The confirmations are the denominator. Reporting only the
+        overturns would make a 64% precision figure unreadable, because the
+        rate needs the cases where the old guess was right."""
+        self._name_origin_deezer()
+        result, _ = self._reprove({"deezer": _proved("deezer", "27")},
+                                  report_name_origin=True)
+        self.assertEqual(result["name_origin"],
+                         [{"column": "deezer_id", "held": "27",
+                           "proved": "27", "agrees": True}])
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_NAME,
+                         "agreement is not promotion: the id is still a "
+                         "guess that happens to be right")
+
+    def test_a_name_origin_report_is_NOT_mixed_into_contradicted(self):
+        """Two different populations with two different downstream
+        handlings: `contradicted` is a provisional id we ATTACHED being
+        refuted, `name_origin` is the old path's guess. Merging them loses
+        which population a row came from."""
+        self._name_origin_deezer()
+        result, _ = self._reprove({"deezer": _proved("deezer", "999")},
+                                  report_name_origin=True)
+        self.assertEqual(result["contradicted"], [])
+        self.assertEqual(result["filled"], [])
+        self.assertEqual(result["promoted"], [])
+
+    def test_report_mode_does_not_change_what_gets_ATTACHED(self):
+        """The property that makes it safe to run over the whole library.
+
+        A name-origin mb_id re-proved here is NOT attached, so it must not
+        seed stage 1b for the sources below it either -- otherwise turning
+        report mode on would change deezer's verdict, and a "report" that
+        moves writes is not a report."""
+        # set_artist_cross_refs does not rewrite an id that is already the
+        # value being set, so it would leave the origin at `supplied` and
+        # this test would pass for the wrong reason -- mb_id skipped as a
+        # fact rather than reported. Change the origin in place.
+        self.db.set_cross_ref_origin(
+            self.artist_id, "mb_id", artistresolve.ORIGIN_NAME)
+        _, fake = self._reprove(
+            {"musicbrainz": _proved("musicbrainz", "NEW-MBID")},
+            report_name_origin=True)
+        seeds = {src: seed for src, seed in fake.calls}
+        self.assertIsNone(seeds["deezer"])
+        self.assertIsNone(seeds["discogs"])
+        self.assertEqual(self._row()["mb_id"], MB)
+
+    def test_a_refused_re_proof_reports_nothing_for_that_column(self):
+        """A refusal is not an overturn. Counting one as evidence against
+        the held id is how a 20% refusal rate would masquerade as a 20%
+        contamination rate."""
+        self._name_origin_deezer()
+        result, _ = self._reprove({}, report_name_origin=True)
+        self.assertEqual(result["name_origin"], [])
+
     def test_nothing_happens_with_the_gate_off(self):
         db_before = dict(self._row())
         with patch.object(sync, "prove_identity") as proved, \

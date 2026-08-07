@@ -1661,7 +1661,8 @@ _CROSS_REF_SOURCES = (("mb_id", "musicbrainz"), ("deezer_id", "deezer"),
 
 
 def reprove_existing_artist(sources, db: Database, artist: Mapping,
-                            reference_set, *, name: str) -> dict:
+                            reference_set, *, name: str,
+                            report_name_origin: bool = False) -> dict:
     """Re-run identification for an artist we already hold (A8, R11).
 
     §5.11 step 5: *"when a download completes and the scan runs, the artist
@@ -1687,15 +1688,41 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
       not re-proved at all; a `name`-origin id is the old path's guess, and
       replacing it is B-phase work.
 
+    **`report_name_origin` opens the one population nothing has ever
+    re-examined**, and opens it read-only. Until now a `name`-origin id was
+    skipped outright — so the *contaminated* bucket, the whole reason B2′
+    exists, was the one bucket A8 never looked at. With the flag on, those
+    columns are re-proved and the verdict is REPORTED under `name_origin`;
+    nothing is written, promoted or retracted.
+
+    Two properties make that safe to run over the whole library:
+
+    - **It is off by default.** The add path must not silently take on a
+      full `prove_identity` per source for most of the library. Report mode
+      is a caller's decision (B2′'s driver), not a side effect of a re-POST.
+    - **It never changes what is attached** — including indirectly. A
+      name-origin `mb_id` re-proved here does not seed `proved_mb_id` for
+      the sources below it, because it was not attached; otherwise turning
+      the report on would move deezer's verdict, and a report that moves
+      writes is not a report.
+
+    `name_origin` is kept apart from `contradicted` deliberately. They are
+    different populations: `contradicted` is a provisional id we *attached*
+    being refuted, `name_origin` is the old path's guess. C81 measures the
+    second at 64% / 80% precision against a 4.2% / 10.3% base rate, and that
+    figure needs its own denominator — which is why agreements are reported
+    too, rather than only the overturns.
+
     `SourceUnavailable` propagates, for the same reason it does everywhere
     else: an outage is not a refusal.
     """
     filled: list[str] = []
     promoted: list[str] = []
     contradicted: list[dict] = []
+    name_origin: list[dict] = []
     if not reference_set or referenceset.is_empty(reference_set):
         return {"filled": filled, "promoted": promoted,
-                "contradicted": contradicted}
+                "contradicted": contradicted, "name_origin": name_origin}
 
     artist_id = artist["id"]
     proved_mb_id = (artist["mb_id"] if artist["mb_id"]
@@ -1705,13 +1732,35 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
     for column, source in _CROSS_REF_SOURCES:
         held = artist[column]
         origin = artist[f"{column}_origin"]
-        if held is not None and origin != artistresolve.ORIGIN_PROVISIONAL:
-            # A fact, or the old path's guess. Neither is ours to re-decide.
+        reporting = (report_name_origin and held is not None
+                     and origin == artistresolve.ORIGIN_NAME)
+        if (held is not None
+                and origin != artistresolve.ORIGIN_PROVISIONAL
+                and not reporting):
+            # A fact, or -- without the report flag -- the old path's guess.
+            # Neither is ours to re-decide.
             continue
 
         verdict = prove_identity(sources, reference_set, source, name=name,
                                  proved_mb_id=proved_mb_id)
         if not verdict.is_proved:
+            continue
+
+        if reporting:
+            # Read-only. A refusal never lands here (it is not `is_proved`),
+            # because a refusal is not an overturn -- counting one as
+            # evidence against the held id would let a refusal rate
+            # masquerade as a contamination rate.
+            agrees = str(held) == str(verdict.artist_id)
+            name_origin.append({"column": column, "held": str(held),
+                                "proved": str(verdict.artist_id),
+                                "agrees": agrees})
+            log.info(
+                "B2' report: %s holds name-origin %s=%s; the reference set "
+                "proves %s (%s) — reporting only",
+                name, column, held, verdict.artist_id,
+                "agrees" if agrees else "OVERTURN")
+            # Deliberately does NOT seed proved_mb_id: see the docstring.
             continue
 
         if held is None:
@@ -1746,7 +1795,7 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
             proved_mb_id = verdict.artist_id
 
     return {"filled": filled, "promoted": promoted,
-            "contradicted": contradicted}
+            "contradicted": contradicted, "name_origin": name_origin}
 
 
 def reverify_proved_ids(sources, db: Database, *, limit: int = 500) -> dict:
@@ -1833,13 +1882,22 @@ def _maybe_reprove(sources, db: Database, artist, reference_set, *,
     Gated by SEEKR_PROVE_IDENTITY like everything else in A5: with it off,
     behaviour is what it was, and no request is spent.
     """
-    empty = {"filled": [], "promoted": [], "contradicted": []}
+    empty = {"filled": [], "promoted": [], "contradicted": [],
+             "name_origin": []}
     if artist is None:
         return empty
     if not settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"):
         return empty
-    return reprove_existing_artist(sources, db, artist, reference_set,
-                                   name=strip_disambiguation(name))
+    # B2′'s report rides the add path because that is the only place a
+    # reference set exists: nothing persists one (A8), and the server has no
+    # tag reading, so it cannot rebuild one for a row it already holds (C45).
+    # The CLI sends one on both bulk paths since A3/A3b, which makes a scan
+    # or import-collection run the driver for the report.
+    return reprove_existing_artist(
+        sources, db, artist, reference_set,
+        name=strip_disambiguation(name),
+        report_name_origin=settings.resolve_typed(
+            db, "SEEKR_B2_REPORT_NAME_ORIGIN"))
 
 
 def _origin_for(verdict) -> str:
