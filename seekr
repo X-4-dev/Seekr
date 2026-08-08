@@ -3514,6 +3514,29 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
     return nfc(api_name) == nfc(dir_name)
 
 
+# A library-catalogue folder name moves a leading article to the end:
+# "Beach Boys, The". English and small ON PURPOSE -- all 9 of the measured
+# folders use "The", and the only other trailing-comma names in that
+# population are real collaborations ("Sunchase, X.S.I."), so a wider set
+# (Los, Die, Le) would be guessing at data nobody has looked at. A/An cost
+# nothing and are the same convention.
+_INVERTED_ARTICLE_RE = re.compile(
+    r"^(?P<stem>.+?)\s*,\s*(?P<article>the|an|a)\s*$", re.IGNORECASE)
+
+
+def _uninvert_article(name: str) -> Optional[str]:
+    """"Beach Boys, The" -> "The Beach Boys". None when not inverted.
+
+    A stem is REQUIRED, so ", The" is not an inversion, and the tail must be
+    an article, so "Sunchase, X.S.I." and "Earth, Wind & Fire" are left alone
+    for the credit splitter to handle.
+    """
+    match = _INVERTED_ARTICLE_RE.match(name or "")
+    if not match:
+        return None
+    return f"{match.group('article')} {match.group('stem')}"
+
+
 # Separators that join multiple artists in a collection directory name,
 # e.g. "$uicideboy$, Germ", "Jay-Z & Kanye West", "Future feat. Drake".
 # Two classes: punctuation (optional surrounding whitespace) and word
@@ -3579,8 +3602,20 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     the word "x" inside "1 X 1 X". Each looser pass shreds what the tighter one
     isolates, so trying list punctuation before "&" before the separator words
     is what keeps a multi-word primary credit intact.
+
+    **The inverted-article form is tried BEFORE any splitting**, because the
+    comma that makes "Beach Boys, The" look like a credit is the same comma
+    the tightest pass splits on -- and once split, neither "Beach Boys" nor
+    "The" matches "The Beach Boys", so the folder fell through to a name
+    search. That rejected a correct, explicit numeric id and then let a
+    Discogs name search find the same artist by guessing: 9 of the 70 artists
+    in B0's priority bucket, and the largest single pattern behind
+    `tag_resolve_name_mismatch`.
     """
     if _name_matches(api_name, dir_name):
+        return True
+    uninverted = _uninvert_article(dir_name)
+    if uninverted is not None and _name_matches(api_name, uninverted):
         return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]

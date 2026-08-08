@@ -432,6 +432,92 @@ class NameMatchesTest(unittest.TestCase):
         self.assertFalse(cli._name_matches("$uicideboy$", "$uicideboy$, Germ"))
 
 
+class InvertedArticleFolderTest(unittest.TestCase):
+    """`Beach Boys, The` is one artist written back-to-front, not a credit.
+
+    Library-catalogue folder naming moves a leading article to the end. The
+    numeric artist-id branch disambiguates a Deezer/Discogs id by matching the
+    API's artist name against the DIRECTORY name, so `The Beach Boys` never
+    matched `Beach Boys, The` -- the correct, explicit id was rejected as
+    `tag_resolve_name_mismatch`, the folder fell through to a Discogs name
+    search, and that search then found the same artist by guessing.
+
+    **A correct id thrown away in favour of a guess that happened to land** is
+    the exact failure this design exists to remove, and here it was doing it
+    to itself.
+
+    **9 of the 70 artists in B0's priority bucket are this**, recovered from
+    the P0.4 run log: Beach Boys, Beatles, Charlatans, Cure, Isley Brothers,
+    Killers, Smashing Pumpkins and two more. Every one of them uses `The`;
+    the only other trailing-comma names in that population are genuine
+    collaborations, which is why the article set below is small and English.
+    """
+
+    def test_the_beach_boys(self):
+        """The measured case."""
+        self.assertTrue(
+            cli._name_matches_credit("The Beach Boys", "Beach Boys, The"))
+
+    def test_every_measured_artist(self):
+        for api, dirname in (
+            ("The Beatles", "Beatles, The"),
+            ("The Charlatans", "Charlatans, The"),
+            ("The Cure", "Cure, The"),
+            ("The Isley Brothers", "Isley Brothers, The"),
+            ("The Killers", "Killers, The"),
+            ("The Smashing Pumpkins", "Smashing Pumpkins, The"),
+        ):
+            with self.subTest(dirname=dirname):
+                self.assertTrue(cli._name_matches_credit(api, dirname))
+
+    def test_indefinite_articles_too(self):
+        """Same convention, and it costs nothing to cover. Not present in the
+        measured population, so this is the rule rather than a fix for an
+        observed row."""
+        self.assertTrue(cli._name_matches_credit(
+            "A Tribe Called Quest", "Tribe Called Quest, A"))
+        self.assertTrue(cli._name_matches_credit(
+            "An Pierlé", "Pierlé, An"))
+
+    def test_case_and_spacing_tolerant(self):
+        self.assertTrue(cli._name_matches_credit("The Cure", "cure,the"))
+        self.assertTrue(cli._name_matches_credit("The Cure", "Cure ,  The"))
+
+    def test_it_does_not_match_a_DIFFERENT_artist(self):
+        """The whole risk of un-inverting is inventing a match. It can only
+        fire when the API name IS the un-inverted folder name."""
+        self.assertFalse(
+            cli._name_matches_credit("The Beatles", "Beach Boys, The"))
+        self.assertFalse(cli._name_matches_credit("The Cure", "Cure, A"))
+
+    def test_a_bare_article_folder_is_not_un_inverted(self):
+        """`, The` with nothing in front of it is not an inversion."""
+        self.assertFalse(cli._name_matches_credit("The", ", The"))
+
+    def test_a_real_collaboration_ending_in_a_name_is_unaffected(self):
+        """Only an ARTICLE after the comma is an inversion. The same shape
+        with a real artist after it is a credit, and must keep splitting."""
+        self.assertTrue(
+            cli._name_matches_credit("Sunchase", "Sunchase, X.S.I."))
+        self.assertTrue(
+            cli._name_matches_credit("X.S.I.", "Sunchase, X.S.I."))
+        self.assertFalse(
+            cli._name_matches_credit("X.S.I. Sunchase", "Sunchase, X.S.I."))
+
+    def test_a_comma_credit_that_is_not_an_inversion_still_splits(self):
+        """Earth, Wind & Fire must not be read as an inverted `Fire`."""
+        self.assertTrue(cli._name_matches_credit(
+            "Earth, Wind & Fire", "Earth, Wind & Fire"))
+
+    def test_the_ALBUM_title_path_is_deliberately_unchanged(self):
+        """`_name_matches` is also what compares album titles, where the same
+        convention exists ("Hard Day's Night, A"). That is a different
+        population and a different counter (album_tag_resolve_title_mismatch,
+        170), measured by nothing here -- so the primitive stays exact and
+        only the artist-credit path learns the rule."""
+        self.assertFalse(cli._name_matches("The Beach Boys", "Beach Boys, The"))
+
+
 class NameMatchesCreditTest(unittest.TestCase):
     """Regression guard for the collaboration-folder resolution bug: a
     numeric (Deezer/Discogs) artist-id tag identifies one contributor, but
