@@ -1662,7 +1662,8 @@ _CROSS_REF_SOURCES = (("mb_id", "musicbrainz"), ("deezer_id", "deezer"),
 
 def reprove_existing_artist(sources, db: Database, artist: Mapping,
                             reference_set, *, name: str,
-                            report_name_origin: bool = False) -> dict:
+                            report_name_origin: bool = False,
+                            report_only: bool = False) -> dict:
     """Re-run identification for an artist we already hold (A8, R11).
 
     §5.11 step 5: *"when a download completes and the scan runs, the artist
@@ -1710,6 +1711,16 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
       the report on would move deezer's verdict, and a report that moves
       writes is not a report.
 
+    **`report_only` makes the second property structural.** It skips every
+    column outside `artistresolve.GUESS_ORIGINS` *before* `prove_identity`,
+    so the fill, promote and contradict branches below are unreachable and
+    `db` is never touched at all. That is what lets B2′'s driver hand this
+    function a stub database that raises on any access: "it does not write"
+    stops being a claim about the code and becomes an assertion the run
+    makes once per artist. It requires `report_name_origin`; without it
+    nothing would be examined and the empty result would read as a clean
+    one, which is the exact failure C121 produced.
+
     `name_origin` is kept apart from `contradicted` deliberately. They are
     different populations: `contradicted` is a provisional id we *attached*
     being refuted, `name_origin` is the old path's guess. C81 measures the
@@ -1724,9 +1735,20 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
     promoted: list[str] = []
     contradicted: list[dict] = []
     name_origin: list[dict] = []
+    if report_only and not report_name_origin:
+        raise ValueError(
+            "report_only requires report_name_origin: with the report off "
+            "nothing is examined, and an empty result is indistinguishable "
+            "from a clean one (C121)")
+    #: Columns that entered prove_identity under the report gate. A refusal
+    #: reports nothing -- deliberately, it is not an overturn -- so without
+    #: this the caller cannot tell "examined, all agreed" from "examined
+    #: nothing", and the second is what a broken filter looks like.
+    examined: list[str] = []
     if not reference_set or referenceset.is_empty(reference_set):
         return {"filled": filled, "promoted": promoted,
-                "contradicted": contradicted, "name_origin": name_origin}
+                "contradicted": contradicted, "name_origin": name_origin,
+                "examined": examined}
 
     artist_id = artist["id"]
     proved_mb_id = (artist["mb_id"] if artist["mb_id"]
@@ -1738,6 +1760,12 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
         origin = artist[f"{column}_origin"]
         reporting = (report_name_origin and held is not None
                      and artistresolve.is_guess_origin(origin))
+        if report_only and not reporting:
+            # The guess population is the whole job. Skipping everything
+            # else here, ahead of the proof, is what makes this mode unable
+            # to write: the branches below that call db are not merely
+            # unused, they are unreachable.
+            continue
         if (held is not None
                 and origin != artistresolve.ORIGIN_PROVISIONAL
                 and not reporting):
@@ -1745,6 +1773,8 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
             # Neither is ours to re-decide.
             continue
 
+        if reporting:
+            examined.append(column)
         verdict = prove_identity(sources, reference_set, source, name=name,
                                  proved_mb_id=proved_mb_id)
         if not verdict.is_proved:
@@ -1799,7 +1829,8 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
             proved_mb_id = verdict.artist_id
 
     return {"filled": filled, "promoted": promoted,
-            "contradicted": contradicted, "name_origin": name_origin}
+            "contradicted": contradicted, "name_origin": name_origin,
+            "examined": examined}
 
 
 def reverify_proved_ids(sources, db: Database, *, limit: int = 500) -> dict:
@@ -1887,7 +1918,7 @@ def _maybe_reprove(sources, db: Database, artist, reference_set, *,
     behaviour is what it was, and no request is spent.
     """
     empty = {"filled": [], "promoted": [], "contradicted": [],
-             "name_origin": []}
+             "name_origin": [], "examined": []}
     if artist is None:
         return empty
     if not settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"):

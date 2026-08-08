@@ -1088,6 +1088,71 @@ class ReproveExistingArtistTest(unittest.TestCase):
         result, _ = self._reprove({}, report_name_origin=True)
         self.assertEqual(result["name_origin"], [])
 
+    # -- report_only: the mode B2′'s driver runs the whole library in ------
+
+    def test_report_only_never_touches_the_database(self):
+        """The property that makes a 30,178-column run safe, asserted
+        rather than promised. Every attribute access on this stub raises,
+        so a write branch becoming reachable is a test failure and not a
+        silent mutation of the very columns the run is measuring."""
+        class _NoDatabase:
+            def __getattr__(self, name):
+                raise AssertionError(
+                    f"report-only reprove touched the database: db.{name}")
+
+        row = dict(self._row())
+        row["deezer_id"], row["deezer_id_origin"] = 27, None
+        row["discogs_id"] = 48433
+        row["discogs_id_origin"] = artistresolve.ORIGIN_PROVISIONAL
+        with patch.object(sync, "prove_identity",
+                          side_effect=_by_target(
+                              deezer=_proved("deezer", "999"),
+                              discogs=_proved("discogs", "463597"))):
+            result = sync.reprove_existing_artist(
+                _Sources(), _NoDatabase(), row, _REF_SET, name="Videoclub",
+                report_name_origin=True, report_only=True)
+        self.assertEqual([r["column"] for r in result["name_origin"]],
+                         ["deezer_id"])
+
+    def test_report_only_skips_the_columns_A8_would_WRITE(self):
+        """A provisional id is A8's normal business -- it fills, promotes and
+        contradicts. Report-only is not a quieter A8; it examines the guess
+        population and nothing else, so those branches are unreachable rather
+        than merely unused."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, deezer_id=27,
+            origins={"deezer_id": artistresolve.ORIGIN_PROVISIONAL})
+        result, fake = self._reprove({"deezer": _proved("deezer", "27")},
+                                     report_name_origin=True,
+                                     report_only=True)
+        self.assertNotIn("deezer", [c[0] for c in fake.calls])
+        self.assertEqual(result["promoted"], [])
+        self.assertEqual(self._row()["deezer_id_origin"],
+                         artistresolve.ORIGIN_PROVISIONAL)
+
+    def test_examined_names_the_columns_that_cost_a_proof(self):
+        """A refusal reports nothing, correctly -- a refusal is not an
+        overturn. But then `name_origin` alone cannot distinguish "examined
+        and everything agreed" from "examined nothing", which is trap 6.1.
+        `examined` is the denominator that tells them apart."""
+        self._null_origin_deezer()
+        self.db.set_artist_cross_refs(self.artist_id, discogs_id=48433)
+        result, _ = self._reprove({"deezer": _proved("deezer", "999")},
+                                  report_name_origin=True, report_only=True)
+        self.assertEqual(result["examined"], ["deezer_id", "discogs_id"])
+        self.assertEqual([r["column"] for r in result["name_origin"]],
+                         ["deezer_id"])
+
+    def test_report_only_without_the_report_flag_is_refused(self):
+        """It would examine nothing and return a clean-looking empty report.
+        That combination has no honest meaning, so it raises instead of
+        producing the one output shape this whole document exists to warn
+        about."""
+        with self.assertRaises(ValueError):
+            sync.reprove_existing_artist(
+                _Sources(), self.db, self._row(), _REF_SET,
+                name="Videoclub", report_only=True)
+
     def test_nothing_happens_with_the_gate_off(self):
         db_before = dict(self._row())
         with patch.object(sync, "prove_identity") as proved, \
