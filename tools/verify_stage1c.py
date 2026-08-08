@@ -1,42 +1,35 @@
 #!/usr/bin/env python3
-"""What is stage 1c worth UNDER THE PROVISIONAL RULING?
+"""What does stage 1c actually promote?
 
 C106 measured the route and projected **~1,900 of 5,257 stuck rows
-promotable**. That projection assumed stage 1b + stage 1c = two facts =
-PROVED. **The 2026-08-08 ruling removes exactly that combination**: both facts
-are MusicBrainz editor assertions, so a verdict resting only on them caps at
-PROVISIONAL.
+promotable**, on the assumption that stage 1b + stage 1c = two facts = PROVED.
 
-Counted from the finished census, that is not a trim, it is the whole
-population: **8,780 of the 8,822 Discogs provisionals (99.5%) are
-stage1b-only**, so stage 1c hands them a second capped fact and their verdict
-does not move. Only **42** rest on a single stage-1 barcode -- an independent
-fact -- where stage 1c's would lift them to PROVED.
+**That assumption was suspended for one day and then restored.** D14 capped
+such a verdict at PROVISIONAL because both facts are MusicBrainz editor
+assertions; **D15 dropped the cap** once this tool measured what it cost --
+8,780 of the 8,822 Discogs provisionals are stage1b-only, so the cap left
+99.5% of the population exactly where it was, and the safety it was meant to
+buy never appeared (0 disagreements in 25). This tool has therefore been run
+in both configurations, and the pair is the measurement.
 
-**So under this ruling the route's promotion ceiling is ~42 rows, not ~1,900,
-and at C106's 36.2% link rate the expectation is roughly 15.**
+## What it reports
 
-## Which makes the disagreement rate the thing worth measuring
-
-The route keeps one job the ruling does not touch. When stage 1c names a
-DIFFERENT Discogs artist than stage 1b, the two facts collide, nothing leads,
-and `corroborate` refuses -- so a wrong stage-1b link is caught instead of
-attached. That is a safety gain rather than a coverage gain, and nothing has
-ever sized it: stage 1b's precision on this population is unmeasured, and this
-is the first independent signal that can speak to it.
-
-So this reports three things, in order of what actually matters now:
-
-1. **Disagreement rate** -- how often stage 1c contradicts the held stage-1b
-   id. Every one is a refusal the old ladder would have got wrong.
+1. **Verdict movement** -- the number D15 was taken on. Every
+   `provisional -> proved` is a row leaving the quarantine that no other
+   route could have got it out of, its barcodes being digital UPCs Discogs
+   never carried.
 2. **Link rate**, against C106's 36.2%, as an instrument check. A wildly
    different figure means this is measuring something else.
-3. **Verdict movement**, which the ruling predicts is ~zero on this
-   population. If anything here PROVES, the cap has a hole.
+3. **Disagreement rate** -- how often stage 1c contradicts the held stage-1b
+   id. Under D15 this is no longer the route's purpose, but it is the only
+   evidence that has ever spoken to stage 1b's precision on this population,
+   and it is what the concession D15 makes should be judged on.
 
     ./.venv/Scripts/python.exe tools/verify_stage1c.py --n 80
 
-Read-only on both databases. Appends JSONL and resumes.
+Read-only on both databases. Appends JSONL and resumes -- pass a fresh
+`--out` when re-running after a rule change, or it will report the old
+configuration's rows as though they were this one's.
 """
 
 from __future__ import annotations
@@ -99,13 +92,28 @@ def measure(sources, sync, row: dict, albums: list) -> dict:
 
 def report(rows: list) -> None:
     print("=" * 70)
-    print("STAGE 1C -- what the route is worth under the PROVISIONAL ruling")
+    print("STAGE 1C -- what the route promotes, and what that concedes")
     print("=" * 70)
     n = len(rows)
     if not n:
         print("\n  nothing measured yet")
         return
     print("\n  stuck rows sampled: %d" % n)
+
+    print("\n  1. VERDICT MOVEMENT -- the number D15 was taken on")
+    moved = Counter()
+    for r in rows:
+        moved[(r.get("census_status"), r.get("discogs"))] += 1
+    promoted = 0
+    for (was, now), k in sorted(moved.items(), key=lambda kv: -kv[1]):
+        note = ""
+        if was == "provisional" and now == "proved":
+            promoted = k
+            note = "   <- out of quarantine"
+        print("     %-12s -> %-12s %3d%s" % (was, now, k, note))
+    if rows:
+        print("     PROMOTED: %d/%d = %.1f%%"
+              % (promoted, len(rows), 100.0 * promoted / len(rows)))
 
     linked = [r for r in rows if r.get("has_link")]
     print("\n  2. LINK RATE (instrument check against C106's 36.2%%)")
@@ -115,31 +123,22 @@ def report(rows: list) -> None:
         print("     %d artists errored during the probe" % len(errs))
 
     judged = [r for r in linked if "agrees_with_stage1b" in r]
-    print("\n  1. DISAGREEMENT RATE -- the number that matters now")
+    print("\n  3. DISAGREEMENT RATE -- what D15's concession rests on")
     if judged:
         off = [r for r in judged if not r["agrees_with_stage1b"]]
         print("     comparable: %d" % len(judged))
         print("     AGREE:      %d (%.1f%%)"
               % (len(judged) - len(off),
                  100.0 * (len(judged) - len(off)) / len(judged)))
-        print("     DISAGREE:   %d (%.1f%%)  <- each is a wrong stage-1b id "
-              "the old ladder attached" % (len(off), 100.0 * len(off) / len(judged)))
+        print("     DISAGREE:   %d (%.1f%%)  <- each is a collision, so the "
+              "id is refused rather than proved"
+              % (len(off), 100.0 * len(off) / len(judged)))
         for r in off:
             print("        %-38s stage1b=%s  stage1c=%s"
                   % (r["artist"][:38], r["census_id"], r["stage1c_id"]))
     else:
         print("     nothing comparable")
 
-    print("\n  3. VERDICT MOVEMENT (the ruling predicts none on this "
-          "population)")
-    moved = Counter()
-    for r in rows:
-        moved[(r.get("census_status"), r.get("discogs"))] += 1
-    for (was, now), k in sorted(moved.items(), key=lambda kv: -kv[1]):
-        flag = ""
-        if now == "proved":
-            flag = "   <- PROVED: the cap has a hole, investigate"
-        print("     %-12s -> %-12s %3d%s" % (was, now, k, flag))
 
 
 def main() -> int:

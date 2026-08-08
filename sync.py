@@ -4363,16 +4363,10 @@ def prove_identity(sources, reference_set, target_source: str, *,
     # costs no request and because a tie it dissolves is one stage 2b must
     # not then decide on catalogue size (C88's bias runs straight through
     # this population).
-    # `effective_answers` is what the verdict actually rests on. Stage 2c can
-    # drop evidence, and the D14 cap asks whether everything BEHIND the id
-    # came from MusicBrainz editors -- computed over the original answers it
-    # would still see a dropped stage-1 fact and let a proof through.
-    effective_answers = answers
     if verdict.status == identityproof.REFUSED:
         dissolved = _stage2c_composite_credit(releases, answers)
         if dissolved is not None:
             verdict = dissolved
-            effective_answers = _non_composite_answers(releases, answers)
 
     # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
     # because nothing leads. Catalogue overlap asks a different question of the
@@ -4402,38 +4396,6 @@ def prove_identity(sources, reference_set, target_source: str, *,
             if overlap is not None:
                 verdict = overlap
 
-    # THE RULING (operator, 2026-08-08). Stage 1b and stage 1c each supply a
-    # fact, and two facts is proof everywhere else here -- but both are
-    # assertions by MusicBrainz editors, so a bad edit or a stale link
-    # correlates across them. §0.5 rule 5 asks for two INDEPENDENT facts, and
-    # one authority asserting two things is not two. The id is still attached
-    # and its catalogue still quarantined; what it does not get is proof.
-    #
-    # An ISRC or a barcode answered by the target's own index lifts the cap,
-    # which is why this asks what the ANSWERS were rather than what the
-    # winning stage was.
-    #
-    # Overlap and tracklist verdicts are untouched: their evidence is our own
-    # files against the source's catalogue, which no editor asserted.
-    if (verdict.is_proved and not verdict.is_overlap
-            and _rests_only_on_mb_editors(effective_answers,
-                                          verdict.artist_id)):
-        log.info(
-            "%s=%s rests only on MusicBrainz editors (%s) -- capped at "
-            "provisional rather than proved",
-            target_source, verdict.artist_id,
-            ", ".join(sorted({a[3] for a in effective_answers
-                              if str(a[1]) == str(verdict.artist_id)})),
-        )
-        verdict = identityproof.Verdict(
-            status=identityproof.PROVISIONAL,
-            source=verdict.source, artist_id=verdict.artist_id,
-            stage=verdict.stage, key=verdict.key,
-            evidence=list(verdict.evidence),
-            reason="every fact for this id is a MusicBrainz editor assertion "
-                   "(stage 1b and/or 1c), which is one authority rather than "
-                   "two independent ones",
-        )
 
     return verdict
 
@@ -4476,16 +4438,6 @@ def _stage1b(sources, proved_mb_id: Optional[str], target_source: str):
 #: incomparable with the figure that justified building it. Each release costs
 #: two requests (MB, then Discogs), so the worst case is six.
 _STAGE1C_RELEASE_PROBE = 3
-
-#: Stages whose facts all originate with MusicBrainz EDITORS. A verdict resting
-#: only on these is capped at PROVISIONAL by the 2026-08-08 ruling: stage 1b
-#: asserts something about an artist and stage 1c something about a release,
-#: which are different assertions with different failure modes, but they share
-#: one upstream authority, so a bad edit or a stale link correlates across
-#: both. §0.5 rule 5 asks for two INDEPENDENT facts, and these are not two.
-#: An ISRC or a barcode answered by the target's own index is independent, so
-#: either one alongside these lifts the cap.
-_MB_EDITOR_STAGES = frozenset({"stage1b", "stage1c"})
 
 #: A MusicBrainz release id is a UUID. beets stores a Discogs or Deezer release
 #: id in the same column for albums imported from those sources, and asking
@@ -4534,6 +4486,18 @@ def _stage1c_release_urlrel(sources, releases: list, target_source: str):
     artist-level equivalent everywhere else. A `SourceUnavailable` propagates,
     as it does at every other step -- a refusal derived from an outage deletes
     a real artist further up the add path.
+
+    **Its answer is a fact like any other, and stage 1b + stage 1c PROVE an
+    id.** It shipped capped at PROVISIONAL for one day (D14) on the ground
+    that both are MusicBrainz editor assertions and so are not the two
+    INDEPENDENT facts §0.5 rule 5 asks for. **D15 dropped the cap on its own
+    reversal condition**: C114 measured it leaving 99.5% of the population
+    exactly where it was (8,780 of 8,822 Discogs provisionals are
+    stage1b-only), while the safety it was meant to buy never appeared --
+    stage 1c disagreed with the held stage-1b id 0 times in 25. What it
+    concedes is real and small: a bad or stale MusicBrainz edit can now carry
+    an id to proof through two of its own assertions, and 25/25 agreement is
+    evidence that this is rare rather than proof it cannot happen.
     """
     if target_source != "discogs":
         return None
@@ -4572,19 +4536,6 @@ def _stage1c_release_urlrel(sources, releases: list, target_source: str):
             return ("discogs", str(artist_id),
                     identityproof.release_key(release), "stage1c")
     return None
-
-
-def _rests_only_on_mb_editors(answers: list, artist_id) -> bool:
-    """Is every fact behind this id an assertion by a MusicBrainz editor?
-
-    The 2026-08-08 ruling caps such a verdict at PROVISIONAL. Computed from
-    the ANSWERS rather than from the verdict's stage, because `Candidate`
-    keeps only the stage that created it -- an id first seen at stage 1b and
-    then corroborated by a barcode would still read "stage1b" and be capped
-    wrongly.
-    """
-    rows = [a for a in answers if str(a[1]) == str(artist_id)]
-    return bool(rows) and all(a[3] in _MB_EDITOR_STAGES for a in rows)
 
 
 def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):

@@ -480,25 +480,37 @@ class Stage1cReleaseUrlRelTest(unittest.TestCase):
     mechanism is sound and densely populated wherever Discogs carries the
     record, and the missing ~64% is structurally absent rather than pending.
 
-    **THE RULING (operator, 2026-08-08): a promotion resting only on this
-    route and stage 1b is SECOND-CLASS and caps at PROVISIONAL.** Both facts
-    originate with MusicBrainz editors. They are different assertions with
-    different failure modes -- one about an artist, one about a release we
-    can name from our own tags, arriving via Discogs' own credit for it --
-    but they share one upstream authority, so a route failure correlates
-    across both. That is weaker than an ISRC and a barcode from two separate
-    namespaces, which is what §0.5 rule 5 asks for. The id is still attached
-    and its catalogue still quarantined; what it does not get is proof.
+    **THE RULING, AND ITS REVERSAL.** It first shipped capped at PROVISIONAL
+    (D14, 2026-08-08): both facts originate with MusicBrainz editors, so a
+    route failure correlates across them, which is weaker than the two
+    independent namespaces §0.5 rule 5 asks for.
+
+    **The cap was dropped the same day (D15), on its own reversal condition.**
+    C114 measured what it cost: 8,780 of the 8,822 Discogs provisionals are
+    stage1b-only, so the cap left 99.5% of the population exactly where it
+    was, and the safety it was meant to buy never materialised either --
+    stage 1c disagreed with the held stage-1b id 0 times in 25. A rule that
+    changes nothing except to withhold the promotion it was built for is not
+    a safeguard, it is a cost. So stage 1b + stage 1c corroborate to PROVED
+    like any other two facts.
+
+    **What that concedes, stated so it is not rediscovered as a surprise:**
+    a bad or stale MusicBrainz edit can now carry an id to PROVED through
+    two of its own assertions. C114's 25/25 agreement is the evidence that
+    this is rare rather than an argument that it cannot happen, and the
+    honest bound on that sample is ~12%.
     """
 
     def _rs_with(self, *release_ids):
         return _rs(*[{"title": "T%d" % i, "release_id": rid}
                      for i, rid in enumerate(release_ids)])
 
-    def test_stage1b_plus_this_route_is_PROVISIONAL_not_proved(self):
-        """The ruling, and the whole reason this class exists. Two facts, so
-        `corroborate` alone would say PROVED -- and both come from
-        MusicBrainz editors, so it must not."""
+    def test_stage1b_plus_this_route_PROVES_the_id(self):
+        """Two facts about two different releases, so `corroborate` says
+        PROVED -- and since D15 nothing downgrades it for sharing an
+        upstream authority. This is the promotion the whole route exists
+        for: 8,780 rows sit on stage 1b alone and cannot reach proof any
+        other way, their barcodes being digital UPCs Discogs never carried."""
         mb = _Mb(rels={"discogs_id": 77},
                  release_rels={_MBID_1: {"discogs_release_id": 900,
                                        "discogs_master_id": None}})
@@ -506,7 +518,7 @@ class Stage1cReleaseUrlRelTest(unittest.TestCase):
         v = sync.prove_identity(
             _Sources(musicbrainz=mb, discogs=dg),
             self._rs_with(_MBID_1), "discogs", proved_mb_id="mb-1")
-        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertTrue(v.is_proved)
         self.assertEqual(str(v.artist_id), "77")
 
     def test_a_barcode_plus_this_route_IS_proved(self):
@@ -642,17 +654,16 @@ class Stage1cReleaseUrlRelTest(unittest.TestCase):
         self.assertEqual(v.status, identityproof.PROVISIONAL)
         self.assertEqual(str(v.artist_id), "77")
 
-    def test_the_cap_reads_the_evidence_that_SURVIVED_stage_2c(self):
-        """The cap asks whether every fact BEHIND the id came from MB
-        editors, so it has to read what the verdict actually rests on.
+    def test_stage_2c_dissolves_a_collision_and_stage_1c_carries_it(self):
+        """Two corroborated candidates refuse, which is what lets stages 1b
+        and 1c run at all; stage 2c then drops every composite lead-credit
+        answer and re-weighs what is left.
 
-        Reaching this needs a collision: two corroborated candidates refuse,
-        which is what lets stage 1b and 1c run at all, and stage 2c then
-        dissolves it by dropping every composite lead-credit answer. Here
-        that strips both of 77's barcode facts, leaving it proved on stage 1b
-        plus stage 1c -- two MusicBrainz editor assertions and nothing else,
-        which is exactly what D14 forbids proving. A cap computed over the
-        ORIGINAL answers still sees the dropped barcodes and lets it through.
+        Here that strips all four barcode facts -- they name whichever artist
+        Discogs led each split release with -- and 77 is carried to PROVED by
+        stage 1b plus stage 1c, the two facts that survive. Under D14 this
+        was the case the cap deliberately held back; under D15 it is the
+        promotion the route exists to make.
         """
         mb = _Mb(rels={"discogs_id": 77},
                  release_rels={_MBID_2: {"discogs_release_id": 900,
@@ -673,10 +684,7 @@ class Stage1cReleaseUrlRelTest(unittest.TestCase):
         v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
                                 "discogs", proved_mb_id="mb-1")
         self.assertEqual(str(v.artist_id), "77")
-        self.assertEqual(
-            v.status, identityproof.PROVISIONAL,
-            "everything left after stage 2c is a MusicBrainz editor "
-            "assertion, so this must not be proved")
+        self.assertTrue(v.is_proved)
 
     def test_an_outage_propagates_rather_than_becoming_a_refusal(self):
         """Everywhere else on this path a SourceUnavailable propagates, for
