@@ -941,7 +941,8 @@ class ReproveExistingArtistTest(unittest.TestCase):
                                   report_name_origin=True)
         self.assertEqual(result["name_origin"],
                          [{"column": "deezer_id", "held": "27",
-                           "proved": "999", "agrees": False}])
+                           "proved": "999", "agrees": False,
+                           "origin": artistresolve.ORIGIN_NAME}])
         self.assertEqual(self._row()["deezer_id"], 27)
         self.assertEqual(self._row()["deezer_id_origin"],
                          artistresolve.ORIGIN_NAME)
@@ -955,7 +956,8 @@ class ReproveExistingArtistTest(unittest.TestCase):
                                   report_name_origin=True)
         self.assertEqual(result["name_origin"],
                          [{"column": "deezer_id", "held": "27",
-                           "proved": "27", "agrees": True}])
+                           "proved": "27", "agrees": True,
+                           "origin": artistresolve.ORIGIN_NAME}])
         self.assertEqual(self._row()["deezer_id_origin"],
                          artistresolve.ORIGIN_NAME,
                          "agreement is not promotion: the id is still a "
@@ -972,6 +974,90 @@ class ReproveExistingArtistTest(unittest.TestCase):
         self.assertEqual(result["contradicted"], [])
         self.assertEqual(result["filled"], [])
         self.assertEqual(result["promoted"], [])
+
+    def _null_origin_deezer(self, held=27):
+        """A held id with NO origin recorded -- 99.7% of the library, and
+        what every id attached before migration 023 looks like.
+        set_artist_cross_refs writes the id and leaves the origin column
+        NULL when `origins` is omitted, which is exactly how those rows
+        were made."""
+        self.db.set_artist_cross_refs(self.artist_id, deezer_id=held)
+        self.assertIsNone(self._row()["deezer_id_origin"],
+                          "fixture must reproduce a NULL origin, not a 'name'")
+
+    def test_a_NULL_origin_id_IS_reported(self):
+        """C121. Only 4 columns in the whole production library carry
+        'name', all minted by the 2026-08-05 gate-on scan; the ~52,800 the
+        old path guessed carry NULL because they predate the column. A
+        filter that tests for 'name' alone examines 4 of them and comes back
+        empty -- and empty is indistinguishable from "no contamination
+        found" unless you already know the filter matched nothing."""
+        self._null_origin_deezer()
+        result, _ = self._reprove({"deezer": _proved("deezer", "999")},
+                                  report_name_origin=True)
+        self.assertEqual(
+            result["name_origin"],
+            [{"column": "deezer_id", "held": "27", "proved": "999",
+              "agrees": False, "origin": None}])
+
+    def test_a_report_record_says_which_origin_it_came_from(self):
+        """NULL and 'name' are not the same claim -- one is the old path's
+        recorded guess, the other is no record at all -- and the run's
+        cross-tab has to be able to tell them apart. They are reported
+        together and counted separately."""
+        self.db.set_artist_cross_refs(
+            self.artist_id, discogs_id=48433,
+            origins={"discogs_id": artistresolve.ORIGIN_NAME})
+        self._null_origin_deezer()
+        result, _ = self._reprove(
+            {"deezer": _proved("deezer", "999"),
+             "discogs": _proved("discogs", "463597")},
+            report_name_origin=True)
+        by_column = {r["column"]: r["origin"] for r in result["name_origin"]}
+        self.assertEqual(by_column,
+                         {"deezer_id": None,
+                          "discogs_id": artistresolve.ORIGIN_NAME})
+
+    def test_a_NULL_origin_id_is_still_left_alone_with_the_report_OFF(self):
+        """Widening the report must not widen the WRITE path. With the
+        report off a NULL-origin id is a column we have no record of, and
+        A8's rule for it is unchanged: not ours to re-decide."""
+        self._null_origin_deezer()
+        _, fake = self._reprove({"deezer": _proved("deezer", "999")})
+        self.assertNotIn("deezer", [c[0] for c in fake.calls])
+        self.assertEqual(self._row()["deezer_id"], 27)
+        self.assertIsNone(self._row()["deezer_id_origin"])
+
+    def test_the_gate_table_over_every_origin(self):
+        """Trap 6.3: test the gate by stubbing what is BEHIND it. Recording
+        whether prove_identity was reached turns "does the filter open?"
+        into a two-line answer with no network and no fixtures pretending to
+        be sources -- and it is how C121 was found, by executing rather than
+        by reading."""
+        reported = {
+            None: 1,
+            artistresolve.ORIGIN_NAME: 1,
+            # A8's normal path: reached, but it lands in promoted/
+            # contradicted, not in the report bucket.
+            artistresolve.ORIGIN_PROVISIONAL: 0,
+            artistresolve.ORIGIN_SUPPLIED: 0,
+            artistresolve.ORIGIN_OVERLAP: 0,
+            artistresolve.ORIGIN_PROVED: 0,
+        }
+        for origin, expected in reported.items():
+            with self.subTest(origin=origin):
+                self.db.set_artist_cross_refs(self.artist_id, deezer_id=27)
+                if origin is not None:
+                    self.db.set_cross_ref_origin(
+                        self.artist_id, "deezer_id", origin)
+                result, _ = self._reprove(
+                    {"deezer": _proved("deezer", "999")},
+                    report_name_origin=True)
+                self.assertEqual(len(result["name_origin"]), expected)
+                # Reset for the next subTest: the id survives, the origin
+                # is restated.
+                self.db.set_cross_ref_origin(
+                    self.artist_id, "deezer_id", artistresolve.ORIGIN_NAME)
 
     def test_report_mode_does_not_change_what_gets_ATTACHED(self):
         """The property that makes it safe to run over the whole library.

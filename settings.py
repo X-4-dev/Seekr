@@ -163,17 +163,21 @@ SECTIONS = (
                 "SEEKR_B2_REPORT_NAME_ORIGIN", KIND_PLAIN, "off",
                 "Report only — never writes. On a re-POST of an artist we "
                 "already hold, also re-prove the cross-reference ids that "
-                "came from the OLD path's name search, and log whether the "
-                "evidence agrees with the id held or names a different one. "
-                "This is B2′'s input: an overturn here was measured wrong "
-                "64% (Deezer) / 80% (Discogs) of the time against a 4.2% / "
-                "9.7% base rate, so the disagreements are a high-precision "
-                "work list rather than a diff to apply. Nothing is "
-                "attached, promoted or retracted whatever it finds. It "
-                "costs a full identity proof per source for most of the "
-                "library, so it is off by default and belongs on a "
-                "deliberate reporting run — not on the normal add path. "
-                "Requires SEEKR_PROVE_IDENTITY.",
+                "arrived as GUESSES — origin 'name', or no recorded origin "
+                "at all, which is how every id attached before migration "
+                "023 reads — and log whether the evidence agrees with the "
+                "id held or names a different one. An overturn was measured "
+                "wrong 64% (Deezer) / 80% (Discogs) of the time against a "
+                "4.2% / 10.3% base rate, so the disagreements are a "
+                "high-precision work list rather than a diff to apply. "
+                "Nothing is attached, promoted or retracted whatever it "
+                "finds. NOTE this fires only on a re-POST of an "
+                "already-monitored artist: neither `seekr scan` nor `seekr "
+                "import-collection` re-POSTs one (they short-circuit on the "
+                "monitored branch), so a bulk run is NOT a driver for it "
+                "(C122). The library-wide report is "
+                "tools/probe_b2prime_report.py. Requires "
+                "SEEKR_PROVE_IDENTITY.",
                 editable=True,
                 value_type="bool",
                 default="0",

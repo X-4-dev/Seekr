@@ -1685,15 +1685,19 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
       and left: acting on it means retracting a catalogue (D8, A1's
       machinery), and doing that silently on a re-POST is the cleverness
       §0.5 forbids. A `supplied`, `proved` or `overlap` id is a fact and is
-      not re-proved at all; a `name`-origin id is the old path's guess, and
-      replacing it is B-phase work.
+      not re-proved at all; an id whose origin is `name` OR ABSENT is the
+      old path's guess (`artistresolve.GUESS_ORIGINS`), and replacing it is
+      B-phase work.
 
     **`report_name_origin` opens the one population nothing has ever
-    re-examined**, and opens it read-only. Until now a `name`-origin id was
-    skipped outright — so the *contaminated* bucket, the whole reason B2′
-    exists, was the one bucket A8 never looked at. With the flag on, those
-    columns are re-proved and the verdict is REPORTED under `name_origin`;
-    nothing is written, promoted or retracted.
+    re-examined**, and opens it read-only. The population is
+    `artistresolve.GUESS_ORIGINS` — `name` AND `NULL` — because the ids the
+    old path guessed predate the origin column and carry NULL: filtering on
+    `name` alone matched 4 columns in the whole library (C121). Until now
+    such an id was skipped outright — so the *contaminated* bucket, the
+    whole reason B2′ exists, was the one bucket A8 never looked at. With the
+    flag on, those columns are re-proved and the verdict is REPORTED under
+    `name_origin`; nothing is written, promoted or retracted.
 
     Two properties make that safe to run over the whole library:
 
@@ -1733,7 +1737,7 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
         held = artist[column]
         origin = artist[f"{column}_origin"]
         reporting = (report_name_origin and held is not None
-                     and origin == artistresolve.ORIGIN_NAME)
+                     and artistresolve.is_guess_origin(origin))
         if (held is not None
                 and origin != artistresolve.ORIGIN_PROVISIONAL
                 and not reporting):
@@ -1754,7 +1758,7 @@ def reprove_existing_artist(sources, db: Database, artist: Mapping,
             agrees = str(held) == str(verdict.artist_id)
             name_origin.append({"column": column, "held": str(held),
                                 "proved": str(verdict.artist_id),
-                                "agrees": agrees})
+                                "agrees": agrees, "origin": origin})
             log.info(
                 "B2' report: %s holds name-origin %s=%s; the reference set "
                 "proves %s (%s) — reporting only",

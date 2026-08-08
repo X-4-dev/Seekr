@@ -66,6 +66,35 @@ ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_NAME, ORIGIN_OVERLAP,
 # other ids is exactly the promotion the 2026-08-01 ruling refused.
 VERIFIED_ORIGINS = (ORIGIN_SUPPLIED, ORIGIN_OVERLAP, ORIGIN_PROVED)
 
+#: The origins that are a GUESS, or no record of one at all -- B2′'s
+#: population, and the one bucket A8 never re-examines.
+#:
+#: `None` is in here because migration 023 added the origin columns and
+#: backfilled nothing behind them: every id attached before it reads NULL,
+#: which is 99.7% of the library. Only 4 rows in production carry 'name',
+#: all minted by the 2026-08-05 gate-on scan, so a filter testing for 'name'
+#: alone examines 4 columns out of ~52,800 and returns empty (C121) -- and
+#: empty reads as "no contamination found".
+#:
+#: NULL is not a fourth kind of evidence. It is the absence of the record,
+#: and the honest reading of "we did not write down how this arrived" is
+#: "we cannot call it a fact".
+#:
+#: Deliberately NOT closed by a backfill. A migration stamping 'name' on
+#: these rows would make the narrow filter correct by inventing the very
+#: fact the column exists to record: nothing now distinguishes an id the old
+#: name search attached from one an importer was handed.
+GUESS_ORIGINS = (ORIGIN_NAME, None)
+
+
+def is_guess_origin(origin: Optional[str]) -> bool:
+    """Did this column's id arrive as a guess, or with no record of how?
+
+    One definition, shared by the shipped report gate and by the tool that
+    drives it, so the population measured is the population the code means.
+    """
+    return origin in GUESS_ORIGINS
+
 
 # Why a refusal happened, for the log line that is the only trace of an
 # identity we declined to write.
