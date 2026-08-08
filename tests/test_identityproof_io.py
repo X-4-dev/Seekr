@@ -929,6 +929,14 @@ class Stage2bTruncatedCatalogueTest(unittest.TestCase):
       could have raised its count past the winner's.
     - a truncated WINNER is fine. More titles can only raise the count that
       already won, and every rival was read to the same depth or exhausted.
+
+    **6.1 moved the bound, not the rule.** A blinded Deezer loser is now
+    re-read to `_OVERLAP_DEEP_PROBE` before its count is trusted, so the
+    catalogues here are sized past THAT bound: a loser truncated only at the
+    shallow cap is exactly the case 6.1 recovers, and it is tested in
+    `Stage2bDeepProbeTest`. What survives unchanged is the property these
+    were written for -- a count that is still a floor is not a loss, however
+    deep the read that produced it.
     """
 
     _RELEASES = ({"title": "Alpha", "isrc": "AAA"},
@@ -948,7 +956,7 @@ class Stage2bTruncatedCatalogueTest(unittest.TestCase):
         """The measured defect. 22 is small and holds one of our titles; 11
         is prolific and its window holds none of them, which says nothing
         about the 6,000 releases the probe never read."""
-        big = self._full(sync._OVERLAP_TITLE_PROBE)
+        big = self._full(sync._OVERLAP_DEEP_PROBE)
         v = sync.prove_identity(
             self._sources({11: big, 22: ["Alpha"]}),
             _rs(*self._RELEASES), "deezer")
@@ -978,7 +986,7 @@ class Stage2bTruncatedCatalogueTest(unittest.TestCase):
         truncated read. Counting normalized titles would call it complete and
         reintroduce the bias on exactly the reissue-heavy back catalogues
         where it bites hardest."""
-        big = ["Same Record"] * sync._OVERLAP_TITLE_PROBE
+        big = ["Same Record"] * sync._OVERLAP_DEEP_PROBE
         v = sync.prove_identity(
             self._sources({11: big, 22: ["Alpha"]}),
             _rs(*self._RELEASES), "deezer")
@@ -990,6 +998,150 @@ class Stage2bTruncatedCatalogueTest(unittest.TestCase):
         sources = _Sources(deezer=client)
         self.assertTrue(sync._catalogue_titles(sources, "deezer", 11).truncated)
         self.assertFalse(sync._catalogue_titles(sources, "deezer", 22).truncated)
+
+
+class Stage2bDeepProbeTest(unittest.TestCase):
+    """6.1: page the truncated LOSER deeper, and decide only if it still
+    loses.
+
+    The truncation guard above is right, and costs 25 correct decisions to be
+    right. The principled way to recover them is to spend requests on the one
+    rival whose floor is load-bearing, not to relax the rule -- so a blinded
+    loser is re-read to `_OVERLAP_DEEP_PROBE` and the tie is decided only if
+    the deeper count still loses.
+
+    **Deezer only, and the asymmetry is the decision.** Measured over 60 of
+    the 61 affected ties (C107): Deezer is 82.4% decidable at a mean 1.8 s a
+    tie and SATURATES at a 500 bound -- worst case 485 items, every further
+    doubling buying exactly nothing. Discogs is 61.5% decidable at a mean
+    306 s a tie, worst case 1,077 s, and never saturates. Five minutes a tie
+    is disqualifying on an add path before any accuracy argument is reached,
+    so the Discogs arm stays off it.
+
+    Three outcomes, and none of them is a wrong answer: a decision, a tie
+    that stage 3 already exists to break, or an honest continued abstention
+    when even the deep read did not exhaust.
+    """
+
+    _RELEASES = ({"title": "Alpha", "isrc": "AAA"},
+                 {"title": "Beta", "isrc": "BBB"})
+
+    def _sources(self, catalogue):
+        return _Sources(deezer=_DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue=catalogue))
+
+    def _filler(self, n, *extra):
+        return ["Filler %d" % i for i in range(n)] + list(extra)
+
+    def test_a_loser_that_reads_out_deeper_and_still_loses_is_decided(self):
+        """The recovered case, and the whole point. 11 is past the shallow
+        cap but well inside the deep bound, so reading it out turns its floor
+        into a measurement -- and the measurement still loses."""
+        deep_but_finite = self._filler(sync._OVERLAP_TITLE_PROBE + 50)
+        v = sync.prove_identity(
+            self._sources({11: deep_but_finite, 22: ["Alpha"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(v.artist_id, "22")
+
+    def test_a_loser_that_catches_up_deeper_is_not_given_to_the_winner(self):
+        """The guard was RIGHT here, and paging deeper is what proves that
+        rather than assuming it. `Alpha` sits past the shallow cap, so 11's
+        floor of 0 was hiding a real 1 -- and 1 v 1 is a tie, which is
+        evidence against both rather than weak evidence for either."""
+        catches_up = self._filler(sync._OVERLAP_TITLE_PROBE + 20, "Alpha")
+        v = sync.prove_identity(
+            self._sources({11: catches_up, 22: ["Alpha"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_a_loser_still_truncated_at_the_deep_bound_keeps_abstaining(self):
+        """The original defect one level up. No fixed bound retires it, so
+        the implementation has to carry this third outcome rather than treat
+        a deep read as necessarily complete."""
+        enormous = self._filler(sync._OVERLAP_DEEP_PROBE)
+        v = sync.prove_identity(
+            self._sources({11: enormous, 22: ["Alpha"]}),
+            _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_a_deep_read_that_does_not_answer_keeps_abstaining(self):
+        """An outage during the deeper read is not a zero, for the same
+        reason it is not a zero during the shallow one."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: self._filler(sync._OVERLAP_TITLE_PROBE),
+                       22: ["Alpha"]})
+        seen = {"n": 0}
+        real = client.list_albums
+
+        def flaky(artist_id):
+            # The SECOND read of 11 is the deep one. Failing only that
+            # separates "the deep read did not answer" from "the tie never
+            # formed", which failing both would conflate.
+            if int(artist_id) == 11:
+                seen["n"] += 1
+                if seen["n"] > 1:
+                    raise SourceUnavailable("503 on the deep read")
+            return real(artist_id)
+
+        client.list_albums = flaky
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*self._RELEASES), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+
+    def test_discogs_does_not_page_deeper(self):
+        """Not an oversight -- a measured cost decision. The Discogs arm
+        would pay a mean 306 s a tie for 61.5%, on the add path."""
+        client = _DiscogsWithCatalogue(
+            by_barcode={"1": {"artist_id": 11}, "2": {"artist_id": 22}},
+            catalogue={11: self._filler(sync._OVERLAP_TITLE_PROBE),
+                       22: ["Alpha"]})
+        v = sync.prove_identity(
+            _Sources(discogs=client),
+            _rs({"title": "Alpha", "barcode": "1"},
+                {"title": "Beta", "barcode": "2"}), "discogs")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        reads = [c for c in client.calls
+                 if c[0] == "list_albums" and int(c[1]) == 11]
+        self.assertEqual(len(reads), 1,
+                         "the Discogs loser must be read once, not paged")
+
+    def test_the_deep_read_is_not_paid_when_nothing_is_truncated(self):
+        """The common case pays exactly what it always did. The cap exists so
+        the ordinary tie stays bounded, and paging is worth it only for the
+        one rival whose floor is load-bearing."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={11: ["Alpha", "Beta"], 22: ["Zeta"]})
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+        reads = [c for c in client.calls if c[0] == "list_albums"]
+        self.assertEqual(len(reads), 2, "one read per rival, and no more")
+
+    def test_only_the_blinded_loser_is_re_read_not_the_winner(self):
+        """A truncated WINNER needs nothing: reading further can only raise a
+        count that already won. Paying for it would double the cost of the
+        case 6.1 is trying to make affordable."""
+        client = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 22}},
+            catalogue={
+                11: self._filler(sync._OVERLAP_TITLE_PROBE - 2, "Alpha",
+                                 "Beta"),
+                22: self._filler(sync._OVERLAP_TITLE_PROBE + 10),
+            })
+        v = sync.prove_identity(_Sources(deezer=client),
+                                _rs(*self._RELEASES), "deezer")
+        self.assertTrue(v.is_overlap)
+        self.assertEqual(v.artist_id, "11")
+        winner_reads = [c for c in client.calls
+                        if c[0] == "list_albums" and int(c[1]) == 11]
+        loser_reads = [c for c in client.calls
+                       if c[0] == "list_albums" and int(c[1]) == 22]
+        self.assertEqual(len(winner_reads), 1)
+        self.assertEqual(len(loser_reads), 2)
 
 
 class Stage3TracklistTest(unittest.TestCase):

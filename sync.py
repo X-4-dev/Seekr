@@ -3854,6 +3854,28 @@ _OVERLAP_CANDIDATE_CAP = 4
 #: does not request the next page.
 _OVERLAP_TITLE_PROBE = 100
 
+#: How deep a BLINDED LOSER is re-read before its count is trusted (6.1).
+#: Not a second cap on the ordinary path -- only the one rival whose floor
+#: decides the tie is ever paged this far, and only on the ties that need it
+#: (61 of 670 measured).
+#:
+#: 500 is derived, not chosen. A tie is decidable at bound B only if every
+#: blinded rival EXHAUSTED within B, which is computable offline from stored
+#: reads, so the curve cost nothing to sweep: Deezer is 64.7% decidable at
+#: 250 and **82.4% at 500, where it saturates** -- worst case 485 items, and
+#: 1,000 / 2,000 / 5,000 all buy exactly zero more (C107).
+_OVERLAP_DEEP_PROBE = 500
+
+#: Sources whose blinded loser is worth paging deeper ON THE ADD PATH. The
+#: asymmetry is measured, not incidental: over the same 60 ties Deezer costs
+#: a mean 1.8 s and reads 2.1x a shallow probe, while Discogs costs a mean
+#: **306 s** (worst 1,077 s) for 15.1x the items, is only 61.5% decidable,
+#: and NEVER saturates -- roughly four points per doubling, so there is no
+#: natural bound, only a cost/yield trade. Five minutes a tie is
+#: disqualifying on an add path before any accuracy argument is reached.
+#: If Discogs is ever wanted it belongs in an offline pass at ~1,000.
+_DEEP_PROBE_SOURCES = frozenset({"deezer"})
+
 
 class _ProbedCatalogue(NamedTuple):
     """What one candidate's catalogue probe actually learned.
@@ -3881,9 +3903,16 @@ class _ProbedCatalogue(NamedTuple):
     album_ids: dict
 
 
-def _catalogue_titles(sources, target_source: str, artist_id):
+def _catalogue_titles(sources, target_source: str, artist_id, *,
+                      cap: int = _OVERLAP_TITLE_PROBE):
     """A candidate's catalogue as a `_ProbedCatalogue`, or **None if the
     source did not answer**.
+
+    `cap` is how many ITEMS to read before calling the result truncated.
+    6.1's deeper re-read of a blinded loser is this same probe at
+    `_OVERLAP_DEEP_PROBE` rather than a second implementation of paging --
+    the shipped probe at a different bound, which is exactly how
+    `probe_truncated_paging.py` measured the bound in the first place.
 
     That return type is the whole point. `choose_by_overlap` scores a
     candidate by how many anchor titles its catalogue contains, so an empty
@@ -3940,7 +3969,7 @@ def _catalogue_titles(sources, target_source: str, artist_id):
         read = 0
         for item in itertools.islice(
             client.list_albums(probe_id, **kwargs),
-            _OVERLAP_TITLE_PROBE,
+            cap,
         ):
             read += 1
             # Discogs yields (album, master_id); Deezer yields the album.
@@ -3967,8 +3996,7 @@ def _catalogue_titles(sources, target_source: str, artist_id):
         # to find out: the iterator is lazy, so asking for one more item
         # fetches the next page, and an artist with exactly `cap` releases is
         # rare enough that abstaining on it costs less than that page.
-        return _ProbedCatalogue(titles, read >= _OVERLAP_TITLE_PROBE,
-                                album_ids)
+        return _ProbedCatalogue(titles, read >= cap, album_ids)
     except Exception:
         log.info("stage 2b: catalogue probe failed for %s:%s",
                  target_source, artist_id, exc_info=True)
@@ -4075,6 +4103,53 @@ def _stage3_tracklists(sources, target_source: str, releases: list,
         target_source, cid, title, matched, of)
 
 
+def _deep_read_losers(sources, target_source: str, anchor: set,
+                      shallow: dict, blinded: list, winner_overlap: int):
+    """6.1: re-read each blinded loser to `_OVERLAP_DEEP_PROBE`.
+
+    Returns catalogues with the blinded losers replaced by their deeper
+    reads, or **None to keep the abstention**. It does not decide anything --
+    `choose_by_overlap` runs again on what this returns, so the rule stays in
+    one place and the deeper read can only turn a truncation abstention into
+    a decision, a tie (which stage 3 already breaks), or an honest continued
+    abstention. Never into a wrong answer.
+
+    Two things keep the abstention, and both are the shallow guard's own
+    argument applied one level up:
+
+    - **The deep read did not answer.** An outage is not a zero here for the
+      same reason it is not a zero in the shallow probe.
+    - **The deep read is STILL truncated and has not caught up.** 500 items
+      and not exhausted means the count remains a floor. A floor that has
+      already reached the winner's count is enough to unseat it -- the tie is
+      then real and gets recomputed -- but a floor BELOW the winner's says
+      nothing, which is the original defect reproduced one level up. No fixed
+      bound retires that case, so it is carried rather than assumed away (3
+      of 60 measured, all Discogs).
+    """
+    deepened = dict(shallow)
+    for cid in blinded:
+        probe = _catalogue_titles(sources, target_source, cid,
+                                  cap=_OVERLAP_DEEP_PROBE)
+        if probe is None:
+            log.info(
+                "stage 2b abstained for %s: the deeper read of %s did not "
+                "answer, so its count is still not a measurement",
+                target_source, cid,
+            )
+            return None
+        if probe.truncated and len(anchor & probe.titles) < winner_overlap:
+            log.info(
+                "stage 2b abstained for %s: %s was read to the %d-album "
+                "deep bound and STILL not exhausted, so its count remains a "
+                "floor below the winner's %d",
+                target_source, cid, _OVERLAP_DEEP_PROBE, winner_overlap,
+            )
+            return None
+        deepened[cid] = probe
+    return deepened
+
+
 def _stage2b_overlap(sources, target_source: str, releases: list,
                      candidates: list):
     """Break a tie by asking whose CATALOGUE holds our releases (5.7.2 L1).
@@ -4123,6 +4198,48 @@ def _stage2b_overlap(sources, target_source: str, releases: list,
     winner, evidence = artistresolve.choose_by_overlap(
         anchor, {cid: probe.titles for cid, probe in candidate_titles.items()})
 
+    # A LOSER read only to the cap has not been beaten -- its count is a lower
+    # bound, and the releases the probe never reached are precisely where a
+    # collaboration or a deep-catalogue record sits. A truncated WINNER is
+    # fine: reading further can only raise the count that already won, and
+    # every rival was read to the same depth or exhausted.
+    #
+    # 6.1: the guard is right, and being right costs it 25 correct
+    # decisions. The principled way to recover them is to spend requests on
+    # the one rival whose floor is load-bearing -- not to relax the rule --
+    # so the blinded loser is paged deeper and the tie decided only if it
+    # STILL loses. Ordering matters: this runs BEFORE the tie/stage-3 branch,
+    # because a deeper read is what turns a truncation abstention into the
+    # equal overlap stage 3 exists to break (13 of 60 measured land there).
+    if winner is not None:
+        blinded = sorted(cid for cid, probe in candidate_titles.items()
+                         if cid != winner and probe.truncated)
+        if blinded and target_source not in _DEEP_PROBE_SOURCES:
+            log.info(
+                "stage 2b abstained for %s: %s wins %s but %s was read only "
+                "to the %d-album cap, so its count is a floor and not a "
+                "loss (deep paging is off for this source: a mean 306s a "
+                "tie against 1.8s for deezer)",
+                target_source, winner, evidence["overlaps"],
+                ", ".join(blinded), _OVERLAP_TITLE_PROBE,
+            )
+            return None
+        if blinded:
+            deepened = _deep_read_losers(
+                sources, target_source, anchor, candidate_titles, blinded,
+                evidence["overlaps"].get(winner, 0))
+            if deepened is None:
+                return None
+            candidate_titles = deepened
+            winner, evidence = artistresolve.choose_by_overlap(
+                anchor,
+                {cid: probe.titles
+                 for cid, probe in candidate_titles.items()})
+            log.info(
+                "stage 2b paged %s deeper for %s: overlaps are now %s",
+                ", ".join(blinded), target_source, evidence["overlaps"],
+            )
+
     # Level 3 (5.7.2, 5.7.6): an EQUAL overlap means both rivals hold a
     # release with one of our titles, so titles have said all they can say.
     # That is the one refusal a tracklist can turn into an answer, and the
@@ -4135,23 +4252,6 @@ def _stage2b_overlap(sources, target_source: str, releases: list,
              if n == max(evidence["overlaps"].values())])
         if decided is not None:
             return decided
-
-    # A LOSER read only to the cap has not been beaten -- its count is a lower
-    # bound, and the releases the probe never reached are precisely where a
-    # collaboration or a deep-catalogue record sits. A truncated WINNER is
-    # fine: reading further can only raise the count that already won, and
-    # every rival was read to the same depth or exhausted.
-    if winner is not None:
-        blinded = sorted(cid for cid, probe in candidate_titles.items()
-                         if cid != winner and probe.truncated)
-        if blinded:
-            log.info(
-                "stage 2b abstained for %s: %s wins %s but %s was read only "
-                "to the %d-album cap, so its count is a floor and not a loss",
-                target_source, winner, evidence["overlaps"],
-                ", ".join(blinded), _OVERLAP_TITLE_PROBE,
-            )
-            return None
 
     if winner is None:
         log.info(
