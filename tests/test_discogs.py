@@ -21,8 +21,11 @@ with no master releases still yields nothing without raising.
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from unittest.mock import patch
+
+import requests
 
 from matching import normalize_title
 from sources import SourceUnavailable
@@ -60,16 +63,164 @@ def _master(id_, title, year=2000, role="Main", formats=None, main_release=None)
 # ---------------------------------------------------------------------------
 
 
+class _FakeResp:
+    """Minimal requests.Response stand-in, mirroring test_base_client's."""
+
+    def __init__(self, status_code=200, body=None, *, text="", headers=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {}
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def close(self):
+        pass
+
+
+def _client_over_http(outcomes) -> DiscogsClient:
+    """A client whose HTTP layer is faked at the SESSION, not at get().
+
+    Patching `get` presupposes the very mapping under test -- a 404 is only a
+    404 once it has been through the response handling. These tests drive the
+    whole path so the status code itself is the input.
+    """
+    client = _make_client()
+    client._pool._lanes[0].session = _FakeSession(outcomes)
+    return client
+
+
+class NonexistentArtistTest(unittest.TestCase):
+    """A Discogs artist id that 404s does not exist, and that is an ANSWER.
+
+    `sync._catalogue_titles` abstains from a stage 2b tie whenever a rival's
+    catalogue could not be read, because an outage must never let the rival
+    that *did* answer win by default. It justifies that rule by asserting
+    that all three clients already draw the distinction -- "an artist the
+    source does not know yields NOTHING without raising (Deezer's code-800
+    envelope, a Discogs/MusicBrainz 404)". Discogs did not: `get` is the
+    lossy `get_json`, which maps 404, 500 and a read timeout all to None, and
+    `list_albums` raised on the None. So a rival that provably is not an
+    artist blocked the decision instead of losing it.
+
+    Measured over the finished verdict census: 19 of 169 Discogs `tie`
+    refusals (11.2%) carry at least one nonexistent rival, and 18 of those
+    would be left with exactly one live rival. Discogs artist `194` alone
+    accounts for 8 of them.
+    """
+
+    def test_404_on_the_first_page_yields_nothing_without_raising(self):
+        client = _client_over_http([_FakeResp(404, text="not found")])
+        self.assertEqual(list(client.list_albums(194)), [])
+
+    def test_404_partway_through_pagination_still_raises(self):
+        """Page 1 answered, so the artist exists. A 404 after that cannot
+        mean "no such artist" -- it is a truncated read, and yielding the
+        first page as if it were the whole discography is the bias the
+        raise-on-partial-page rule exists to prevent."""
+        page1 = _FakeResp(200, {
+            "releases": [_master(1, "A")], "pagination": {"pages": 2},
+        })
+        client = _client_over_http([page1, _FakeResp(404, text="gone")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_500_still_raises(self):
+        """The narrow point is 404 vs everything else. A server error is
+        still an outage and must still abstain."""
+        client = _client_over_http([_FakeResp(500, text="boom")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_read_timeout_still_raises(self):
+        client = _client_over_http(
+            [requests.exceptions.ReadTimeout("slow")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_the_release_classify_lookup_stays_lossy(self):
+        """A master's format lookup degrades to 'Album' on failure rather
+        than raising -- unlike a listing page it is not evidence of a
+        truncated discography -- so it must NOT be moved onto the strict path
+        along with the listing."""
+        listing = _FakeResp(200, {
+            "releases": [_master(1, "A", main_release=9)],
+            "pagination": {"pages": 1},
+        })
+        client = _client_over_http([listing, _FakeResp(500, text="boom")])
+        result = list(client.list_albums(1, classify=True))
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][0].release_type, "Album")
+
+
+#: Discogs answered 404. Distinct from None, which is a request that failed:
+#: telling those two apart is what `get_strict` is for, so a fake that
+#: conflated them could not test the thing under test.
+_NOT_FOUND = object()
+
+
+class _Responses:
+    """Serves ONE queue to both `get` and `get_strict`.
+
+    A test here is describing what Discogs returns, in order — not which
+    wrapper asked for it. `list_albums` reads its listing pages through
+    `get_strict` (a 404 is an answer) and a master's format lookup through
+    `get` (a failure there degrades to 'Album'), so a queue bound to one
+    method could no longer express a run that uses both.
+    """
+
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+        self.call_count = 0
+
+    def _next(self):
+        self.call_count += 1
+        if not self._outcomes:
+            raise AssertionError("unexpected extra Discogs request")
+        return self._outcomes.pop(0)
+
+    def get(self, path, params=None):
+        outcome = self._next()
+        return None if outcome is _NOT_FOUND else outcome
+
+    def get_strict(self, path, params=None):
+        outcome = self._next()
+        if outcome is _NOT_FOUND:
+            return None
+        if outcome is None:
+            raise SourceUnavailable("discogs: request did not answer")
+        return outcome
+
+
+@contextlib.contextmanager
+def _responses(client, outcomes):
+    served = _Responses(outcomes)
+    with patch.object(client, "get", side_effect=served.get),          patch.object(client, "get_strict", side_effect=served.get_strict):
+        yield served
+
+
 class ListAlbumsTest(unittest.TestCase):
     def _list(self, pages):
-        """pages: list of response dicts returned in sequence by get()."""
+        """pages: what Discogs returns, in sequence. See _Responses."""
         client = _make_client()
-        with patch.object(client, "get", side_effect=pages):
+        with _responses(client, pages):
             return list(client.list_albums(123))
 
     def test_raises_on_transport_failure(self):
         client = _make_client()
-        with patch.object(client, "get", return_value=None):
+        with _responses(client, [None]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
@@ -78,7 +229,7 @@ class ListAlbumsTest(unittest.TestCase):
         discography after page 1's results."""
         page1 = {"releases": [_master(1, "A")], "pagination": {"pages": 2}}
         client = _make_client()
-        with patch.object(client, "get", side_effect=[page1, None]):
+        with _responses(client, [page1, None]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
@@ -90,14 +241,14 @@ class ListAlbumsTest(unittest.TestCase):
         truncated result."""
         page = {"releases": [_master(i, f"R{i}") for i in range(100)]}
         client = _make_client()
-        with patch.object(client, "get", return_value=page):
+        with _responses(client, [page]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
     def test_non_integer_pages_raises(self):
         page = {"releases": [_master(1, "A")], "pagination": {"pages": None}}
         client = _make_client()
-        with patch.object(client, "get", return_value=page):
+        with _responses(client, [page]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
@@ -239,7 +390,7 @@ class ListAlbumsTest(unittest.TestCase):
                          for i in range(5)],
             "pagination": {"pages": 1},
         }
-        with patch.object(client, "get", side_effect=[page]) as g:
+        with _responses(client, [page]) as g:
             result = list(client.list_albums(123, classify=False))
         self.assertEqual(g.call_count, 1)
         self.assertEqual(len(result), 5)
@@ -256,7 +407,7 @@ class ListAlbumsTest(unittest.TestCase):
             "releases": [_master(1, "Killing An Arab", main_release=424930)],
             "pagination": {"pages": 1},
         }
-        with patch.object(client, "get", side_effect=[page]) as g:
+        with _responses(client, [page]) as g:
             result = list(client.list_albums(
                 123, known_types={normalize_title("Killing An Arab"): "Single"},
             ))
@@ -272,7 +423,7 @@ class ListAlbumsTest(unittest.TestCase):
             "releases": [_master(1, "Comp", main_release=5)],
             "pagination": {"pages": 1},
         }
-        with patch.object(client, "get", side_effect=[page]):
+        with _responses(client, [page]):
             result = list(client.list_albums(
                 123, known_types={normalize_title("Comp"): "Compilation"},
             ))
@@ -285,7 +436,7 @@ class ListAlbumsTest(unittest.TestCase):
             "pagination": {"pages": 1},
         }
         detail = {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]}
-        with patch.object(client, "get", side_effect=[page, detail]) as g:
+        with _responses(client, [page, detail]) as g:
             result = list(client.list_albums(
                 123, known_types={normalize_title("Other"): "Single"},
             ))
@@ -301,7 +452,7 @@ class ListAlbumsTest(unittest.TestCase):
                           "role": "Main", "format": '7", Single'}],
             "pagination": {"pages": 1},
         }
-        with patch.object(client, "get", side_effect=[page]) as g:
+        with _responses(client, [page]) as g:
             result = list(client.list_albums(
                 123, known_types={normalize_title("S"): "Album"},
             ))
@@ -311,7 +462,7 @@ class ListAlbumsTest(unittest.TestCase):
     def test_master_without_main_release_makes_no_extra_request(self):
         client = _make_client()
         page = {"releases": [_master(1, "A")], "pagination": {"pages": 1}}
-        with patch.object(client, "get", side_effect=[page]) as g:
+        with _responses(client, [page]) as g:
             result = list(client.list_albums(123))
         self.assertEqual(g.call_count, 1)
         self.assertEqual(result[0][0].release_type, "Album")

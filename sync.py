@@ -3895,12 +3895,23 @@ def _catalogue_titles(sources, target_source: str, artist_id):
     SourceUnavailable propagates for exactly this reason; this is the one
     place that swallowed it.
 
-    The distinction costs nothing, because all three clients already draw it:
-    an artist the source does not know yields NOTHING without raising
-    (Deezer's code-800 envelope, a Discogs/MusicBrainz 404), and only a
-    transport or quota fault raises. So an id that does not resolve at all
-    remains the free discriminator 5.7.2 names, while an id we could not
-    reach abstains.
+    All three clients draw the distinction: an artist the source does not
+    know yields NOTHING without raising (Deezer's code-800 envelope, a
+    Discogs/MusicBrainz 404), and only a transport or quota fault raises. So
+    an id that does not resolve at all remains the free discriminator 5.7.2
+    names, while an id we could not reach abstains.
+
+    **That was an assertion, not a fact, until 2026-08-08.** Discogs and MB
+    both read their listing pages through the lossy `get_json`, which maps
+    404, 500 and a read timeout all to None, and then raised on the None --
+    so a rival that provably is not an artist BLOCKED the tie instead of
+    losing it. Measured over the finished verdict census that cost 19 of 169
+    Discogs `tie` refusals (11.2%), 18 of which were left with exactly one
+    live rival, and Discogs artist `194` -- a merged-or-deleted entity stale
+    release credits still point at -- accounted for 8 of them on its own.
+    Both clients now read the listing through `get_strict`. Deezer was
+    correct throughout, which is why the sentence above survived review: it
+    is true of the source anyone checks first.
 
     A partial page counts as unanswered too: pagination raising at page
     three leaves a truncated catalogue, which understates overlap in exactly
@@ -3915,12 +3926,20 @@ def _catalogue_titles(sources, target_source: str, artist_id):
         # Not a catalogue of zero releases -- a question nobody was asked.
         return None
     kwargs = {"classify": False} if target_source == "discogs" else {}
+    # Deezer and Discogs artist ids are integers; MusicBrainz's is a UUID.
+    # `int()` on a UUID raises, the except below swallowed it as "the source
+    # did not answer", and no request was ever made -- so stage 2b abstained
+    # on EVERY MusicBrainz tie, for free, and the log line said the probe
+    # failed. reprove_existing_artist walks _CROSS_REF_SOURCES, which
+    # includes musicbrainz, so that path is live.
     try:
+        probe_id = (str(artist_id) if target_source == "musicbrainz"
+                    else int(artist_id))
         titles = set()
         album_ids: dict = {}
         read = 0
         for item in itertools.islice(
-            client.list_albums(int(artist_id), **kwargs),
+            client.list_albums(probe_id, **kwargs),
             _OVERLAP_TITLE_PROBE,
         ):
             read += 1

@@ -20,6 +20,8 @@ import identityproof
 import referenceset
 import sync
 from sources import SourceUnavailable
+from sources.discogs import DiscogsClient
+from sources.musicbrainz import MusicBrainzClient
 
 
 class _Mb:
@@ -810,6 +812,97 @@ class Stage2bOutageIsNotEvidenceTest(unittest.TestCase):
         """No client for the source is not a catalogue of zero releases."""
         self.assertIsNone(
             sync._catalogue_titles(_Sources(), "deezer", 11))
+
+
+class _FakeResp:
+    def __init__(self, status_code=200, body=None, *, text="", headers=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {}
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def close(self):
+        pass
+
+
+def _over_http(client, outcomes):
+    client._pool._lanes[0].session = _FakeSession(outcomes)
+    return client
+
+
+class NonexistentRivalTest(unittest.TestCase):
+    """A rival id the source does not hold must LOSE the tie, not block it.
+
+    This is the one claim `_catalogue_titles`' docstring makes that the
+    fakes above cannot check, because they stand in for the very method that
+    was wrong. So these drive the REAL clients with the HTTP status as the
+    input: an id that 404s must come back as an ANSWERED empty catalogue
+    (`set()`), never as unanswered (`None`).
+
+    It was false for both Discogs and MusicBrainz until 2026-08-08 — both
+    read their listing pages through the lossy `get_json`, which maps 404,
+    500 and a read timeout all to None, and then raised. Measured over the
+    finished verdict census, that blocked 19 of 169 Discogs `tie` refusals
+    (11.2%), 18 of which would have been left with exactly one live rival.
+    Deezer was correct throughout: it checks the code-800 envelope and
+    returns.
+    """
+
+    def test_discogs_404_is_an_answered_empty_catalogue(self):
+        client = _over_http(
+            DiscogsClient(token="", user_agent="seekr-test/1.0 ( t@e.com )"),
+            [_FakeResp(404, text="not found")],
+        )
+        probed = sync._catalogue_titles(_Sources(discogs=client),
+                                        "discogs", 194)
+        self.assertIsNotNone(probed, "a 404 rival must not read as an outage")
+        self.assertEqual(probed.titles, set())
+        self.assertFalse(probed.truncated)
+
+    def test_musicbrainz_404_is_an_answered_empty_catalogue(self):
+        client = _over_http(
+            MusicBrainzClient(token="",
+                              user_agent="seekr-test/1.0 ( t@e.com )"),
+            [_FakeResp(404, text="Not Found")],
+        )
+        probed = sync._catalogue_titles(
+            _Sources(musicbrainz=client), "musicbrainz",
+            "00000000-0000-0000-0000-000000000001")
+        self.assertIsNotNone(probed)
+        self.assertEqual(probed.titles, set())
+
+    def test_discogs_500_is_still_unanswered(self):
+        """The narrow claim is 404 vs everything else. An outage must still
+        abstain — that rule is right, and widening it was never the fix."""
+        client = _over_http(
+            DiscogsClient(token="", user_agent="seekr-test/1.0 ( t@e.com )"),
+            [_FakeResp(500, text="boom")],
+        )
+        self.assertIsNone(
+            sync._catalogue_titles(_Sources(discogs=client), "discogs", 194))
+
+    def test_musicbrainz_500_is_still_unanswered(self):
+        client = _over_http(
+            MusicBrainzClient(token="",
+                              user_agent="seekr-test/1.0 ( t@e.com )"),
+            [_FakeResp(500, text="boom")],
+        )
+        self.assertIsNone(sync._catalogue_titles(
+            _Sources(musicbrainz=client), "musicbrainz", "artist-uuid"))
 
 
 class Stage2bTruncatedCatalogueTest(unittest.TestCase):

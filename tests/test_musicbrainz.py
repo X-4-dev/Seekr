@@ -19,6 +19,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+import requests
+
 from sources import SourceUnavailable, musicbrainz
 from sources.lookupcache import clear_all_caches
 from sources.musicbrainz import (
@@ -34,13 +36,100 @@ def _make_client() -> MusicBrainzClient:
     )
 
 
+class _FakeResp:
+    def __init__(self, status_code=200, body=None, *, text="", headers=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {}
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def close(self):
+        pass
+
+
+def _client_over_http(outcomes) -> MusicBrainzClient:
+    """A client faked at the SESSION, so the HTTP status is the input.
+
+    Patching `get` presupposes the mapping under test: `get` is the lossy
+    `get_json`, which is precisely what cannot tell a 404 from a 500.
+    """
+    client = _make_client()
+    client._pool._lanes[0].session = _FakeSession(outcomes)
+    return client
+
+
+class NonexistentArtistTest(unittest.TestCase):
+    """An MB artist id that 404s does not exist, and that is an ANSWER.
+
+    `sync._catalogue_titles` abstains from a stage 2b tie whenever a rival's
+    catalogue could not be read, and justifies it by asserting that every
+    client already yields nothing without raising for "an artist the source
+    does not know (... a Discogs/MusicBrainz 404)". MB did not: `get` is the
+    lossy `get_json`, and `list_albums` raised on its None.
+
+    MB's browse endpoint really does answer 404 for a well-formed MBID it
+    does not hold — verified against the live service, which returns
+    `{"error": "Not Found"}` with status 404.
+    """
+
+    def test_404_at_offset_zero_yields_nothing_without_raising(self):
+        client = _client_over_http([_FakeResp(404, text="Not Found")])
+        self.assertEqual(
+            list(client.list_albums("00000000-0000-0000-0000-000000000001")),
+            [],
+        )
+
+    def test_404_partway_through_pagination_still_raises(self):
+        """The first page answered, so the artist exists. A 404 after that
+        is a truncated read, and yielding what we already have as if it were
+        the whole discography is what lets sync stamp synced_at on a partial
+        catalogue."""
+        first = _FakeResp(200, {
+            "release-group-count": 150,
+            "release-groups": [
+                {"id": f"rg{i}", "title": f"RG{i}", "primary-type": "Album"}
+                for i in range(100)
+            ],
+        })
+        client = _client_over_http([first, _FakeResp(404, text="gone")])
+        with self.assertRaises(MusicBrainzError):
+            list(client.list_albums("artist-uuid"))
+
+    def test_500_still_raises(self):
+        client = _client_over_http([_FakeResp(500, text="boom")])
+        with self.assertRaises(MusicBrainzError):
+            list(client.list_albums("artist-uuid"))
+
+    def test_read_timeout_still_raises(self):
+        client = _client_over_http(
+            [requests.exceptions.ReadTimeout("slow")])
+        with self.assertRaises(MusicBrainzError):
+            list(client.list_albums("artist-uuid"))
+
+
 class ListAlbumsFailureTest(unittest.TestCase):
     def test_raises_when_get_returns_none(self):
-        """get_json returns None on HTTP/transport failure. list_albums must
-        surface that as an exception so sync_artist refuses to stamp
-        synced_at and the artist is retried on the next pass."""
+        """get_strict raises SourceUnavailable on HTTP/transport failure.
+        list_albums must surface that as a MusicBrainzError so sync_artist
+        refuses to stamp synced_at and the artist is retried on the next
+        pass — a 404 is the ONLY status that yields nothing instead."""
         client = _make_client()
-        with patch.object(client, "get", return_value=None):
+        with patch.object(client, "get_strict",
+                          side_effect=SourceUnavailable("mb: down")):
             with self.assertRaises(MusicBrainzError):
                 list(client.list_albums("d818f471-6f94-4758-8ef6-55c45f29c328"))
 
@@ -54,7 +143,7 @@ class ListAlbumsFailureTest(unittest.TestCase):
             "release-group-offset": 0,
             "release-groups": [],
         }
-        with patch.object(client, "get", return_value=empty_body):
+        with patch.object(client, "get_strict", return_value=empty_body):
             result = list(
                 client.list_albums("d818f471-6f94-4758-8ef6-55c45f29c328")
             )
@@ -74,7 +163,7 @@ class ListAlbumsFailureTest(unittest.TestCase):
                 for i in range(100)
             ],
         }  # no release-group-count
-        with patch.object(client, "get", return_value=body):
+        with patch.object(client, "get_strict", return_value=body):
             with self.assertRaises(MusicBrainzError):
                 list(client.list_albums("artist-uuid"))
 
@@ -86,7 +175,7 @@ class ListAlbumsFailureTest(unittest.TestCase):
                 {"id": "rg1", "title": "RG1", "primary-type": "Album"},
             ],
         }
-        with patch.object(client, "get", return_value=body):
+        with patch.object(client, "get_strict", return_value=body):
             with self.assertRaises(MusicBrainzError):
                 list(client.list_albums("artist-uuid"))
 
@@ -107,7 +196,7 @@ class ListAlbumsQueryShapeTest(unittest.TestCase):
                 "release-groups": [],
             }
 
-        with patch.object(client, "get", side_effect=fake_get):
+        with patch.object(client, "get_strict", side_effect=fake_get):
             list(client.list_albums("d818f471-6f94-4758-8ef6-55c45f29c328"))
 
         self.assertEqual(len(captured), 1)
@@ -211,7 +300,7 @@ class ListAlbumsParseTest(unittest.TestCase):
                  "first-release-date": "1700"},  # out-of-range year -> None
             ],
         }
-        with patch.object(client, "get", side_effect=[page1, page2]):
+        with patch.object(client, "get_strict", side_effect=[page1, page2]):
             albums = list(client.list_albums("artist-uuid"))
         self.assertEqual([a.title for a in albums], ["First", "Second"])
         self.assertEqual(albums[0].year, 1994)

@@ -137,6 +137,28 @@ class DiscogsClient(BaseClient):
             rate_limit_header="X-Discogs-Ratelimit-Remaining",
         )
 
+    def get_strict(self, path: str,
+                   params: Optional[dict] = None) -> Optional[dict]:
+        """`get`, but telling "Discogs answered 404" apart from "Discogs did
+        not answer".
+
+        Returns the body, **None only for a 404**, and raises
+        SourceUnavailable for a 5xx, a transport failure, a non-JSON body or
+        a throttle that outlived its retry.
+
+        `get` cannot make that distinction — it maps 404, 500 and a read
+        timeout all to None — which is the right contract for a sync loop
+        that just skips the record. It is the wrong one anywhere a "not
+        found" is read as *evidence*, because an outage then becomes a
+        finding. See BaseClient.get_json_strict and SourceUnavailable.
+        """
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        return self.get_json_strict(
+            url,
+            params=params,
+            rate_limit_header="X-Discogs-Ratelimit-Remaining",
+        )
+
     # ------------------------------------------------------------------
     # Artist search
     # ------------------------------------------------------------------
@@ -325,22 +347,53 @@ class DiscogsClient(BaseClient):
         truncate the discography and let sync_artist stamp synced_at. A
         legitimate 200-OK with no releases yields nothing without raising.
         (Mirrors MusicBrainz.list_albums.)
+
+        **A 404 on the first page also yields nothing without raising**: an
+        artist id Discogs does not know is an ANSWER, not an outage. This
+        listing therefore goes through `get_strict`, not `get` — the latter
+        maps 404, 500 and a read timeout all to None, so the two were
+        indistinguishable and both raised. sync._catalogue_titles depends on
+        the distinction: it abstains from a stage 2b tie whenever a rival's
+        catalogue could not be read, and a rival that provably is not an
+        artist was therefore blocking the decision instead of losing it.
+        A 404 at page > 1 still raises — page 1 answered, so the artist
+        exists and the 404 is a truncated read.
         """
         page = 1
         while True:
-            data = self.get(
-                f"/artists/{artist_id}/releases",
-                params={
-                    "sort": "year",
-                    "sort_order": "asc",
-                    "per_page": 100,
-                    "page": page,
-                },
-            )
-            if data is None:
+            try:
+                data = self.get_strict(
+                    f"/artists/{artist_id}/releases",
+                    params={
+                        "sort": "year",
+                        "sort_order": "asc",
+                        "per_page": 100,
+                        "page": page,
+                    },
+                )
+            except SourceUnavailable as exc:
                 raise DiscogsError(
                     f"Discogs /artists/{artist_id}/releases request failed "
-                    f"at page={page}"
+                    f"at page={page}: {exc}"
+                ) from exc
+            if data is None:
+                # A 404, and only a 404 — get_strict raises for everything
+                # else. On page 1 that is Discogs answering: there is no such
+                # artist, so the catalogue is empty rather than unread.
+                if page == 1:
+                    log.info(
+                        "[discogs] artist %s does not exist (404) — empty "
+                        "catalogue, not an outage", artist_id,
+                    )
+                    return
+                # Page 1 answered, so the artist DOES exist. A 404 after that
+                # cannot mean "no such artist"; it is a read that stopped
+                # partway, and returning here would yield a truncated
+                # discography as though it were complete.
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases returned 404 at "
+                    f"page={page} after page 1 answered — truncated read, "
+                    f"not a missing artist"
                 )
 
             releases = data.get("releases") or []

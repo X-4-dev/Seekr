@@ -226,6 +226,24 @@ class MusicBrainzClient(BaseClient):
         url = path if path.startswith("http") else f"{API_BASE}{path}"
         return self.get_json(url, params=merged)
 
+    def get_strict(self, path: str,
+                   params: Optional[dict] = None) -> Optional[dict]:
+        """`get`, but telling "MB answered 404" apart from "MB did not
+        answer".
+
+        Returns the body, **None only for a 404**, and raises
+        SourceUnavailable for a 5xx, a transport failure, a non-JSON body or
+        a throttle that outlived its retry. `get` maps all of those to None,
+        which is right for a sync loop that skips the record and wrong
+        anywhere a "not found" is read as *evidence*. See
+        BaseClient.get_json_strict.
+        """
+        merged = {"fmt": "json"}
+        if params:
+            merged.update(params)
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        return self.get_json_strict(url, params=merged)
+
     # ------------------------------------------------------------------
     # Artist resolution
     # ------------------------------------------------------------------
@@ -621,6 +639,17 @@ class MusicBrainzClient(BaseClient):
         filter look identical to "artist has 0 release groups" across
         14k+ artists.)
 
+        **A 404 on the first page yields nothing without raising**: MB's
+        browse endpoint answers 404 for a well-formed MBID it does not hold,
+        and an artist MB does not know is an ANSWER rather than an outage.
+        Hence `get_strict`, not `get`: the latter maps 404, 500 and a read
+        timeout all to None, so the two were indistinguishable and both
+        raised. sync._catalogue_titles depends on the distinction — it
+        abstains from a tie whenever a rival's catalogue could not be read,
+        so a rival that provably is not an artist blocked the decision
+        instead of losing it. A 404 at a later offset still raises: the
+        first page answered, so the artist exists and the read is truncated.
+
         Filtering by release-type is done client-side in _classify rather
         than via the API's type= param: MB's browse endpoint does not
         accept pipe-delimited type lists, and the per-record cost of
@@ -629,18 +658,38 @@ class MusicBrainzClient(BaseClient):
         """
         offset = 0
         while True:
-            data = self.get(
-                "/release-group",
-                params={
-                    "artist": mb_artist_id,
-                    "limit": 100,
-                    "offset": offset,
-                },
-            )
-            if data is None:
+            try:
+                data = self.get_strict(
+                    "/release-group",
+                    params={
+                        "artist": mb_artist_id,
+                        "limit": 100,
+                        "offset": offset,
+                    },
+                )
+            except SourceUnavailable as exc:
                 raise MusicBrainzError(
                     f"MB /release-group request failed for artist={mb_artist_id} "
-                    f"offset={offset}"
+                    f"offset={offset}: {exc}"
+                ) from exc
+            if data is None:
+                # A 404, and only a 404 — get_strict raises for everything
+                # else. MB's browse endpoint answers 404 for a well-formed
+                # MBID it does not hold, so at offset 0 this is MB saying
+                # there is no such artist: an empty catalogue, not an unread
+                # one.
+                if offset == 0:
+                    log.info(
+                        "[musicbrainz] artist %s does not exist (404) — "
+                        "empty catalogue, not an outage", mb_artist_id,
+                    )
+                    return
+                # The first page answered, so the artist exists and a later
+                # 404 is a read that stopped partway.
+                raise MusicBrainzError(
+                    f"MB /release-group returned 404 for artist={mb_artist_id} "
+                    f"at offset={offset} after offset 0 answered — truncated "
+                    f"read, not a missing artist"
                 )
 
             groups = data.get("release-groups") or []
