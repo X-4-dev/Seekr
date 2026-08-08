@@ -619,6 +619,65 @@ class Stage1cReleaseUrlRelTest(unittest.TestCase):
                             self._rs_with(_MBID_1), "discogs")
         self.assertEqual([c for c in dg.calls if c[0] == "get_release"], [])
 
+    def test_stage_2c_drops_a_composite_stage1c_answer_too(self):
+        """Stage 2c exists because a release whose own credit names several
+        artists resolves at a source to whichever the SOURCE chose to lead
+        with -- a fact about the release, not about which of them this row
+        is. Stage 1c reads `get_release(N).artists[0]`, which IS that lead
+        credit rather than merely derived from it, so it has the same failure
+        mode and 2c must drop it on the same terms. Filtering only `stage1`
+        left in the exact evidence P0.6 removed, and here it manufactures a
+        tie that refuses a perfectly good id."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                         "discogs_master_id": None}})
+        dg = _Discogs(by_barcode={"B1": {"artist_id": 77}},
+                      by_release={900: {"artist_id": 99}})
+        rs = _rs(
+            {"title": "Solo", "barcode": "B1"},
+            {"title": "Split", "release_id": _MBID_1,
+             "credited_artist_ids": ["mb-a", "mb-b"]},
+        )
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
+                                "discogs")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertEqual(str(v.artist_id), "77")
+
+    def test_the_cap_reads_the_evidence_that_SURVIVED_stage_2c(self):
+        """The cap asks whether every fact BEHIND the id came from MB
+        editors, so it has to read what the verdict actually rests on.
+
+        Reaching this needs a collision: two corroborated candidates refuse,
+        which is what lets stage 1b and 1c run at all, and stage 2c then
+        dissolves it by dropping every composite lead-credit answer. Here
+        that strips both of 77's barcode facts, leaving it proved on stage 1b
+        plus stage 1c -- two MusicBrainz editor assertions and nothing else,
+        which is exactly what D14 forbids proving. A cap computed over the
+        ORIGINAL answers still sees the dropped barcodes and lets it through.
+        """
+        mb = _Mb(rels={"discogs_id": 77},
+                 release_rels={_MBID_2: {"discogs_release_id": 900,
+                                         "discogs_master_id": None}})
+        dg = _Discogs(
+            by_barcode={"B1": {"artist_id": 77}, "B5": {"artist_id": 77},
+                        "B3": {"artist_id": 99}, "B4": {"artist_id": 99}},
+            by_release={900: {"artist_id": 77}})
+        composite = ["mb-a", "mb-b"]
+        rs = _rs(
+            {"title": "S1", "barcode": "B1", "credited_artist_ids": composite},
+            {"title": "S2", "barcode": "B5", "credited_artist_ids": composite},
+            {"title": "S3", "barcode": "B3", "credited_artist_ids": composite},
+            {"title": "S4", "barcode": "B4", "credited_artist_ids": composite},
+            # The one single-artist release, and the one stage 1c links.
+            {"title": "Solo", "release_id": _MBID_2},
+        )
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
+                                "discogs", proved_mb_id="mb-1")
+        self.assertEqual(str(v.artist_id), "77")
+        self.assertEqual(
+            v.status, identityproof.PROVISIONAL,
+            "everything left after stage 2c is a MusicBrainz editor "
+            "assertion, so this must not be proved")
+
     def test_an_outage_propagates_rather_than_becoming_a_refusal(self):
         """Everywhere else on this path a SourceUnavailable propagates, for
         the reason drop_if_empty makes concrete: a refusal derived from a 503

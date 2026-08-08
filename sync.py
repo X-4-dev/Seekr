@@ -3786,6 +3786,35 @@ def _stage1_lookups(sources, release: dict, target_source: str) -> list:
     return out
 
 
+#: Stages whose answer is "which artist did the SOURCE lead this release
+#: with" -- a fact about the release, not about this row. Stage 1c belongs
+#: here for a sharper reason than stage 1: it reads
+#: `get_release(N).artists[0]`, which IS the lead credit rather than merely
+#: being derived from it.
+_LEAD_CREDIT_STAGES = frozenset({"stage1", "stage1c"})
+
+
+def _non_composite_answers(releases: list, answers: list):
+    """`answers` with lead-credit evidence from composite releases removed,
+    or None when nothing changed.
+
+    Extracted so `prove_identity` can ask what SURVIVED without restating the
+    filter. A second copy of this rule is a second thing to drift, and the
+    verdict cap depends on getting exactly the same set.
+    """
+    composite_keys = {
+        identityproof.release_key(r) for r in releases
+        if len(r.get("credited_artist_ids") or []) > 1
+    }
+    if not composite_keys:
+        return None
+    kept = [a for a in answers
+            if not (a[3] in _LEAD_CREDIT_STAGES and a[2] in composite_keys)]
+    if len(kept) == len(answers) or not kept:
+        return None
+    return kept
+
+
 def _stage2c_composite_credit(releases: list, answers: list):
     """Drop participation-only evidence from a composite credit (P0.6).
 
@@ -3799,8 +3828,9 @@ def _stage2c_composite_credit(releases: list, answers: list):
 
     The row's identity is `artist_id`, the first entry of the credit, which is
     what beets writes as the album artist and what every other stage is
-    anchored on. So a stage-1 answer keyed on a composite release is dropped
-    here, and what remains -- stage 0's tagged ids, stage 1 on single-artist
+    anchored on. So a LEAD-CREDIT answer keyed on a composite release is
+    dropped here -- stage 1, and stage 1c for a sharper version of the same
+    reason, since `get_release(N).artists[0]` IS the lead credit, and what remains -- stage 0's tagged ids, stage 1 on single-artist
     releases, and stage 1b's sibling of the row's own MBID -- is re-weighed by
     the unchanged `corroborate`.
 
@@ -3818,16 +3848,8 @@ def _stage2c_composite_credit(releases: list, answers: list):
     and replacing "two candidates tied" with "no candidate answered" would
     lose why.
     """
-    composite_keys = {
-        identityproof.release_key(r) for r in releases
-        if len(r.get("credited_artist_ids") or []) > 1
-    }
-    if not composite_keys:
-        return None
-
-    kept = [a for a in answers
-            if not (a[3] == "stage1" and a[2] in composite_keys)]
-    if len(kept) == len(answers) or not kept:
+    kept = _non_composite_answers(releases, answers)
+    if kept is None:
         return None
 
     verdict = identityproof.corroborate(identityproof.collect(kept))
@@ -4341,10 +4363,16 @@ def prove_identity(sources, reference_set, target_source: str, *,
     # costs no request and because a tie it dissolves is one stage 2b must
     # not then decide on catalogue size (C88's bias runs straight through
     # this population).
+    # `effective_answers` is what the verdict actually rests on. Stage 2c can
+    # drop evidence, and the D14 cap asks whether everything BEHIND the id
+    # came from MusicBrainz editors -- computed over the original answers it
+    # would still see a dropped stage-1 fact and let a proof through.
+    effective_answers = answers
     if verdict.status == identityproof.REFUSED:
         dissolved = _stage2c_composite_credit(releases, answers)
         if dissolved is not None:
             verdict = dissolved
+            effective_answers = _non_composite_answers(releases, answers)
 
     # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
     # because nothing leads. Catalogue overlap asks a different question of the
@@ -4388,12 +4416,13 @@ def prove_identity(sources, reference_set, target_source: str, *,
     # Overlap and tracklist verdicts are untouched: their evidence is our own
     # files against the source's catalogue, which no editor asserted.
     if (verdict.is_proved and not verdict.is_overlap
-            and _rests_only_on_mb_editors(answers, verdict.artist_id)):
+            and _rests_only_on_mb_editors(effective_answers,
+                                          verdict.artist_id)):
         log.info(
             "%s=%s rests only on MusicBrainz editors (%s) -- capped at "
             "provisional rather than proved",
             target_source, verdict.artist_id,
-            ", ".join(sorted({a[3] for a in answers
+            ", ".join(sorted({a[3] for a in effective_answers
                               if str(a[1]) == str(verdict.artist_id)})),
         )
         verdict = identityproof.Verdict(
