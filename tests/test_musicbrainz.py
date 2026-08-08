@@ -121,6 +121,72 @@ class NonexistentArtistTest(unittest.TestCase):
             list(client.list_albums("artist-uuid"))
 
 
+class ReleaseUrlRelsTest(unittest.TestCase):
+    """A5 stage 1c: what Discogs release does one of OUR releases link to?
+
+    `artist_url_rels` asks what an ARTIST links to and is worth one fact per
+    artist. This asks what a RELEASE we can name from our own tags links to,
+    which is one fact per release -- and that is the whole point, because
+    `MIN_CORROBORATION` is 2 and Discogs' only other global key is the
+    barcode, which this collection largely lacks.
+
+    A 404 is an answer: MusicBrainz does not hold that release, so no editor
+    ever linked it. Only a real outage may raise, for the same reason as
+    everywhere else on the identification path.
+    """
+
+    def test_extracts_a_discogs_release_id(self):
+        body = {"relations": [
+            {"url": {"resource": "https://www.discogs.com/release/249504-x"}},
+        ]}
+        client = _client_over_http([_FakeResp(200, body)])
+        self.assertEqual(client.release_url_rels("rel-1"),
+                         {"discogs_release_id": 249504,
+                          "discogs_master_id": None})
+
+    def test_extracts_a_master_id_separately(self):
+        """A master is not a release. Discogs' two id spaces overlap and
+        resolve to unrelated records, so conflating them would attribute
+        another artist's release."""
+        body = {"relations": [
+            {"url": {"resource": "https://www.discogs.com/master/1234"}},
+        ]}
+        client = _client_over_http([_FakeResp(200, body)])
+        self.assertEqual(client.release_url_rels("rel-1"),
+                         {"discogs_release_id": None,
+                          "discogs_master_id": 1234})
+
+    def test_ignores_non_discogs_links(self):
+        body = {"relations": [
+            {"url": {"resource": "https://www.wikidata.org/wiki/Q1"}},
+            {"url": {"resource": "https://open.spotify.com/album/abc"}},
+        ]}
+        client = _client_over_http([_FakeResp(200, body)])
+        self.assertEqual(client.release_url_rels("rel-1"),
+                         {"discogs_release_id": None,
+                          "discogs_master_id": None})
+
+    def test_404_is_an_answer_not_an_outage(self):
+        """MB does not hold that release. No editor linked it, which is a
+        real "no" -- and it must not raise, or a missing release would look
+        like a source outage and abstain."""
+        client = _client_over_http([_FakeResp(404, text="Not Found")])
+        self.assertEqual(client.release_url_rels("rel-1"),
+                         {"discogs_release_id": None,
+                          "discogs_master_id": None})
+
+    def test_500_raises(self):
+        client = _client_over_http([_FakeResp(500, text="boom")])
+        with self.assertRaises(SourceUnavailable):
+            client.release_url_rels("rel-1")
+
+    def test_empty_id_costs_no_request(self):
+        client = _client_over_http([])
+        self.assertEqual(client.release_url_rels(""),
+                         {"discogs_release_id": None,
+                          "discogs_master_id": None})
+
+
 class ListAlbumsFailureTest(unittest.TestCase):
     def test_raises_when_get_returns_none(self):
         """get_strict raises SourceUnavailable on HTTP/transport failure.

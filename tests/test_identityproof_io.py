@@ -29,9 +29,10 @@ class _Mb:
     a dict carrying `artist_id`, or None for a clean miss."""
 
     def __init__(self, by_isrc=None, by_barcode=None, by_catno=None,
-                 rels=None, raises=None):
+                 rels=None, raises=None, release_rels=None):
         self.by_isrc, self.by_barcode = by_isrc or {}, by_barcode or {}
         self.by_catno, self.rels = by_catno or {}, rels
+        self.release_rels = release_rels or {}
         self.raises = raises
         self.calls = []
 
@@ -52,6 +53,14 @@ class _Mb:
         if self.raises:
             raise self.raises
         return self.by_catno.get((catno, label))
+
+    def release_url_rels(self, mb_release_id):
+        self.calls.append(("relurlrels", mb_release_id))
+        if self.raises:
+            raise self.raises
+        return dict(self.release_rels.get(mb_release_id)
+                    or {"discogs_release_id": None,
+                        "discogs_master_id": None})
 
     def artist_url_rels(self, mb_artist_id):
         self.calls.append(("urlrels", mb_artist_id))
@@ -77,10 +86,18 @@ class _Deezer:
 
 
 class _Discogs:
-    def __init__(self, by_barcode=None, by_catno=None, raises=None):
+    def __init__(self, by_barcode=None, by_catno=None, raises=None,
+                 by_release=None):
         self.by_barcode, self.by_catno = by_barcode or {}, by_catno or {}
+        self.by_release = by_release or {}
         self.raises = raises
         self.calls = []
+
+    def get_release(self, release_id):
+        self.calls.append(("get_release", int(release_id)))
+        if self.raises:
+            raise self.raises
+        return self.by_release.get(int(release_id))
 
     def search_by_barcode(self, barcode):
         self.calls.append(("barcode", barcode))
@@ -431,6 +448,187 @@ class Stage1bInProveIdentityTest(unittest.TestCase):
         sync.prove_identity(_Sources(musicbrainz=mb), _rs({"isrc": "A"}),
                             "musicbrainz", proved_mb_id="mb-1")
         self.assertNotIn(("urlrels", "mb-1"), mb.calls)
+
+
+#: The route only asks MusicBrainz about a UUID, so the fixtures must carry
+#: real MBIDs. A short label like "r-1" is exactly what the production guard
+#: refuses, and a test built on one measures the guard rather than the route.
+def _mbid(n: int) -> str:
+    return "0000abcd-0000-4000-8000-%012d" % n
+
+
+_MBID_1 = _mbid(1)
+_MBID_2 = _mbid(2)
+
+
+class Stage1cReleaseUrlRelTest(unittest.TestCase):
+    """A second global key for Discogs, and the ruling that caps it.
+
+        our tags -> MB RELEASE id -> MB /release?inc=url-rels
+                 -> discogs.com/release/N -> get_release(N).artist_id
+
+    Nothing in that is a name search. It exists because `MIN_CORROBORATION`
+    is 2, stage 1b is worth exactly one fact per artist, and Discogs' only
+    other global key is the barcode -- which this collection largely lacks,
+    its releases being digital distributions Discogs never catalogued. 5,257
+    rows (99.5% of Discogs' provisional bucket) could never be proved however
+    much catalogue they gained.
+
+    **Measured before it was built (C106): 36.2% of the stuck population has
+    at least one such link, against 82.5% for a control of releases carrying
+    a physical barcode.** The control is what makes that readable: the
+    mechanism is sound and densely populated wherever Discogs carries the
+    record, and the missing ~64% is structurally absent rather than pending.
+
+    **THE RULING (operator, 2026-08-08): a promotion resting only on this
+    route and stage 1b is SECOND-CLASS and caps at PROVISIONAL.** Both facts
+    originate with MusicBrainz editors. They are different assertions with
+    different failure modes -- one about an artist, one about a release we
+    can name from our own tags, arriving via Discogs' own credit for it --
+    but they share one upstream authority, so a route failure correlates
+    across both. That is weaker than an ISRC and a barcode from two separate
+    namespaces, which is what §0.5 rule 5 asks for. The id is still attached
+    and its catalogue still quarantined; what it does not get is proof.
+    """
+
+    def _rs_with(self, *release_ids):
+        return _rs(*[{"title": "T%d" % i, "release_id": rid}
+                     for i, rid in enumerate(release_ids)])
+
+    def test_stage1b_plus_this_route_is_PROVISIONAL_not_proved(self):
+        """The ruling, and the whole reason this class exists. Two facts, so
+        `corroborate` alone would say PROVED -- and both come from
+        MusicBrainz editors, so it must not."""
+        mb = _Mb(rels={"discogs_id": 77},
+                 release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_release={900: {"artist_id": 77}})
+        v = sync.prove_identity(
+            _Sources(musicbrainz=mb, discogs=dg),
+            self._rs_with(_MBID_1), "discogs", proved_mb_id="mb-1")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertEqual(str(v.artist_id), "77")
+
+    def test_a_barcode_plus_this_route_IS_proved(self):
+        """Two genuinely separate namespaces. Discogs' own barcode index
+        answered one release and MB's editors linked another, so the ruling
+        does not apply and the ordinary two-fact rule stands."""
+        mb = _Mb(release_rels={_MBID_2: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_barcode={"B1": {"artist_id": 77}},
+                      by_release={900: {"artist_id": 77}})
+        rs = _rs({"title": "A", "barcode": "B1"},
+                 {"title": "B", "release_id": _MBID_2})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
+                                "discogs")
+        self.assertTrue(v.is_proved)
+        self.assertEqual(str(v.artist_id), "77")
+
+    def test_this_route_alone_is_provisional(self):
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_release={900: {"artist_id": 77}})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg),
+                                self._rs_with(_MBID_1), "discogs")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_it_is_not_run_for_deezer(self):
+        """Deezer's stuck population is not this one, and the route yields a
+        DISCOGS id. Spending an MB request per release to learn nothing is
+        the cost §6.4 was measured to avoid."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dz = _Deezer()
+        sync.prove_identity(_Sources(musicbrainz=mb, deezer=dz),
+                            self._rs_with(_MBID_1), "deezer")
+        self.assertNotIn(("relurlrels", _MBID_1), mb.calls)
+
+    def test_it_is_not_run_when_stage_1_already_proved_the_id(self):
+        """Second-line, exactly like stage 1b: confirming a proved id buys
+        nothing and costs two requests a release."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_barcode={"B1": {"artist_id": 77},
+                                  "B2": {"artist_id": 77}})
+        rs = _rs({"title": "A", "barcode": "B1"},
+                 {"title": "B", "barcode": "B2"})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
+                                "discogs")
+        self.assertTrue(v.is_proved)
+        self.assertNotIn(("relurlrels", _MBID_1), mb.calls)
+
+    def test_one_release_answering_twice_is_still_ONE_fact(self):
+        """The evidence key is the RELEASE, not the lookup. A record whose
+        barcode Discogs knows AND whose MB page carries a Discogs link is one
+        release agreeing with itself, and counting it twice would prove an id
+        off a single record -- defeating the two-release rule one level above
+        the guard that enforces it."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_barcode={"B1": {"artist_id": 77}},
+                      by_release={900: {"artist_id": 77}})
+        rs = _rs({"title": "A", "barcode": "B1", "release_id": _MBID_1})
+        v = sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg), rs,
+                                "discogs")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_it_stops_at_the_first_link_found(self):
+        """One link is enough -- stage 1b supplies the other fact, and each
+        further release costs an MB request plus a Discogs one."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None},
+                               _MBID_2: {"discogs_release_id": 901,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(by_release={900: {"artist_id": 77},
+                                  901: {"artist_id": 77}})
+        sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg),
+                            self._rs_with(_MBID_1, _MBID_2), "discogs")
+        probes = [c for c in mb.calls if c[0] == "relurlrels"]
+        self.assertEqual(len(probes), 1)
+
+    def test_it_is_bounded_when_no_release_carries_a_link(self):
+        """The worst case is what needs the bound: an artist owning many
+        releases, none of them linked, must not walk all of them."""
+        mb = _Mb(release_rels={})
+        dg = _Discogs()
+        sync.prove_identity(
+            _Sources(musicbrainz=mb, discogs=dg),
+            self._rs_with(*[_mbid(i) for i in range(20)]), "discogs")
+        probes = [c for c in mb.calls if c[0] == "relurlrels"]
+        self.assertEqual(len(probes), sync._STAGE1C_RELEASE_PROBE)
+
+    def test_a_numeric_release_id_is_never_sent_to_musicbrainz(self):
+        """beets stores a Discogs or Deezer release id in the same column for
+        albums imported from those sources. Asking MusicBrainz about one
+        produces an error that would be tallied as an outage -- the pilot run
+        did exactly this with artist ids."""
+        mb = _Mb(release_rels={})
+        dg = _Discogs()
+        sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg),
+                            self._rs_with("249504"), "discogs")
+        self.assertEqual([c for c in mb.calls if c[0] == "relurlrels"], [])
+
+    def test_a_master_only_link_is_not_followed(self):
+        """`get_release` takes a RELEASE id. Discogs' master and release id
+        spaces overlap and resolve to unrelated records, so following a
+        master id here would read another artist off an unrelated page."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": None,
+                                       "discogs_master_id": 900}})
+        dg = _Discogs(by_release={900: {"artist_id": 77}})
+        sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg),
+                            self._rs_with(_MBID_1), "discogs")
+        self.assertEqual([c for c in dg.calls if c[0] == "get_release"], [])
+
+    def test_an_outage_propagates_rather_than_becoming_a_refusal(self):
+        """Everywhere else on this path a SourceUnavailable propagates, for
+        the reason drop_if_empty makes concrete: a refusal derived from a 503
+        deletes a real artist."""
+        mb = _Mb(release_rels={_MBID_1: {"discogs_release_id": 900,
+                                       "discogs_master_id": None}})
+        dg = _Discogs(raises=SourceUnavailable("503"))
+        with self.assertRaises(SourceUnavailable):
+            sync.prove_identity(_Sources(musicbrainz=mb, discogs=dg),
+                                self._rs_with(_MBID_1), "discogs")
 
 
 # ---------------------------------------------------------------------------

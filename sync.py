@@ -4326,6 +4326,16 @@ def prove_identity(sources, reference_set, target_source: str, *,
             verdict = identityproof.corroborate(
                 identityproof.collect(answers))
 
+    # Stage 1c: a second global key for Discogs, and the only one that is not
+    # the barcode this collection largely lacks. Second-line like stage 1b --
+    # a proved id is not improved by two more requests a release.
+    if not verdict.is_proved and target_source == "discogs":
+        found = _stage1c_release_urlrel(sources, releases, target_source)
+        if found is not None:
+            answers.append(found)
+            verdict = identityproof.corroborate(
+                identityproof.collect(answers))
+
     # Stage 2c: a credit naming several artists makes a stage-1 answer a fact
     # about the RELEASE, not about this row. Run BEFORE stage 2b, because it
     # costs no request and because a tie it dissolves is one stage 2b must
@@ -4364,6 +4374,38 @@ def prove_identity(sources, reference_set, target_source: str, *,
             if overlap is not None:
                 verdict = overlap
 
+    # THE RULING (operator, 2026-08-08). Stage 1b and stage 1c each supply a
+    # fact, and two facts is proof everywhere else here -- but both are
+    # assertions by MusicBrainz editors, so a bad edit or a stale link
+    # correlates across them. §0.5 rule 5 asks for two INDEPENDENT facts, and
+    # one authority asserting two things is not two. The id is still attached
+    # and its catalogue still quarantined; what it does not get is proof.
+    #
+    # An ISRC or a barcode answered by the target's own index lifts the cap,
+    # which is why this asks what the ANSWERS were rather than what the
+    # winning stage was.
+    #
+    # Overlap and tracklist verdicts are untouched: their evidence is our own
+    # files against the source's catalogue, which no editor asserted.
+    if (verdict.is_proved and not verdict.is_overlap
+            and _rests_only_on_mb_editors(answers, verdict.artist_id)):
+        log.info(
+            "%s=%s rests only on MusicBrainz editors (%s) -- capped at "
+            "provisional rather than proved",
+            target_source, verdict.artist_id,
+            ", ".join(sorted({a[3] for a in answers
+                              if str(a[1]) == str(verdict.artist_id)})),
+        )
+        verdict = identityproof.Verdict(
+            status=identityproof.PROVISIONAL,
+            source=verdict.source, artist_id=verdict.artist_id,
+            stage=verdict.stage, key=verdict.key,
+            evidence=list(verdict.evidence),
+            reason="every fact for this id is a MusicBrainz editor assertion "
+                   "(stage 1b and/or 1c), which is one authority rather than "
+                   "two independent ones",
+        )
+
     return verdict
 
 
@@ -4396,6 +4438,124 @@ def _stage1b(sources, proved_mb_id: Optional[str], target_source: str):
     if not sibling:
         return None
     return (target_source, str(sibling), f"urlrel:{proved_mb_id}")
+
+
+#: Releases stage 1c will probe before giving up on an artist. ONE link is
+#: enough -- stage 1b supplies the other fact -- so this bounds how hard the
+#: route looks, not how many facts it would use. 3 is the depth C106's 36.2%
+#: was measured at; probing deeper here would make the shipped yield
+#: incomparable with the figure that justified building it. Each release costs
+#: two requests (MB, then Discogs), so the worst case is six.
+_STAGE1C_RELEASE_PROBE = 3
+
+#: Stages whose facts all originate with MusicBrainz EDITORS. A verdict resting
+#: only on these is capped at PROVISIONAL by the 2026-08-08 ruling: stage 1b
+#: asserts something about an artist and stage 1c something about a release,
+#: which are different assertions with different failure modes, but they share
+#: one upstream authority, so a bad edit or a stale link correlates across
+#: both. §0.5 rule 5 asks for two INDEPENDENT facts, and these are not two.
+#: An ISRC or a barcode answered by the target's own index is independent, so
+#: either one alongside these lifts the cap.
+_MB_EDITOR_STAGES = frozenset({"stage1b", "stage1c"})
+
+#: A MusicBrainz release id is a UUID. beets stores a Discogs or Deezer release
+#: id in the same column for albums imported from those sources, and asking
+#: MusicBrainz about one produces an error that would be tallied as an outage
+#: rather than as "no such release" -- the pilot run did exactly this with
+#: ARTIST ids, which is why `reference_set_for_albums` refuses to guess a
+#: source from a numeric id.
+_MB_RELEASE_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE)
+
+
+def _stage1c_release_urlrel(sources, releases: list, target_source: str):
+    """A second global key for Discogs: what does one of OUR releases link to?
+
+        our tags -> MB RELEASE id -> MB /release?inc=url-rels
+                 -> discogs.com/release/N -> get_release(N).artist_id
+
+    Returns one `(source, artist_id, release_key, "stage1c")` answer, or None.
+    Nothing in the route is a name search (§0.5 rule 2).
+
+    **Why it exists.** `_stage1b` is worth exactly one fact -- its key is the
+    artist -- while `MIN_CORROBORATION` is 2, and Discogs' only other stage-1
+    global key is the barcode. This collection's barcodes are largely digital
+    distribution UPCs a physical-media database never carried, so **5,257 rows
+    (99.5% of Discogs' provisional bucket) could never be proved however much
+    catalogue they gained.** More albums do not help; only a second key does.
+
+    **How well it works, and the control that makes that readable (C106):**
+    36.2% of the stuck population has at least one such link, against **82.5%
+    on a control of releases carrying a physical barcode**. Without the
+    control, "the route does not work" and "this population has no physical
+    releases" are indistinguishable and call for opposite decisions. The
+    remaining ~64% is structurally absent from Discogs, and no key conjures a
+    release that is not there.
+
+    **The key is the RELEASE**, so a record whose barcode Discogs already
+    knows and whose MB page also carries a Discogs link counts ONCE. Counting
+    it twice would prove an id off a single record, defeating R9's two-release
+    rule one level above the guard that enforces it.
+
+    **Stops at the first link.** One is enough, and each further release costs
+    two requests.
+
+    Discogs only: the route yields a Discogs artist id, and stage 1b is the
+    artist-level equivalent everywhere else. A `SourceUnavailable` propagates,
+    as it does at every other step -- a refusal derived from an outage deletes
+    a real artist further up the add path.
+    """
+    if target_source != "discogs":
+        return None
+    mb = getattr(sources, "musicbrainz", None)
+    discogs = getattr(sources, "discogs", None)
+    if mb is None or discogs is None:
+        return None
+
+    probed = 0
+    for release in releases:
+        if probed >= _STAGE1C_RELEASE_PROBE:
+            return None
+        mb_release_id = (release.get("release_id") or "").strip()
+        if not _MB_RELEASE_ID_RE.match(mb_release_id):
+            # Not an MBID, so not a question MusicBrainz can answer. Skipped
+            # WITHOUT spending the probe budget: an artist whose first three
+            # releases are Discogs-imported would otherwise exhaust it having
+            # asked nothing.
+            continue
+        probed += 1
+        rels = mb.release_url_rels(mb_release_id) or {}
+        discogs_release_id = rels.get("discogs_release_id")
+        if not discogs_release_id:
+            # A master link is NOT followed. `get_release` takes a release id,
+            # and Discogs' two id spaces overlap onto unrelated records, so
+            # following a master here would read another artist's credit.
+            continue
+        found = discogs.get_release(int(discogs_release_id))
+        artist_id = (found or {}).get("artist_id")
+        if artist_id:
+            log.info(
+                "stage 1c: MB links our release %s to discogs release %s, "
+                "credited to discogs artist %s",
+                mb_release_id, discogs_release_id, artist_id,
+            )
+            return ("discogs", str(artist_id),
+                    identityproof.release_key(release), "stage1c")
+    return None
+
+
+def _rests_only_on_mb_editors(answers: list, artist_id) -> bool:
+    """Is every fact behind this id an assertion by a MusicBrainz editor?
+
+    The 2026-08-08 ruling caps such a verdict at PROVISIONAL. Computed from
+    the ANSWERS rather than from the verdict's stage, because `Candidate`
+    keeps only the stage that created it -- an id first seen at stage 1b and
+    then corroborated by a barcode would still read "stage1b" and be capped
+    wrongly.
+    """
+    rows = [a for a in answers if str(a[1]) == str(artist_id)]
+    return bool(rows) and all(a[3] in _MB_EDITOR_STAGES for a in rows)
 
 
 def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):

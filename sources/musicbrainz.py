@@ -118,6 +118,17 @@ _DISCOGS_ARTIST_URL_RE = re.compile(
 _SPOTIFY_ARTIST_URL_RE = re.compile(
     r"open\.spotify\.com/(?:[a-z-]+/)?artist/([A-Za-z0-9]+)", re.IGNORECASE)
 
+# RELEASE-level links, for A5 stage 1c. Kept apart from the master expression
+# on purpose: Discogs' master and release id spaces OVERLAP and resolve to
+# unrelated records (master 21070 is The Cure's 'Killing An Arab'; release
+# 21070 is a Maas record), so a caller that wants a release must be told which
+# it got. The URL tail is `\d+` followed by an optional slug -- Discogs serves
+# `/release/249504-Artist-Title` as well as the bare id.
+_DISCOGS_RELEASE_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?release/(\d+)", re.IGNORECASE)
+_DISCOGS_MASTER_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", re.IGNORECASE)
+
 
 def _credited_artist(entity: dict) -> dict:
     """The first artist credited on a recording or release, or {}."""
@@ -559,6 +570,60 @@ class MusicBrainzClient(BaseClient):
                 match = _SPOTIFY_ARTIST_URL_RE.search(resource)
                 if match:
                     found["spotify_id"] = match.group(1)
+        return found
+
+    def release_url_rels(self, mb_release_id: str) -> dict:
+        """Discogs release/master ids MB links to ONE OF OUR RELEASES.
+
+        `artist_url_rels` asks what an ARTIST links to, and is worth exactly
+        one fact per artist because its key is the artist. This asks what a
+        release we can name from our own tags links to, so it is one fact per
+        RELEASE -- which is what makes it a second global key rather than a
+        second opinion. Nothing here is a name search.
+
+        It exists because `MIN_CORROBORATION` is 2 and Discogs' only other
+        global key is the barcode, which this collection largely lacks: its
+        releases are digital distributions a physical-media database never
+        carried. **Measured (C106) at 36.2% of the stuck population against
+        an 82.5% control of releases that DO carry a physical barcode** --
+        so the mechanism is sound wherever Discogs holds the record, and the
+        missing remainder is structurally absent rather than pending.
+
+        Release and master are returned SEPARATELY. The two id spaces overlap
+        and resolve to unrelated records, so a caller wanting a tracklist or
+        an artist credit must follow only the release.
+
+        A **404 is an answer** -- MusicBrainz does not hold that release, so
+        no editor ever linked it -- and returns the empty result without
+        raising. Every other failure raises SourceUnavailable, because "MB
+        did not answer" and "MB says there is no link" send the caller in
+        opposite directions.
+
+        Deliberately NOT `@cached_lookup`-ed, unlike `artist_by_url`. Each
+        release is asked at most once per artist and no two artists share
+        one, so a cache here would carry every failure mode of a cache for
+        no hit rate -- the same reason `artist_url_rels` has none.
+        """
+        found: dict = {"discogs_release_id": None, "discogs_master_id": None}
+        mb_release_id = (mb_release_id or "").strip()
+        if not mb_release_id:
+            return found
+
+        body = self.get_strict(
+            f"/release/{mb_release_id}", params={"inc": "url-rels"})
+        if body is None:
+            return found
+
+        for relation in body.get("relations") or []:
+            resource = ((relation.get("url") or {}).get("resource")) or ""
+            if found["discogs_release_id"] is None:
+                match = _DISCOGS_RELEASE_URL_RE.search(resource)
+                if match:
+                    found["discogs_release_id"] = int(match.group(1))
+            if found["discogs_master_id"] is None:
+                match = _DISCOGS_MASTER_URL_RE.search(resource)
+                if match:
+                    found["discogs_master_id"] = int(match.group(1))
         return found
 
     @cached_lookup()
