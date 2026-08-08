@@ -16,7 +16,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -105,6 +105,231 @@ class ScanCacheRoundTripTest(unittest.TestCase):
         self.assertFalse(albums["Solo Album"].is_compilation)
         self.assertEqual(albums["Movie Themes"].genres, ["Soundtrack"])
         self.assertEqual(albums["Solo Album"].year, 2001)
+
+
+class ScanCacheSignatureTest(unittest.TestCase):
+    """The import cache must notice a retag, and must not re-read what did not
+    change.
+
+    `_load_scan_cache` validated exactly two things -- the cache version and
+    the music root -- and nothing per directory. So a cached
+    `import-collection` served the tags read on the walk that built the cache,
+    and **retagging a folder had no effect until someone passed
+    `--rebuild-cache`**, which re-walks the whole library (~98 min at this
+    collection's size). `scan --incremental` has always compared
+    `_album_signature` per album dir; the import path simply never used it.
+
+    What is cached is the expensive half: `_album_meta_from_dir` opens every
+    album's files with mutagen and `_fill_track_signals` opens them again.
+    Revalidating costs a stat per audio file, which is far cheaper than
+    parsing one, so an unchanged library still skips the work that matters.
+
+    **The version is deliberately NOT bumped.** A cache written before this
+    carries no signatures and cannot be verified -- it is used exactly as it
+    was, rather than being discarded, so a walk already paid for is not
+    thrown away. Signatures appear the next time the cache is written.
+    """
+
+    def _collection(self, music_root, *, signature=None):
+        meta = cli.AlbumMeta(
+            title="Moon Safari", year=1998,
+            path=str(music_root / "Air" / "Moon Safari (1998)"),
+        )
+        if signature is not None:
+            meta.signature = signature
+        return {"Air": {"Moon Safari": meta}}
+
+    def test_the_signature_round_trips(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = Path(tmp) / "music"
+                cli._save_scan_cache(root, self._collection(root,
+                                                            signature=(3, 99, 12345)))
+                loaded = cli._load_scan_cache(root)
+        self.assertEqual(loaded["Air"]["Moon Safari"].signature, (3, 99, 12345))
+
+    def test_a_cache_without_signatures_still_loads(self):
+        """The in-flight cache case. Unverifiable is not the same as
+        unusable, and discarding it would throw away a walk already paid
+        for."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = Path(tmp) / "music"
+                cli._save_scan_cache(root, self._collection(root))
+                loaded = cli._load_scan_cache(root)
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded["Air"]["Moon Safari"].signature)
+        self.assertFalse(cli._cache_is_verifiable(loaded))
+
+    def test_a_cache_with_signatures_is_verifiable(self):
+        root = Path("/music")
+        self.assertTrue(
+            cli._cache_is_verifiable(self._collection(root,
+                                                      signature=(1, 2, 3))))
+
+    def test_an_empty_cache_is_not_verifiable(self):
+        """Nothing to check is not the same as everything checked, and
+        treating it as verifiable would mean a walk that found nothing looked
+        like a confirmed empty library."""
+        self.assertFalse(cli._cache_is_verifiable({}))
+
+
+class ParseCollectionCacheTest(unittest.TestCase):
+    """`_parse_collection` reuses a cached album whose signature still
+    matches, and re-reads one whose does not.
+
+    Kept inside `_parse_collection` rather than written as a second walk
+    beside it: the artist keying, the same-title year preference and the
+    three "skipping %r" warnings are all decisions this function makes, and a
+    parallel implementation of the walk is the drift this project has been
+    bitten by repeatedly.
+    """
+
+    def _library(self, tmp):
+        root = Path(tmp) / "music"
+        album = root / "Air" / "Moon Safari (1998)"
+        album.mkdir(parents=True)
+        (album / "01 La Femme d'argent.mp3").write_bytes(b"\x00" * 64)
+        return root, album
+
+    def _parse(self, root, cache=None):
+        return cli._parse_collection(root, None, None, None, cache=cache)
+
+    def test_an_unchanged_album_is_served_from_the_cache(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, album = self._library(tmp)
+            first = self._parse(root)
+            cached = {str(album): first["Air"]["Moon Safari"]}
+            # A value that could only have come from the cache.
+            cached[str(album)].artist_ids = ["from-the-cache"]
+            again = self._parse(root, cache=cached)
+        self.assertEqual(again["Air"]["Moon Safari"].artist_ids,
+                         ["from-the-cache"])
+
+    def test_a_RETAGGED_album_is_re_read(self):
+        """The whole point. Rewriting the file moves its size and mtime, so
+        the signature no longer matches and the cached tags are discarded."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, album = self._library(tmp)
+            first = self._parse(root)
+            cached = {str(album): first["Air"]["Moon Safari"]}
+            cached[str(album)].artist_ids = ["stale"]
+            # Retag: the file changes size, which _album_signature counts.
+            (album / "01 La Femme d'argent.mp3").write_bytes(b"\x00" * 128)
+            again = self._parse(root, cache=cached)
+        self.assertEqual(again["Air"]["Moon Safari"].artist_ids, [])
+
+    def test_a_NEW_album_is_parsed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, album = self._library(tmp)
+            first = self._parse(root)
+            cached = {str(album): first["Air"]["Moon Safari"]}
+            new = root / "Air" / "Talkie Walkie (2004)"
+            new.mkdir(parents=True)
+            (new / "01 Venus.mp3").write_bytes(b"\x00" * 64)
+            again = self._parse(root, cache=cached)
+        self.assertEqual(sorted(again["Air"]), ["Moon Safari", "Talkie Walkie"])
+
+    def test_a_VANISHED_album_is_dropped(self):
+        """The cache is keyed by path, so a folder that is gone simply never
+        comes up in the walk. Pinned because a merge-style rebuild would have
+        carried it forward forever."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, album = self._library(tmp)
+            first = self._parse(root)
+            cached = {
+                str(album): first["Air"]["Moon Safari"],
+                str(root / "Air" / "Deleted (2011)"): cli.AlbumMeta(
+                    title="Deleted", year=2011,
+                    path=str(root / "Air" / "Deleted (2011)")),
+            }
+            again = self._parse(root, cache=cached)
+        self.assertEqual(list(again["Air"]), ["Moon Safari"])
+
+    def test_the_signature_is_recorded_on_a_fresh_parse(self):
+        """Without this the next run has nothing to compare against, and the
+        cache silently degrades to the unverifiable kind forever."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self._library(tmp)
+            parsed = self._parse(root)
+        self.assertIsNotNone(parsed["Air"]["Moon Safari"].signature)
+
+
+class ImportCollectionCacheFlowTest(unittest.TestCase):
+    """How `import-collection` chooses between the cache and the disk.
+
+    The parts are tested above; this pins the wiring, which is where getting
+    it wrong actually costs the operator a walk or, worse, silently serves
+    stale tags.
+    """
+
+    class _Stop(Exception):
+        """Raised in place of building a client, so a test can prove the code
+        reached that point without running the import."""
+
+    def _meta(self, path, signature=None):
+        m = cli.AlbumMeta(title="Moon Safari", year=1998, path=path)
+        m.signature = signature
+        return m
+
+    def _run(self, *, cached, parse_returns=None, parse_raises=None,
+             rebuild=False):
+        parse = MagicMock(return_value=parse_returns
+                          if parse_returns is not None else {})
+        if parse_raises is not None:
+            parse.side_effect = parse_raises
+        with patch.object(cli, "_require_collection_deps",
+                          return_value=(None, None, None, None)), \
+             patch.object(cli, "_load_scan_cache", return_value=cached) as load, \
+             patch.object(cli, "_parse_collection", parse), \
+             patch.object(cli, "_save_scan_cache"), \
+             patch.object(cli, "SeekrClient",
+                          side_effect=self._Stop("reached the client")):
+            try:
+                rc = cli._run_import_collection(
+                    Path("/music"), dry_run=True, workers=1,
+                    monitor_mode="all", rebuild_cache=rebuild)
+            except self._Stop:
+                rc = "reached-client"
+        return rc, parse, load
+
+    def test_a_verifiable_cache_is_REVALIDATED_not_trusted(self):
+        """The whole point: the walk still runs, but it is handed the cache
+        so only changed folders are re-read."""
+        meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
+        rc, parse, _ = self._run(cached={"Air": {"Moon Safari": meta}})
+        parse.assert_called_once()
+        self.assertEqual(parse.call_args.kwargs["cache"],
+                         {"/music/Air/Moon Safari (1998)": meta})
+
+    def test_an_unverifiable_cache_is_USED_not_discarded(self):
+        """The in-flight case. A cache written before signatures existed is
+        still good data; discarding it would charge a full walk for an
+        upgrade that changed nothing about what was cached."""
+        meta = self._meta("/music/Air/Moon Safari (1998)")   # no signature
+        rc, parse, _ = self._run(
+            cached={"Air": {"Moon Safari": meta}},
+            parse_raises=AssertionError("must not re-walk"))
+        parse.assert_not_called()
+        self.assertEqual(rc, "reached-client")
+
+    def test_rebuild_cache_does_not_even_read_the_cache(self):
+        rc, parse, load = self._run(cached=None, rebuild=True)
+        load.assert_not_called()
+        parse.assert_called_once()
+        self.assertIsNone(parse.call_args.kwargs["cache"])
+
+    def test_no_cache_at_all_is_a_plain_walk(self):
+        rc, parse, _ = self._run(cached=None)
+        parse.assert_called_once()
+        self.assertIsNone(parse.call_args.kwargs["cache"])
 
 
 class SplitMultiValueTest(unittest.TestCase):

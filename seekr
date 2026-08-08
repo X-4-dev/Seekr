@@ -3693,6 +3693,13 @@ class AlbumMeta:
     title: str
     year: Optional[int]
     path: str
+    #: `_album_signature` for this album directory at the moment its tags
+    #: were read: (audio file count, total size, newest mtime-ns). The scan
+    #: cache stores it so a later run can tell an unchanged album from a
+    #: retagged one WITHOUT re-opening every file. None on a meta that came
+    #: from a cache written before signatures existed -- unverifiable, which
+    #: is not the same as stale (see `_cache_is_verifiable`).
+    signature: Optional[tuple] = None
     artist_ids: list[str] = field(default_factory=list)
     # Album-level IDs extracted from tags. `mb_release_group_ids` maps
     # directly to seekr's mb_release_group_id column. `tag_album_ids`
@@ -3939,7 +3946,21 @@ def _scan_reference_set(
 
 def _parse_collection(
     root: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+    *, cache: Optional[dict[str, AlbumMeta]] = None,
 ) -> dict[str, dict[str, AlbumMeta]]:
+    """Walk the collection into `{artist: {title: AlbumMeta}}`.
+
+    `cache` maps an album directory path to the meta a previous run read from
+    it. An entry whose `signature` still matches the directory is reused and
+    its files are never opened; anything else is parsed fresh. A directory
+    that has vanished simply never comes up in the walk, so it disappears.
+
+    The reuse is HERE rather than in a second pass beside this function
+    because the artist keying, the same-title year preference and the three
+    "skipping %r" warnings are all decisions this walk makes -- a parallel
+    implementation of it would drift, which is the failure this project keeps
+    paying for.
+    """
     collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
 
     artist_dirs = sorted(
@@ -3970,18 +3991,34 @@ def _parse_collection(
         except (PermissionError, OSError):
             audio_in_root = False
 
+        fresh: list[AlbumMeta] = []
         for album_dir in album_dirs:
-            cand = _album_meta_from_dir(
-                album_dir, ID3, ID3NoHeaderError, MutagenFile)
+            signature = _album_signature(album_dir)
+            cand = None
+            if cache is not None and signature is not None:
+                cached = cache.get(str(album_dir))
+                if cached is not None and cached.signature == signature:
+                    cand = cached
             if cand is None:
-                continue
+                cand = _album_meta_from_dir(
+                    album_dir, ID3, ID3NoHeaderError, MutagenFile)
+                if cand is None:
+                    continue
+                # Recorded on the FRESH parse, so the next run has something
+                # to compare against. Without it the cache silently degrades
+                # to the unverifiable kind forever.
+                cand.signature = signature
+                fresh.append(cand)
             existing = collection[artist_name].get(cand.title)
             if existing is None or (existing.year is None
                                     and cand.year is not None):
                 collection[artist_name][cand.title] = cand
 
-        _fill_track_signals(collection.get(artist_name, {}).values(),
-                            MutagenFile)
+        # Only the freshly-parsed ones: this opens every file a second time,
+        # and a cached meta already carries the answer. Filling everything
+        # would give back exactly the cost the cache exists to avoid.
+        kept = {id(m) for m in collection.get(artist_name, {}).values()}
+        _fill_track_signals([m for m in fresh if id(m) in kept], MutagenFile)
 
         if artist_name not in collection or not collection[artist_name]:
             collection.pop(artist_name, None)
@@ -4246,6 +4283,28 @@ def _render_fallback_report(
     return "\n".join(lines) + "\n"
 
 
+def _cache_is_verifiable(collection: dict[str, dict[str, AlbumMeta]]) -> bool:
+    """Can this cache be checked against the disk, album by album?
+
+    Only if EVERY entry carries a signature. A cache written before
+    signatures existed carries none, and it is still perfectly good data --
+    it just cannot be revalidated, so it is used exactly as it was rather
+    than discarded. Throwing it away would charge the operator a full walk
+    for an upgrade that changed nothing about what was cached.
+
+    An EMPTY cache is not verifiable. Nothing-to-check is not
+    everything-checked, and treating it as verified would let a walk that
+    found nothing read as a confirmed empty library.
+    """
+    seen = False
+    for albums in collection.values():
+        for meta in albums.values():
+            seen = True
+            if meta.signature is None:
+                return False
+    return seen
+
+
 def _load_scan_cache(
     music_root: Path,
 ) -> Optional[dict[str, dict[str, AlbumMeta]]]:
@@ -4269,10 +4328,16 @@ def _load_scan_cache(
     collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
     for artist, albums in data.get("collection", {}).items():
         for title, meta in albums.items():
+            raw_signature = meta.get("signature")
             collection[artist][title] = AlbumMeta(
                 title=meta["title"],
                 year=meta.get("year"),
                 path=meta["path"],
+                # A list on the wire, a tuple in memory: `_album_signature`
+                # returns a tuple and the comparison is ==, so a list here
+                # would never match and every album would look retagged.
+                signature=(tuple(raw_signature)
+                           if raw_signature is not None else None),
                 artist_ids=list(meta.get("artist_ids") or []),
                 mb_release_group_ids=list(
                     meta.get("mb_release_group_ids") or []
@@ -4305,6 +4370,8 @@ def _save_scan_cache(
                     "title": meta.title,
                     "year": meta.year,
                     "path": meta.path,
+                    "signature": (list(meta.signature)
+                                  if meta.signature is not None else None),
                     "artist_ids": list(meta.artist_ids),
                     "mb_release_group_ids": list(meta.mb_release_group_ids),
                     "tag_album_ids": list(meta.tag_album_ids),
@@ -5786,16 +5853,40 @@ def _run_import_collection(
     ID3, ID3NoHeaderError, tqdm, MutagenFile = _require_collection_deps()
 
     collection: Optional[dict[str, dict[str, AlbumMeta]]] = None
+    cached: Optional[dict[str, dict[str, AlbumMeta]]] = None
     if not rebuild_cache:
-        collection = _load_scan_cache(music_root)
-        if collection is not None:
-            log.info("using cached scan for %s (pass --rebuild-cache to refresh)",
-                     music_root)
+        cached = _load_scan_cache(music_root)
+        if cached is not None and not _cache_is_verifiable(cached):
+            # Written before signatures existed. Still good data -- it just
+            # cannot be checked against the disk, so it is used exactly as it
+            # was. Discarding it would charge a full walk for an upgrade that
+            # changed nothing about what was cached. RETAGS ARE INVISIBLE on
+            # this path, which is why the warning says so rather than
+            # mentioning the cache at all.
+            collection, cached = cached, None
+            log.warning(
+                "using an unverifiable scan cache for %s: it predates album "
+                "signatures, so RETAGGED FOLDERS WILL NOT BE PICKED UP. Pass "
+                "--rebuild-cache once to refresh it; every run after that "
+                "re-reads only what changed.", music_root,
+            )
 
     if collection is None:
-        log.info("scanning: %s", music_root)
+        # With a verifiable cache this is not a full parse: the walk still
+        # stats every audio file to compute signatures, but only albums whose
+        # signature moved are opened and re-read. That is the expensive half
+        # (mutagen, twice per album) and it is what a retag now invalidates by
+        # itself -- previously it took --rebuild-cache and the whole library.
+        by_dir = ({meta.path: meta
+                   for albums in cached.values() for meta in albums.values()}
+                  if cached is not None else None)
+        if by_dir is not None:
+            log.info("revalidating cached scan for %s (%d albums; only "
+                     "changed folders are re-read)", music_root, len(by_dir))
+        else:
+            log.info("scanning: %s", music_root)
         collection = _parse_collection(
-            music_root, ID3, ID3NoHeaderError, MutagenFile,
+            music_root, ID3, ID3NoHeaderError, MutagenFile, cache=by_dir,
         )
         if collection:
             _save_scan_cache(music_root, collection)
