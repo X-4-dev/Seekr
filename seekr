@@ -3524,6 +3524,34 @@ _INVERTED_ARTICLE_RE = re.compile(
     r"^(?P<stem>.+?)\s*,\s*(?P<article>the|an|a)\s*$", re.IGNORECASE)
 
 
+def _name_matches_bare(api_name: str, dir_name: str) -> bool:
+    """`_name_matches`, ignoring Discogs' `(N)` disambiguation suffix.
+
+    Discogs distinguishes same-named artists with a trailing integer -- the
+    person is `Alice Cooper (2)` -- and a collection folder carries no such
+    suffix. `search_artist` has stripped it on BOTH sides since it was
+    written, and says in its docstring that doing so is what makes a
+    disambiguated artist findable at all. **The TAG path did not**, so an
+    explicit, correct Discogs artist id was rejected as
+    `tag_resolve_name_mismatch` and the folder fell through to the very name
+    search that then refused it as ambiguous -- refusing *because* there are
+    two Alice Coopers, which is the question the discarded tag had already
+    answered. Measured over the albums that resolved to nothing: **66 of 74
+    distinct (folder, tag) pairs, 83 albums.**
+
+    Stripped on both sides, mirroring `search_artist`. Only a trailing
+    parenthesised integer goes, so `Godspeed You! Black Emperor` keeps its
+    punctuation and `Sunn O)))` keeps its brackets.
+    """
+    if _name_matches(api_name, dir_name):
+        return True
+    bare_api = _strip_disambiguation(api_name or "")
+    bare_dir = _strip_disambiguation(dir_name or "")
+    if bare_api == (api_name or "") and bare_dir == (dir_name or ""):
+        return False          # nothing to strip; _name_matches already said no
+    return _name_matches(bare_api, bare_dir)
+
+
 def _uninvert_article(name: str) -> Optional[str]:
     """"Beach Boys, The" -> "The Beach Boys". None when not inverted.
 
@@ -3603,6 +3631,10 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     isolates, so trying list punctuation before "&" before the separator words
     is what keeps a multi-word primary credit intact.
 
+    Every comparison goes through `_name_matches_bare`, so Discogs'
+    disambiguation suffix is ignored at each pass rather than only the first
+    -- a disambiguated artist inside a collaboration folder has to bind too.
+
     **The inverted-article form is tried BEFORE any splitting**, because the
     comma that makes "Beach Boys, The" look like a credit is the same comma
     the tightest pass splits on -- and once split, neither "Beach Boys" nor
@@ -3612,14 +3644,15 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     in B0's priority bucket, and the largest single pattern behind
     `tag_resolve_name_mismatch`.
     """
-    if _name_matches(api_name, dir_name):
+    if _name_matches_bare(api_name, dir_name):
         return True
     uninverted = _uninvert_article(dir_name)
-    if uninverted is not None and _name_matches(api_name, uninverted):
+    if uninverted is not None and _name_matches_bare(api_name, uninverted):
         return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
-        if len(parts) > 1 and any(_name_matches(api_name, p) for p in parts):
+        if len(parts) > 1 and any(_name_matches_bare(api_name, p)
+                                  for p in parts):
             return True
     return False
 

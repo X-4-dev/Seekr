@@ -432,6 +432,93 @@ class NameMatchesTest(unittest.TestCase):
         self.assertFalse(cli._name_matches("$uicideboy$", "$uicideboy$, Germ"))
 
 
+class DisambiguationSuffixTagTest(unittest.TestCase):
+    """A correct Discogs id whose artist is disambiguated was being thrown away.
+
+    Discogs distinguishes same-named artists with a numeric suffix -- `Alice
+    Cooper` the person is `Alice Cooper (2)`. A collection folder carries no
+    such suffix. `search_artist` has always known this and strips the suffix
+    on BOTH sides, with a docstring explaining that it is what makes a
+    disambiguated artist findable at all.
+
+    **`_name_matches` did not, and that is the path a TAG takes.** So:
+
+        folder "Alice Cooper", tag 463597 (a correct Discogs artist id)
+          -> discogs says "Alice Cooper (2)"
+          -> _name_matches_credit(...) is False  -> tag_resolve_name_mismatch
+          -> falls through to _resolve_from_name
+          -> Discogs search "Alice Cooper" -> 2 same-named -> AMBIGUOUS
+          -> refuses to guess -> the album binds to NOTHING
+
+    The two guards are individually right and compose into silent data loss:
+    the name search refuses *because* there are two Alice Coopers, which is
+    precisely the question the discarded tag had already answered.
+
+    **Measured over the albums that resolved to nothing: 66 of 74 distinct
+    (folder, tag) pairs (89%), 83 albums.** Examples confirmed against
+    Discogs: `Alice Cooper (2)`, `Alison Wonderland (3)`, `Anime (3)`,
+    `Anyma (5)`, `BTS (4)`, `69 (17)`.
+    """
+
+    def test_the_measured_case(self):
+        self.assertTrue(
+            cli._name_matches_credit("Alice Cooper (2)", "Alice Cooper"))
+
+    def test_every_confirmed_example(self):
+        for api, folder in (
+            ("Alison Wonderland (3)", "Alison Wonderland"),
+            ("Anime (3)", "Anime"),
+            ("Annix (2)", "Annix"),
+            ("Anyma (5)", "Anyma"),
+            ("Alignment (2)", "Alignment"),
+            ("Ascended Master (2)", "Ascended Master"),
+            ("B2 (14)", "B2"),
+            ("BTS (4)", "BTS"),
+            ("69 (17)", "69"),
+        ):
+            with self.subTest(api=api):
+                self.assertTrue(cli._name_matches_credit(api, folder))
+
+    def test_the_suffix_is_stripped_on_the_FOLDER_side_too(self):
+        """`search_artist` strips both sides, so this must as well -- a
+        folder named for a disambiguated artist is a real shape."""
+        self.assertTrue(
+            cli._name_matches_credit("Alice Cooper", "Alice Cooper (2)"))
+
+    def test_it_does_not_match_a_DIFFERENT_artist(self):
+        self.assertFalse(
+            cli._name_matches_credit("Alice Cooper (2)", "Bob Cooper"))
+        self.assertFalse(cli._name_matches_credit("Anime (3)", "Anima"))
+
+    def test_it_composes_with_the_collaboration_split(self):
+        """A disambiguated artist inside a multi-artist folder name."""
+        self.assertTrue(cli._name_matches_credit(
+            "Alice Cooper (2)", "Alice Cooper, Rob Zombie"))
+        self.assertTrue(cli._name_matches_credit(
+            "Annix (2)", "Annix & Turno"))
+
+    def test_it_composes_with_the_inverted_article(self):
+        """Both rules apply to the folder name, so a disambiguated artist in
+        an inverted folder must still bind."""
+        self.assertTrue(
+            cli._name_matches_credit("The Beach Boys (2)", "Beach Boys, The"))
+
+    def test_parentheses_that_are_part_of_the_NAME_survive(self):
+        """Only a trailing parenthesised integer is a disambiguator. A real
+        name keeping its parentheses must not be shortened into a match."""
+        self.assertTrue(cli._name_matches_credit(
+            "Godspeed You! Black Emperor", "Godspeed You! Black Emperor"))
+        self.assertFalse(cli._name_matches_credit(
+            "Sunn O))) (2)", "Sunn"))
+
+    def test_the_ALBUM_title_path_is_deliberately_unchanged(self):
+        """`_name_matches` is also what compares album titles, where a
+        trailing "(2)" is not a Discogs disambiguator. The primitive stays
+        exact; only the artist-credit path learns the rule."""
+        self.assertFalse(
+            cli._name_matches("Alice Cooper (2)", "Alice Cooper"))
+
+
 class InvertedArticleFolderTest(unittest.TestCase):
     """`Beach Boys, The` is one artist written back-to-front, not a credit.
 
