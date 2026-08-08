@@ -15,9 +15,14 @@ is deliberate and is pinned by tests/test_reference_set_contract.py.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 SCHEMA_VERSION = 1
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE)
 
 #: Values taggers write to mean "there is no label here". Stored as a label
 #: they would make every such release agree on catno+label, which is the
@@ -43,6 +48,48 @@ _LIST_ID_KEYS = ("credited_artist_ids",)
 #: downstream of our own name search. Mirrored in the CLI as _EVIDENCE_KEYS.
 _EVIDENCE_KEYS = ("artist_id", "release_id", "release_group_id", "isrc",
                   "barcode", "catalognum", "track_titles")
+
+
+#: Keys a tagger may legitimately write several values into, joined. A track
+#: really can carry two ISRCs and a release two barcodes. The joined string is
+#: NOT an identifier: MusicBrainz answers `/ws/2/isrc/AAA;BBB` with **400**,
+#: which `get_json_strict` rightly refuses to read as "not found" and raises
+#: for -- and on the identification path that propagates out of
+#: `prove_identity`, so the artist gets no verdict at all. **10.8% of this
+#: library's ISRC-bearing items carry a joined value** (43,293 of 400,184).
+#:
+#: Release/group ids are deliberately NOT here: they are UUIDs, so splitting
+#: buys nothing and risks mangling an id whose format we do not control.
+_MULTI_VALUE_KEYS = ("isrc", "barcode", "catalognum")
+
+
+def _first_of_multi(value: str) -> Optional[str]:
+    """beets' primary value out of a joined tag, or None if there is none.
+
+    **Paired with `_split_multi_value` in the `seekr` CLI and must stay
+    equal to it** -- same separators, same precedence, same "first wins".
+    The CLI cannot import this module (it ships standalone), so this is the
+    second copy of one rule, and the pairing is the whole point: the CLI's
+    `_sanitize_release_keys` has claimed to "mirror referenceset.normalize"
+    since it was written while being the only one of the two that did this,
+    which is how a probe building its reference set from the beets DB rather
+    than from the CLI hit the 400 in production code that had "handled" it
+    for days.
+
+    ';' first, then '/' as a fallback for taggers that use it -- but never on
+    something UUID-shaped, where a '/' cannot be a separator.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    if ";" in text:
+        parts = [p.strip() for p in text.split(";")]
+    elif "/" in text and not _UUID_RE.match(text):
+        parts = [p.strip() for p in text.split("/")]
+    else:
+        parts = [text]
+    parts = [p for p in parts if p]
+    return parts[0] if parts else None
 
 
 def _clean_str(value: Any) -> Optional[str]:
@@ -78,6 +125,17 @@ def normalize(raw: Any) -> dict:
         cleaned = _clean_str(raw.get(key))
         if cleaned is not None:
             out[key] = cleaned
+
+    # A joined multi-value tag is not an identifier. Runs BEFORE the sentinel
+    # and catno+label rules below, so those see the single value they were
+    # written to judge rather than the joined string.
+    for key in _MULTI_VALUE_KEYS:
+        if key in out:
+            first = _first_of_multi(out[key])
+            if first is None:
+                out.pop(key)
+            else:
+                out[key] = first
 
     label = out.get("label")
     if label is not None and label.strip().lower() in _SENTINEL_LABELS:

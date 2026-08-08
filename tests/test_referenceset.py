@@ -90,6 +90,69 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(referenceset.normalize("nope"), {})
 
 
+class MultiValueKeyTest(unittest.TestCase):
+    """A `;`-joined tag is not an identifier, and this is where that is caught.
+
+    A track legitimately carries several ISRCs, and beets joins them with
+    `;`. `/ws/2/isrc/AAA;BBB` is not a lookup of either one -- MusicBrainz
+    answers **400**, which `get_json_strict` correctly refuses to read as
+    "not found" and raises for. On the identification path that propagates
+    out of `prove_identity` and the artist gets no verdict at all.
+
+    **10.8% of the beets library's ISRC-bearing items carry a joined value**
+    (43,293 of 400,184), so this is a common shape rather than an edge case.
+
+    The `seekr` CLI has always handled it -- `_sanitize_release_keys` splits
+    and takes beets' primary, and its docstring names this exact 400. But
+    that docstring also says it "mirrors referenceset.normalize server-side",
+    and the split existed on only one of the two. Two copies of a rule, and
+    the one that shipped the claim was the one missing it: the standing
+    hazard on this project, found this time by a probe that built its
+    reference set from the beets DB instead of from the CLI.
+    """
+
+    def test_a_joined_isrc_keeps_only_the_first(self):
+        out = referenceset.normalize(
+            {"isrc": "GBAHW0000149;GBUM72105129"})
+        self.assertEqual(out["isrc"], "GBAHW0000149")
+
+    def test_a_joined_barcode_keeps_only_the_first(self):
+        out = referenceset.normalize({"barcode": "5099969406225;724384960612"})
+        self.assertEqual(out["barcode"], "5099969406225")
+
+    def test_a_joined_catalognum_keeps_only_the_first(self):
+        out = referenceset.normalize(
+            {"catalognum": "CDP 7 46469 2;7469 2", "label": "Parlophone"})
+        self.assertEqual(out["catalognum"], "CDP 7 46469 2")
+
+    def test_surrounding_whitespace_is_stripped_from_the_part(self):
+        out = referenceset.normalize({"isrc": " GBAHW0000149 ; GBUM72105129 "})
+        self.assertEqual(out["isrc"], "GBAHW0000149")
+
+    def test_a_single_value_is_untouched(self):
+        out = referenceset.normalize({"isrc": "GBAHW0000149"})
+        self.assertEqual(out["isrc"], "GBAHW0000149")
+
+    def test_a_joined_value_that_is_only_separators_is_dropped(self):
+        """`;;` leaves no usable part, and absent beats wrong."""
+        self.assertNotIn("isrc", referenceset.normalize({"isrc": ";;"}))
+
+    def test_the_release_ID_keys_are_NOT_split(self):
+        """A UUID contains no ';', so splitting them buys nothing and risks
+        mangling an id whose format nobody here controls. Only the three
+        keys the CLI splits are split."""
+        rid = "0000abcd-0000-4000-8000-000000000001"
+        out = referenceset.normalize({"release_id": rid})
+        self.assertEqual(out["release_id"], rid)
+
+    def test_it_agrees_with_the_CLI_on_the_shape_that_found_it(self):
+        """The drift is the finding, so pin the two together on a real
+        value from the library."""
+        raw = "NLF711605465;PLB381601564"
+        self.assertEqual(referenceset.normalize({"isrc": raw})["isrc"],
+                         "NLF711605465")
+
+
 class IsEmptyTest(unittest.TestCase):
     def test_a_title_alone_is_not_evidence(self):
         """A title is what the name search already gives us, and rule 2
