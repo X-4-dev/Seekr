@@ -335,6 +335,37 @@ class ParallelWalkTest(unittest.TestCase):
         # in flight when the failure lands, which is why this is not == 2.
         self.assertLess(len(seen), 40)
 
+    def test_the_walk_reports_progress(self):
+        """The walk used to emit nothing between "scanning: /music" and the
+        final album count -- 22 hours of silence on the production run, with
+        no way to distinguish working from hung."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=4)
+            with self.assertLogs(cli.log, level="INFO") as caught:
+                self._parse(root, workers=2)
+        progress = [m for m in caught.output if "artist directories" in m]
+        self.assertTrue(progress)
+        # The last line always lands, whatever the interval: a walk shorter
+        # than one reporting period must still say it finished.
+        self.assertIn("4/4", progress[-1])
+        self.assertIn("100.0%", progress[-1])
+
+    def test_progress_counts_albums_not_just_directories(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=3, albums=5)
+            with self.assertLogs(cli.log, level="INFO") as caught:
+                self._parse(root, workers=2)
+        final = [m for m in caught.output if "artist directories" in m][-1]
+        self.assertIn("15 albums", final)
+
+    def test_the_duration_format_stays_short(self):
+        self.assertEqual(cli._format_duration(45), "45s")
+        self.assertEqual(cli._format_duration(750), "12m30s")
+        self.assertEqual(cli._format_duration(15120), "4h12m")
+        self.assertEqual(cli._format_duration(-5), "0s")
+
     def test_a_worker_reads_files_but_decides_nothing(self):
         """`_parse_artist_dir` returns its albums rather than writing them --
         that separation is what keeps every shared-state decision on the
@@ -347,6 +378,146 @@ class ParallelWalkTest(unittest.TestCase):
         self.assertEqual(sorted(res.albums), ["Album 0", "Album 1", "Album 2"])
         self.assertEqual(res.album_dir_count, 3)
         self.assertFalse(res.unreadable)
+
+
+class BatchedFileTagsTest(unittest.TestCase):
+    """`_read_file_tags` answers from ONE open of the file.
+
+    `_album_meta_from_dir` used to call five readers that each opened the
+    same sample independently -- ~338k ID3 parses per production walk where
+    ~68k would do. What has to hold is that batching them changed no answer,
+    so these compare against the five original readers rather than against
+    hand-written expectations.
+    """
+
+    class _FakeID3(dict):
+        """Enough of mutagen's ID3 for the readers: getall() over frames."""
+
+        def __init__(self, frames):
+            super().__init__()
+            self._frames = frames
+
+        def getall(self, key):
+            return self._frames.get(key, [])
+
+    def _frame(self, desc="", text=(), genres=None):
+        f = SimpleNamespace(desc=desc, text=list(text))
+        if genres is not None:
+            f.genres = genres
+        return f
+
+    def _id3_for(self, frames):
+        fake = self._FakeID3(frames)
+        return lambda _path: fake
+
+    def _all_five(self, path, ID3, MutagenFile=None):
+        """The pre-batching answers, read the long way."""
+        rg, album = cli._read_album_ids_from_file(path, ID3, Exception,
+                                                  MutagenFile)
+        return {
+            "artist_ids": cli._read_artist_ids_from_file(
+                path, ID3, Exception, MutagenFile),
+            "mb_release_group_ids": rg,
+            "tag_album_ids": album,
+            "genres": cli._read_genres_from_file(
+                path, ID3, Exception, MutagenFile),
+            "is_compilation": cli._read_is_compilation(
+                path, ID3, Exception, MutagenFile),
+            "release_keys": cli._read_release_keys_from_file(
+                path, ID3, Exception, MutagenFile),
+        }
+
+    def _batched(self, path, ID3, MutagenFile=None):
+        t = cli._read_file_tags(path, ID3, Exception, MutagenFile)
+        return {
+            "artist_ids": t.artist_ids,
+            "mb_release_group_ids": t.mb_release_group_ids,
+            "tag_album_ids": t.tag_album_ids,
+            "genres": t.genres,
+            "is_compilation": t.is_compilation,
+            "release_keys": t.release_keys,
+        }
+
+    def _rich_frames(self):
+        return {
+            "TXXX": [
+                self._frame("musicbrainz album artist id", ["mb-artist"]),
+                self._frame("musicbrainz release group id", ["mb-rg"]),
+                self._frame("musicbrainz album id", ["mb-album"]),
+                self._frame("barcode", ["042282539229"]),
+                self._frame("catalognumber", ["CAT-1"]),
+            ],
+            "TCON": [self._frame(text=["Post-Rock"], genres=["Post-Rock"])],
+            "TCMP": [self._frame(text=["1"])],
+            "TSRC": [self._frame(text=["GBAAA0000001"])],
+            "TPUB": [self._frame(text=["Fat Cat"])],
+        }
+
+    def test_it_agrees_with_the_five_readers_on_a_rich_file(self):
+        ID3 = self._id3_for(self._rich_frames())
+        path = Path("/music/A/B/01.mp3")
+        self.assertEqual(self._batched(path, ID3), self._all_five(path, ID3))
+
+    def test_it_agrees_on_a_file_with_no_frames_at_all(self):
+        ID3 = self._id3_for({})
+        path = Path("/music/A/B/01.mp3")
+        self.assertEqual(self._batched(path, ID3), self._all_five(path, ID3))
+
+    def test_it_agrees_when_the_file_is_not_ID3_at_all(self):
+        """The Vorbis branch. Both sides must take it and reach the same
+        answers, which is the half that would break silently on a FLAC."""
+        flat = {
+            "musicbrainz_albumartistid": "mb-artist",
+            "musicbrainz_releasegroupid": "mb-rg",
+            "musicbrainz_albumid": "mb-album",
+            "genre": "Dance, Électronique",
+            "compilation": "1",
+            "isrc": "GBAAA0000001",
+            "barcode": "042282539229",
+        }
+        path = Path("/music/A/B/01.flac")
+        with patch.object(cli, "_flatten_vorbis_tags", return_value=flat):
+            self.assertEqual(self._batched(path, None),
+                             self._all_five(path, None))
+
+    def test_the_release_key_VORBIS_FALLBACK_survives_batching(self):
+        """The quirk worth losing sleep over: an MP3 whose ID3 block carries
+        no release keys still gets a Vorbis look. Batching must not drop it,
+        or reference sets silently thin out."""
+        ID3 = self._id3_for({"TXXX": [
+            self._frame("musicbrainz album artist id", ["mb-artist"])]})
+        path = Path("/music/A/B/01.mp3")
+        with patch.object(cli, "_flatten_vorbis_tags",
+                          return_value={"isrc": "GBAAA0000001"}):
+            batched = self._batched(path, ID3)
+        self.assertEqual(batched["release_keys"].get("isrc"), "GBAAA0000001")
+
+    def test_it_opens_the_file_once(self):
+        """The whole point. One ID3 construction, not five."""
+        opens = []
+        frames = self._rich_frames()
+
+        def counting_ID3(p):
+            opens.append(p)
+            return self._FakeID3(frames)
+
+        cli._read_file_tags(Path("/music/A/B/01.mp3"), counting_ID3,
+                            Exception, None)
+        self.assertEqual(len(opens), 1)
+
+    def test_a_file_without_release_keys_opens_vorbis_at_most_once(self):
+        """The lazy fallback is memoised: the miss costs one extra open, not
+        one per extractor."""
+        flattens = []
+
+        def counting_flatten(path, MutagenFile):
+            flattens.append(path)
+            return {}
+
+        with patch.object(cli, "_flatten_vorbis_tags", counting_flatten):
+            cli._read_file_tags(Path("/music/A/B/01.mp3"),
+                                self._id3_for({}), Exception, None)
+        self.assertLessEqual(len(flattens), 1)
 
 
 class ScanJournalTest(unittest.TestCase):

@@ -150,6 +150,7 @@ import os
 import re
 import sys
 import threading
+import time
 import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -3109,18 +3110,34 @@ _VORBIS_RELEASE_GROUP_ID = "musicbrainz_releasegroupid"
 _VORBIS_ALBUM_ID = "musicbrainz_albumid"
 
 
-def _read_artist_ids_from_vorbis(path: Path, MutagenFile) -> list[str]:
-    """Artist ids from a non-ID3 file. Album artist preferred, as in ID3."""
-    flat = _flatten_vorbis_tags(path, MutagenFile)
+# Each `_*_from_vorbis` reader below is a thin wrapper over a `_*_from_flat`
+# core. The split exists so `_read_album_tags` can flatten the file ONCE and
+# run all five extractors over that one dict: five wrappers meant five
+# `_flatten_vorbis_tags` calls, i.e. five opens of the same file. The wrappers
+# stay because `scan` and the tests call them individually.
+
+def _artist_ids_from_flat(flat: dict) -> list[str]:
     return (_split_multi_value(flat.get(_VORBIS_ALBUM_ARTIST_ID, ""))
             or _split_multi_value(flat.get(_VORBIS_TRACK_ARTIST_ID, "")))
 
 
-def _read_album_ids_from_vorbis(path: Path, MutagenFile) -> tuple:
-    """(release_group_ids, album_ids) from a non-ID3 file."""
-    flat = _flatten_vorbis_tags(path, MutagenFile)
+def _read_artist_ids_from_vorbis(path: Path, MutagenFile) -> list[str]:
+    """Artist ids from a non-ID3 file. Album artist preferred, as in ID3."""
+    return _artist_ids_from_flat(_flatten_vorbis_tags(path, MutagenFile))
+
+
+def _album_ids_from_flat(flat: dict) -> tuple:
     return (_split_multi_value(flat.get(_VORBIS_RELEASE_GROUP_ID, "")),
             _split_multi_value(flat.get(_VORBIS_ALBUM_ID, "")))
+
+
+def _read_album_ids_from_vorbis(path: Path, MutagenFile) -> tuple:
+    """(release_group_ids, album_ids) from a non-ID3 file."""
+    return _album_ids_from_flat(_flatten_vorbis_tags(path, MutagenFile))
+
+
+def _is_compilation_from_flat(flat: dict) -> bool:
+    return flat.get("compilation") == "1"
 
 
 def _read_is_compilation_from_vorbis(path: Path, MutagenFile) -> bool:
@@ -3130,18 +3147,12 @@ def _read_is_compilation_from_vorbis(path: Path, MutagenFile) -> bool:
     for "1" rather than for presence — a truthiness check would mark every
     beets-tagged FLAC a compilation and skip the entire album.
     """
-    return _flatten_vorbis_tags(path, MutagenFile).get("compilation") == "1"
+    return _is_compilation_from_flat(
+        _flatten_vorbis_tags(path, MutagenFile))
 
 
-def _read_genres_from_vorbis(path: Path, MutagenFile) -> list[str]:
-    """Genres from a non-ID3 file.
-
-    Also splits on COMMA, which the ID3 path does not. Measured on a real
-    beets-tagged FLAC: `genre=['Dance, Électronique']`. `_split_multi_value`
-    knows ';' and '/', so without this the pair arrives as one invented genre
-    that matches nothing.
-    """
-    raw = _flatten_vorbis_tags(path, MutagenFile).get("genre", "")
+def _genres_from_flat(flat: dict) -> list[str]:
+    raw = flat.get("genre", "")
     out: list[str] = []
     seen: set[str] = set()
     for part in _split_multi_value(raw):
@@ -3154,6 +3165,17 @@ def _read_genres_from_vorbis(path: Path, MutagenFile) -> list[str]:
     return out
 
 
+def _read_genres_from_vorbis(path: Path, MutagenFile) -> list[str]:
+    """Genres from a non-ID3 file.
+
+    Also splits on COMMA, which the ID3 path does not. Measured on a real
+    beets-tagged FLAC: `genre=['Dance, Électronique']`. `_split_multi_value`
+    knows ';' and '/', so without this the pair arrives as one invented genre
+    that matches nothing.
+    """
+    return _genres_from_flat(_flatten_vorbis_tags(path, MutagenFile))
+
+
 def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
     """The same release keys from a non-ID3 file (FLAC, Ogg, Opus).
 
@@ -3161,7 +3183,10 @@ def _read_release_keys_from_vorbis(path: Path, MutagenFile) -> dict:
     `barcode`, `catalognumber`, `label` -- rather than in ID3 frames, so the
     ID3 reader sees nothing at all on one.
     """
-    flat = _flatten_vorbis_tags(path, MutagenFile)
+    return _release_keys_from_flat(_flatten_vorbis_tags(path, MutagenFile))
+
+
+def _release_keys_from_flat(flat: dict) -> dict:
     if not flat:
         return {}
 
@@ -3196,16 +3221,33 @@ def _read_release_keys_from_file(
     ID3 first (the collection is 99.97% MP3), falling back to Vorbis comments
     when the file is not an MP3 or its ID3 tags carry none of these.
     """
-    tags = None
-    if ID3 is not None:
-        try:
-            tags = ID3(str(path))
-        except (ID3NoHeaderError, Exception):
-            tags = None
-    if tags is None:
-        return _sanitize_release_keys(
-            _read_release_keys_from_vorbis(path, MutagenFile))
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+    return _release_keys_with_fallback(
+        tags, lambda: _flatten_vorbis_tags(path, MutagenFile))
 
+
+def _release_keys_with_fallback(tags, flat) -> dict:
+    """Release keys from ID3, falling back to Vorbis comments.
+
+    Shared by `_read_release_keys_from_file` and `_read_file_tags` so the
+    fallback rule lives in one place. `flat` is a callable rather than a dict
+    so the batched reader can avoid opening the file a second time unless
+    this actually needs it.
+
+    The second look matters and is easy to mistake for redundancy: an MP3
+    whose ID3 block exists but carries none of these keys can still have them
+    as Vorbis comments, and dropping that would thin the reference sets
+    rather than merely slow them down.
+    """
+    out = _release_keys_from_id3(tags) if tags is not None else {}
+    if not out:
+        vorbis = _release_keys_from_flat(flat())
+        if vorbis:
+            out = vorbis
+    return _sanitize_release_keys(out)
+
+
+def _release_keys_from_id3(tags) -> dict:
     out: dict = {}
 
     try:
@@ -3251,14 +3293,7 @@ def _read_release_keys_from_file(
     if label:
         out["label"] = label
 
-    if not out:
-        # An MP3 with no ID3 release keys, or a file whose ID3 block exists
-        # but is empty of them: still worth a Vorbis look before giving up.
-        vorbis = _read_release_keys_from_vorbis(path, MutagenFile)
-        if vorbis:
-            out = vorbis
-
-    return _sanitize_release_keys(out)
+    return out
 
 
 def _sanitize_release_keys(keys: dict) -> dict:
@@ -3370,6 +3405,84 @@ def _first_audio_file(album_dir: Path) -> Optional[Path]:
         return None
 
 
+def _open_id3(path: Path, ID3, ID3NoHeaderError):
+    """One file's ID3 tags, or None when it has none we can read.
+
+    None covers all three "not an ID3 file" cases the readers used to spell
+    out individually: mutagen absent, no ID3 header, unreadable. Callers fall
+    back to Vorbis on None.
+    """
+    if ID3 is None:
+        return None
+    try:
+        return ID3(str(path))
+    except (ID3NoHeaderError, Exception):
+        return None
+
+
+@dataclass(slots=True)
+class _FileTags:
+    """Everything `_album_meta_from_dir` reads off one sample file."""
+    artist_ids: list[str] = field(default_factory=list)
+    mb_release_group_ids: list[str] = field(default_factory=list)
+    tag_album_ids: list[str] = field(default_factory=list)
+    genres: list[str] = field(default_factory=list)
+    is_compilation: bool = False
+    release_keys: dict = field(default_factory=dict)
+
+
+def _read_file_tags(
+    path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+) -> _FileTags:
+    """Every tag an album's sample file has to give, from ONE open of it.
+
+    The five `_read_*_from_file` readers each opened the same file
+    independently, so `_album_meta_from_dir` parsed one sample file five
+    times -- six when the release-key reader also fell through to Vorbis.
+    Across the production collection that is ~338k ID3 parses per walk where
+    ~68k would do.
+
+    The behaviour is unchanged, deliberately including the quirk that the
+    release keys (and only the release keys) get a second look at the Vorbis
+    comments when the ID3 frames carry none: an MP3 tagged by something that
+    wrote them as Vorbis comments is a real case, and dropping it here would
+    be a silent regression in the reference sets rather than a speed-up.
+    """
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+
+    flat: Optional[dict] = None
+
+    def _flat() -> dict:
+        # Lazy and memoised: an MP3 that carries its release keys in ID3
+        # never opens the file a second time, and one that doesn't opens it
+        # exactly once more.
+        nonlocal flat
+        if flat is None:
+            flat = _flatten_vorbis_tags(path, MutagenFile)
+        return flat
+
+    if tags is None:
+        rg_ids, album_ids = _album_ids_from_flat(_flat())
+        return _FileTags(
+            artist_ids=_artist_ids_from_flat(_flat()),
+            mb_release_group_ids=rg_ids,
+            tag_album_ids=album_ids,
+            genres=_genres_from_flat(_flat()),
+            is_compilation=_is_compilation_from_flat(_flat()),
+            release_keys=_release_keys_with_fallback(None, _flat),
+        )
+
+    rg_ids, album_ids = _album_ids_from_id3(tags)
+    return _FileTags(
+        artist_ids=_artist_ids_from_id3(tags),
+        mb_release_group_ids=rg_ids,
+        tag_album_ids=album_ids,
+        genres=_genres_from_id3(tags),
+        is_compilation=_is_compilation_from_id3(tags),
+        release_keys=_release_keys_with_fallback(tags, _flat),
+    )
+
+
 def _read_artist_ids_from_file(
     path: Path, ID3, ID3NoHeaderError, MutagenFile=None,
 ) -> list[str]:
@@ -3384,13 +3497,13 @@ def _read_artist_ids_from_file(
     `import-collection` degrades toward 100% name-search resolution as it
     does — which is §1.2's defect arriving by attrition rather than by a bug.
     """
-    if ID3 is None:
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+    if tags is None:
         return _read_artist_ids_from_vorbis(path, MutagenFile)
-    try:
-        tags = ID3(str(path))
-    except (ID3NoHeaderError, Exception):
-        return _read_artist_ids_from_vorbis(path, MutagenFile)
+    return _artist_ids_from_id3(tags)
 
+
+def _artist_ids_from_id3(tags) -> list[str]:
     album_artist: list[str] = []
     track_artist: list[str] = []
     for frame in tags.getall("TXXX"):
@@ -3423,13 +3536,13 @@ def _read_album_ids_from_file(
     Deezer album ID depending on which source beets imported from. The
     importer resolves these via the server's source-lookup endpoints.
     """
-    if ID3 is None:
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+    if tags is None:
         return _read_album_ids_from_vorbis(path, MutagenFile)
-    try:
-        tags = ID3(str(path))
-    except (ID3NoHeaderError, Exception):
-        return _read_album_ids_from_vorbis(path, MutagenFile)
+    return _album_ids_from_id3(tags)
 
+
+def _album_ids_from_id3(tags) -> tuple[list[str], list[str]]:
     rg_ids: list[str] = []
     album_ids: list[str] = []
     for frame in tags.getall("TXXX"):
@@ -3456,12 +3569,13 @@ def _read_is_compilation(
     named like a VA bucket (e.g. a folder named for a list of composers) and so
     would otherwise be force-fit under a single contributing artist. Missing
     mutagen / unreadable file / no flag all return False."""
-    if ID3 is None:
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+    if tags is None:
         return _read_is_compilation_from_vorbis(path, MutagenFile)
-    try:
-        tags = ID3(str(path))
-    except (ID3NoHeaderError, Exception):
-        return _read_is_compilation_from_vorbis(path, MutagenFile)
+    return _is_compilation_from_id3(tags)
+
+
+def _is_compilation_from_id3(tags) -> bool:
     for frame in tags.getall("TCMP"):
         try:
             if any(str(t).strip() == "1" for t in frame.text):
@@ -3483,13 +3597,13 @@ def _read_genres_from_file(
     the raw text. Multi-value frames (';'- or '/'-joined) are split, and the
     result is de-duplicated case-insensitively while preserving order — the
     server normalizes again, but a clean payload keeps logs readable."""
-    if ID3 is None:
+    tags = _open_id3(path, ID3, ID3NoHeaderError)
+    if tags is None:
         return _read_genres_from_vorbis(path, MutagenFile)
-    try:
-        tags = ID3(str(path))
-    except (ID3NoHeaderError, Exception):
-        return _read_genres_from_vorbis(path, MutagenFile)
+    return _genres_from_id3(tags)
 
+
+def _genres_from_id3(tags) -> list[str]:
     raw: list[str] = []
     for frame in tags.getall("TCON"):
         values = getattr(frame, "genres", None) or [str(t) for t in frame.text]
@@ -3848,26 +3962,22 @@ def _album_meta_from_dir(
         # is nothing to read at this level. The album still counts.
         return AlbumMeta(title=title, year=year, path=str(album_dir))
 
-    artist_ids = _read_artist_ids_from_file(
-        sample, ID3, ID3NoHeaderError, MutagenFile)
-    rg_ids, tag_album_ids = _read_album_ids_from_file(
-        sample, ID3, ID3NoHeaderError, MutagenFile)
-    genres = _read_genres_from_file(sample, ID3, ID3NoHeaderError, MutagenFile)
-    is_comp = _read_is_compilation(sample, ID3, ID3NoHeaderError, MutagenFile)
-    release_keys = _read_release_keys_from_file(
-        sample, ID3, ID3NoHeaderError, MutagenFile)
+    # ONE open of the sample file for all six answers. The five individual
+    # readers are still there and still correct; calling them here meant
+    # parsing the same file five times per album.
+    tags = _read_file_tags(sample, ID3, ID3NoHeaderError, MutagenFile)
 
     return AlbumMeta(
         title=title, year=year, path=str(album_dir),
-        artist_ids=artist_ids,
-        mb_release_group_ids=rg_ids,
-        tag_album_ids=tag_album_ids,
-        genres=genres,
-        is_compilation=is_comp,
-        barcode=release_keys.get("barcode"),
-        catalognum=release_keys.get("catalognum"),
-        label=release_keys.get("label"),
-        isrc=release_keys.get("isrc"),
+        artist_ids=tags.artist_ids,
+        mb_release_group_ids=tags.mb_release_group_ids,
+        tag_album_ids=tags.tag_album_ids,
+        genres=tags.genres,
+        is_compilation=tags.is_compilation,
+        barcode=tags.release_keys.get("barcode"),
+        catalognum=tags.release_keys.get("catalognum"),
+        label=tags.release_keys.get("label"),
+        isrc=tags.release_keys.get("isrc"),
     )
 
 
@@ -3942,6 +4052,27 @@ def _scan_reference_set(
     ]
     _fill_track_signals(metas, MutagenFile)
     return _build_reference_set({meta.title: meta for meta in metas})
+
+
+#: Seconds between walk progress lines. The walk had NO output at all: an
+#: operator watching a 22-hour production run saw one "scanning: /music" and
+#: then silence, with no way to tell a working walk from a hung one short of
+#: py-spy. Time-based rather than every-N-artists because artists vary by two
+#: orders of magnitude in album count, so a fixed stride goes quiet exactly
+#: when the walk is slowest.
+_WALK_PROGRESS_SECONDS = 30
+
+
+def _format_duration(seconds: float) -> str:
+    """`4h12m` / `12m30s` / `45s`. Log-line short, not locale-aware."""
+    seconds = int(max(0, seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 @dataclass(slots=True)
@@ -4093,34 +4224,36 @@ def _parse_collection(
             # Workers may run ahead of this merge, so peak memory is the
             # collection plus whatever backlog they have built. Bounded in
             # practice because they complete in roughly submission order.
+            total = len(futures)
+            started = time.monotonic()
+            last_report = started
+            albums_seen = 0
             try:
-                for fut in futures:
+                for done, fut in enumerate(futures, 1):
                     res = fut.result()
-                    if res.unreadable:
-                        continue
+                    # Accounting and the merge come BEFORE the report, and the
+                    # report is not inside a branch anything can `continue`
+                    # past: either mistake makes the final line disagree with
+                    # the "found %d artists, %d albums" that follows it.
+                    if not res.unreadable:
+                        albums_seen += len(res.albums)
+                        _merge_artist_parse(collection, res, handle)
 
-                    bucket = collection[res.artist_name]
-                    for title, cand in res.albums.items():
-                        existing = bucket.get(title)
-                        if existing is None or (existing.year is None
-                                                and cand.year is not None):
-                            bucket[title] = cand
-
-                    if not bucket:
-                        collection.pop(res.artist_name, None)
-                        if res.audio_in_root:
-                            log.warning(
-                                "skipping %r: audio files in artist root rather "
-                                "than album subdirectories", res.dir_name)
-                        elif res.album_dir_count:
-                            log.warning(
-                                "skipping %r: %d subdirectories but none contain audio",
-                                res.dir_name, res.album_dir_count)
-                        else:
-                            log.warning("skipping %r: no album subdirectories",
-                                        res.dir_name)
-                    else:
-                        _append_scan_journal(handle, res.artist_name, bucket)
+                    now = time.monotonic()
+                    if now - last_report >= _WALK_PROGRESS_SECONDS or done == total:
+                        elapsed = now - started
+                        # Rate over the whole run, not the last interval: the
+                        # per-directory cost swings wildly and an instantaneous
+                        # ETA on a box set is noise.
+                        remaining = (elapsed / done) * (total - done)
+                        log.info(
+                            "walked %d/%d artist directories (%.1f%%, %d albums, "
+                            "%s elapsed, ~%s remaining)",
+                            done, total, 100.0 * done / total, albums_seen,
+                            _format_duration(elapsed),
+                            _format_duration(remaining),
+                        )
+                        last_report = now
             except BaseException:
                 # Ctrl-C on a 22-hour walk must not then wait for 20k queued
                 # directories: the executor's __exit__ joins every submitted
@@ -4137,6 +4270,36 @@ def _parse_collection(
                 pass
 
     return collection
+
+
+def _merge_artist_parse(collection: dict, res: "_ArtistParse", handle) -> None:
+    """Fold one worker's result into the shared collection.
+
+    Every decision the serial walk made about the shared state lives here and
+    runs on one thread, in submission order.
+    """
+    bucket = collection[res.artist_name]
+    for title, cand in res.albums.items():
+        existing = bucket.get(title)
+        if existing is None or (existing.year is None
+                                and cand.year is not None):
+            bucket[title] = cand
+
+    if not bucket:
+        collection.pop(res.artist_name, None)
+        if res.audio_in_root:
+            log.warning(
+                "skipping %r: audio files in artist root rather "
+                "than album subdirectories", res.dir_name)
+        elif res.album_dir_count:
+            log.warning(
+                "skipping %r: %d subdirectories but none contain audio",
+                res.dir_name, res.album_dir_count)
+        else:
+            log.warning("skipping %r: no album subdirectories",
+                        res.dir_name)
+    else:
+        _append_scan_journal(handle, res.artist_name, bucket)
 
 
 # ---------------------------------------------------------------------------

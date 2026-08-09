@@ -1943,9 +1943,13 @@ class ScanReferenceSetTest(unittest.TestCase):
         d = self.root / "Dummy (1994)"
         d.mkdir(parents=True)
         (d / "01 track.mp3").write_bytes(b"\x00")
-        with patch.object(cli, "_read_release_keys_from_file",
-                          return_value={"isrc": "GBAAA0000001",
-                                        "barcode": "042282539229"}):
+        # `_album_meta_from_dir` reads all six answers from ONE open via
+        # `_read_file_tags`, so that is the seam now; the five per-answer
+        # readers still exist and are still what it agrees with.
+        with patch.object(cli, "_read_file_tags",
+                          return_value=cli._FileTags(
+                              release_keys={"isrc": "GBAAA0000001",
+                                            "barcode": "042282539229"})):
             meta = cli._album_meta_from_dir(d, None, None, None)
         self.assertEqual((meta.title, meta.year), ("Dummy", 1994))
         self.assertEqual(meta.isrc, "GBAAA0000001")
@@ -1962,9 +1966,9 @@ class ScanReferenceSetTest(unittest.TestCase):
         _music_tree(self.root, {"Videoclub": ["Euphories (2022)",
                                               "Amour plastique (2018)"]})
         dirs = sorted((self.root / "Videoclub").iterdir())
-        with patch.object(cli, "_read_release_keys_from_file",
-                          side_effect=lambda p, *a, **k: {
-                              "isrc": "FR" + p.parent.name[:4]}):
+        with patch.object(cli, "_read_file_tags",
+                          side_effect=lambda p, *a, **k: cli._FileTags(
+                              release_keys={"isrc": "FR" + p.parent.name[:4]})):
             ref = cli._scan_reference_set(dirs, _StubID3, Exception, None)
         self.assertEqual(ref["origin"], "files")
         self.assertEqual(
@@ -2023,9 +2027,10 @@ class ScanReferenceSetTest(unittest.TestCase):
         with patch.object(cli, "client", return_value=fake), \
              patch.object(cli, "_try_import_id3",
                           return_value=(_StubID3, Exception, None)), \
-             patch.object(cli, "_read_release_keys_from_file",
-                          return_value={"isrc": "GBAAA0000001",
-                                        "label": "Warp"}):
+             patch.object(cli, "_read_file_tags",
+                          return_value=cli._FileTags(
+                              release_keys={"isrc": "GBAAA0000001",
+                                            "label": "Warp"})):
             cli._run_scan(self.root, dry_run=False)
         releases = fake.added_payloads[0]["reference_set"]["releases"]
         self.assertEqual(len(releases), 1)
