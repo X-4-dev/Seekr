@@ -3111,7 +3111,7 @@ _VORBIS_ALBUM_ID = "musicbrainz_albumid"
 
 
 # Each `_*_from_vorbis` reader below is a thin wrapper over a `_*_from_flat`
-# core. The split exists so `_read_album_tags` can flatten the file ONCE and
+# core. The split exists so `_read_file_tags` can flatten the file ONCE and
 # run all five extractors over that one dict: five wrappers meant five
 # `_flatten_vorbis_tags` calls, i.e. five opens of the same file. The wrappers
 # stay because `scan` and the tests call them individually.
@@ -3462,13 +3462,14 @@ def _read_file_tags(
         return flat
 
     if tags is None:
-        rg_ids, album_ids = _album_ids_from_flat(_flat())
+        one = _flat()
+        rg_ids, album_ids = _album_ids_from_flat(one)
         return _FileTags(
-            artist_ids=_artist_ids_from_flat(_flat()),
+            artist_ids=_artist_ids_from_flat(one),
             mb_release_group_ids=rg_ids,
             tag_album_ids=album_ids,
-            genres=_genres_from_flat(_flat()),
-            is_compilation=_is_compilation_from_flat(_flat()),
+            genres=_genres_from_flat(one),
+            is_compilation=_is_compilation_from_flat(one),
             release_keys=_release_keys_with_fallback(None, _flat),
         )
 
@@ -4236,8 +4237,13 @@ def _parse_collection(
                     # past: either mistake makes the final line disagree with
                     # the "found %d artists, %d albums" that follows it.
                     if not res.unreadable:
-                        albums_seen += len(res.albums)
-                        _merge_artist_parse(collection, res, handle)
+                        # The MERGE's count, not the worker's: two artist
+                        # directories that strip to the same name collapse
+                        # here, and counting what was read would make the
+                        # final line disagree with the "found %d artists,
+                        # %d albums" that follows it.
+                        albums_seen += _merge_artist_parse(
+                            collection, res, handle)
 
                     now = time.monotonic()
                     if now - last_report >= _WALK_PROGRESS_SECONDS or done == total:
@@ -4272,13 +4278,15 @@ def _parse_collection(
     return collection
 
 
-def _merge_artist_parse(collection: dict, res: "_ArtistParse", handle) -> None:
+def _merge_artist_parse(collection: dict, res: "_ArtistParse", handle) -> int:
     """Fold one worker's result into the shared collection.
 
     Every decision the serial walk made about the shared state lives here and
-    runs on one thread, in submission order.
+    runs on one thread, in submission order. Returns how many albums the
+    collection actually GAINED, which is what the progress line must count.
     """
     bucket = collection[res.artist_name]
+    before = len(bucket)
     for title, cand in res.albums.items():
         existing = bucket.get(title)
         if existing is None or (existing.year is None
@@ -4298,8 +4306,10 @@ def _merge_artist_parse(collection: dict, res: "_ArtistParse", handle) -> None:
         else:
             log.warning("skipping %r: no album subdirectories",
                         res.dir_name)
-    else:
-        _append_scan_journal(handle, res.artist_name, bucket)
+        return 0
+
+    _append_scan_journal(handle, res.artist_name, bucket)
+    return len(bucket) - before
 
 
 # ---------------------------------------------------------------------------
@@ -4663,7 +4673,16 @@ def _load_scan_cache(
 
 def _save_scan_cache(
     music_root: Path, collection: dict[str, dict[str, AlbumMeta]],
-) -> None:
+) -> bool:
+    """Persist the completed walk. True only if it actually landed on disk.
+
+    The return value is load-bearing: the caller drops the scan journal once
+    the cache is written, and a failure here is swallowed (a full disk is the
+    obvious way to hit it, and a ~40MB cache beside a journal is exactly when
+    that happens). Discarding the journal on a write that failed would leave
+    a 22-hour walk with NOTHING on disk -- the failure the journal exists to
+    prevent, arriving through the code that added it.
+    """
     import json
 
     path = _scan_cache_path(music_root)
@@ -4683,9 +4702,11 @@ def _save_scan_cache(
         with tmp.open("w", encoding="utf-8") as f:
             json.dump(payload, f)
         tmp.replace(path)
+        return True
     except OSError as exc:
         log.warning("could not write scan cache %s: %s", path, exc)
         tmp.unlink(missing_ok=True)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -4717,6 +4738,31 @@ def _scan_journal_path(music_root: Path) -> Path:
     return path.with_name(path.stem + ".partial.jsonl")
 
 
+def _terminate_partial_line(path: Path) -> None:
+    """Make sure the journal ends on a line boundary before we append to it.
+
+    The expected shape of a kill is a half-written final line with no newline.
+    Appending straight onto that FUSES the resumed run's first entry into the
+    corpse of the old one, producing an unparseable line in the MIDDLE of the
+    file -- and the replay stops at the first such line, so every entry the
+    resumed run then wrote would be discarded. That is the journal failing at
+    exactly the job it exists for, on the second interruption rather than the
+    first. Writing the missing newline isolates the corpse as its own line,
+    which the replay skips.
+    """
+    try:
+        with path.open("rb+") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                return
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) == b"\n":
+                return
+            f.write(b"\n")
+    except OSError:
+        pass
+
+
 def _open_scan_journal(music_root: Path):
     """Open the journal for appending, writing a header if it needs one.
 
@@ -4739,6 +4785,8 @@ def _open_scan_journal(music_root: Path):
                 reusable = bool(first) and json.loads(first) == header
             except (OSError, json.JSONDecodeError, ValueError):
                 reusable = False
+        if reusable:
+            _terminate_partial_line(path)
         handle = path.open("a" if reusable else "w", encoding="utf-8")
         if not reusable:
             handle.write(json.dumps(header) + "\n")
@@ -4774,8 +4822,13 @@ def _load_scan_journal(
 ) -> Optional[dict[str, dict[str, AlbumMeta]]]:
     """Replay an interrupted walk's journal, or None when there isn't one.
 
-    A truncated final line is expected -- the process was killed mid-write --
-    and stops the replay without discarding everything before it.
+    A truncated line is expected -- the process was killed mid-write -- and
+    costs that one artist rather than the replay. It is SKIPPED rather than
+    treated as the end of the file: `_open_scan_journal` terminates a partial
+    line before appending behind it, so a damaged line can sit anywhere, and
+    stopping there would throw away every entry a resumed run wrote after it.
+    A truncation of a JSON object is never itself valid JSON, so nothing
+    half-written can be mistaken for a complete entry.
     """
     import json
 
@@ -4801,15 +4854,17 @@ def _load_scan_journal(
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError:
-                    break  # truncated tail: keep everything before it
+                    continue  # damaged line: costs that artist, not the rest
+                if not isinstance(row, dict):
+                    continue
                 artist = row.get("artist")
                 if not isinstance(artist, str):
-                    break
+                    continue
                 try:
                     albums = {title: _meta_from_json(meta)
                               for title, meta in (row.get("albums") or {}).items()}
-                except (KeyError, TypeError):
-                    break
+                except (KeyError, TypeError, AttributeError):
+                    continue
                 collection[artist] = albums
                 artists += 1
     except OSError as exc:
@@ -6285,7 +6340,16 @@ def _run_import_collection(
 
     collection: Optional[dict[str, dict[str, AlbumMeta]]] = None
     cached: Optional[dict[str, dict[str, AlbumMeta]]] = None
-    if not rebuild_cache:
+    if rebuild_cache:
+        # The journal is cache data too, and `_open_scan_journal` APPENDS
+        # behind a header it agrees with. Leaving it would mean an
+        # interrupted `--rebuild-cache` run hands the next run the very
+        # entries the operator asked to throw away, for every artist the
+        # rebuild had not yet reached -- and signature revalidation cannot
+        # catch that, because the reason for a rebuild is usually something
+        # the signature cannot see.
+        _discard_scan_journal(music_root)
+    else:
         cached = _load_scan_cache(music_root)
         if cached is not None and not _cache_is_verifiable(cached):
             # Written before signatures existed. Still good data -- it just
@@ -6340,10 +6404,10 @@ def _run_import_collection(
             music_root, ID3, ID3NoHeaderError, MutagenFile, cache=by_dir,
             workers=workers, journal=True,
         )
-        if collection:
-            _save_scan_cache(music_root, collection)
-            # Only once the real cache is on disk: until then the journal is
-            # the sole record of the walk.
+        # Only once the real cache is ON DISK: until then the journal is the
+        # sole record of the walk, and `_save_scan_cache` swallows its write
+        # errors, so "we called it" is not the same as "it landed".
+        if collection and _save_scan_cache(music_root, collection):
             _discard_scan_journal(music_root)
 
     if not collection:

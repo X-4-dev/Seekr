@@ -595,6 +595,28 @@ class ScanJournalTest(unittest.TestCase):
                 # Replay still resolves to the same three artists.
                 self.assertEqual(len(cli._load_scan_journal(root)), 3)
 
+    def test_a_resume_behind_a_HALF_WRITTEN_line_keeps_its_own_work(self):
+        """The second interruption, which is where this used to fall over.
+
+        Run 1 is killed mid-write, leaving a line with no newline. Appending
+        straight onto that fuses run 2's first entry into the corpse, and a
+        replay that stopped at the first unparseable line would then discard
+        EVERYTHING run 2 wrote -- the journal failing at its only job."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp, artists=4)
+                cli._parse_collection(root, None, None, None, journal=True)
+                path = cli._scan_journal_path(root)
+                # A kill mid-write: last line half-there, no newline.
+                path.write_text(
+                    path.read_text(encoding="utf-8")[:-12], encoding="utf-8")
+                # Run 2 resumes and re-emits all four artists.
+                cli._parse_collection(root, None, None, None, journal=True)
+                replayed = cli._load_scan_journal(root)
+        self.assertIsNotNone(replayed)
+        self.assertEqual(len(replayed), 4)
+
     def test_no_journal_is_not_an_error(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -668,7 +690,7 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
         return m
 
     def _run(self, *, cached, parse_returns=None, parse_raises=None,
-             rebuild=False, journal=None):
+             rebuild=False, journal=None, save_ok=True):
         parse = MagicMock(return_value=parse_returns
                           if parse_returns is not None else {})
         if parse_raises is not None:
@@ -681,7 +703,8 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
              patch.object(cli, "_load_scan_journal",
                           return_value=journal) as load_journal, \
              patch.object(cli, "_parse_collection", parse), \
-             patch.object(cli, "_save_scan_cache"), \
+             patch.object(cli, "_save_scan_cache",
+                          return_value=save_ok) as save, \
              patch.object(cli, "_discard_scan_journal") as discard, \
              patch.object(cli, "SeekrClient",
                           side_effect=self._Stop("reached the client")):
@@ -692,7 +715,7 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
             except self._Stop:
                 rc = "reached-client"
         return rc, parse, load, SimpleNamespace(
-            load_journal=load_journal, discard=discard)
+            load_journal=load_journal, discard=discard, save=save)
 
     def test_a_verifiable_cache_is_REVALIDATED_not_trusted(self):
         """The whole point: the walk still runs, but it is handed the cache
@@ -768,6 +791,26 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
         cache to supersede the journal and it must survive."""
         rc, parse, _, j = self._run(cached=None, parse_returns={})
         j.discard.assert_not_called()
+
+    def test_a_cache_that_FAILED_to_write_keeps_the_journal(self):
+        """`_save_scan_cache` swallows its OSError -- a full disk is the
+        obvious way to hit it, and a ~40MB cache written beside the journal
+        is exactly when that happens. Discarding on "we called it" rather
+        than "it landed" would leave a 22-hour walk with nothing on disk at
+        all, which is the failure the journal was added to prevent."""
+        meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
+        rc, parse, _, j = self._run(
+            cached=None, parse_returns={"Air": {"Moon Safari": meta}},
+            save_ok=False)
+        j.save.assert_called_once()
+        j.discard.assert_not_called()
+
+    def test_rebuild_cache_DROPS_the_journal_before_walking(self):
+        """`_open_scan_journal` appends behind a header it agrees with, so a
+        journal left in place would hand an interrupted rebuild's successor
+        the very entries the operator asked to throw away."""
+        rc, parse, _, j = self._run(cached=None, rebuild=True)
+        j.discard.assert_called()
 
 
 class SplitMultiValueTest(unittest.TestCase):
