@@ -567,6 +567,17 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
         self.assertEqual(parse.call_args.kwargs["cache"],
                          {"/music/Air/Moon Safari (1998)": meta})
 
+    def test_an_UNVERIFIABLE_journal_is_dropped_not_promoted(self):
+        """The trap this guards. The unverifiable branch SKIPS the walk, on
+        the reasoning that the cache is complete and merely uncheckable. A
+        journal is complete only if its run finished, so promoting a partial
+        one would import a fraction of the library and say nothing about it."""
+        meta = self._meta("/music/Air/Moon Safari (1998)")   # no signature
+        rc, parse, _, j = self._run(
+            cached=None, journal={"Air": {"Moon Safari": meta}})
+        parse.assert_called_once()
+        self.assertIsNone(parse.call_args.kwargs["cache"])
+
     def test_a_completed_cache_wins_over_a_journal(self):
         """The journal is the fallback, not a second source. Reading it when
         a real cache exists would let a stale interrupted run override it."""

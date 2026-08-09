@@ -6124,11 +6124,6 @@ def _run_import_collection(
     cached: Optional[dict[str, dict[str, AlbumMeta]]] = None
     if not rebuild_cache:
         cached = _load_scan_cache(music_root)
-        if cached is None:
-            # No completed cache, but possibly an interrupted walk. Its
-            # entries are revalidated by signature exactly like a cache's, so
-            # the worst a stale one costs is re-reading what changed.
-            cached = _load_scan_journal(music_root)
         if cached is not None and not _cache_is_verifiable(cached):
             # Written before signatures existed. Still good data -- it just
             # cannot be checked against the disk, so it is used exactly as it
@@ -6143,6 +6138,26 @@ def _run_import_collection(
                 "--rebuild-cache once to refresh it; every run after that "
                 "re-reads only what changed.", music_root,
             )
+        elif cached is None:
+            # No completed cache, but possibly an interrupted walk. A journal
+            # is only ever a REVALIDATION INPUT: it must not reach the branch
+            # above, which skips the walk entirely on the reasoning that the
+            # cache is complete and merely uncheckable. A journal is complete
+            # only if the run that wrote it happened to finish, and using a
+            # partial one as the collection would import a fraction of the
+            # library under a warning that talks about retags -- the quiet
+            # plausible answer this codebase keeps getting bitten by. So an
+            # unverifiable journal is dropped rather than promoted.
+            journal = _load_scan_journal(music_root)
+            if journal is not None and _cache_is_verifiable(journal):
+                cached = journal
+            elif journal is not None:
+                log.warning(
+                    "ignoring an unverifiable scan journal for %s: without "
+                    "signatures its entries cannot be revalidated, and a "
+                    "partial walk must never stand in for the collection. "
+                    "Walking from scratch.", music_root,
+                )
 
     if collection is None:
         # With a verifiable cache this is not a full parse: the walk still
