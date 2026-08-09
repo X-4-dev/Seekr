@@ -262,6 +262,223 @@ class ParseCollectionCacheTest(unittest.TestCase):
         self.assertIsNotNone(parsed["Air"]["Moon Safari"].signature)
 
 
+class ParallelWalkTest(unittest.TestCase):
+    """`_parse_collection` fans its per-directory reads over a thread pool.
+
+    The walk is ~93% I/O wait (it opens every audio FILE, not one per album),
+    so one thread left almost all of the wall clock on the table. What these
+    pin is that going wide changed nothing observable: same collection, same
+    ordering, same warnings.
+    """
+
+    def _library(self, tmp, artists=16, albums=3):
+        root = Path(tmp) / "music"
+        for a in range(artists):
+            for b in range(albums):
+                d = root / f"Artist {a:02d}" / f"Album {b} ({2000 + b})"
+                d.mkdir(parents=True)
+                (d / "01 track.mp3").write_bytes(b"\x00" * (64 + b))
+        return root
+
+    def _parse(self, root, workers):
+        return cli._parse_collection(root, None, None, None, workers=workers)
+
+    def test_workers_do_not_change_the_result(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp)
+            serial = self._parse(root, workers=1)
+            wide = self._parse(root, workers=8)
+        self.assertEqual(serial, wide)
+
+    def test_the_merge_keeps_submission_order(self):
+        """Consuming futures as they COMPLETE would make artist ordering a
+        function of thread scheduling. The same-title year preference is
+        order-dependent, so that ordering is load-bearing, not cosmetic."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=24)
+            wide = self._parse(root, workers=8)
+        self.assertEqual(list(wide), sorted(wide))
+
+    def test_an_empty_artist_directory_still_warns_and_is_dropped(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=2)
+            (root / "Empty Artist").mkdir()
+            with self.assertLogs(cli.log, level="WARNING") as caught:
+                wide = self._parse(root, workers=4)
+        self.assertNotIn("Empty Artist", wide)
+        self.assertTrue(any("no album subdirectories" in m
+                            for m in caught.output))
+
+    def test_a_failing_worker_aborts_the_walk_and_cancels_the_rest(self):
+        """The serial walk stopped at the failure. The pool's __exit__ joins
+        every submitted future, so without an explicit cancel a Ctrl-C on a
+        22-hour walk would still grind through every queued directory."""
+        import tempfile
+        real = cli._parse_artist_dir
+        seen = []
+
+        def boom(artist_dir, *a, **kw):
+            seen.append(artist_dir)
+            if len(seen) == 2:
+                raise RuntimeError("worker exploded")
+            return real(artist_dir, *a, **kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=40)
+            with patch.object(cli, "_parse_artist_dir", boom):
+                with self.assertRaises(RuntimeError):
+                    cli._parse_collection(root, None, None, None, workers=2)
+        # Cancelled rather than run to completion. A couple may already be
+        # in flight when the failure lands, which is why this is not == 2.
+        self.assertLess(len(seen), 40)
+
+    def test_a_worker_reads_files_but_decides_nothing(self):
+        """`_parse_artist_dir` returns its albums rather than writing them --
+        that separation is what keeps every shared-state decision on the
+        single-threaded merge."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._library(tmp, artists=1)
+            res = cli._parse_artist_dir(root / "Artist 00", None, None, None)
+        self.assertEqual(res.artist_name, "Artist 00")
+        self.assertEqual(sorted(res.albums), ["Album 0", "Album 1", "Album 2"])
+        self.assertEqual(res.album_dir_count, 3)
+        self.assertFalse(res.unreadable)
+
+
+class ScanJournalTest(unittest.TestCase):
+    """The walk records each artist as it lands, so an interrupted run
+    resumes instead of starting over.
+
+    `_save_scan_cache` runs once, after the whole walk returns. Before the
+    journal there was a ~22h window on the production collection in which a
+    kill lost everything, because the result lived only in the heap.
+    """
+
+    def _library(self, tmp, artists=4):
+        root = Path(tmp) / "music"
+        for a in range(artists):
+            d = root / f"Artist {a}" / "Album (2001)"
+            d.mkdir(parents=True)
+            (d / "01 track.mp3").write_bytes(b"\x00" * 64)
+        return root
+
+    def test_the_walk_journals_every_artist_and_replays_them(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp)
+                walked = cli._parse_collection(
+                    root, None, None, None, workers=4, journal=True)
+                replayed = cli._load_scan_journal(root)
+        self.assertEqual(walked, replayed)
+
+    def test_a_truncated_tail_keeps_everything_before_it(self):
+        """The expected shape of a kill: the last line is half-written. It
+        must cost that one artist, not the whole journal."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp, artists=4)
+                cli._parse_collection(root, None, None, None, journal=True)
+                path = cli._scan_journal_path(root)
+                text = path.read_text(encoding="utf-8")
+                path.write_text(text[:-12], encoding="utf-8")
+                replayed = cli._load_scan_journal(root)
+        self.assertIsNotNone(replayed)
+        self.assertEqual(len(replayed), 3)
+
+    def test_a_stale_version_is_refused_rather_than_misread(self):
+        import tempfile
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp)
+                cli._parse_collection(root, None, None, None, journal=True)
+                path = cli._scan_journal_path(root)
+                lines = path.read_text(encoding="utf-8").splitlines()
+                lines[0] = json.dumps({"version": cli._SCAN_CACHE_VERSION - 1,
+                                       "music_root": str(root)})
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                self.assertIsNone(cli._load_scan_journal(root))
+
+    def test_resuming_appends_rather_than_truncating(self):
+        """A resumed run re-emits what it walks, but if IT is killed early,
+        truncating would have discarded the entries it had not reached."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp, artists=3)
+                cli._parse_collection(root, None, None, None, journal=True)
+                before = cli._scan_journal_path(root).read_text(
+                    encoding="utf-8").count("\n")
+                cli._parse_collection(root, None, None, None, journal=True)
+                after = cli._scan_journal_path(root).read_text(
+                    encoding="utf-8").count("\n")
+                # One header + 3 artists, then 3 more appended behind it.
+                self.assertEqual(before, 4)
+                self.assertEqual(after, 7)
+                # Replay still resolves to the same three artists.
+                self.assertEqual(len(cli._load_scan_journal(root)), 3)
+
+    def test_no_journal_is_not_an_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                self.assertIsNone(
+                    cli._load_scan_journal(Path(tmp) / "never-walked"))
+
+    def test_journalling_is_off_unless_asked(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}):
+                root = self._library(tmp)
+                cli._parse_collection(root, None, None, None)
+                self.assertFalse(cli._scan_journal_path(root).exists())
+
+
+class MetaJsonRoundTripTest(unittest.TestCase):
+    """The journal and the completed cache share one encoder.
+
+    `_SCAN_CACHE_VERSION`'s history is a list of fields that were added to
+    AlbumMeta and then silently missing from what got persisted. With two
+    writers the odds of that doubled, so there is exactly one encoder and this
+    asserts it covers the dataclass rather than trusting it to.
+    """
+
+    def _full_meta(self):
+        return cli.AlbumMeta(
+            title="( )", year=2002, path="/music/Sigur Ros/( ) (2002)",
+            signature=(10, 173931300, 1234567890),
+            artist_ids=["mb-artist"], mb_release_group_ids=["mb-rg"],
+            tag_album_ids=["12345"], genres=["Post-Rock"],
+            is_compilation=True, barcode="0123456789", catalognum="CAT-1",
+            label="Fat Cat", isrc="ISRC1",
+            track_titles=["Untitled #1"], track_durations=[297],
+        )
+
+    def test_every_field_survives_the_round_trip(self):
+        meta = self._full_meta()
+        self.assertEqual(cli._meta_from_json(cli._meta_to_json(meta)), meta)
+
+    def test_the_encoder_covers_every_field_on_AlbumMeta(self):
+        """Fails the moment a field is added to AlbumMeta without being
+        persisted -- which is the exact defect each version bump documents."""
+        import dataclasses
+        names = {f.name for f in dataclasses.fields(cli.AlbumMeta)}
+        self.assertEqual(set(cli._meta_to_json(self._full_meta())), names)
+
+    def test_the_signature_comes_back_a_tuple(self):
+        """A list would never compare equal to `_album_signature`'s tuple, so
+        every album would read as retagged and the cache would buy nothing."""
+        meta = self._full_meta()
+        back = cli._meta_from_json(cli._meta_to_json(meta))
+        self.assertIsInstance(back.signature, tuple)
+
+
 class ImportCollectionCacheFlowTest(unittest.TestCase):
     """How `import-collection` chooses between the cache and the disk.
 
@@ -280,16 +497,21 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
         return m
 
     def _run(self, *, cached, parse_returns=None, parse_raises=None,
-             rebuild=False):
+             rebuild=False, journal=None):
         parse = MagicMock(return_value=parse_returns
                           if parse_returns is not None else {})
         if parse_raises is not None:
             parse.side_effect = parse_raises
+        # Journal lookups are patched rather than left live: unpatched they
+        # would read whatever this host happens to have under XDG_CACHE_HOME.
         with patch.object(cli, "_require_collection_deps",
                           return_value=(None, None, None, None)), \
              patch.object(cli, "_load_scan_cache", return_value=cached) as load, \
+             patch.object(cli, "_load_scan_journal",
+                          return_value=journal) as load_journal, \
              patch.object(cli, "_parse_collection", parse), \
              patch.object(cli, "_save_scan_cache"), \
+             patch.object(cli, "_discard_scan_journal") as discard, \
              patch.object(cli, "SeekrClient",
                           side_effect=self._Stop("reached the client")):
             try:
@@ -298,13 +520,14 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
                     monitor_mode="all", rebuild_cache=rebuild)
             except self._Stop:
                 rc = "reached-client"
-        return rc, parse, load
+        return rc, parse, load, SimpleNamespace(
+            load_journal=load_journal, discard=discard)
 
     def test_a_verifiable_cache_is_REVALIDATED_not_trusted(self):
         """The whole point: the walk still runs, but it is handed the cache
         so only changed folders are re-read."""
         meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
-        rc, parse, _ = self._run(cached={"Air": {"Moon Safari": meta}})
+        rc, parse, _, _ = self._run(cached={"Air": {"Moon Safari": meta}})
         parse.assert_called_once()
         self.assertEqual(parse.call_args.kwargs["cache"],
                          {"/music/Air/Moon Safari (1998)": meta})
@@ -314,22 +537,55 @@ class ImportCollectionCacheFlowTest(unittest.TestCase):
         still good data; discarding it would charge a full walk for an
         upgrade that changed nothing about what was cached."""
         meta = self._meta("/music/Air/Moon Safari (1998)")   # no signature
-        rc, parse, _ = self._run(
+        rc, parse, _, _ = self._run(
             cached={"Air": {"Moon Safari": meta}},
             parse_raises=AssertionError("must not re-walk"))
         parse.assert_not_called()
         self.assertEqual(rc, "reached-client")
 
     def test_rebuild_cache_does_not_even_read_the_cache(self):
-        rc, parse, load = self._run(cached=None, rebuild=True)
+        rc, parse, load, j = self._run(cached=None, rebuild=True)
         load.assert_not_called()
+        j.load_journal.assert_not_called()
         parse.assert_called_once()
         self.assertIsNone(parse.call_args.kwargs["cache"])
 
     def test_no_cache_at_all_is_a_plain_walk(self):
-        rc, parse, _ = self._run(cached=None)
+        rc, parse, _, _ = self._run(cached=None)
         parse.assert_called_once()
         self.assertIsNone(parse.call_args.kwargs["cache"])
+
+    def test_an_interrupted_walk_is_RESUMED_from_its_journal(self):
+        """No completed cache, but a journal from a run that was killed. Its
+        entries are revalidated by signature exactly like a cache's, so the
+        resumed walk re-reads only what actually changed."""
+        meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
+        rc, parse, _, j = self._run(
+            cached=None, journal={"Air": {"Moon Safari": meta}})
+        j.load_journal.assert_called_once()
+        parse.assert_called_once()
+        self.assertEqual(parse.call_args.kwargs["cache"],
+                         {"/music/Air/Moon Safari (1998)": meta})
+
+    def test_a_completed_cache_wins_over_a_journal(self):
+        """The journal is the fallback, not a second source. Reading it when
+        a real cache exists would let a stale interrupted run override it."""
+        meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
+        rc, parse, _, j = self._run(cached={"Air": {"Moon Safari": meta}},
+                                    journal={"Stale": {}})
+        j.load_journal.assert_not_called()
+
+    def test_the_journal_is_dropped_only_once_the_cache_lands(self):
+        meta = self._meta("/music/Air/Moon Safari (1998)", (1, 2, 3))
+        rc, parse, _, j = self._run(
+            cached=None, parse_returns={"Air": {"Moon Safari": meta}})
+        j.discard.assert_called_once()
+
+    def test_a_walk_that_found_nothing_keeps_the_journal(self):
+        """An empty result does not reach `_save_scan_cache`, so there is no
+        cache to supersede the journal and it must survive."""
+        rc, parse, _, j = self._run(cached=None, parse_returns={})
+        j.discard.assert_not_called()
 
 
 class SplitMultiValueTest(unittest.TestCase):

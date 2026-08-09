@@ -3944,9 +3944,103 @@ def _scan_reference_set(
     return _build_reference_set({meta.title: meta for meta in metas})
 
 
+@dataclass(slots=True)
+class _ArtistParse:
+    """One artist directory's contribution to the walk.
+
+    Carries everything the merge step needs to reproduce the serial
+    decisions, so a worker reads files and decides nothing about the shared
+    collection.
+    """
+    artist_name: str
+    dir_name: str
+    albums: dict[str, AlbumMeta]
+    audio_in_root: bool
+    album_dir_count: int
+    #: The directory could not be listed at all. Distinct from "listed and
+    #: found nothing", which is what the three "skipping %r" warnings are for.
+    unreadable: bool = False
+
+
+def _parse_artist_dir(
+    artist_dir: Path, ID3, ID3NoHeaderError, MutagenFile=None,
+    *, cache: Optional[dict[str, AlbumMeta]] = None,
+) -> _ArtistParse:
+    """Read one artist directory. This is the walk's unit of parallel work.
+
+    Pure with respect to the shared collection: it returns its albums rather
+    than writing them, which is what lets `_parse_collection` fan this out and
+    still merge in a deterministic order.
+    """
+    artist_name = artist_dir.name.strip()
+
+    try:
+        album_dirs = sorted(
+            d for d in artist_dir.iterdir()
+            if d.is_dir() and not d.name.startswith(".")
+        )
+    except (PermissionError, OSError) as exc:
+        log.warning("Cannot inspect %s: %s", artist_dir, exc)
+        return _ArtistParse(artist_name, artist_dir.name, {}, False, 0,
+                            unreadable=True)
+
+    # Guarded like the album_dirs listing above: a permissions hiccup on
+    # the second iterdir must degrade to "no root audio", not abort the
+    # whole import.
+    try:
+        audio_in_root = any(
+            f.is_file() and f.suffix.lower() in MUSIC_EXTENSIONS
+            for f in artist_dir.iterdir()
+        )
+    except (PermissionError, OSError):
+        audio_in_root = False
+
+    albums: dict[str, AlbumMeta] = {}
+    fresh: list[AlbumMeta] = []
+    for album_dir in album_dirs:
+        signature = _album_signature(album_dir)
+        cand = None
+        if cache is not None and signature is not None:
+            cached = cache.get(str(album_dir))
+            if cached is not None and cached.signature == signature:
+                cand = cached
+        if cand is None:
+            cand = _album_meta_from_dir(
+                album_dir, ID3, ID3NoHeaderError, MutagenFile)
+            if cand is None:
+                continue
+            # Recorded on the FRESH parse, so the next run has something
+            # to compare against. Without it the cache silently degrades
+            # to the unverifiable kind forever.
+            cand.signature = signature
+            fresh.append(cand)
+        existing = albums.get(cand.title)
+        if existing is None or (existing.year is None
+                                and cand.year is not None):
+            albums[cand.title] = cand
+
+    # Only the freshly-parsed ones: this opens every file a second time,
+    # and a cached meta already carries the answer. Filling everything
+    # would give back exactly the cost the cache exists to avoid.
+    #
+    # The survivor filter is against THIS directory's albums, where the
+    # serial walk filtered against the merged collection. The two differ only
+    # when two artist directories strip to the same name AND both hold the
+    # same album title: the loser of the cross-directory de-dup has its
+    # tracklist read here and then discarded. Redundant I/O in a case that
+    # effectively does not occur, and the resulting collection is identical --
+    # which is the property worth keeping.
+    kept = {id(m) for m in albums.values()}
+    _fill_track_signals([m for m in fresh if id(m) in kept], MutagenFile)
+
+    return _ArtistParse(artist_name, artist_dir.name, albums,
+                        audio_in_root, len(album_dirs))
+
+
 def _parse_collection(
     root: Path, ID3, ID3NoHeaderError, MutagenFile=None,
     *, cache: Optional[dict[str, AlbumMeta]] = None,
+    workers: int = 1, journal: bool = False,
 ) -> dict[str, dict[str, AlbumMeta]]:
     """Walk the collection into `{artist: {title: AlbumMeta}}`.
 
@@ -3955,11 +4049,27 @@ def _parse_collection(
     its files are never opened; anything else is parsed fresh. A directory
     that has vanished simply never comes up in the walk, so it disappears.
 
+    `workers` fans the per-directory reads out over a thread pool. The work is
+    I/O-bound to a degree that is easy to underestimate: measured on the
+    production collection at 7.3% CPU across a 17h sample, i.e. 93% of the
+    wall clock spent waiting on the filesystem, because `_fill_track_signals`
+    opens every audio FILE (~697k of them) and not merely one per album. One
+    thread leaves all of that latency exposed.
+
+    `journal` records each artist directory (into the journal keyed off
+    `root`) as it is merged, so an interrupted walk resumes instead of
+    starting over. See the scan-journal section for why a partial journal is
+    safe to consume. Off by default: only the real import wants the side
+    effect.
+
     The reuse is HERE rather than in a second pass beside this function
     because the artist keying, the same-title year preference and the three
     "skipping %r" warnings are all decisions this walk makes -- a parallel
     implementation of it would drift, which is the failure this project keeps
-    paying for.
+    paying for. Threading it does not reopen that hole: `_parse_artist_dir`
+    holds the per-directory reads and NOTHING else, and every decision about
+    the shared collection stays in the single-threaded merge below, applied in
+    the sorted order the serial walk used.
     """
     collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
 
@@ -3968,77 +4078,78 @@ def _parse_collection(
         if d.is_dir() and not d.name.startswith(".")
     )
 
-    for artist_dir in artist_dirs:
-        artist_name = artist_dir.name.strip()
+    handle = _open_scan_journal(root) if journal else None
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futures = [
+                ex.submit(_parse_artist_dir, artist_dir, ID3,
+                          ID3NoHeaderError, MutagenFile, cache=cache)
+                for artist_dir in artist_dirs
+            ]
+            # Submission order, not completion order. The same-title year
+            # preference below is order-dependent, so consuming these as they
+            # finish would make the result depend on thread scheduling.
+            #
+            # Workers may run ahead of this merge, so peak memory is the
+            # collection plus whatever backlog they have built. Bounded in
+            # practice because they complete in roughly submission order.
+            try:
+                for fut in futures:
+                    res = fut.result()
+                    if res.unreadable:
+                        continue
 
-        try:
-            album_dirs = sorted(
-                d for d in artist_dir.iterdir()
-                if d.is_dir() and not d.name.startswith(".")
-            )
-        except (PermissionError, OSError) as exc:
-            log.warning("Cannot inspect %s: %s", artist_dir, exc)
-            continue
+                    bucket = collection[res.artist_name]
+                    for title, cand in res.albums.items():
+                        existing = bucket.get(title)
+                        if existing is None or (existing.year is None
+                                                and cand.year is not None):
+                            bucket[title] = cand
 
-        # Guarded like the album_dirs listing above: a permissions hiccup on
-        # the second iterdir must degrade to "no root audio", not abort the
-        # whole import.
-        try:
-            audio_in_root = any(
-                f.is_file() and f.suffix.lower() in MUSIC_EXTENSIONS
-                for f in artist_dir.iterdir()
-            )
-        except (PermissionError, OSError):
-            audio_in_root = False
-
-        fresh: list[AlbumMeta] = []
-        for album_dir in album_dirs:
-            signature = _album_signature(album_dir)
-            cand = None
-            if cache is not None and signature is not None:
-                cached = cache.get(str(album_dir))
-                if cached is not None and cached.signature == signature:
-                    cand = cached
-            if cand is None:
-                cand = _album_meta_from_dir(
-                    album_dir, ID3, ID3NoHeaderError, MutagenFile)
-                if cand is None:
-                    continue
-                # Recorded on the FRESH parse, so the next run has something
-                # to compare against. Without it the cache silently degrades
-                # to the unverifiable kind forever.
-                cand.signature = signature
-                fresh.append(cand)
-            existing = collection[artist_name].get(cand.title)
-            if existing is None or (existing.year is None
-                                    and cand.year is not None):
-                collection[artist_name][cand.title] = cand
-
-        # Only the freshly-parsed ones: this opens every file a second time,
-        # and a cached meta already carries the answer. Filling everything
-        # would give back exactly the cost the cache exists to avoid.
-        kept = {id(m) for m in collection.get(artist_name, {}).values()}
-        _fill_track_signals([m for m in fresh if id(m) in kept], MutagenFile)
-
-        if artist_name not in collection or not collection[artist_name]:
-            collection.pop(artist_name, None)
-            if audio_in_root:
-                log.warning("skipping %r: audio files in artist root rather "
-                            "than album subdirectories", artist_dir.name)
-            elif album_dirs:
-                log.warning("skipping %r: %d subdirectories but none contain audio",
-                            artist_dir.name, len(album_dirs))
-            else:
-                log.warning("skipping %r: no album subdirectories", artist_dir.name)
+                    if not bucket:
+                        collection.pop(res.artist_name, None)
+                        if res.audio_in_root:
+                            log.warning(
+                                "skipping %r: audio files in artist root rather "
+                                "than album subdirectories", res.dir_name)
+                        elif res.album_dir_count:
+                            log.warning(
+                                "skipping %r: %d subdirectories but none contain audio",
+                                res.dir_name, res.album_dir_count)
+                        else:
+                            log.warning("skipping %r: no album subdirectories",
+                                        res.dir_name)
+                    else:
+                        _append_scan_journal(handle, res.artist_name, bucket)
+            except BaseException:
+                # Ctrl-C on a 22-hour walk must not then wait for 20k queued
+                # directories: the executor's __exit__ joins every submitted
+                # future, and cancel() drops the ones not yet started. The
+                # journal keeps whatever had already been merged.
+                for pending in futures:
+                    pending.cancel()
+                raise
+    finally:
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
     return collection
 
 
 # ---------------------------------------------------------------------------
 # Scan cache — the filesystem walk in _parse_collection is the slow part of
-# import-collection (minutes on a large library). Cache its output keyed by
-# the music root so iterating on the import logic doesn't pay that cost on
-# every run. --rebuild-cache forces a fresh scan.
+# import-collection. Cache its output keyed by the music root so iterating on
+# the import logic doesn't pay that cost on every run. --rebuild-cache forces
+# a fresh scan.
+#
+# This comment used to say "minutes on a large library". That estimate
+# predates `_fill_track_signals` becoming unconditional, which turned the walk
+# from one mutagen open per ALBUM into one per FILE. Measured on the
+# production collection 2026-08-09: ~22 hours single-threaded over 67,512
+# albums / ~697k files. Hence both the thread pool and the journal.
 # ---------------------------------------------------------------------------
 
 # Bumped from 1 -> 2 when AlbumMeta gained the album-level tag-ID fields
@@ -4305,6 +4416,61 @@ def _cache_is_verifiable(collection: dict[str, dict[str, AlbumMeta]]) -> bool:
     return seen
 
 
+def _meta_to_json(meta: AlbumMeta) -> dict:
+    """One AlbumMeta as its on-disk dict.
+
+    Factored out because there are now TWO writers -- the completed cache
+    (`_save_scan_cache`) and the per-artist journal (`_append_scan_journal`)
+    -- and a field added to one encoder but not the other is exactly the
+    silent drift `_SCAN_CACHE_VERSION`'s history is a list of. One encoder,
+    one decoder, one version gate.
+    """
+    return {
+        "title": meta.title,
+        "year": meta.year,
+        "path": meta.path,
+        # A list on the wire, a tuple in memory: `_album_signature` returns a
+        # tuple and the comparison is ==, so a list here would never match
+        # and every album would look retagged.
+        "signature": (list(meta.signature)
+                      if meta.signature is not None else None),
+        "artist_ids": list(meta.artist_ids),
+        "mb_release_group_ids": list(meta.mb_release_group_ids),
+        "tag_album_ids": list(meta.tag_album_ids),
+        "genres": list(meta.genres),
+        "is_compilation": meta.is_compilation,
+        "barcode": meta.barcode,
+        "catalognum": meta.catalognum,
+        "label": meta.label,
+        "isrc": meta.isrc,
+        "track_titles": list(meta.track_titles),
+        "track_durations": list(meta.track_durations),
+    }
+
+
+def _meta_from_json(meta: dict) -> AlbumMeta:
+    """Inverse of `_meta_to_json`. See its docstring for why they are a pair."""
+    raw_signature = meta.get("signature")
+    return AlbumMeta(
+        title=meta["title"],
+        year=meta.get("year"),
+        path=meta["path"],
+        signature=(tuple(raw_signature)
+                   if raw_signature is not None else None),
+        artist_ids=list(meta.get("artist_ids") or []),
+        mb_release_group_ids=list(meta.get("mb_release_group_ids") or []),
+        tag_album_ids=list(meta.get("tag_album_ids") or []),
+        genres=list(meta.get("genres") or []),
+        is_compilation=bool(meta.get("is_compilation")),
+        barcode=meta.get("barcode"),
+        catalognum=meta.get("catalognum"),
+        label=meta.get("label"),
+        isrc=meta.get("isrc"),
+        track_titles=list(meta.get("track_titles") or []),
+        track_durations=list(meta.get("track_durations") or []),
+    )
+
+
 def _load_scan_cache(
     music_root: Path,
 ) -> Optional[dict[str, dict[str, AlbumMeta]]]:
@@ -4328,30 +4494,7 @@ def _load_scan_cache(
     collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
     for artist, albums in data.get("collection", {}).items():
         for title, meta in albums.items():
-            raw_signature = meta.get("signature")
-            collection[artist][title] = AlbumMeta(
-                title=meta["title"],
-                year=meta.get("year"),
-                path=meta["path"],
-                # A list on the wire, a tuple in memory: `_album_signature`
-                # returns a tuple and the comparison is ==, so a list here
-                # would never match and every album would look retagged.
-                signature=(tuple(raw_signature)
-                           if raw_signature is not None else None),
-                artist_ids=list(meta.get("artist_ids") or []),
-                mb_release_group_ids=list(
-                    meta.get("mb_release_group_ids") or []
-                ),
-                tag_album_ids=list(meta.get("tag_album_ids") or []),
-                genres=list(meta.get("genres") or []),
-                is_compilation=bool(meta.get("is_compilation")),
-                barcode=meta.get("barcode"),
-                catalognum=meta.get("catalognum"),
-                label=meta.get("label"),
-                isrc=meta.get("isrc"),
-                track_titles=list(meta.get("track_titles") or []),
-                track_durations=list(meta.get("track_durations") or []),
-            )
+            collection[artist][title] = _meta_from_json(meta)
     return collection
 
 
@@ -4366,24 +4509,7 @@ def _save_scan_cache(
         "music_root": str(music_root),
         "collection": {
             artist: {
-                title: {
-                    "title": meta.title,
-                    "year": meta.year,
-                    "path": meta.path,
-                    "signature": (list(meta.signature)
-                                  if meta.signature is not None else None),
-                    "artist_ids": list(meta.artist_ids),
-                    "mb_release_group_ids": list(meta.mb_release_group_ids),
-                    "tag_album_ids": list(meta.tag_album_ids),
-                    "genres": list(meta.genres),
-                    "is_compilation": meta.is_compilation,
-                    "barcode": meta.barcode,
-                    "catalognum": meta.catalognum,
-                    "label": meta.label,
-                    "isrc": meta.isrc,
-                    "track_titles": list(meta.track_titles),
-                    "track_durations": list(meta.track_durations),
-                }
+                title: _meta_to_json(meta)
                 for title, meta in albums.items()
             }
             for artist, albums in collection.items()
@@ -4397,6 +4523,148 @@ def _save_scan_cache(
     except OSError as exc:
         log.warning("could not write scan cache %s: %s", path, exc)
         tmp.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Scan journal — crash-safety for the walk itself.
+#
+# `_save_scan_cache` runs exactly once, AFTER `_parse_collection` returns, so
+# until that moment the entire walk lives only in the process's heap. Measured
+# on the production collection (2026-08-09): 20,634 artist directories /
+# 67,512 albums / ~697k mutagen file opens, ~22h wall at one thread. A kill,
+# an OOM or a `docker compose up -d` at hour 21 cost all of it, because there
+# was nothing on disk to resume from.
+#
+# The journal is one JSON line per artist directory, appended and flushed as
+# the merge accepts it. A partial journal is not a partial cache and needs no
+# special handling downstream: the cache is consumed as a {path: meta} lookup
+# that only ever lets the walk SKIP re-parsing a directory, so an entry that
+# is missing is simply parsed fresh. That is what makes resume safe rather
+# than merely fast.
+#
+# Append (not truncate) on resume: a resumed run re-emits every artist it
+# walks, but if it is itself killed early, truncating would have thrown away
+# the entries it had not reached yet. Replay applies lines in order and lets
+# the later one win, so re-emission is idempotent and the file is deleted the
+# moment the real cache lands.
+# ---------------------------------------------------------------------------
+
+def _scan_journal_path(music_root: Path) -> Path:
+    path = _scan_cache_path(music_root)
+    return path.with_name(path.stem + ".partial.jsonl")
+
+
+def _open_scan_journal(music_root: Path):
+    """Open the journal for appending, writing a header if it needs one.
+
+    Returns the open handle, or None when the journal cannot be written --
+    journalling is an optimisation, and losing it must never fail the walk.
+    """
+    import json
+
+    path = _scan_journal_path(music_root)
+    header = {"version": _SCAN_CACHE_VERSION, "music_root": str(music_root)}
+    try:
+        reusable = False
+        if path.exists():
+            # Only append behind a header that this run agrees with; a stale
+            # version or a different root makes every line below it
+            # uninterpretable, so start over rather than mix them.
+            try:
+                with path.open("r", encoding="utf-8") as f:
+                    first = f.readline()
+                reusable = bool(first) and json.loads(first) == header
+            except (OSError, json.JSONDecodeError, ValueError):
+                reusable = False
+        handle = path.open("a" if reusable else "w", encoding="utf-8")
+        if not reusable:
+            handle.write(json.dumps(header) + "\n")
+            handle.flush()
+        return handle
+    except OSError as exc:
+        log.warning("could not open scan journal %s: %s", path, exc)
+        return None
+
+
+def _append_scan_journal(handle, artist: str, albums: dict) -> None:
+    """Record one artist directory's albums. Never raises."""
+    import json
+
+    if handle is None:
+        return
+    try:
+        handle.write(json.dumps({
+            "artist": artist,
+            "albums": {title: _meta_to_json(meta)
+                       for title, meta in albums.items()},
+        }) + "\n")
+        # flush(), not fsync(): this protects against the process dying, which
+        # is the failure that actually happens here. fsync per artist would
+        # add 20k disk barriers to a walk that is already I/O-bound.
+        handle.flush()
+    except (OSError, TypeError, ValueError) as exc:
+        log.warning("could not journal artist %r: %s", artist, exc)
+
+
+def _load_scan_journal(
+    music_root: Path,
+) -> Optional[dict[str, dict[str, AlbumMeta]]]:
+    """Replay an interrupted walk's journal, or None when there isn't one.
+
+    A truncated final line is expected -- the process was killed mid-write --
+    and stops the replay without discarding everything before it.
+    """
+    import json
+
+    path = _scan_journal_path(music_root)
+    if not path.exists():
+        return None
+    collection: dict[str, dict[str, AlbumMeta]] = defaultdict(dict)
+    artists = 0
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            first = f.readline()
+            if not first:
+                return None
+            try:
+                header = json.loads(first)
+            except json.JSONDecodeError:
+                return None
+            if header.get("version") != _SCAN_CACHE_VERSION:
+                return None
+            if header.get("music_root") != str(music_root):
+                return None
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    break  # truncated tail: keep everything before it
+                artist = row.get("artist")
+                if not isinstance(artist, str):
+                    break
+                try:
+                    albums = {title: _meta_from_json(meta)
+                              for title, meta in (row.get("albums") or {}).items()}
+                except (KeyError, TypeError):
+                    break
+                collection[artist] = albums
+                artists += 1
+    except OSError as exc:
+        log.warning("ignoring unreadable scan journal %s: %s", path, exc)
+        return None
+    if not artists:
+        return None
+    log.info("resuming from an interrupted walk: %d artist directories "
+             "recovered from %s", artists, path)
+    return collection
+
+
+def _discard_scan_journal(music_root: Path) -> None:
+    """Drop the journal once the real cache has landed. Never raises."""
+    try:
+        _scan_journal_path(music_root).unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("could not remove scan journal: %s", exc)
 
 
 @dataclass
@@ -5856,6 +6124,11 @@ def _run_import_collection(
     cached: Optional[dict[str, dict[str, AlbumMeta]]] = None
     if not rebuild_cache:
         cached = _load_scan_cache(music_root)
+        if cached is None:
+            # No completed cache, but possibly an interrupted walk. Its
+            # entries are revalidated by signature exactly like a cache's, so
+            # the worst a stale one costs is re-reading what changed.
+            cached = _load_scan_journal(music_root)
         if cached is not None and not _cache_is_verifiable(cached):
             # Written before signatures existed. Still good data -- it just
             # cannot be checked against the disk, so it is used exactly as it
@@ -5887,9 +6160,13 @@ def _run_import_collection(
             log.info("scanning: %s", music_root)
         collection = _parse_collection(
             music_root, ID3, ID3NoHeaderError, MutagenFile, cache=by_dir,
+            workers=workers, journal=True,
         )
         if collection:
             _save_scan_cache(music_root, collection)
+            # Only once the real cache is on disk: until then the journal is
+            # the sole record of the walk.
+            _discard_scan_journal(music_root)
 
     if not collection:
         log.error("no albums detected")
@@ -6083,8 +6360,9 @@ def cmd_import_collection(args: list[str]) -> None:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument(
         "--workers", type=int, default=None,
-        help="client-side concurrency. Default: MAX_WORKERS, else "
-             f"PROXY_IP_COUNT, else {DEFAULT_IMPORT_WORKERS} "
+        help="client-side concurrency, for BOTH the filesystem walk and the "
+             "per-artist resolution that follows it. Default: MAX_WORKERS, "
+             f"else PROXY_IP_COUNT, else {DEFAULT_IMPORT_WORKERS} "
              f"(clamped to 1-{MAX_IMPORT_WORKERS}).",
     )
     p.add_argument("--monitor-mode", default="all",
