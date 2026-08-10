@@ -1545,11 +1545,128 @@ class NameMatchesCreditTest(unittest.TestCase):
             ("Portishead", "Portishead"),
             ("Some Other Artist", "$uicideboy$, Germ"),
             ("Max", "Maxwell"),
+            # beets' path sanitisation: the folder is the written form, so
+            # the diagnostic has to sanitise the API name the same way or it
+            # reports a mismatch where the scan now binds.
+            ("R.E.M.", "R.E.M_"),
+            ("AC/DC", "AC_DC"),
+            ("Nu:Logic", "Nu_Logic"),
+            ('Diego "El Cigala"', "Diego _El Cigala_"),
+            ("Dev Null", "Dev_Null"),
         ):
             with self.subTest(dirname):
                 self.assertEqual(
                     dr._name_matches_credit(api, dirname),
                     cli._name_matches_credit(api, dirname))
+
+
+class BeetsPathSanitisedFolderTest(unittest.TestCase):
+    """The folder name is the SANITISED form; the API's is the real one.
+
+    beets rewrites characters a filesystem will not take before it writes a
+    directory: `[<>:?*|]`, `"`, `\\`, `/` and a trailing `.` all become `_`
+    (its default `replace` map, config_default.yaml). `_name_matches` is an
+    exact casefolded compare, so `R.E.M.` can never equal the `R.E.M_` on
+    disk -- and the numeric branch disambiguates a Deezer/Discogs tag id by
+    comparing the API's artist name against the DIRECTORY name. A correct,
+    explicit id was therefore rejected as `tag_resolve_name_mismatch`.
+
+    The 2026-08-09 dry run proves it against itself: the fallback report's
+    `bound_name` column shows the SUBSEQUENT Discogs name search finding the
+    same artist under the unsanitised name -- `Special D_`->`Special D.`,
+    `Åre_gone`->`Åre:gone`, `Roni Size _ Reprazent`->`Roni Size / Reprazent`.
+    A fact discarded and then recovered as a guess, which is the exact
+    failure this design exists to remove.
+
+    **53 albums over 23 folders** carry the `_` marker -- the largest single
+    pattern left in `tag_ids_unresolvable` (68). `R.E.M_` alone is 14 and
+    `A.P_` is 7. That is the POPULATION, not the yield: replaying the run's
+    fallback report through the fix confirms **15 albums over 8 folders**,
+    the subset where the report recorded a source name to compare against.
+    The rest turns on the name behind each discarded tag id, which the
+    report does not carry and only a live re-run can answer.
+
+    The match runs in ONE direction -- sanitise the API name and compare it
+    to the folder. The reverse (treating `_` as a wildcard) would let `AC`
+    satisfy `AC_DC`, and `Dev Null` satisfy `Dev_Null`, neither of which
+    beets could ever have produced.
+    """
+
+    def test_the_largest_measured_case(self):
+        self.assertTrue(cli._name_matches_credit("R.E.M.", "R.E.M_"))
+
+    def test_every_trailing_period_folder_from_the_run(self):
+        for api, folder in (
+            ("A.P.", "A.P_"),
+            ("BUNT.", "BUNT_"),
+            ("F.U.S.E.", "F.U.S.E_"),
+            ("MackJunt.", "MackJunt_"),
+            ("N.R.G.", "N.R.G_"),
+            ("Special D.", "Special D_"),
+            ("T.S.O.L.", "T.S.O.L_"),
+            ("x club.", "x club_"),
+            # Only the LAST period goes -- beets' rule is anchored.
+            ("Fred again..", "Fred again._"),
+            ("The Notorious B.I.G.", "The Notorious B.I.G_"),
+        ):
+            with self.subTest(folder):
+                self.assertTrue(cli._name_matches_credit(api, folder))
+
+    def test_every_other_replaced_character_from_the_run(self):
+        for api, folder in (
+            # ':' and '*' -> '_'
+            ("Åre:gone", "Åre_gone"),
+            ("Nu:Logic", "Nu_Logic"),
+            ("Biga*Ranx", "Biga_Ranx"),
+            ("Cast of High School Musical: The Musical: The Series",
+             "Cast of High School Musical_ The Musical_ The Series"),
+            # '/' -> '_'
+            ("Dev/Null", "Dev_Null"),
+            ("AC/DC", "AC_DC"),
+            ("Roni Size / Reprazent", "Roni Size _ Reprazent"),
+            ("50 Cent F/ Mobb Deep", "50 Cent F_ Mobb Deep"),
+            # '"' -> '_'
+            ('Drumsound & Simon "Bassline" Smith',
+             "Drumsound & Simon _Bassline_ Smith"),
+            ('Diego "El Cigala"', "Diego _El Cigala_"),
+        ):
+            with self.subTest(folder):
+                self.assertTrue(cli._name_matches_credit(api, folder))
+
+    def test_it_composes_with_the_disambiguation_suffix(self):
+        """Both rules apply at once: Discogs names the artist `Special D. (2)`
+        and the folder is `Special D_`."""
+        self.assertTrue(cli._name_matches_credit("Special D. (2)", "Special D_"))
+
+    def test_it_composes_with_the_collaboration_split(self):
+        """A sanitised name as one component of a multi-artist folder."""
+        self.assertTrue(cli._name_matches_credit(
+            'Lee "Scratch" Perry', "Lee _Scratch_ Perry, Mouse on Mars"))
+
+    def test_an_underscore_is_not_a_wildcard(self):
+        """Sanitising runs API->folder only. Nothing beets could not have
+        written may match, so the existing negatives stand."""
+        self.assertFalse(cli._name_matches_credit("AC", "AC_DC"))
+        self.assertFalse(cli._name_matches_credit("DC", "AC_DC"))
+        self.assertFalse(cli._name_matches_credit("Dev", "Dev_Null"))
+        # A space is not in the replace map, so this is a different artist.
+        self.assertFalse(cli._name_matches_credit("Dev Null", "Dev_Null"))
+        # Interior periods survive; only a trailing one is replaced.
+        self.assertFalse(cli._name_matches_credit("R.E.M.", "R_E_M_"))
+
+    def test_the_spaced_underscore_separator_still_splits(self):
+        """The credit splitter reads a SPACED `_` as two artists. Sanitising
+        is tried first and only ever adds a whole-name match, so it must not
+        cost the split."""
+        self.assertTrue(cli._name_matches_credit("Ben Sims", "Ben Sims _ Mark Broom"))
+        self.assertTrue(cli._name_matches_credit("Mark Broom", "Ben Sims _ Mark Broom"))
+
+    def test_the_ALBUM_title_path_is_deliberately_unchanged(self):
+        """`_name_matches` also compares album titles, a different population
+        with its own counter (album_tag_resolve_title_mismatch). The
+        primitive stays exact; only the artist-credit path learns the rule."""
+        self.assertFalse(cli._name_matches("R.E.M.", "R.E.M_"))
+        self.assertFalse(cli._name_matches("AC/DC", "AC_DC"))
 
 
 def _ctx():

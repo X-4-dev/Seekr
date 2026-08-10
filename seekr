@@ -3639,6 +3639,37 @@ _INVERTED_ARTICLE_RE = re.compile(
     r"^(?P<stem>.+?)\s*,\s*(?P<article>the|an|a)\s*$", re.IGNORECASE)
 
 
+# beets' default `replace` map (config_default.yaml), in its own order --
+# what it applies to every path component before writing a directory. It is
+# why the folder on disk is not the artist's name: `R.E.M.` reaches the
+# filesystem as `R.E.M_`, `Nu:Logic` as `Nu_Logic`, `Roni Size / Reprazent`
+# as `Roni Size _ Reprazent`.
+#
+# Copied rather than imported: the CLI ships standalone on the collection
+# host and cannot import beets. If a site overrides `replace`, this stops
+# matching that site's folders -- it can only ever fail to match, never
+# match the wrong artist, because the compare is still an equality.
+_BEETS_PATH_REPLACE = (
+    (re.compile(r"[<>:\?\*\|]"), "_"),
+    (re.compile(r"\""), "_"),
+    (re.compile(r"[\\/]"), "_"),
+    (re.compile(r"^\."), "_"),
+    (re.compile(r"\.$"), "_"),
+    (re.compile(r"[\x00-\x1f]"), "_"),
+    (re.compile(r"^-"), "_"),
+    (re.compile(r"\s+$"), ""),
+    (re.compile(r"^\s+"), ""),
+)
+
+
+def _beets_pathsafe(name: str) -> str:
+    """The directory name beets would write for `name`."""
+    out = name or ""
+    for pattern, repl in _BEETS_PATH_REPLACE:
+        out = pattern.sub(repl, out)
+    return out
+
+
 def _name_matches_bare(api_name: str, dir_name: str) -> bool:
     """`_name_matches`, ignoring Discogs' `(N)` disambiguation suffix.
 
@@ -3657,14 +3688,37 @@ def _name_matches_bare(api_name: str, dir_name: str) -> bool:
     Stripped on both sides, mirroring `search_artist`. Only a trailing
     parenthesised integer goes, so `Godspeed You! Black Emperor` keeps its
     punctuation and `Sunn O)))` keeps its brackets.
+
+    **The API name is also tried in the form beets would have WRITTEN it**
+    (`_beets_pathsafe`), because the folder is the sanitised string and this
+    compare is exact: `R.E.M.` never equalled the `R.E.M_` on disk, so a
+    correct numeric tag id was rejected as `tag_resolve_name_mismatch` and
+    the folder fell through to a Discogs name search that then found the
+    same artist by guessing.
+
+    **Sizing, and what is actually measured.** 53 albums over 23 folders in
+    the 2026-08-09 dry run carry the `_` marker in `tag_ids_unresolvable`
+    (68) -- that is the population, not the yield. Replaying that run's
+    fallback report confirms **15 albums over 8 folders**, the subset where
+    the report recorded a source name to compare (`Special D_`==`Special D.`,
+    `Åre_gone`==`Åre:gone`, `Roni Size _ Reprazent`==`Roni Size / Reprazent`).
+    The rest depends on the name behind each discarded tag id, which only a
+    live re-run can answer. 0 pairs regressed.
+
+    Sanitising runs API -> folder ONLY. Treating `_` as a wildcard on the
+    folder side would let `AC` satisfy `AC_DC` and `Dev Null` satisfy
+    `Dev_Null` -- strings beets could not have produced.
     """
     if _name_matches(api_name, dir_name):
+        return True
+    if _name_matches(_beets_pathsafe(api_name), dir_name):
         return True
     bare_api = _strip_disambiguation(api_name or "")
     bare_dir = _strip_disambiguation(dir_name or "")
     if bare_api == (api_name or "") and bare_dir == (dir_name or ""):
-        return False          # nothing to strip; _name_matches already said no
-    return _name_matches(bare_api, bare_dir)
+        return False          # nothing to strip; the compares above said no
+    return (_name_matches(bare_api, bare_dir)
+            or _name_matches(_beets_pathsafe(bare_api), bare_dir))
 
 
 def _uninvert_article(name: str) -> Optional[str]:

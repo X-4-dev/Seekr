@@ -132,19 +132,52 @@ _COLLAB_SEP_RE = re.compile(
 )
 
 
+# beets' default `replace` map — mirror of seekr's _BEETS_PATH_REPLACE. The
+# folder on disk is the SANITISED name (`R.E.M.` is written `R.E.M_`), so the
+# API name has to be put through the same map before an equality can hold.
+_BEETS_PATH_REPLACE = (
+    (re.compile(r"[<>:\?\*\|]"), "_"),
+    (re.compile(r"\""), "_"),
+    (re.compile(r"[\\/]"), "_"),
+    (re.compile(r"^\."), "_"),
+    (re.compile(r"\.$"), "_"),
+    (re.compile(r"[\x00-\x1f]"), "_"),
+    (re.compile(r"^-"), "_"),
+    (re.compile(r"\s+$"), ""),
+    (re.compile(r"^\s+"), ""),
+)
+
+
+def _beets_pathsafe(name: str) -> str:
+    """The directory name beets would write for `name`."""
+    out = name or ""
+    for pattern, repl in _BEETS_PATH_REPLACE:
+        out = pattern.sub(repl, out)
+    return out
+
+
 def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     """True if api_name equals the folder name, or — for a collaboration folder
     that parses into several credited artists — any one component. Mirror of
     seekr's _name_matches_credit, used to reject numeric tag-id collisions
-    (a Discogs/Deezer id that maps to an unrelated artist not in the credit)."""
+    (a Discogs/Deezer id that maps to an unrelated artist not in the credit).
+
+    The API name is also tried in the form beets would have written it, for
+    the same reason the CLI does it — otherwise this diagnostic reports a
+    mismatch on every sanitised folder where the scan now binds."""
     if not api_name or not dir_name:
         return False
-    if artist_lookup_key(api_name) == artist_lookup_key(dir_name):
+    dir_key = artist_lookup_key(dir_name)
+    if artist_lookup_key(api_name) == dir_key:
+        return True
+    if artist_lookup_key(_beets_pathsafe(api_name)) == dir_key:
         return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(
                 artist_lookup_key(api_name) == artist_lookup_key(p)
+                or artist_lookup_key(_beets_pathsafe(api_name))
+                == artist_lookup_key(p)
                 for p in parts):
             return True
     return False
