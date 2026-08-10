@@ -71,9 +71,30 @@ class PunctuationVariantTest(unittest.TestCase):
         self.assertTrue(
             dr._name_matches_credit("The B-52's", "The B‐52s"))
 
-    def test_leading_the_may_be_absent_from_the_source(self):
-        self.assertTrue(dr._name_matches_credit(
+    def test_there_is_no_leading_article_rung(self):
+        # Withdrawn in the CLI (it collapsed `X` onto `The X`, and Prodigy /
+        # The Prodigy are separate Discogs artists), so withdrawn here.
+        self.assertFalse(dr._name_matches_credit("Prodigy", "The Prodigy"))
+        self.assertFalse(dr._name_matches_credit(
             "Notorious B.I.G.", "The Notorious B.I.G_"))
+
+    def test_the_inverted_article_rung_is_untouched(self):
+        # The mirror previously lacked this entirely -- a pre-existing drift.
+        self.assertTrue(
+            dr._name_matches_credit("The Beach Boys", "Beach Boys, The"))
+
+    def test_the_disambiguation_suffix_is_ignored(self):
+        # Also missing from the mirror before: Discogs writes "Alice Cooper
+        # (2)", a folder never carries the suffix.
+        self.assertTrue(
+            dr._name_matches_credit("Alice Cooper (2)", "Alice Cooper"))
+
+    def test_spelling_rungs_reach_every_pass_not_just_the_first(self):
+        # The mirror compared credit components with a bare lookup key, so
+        # the apostrophe fold stopped at the whole-name pass. The CLI routes
+        # every pass through _name_matches_bare; now so does this.
+        self.assertTrue(dr._name_matches_credit(
+            "Stereo MC's", "Chase & Status, Stereo MCs"))
 
     def test_a_and_an_are_never_stripped(self):
         self.assertFalse(dr._name_matches_credit("The Cure", "Cure, A"))
@@ -98,9 +119,103 @@ class ApiNameIsItselfACreditTest(unittest.TestCase):
         self.assertFalse(
             dr._name_matches_credit("Earth, Wind & Fire", "Earth"))
 
+    def test_a_shared_fragment_is_not_enough(self):
+        # Subset, not overlap -- see the CLI. "both sides split" is not a
+        # guard, because a comma-bearing artist name splits too.
+        self.assertFalse(dr._name_matches_credit(
+            "Earth, Wind & Fire", "Earth, Roots & Water"))
+        self.assertFalse(dr._name_matches_credit(
+            "Tyler, The Creator", "Frank Ocean, Tyler"))
+
     def test_api_name_is_not_split_on_ampersand(self):
         self.assertFalse(
             dr._name_matches_credit("Chase & Status", "Chase, Sub Focus"))
+
+
+class CliMirrorAgreementTest(unittest.TestCase):
+    """The mirror must agree with the CLI CASE FOR CASE.
+
+    Every test above restates an expectation by hand, which is exactly how
+    the mirror silently fell behind: it kept the whole-name rungs and left
+    the credit-split passes comparing with a bare lookup key, so the CLI
+    bound folders this diagnostic reported as mismatches -- false positives
+    in the one tool used to find real mis-bindings.
+
+    This test asserts nothing about what the right answer IS. It asserts the
+    two implementations return the same one, which is the only property a
+    hand-copied mirror actually needs.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_cli_helpers import _load_seekr_cli
+        cls.cli = _load_seekr_cli()
+
+    CASES = (
+        # whole-name rungs
+        ("$uicideboy$", "$UICIDEBOY$"),
+        ("Beyoncé", "Beyoncé"),
+        ("Alice Cooper (2)", "Alice Cooper"),
+        ("The Beach Boys", "Beach Boys, The"),
+        ("The Cure", "Cure, A"),
+        ("A Cure", "The Cure"),
+        # beets path map
+        ("R.E.M.", "R.E.M_"),
+        ("AC/DC", "AC_DC"),
+        ("Roni Size / Reprazent", "Roni Size _ Reprazent"),
+        ("Åre:gone", "Åre_gone"),
+        ("Special D.", "Special D_"),
+        ('Diego "El Cigala"', "Diego _El Cigala_"),
+        (" -Foo", "_Foo"),
+        # the map must not run folder -> API
+        ("AC", "AC_DC"),
+        ("Dev Null", "Dev_Null"),
+        # spelling fold, at every pass and not just the first
+        ("Stereo MC's", "Stereo MCs"),
+        ("Stereo MC's", "Chase & Status, Stereo MCs"),
+        ("The B-52's", "The B‐52s"),
+        ("Stereo MCs", "Stereo MDs"),
+        # no leading-article rung on either side
+        ("Prodigy", "The Prodigy"),
+        ("Notorious B.I.G.", "The Notorious B.I.G_"),
+        ("The Beatles", "Beatles"),
+        # credit splitting, dir side
+        ("$uicideboy$", "$uicideboy$, Germ"),
+        ("Germ", "$uicideboy$, Germ"),
+        ("Ben Sims", "Ben Sims _ Mark Broom"),
+        ("Chase & Status", "Chase, Sub Focus"),
+        # credit splitting, API side (subset, not overlap)
+        ("Captain Hook, Freedom Fighters",
+         "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"),
+        ("Captain Hook, Freedom Fighters", "Freedom Fighters, Captain Hook"),
+        ("Captain Hook, Freedom Fighters", "Captain Hook, Freedom Fighters, Astrix"),
+        ("Earth, Wind & Fire", "Earth, Roots & Water"),
+        ("Earth, Wind & Fire", "Earth"),
+        ("Tyler, The Creator", "Frank Ocean, Tyler"),
+        ("Crosby, Stills & Nash", "Crosby, Somebody"),
+        # plain negatives and degenerate input
+        ("Anime", "Anima"),
+        ("Sound Era",
+         "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"),
+        ("", "Whoever"),
+        ("Whoever", ""),
+    )
+
+    def test_credit_matcher_agrees_case_for_case(self):
+        for api, folder in self.CASES:
+            with self.subTest(f"{api!r} / {folder!r}"):
+                self.assertEqual(
+                    dr._name_matches_credit(api, folder),
+                    self.cli._name_matches_credit(api, folder),
+                )
+
+    def test_beets_pathsafe_agrees(self):
+        for name in ("R.E.M.", "AC/DC", " -Foo", "-Foo", ".hidden",
+                     "Nu:Logic", 'Diego "El Cigala"', "Roni Size / Reprazent",
+                     "Fred again..", "trailing   ", "   leading"):
+            with self.subTest(name):
+                self.assertEqual(dr._beets_pathsafe(name),
+                                 self.cli._beets_pathsafe(name))
 
 
 class RowsForTagIdsTest(unittest.TestCase):

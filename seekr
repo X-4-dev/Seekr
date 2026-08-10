@@ -1159,6 +1159,27 @@ def search_artist(c: SeekrClient, name: str) -> Any:
     return results[0]
 
 
+def _search_exactness_holds(api_name: str, dir_name: str) -> bool:
+    """`search_artist`'s OWN exactness test, re-applied by name.
+
+    `search_artist` returns two very different things through one return
+    type: a hit it certified `exact` against the query, and — when nothing
+    was exact — `results[0]`, a bare guess. The caller cannot tell them
+    apart, so the refusal gate in `_resolve_from_name` re-runs the test
+    rather than second-guessing it with a stricter comparison and throwing
+    away hits this layer had already validated.
+
+    Deliberately NOT used by `_name_matches_credit`: `normalize_title` drops
+    punctuation and underscores wholesale, which is right for "did this
+    answer my query" and wrong for the cross-namespace numeric-id collision
+    guard, where the folder name is the only thing separating two artists.
+    """
+    if not api_name or not dir_name:
+        return False
+    return (normalize_title(_strip_disambiguation(api_name))
+            == normalize_title(_strip_disambiguation(dir_name)))
+
+
 def _fetch_source_artist(c: SeekrClient, path: str) -> Any:
     """200 -> dict, 404 -> None, anything else -> _RequestFailed.
 
@@ -3643,6 +3664,15 @@ _PUNCT_VARIANTS = {
 
 
 def _name_matches(api_name: str, dir_name: str) -> bool:
+    """Exact compare, then the same compare on a spelling-normalised form.
+
+    NOT byte-exact any more, and this primitive is SHARED: it also compares
+    album titles in the numeric album-id tie-break, so the punctuation fold
+    reaches that path too. Intended there -- it turns "neither title
+    matches, decline" into "one matches, pick it" far more often than into
+    "both match, coin flip" -- but it is a real behaviour change to that
+    path, so it is pinned by its own tests rather than left implied.
+    """
     if not api_name or not dir_name:
         return False
     nfc = lambda s: unicodedata.normalize("NFC", s).casefold().strip()
@@ -3656,22 +3686,26 @@ def _name_matches(api_name: str, dir_name: str) -> bool:
     return bool(folded_api) and folded_api == folded_dir
 
 
-# Sources disagree about whether a band's leading article is part of its
-# name: Discogs files "Notorious B.I.G." for a folder written "The Notorious
-# B.I.G.". ONLY "The" is droppable. "A"/"An" are not, because "Cure, A"
-# un-inverts to "A Cure" and dropping every article would make that equal to
-# "The Cure" -- two different artists collapsed by a normalisation.
-_LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
-
-
-def _strip_leading_the(name: str) -> str:
-    """`name` without a leading "The ", or unchanged when there is none.
-
-    Never returns empty: an artist actually called "The" keeps its name
-    rather than folding onto every other name that strips to nothing.
-    """
-    stripped = _LEADING_THE_RE.sub("", name or "", count=1).strip()
-    return stripped or (name or "")
+# NO leading-article rung, deliberately. Sources DO disagree about whether
+# a band's "The" is part of its name -- Discogs files "Notorious B.I.G."
+# for a folder written "The Notorious B.I.G." -- and dropping it from both
+# sides recovers those. It was tried and removed, because nothing local
+# separates "the source omitted the article" from "these are two different
+# artists", and `X` / `The X` is a POPULATED collision class: Prodigy,
+# Verve, Band, Who and Doors all exist under both spellings as separate
+# Discogs artists.
+#
+# That is disqualifying here because `_name_matches_credit` is not a name
+# nicety -- it is the cross-namespace collision guard for numeric tag ids,
+# and `_cache_hit_for_tag_id` binds on it with NO API call at all. The rung
+# turned "folder `The Prodigy`, numeric tag that is the rapper Prodigy's id
+# in the other namespace" into a silent bind under the wrong artist. In
+# `_resolve_tag_id` it also widened clean single-source resolves into
+# `tag_resolve_numeric_ambiguous`, whose tie-break deterministically
+# prefers Discogs -- flipping a previously-correct Deezer bind.
+#
+# The ladder's own rule is "add a tighter rung; do NOT widen an existing
+# one". Restoring this needs a signal the folder name does not carry.
 
 
 # A library-catalogue folder name moves a leading article to the end:
@@ -3694,16 +3728,20 @@ _INVERTED_ARTICLE_RE = re.compile(
 # host and cannot import beets. If a site overrides `replace`, this stops
 # matching that site's folders -- it can only ever fail to match, never
 # match the wrong artist, because the compare is still an equality.
+#
+# The ORDER is beets' own and is load-bearing: `^-` runs LAST, after the
+# whitespace strips, so " -Foo" reaches the filesystem as "_Foo" and not
+# "-Foo". A tuple holding the same rules in a different order is a silent
+# divergence from the only thing this table is for.
 _BEETS_PATH_REPLACE = (
-    (re.compile(r"[<>:\?\*\|]"), "_"),
-    (re.compile(r"\""), "_"),
     (re.compile(r"[\\/]"), "_"),
     (re.compile(r"^\."), "_"),
-    (re.compile(r"\.$"), "_"),
     (re.compile(r"[\x00-\x1f]"), "_"),
-    (re.compile(r"^-"), "_"),
+    (re.compile(r"[<>:\"\?\*\|]"), "_"),
+    (re.compile(r"\.$"), "_"),
     (re.compile(r"\s+$"), ""),
     (re.compile(r"^\s+"), ""),
+    (re.compile(r"^-"), "_"),
 )
 
 
@@ -3863,19 +3901,6 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     uninverted = _uninvert_article(dir_name)
     if uninverted is not None and _name_matches_bare(api_name, uninverted):
         return True
-    # Deliberately here and NOT inside the split loop below: the article rung
-    # is about how a whole artist name is written, not about the pieces of a
-    # collaboration. Applied per-component it would let "The Cure" be
-    # satisfied by the "Cure" in "Cure, A" -- which un-inverts to "A Cure",
-    # a different artist.
-    the_api = _strip_leading_the(api_name)
-    for candidate in (dir_name, uninverted):
-        if candidate is None:
-            continue
-        the_dir = _strip_leading_the(candidate)
-        if ((the_api != api_name or the_dir != candidate)
-                and _name_matches_bare(the_api, the_dir)):
-            return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(_name_matches_bare(api_name, p)
@@ -3893,15 +3918,24 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     # "Chase & Status" be satisfied by a folder crediting "Chase" -- the
     # regression the dir-side ladder already exists to prevent.
     #
-    # BOTH sides must split, and that guard is what keeps this sound rather
-    # than a wildcard: "Earth, Wind & Fire" is one artist whose name contains
-    # a comma, and a folder named for a single credit must never be satisfied
-    # by one fragment of it.
+    # EVERY credit the source names must be present in the folder. "both
+    # sides split" is NOT the guard it reads as: "Earth, Wind & Fire"
+    # contains a comma, so it splits too, and an any() over the cross
+    # product then made ONE shared fragment enough -- "Earth, Wind & Fire"
+    # was satisfied by the folder "Earth, Roots & Water", and "Tyler, The
+    # Creator" by any folder crediting a Tyler. Since this same function is
+    # the gate on the name-search guess, that re-opened the exact hole the
+    # gate was added to close.
+    #
+    # Subset admits the measured case and nothing looser: Deezer's
+    # pseudo-artist "Captain Hook, Freedom Fighters" has both of its credits
+    # present in the folder, while a single artist whose own name carries a
+    # comma names credits the folder does not.
     api_parts = [p for p in _CREDIT_LIST_SEP_RE.split(api_name) if p.strip()]
     dir_parts = [p for p in _CREDIT_LIST_SEP_RE.split(dir_name) if p.strip()]
     if len(api_parts) > 1 and len(dir_parts) > 1:
-        return any(_name_matches_bare(a, d)
-                   for a in api_parts for d in dir_parts)
+        return all(any(_name_matches_bare(a, d) for d in dir_parts)
+                   for a in api_parts)
     return False
 
 
@@ -5361,16 +5395,33 @@ def _resolve_from_name(
     # to "Sound Era" -- a wrong owner written silently, where a refusal is at
     # least visible in the fallback report as `unresolved`.
     #
-    # Measured over the 2026-08-09 dry run: 14 of 97 name-search bindings are
-    # refused. Roughly half are contamination (Ray Charles & Milt Jackson ->
-    # "Skeeter Best", Ferr By Ferry Corsten -> "Ferry Maat"); the rest are
-    # right answers spelled differently ("Stereo MCs" vs "Stereo MC's") and
-    # are recovered by making _name_matches_credit better, which lifts the
-    # tag path by exactly the same amount.
-    if not _name_matches_credit(match.get("name", ""), dir_name):
+    # Measured over the 2026-08-09 dry run: 14 of 97 name-search bindings
+    # were refused, 10 after the spelling rungs landed. Roughly half are
+    # contamination (Ray Charles & Milt Jackson -> "Skeeter Best", Ferr By
+    # Ferry Corsten -> "Ferry Maat"); the rest were right answers spelled
+    # differently ("Stereo MCs" vs "Stereo MC's").
+    #
+    # BOTH figures are now STALE and must not be quoted: the leading-article
+    # rung has since been withdrawn (it collapsed `X` onto `The X`) and the
+    # `_search_exactness_holds` arm below was added. The refusal count moves
+    # in both directions and only a live re-run can say where it lands.
+    #
+    # `_search_exactness_holds` is the second half of the gate, and it is not
+    # a loosening: `search_artist` ALREADY applied a name test to certify a
+    # hit `exact` (normalize_title, which folds diacritics and "&"/"and").
+    # Refusing on the stricter `artist_lookup_key` alone therefore discarded
+    # hits the layer above had positively validated -- folder `Motorhead` ->
+    # `Motörhead`, `Simon and Garfunkel` -> `Simon & Garfunkel` -- costing
+    # every folder in an `asciify_paths` collection. A gate must not be
+    # stricter than the test that already passed upstream. The contamination
+    # this refusal exists to stop is untouched: "Sound Era", "Skeeter Best"
+    # and "Ferry Maat" fail both tests.
+    api_name = match.get("name", "")
+    if not (_name_matches_credit(api_name, dir_name)
+            or _search_exactness_holds(api_name, dir_name)):
         _bump(ctx, "name_search_name_mismatch")
         log.info("refusing Discogs name-search guess %r for %s",
-                 match.get("name"), dir_name)
+                 api_name, dir_name)
         return None
     discogs_id = int(match["discogs_id"])
     return ResolvedArtist(

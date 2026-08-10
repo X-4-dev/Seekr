@@ -1215,6 +1215,73 @@ class ResolveFromNameGuessCheckTest(unittest.TestCase):
                 self.assertEqual(result.discogs_id, 42)
                 self.assertIsNone(ctx.stats.get("name_search_name_mismatch"))
 
+    def test_the_gate_is_not_stricter_than_search_artist_itself(self):
+        """`search_artist` returns two different things through one return
+        type: a hit it CERTIFIED exact against the query (normalize_title --
+        NFKD, combining marks stripped, "&" -> "and", punctuation dropped),
+        and, when nothing was exact, a bare `results[0]` guess.
+
+        The caller cannot tell them apart, so gating on the much stricter
+        `artist_lookup_key` alone threw away hits the layer above had
+        positively validated -- every folder in an `asciify_paths` collection,
+        and every folder spelling "and" out. A gate must not be stricter than
+        the test that already passed upstream.
+        """
+        for dirname, name in (
+            ("Motorhead", "Motörhead"),
+            ("Simon and Garfunkel", "Simon & Garfunkel"),
+            ("Beyonce", "Beyoncé"),
+        ):
+            with self.subTest(dirname):
+                ctx = self._ctx()
+                with patch.object(
+                    cli, "search_artist",
+                    return_value={"discogs_id": 42, "name": name,
+                                  "thumb": None},
+                ):
+                    result = cli._resolve_from_name(ctx, dirname)
+                self.assertIsNotNone(result)
+                self.assertIsNone(ctx.stats.get("name_search_name_mismatch"))
+
+    def test_contamination_fails_both_halves_of_the_gate(self):
+        """The looser second arm must not re-open the hole. Every hit the
+        2026-08-09 dry run bound wrongly fails `normalize_title` too."""
+        for dirname, name in (
+            ("Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters",
+             "Sound Era"),
+            ("Ray Charles & Milt Jackson", "Skeeter Best"),
+            ("Ferr By Ferry Corsten", "Ferry Maat"),
+        ):
+            with self.subTest(name):
+                ctx = self._ctx()
+                with patch.object(
+                    cli, "search_artist",
+                    return_value={"discogs_id": 42, "name": name,
+                                  "thumb": None},
+                ):
+                    result = cli._resolve_from_name(ctx, dirname)
+                self.assertIsNone(result)
+                self.assertEqual(
+                    ctx.stats.get("name_search_name_mismatch"), 1)
+
+    def test_search_exactness_is_not_wired_into_the_credit_matcher(self):
+        """Scoped to this gate ON PURPOSE. `normalize_title` drops
+        punctuation and underscores wholesale, which is right for "did this
+        answer my query" and wrong for `_name_matches_credit`, whose job at
+        `_cache_hit_for_tag_id` is to keep a numeric id from binding to the
+        other namespace's artist -- there the folder name is the only thing
+        separating two artists, and "_" is load-bearing."""
+        self.assertTrue(cli._search_exactness_holds("AC/DC", "ACDC"))
+        self.assertFalse(cli._name_matches_credit("AC/DC", "ACDC"))
+        self.assertTrue(cli._search_exactness_holds("R.E.M.", "REM"))
+        self.assertFalse(cli._name_matches_credit("R.E.M.", "REM"))
+        # And the looser arm is still not a "_"-wildcard: normalize_title
+        # DELETES "_" rather than folding it to a space, so the strings beets
+        # could not have produced fail both halves of the gate.
+        self.assertFalse(cli._search_exactness_holds("Dev Null", "Dev_Null"))
+        self.assertFalse(cli._name_matches_credit("Dev Null", "Dev_Null"))
+        self.assertFalse(cli._search_exactness_holds("AC", "AC_DC"))
+
 
 class NameMatchesTest(unittest.TestCase):
     def test_exact_case_insensitive(self):
@@ -1679,14 +1746,45 @@ class PunctuationVariantTest(unittest.TestCase):
         self.assertTrue(
             cli._name_matches_credit("The B-52's", "The B‐52s"))
 
-    def test_leading_the_may_be_absent_from_the_source(self):
-        # Discogs files the artist as "Notorious B.I.G."; the folder is
-        # "The Notorious B.I.G." -- and beets wrote its trailing dot as "_",
-        # so this needs the article rung and the path rung together.
-        self.assertTrue(cli._name_matches_credit(
-            "Notorious B.I.G.", "The Notorious B.I.G_"))
+    def test_there_is_no_leading_article_rung(self):
+        """The rung that dropped a leading "The" from BOTH sides is WITHDRAWN.
+
+        It was added for the real case where Discogs files "Notorious B.I.G."
+        against a folder written "The Notorious B.I.G.". But nothing in a
+        folder name separates "the source omitted the article" from "these
+        are two different artists", and `X` / `The X` is a populated
+        collision class -- every pair below is two SEPARATE Discogs artists.
+
+        That is disqualifying because this function is not a name nicety: it
+        is the cross-namespace collision guard for numeric tag ids, and
+        `_cache_hit_for_tag_id` binds on it with no API call at all. The rung
+        turned a numeric-id collision on a `The X` folder into a silent bind
+        under the wrong artist, and widened clean single-source resolves in
+        `_resolve_tag_id` into the `prefer Discogs` coin flip.
+
+        Restoring it needs a signal the folder does not carry. Recovering
+        "Notorious B.I.G." this way costs more than it buys.
+        """
+        for api, folder in (
+            ("Prodigy", "The Prodigy"),
+            ("Verve", "The Verve"),
+            ("Band", "The Band"),
+            ("Who", "The Who"),
+            ("Doors", "The Doors"),
+            ("Notorious B.I.G.", "The Notorious B.I.G_"),
+            ("The Beatles", "Beatles"),
+        ):
+            with self.subTest(f"{api} / {folder}"):
+                self.assertFalse(cli._name_matches_credit(api, folder))
+
+    def test_the_inverted_article_rung_is_untouched(self):
+        """Withdrawing the article rung must not cost the INVERSION rung --
+        a different thing, and the one with measured yield (9 of the 70
+        artists in B0's priority bucket). "Beach Boys, The" is one artist
+        written back-to-front by a library cataloguer, not a credit, and the
+        folder still carries the article either way."""
         self.assertTrue(
-            cli._name_matches_credit("The Beatles", "Beatles"))
+            cli._name_matches_credit("The Beach Boys", "Beach Boys, The"))
 
     def test_a_and_an_are_never_stripped(self):
         # The guard. "A Cure" is not "The Cure", and a folder filed as
@@ -1746,6 +1844,41 @@ class ApiNameIsItselfACreditTest(unittest.TestCase):
             cli._name_matches_credit("Earth, Wind & Fire", "Earth"))
         self.assertFalse(
             cli._name_matches_credit("Earth, Wind & Fire", "Wind & Fire"))
+
+    def test_a_shared_fragment_is_not_enough(self):
+        """The rung is a SUBSET test, not an overlap test.
+
+        "both sides must split" reads like a guard and is not one: "Earth,
+        Wind & Fire" contains a comma, so it splits too. With an any() over
+        the cross product, one shared fragment was enough -- and every
+        artist whose own name carries a comma became a wildcard against
+        every comma-bearing folder. Because this same function is the gate
+        on the name-search guess in `_resolve_from_name`, that re-opened the
+        exact hole the gate was added to close: a Discogs top hit named
+        "X, Y" was accepted for any folder crediting X or Y.
+
+        EVERY credit the source names must be present in the folder.
+        """
+        for api, folder in (
+            ("Earth, Wind & Fire", "Earth, Roots & Water"),
+            ("Tyler, The Creator", "Frank Ocean, Tyler"),
+            ("Tyler, The Creator", "Tyler, Somebody Else"),
+            ("Crosby, Stills & Nash", "Crosby, Somebody"),
+        ):
+            with self.subTest(f"{api} / {folder}"):
+                self.assertFalse(cli._name_matches_credit(api, folder))
+
+    def test_subset_still_admits_the_measured_case(self):
+        # The guard above must not cost the case the rung exists for: both
+        # of Deezer 1467795's credits ARE present in the folder.
+        self.assertTrue(cli._name_matches_credit(
+            "Captain Hook, Freedom Fighters",
+            "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"))
+        # A folder crediting MORE people than the source names is still a
+        # match -- that is the collaboration-folder case in the first place.
+        self.assertTrue(cli._name_matches_credit(
+            "Captain Hook, Freedom Fighters",
+            "Captain Hook, Freedom Fighters, Astrix"))
 
     def test_api_name_is_not_split_on_ampersand(self):
         # Only the list rung (", ;") splits the API side. "&" sits inside an
@@ -1860,12 +1993,47 @@ class BeetsPathSanitisedFolderTest(unittest.TestCase):
         self.assertTrue(cli._name_matches_credit("Ben Sims", "Ben Sims _ Mark Broom"))
         self.assertTrue(cli._name_matches_credit("Mark Broom", "Ben Sims _ Mark Broom"))
 
-    def test_the_ALBUM_title_path_is_deliberately_unchanged(self):
+    def test_the_ALBUM_title_path_does_not_get_the_PATH_rung(self):
         """`_name_matches` also compares album titles, a different population
-        with its own counter (album_tag_resolve_title_mismatch). The
-        primitive stays exact; only the artist-credit path learns the rule."""
+        with its own counter (album_tag_resolve_title_mismatch). The beets
+        path map is NOT applied there; only the artist-credit path gets it."""
         self.assertFalse(cli._name_matches("R.E.M.", "R.E.M_"))
         self.assertFalse(cli._name_matches("AC/DC", "AC_DC"))
+
+    def test_but_the_SPELLING_fold_does_reach_album_titles(self):
+        """The honest half of the statement above. `_name_matches` is no
+        longer a byte-exact compare -- it folds apostrophes and Unicode
+        dashes -- and it is the shared primitive, so the album-title
+        tie-break in `_resolve_album_tag_id` folds too.
+
+        Intended: it turns "neither title matches, decline" into "one
+        matches, pick it" far more often than into "both match, coin flip".
+        Pinned here rather than left implied, because the comment that used
+        to say "the primitive stays exact" was no longer true of it.
+        """
+        self.assertTrue(cli._name_matches("Rockin' Chair", "Rockin Chair"))
+        self.assertTrue(cli._name_matches("Sgt. Pepper‐s", "Sgt. Pepper-s"))
+        # Still not a free-for-all: a letter difference is still a mismatch,
+        # and a title that folds to nothing must not equal another.
+        self.assertFalse(cli._name_matches("Rockin' Chair", "Rockin Chairs"))
+        self.assertFalse(cli._name_matches("'", "’’"))
+
+    def test_the_beets_map_keeps_beets_own_ORDER(self):
+        """The table's whole value is being byte-identical to beets, and
+        order is part of that: beets applies `^-` LAST, after `\\s+$` and
+        `^\\s+`, so a name that begins with whitespace-then-hyphen has the
+        space stripped first and the hyphen replaced second. Applying `^-`
+        early leaves "-Foo", which is not a directory beets ever wrote."""
+        self.assertEqual(cli._beets_pathsafe(" -Foo"), "_Foo")
+        self.assertEqual(cli._beets_pathsafe("-Foo"), "_Foo")
+        # The rest of the map, unchanged.
+        self.assertEqual(cli._beets_pathsafe("R.E.M."), "R.E.M_")
+        self.assertEqual(cli._beets_pathsafe(".hidden"), "_hidden")
+        self.assertEqual(cli._beets_pathsafe("Nu:Logic"), "Nu_Logic")
+        self.assertEqual(cli._beets_pathsafe('Diego "El Cigala"'),
+                         "Diego _El Cigala_")
+        self.assertEqual(cli._beets_pathsafe("Roni Size / Reprazent"),
+                         "Roni Size _ Reprazent")
 
 
 def _ctx():
