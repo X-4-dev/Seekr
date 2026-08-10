@@ -1020,6 +1020,47 @@ class RenderImportSummaryTest(unittest.TestCase):
         self.assertNotIn("UNMATCHED ALBUMS", body)
 
 
+class RefusedGuessesInSummaryTest(unittest.TestCase):
+    """A refused name-search guess leaves the folder unresolved, so it is
+    absent from albums_resolved_via_name_search. The P0.4 fallback rate is
+    read against thresholds fixed in advance (>5% / >20%), and a rate that
+    fell because guesses were refused is not the same result as a rate that
+    fell because tags started binding. Say so where the rate is printed."""
+
+    @staticmethod
+    def _body(**stats):
+        return cli._render_import_summary(
+            music_root=Path("/music"), dry_run=True, workers=1,
+            monitor_mode="all", rebuild_cache=False,
+            total_artists=1, total_albums=1, stats=stats, unmatched=[])
+
+    def test_refusals_are_called_out_beside_the_fallback_rate(self):
+        body = self._body(albums_resolved_via_tags=90,
+                          albums_tag_ids_unresolvable=10,
+                          albums_resolved_via_name_search=5,
+                          name_search_name_mismatch=14)
+        self.assertIn("14", body)
+        self.assertIn("refused", body.lower())
+
+    def test_silent_when_nothing_was_refused(self):
+        body = self._body(albums_resolved_via_tags=90,
+                          albums_tag_ids_unresolvable=10,
+                          albums_resolved_via_name_search=5,
+                          name_search_name_mismatch=0)
+        self.assertNotIn("refused", body.lower())
+
+
+class NameSearchRefusalIsNotDegradedTest(unittest.TestCase):
+    """A refused guess is the scan working, not a scan whose results are
+    incomplete. _DEGRADED_COUNTERS exists to flag transport failures that
+    make a run non-authoritative; firing the banner on a correct refusal
+    would dilute the one signal that says "re-run before believing this"."""
+
+    def test_refusal_counter_does_not_fire_the_degraded_banner(self):
+        keys = {k for k, _, _ in cli._DEGRADED_COUNTERS}
+        self.assertNotIn("name_search_name_mismatch", keys)
+
+
 class DefaultSummaryPathTest(unittest.TestCase):
     def test_returns_existing_directory(self):
         path = cli._default_summary_path()
@@ -1120,6 +1161,59 @@ class ResolveFromNameSkipTest(unittest.TestCase):
         m.assert_called_once()
         self.assertEqual(result.discogs_id, 1)
         self.assertEqual(ctx.stats.get("albums_skipped_compilation_name"), None)
+
+
+class ResolveFromNameGuessCheckTest(unittest.TestCase):
+    """The name-search fallback took Discogs' top hit unconditionally.
+
+    Every other resolver in the CLI arrives holding a fact off the files'
+    own tags and must clear an exact name check; this one arrives holding a
+    guess and cleared nothing. The two paths were inverted relative to their
+    evidence, so a correct tag id rejected for a name variation lost to a
+    fabricated match: `Captain Hook, Freedom Fighters, Captain Hook, Freedom
+    Fighters` was handed to Discogs whole, and its nearest release-text hit
+    -- "Sound Era" -- was bound to the album.
+    """
+
+    @staticmethod
+    def _ctx():
+        return SimpleNamespace(stats={}, stats_lock=threading.Lock(), client=None)
+
+    def test_guess_unrelated_to_the_folder_is_refused(self):
+        ctx = self._ctx()
+        with patch.object(
+            cli, "search_artist",
+            return_value={"discogs_id": 7608501, "name": "Sound Era",
+                          "thumb": None},
+        ):
+            result = cli._resolve_from_name(
+                ctx,
+                "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters")
+        self.assertIsNone(result)
+        self.assertEqual(ctx.stats.get("name_search_name_mismatch"), 1)
+
+    def test_guess_matching_a_credit_component_is_kept(self):
+        # The check is the same one the tag path applies, so everything the
+        # credit ladder already tolerates still binds: a component of a
+        # collaboration folder, an inverted article, beets' path sanitisation.
+        for dirname, name in (
+            ("$uicideboy$, Germ", "Germ"),
+            ("Beach Boys, The", "The Beach Boys"),
+            ("Alice in Chains", "Alice In Chains"),
+            ("R.E.M_", "R.E.M."),
+            ("Alice Cooper", "Alice Cooper (2)"),
+        ):
+            with self.subTest(dirname):
+                ctx = self._ctx()
+                with patch.object(
+                    cli, "search_artist",
+                    return_value={"discogs_id": 42, "name": name,
+                                  "thumb": None},
+                ):
+                    result = cli._resolve_from_name(ctx, dirname)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.discogs_id, 42)
+                self.assertIsNone(ctx.stats.get("name_search_name_mismatch"))
 
 
 class NameMatchesTest(unittest.TestCase):
@@ -1558,6 +1652,111 @@ class NameMatchesCreditTest(unittest.TestCase):
                 self.assertEqual(
                     dr._name_matches_credit(api, dirname),
                     cli._name_matches_credit(api, dirname))
+
+
+class PunctuationVariantTest(unittest.TestCase):
+    """Spelling variants that are not different artists.
+
+    These surfaced as the measured COST of making the name-search fallback
+    check its own guess: refusing a hit that does not string-equal the folder
+    also refuses correct answers spelled differently. Every rung here lifts
+    the tag path by exactly the same amount it lifts the guess path, so the
+    right order was to close them before deploying the refusal.
+    """
+
+    def test_apostrophe_is_not_a_distinction(self):
+        # Discogs writes "Stereo MC's"; the folder is "Stereo MCs".
+        self.assertTrue(cli._name_matches_credit("Stereo MC's", "Stereo MCs"))
+        self.assertTrue(cli._name_matches_credit("Stereo MCs", "Stereo MC's"))
+
+    def test_unicode_apostrophe_matches_the_ascii_one(self):
+        self.assertTrue(
+            cli._name_matches_credit("Stereo MC’s", "Stereo MC's"))
+
+    def test_unicode_dash_matches_ascii_hyphen(self):
+        # The folder carries U+2010 HYPHEN, Discogs an ASCII "-". Combined
+        # with the apostrophe rung this is the real "The B-52's" folder.
+        self.assertTrue(
+            cli._name_matches_credit("The B-52's", "The B‐52s"))
+
+    def test_leading_the_may_be_absent_from_the_source(self):
+        # Discogs files the artist as "Notorious B.I.G."; the folder is
+        # "The Notorious B.I.G." -- and beets wrote its trailing dot as "_",
+        # so this needs the article rung and the path rung together.
+        self.assertTrue(cli._name_matches_credit(
+            "Notorious B.I.G.", "The Notorious B.I.G_"))
+        self.assertTrue(
+            cli._name_matches_credit("The Beatles", "Beatles"))
+
+    def test_a_and_an_are_never_stripped(self):
+        # The guard. "A Cure" is not "The Cure", and a folder filed as
+        # "Cure, A" un-inverts to exactly that. Only "The" is droppable;
+        # stripping every article collapses two different artists.
+        self.assertFalse(cli._name_matches_credit("The Cure", "Cure, A"))
+        self.assertFalse(cli._name_matches_credit("A Cure", "The Cure"))
+
+    def test_the_is_not_dropped_from_a_credit_component(self):
+        # The article rung is about how a whole artist name is written, not
+        # about the pieces of a collaboration. Applying it inside the credit
+        # split would let "The Cure" be satisfied by the "Cure" in "Cure, A".
+        self.assertFalse(
+            cli._name_matches_credit("The Cure", "Cure, Aphex Twin"))
+
+    def test_still_rejects_genuinely_different_names(self):
+        self.assertFalse(cli._name_matches_credit("Anime", "Anima"))
+        self.assertFalse(cli._name_matches_credit("Stereo MCs", "Stereo MDs"))
+
+
+class ApiNameIsItselfACreditTest(unittest.TestCase):
+    """The credit splitter split the DIRECTORY name only, and compared each
+    part against the API name whole. That cannot work when the source's own
+    artist name is itself a multi-credit string -- which Deezer mints
+    routinely as a collaboration pseudo-artist.
+
+    Real case from the 2026-08-09 dry run: the files carried Deezer artist
+    1467795, whose name is literally "Captain Hook, Freedom Fighters". The
+    folder is that credit written twice. No single directory component can
+    ever equal a comma-joined API name, so a correct, explicit tag id was
+    rejected as tag_resolve_name_mismatch and the folder fell through to a
+    Discogs name search that bound the album to an unrelated "Sound Era".
+    """
+
+    def test_multi_credit_api_name_matches_a_doubled_folder(self):
+        self.assertTrue(cli._name_matches_credit(
+            "Captain Hook, Freedom Fighters",
+            "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"))
+        self.assertTrue(cli._name_matches_credit(
+            "Egyptian Empire, Tim Taylor (Missile Records)",
+            "Egyptian Empire, Tim Taylor (Missile Records), "
+            "Egyptian Empire, Tim Taylor (Missile Records)"))
+
+    def test_multi_credit_api_name_matches_a_reordered_folder(self):
+        # The folder need not be a doubling; it need only credit the same
+        # people. Splitting both sides makes the compare order-insensitive.
+        self.assertTrue(cli._name_matches_credit(
+            "Captain Hook, Freedom Fighters",
+            "Freedom Fighters, Captain Hook"))
+
+    def test_single_credit_folder_never_splits_the_api_name(self):
+        # The guard that keeps this rung tight. "Earth, Wind & Fire" is ONE
+        # artist whose name contains a comma; a folder named for a single
+        # credit must not be satisfied by one fragment of it, or every
+        # comma-bearing artist name becomes a wildcard.
+        self.assertFalse(
+            cli._name_matches_credit("Earth, Wind & Fire", "Earth"))
+        self.assertFalse(
+            cli._name_matches_credit("Earth, Wind & Fire", "Wind & Fire"))
+
+    def test_api_name_is_not_split_on_ampersand(self):
+        # Only the list rung (", ;") splits the API side. "&" sits inside an
+        # artist's own name far more often than it joins two, so splitting
+        # the API name there would let "Chase & Status" satisfy a folder
+        # that merely credits "Chase" -- the regression the dir-side ladder
+        # already exists to prevent.
+        self.assertFalse(
+            cli._name_matches_credit("Chase & Status", "Chase, Sub Focus"))
+        self.assertFalse(
+            cli._name_matches_credit("Camo & Krooked", "Camo, Metrik"))
 
 
 class BeetsPathSanitisedFolderTest(unittest.TestCase):

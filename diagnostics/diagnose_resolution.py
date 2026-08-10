@@ -156,6 +156,33 @@ def _beets_pathsafe(name: str) -> str:
     return out
 
 
+# Spelling variants that are not different artists — mirror of seekr's
+# _PUNCT_VARIANTS. Dashes normalise onto "-"; apostrophes are dropped, since
+# the two spellings differ by the character's presence ("Stereo MC's" vs
+# "Stereo MCs"). Nothing here can merge names differing by a letter.
+_PUNCT_VARIANTS = {
+    0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2013: "-", 0x2014: "-",
+    0x2015: "-", 0x2212: "-",
+    0x0027: None, 0x2018: None, 0x2019: None, 0x02BC: None, 0x00B4: None,
+    0x0060: None,
+}
+
+# ONLY "The" is droppable — mirror of seekr's _LEADING_THE_RE. "A"/"An" are
+# not: "Cure, A" un-inverts to "A Cure", and dropping every article would
+# collapse it onto "The Cure".
+_LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
+
+
+def _punct_key(name: str) -> str:
+    """artist_lookup_key with the spelling variants folded out."""
+    return artist_lookup_key(name).translate(_PUNCT_VARIANTS)
+
+
+def _strip_leading_the(name: str) -> str:
+    stripped = _LEADING_THE_RE.sub("", name or "", count=1).strip()
+    return stripped or (name or "")
+
+
 def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     """True if api_name equals the folder name, or — for a collaboration folder
     that parses into several credited artists — any one component. Mirror of
@@ -172,6 +199,18 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
         return True
     if artist_lookup_key(_beets_pathsafe(api_name)) == dir_key:
         return True
+    folded_dir = _punct_key(dir_name)
+    if folded_dir and (_punct_key(api_name) == folded_dir
+                       or _punct_key(_beets_pathsafe(api_name)) == folded_dir):
+        return True
+    # Whole-name only, never per credit component — see the CLI.
+    the_api, the_dir = _strip_leading_the(api_name), _strip_leading_the(dir_name)
+    if (the_api != api_name or the_dir != dir_name):
+        the_dir_key = _punct_key(the_dir)
+        if the_dir_key and (_punct_key(the_api) == the_dir_key
+                            or _punct_key(_beets_pathsafe(the_api))
+                            == the_dir_key):
+            return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(
@@ -180,6 +219,19 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
                 == artist_lookup_key(p)
                 for p in parts):
             return True
+    # The SOURCE name may itself be a multi-credit string -- Deezer mints a
+    # collaboration pseudo-artist routinely -- so no single folder component
+    # can equal it. Split both sides, at the list rung only, and only when
+    # both actually split: "Earth, Wind & Fire" is one artist whose name
+    # contains a comma, and a single-credit folder must never be satisfied
+    # by a fragment of it. Mirrors the CLI.
+    api_parts = [p for p in _CREDIT_LIST_SEP_RE.split(api_name) if p.strip()]
+    dir_parts = [p for p in _CREDIT_LIST_SEP_RE.split(dir_name) if p.strip()]
+    if len(api_parts) > 1 and len(dir_parts) > 1:
+        return any(artist_lookup_key(a) == artist_lookup_key(d)
+                   or artist_lookup_key(_beets_pathsafe(a))
+                   == artist_lookup_key(d)
+                   for a in api_parts for d in dir_parts)
     return False
 
 

@@ -60,6 +60,49 @@ class NameMatchesCreditTest(unittest.TestCase):
         self.assertFalse(dr._name_matches_credit("Whoever", ""))
 
 
+class PunctuationVariantTest(unittest.TestCase):
+    """Mirror of the CLI's spelling rungs. A mirror that rejects what the
+    scan accepts reports a mismatch on correctly-bound folders."""
+
+    def test_apostrophe_is_not_a_distinction(self):
+        self.assertTrue(dr._name_matches_credit("Stereo MC's", "Stereo MCs"))
+
+    def test_unicode_dash_matches_ascii_hyphen(self):
+        self.assertTrue(
+            dr._name_matches_credit("The B-52's", "The B‐52s"))
+
+    def test_leading_the_may_be_absent_from_the_source(self):
+        self.assertTrue(dr._name_matches_credit(
+            "Notorious B.I.G.", "The Notorious B.I.G_"))
+
+    def test_a_and_an_are_never_stripped(self):
+        self.assertFalse(dr._name_matches_credit("The Cure", "Cure, A"))
+
+    def test_still_rejects_genuinely_different_names(self):
+        self.assertFalse(dr._name_matches_credit("Anime", "Anima"))
+
+
+class ApiNameIsItselfACreditTest(unittest.TestCase):
+    """This is a MIRROR of the CLI's matcher, and a mirror that lags reports
+    a mismatch on folders the real scan now binds -- a false positive in the
+    one tool used to find real ones. Deezer's collaboration pseudo-artists
+    (id 1467795 is named "Captain Hook, Freedom Fighters") make the source
+    name itself a multi-credit string, so both sides have to split."""
+
+    def test_multi_credit_api_name_matches_a_doubled_folder(self):
+        self.assertTrue(dr._name_matches_credit(
+            "Captain Hook, Freedom Fighters",
+            "Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters"))
+
+    def test_single_credit_folder_never_splits_the_api_name(self):
+        self.assertFalse(
+            dr._name_matches_credit("Earth, Wind & Fire", "Earth"))
+
+    def test_api_name_is_not_split_on_ampersand(self):
+        self.assertFalse(
+            dr._name_matches_credit("Chase & Status", "Chase, Sub Focus"))
+
+
 class RowsForTagIdsTest(unittest.TestCase):
     def _db(self, *, by_mb=None, by_discogs=None, by_deezer=None):
         db = dr._DB.__new__(dr._DB)  # bypass __init__ (no sqlite needed)

@@ -3622,11 +3622,56 @@ def _genres_from_id3(tags) -> list[str]:
     return out
 
 
+# Punctuation that two spellings of ONE artist disagree about. Folded only
+# after the plain compare has failed, so an exact match never pays for it.
+#
+# Dashes are NORMALISED (every Unicode dash becomes "-"): a folder carrying
+# U+2010 and a source carrying U+002D are the same name typed by different
+# tools. Apostrophes are DROPPED rather than normalised, because the two
+# spellings differ by the character's presence, not its codepoint --
+# "Stereo MC's" and "Stereo MCs" are one artist, and "The B-52's" reaches
+# the filesystem without its apostrophe as often as with it.
+#
+# Nothing here can merge two artists who differ by a LETTER; the compare is
+# still an equality, just on a spelling-normalised form.
+_PUNCT_VARIANTS = {
+    0x2010: "-", 0x2011: "-", 0x2012: "-", 0x2013: "-", 0x2014: "-",
+    0x2015: "-", 0x2212: "-",
+    0x0027: None, 0x2018: None, 0x2019: None, 0x02BC: None, 0x00B4: None,
+    0x0060: None,
+}
+
+
 def _name_matches(api_name: str, dir_name: str) -> bool:
     if not api_name or not dir_name:
         return False
     nfc = lambda s: unicodedata.normalize("NFC", s).casefold().strip()
-    return nfc(api_name) == nfc(dir_name)
+    api_key, dir_key = nfc(api_name), nfc(dir_name)
+    if api_key == dir_key:
+        return True
+    folded_api = api_key.translate(_PUNCT_VARIANTS)
+    folded_dir = dir_key.translate(_PUNCT_VARIANTS)
+    # A name made only of folded punctuation folds to nothing, and two
+    # nothings must not compare equal.
+    return bool(folded_api) and folded_api == folded_dir
+
+
+# Sources disagree about whether a band's leading article is part of its
+# name: Discogs files "Notorious B.I.G." for a folder written "The Notorious
+# B.I.G.". ONLY "The" is droppable. "A"/"An" are not, because "Cure, A"
+# un-inverts to "A Cure" and dropping every article would make that equal to
+# "The Cure" -- two different artists collapsed by a normalisation.
+_LEADING_THE_RE = re.compile(r"^the\s+", re.IGNORECASE)
+
+
+def _strip_leading_the(name: str) -> str:
+    """`name` without a leading "The ", or unchanged when there is none.
+
+    Never returns empty: an artist actually called "The" keeps its name
+    rather than folding onto every other name that strips to nothing.
+    """
+    stripped = _LEADING_THE_RE.sub("", name or "", count=1).strip()
+    return stripped or (name or "")
 
 
 # A library-catalogue folder name moves a leading article to the end:
@@ -3818,11 +3863,45 @@ def _name_matches_credit(api_name: str, dir_name: str) -> bool:
     uninverted = _uninvert_article(dir_name)
     if uninverted is not None and _name_matches_bare(api_name, uninverted):
         return True
+    # Deliberately here and NOT inside the split loop below: the article rung
+    # is about how a whole artist name is written, not about the pieces of a
+    # collaboration. Applied per-component it would let "The Cure" be
+    # satisfied by the "Cure" in "Cure, A" -- which un-inverts to "A Cure",
+    # a different artist.
+    the_api = _strip_leading_the(api_name)
+    for candidate in (dir_name, uninverted):
+        if candidate is None:
+            continue
+        the_dir = _strip_leading_the(candidate)
+        if ((the_api != api_name or the_dir != candidate)
+                and _name_matches_bare(the_api, the_dir)):
+            return True
     for sep in (_CREDIT_LIST_SEP_RE, _CREDIT_PUNCT_SEP_RE, _COLLAB_SEP_RE):
         parts = [p for p in sep.split(dir_name) if p.strip()]
         if len(parts) > 1 and any(_name_matches_bare(api_name, p)
                                   for p in parts):
             return True
+    # Last, and only after every whole-name compare above has failed: the
+    # SOURCE's own name may itself be a multi-credit string. Deezer mints a
+    # collaboration pseudo-artist routinely -- id 1467795 is literally named
+    # "Captain Hook, Freedom Fighters" -- and no single directory component
+    # can ever equal it, so the passes above reject a correct, explicit tag
+    # id and the folder falls through to a name search that guesses.
+    #
+    # Only the LIST rung splits the API side. "&" lives inside an artist's
+    # own name far more often than it joins two, so splitting there would let
+    # "Chase & Status" be satisfied by a folder crediting "Chase" -- the
+    # regression the dir-side ladder already exists to prevent.
+    #
+    # BOTH sides must split, and that guard is what keeps this sound rather
+    # than a wildcard: "Earth, Wind & Fire" is one artist whose name contains
+    # a comma, and a folder named for a single credit must never be satisfied
+    # by one fragment of it.
+    api_parts = [p for p in _CREDIT_LIST_SEP_RE.split(api_name) if p.strip()]
+    dir_parts = [p for p in _CREDIT_LIST_SEP_RE.split(dir_name) if p.strip()]
+    if len(api_parts) > 1 and len(dir_parts) > 1:
+        return any(_name_matches_bare(a, d)
+                   for a in api_parts for d in dir_parts)
     return False
 
 
@@ -4520,6 +4599,23 @@ def _render_import_summary(
                    "B0 becomes a project" if fallback > 5 else
                    "within tolerance")
         lines.append(f"    ^ rule fixed in advance: >5% / >20%  ->  {verdict}")
+    refused = stats.get("name_search_name_mismatch", 0)
+    if refused:
+        # A refused guess never reaches albums_resolved_via_name_search, so
+        # it depresses the rate above. A rate that fell because guesses were
+        # refused is NOT the same result as one that fell because tags
+        # started binding, and the thresholds were fixed in advance against
+        # the second reading. Print the count where the rate is read.
+        lines.append(
+            f"{'Name-search guesses refused':35} {refused}")
+        lines.append(
+            "    ^ these folders are UNRESOLVED, not bound — the search hit "
+            "did not match")
+        lines.append(
+            "      the folder. They are absent from the rate above; add them "
+            "back before")
+        lines.append(
+            "      comparing it with a run made before the check existed.")
     failures = sum(v for k, v in stats.items()
                    if k.startswith(("tag_resolve_api_failures",
                                     "name_search_api_failures",
@@ -5255,6 +5351,26 @@ def _resolve_from_name(
         return None
     if not match:
         _bump(ctx, "name_search_no_results")
+        return None
+    # The guess clears the same name check every tag-derived id must clear.
+    # Without it the two paths were inverted relative to their evidence: an
+    # explicit id off the files was refused for any name variation, while a
+    # search hit backed by nothing was taken whole. Discogs answers a query
+    # no artist could match with its nearest release-text hit, so the folder
+    # `Captain Hook, Freedom Fighters, Captain Hook, Freedom Fighters` bound
+    # to "Sound Era" -- a wrong owner written silently, where a refusal is at
+    # least visible in the fallback report as `unresolved`.
+    #
+    # Measured over the 2026-08-09 dry run: 14 of 97 name-search bindings are
+    # refused. Roughly half are contamination (Ray Charles & Milt Jackson ->
+    # "Skeeter Best", Ferr By Ferry Corsten -> "Ferry Maat"); the rest are
+    # right answers spelled differently ("Stereo MCs" vs "Stereo MC's") and
+    # are recovered by making _name_matches_credit better, which lifts the
+    # tag path by exactly the same amount.
+    if not _name_matches_credit(match.get("name", ""), dir_name):
+        _bump(ctx, "name_search_name_mismatch")
+        log.info("refusing Discogs name-search guess %r for %s",
+                 match.get("name"), dir_name)
         return None
     discogs_id = int(match["discogs_id"])
     return ResolvedArtist(
@@ -6541,6 +6657,7 @@ def _run_import_collection(
                 "album_tag_resolve_discogs_standalone": 0,
                 "name_search_api_failures": 0,
                 "name_search_no_results": 0,
+                "name_search_name_mismatch": 0,
             },
             stats_lock=threading.Lock(),
             unmatched=[],
