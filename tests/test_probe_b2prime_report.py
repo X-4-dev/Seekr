@@ -75,14 +75,20 @@ class EligibilityTest(unittest.TestCase):
         self._owns(1, 2)
         self.assertEqual(probe.eligible_rows(self.path), [])
 
-    def test_an_artist_owning_one_album_is_not_eligible(self):
-        """Corroboration needs two independent reference releases, so a
-        one-album artist can only ever come back PROVISIONAL. Including
-        them would measure the library's album-count distribution rather
-        than the ids."""
+    def test_an_artist_owning_ONE_album_is_eligible(self):
+        """~~Corroboration needs two independent reference releases, so a
+        one-album artist can only ever come back PROVISIONAL.~~ **That
+        stopped being true when the lone-provisional gate shipped**: 5.6
+        accepts one release plus a tracklist that agrees with ours, and
+        `sync._stage3_lone_provisional` is its call site.
+
+        This is the whole point of the change. 7,869 of the 7,948 rows
+        outside every file-evidence instrument own exactly one album, and
+        excluding them was never a property of the evidence - it was a
+        property of what the ladder could do with it."""
         self._artist(1, deezer_id=27)
         self._owns(1, 1)
-        self.assertEqual(probe.eligible_rows(self.path), [])
+        self.assertEqual(len(probe.eligible_rows(self.path)), 1)
 
     def test_an_artist_owning_nothing_is_not_eligible(self):
         """No owned files, no reference set, nothing to prove against.
@@ -311,3 +317,56 @@ class CandidatesApplyTheLeadRuleTest(unittest.TestCase):
         out = probe.candidates(self.seekr, self.beets)
         self.assertEqual(len(out), 1)
         self.assertEqual(len(out[0]["reference_set"]["releases"]), 1)
+
+    def test_ONE_owned_album_produces_a_candidate(self):
+        """The other half of Task 2. `eligible_rows` selecting a row buys
+        nothing if `candidates` then drops it for having a single release --
+        the same have-a-rule-with-no-caller shape as C70/C122/C131."""
+        self._build([["us"]])
+        out = probe.candidates(self.seekr, self.beets)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]["reference_set"]["releases"]), 1)
+
+    def test_a_single_album_artist_that_leads_NOTHING_is_still_dropped(self):
+        """Task 0 and Task 2 must not cancel out. A one-album row whose one
+        album is another artist's record is the MOST exposed case there is:
+        the set is 100% non-lead with no second release to dilute it."""
+        self._build([["them", "us"]])
+        self.assertEqual(probe.candidates(self.seekr, self.beets), [])
+
+    def test_an_artist_whose_albums_are_not_IN_beets_produces_nothing(self):
+        """Zero releases is the real floor, and it is guarded twice.
+
+        A seekr row can own albums that no beets album matches — a path
+        rename, an import that never completed, the 22 rows absent from the
+        2026-07-29 snapshot. `records` is then empty, and an empty reference
+        set must not be examined against nothing.
+
+        Removing `len(records) < 1` alone does NOT break this, because
+        `narrow_to_lead` returns None for a set with no releases and the
+        caller drops it. That is defence in depth and it is deliberate — but
+        it means the outer guard has no behavioural witness of its own, so
+        this test names both and fails if BOTH go.
+        """
+        s = _seekr_db(self.seekr)
+        s.execute("INSERT INTO artists (id, name, source_artist_id, mb_id, "
+                  "mb_id_origin, deezer_id, deezer_id_origin) "
+                  "VALUES (1, 'Us', 'us', 'us', NULL, 27, NULL)")
+        s.execute("INSERT INTO albums (id, artist_id, owned, path) "
+                  "VALUES (1, 1, 1, 'Us/Nowhere In Beets (2020)')")
+        s.commit(); s.close()
+
+        b = sqlite3.connect(self.beets)
+        b.executescript("""
+            CREATE TABLE albums (
+                id INTEGER PRIMARY KEY, albumartist TEXT, album TEXT,
+                year INTEGER, mb_albumartistid TEXT, mb_albumartistids TEXT,
+                mb_albumid TEXT, mb_releasegroupid TEXT, barcode TEXT,
+                catalognum TEXT, label TEXT);
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY, album_id INTEGER, title TEXT,
+                length REAL, isrc TEXT, disc INTEGER, track INTEGER, path BLOB);
+        """)
+        b.commit(); b.close()
+
+        self.assertEqual(probe.candidates(self.seekr, self.beets), [])

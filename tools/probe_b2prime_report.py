@@ -184,12 +184,21 @@ def guess_columns(row) -> list:
 
 def eligible_rows(seekr_db: str) -> list:
     """Artist rows holding at least one guess-origin id AND owning at least
-    two albums with a path.
+    ONE album with a path.
 
-    Both halves are load-bearing. Without a guess there is nothing to
-    examine; without two owned albums there is no corroboration, so
-    `prove_identity` can only ever return PROVISIONAL and the artist would
-    contribute a refusal that says nothing about its id.
+    Without a guess there is nothing to examine, and that half is unchanged.
+
+    **The second half was `>= 2` until 2026-08-12**, on the grounds that
+    "without two owned albums there is no corroboration, so `prove_identity`
+    can only ever return PROVISIONAL". That was true of the ladder as it stood
+    and is no longer: 5.6 accepts one release plus a tracklist agreeing with
+    ours, and `sync._stage3_lone_provisional` is now its call site. The old
+    threshold excluded **7,869 of the 7,948** rows that sit outside every
+    file-evidence instrument (C155) -- a population defined by what the ladder
+    could do with the evidence, never by the evidence itself.
+
+    A PROVISIONAL outcome is still a legitimate result and is still reported
+    as one. What changed is that it is no longer the ONLY possible outcome.
     """
     conn = _ro(seekr_db)
     try:
@@ -200,7 +209,7 @@ def eligible_rows(seekr_db: str) -> list:
              WHERE a.id IN (
                    SELECT artist_id FROM albums
                     WHERE owned = 1 AND path IS NOT NULL AND TRIM(path) <> ''
-                    GROUP BY artist_id HAVING COUNT(*) >= 2)
+                    GROUP BY artist_id HAVING COUNT(*) >= 1)
              ORDER BY a.id
         """).fetchall()
         return [r for r in rows if guess_columns(r)]
@@ -279,10 +288,13 @@ def candidates(seekr_db: str, beets_db: str) -> list:
             if record is not None and record["id"] not in seen:
                 seen.add(record["id"])
                 records.append(record)
-        # Two independent releases is what stage 2 needs to PROVE rather
-        # than hypothesise. One is not a smaller sample, it is a different
-        # verdict.
-        if len(records) < 2:
+        # ONE release is enough to be worth examining. Two is still what
+        # stage 2 needs to PROVE on its own -- "one is not a smaller sample,
+        # it is a different verdict" was the note here and it still holds for
+        # stage 2 -- but 5.6's other arm accepts one release plus a tracklist
+        # that agrees with ours, and stage 3 now runs on a lone provisional.
+        # Zero releases remains the real floor: no files, no reference set.
+        if len(records) < 1:
             continue
         # The set is narrowed to what this row LEADS before it is handed
         # on. Narrowing AFTER the <2 check above is deliberate: the check
