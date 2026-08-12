@@ -4090,6 +4090,73 @@ def _candidate_tracks(sources, target_source: str, album_id):
     return [{"title": t.title, "duration_s": t.duration_s} for t in tracks]
 
 
+def _comparable_reference_tracklists(releases: list) -> dict:
+    """Our OWN releases that carry enough durationed tracks to compare, by
+    normalized title.
+
+    Extracted so `_stage3_tracklists` and `_stage3_lone_provisional` share one
+    definition. The lone-provisional gate needs it BEFORE deciding whether to
+    spend a discography fetch, and a second copy of "what counts as
+    comparable" is the drift this codebase has already paid for twice
+    (matching.py, diagnose_resolution.py).
+
+    `_durationed` drops a track carrying no duration, so a title-only release
+    can never reach the floor -- level 2 is 68.4% precision against level 3's
+    97.3% (C95) and must not ship as a cheaper level 3.
+    """
+    out: dict = {}
+    for release in releases:
+        title = normalize_title(release.get("title") or "")
+        if not title:
+            continue
+        tracks = identityproof.tracks_from_release(release)
+        if len(identityproof._durationed(tracks)) >= identityproof.MIN_TRACKS_TO_COMPARE:
+            out.setdefault(title, tracks)
+    return out
+
+
+def _stage3_lone_provisional(sources, target_source: str, releases: list,
+                             candidate_id):
+    """Level 3 against the ONE candidate a single reference release named.
+
+    5.6 accepts an id on two independent reference releases **or on one plus a
+    tracklist that agrees with ours**, and calls that second path "a primary
+    route, not a fallback" for two populations, one of which is **the
+    single-album owned artist**. 5.7.2's gating table agrees from the other
+    direction: `provisional` "needs a catalogue comparison -- one fact, and
+    stage 1b can never supply a second". Neither had a call site until now.
+
+    **Why this is not the thing stage 2b declined.** That comment defers the
+    lone provisional because un-quarantining it "rests on a signal measured at
+    80.9% for exactly that thin-catalogue population" -- and 80.9% is LEVEL 1
+    on a one-album row (C80b). This spends level 3, measured at 97.3% (C95),
+    so the objection is satisfied rather than waived.
+
+    Returns a Verdict or None. **None leaves the PROVISIONAL standing** -- it
+    is never converted into a refusal, because the one fact that earned it is
+    unchanged and D4 keeps that catalogue deliberately wantable.
+
+    The floor is checked BEFORE the discography fetch: a reference set that
+    cannot reach `MIN_TRACKS_TO_COMPARE` has already decided the outcome, and
+    paying a request to rediscover that is waste. 28.7% of the single-album
+    population sits below it.
+    """
+    if not _comparable_reference_tracklists(releases):
+        log.info("stage 3 (lone provisional) skipped for %s: no reference "
+                 "release carries %d durationed tracks", target_source,
+                 identityproof.MIN_TRACKS_TO_COMPARE)
+        return None
+    probe = _catalogue_titles(sources, target_source, candidate_id)
+    if probe is None:
+        # C86's rule one level up: a catalogue we could not read has not
+        # disagreed, and an outage must not decide in either direction.
+        log.info("stage 3 (lone provisional) abstained for %s: %s did not "
+                 "answer", target_source, candidate_id)
+        return None
+    return _stage3_tracklists(sources, target_source, releases,
+                              {str(candidate_id): probe}, [str(candidate_id)])
+
+
 def _stage3_tracklists(sources, target_source: str, releases: list,
                        catalogues: dict, tied: list):
     """Break an EQUAL-overlap tie on tracklists (5.7.2 level 3).
@@ -4110,15 +4177,7 @@ def _stage3_tracklists(sources, target_source: str, releases: list,
     conceding, for the reason C86 records one level down: a rival we could not
     read has not been beaten.
     """
-    ours_by_title = {}
-    for release in releases:
-        title = normalize_title(release.get("title") or "")
-        if not title:
-            continue
-        tracks = identityproof.tracks_from_release(release)
-        if len(identityproof._durationed(tracks)) >= \
-                identityproof.MIN_TRACKS_TO_COMPARE:
-            ours_by_title.setdefault(title, tracks)
+    ours_by_title = _comparable_reference_tracklists(releases)
     if not ours_by_title:
         # The reference set carries no comparable tracklist. Until the
         # 2026-08-07 change to `_fill_track_signals` this was EVERY tie
@@ -4431,6 +4490,20 @@ def prove_identity(sources, reference_set, target_source: str, *,
             if overlap is not None:
                 verdict = overlap
 
+    # Level 3 on a LONE PROVISIONAL (5.6, 5.7.2). `corroborate` returns
+    # PROVISIONAL only when exactly ONE candidate answered exactly once and
+    # nothing rivals it, so the status alone identifies the case and
+    # `verdict.artist_id` is the id to probe -- no extra state is needed.
+    #
+    # Deliberately AFTER stage 2b and reachable only from PROVISIONAL: a
+    # PROVED id is not improved by a discography fetch, and a REFUSAL is
+    # stage 2b/2c/3's territory, where the question is which of several
+    # candidates leads rather than whether the only one is right.
+    if verdict.status == identityproof.PROVISIONAL:
+        confirmed = _stage3_lone_provisional(
+            sources, target_source, releases, verdict.artist_id)
+        if confirmed is not None:
+            verdict = confirmed
 
     return verdict
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import unittest
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import artistresolve
 import identityproof
@@ -1698,3 +1699,165 @@ class Stage2bLeavesCollisionsAloneTest(unittest.TestCase):
                          {"title": "Beta", "isrc": "BBB"}), "deezer")
         self.assertTrue(v.is_overlap)
         self.assertEqual(v.artist_id, "11")
+
+
+class Stage3LoneProvisionalTest(unittest.TestCase):
+    """Level 3 on a LONE PROVISIONAL — the route §5.6 specifies and nothing built.
+
+    5.6: an id is accepted on two independent reference releases "or when one
+    resolves *and* that release's tracklist agrees with ours", and it names
+    **the single-album owned artist** as a population where that path "must be
+    built as one". 5.7.2's gating table says the same from the other side:
+    `provisional` "needs a catalogue comparison — one fact, and stage 1b can
+    never supply a second".
+
+    Stage 2b deliberately declined this, because un-quarantining a lone
+    provisional "rests on a signal measured at 80.9%". That 80.9% is **level
+    1** on a one-album row (C80b) and the judgement was right. This spends
+    **level 3**, measured at 97.3% against level 2's 68.4% (C95) — so it
+    satisfies that objection rather than waiving it.
+
+    A PROVISIONAL that is not confirmed must stay PROVISIONAL. Turning one
+    into a refusal would retract a catalogue that D4 keeps deliberately
+    wantable, and 0.3 forbids trading completeness for safety.
+    """
+
+    #: ONE release, so exactly one candidate answers once: corroboration 1,
+    #: no rivals -> PROVISIONAL. Two would be PROVED and never reach here.
+    _RELEASE = {"title": "Only One", "isrc": "AAA",
+                "track_titles": ["One", "Two", "Three", "Four", "Five"],
+                "track_durations": [100, 200, 300, 400, 500]}
+    _OURS = [("One", 100), ("Two", 200), ("Three", 300), ("Four", 400),
+             ("Five", 500)]
+    _THEIRS = [("Nope", 11), ("Zip", 22), ("Nada", 33), ("Zilch", 44),
+               ("None", 55)]
+
+    def _client(self, catalogue=None, tracks=None, **kw):
+        return _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}},
+            catalogue=catalogue if catalogue is not None else {11: ["Only One"]},
+            tracks_by_album=tracks if tracks is not None else {},
+            **kw)
+
+    def test_a_lone_provisional_is_CONFIRMED_by_its_own_tracklist(self):
+        c = self._client(tracks={"11:Only One": self._OURS})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.artist_id, "11")
+        self.assertEqual(v.stage, identityproof.STAGE_TRACKLIST)
+
+    def test_the_confirmation_stamps_overlap_and_NEVER_proved(self):
+        """'proved' means two independent reference releases. Collapsing this
+        into it would silently redefine every figure measured against
+        origin='proved'."""
+        c = self._client(tracks={"11:Only One": self._OURS})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(sync._origin_for(v), artistresolve.ORIGIN_OVERLAP)
+        self.assertNotEqual(sync._origin_for(v), artistresolve.ORIGIN_PROVED)
+
+    def test_a_disagreeing_tracklist_leaves_the_PROVISIONAL_standing(self):
+        """Not a refusal. The one fact that made it provisional is unchanged;
+        all that failed is the attempt to add a second."""
+        c = self._client(tracks={"11:Only One": self._THEIRS})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertEqual(v.artist_id, "11")
+
+    def test_an_outage_leaves_the_provisional_standing(self):
+        """C86's rule, one level up: a catalogue we could not read has not
+        disagreed. An outage must never become a verdict either way."""
+        c = self._client(catalogue_raises=SourceUnavailable("503"))
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+
+    def test_no_shared_title_means_no_tracklist_fetch(self):
+        """With no shared title there is no release to compare, and finding
+        one would be a name search."""
+        c = self._client(catalogue={11: ["Something Else"]})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertNotIn("fetch_tracks", [call[0] for call in c.calls])
+
+    def test_below_the_track_floor_it_abstains_WITHOUT_paying_a_fetch(self):
+        """MIN_TRACKS_TO_COMPARE is 5 and the reference set cannot reach it,
+        so the answer is known before any request. This is the 28.7% of
+        single-album artists that carry 1-4 comparable tracks."""
+        short = {"title": "Only One", "isrc": "AAA",
+                 "track_titles": ["One", "Two"], "track_durations": [100, 200]}
+        c = self._client(tracks={"11:Only One": self._OURS})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(short), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertNotIn("list_albums", [call[0] for call in c.calls])
+
+    def test_a_title_only_tracklist_can_never_decide(self):
+        """`_durationed` drops a track carrying no duration, so a title-only
+        set cannot reach the floor. Level 2 is 68.4% and must not ship as a
+        cheaper level 3."""
+        titles_only = {"title": "Only One", "isrc": "AAA",
+                       "track_titles": ["One", "Two", "Three", "Four", "Five"]}
+        c = self._client(tracks={"11:Only One": self._OURS})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(titles_only), "deezer")
+        self.assertEqual(v.status, identityproof.PROVISIONAL)
+        self.assertNotIn("list_albums", [call[0] for call in c.calls])
+
+    def test_it_does_not_fire_on_a_PROVED_verdict(self):
+        """Two independent releases is already proof, and no request can
+        improve on it."""
+        second = {"title": "Second", "isrc": "BBB",
+                  "track_titles": ["A", "B", "C", "D", "E"],
+                  "track_durations": [1, 2, 3, 4, 5]}
+        c = _DeezerWithCatalogue(
+            by_isrc={"AAA": {"artist_id": 11}, "BBB": {"artist_id": 11}},
+            catalogue={11: ["Only One"]}, tracks_by_album={})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE, second),
+                                "deezer")
+        self.assertTrue(v.is_proved)
+        self.assertEqual(v.stage, "stage1")
+        self.assertNotIn("list_albums", [call[0] for call in c.calls])
+
+    def test_it_does_not_fire_when_nothing_answered(self):
+        """A refusal with no candidate has no id to probe; stage 2b/3 own the
+        refusal cases that do."""
+        c = _DeezerWithCatalogue(by_isrc={}, catalogue={11: ["Only One"]})
+        v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertNotIn("list_albums", [call[0] for call in c.calls])
+
+    def test_the_gate_is_not_ENTERED_for_a_refusal(self):
+        """Pinned with a spy, not with a request count.
+
+        A refusal carries no `artist_id` (`identityproof.refuse` sets only
+        status and reason), so widening the status check to "anything not
+        PROVED" changes no observable outcome in these fakes — it just hands
+        `None` to `_catalogue_titles` and asks the live client for artist
+        `None`. That is a latent defect a behavioural assertion cannot see,
+        which is exactly the kind this suite exists to pin.
+        """
+        calls = []
+        real = sync._stage3_lone_provisional
+
+        def spy(*a, **kw):
+            calls.append(a[3])
+            return real(*a, **kw)
+
+        c = _DeezerWithCatalogue(by_isrc={}, catalogue={11: ["Only One"]})
+        with patch.object(sync, "_stage3_lone_provisional", spy):
+            v = sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE),
+                                    "deezer")
+        self.assertEqual(v.status, identityproof.REFUSED)
+        self.assertEqual(calls, [], "the gate must not be entered on a refusal")
+
+    def test_the_gate_IS_entered_for_a_lone_provisional(self):
+        """The other half of the spy: a guard with no call site is this
+        project's most repeated defect (C70, C122, C131)."""
+        calls = []
+        real = sync._stage3_lone_provisional
+
+        def spy(*a, **kw):
+            calls.append(a[3])
+            return real(*a, **kw)
+
+        c = self._client(tracks={"11:Only One": self._OURS})
+        with patch.object(sync, "_stage3_lone_provisional", spy):
+            sync.prove_identity(_Sources(deezer=c), _rs(self._RELEASE), "deezer")
+        self.assertEqual(calls, ["11"])
