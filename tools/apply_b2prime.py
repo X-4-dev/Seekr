@@ -405,6 +405,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--origin", default="supplied",
                    help="origin stamped on the replacement id")
     p.add_argument("--limit", type=int, default=None)
+    p.add_argument("--offset", type=int, default=0,
+                   help="skip the first N work-list rows, so a run can "
+                        "continue where a --limit batch stopped")
     p.add_argument("--apply", action="store_true",
                    help="actually write; without it nothing is changed")
     p.add_argument("--undo", metavar="JOURNAL",
@@ -429,11 +432,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     signals = tuple(args.signal) if args.signal else _DEFAULT_SIGNALS
     rows = load_work_list(args.work_list, signals)
+    # Offset before limit: the pair has to name the same window on every run,
+    # and the work list's order is stable because it is read from the file.
+    total = len(rows)
+    if args.offset:
+        rows = rows[args.offset:]
     if args.limit:
         rows = rows[:args.limit]
     priorities = source_priorities(db)
 
-    print(f"work list: {len(rows)} row(s) with signal in {signals}")
+    print(f"work list: {len(rows)} of {total} row(s) with signal in "
+          f"{signals}" + (f", from offset {args.offset}" if args.offset else ""))
     print(f"mode: {'APPLY (writing)' if args.apply else 'dry run (no writes)'}")
     print(f"source priorities: {priorities}")
 
