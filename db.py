@@ -2154,8 +2154,12 @@ class Database:
                 (source, source_artist_id),
             )]
             if not candidates:
+                # Same keys as every other return: a caller that reads
+                # deleted_album_ids must not have to know that "nothing
+                # matched" is shaped differently from "nothing was deleted".
                 return {"albums_deleted": 0, "albums_kept": 0,
-                        "provenance_rows_removed": 0, "artists_touched": []}
+                        "provenance_rows_removed": 0, "artists_touched": [],
+                        "deleted_album_ids": [], "kept_album_ids": []}
 
             placeholders = ",".join("?" * len(candidates))
             doomed = [r["id"] for r in conn.execute(
@@ -2186,6 +2190,12 @@ class Database:
                     "albums_kept": len(kept),
                     "provenance_rows_removed": len(candidates),
                     "artists_touched": artists,
+                    # The ids, not just the counts, because a caller that has
+                    # to be able to UNDO this must snapshot the rows before
+                    # they are deleted, and it cannot ask afterwards. A dry
+                    # run is the only chance to see them.
+                    "deleted_album_ids": list(doomed),
+                    "kept_album_ids": list(kept),
                 }
 
             if doomed:
@@ -2271,6 +2281,8 @@ class Database:
             "albums_kept": len(kept),
             "provenance_rows_removed": len(candidates),
             "artists_touched": artists,
+            "deleted_album_ids": list(doomed),
+            "kept_album_ids": list(kept),
         }
 
     def _rehome_provenance(
@@ -2849,6 +2861,91 @@ class Database:
                     (*staged.values(), artist_id),
                 )
         return written
+
+    def replace_artist_cross_ref(
+        self,
+        artist_id: int,
+        column: str,
+        new_value,
+        *,
+        origin: str,
+        expected_current,
+    ) -> dict:
+        """Swap one cross-ref id for another, guarded on what it holds now.
+
+        `set_artist_cross_refs` is a BACKFILL and refuses a column that
+        already holds a value — "an inference must never overwrite a fact".
+        Replacing a refuted id is the opposite operation and needs its own
+        door, so this one is deliberately narrow: it is a compare-and-swap,
+        and it refuses rather than guesses.
+
+        Refused, with a reason, in three cases:
+
+        - `held_moved`: the column no longer holds `expected_current`. The
+          work list was computed against a snapshot, and a merge, a split or
+          a re-add can move an id out from under it. Acting on a stale
+          expectation would overwrite whatever arrived since.
+        - `target_claimed`: another artist row already holds `new_value` in
+          this column. Each cross-ref carries a unique partial index, so the
+          write would raise — and this is not a rare accident here: B2′'s
+          known false-overturn class is several rows proving the SAME id
+          (C125), so this refusal is load-bearing, not defensive padding.
+        - `missing`: no such artist row.
+
+        Returns `{"ok": bool, "reason": str|None, "old_origin": str|None}`.
+        Nothing is written unless `ok` is True.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        origin_column = f"{column}_origin"
+        with self._tx() as conn:
+            row = conn.execute(
+                f"SELECT {column} AS held, {origin_column} AS held_origin "
+                f"FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "missing", "old_origin": None}
+
+            held = row["held"]
+            if held is None or str(held) != str(expected_current):
+                return {"ok": False, "reason": "held_moved",
+                        "old_origin": row["held_origin"]}
+
+            claimed = conn.execute(
+                f"SELECT id FROM artists WHERE {column} = ? AND id != ? LIMIT 1",
+                (new_value, artist_id),
+            ).fetchone()
+            if claimed:
+                log.info(
+                    "artist %d: not replacing %s=%r with %r — artist %d "
+                    "already claims it", artist_id, column, held,
+                    new_value, claimed["id"],
+                )
+                return {"ok": False, "reason": "target_claimed",
+                        "old_origin": row["held_origin"]}
+
+            # The origin is written in the same statement as the id it
+            # describes. Writing them apart leaves a window where the column
+            # holds a new id under the old id's origin, which is precisely
+            # the mislabelling _origin_columns exists to prevent.
+            #
+            # `origin=None` writes NULL rather than being dropped: NULL is a
+            # real origin here (it is the pre-gate guess, 99.7% of the
+            # library), so an undo restoring a column to what it held must be
+            # able to restore NULL too. _origin_columns cannot express that —
+            # it drops origins for absent VALUES, a different question.
+            if origin is None:
+                staged = {origin_column: None}
+            else:
+                staged = self._origin_columns(
+                    {column: origin}, {column: new_value})
+            assigns = ", ".join(f"{c} = ?" for c in (column, *staged))
+            conn.execute(
+                f"UPDATE artists SET {assigns} WHERE id = ?",
+                (new_value, *staged.values(), artist_id),
+            )
+        return {"ok": True, "reason": None, "old_origin": row["held_origin"]}
 
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         with self._tx() as conn:
