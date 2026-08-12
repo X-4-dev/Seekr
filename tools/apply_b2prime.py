@@ -29,13 +29,21 @@ process until restart, which has already produced two false "production bug"
 reports on this project. So it is copied in and run against the shipped code:
 
     docker cp tools/apply_b2prime.py seekr:/tmp/
+    docker cp db.py                  seekr:/tmp/
     docker cp import-diagnostics/b2prime-overturns-adjudicated.tsv seekr:/tmp/
-    docker exec -e PYTHONPATH=/app seekr python /tmp/apply_b2prime.py \\
+    docker exec seekr python /tmp/apply_b2prime.py \\
         --work-list /tmp/b2prime-overturns-adjudicated.tsv \\
         --journal /data/b2prime-apply.jsonl
 
 That is a dry run. It writes nothing and prints what it WOULD do. Add
 `--apply` to commit.
+
+**`db.py` must be copied in too, and this was verified by running it, not by
+reasoning about it.** The tool needs two things a deployed image predating it
+does not have, and against the real container it failed with a bare
+`KeyError: 'deleted_album_ids'` two hundred lines into the run. It never
+overwrites `/app/db.py` -- the copy only goes ahead of it on `sys.path` -- and
+it refuses to start if the db.py it found is too old.
 
 ## What it will not decide for you
 
@@ -96,9 +104,31 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError):  # pragma: no cover - non-TTY streams
         pass
 
+# The app's modules, then -- AHEAD of them -- whatever sits beside this file.
+# Order matters, and getting it wrong is how this first shipped: with the app
+# directory at position 0, a db.py copied in next to the tool is shadowed by
+# the deployed one, and PYTHONPATH cannot override it either.
+#
+# The tool needs `retract_provenance` to return `deleted_album_ids`, and needs
+# `replace_artist_cross_ref` to exist at all. A deployed image predating them
+# has NEITHER, so the tool travels with its own db.py rather than demanding an
+# image rebuild -- the way B2's report avoided needing a deploy (C123).
+# Everything db.py itself imports still resolves from /app, which is right:
+# the image is built from this branch, so only db.py is behind.
 sys.path.insert(0, os.environ.get("SEEKR_APP_DIR", "/app"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from db import Database  # noqa: E402
+
+if not hasattr(Database, "replace_artist_cross_ref"):
+    # Fail here rather than 200 rows into a KeyError on `deleted_album_ids`,
+    # which is what the too-old db.py actually produces.
+    raise SystemExit(
+        "the db.py on sys.path predates this tool (no "
+        "replace_artist_cross_ref). Copy this branch's db.py in beside "
+        "apply_b2prime.py -- `docker cp db.py seekr:/tmp/` -- and re-run. "
+        "Do NOT overwrite /app/db.py."
+    )
 
 # The work list names a cross-ref COLUMN; retraction is keyed by SOURCE.
 # album_provenance.source_artist_id holds the source's artist id as text.
