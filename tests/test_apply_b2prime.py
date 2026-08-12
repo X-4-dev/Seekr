@@ -332,6 +332,44 @@ class UndoTest(_Fixture):
         # `wanted` is user intent; a re-sync would not bring it back.
         self.assertEqual(albums[0]["wanted"], 1)
 
+    def test_undo_restores_a_KEPT_album_not_only_the_deleted_ones(self):
+        """The first real undo came back 17 provenance rows short.
+
+        A kept album is not untouched: it loses the refuted attestation, its
+        cross-ref column is NULLed and its source label is recomputed. Undoing
+        only the deletions left those albums in their post-retraction state.
+        """
+        aid = self._artist("Kept", deezer_id=111, discogs_id=555)
+        album_id = self._album(
+            aid, "Two Sources",
+            provenance=[("deezer", 111), ("discogs", 555)])
+        conn = self.db._connect()
+        with conn:
+            conn.execute("UPDATE albums SET deezer_album_id = 77 WHERE id = ?",
+                         (album_id,))
+        row = self._row(aid, "Kept", "deezer_id", 111, 222)
+
+        entry = apply_b2prime.apply_row(
+            self.db, row, priorities=PRIORITIES, origin="supplied",
+            dry_run=False)
+        self.assertEqual(entry["albums_kept"], 1)
+        self.assertEqual(entry["albums_deleted"], 0)
+        # Retracted: the deezer attestation and the deezer album id are gone.
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM album_provenance WHERE album_id = ?",
+            (album_id,)).fetchone()[0], 1)
+
+        apply_b2prime.undo(self.db, self._journal([entry]), dry_run=False)
+
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM album_provenance WHERE album_id = ?",
+            (album_id,)).fetchone()[0], 2)
+        restored = conn.execute(
+            "SELECT deezer_album_id, source FROM albums WHERE id = ?",
+            (album_id,)).fetchone()
+        self.assertEqual(restored["deezer_album_id"], 77)
+        self.assertEqual(restored["source"], "deezer")
+
     def test_undo_dry_run_changes_nothing(self):
         aid = self._artist("Untouched", deezer_id=111)
         self._album(aid, "Gone", provenance=[("deezer", 111)])

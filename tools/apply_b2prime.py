@@ -241,6 +241,13 @@ def apply_row(db: Database, row: dict, *, priorities: dict, origin: str,
         return {**entry, "action": "would_apply"}
 
     albums, prov = _snapshot_albums(db, doomed)
+    # The KEPT albums need snapshotting too, and missing this made the first
+    # real undo come back 17 provenance rows short. A kept album is not
+    # untouched: retract_provenance strips the refuted attestation from it,
+    # NULLs that source's cross-ref column, and recomputes source and
+    # source_priority from what survives. Undoing the deletions alone leaves
+    # those albums in their post-retraction state for ever.
+    kept_albums, kept_prov = _snapshot_albums(db, preview["kept_album_ids"])
     result = db.retract_provenance(
         source, row["held"], priorities=priorities, dry_run=False)
 
@@ -263,6 +270,8 @@ def apply_row(db: Database, row: dict, *, priorities: dict, origin: str,
         "provenance_rows_removed": result["provenance_rows_removed"],
         "deleted_albums": albums,
         "deleted_provenance": prov,
+        "kept_albums": kept_albums,
+        "kept_provenance": kept_prov,
     })
     if drifted:
         entry["undo_incomplete"] = drifted
@@ -286,12 +295,15 @@ def undo(db: Database, journal_path: str, *, dry_run: bool) -> dict:
                ("applied", "retracted_only")]
 
     stats = {"ids_restored": 0, "albums_restored": 0, "provenance_restored": 0,
-             "refused": []}
+             "kept_albums_restored": 0, "refused": []}
     for entry in reversed(entries):
         if dry_run:
             stats["ids_restored"] += 1 if entry.get("swap_ok") else 0
             stats["albums_restored"] += len(entry.get("deleted_albums", []))
-            stats["provenance_restored"] += len(entry.get("deleted_provenance", []))
+            stats["provenance_restored"] += (
+                len(entry.get("deleted_provenance", []))
+                + len(entry.get("kept_provenance", [])))
+            stats["kept_albums_restored"] += len(entry.get("kept_albums", []))
             continue
 
         if entry.get("swap_ok"):
@@ -307,8 +319,10 @@ def undo(db: Database, journal_path: str, *, dry_run: bool) -> dict:
                      "column": entry["column"], "reason": back["reason"]})
 
         albums = entry.get("deleted_albums", [])
-        prov = entry.get("deleted_provenance", [])
-        if albums or prov:
+        prov = entry.get("deleted_provenance", []) + entry.get(
+            "kept_provenance", [])
+        kept = entry.get("kept_albums", [])
+        if albums or prov or kept:
             conn = db._connect()
             with conn:
                 for a in albums:
@@ -325,6 +339,18 @@ def undo(db: Database, journal_path: str, *, dry_run: bool) -> dict:
                         f"INSERT OR IGNORE INTO album_provenance ({cols}) "
                         f"VALUES ({ph})", list(pr.values()))
                     stats["provenance_restored"] += 1
+                # Only the columns retract_provenance actually mutates are
+                # put back, rather than the whole snapshotted row: anything
+                # else about these albums may legitimately have changed since
+                # the run, and an undo has no business reverting that.
+                mutated = ("source", "source_priority") + tuple(
+                    db._SOURCE_ALBUM_ID_COLUMNS.get(entry["source"], ()))
+                for a in kept:
+                    assigns = ", ".join(f"{c} = ?" for c in mutated)
+                    conn.execute(
+                        f"UPDATE albums SET {assigns} WHERE id = ?",
+                        (*(a[c] for c in mutated), a["id"]))
+                    stats["kept_albums_restored"] += 1
     return stats
 
 
@@ -392,7 +418,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         verb = "would restore" if not args.apply else "restored"
         print(f"{verb}: {stats['ids_restored']} ids, "
               f"{stats['albums_restored']} albums, "
-              f"{stats['provenance_restored']} provenance rows")
+              f"{stats['provenance_restored']} provenance rows, "
+              f"{stats['kept_albums_restored']} kept album(s) relabelled back")
         for r in stats["refused"]:
             print(f"  REFUSED artist {r['artist_id']} {r['column']}: {r['reason']}")
         return 0
@@ -424,7 +451,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             counts[action] = counts.get(action, 0) + 1
             if action in ("would_apply", "applied", "retracted_only"):
                 albums_deleted += entry.get("albums_deleted", 0)
-            if journal is not None and action != "skip":
+            # Skips are journalled as well: the console scrolls past, and a
+            # run that refused 128 of 684 rows must be able to say WHICH.
+            # undo() filters on action, so these are inert to it.
+            if journal is not None:
                 journal.write(json.dumps(entry) + "\n")
                 journal.flush()
             if action == "skip":
