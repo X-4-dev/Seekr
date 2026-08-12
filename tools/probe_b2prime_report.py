@@ -67,6 +67,12 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
+# Imported at module level for `_cli`, which is where the shipped LEAD rule
+# lives. This loads the `seekr` CLI once; `_force_utf8_stdout` is NOT called
+# by the import, which is the property that keeps it safe to import from a
+# test module (see that function's docstring for what happens otherwise).
+from tools import probe_verdict_distribution as _verdict_probe  # noqa: E402
+
 COLUMNS = ("mb_id", "deezer_id", "discogs_id")
 DEFAULT_SEEKR_DB = "beets-diagnostics/seekr.db"
 DEFAULT_BEETS_DB = "beets-diagnostics/beets.db"
@@ -105,6 +111,62 @@ def _ro(path: str) -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
+# the LEAD rule, borrowed from the CLI rather than restated
+# ---------------------------------------------------------------------------
+
+#: `seekr._reference_set_for_lead`, bound once so a test can assert this is
+#: the SHIPPED rule and not a second copy of it. matching.py is this project's
+#: standing example of what a hand-copied rule costs, and
+#: `diagnose_resolution.py` is the second: it lagged the CLI's matcher for
+#: months without anyone noticing.
+_LEAD_RULE = _verdict_probe._cli._reference_set_for_lead
+
+
+class _RowAsResolved:
+    """A seekr artist row wearing `ResolvedArtist`'s four id attributes.
+
+    `_artist_holds_tag_id` asks a row for every id it carries, because a tag
+    MBID can resolve to a Discogs-anchored row and then the credit's id lives
+    in `mb_id` while the anchor lives elsewhere. That is an attribute
+    interface, and a sqlite3.Row is not one -- hence this adapter rather than
+    a change to the shipped function.
+    """
+
+    __slots__ = ("source_artist_id", "mb_id", "discogs_id", "deezer_id")
+
+    def __init__(self, row):
+        def get(key):
+            try:
+                return row[key]
+            except (IndexError, KeyError):
+                return None
+        self.source_artist_id = get("source_artist_id")
+        self.mb_id = get("mb_id")
+        self.discogs_id = get("discogs_id")
+        self.deezer_id = get("deezer_id")
+
+
+def narrow_to_lead(reference_set, row):
+    """`reference_set` reduced to the releases THIS row actually leads.
+
+    P0.6's rule as §5.7.7 states it: identity anchors on the credit's FIRST
+    entry, so a release this row merely appears on is evidence about whoever
+    leads it. Returns None when nothing survives -- the correct outcome, not a
+    failure, because the files then say nothing about this row's own identity
+    and A5 should refuse rather than prove somebody else.
+
+    **This tool ran without it until 2026-08-12** (0 occurrences against the
+    CLI's 3), which is why B2''s apply run wrote 11 ids belonging to another
+    artist and had to be reverted (C141), and why non-lead reference sets
+    account for 69.4% of all defended overturns (C145). A SINGLE-release
+    artist is more exposed than the population that produced those figures,
+    not less: if its one release is non-lead the set is 100% non-lead, with no
+    second release to dilute it.
+    """
+    return _LEAD_RULE(reference_set, _RowAsResolved(row))
+
+
+# ---------------------------------------------------------------------------
 # selection
 # ---------------------------------------------------------------------------
 
@@ -132,7 +194,7 @@ def eligible_rows(seekr_db: str) -> list:
     conn = _ro(seekr_db)
     try:
         rows = conn.execute(f"""
-            SELECT a.id, a.name,
+            SELECT a.id, a.name, a.source_artist_id,
                    {', '.join(f'a.{c}, a.{c}_origin' for c in COLUMNS)}
               FROM artists a
              WHERE a.id IN (
@@ -205,7 +267,7 @@ def beets_albums_by_dir(beets_db: str) -> dict:
 
 def candidates(seekr_db: str, beets_db: str) -> list:
     """Every eligible artist, with the reference set its own files support."""
-    from tools.probe_verdict_distribution import reference_set_for_albums
+    from tools.probe_verdict_distribution import reference_set_for_albums  # noqa: F401
 
     paths = owned_paths(seekr_db)
     by_dir = beets_albums_by_dir(beets_db)
@@ -222,12 +284,21 @@ def candidates(seekr_db: str, beets_db: str) -> list:
         # verdict.
         if len(records) < 2:
             continue
+        # The set is narrowed to what this row LEADS before it is handed
+        # on. Narrowing AFTER the <2 check above is deliberate: the check
+        # counts the releases the files offer, and the rule then decides how
+        # many of them are about this row. None means nothing survived, and
+        # such a row is dropped rather than examined against another artist's
+        # records.
+        reference_set = narrow_to_lead(reference_set_for_albums(records[:8]), row)
+        if reference_set is None:
+            continue
         out.append({
             "artist": {"id": row["id"], "name": row["name"],
                        **{c: row[c] for c in COLUMNS},
                        **{f"{c}_origin": row[f"{c}_origin"] for c in COLUMNS}},
             "guess_columns": guess_columns(row),
-            "reference_set": reference_set_for_albums(records[:8]),
+            "reference_set": reference_set,
         })
     return out
 

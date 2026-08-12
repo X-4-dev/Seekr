@@ -28,7 +28,7 @@ def _seekr_db(path):
     conn = sqlite3.connect(path)
     conn.executescript("""
         CREATE TABLE artists (
-            id INTEGER PRIMARY KEY, name TEXT,
+            id INTEGER PRIMARY KEY, name TEXT, source_artist_id TEXT,
             mb_id TEXT, mb_id_origin TEXT,
             deezer_id INTEGER, deezer_id_origin TEXT,
             discogs_id INTEGER, discogs_id_origin TEXT);
@@ -172,3 +172,142 @@ class ClassifyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NarrowToLeadTest(unittest.TestCase):
+    """Task 0 of the single-release plan: the host-side builder must apply the
+    same LEAD rule the CLI applies.
+
+    Until 2026-08-12 `tools/probe_b2prime_report.py` carried **0** occurrences
+    of `_reference_set_for_lead` against the CLI's 3, so every host-side run
+    built reference sets from releases the row merely appears on. That is not
+    a hypothetical: it wrote 11 wrong ids in the B2' apply run (C141), and
+    non-lead sets account for 69.4% of all defended overturns (C145).
+
+    A single-release artist is MORE exposed, not less: if its one release is
+    non-lead the set is 100% non-lead, with no second release to dilute it.
+    """
+
+    @staticmethod
+    def _row(mb_id=None, deezer_id=None, discogs_id=None, source_artist_id=None):
+        return {"id": 1, "name": "Test", "mb_id": mb_id, "deezer_id": deezer_id,
+                "discogs_id": discogs_id, "source_artist_id": source_artist_id}
+
+    @staticmethod
+    def _rs(*releases):
+        return {"version": 1, "origin": "files", "releases": list(releases)}
+
+    def test_a_release_this_row_does_not_lead_is_dropped(self):
+        kept = {"title": "Ours", "credited_artist_ids": ["us", "them"]}
+        dropped = {"title": "Theirs", "credited_artist_ids": ["them", "us"]}
+        out = probe.narrow_to_lead(self._rs(kept, dropped), self._row(mb_id="us"))
+        self.assertEqual([r["title"] for r in out["releases"]], ["Ours"])
+
+    def test_a_row_leading_nothing_yields_NO_reference_set(self):
+        """None, not an empty set. The files say nothing about this row's own
+        identity, so A5 must refuse rather than prove whoever leads."""
+        guest = {"title": "Theirs", "credited_artist_ids": ["them", "us"]}
+        self.assertIsNone(
+            probe.narrow_to_lead(self._rs(guest), self._row(mb_id="us")))
+
+    def test_a_single_name_credit_is_kept_untouched(self):
+        """No `credited_artist_ids` means no lead question to answer."""
+        solo = {"title": "Solo"}
+        out = probe.narrow_to_lead(self._rs(solo), self._row(mb_id="us"))
+        self.assertEqual([r["title"] for r in out["releases"]], ["Solo"])
+
+    def test_the_lead_check_matches_ANY_id_the_row_holds(self):
+        """A tag MBID can resolve to a Discogs-anchored row, so the credit's
+        id may sit in a different column than the anchor."""
+        led = {"title": "Ours", "credited_artist_ids": ["4242", "them"]}
+        out = probe.narrow_to_lead(self._rs(led), self._row(deezer_id=4242))
+        self.assertEqual([r["title"] for r in out["releases"]], ["Ours"])
+
+    def test_narrowing_never_mutates_the_input(self):
+        """The set is built once per artist; filtering in place would let one
+        row's verdict decide the next one's."""
+        original = self._rs({"title": "Ours", "credited_artist_ids": ["us", "x"]},
+                            {"title": "Theirs", "credited_artist_ids": ["x", "us"]})
+        probe.narrow_to_lead(original, self._row(mb_id="us"))
+        self.assertEqual(len(original["releases"]), 2)
+
+    def test_it_is_the_CLI_rule_and_not_a_second_copy(self):
+        """matching.py is this project's standing example of what a hand-copied
+        rule costs. Assert the port CALLS the shipped one."""
+        from tools.probe_verdict_distribution import _cli
+        self.assertTrue(hasattr(_cli, "_reference_set_for_lead"))
+        self.assertIs(probe._LEAD_RULE, _cli._reference_set_for_lead)
+
+
+class CandidatesApplyTheLeadRuleTest(unittest.TestCase):
+    """The SEAM, not the rule.
+
+    `narrow_to_lead` passing its own tests proves nothing about whether
+    anything calls it — and "the guard exists but has no caller" is this
+    project's most repeated defect: `drop_if_empty` never had `POST /artists`
+    as a caller (C70), `_maybe_reprove` has no call site on either bulk path
+    (C122), and `sync_all_artists` has none at all (C131). Each was found by
+    executing the path, never by reading it.
+    """
+
+    #: beets' multi-value separator: backslash + U+2400 SYMBOL FOR NULL.
+    SEP = "\␀"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.seekr = str(Path(self.tmp.name) / "seekr.db")
+        self.beets = str(Path(self.tmp.name) / "beets.db")
+
+    def _build(self, credits):
+        """One artist owning len(credits) albums; `credits` is a list of the
+        albumartist-id lists beets holds for each."""
+        s = _seekr_db(self.seekr)
+        s.execute("INSERT INTO artists (id, name, source_artist_id, mb_id, "
+                  "mb_id_origin, deezer_id, deezer_id_origin) "
+                  "VALUES (1, 'Us', 'us', 'us', NULL, 27, NULL)")
+        for n in range(len(credits)):
+            s.execute("INSERT INTO albums (id, artist_id, owned, path) "
+                      "VALUES (?, 1, 1, ?)", (n + 1, f"Us/Album {n} (2020)"))
+        s.commit(); s.close()
+
+        b = sqlite3.connect(self.beets)
+        b.executescript("""
+            CREATE TABLE albums (
+                id INTEGER PRIMARY KEY, albumartist TEXT, album TEXT,
+                year INTEGER, mb_albumartistid TEXT, mb_albumartistids TEXT,
+                mb_albumid TEXT, mb_releasegroupid TEXT, barcode TEXT,
+                catalognum TEXT, label TEXT);
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY, album_id INTEGER, title TEXT,
+                length REAL, isrc TEXT, disc INTEGER, track INTEGER, path BLOB);
+        """)
+        for n, ids in enumerate(credits):
+            b.execute("INSERT INTO albums (id, albumartist, album, year, "
+                      "mb_albumartistid, mb_albumartistids, mb_albumid) "
+                      "VALUES (?, 'Us', ?, 2020, ?, ?, ?)",
+                      (n + 1, f"Album {n}", ids[0], self.SEP.join(ids),
+                       f"rel-{n}"))
+            b.execute("INSERT INTO items (album_id, title, length, disc, track, "
+                      "path) VALUES (?, 'Track', 200.0, 1, 1, ?)",
+                      (n + 1, f"/music/Us/Album {n} (2020)/01.mp3".encode()))
+        b.commit(); b.close()
+
+    def test_an_artist_leading_its_albums_is_examined(self):
+        self._build([["us", "them"], ["us", "them"]])
+        out = probe.candidates(self.seekr, self.beets)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]["reference_set"]["releases"]), 2)
+
+    def test_an_artist_leading_NOTHING_is_dropped_entirely(self):
+        """Both albums credit `us` second. Before the port this row was
+        examined against another artist's records and could overturn its id
+        to that artist's — which is C141's 11 reverted applies exactly."""
+        self._build([["them", "us"], ["them", "us"]])
+        self.assertEqual(probe.candidates(self.seekr, self.beets), [])
+
+    def test_a_partly_led_artist_keeps_ONLY_the_albums_it_leads(self):
+        self._build([["us", "them"], ["them", "us"]])
+        out = probe.candidates(self.seekr, self.beets)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]["reference_set"]["releases"]), 1)
