@@ -8,6 +8,7 @@ a server or real files beyond the tmpdir."""
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib.util
 import io
 import sys
@@ -2014,6 +2015,106 @@ class ScanReferenceSetTest(unittest.TestCase):
                                   make_reference_set=_build)
         self.assertEqual(fake.added_payloads, [])
         self.assertEqual(calls, [])
+
+    # -- P0.6's lead rule (item 9). A row credited on a release but not FIRST
+    # is a participant, not the subject: identity anchors on the credit's
+    # first entry, so a release the row does not lead is evidence about
+    # whoever does lead it. Measured cost of getting this wrong: 11 of 553
+    # applied corrections wrote another artist's id (C141), and non-lead
+    # reference sets account for 69.4% of all defended overturns (C145).
+
+    def _ref(self, *releases):
+        return {"version": 1, "origin": "files", "releases": list(releases)}
+
+    def test_a_single_artist_credit_is_kept_whoever_asks(self):
+        """No `credited_artist_ids` means a one-name credit -- there is no
+        lead question to answer, so the release stands."""
+        ref = self._ref({"title": "Solo", "artist_id": "mb-a"})
+        who = cli.ResolvedArtist(source="musicbrainz", source_artist_id="mb-b",
+                                 name="Someone Else", mb_id="mb-b")
+        got = cli._reference_set_for_lead(ref, who)
+        self.assertEqual([r["title"] for r in got["releases"]], ["Solo"])
+
+    def test_a_collaboration_is_kept_for_the_artist_that_leads_it(self):
+        ref = self._ref({"title": "Together", "artist_id": "mb-lead",
+                         "credited_artist_ids": ["mb-lead", "mb-guest"]})
+        lead = cli.ResolvedArtist(source="musicbrainz",
+                                  source_artist_id="mb-lead",
+                                  name="The Lead", mb_id="mb-lead")
+        got = cli._reference_set_for_lead(ref, lead)
+        self.assertEqual([r["title"] for r in got["releases"]], ["Together"])
+
+    def test_a_collaboration_is_dropped_for_a_guest(self):
+        """The RWBY case: Casey Lee Williams proved from Jeff Williams'
+        soundtracks, and took his Deezer id (C141)."""
+        ref = self._ref({"title": "Together", "artist_id": "mb-lead",
+                         "credited_artist_ids": ["mb-lead", "mb-guest"]})
+        guest = cli.ResolvedArtist(source="musicbrainz",
+                                   source_artist_id="mb-guest",
+                                   name="The Guest", mb_id="mb-guest")
+        self.assertIsNone(cli._reference_set_for_lead(ref, guest))
+
+    def test_a_guest_keeps_the_releases_it_does_lead(self):
+        """The 24 of 131 that still prove: a guest elsewhere is a lead here."""
+        ref = self._ref(
+            {"title": "Their Record", "artist_id": "mb-lead",
+             "credited_artist_ids": ["mb-lead", "mb-guest"]},
+            {"title": "My Record", "artist_id": "mb-guest"},
+        )
+        guest = cli.ResolvedArtist(source="musicbrainz",
+                                   source_artist_id="mb-guest",
+                                   name="The Guest", mb_id="mb-guest")
+        got = cli._reference_set_for_lead(ref, guest)
+        self.assertEqual([r["title"] for r in got["releases"]], ["My Record"])
+
+    def test_the_lead_is_matched_on_any_id_the_row_holds(self):
+        """A tag MBID can resolve to a Discogs-anchored row, so
+        source_artist_id is not the only place the credit's id can live."""
+        ref = self._ref({"title": "Together", "artist_id": "mb-lead",
+                         "credited_artist_ids": ["mb-lead", "mb-guest"]})
+        lead = cli.ResolvedArtist(source="discogs", source_artist_id="99",
+                                  name="The Lead", discogs_id=99,
+                                  mb_id="mb-lead")
+        got = cli._reference_set_for_lead(ref, lead)
+        self.assertEqual([r["title"] for r in got["releases"]], ["Together"])
+
+    def test_the_shared_reference_set_is_never_mutated(self):
+        """_add_resolved_list builds ONCE and hands the same object to every
+        artist a collaboration folder resolves to. Filtering in place would
+        make the first artist's verdict decide everyone else's."""
+        ref = self._ref(
+            {"title": "Together", "artist_id": "mb-lead",
+             "credited_artist_ids": ["mb-lead", "mb-guest"]},
+            {"title": "Solo", "artist_id": "mb-lead"},
+        )
+        before = copy.deepcopy(ref)
+        guest = cli.ResolvedArtist(source="musicbrainz",
+                                   source_artist_id="mb-guest",
+                                   name="The Guest", mb_id="mb-guest")
+        cli._reference_set_for_lead(ref, guest)
+        self.assertEqual(ref, before)
+
+    def test_add_resolved_list_gives_the_guest_no_evidence(self):
+        """End to end, at the level the defect was observed: one folder, two
+        artists, and only the lead is identified from it."""
+        ref = self._ref({"title": "Together", "artist_id": "mb-lead",
+                         "credited_artist_ids": ["mb-lead", "mb-guest"]})
+        fake = _FakeClient(artists=[], albums_by_id={}, search=[],
+                           add_response={"artist_id": 42, "albums_synced": 1})
+        ctx = self._ctx(fake)
+        cli._add_resolved_list(
+            ctx,
+            [cli.ResolvedArtist(source="musicbrainz",
+                                source_artist_id="mb-lead",
+                                name="The Lead", mb_id="mb-lead"),
+             cli.ResolvedArtist(source="musicbrainz",
+                                source_artist_id="mb-guest",
+                                name="The Guest", mb_id="mb-guest")],
+            make_reference_set=lambda: ref)
+        payloads = {p["name"]: p for p in fake.added_payloads}
+        self.assertEqual(payloads["The Lead"]["reference_set"], ref)
+        self.assertNotIn("reference_set", payloads["The Guest"])
+        self.assertEqual(ctx.stats.get("artists_added_non_lead_credit"), 1)
 
     def test_run_scan_add_carries_the_folders_reference_set(self):
         """End to end: the production defect, at the level it was observed."""

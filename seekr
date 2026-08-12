@@ -1894,6 +1894,68 @@ def _scan_resolve_and_add(
         ctx, resolved_list, make_reference_set=make_reference_set)
 
 
+def _artist_holds_tag_id(resolved: "ResolvedArtist", tag_id) -> bool:
+    """Is `tag_id` one of the ids this row is bound to?
+
+    Checked against every id the row carries, not just `source_artist_id`: a
+    tag MBID can resolve to a Discogs-anchored row, and then the credit's id
+    lives in `mb_id` while the anchor lives elsewhere.
+    """
+    if tag_id is None:
+        return False
+    want = str(tag_id)
+    return any(
+        value is not None and str(value) == want
+        for value in (resolved.source_artist_id, resolved.mb_id,
+                      resolved.discogs_id, resolved.deezer_id)
+    )
+
+
+def _reference_set_for_lead(
+    reference_set: Optional[dict], resolved: "ResolvedArtist",
+) -> Optional[dict]:
+    """`reference_set` narrowed to the releases THIS row actually leads.
+
+    P0.6's rule, in the form the evidence supports. A row credited on a
+    release but not FIRST is a participant, not the subject: identity anchors
+    on the credit's first entry (§5.7.7), so such a release is evidence about
+    whoever leads it. Handing one folder's set to every artist the folder
+    resolves to therefore identifies the guests as the lead -- correctly, and
+    uselessly.
+
+    **The rule is position, not participation.** "Drop a release whose credit
+    does not NAME this row" was the earlier formulation and it is inert: the
+    credit names the row on every owned album for 122 of 131 refusals and 541
+    of 553 applies (C142). Measured cost of the position rule being absent:
+    11 of 553 applied corrections wrote another artist's id (C141), and
+    non-lead reference sets account for 69.4% of all defended overturns
+    (C145).
+
+    A single-name credit carries no `credited_artist_ids` and is kept
+    untouched -- there is no lead question to answer. Returns None when
+    nothing survives, which is the correct outcome and not a failure: the
+    files say nothing about that row's own identity, so A5 should refuse
+    rather than prove somebody else.
+
+    NEVER mutates its argument. `_add_resolved_list` builds one set and hands
+    it to every artist in the folder, so filtering in place would let the
+    first artist's verdict decide everyone else's.
+    """
+    if not reference_set:
+        return reference_set
+    releases = reference_set.get("releases") or []
+    kept = [
+        release for release in releases
+        if len(release.get("credited_artist_ids") or ()) < 2
+        or _artist_holds_tag_id(resolved, release["credited_artist_ids"][0])
+    ]
+    if not kept:
+        return None
+    if len(kept) == len(releases):
+        return reference_set
+    return {**reference_set, "releases": kept}
+
+
 def _add_resolved_list(
     ctx: "_CollectionCtx", resolved_list: list["ResolvedArtist"],
     *, make_reference_set: Optional[Callable[[], Optional[dict]]] = None,
@@ -1931,8 +1993,17 @@ def _add_resolved_list(
             if not built and make_reference_set is not None:
                 reference_set = make_reference_set()
                 built = True
-            if reference_set is not None:
-                resolved.reference_set = reference_set
+            # Built once, narrowed per artist: the folder's releases are
+            # evidence only for the row that LEADS them (_reference_set_for_lead).
+            own_reference_set = _reference_set_for_lead(reference_set, resolved)
+            if own_reference_set is not None:
+                resolved.reference_set = own_reference_set
+            elif (reference_set or {}).get("releases"):
+                # The folder HAD evidence and none of it was this row's.
+                # Counted rather than silent: it is the difference between a
+                # folder that carries no identifier (B0's population) and one
+                # whose identifiers all belong to somebody else.
+                _bump(ctx, "artists_added_non_lead_credit")
             added_id = _add_resolved_artist(ctx, resolved)
             if added_id is not None:
                 artist_ids.append(added_id)
@@ -1941,8 +2012,12 @@ def _add_resolved_list(
                 # make about whether A5 had anything to decide on. An add
                 # without evidence is not a failure; it is a folder whose files
                 # carry no identifier, which is B0's population.
+                # `own_reference_set`, not the folder's shared one: a guest
+                # added from a collaboration folder carries no evidence of its
+                # own, and counting the lead's set for it would report exactly
+                # the confusion this narrowing exists to remove.
                 _bump(ctx, "artists_added_with_reference_set"
-                      if (reference_set or {}).get("releases")
+                      if (own_reference_set or {}).get("releases")
                       else "artists_added_without_evidence")
     return artist_ids
 
