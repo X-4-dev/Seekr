@@ -4752,15 +4752,22 @@ def _route_album(title, **kw):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
-class DuplicateArtistsMergeRouteTest(_RouteFixture):
-    """/ui/duplicate-artists's preview + merge routes. duplicate_artist_
-    candidates()/merge_artists/build_plan themselves are covered by
-    test_artistmerge.py and test_merge_artists_db.py; these tests are about
-    the ROUTE and TEMPLATE wiring — in particular correction 4's per-column
-    "which row's id is pre-checked" logic in _merge_preview.html, which lives
-    entirely in the template and is guarded by nothing: Jinja renders a
+class MergeSplitArtistsMergeRouteTest(_RouteFixture):
+    """/ui/merge-split-artists's merge half: the page, its preview and the
+    merge itself.
+
+    merge_artists/build_plan are covered by test_artistmerge.py and
+    test_merge_artists_db.py; these tests are about the ROUTE and TEMPLATE
+    wiring — in particular the per-column "which row's id is pre-checked"
+    logic and the guessed-id markers in _merge_preview.html, which live
+    entirely in the template and are guarded by nothing: Jinja renders a
     missing/wrong key as a blank rather than raising, so a template edit that
-    breaks it would pass every other test in this suite silently."""
+    broke them would pass every other test in this suite silently.
+
+    The page itself is asserted to name NO artist. B5 retired the ranked
+    /ui/duplicate-artists because deciding identity by comparing two Seekr
+    rows to each other is the question that failed four times; a later edit
+    that helpfully listed same-named rows here would reinstate it."""
 
     def setUp(self):
         super().setUp()
@@ -4777,6 +4784,15 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             _csrf_value_ok=lambda request, token: True,
         )
 
+    def _preview(self, artist_ids, survivor_id=""):
+        """The preview fragment for a typed id list, CSRF patched off."""
+        with self._no_csrf():
+            return self.client.post(
+                "/ui/merge-split-artists/merge-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_ids": artist_ids,
+                      "survivor_id": survivor_id},
+            )
+
     def _banner(self, kind):
         """The page's outcome banner, fetched the way the browser gets it —
         by following the redirect. The message lives in the signed session,
@@ -4784,7 +4800,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         itself carries nothing. Unescaped on the way out — these messages can
         quote operator-supplied input, so what lands in the HTML is escaped
         (test_merge_error_banner_is_escaped pins that separately)."""
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         m = re.search(
             rf'<p class="{kind}"[^>]*>(.*?)</p>', r.text, re.S,
@@ -4806,24 +4822,63 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         )
         return m.group(0) if m else None
 
+    def _id_label(self, fragment, column, value):
+        """The one <label> holding this id's radio, sliced out of the
+        preview.
+
+        Sliced rather than searched for fragment-wide, because the whole
+        question the marker tests ask is WHICH id carries it: a fragment-wide
+        assertIn would pass on a marker attached to the other row's id, which
+        is the exact mistake those tests exist to catch.
+        """
+        wanted = f'name="{column}" value="{value}"'
+        # Split rather than regex: a non-greedy `<label>...</label>` still
+        # starts at the FIRST label on the fragment and swallows every one in
+        # between, which passes the marker test whichever id carries it.
+        labels = [chunk for chunk in fragment.split("<label>")
+                  if wanted in chunk.split("</label>")[0]]
+        self.assertEqual(len(labels), 1,
+                         f"{column}={value} is not in the preview exactly once")
+        return labels[0].split("</label>")[0]
+
+    # -- the page suggests nothing ----------------------------------------
+
+    def test_the_page_names_no_artist(self):
+        # The rule B5 exists to enforce. Two same-named rows, one of them a
+        # textbook duplicate — and the page must still be a pair of empty
+        # forms. Nothing ranks, nothing suggests, no id is offered for
+        # copying: the operator brings the decision from evidence Seekr's own
+        # rows cannot supply.
+        big = self._artist("Culture Shock", sid="cs-big", deezer_id=410770)
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(big, [_route_album("One")])
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Culture Shock", r.text)
+        for artist_id in (big, small):
+            with self.subTest(artist_id=artist_id):
+                self.assertNotRegex(r.text, rf'value="{artist_id}"')
+
+    def test_the_id_field_is_required(self):
+        # Nothing is pre-filled, so without `required` the operator's first
+        # submit is an empty preview rather than a browser telling them to
+        # type something.
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'<input type="text" name="artist_ids"[^>]*required')
+
+    # -- the preview -------------------------------------------------------
+
     def test_preview_prechecks_victim_id_when_survivor_has_none(self):
-        # classify()'s "likely" fingerprint: exactly one row carries the side
-        # cross-ref id. Here it's the VICTIM, not the default survivor — the
-        # gap correction 4 exists for. An unchecked radio here would mean
-        # keep_ids gets no "deezer_id" entry and build_plan falls back to the
-        # survivor's NULL, silently dropping the id for good.
+        # The shape where exactly one row carries the side cross-ref id, and
+        # it is the VICTIM. An unchecked radio here would mean keep_ids gets
+        # no "deezer_id" entry and build_plan falls back to the survivor's
+        # NULL, silently dropping the id for good.
         survivor_id = self._artist("Culture Shock", sid="cs-survivor")
         victim_id = self._artist(
             "Culture Shock", sid="cs-victim", deezer_id=42,
         )
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/duplicate-artists/preview", headers=_HEADERS,
-                data={
-                    "csrf": "x", "survivor_id": survivor_id,
-                    "row_ids": [survivor_id, victim_id],
-                },
-            )
+        r = self._preview(f"{survivor_id}, {victim_id}", survivor_id)
         self.assertEqual(r.status_code, 200)
         tag = self._radio_tag(r.text, "deezer_id", 42)
         self.assertIsNotNone(tag, "no deezer_id radio rendered")
@@ -4840,14 +4895,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         victim_id = self._artist(
             "Culture Shock", sid="cs-victim", discogs_id=200,
         )
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/duplicate-artists/preview", headers=_HEADERS,
-                data={
-                    "csrf": "x", "survivor_id": survivor_id,
-                    "row_ids": [survivor_id, victim_id],
-                },
-            )
+        r = self._preview(f"{survivor_id} {victim_id}", survivor_id)
         self.assertEqual(r.status_code, 200)
         survivor_tag = self._radio_tag(r.text, "discogs_id", 100)
         victim_tag = self._radio_tag(r.text, "discogs_id", 200)
@@ -4856,161 +4904,25 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         self.assertIn("checked", survivor_tag)
         self.assertNotIn("checked", victim_tag)
 
-    def test_merge_runtime_error_redirects_with_mapped_message(self):
-        # merge_artists refuses (RuntimeError) when albums appear under a
-        # victim after the plan was built — an ordinary concurrent-sync race.
-        # Patched directly (as the reviewer did) rather than engineered via
-        # real timing, since the route's job is just to map the exception.
-        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
-        victim_id = self._artist("Culture Shock", sid="cs-victim")
-        msg = (
-            "3 album(s) appeared under the merged rows after the merge was "
-            "planned; nothing was changed — re-run it"
-        )
-        with self._no_csrf(), patch.object(
-                self.db, "merge_artists", side_effect=RuntimeError(msg)):
-            r = self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
-                data={
-                    "csrf": "x", "survivor_id": survivor_id,
-                    "victim_ids": [victim_id],
-                },
-                follow_redirects=False,
-            )
-        self.assertEqual(r.status_code, 303)
-        # The banner rides in the signed session, so the redirect target
-        # carries no query string at all; the message has to be read off the
-        # page it lands on.
-        self.assertEqual(r.headers["location"], "/ui/duplicate-artists")
-        self.assertEqual(
-            self._banner("error"), f"Merge refused: {msg}",
-        )
-        # The lock is acquired before merge_artists runs; an exception out of
-        # the patched call must not leave it held for the next request.
-        self.assertFalse(web._artist_sync_lock.locked())
-
-    def test_non_admin_refused_on_both_post_routes(self):
-        self.db.create_user(
-            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
-        )
-        login = self.client.post(
-            "/login", data={"username": "bob", "password": "bobpass1234"},
-            follow_redirects=False,
-        )
-        self.assertEqual(login.status_code, 303)
-        for path in (
-            "/ui/duplicate-artists/preview", "/ui/duplicate-artists/merge",
-        ):
-            with self.subTest(path=path):
-                r = self.client.post(
-                    path, data={
-                        "csrf": "x", "survivor_id": "1", "victim_ids": ["2"],
-                    },
-                )
-                # Default-deny allowlist bars a "user" session before either
-                # route's own _require_admin check ever runs.
-                self.assertEqual(r.status_code, 403)
-
-    def test_bad_or_missing_csrf_refused_on_both_post_routes(self):
-        for path in (
-            "/ui/duplicate-artists/preview", "/ui/duplicate-artists/merge",
-        ):
-            with self.subTest(path=path, csrf="missing"):
-                r = self.client.post(
-                    path, headers=_HEADERS,
-                    data={"survivor_id": "1", "victim_ids": ["2"]},
-                )
-                self.assertEqual(r.status_code, 403)
-            with self.subTest(path=path, csrf="wrong"):
-                r = self.client.post(
-                    path, headers=_HEADERS,
-                    data={
-                        "csrf": "wrong-token", "survivor_id": "1",
-                        "victim_ids": ["2"],
-                    },
-                )
-                self.assertEqual(r.status_code, 403)
-
-    def test_merge_non_numeric_deezer_id_redirects_readably(self):
-        # Not reachable from the rendered form (radio values come from
-        # INTEGER columns), but it's still caller-supplied POST input, and an
-        # unguarded int() turned it into a 500 rather than the readable
-        # redirect every other bad input on this route produces.
-        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
-        victim_id = self._artist("Culture Shock", sid="cs-victim")
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
-                data={
-                    "csrf": "x", "survivor_id": survivor_id,
-                    "victim_ids": [victim_id], "deezer_id": "not-a-number",
-                },
-                follow_redirects=False,
-            )
-        self.assertEqual(r.status_code, 303)
-        self.assertEqual(r.headers["location"], "/ui/duplicate-artists")
-        self.assertEqual(
-            self._banner("error"),
-            "Merge refused: deezer_id 'not-a-number' is not a number.",
-        )
-        self.assertFalse(web._artist_sync_lock.locked())
-
-    def test_card_offers_a_survivor_radio_and_a_row_checkbox_per_row(self):
-        # The two selections are rendered by duplicate_artists.html and are
-        # guarded by nothing else: the route tests below post their choice
-        # directly, so a template edit that dropped the controls would leave
-        # the page back at "merge all or nothing" with every test still
-        # green. Jinja would not raise — it never does here.
-        big = self._artist("Culture Shock", sid="cs-big")
+    def test_preview_defaults_the_survivor_to_the_row_holding_the_catalogue(
+            self):
+        # The only thing left that is computed for the operator, and it is
+        # not a claim about identity — they have already ruled on that by
+        # naming the rows. It exists so the default does not depend on the
+        # order the ids were typed in, which is why the id holding the
+        # albums is typed SECOND here.
         small = self._artist("Culture Shock", sid="cs-small")
-        self.db.upsert_albums(big, [_route_album("One")])
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
-        self.assertEqual(r.status_code, 200)
-        for artist_id in (big, small):
-            with self.subTest(artist_id=artist_id):
-                self.assertIsNotNone(
-                    self._radio_tag(r.text, "survivor_id", artist_id),
-                    "no survivor radio for this row")
-                self.assertRegex(
-                    r.text,
-                    rf'<input type="checkbox" name="row_ids"'
-                    rf' value="{artist_id}"')
-
-    def test_nothing_is_pre_ticked_for_a_merge(self):
-        # The other half of D3. No verdict this page can compute is a
-        # confident "one artist": overlap means contamination, and the shape a
-        # real duplicate has — disjoint catalogues — is indistinguishable from
-        # two namesakes without the MusicBrainz identity check the preview
-        # performs. Pre-selecting a survivor and pre-ticking every row put a
-        # two-click merge under 60 groups that needed splitting instead.
         big = self._artist("Culture Shock", sid="cs-big")
-        small = self._artist("Culture Shock", sid="cs-small")
-        self.db.upsert_albums(big, [_route_album("One")])
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        self.db.upsert_albums(
+            big, [_route_album("One"), _route_album("Two")])
+        self.db.upsert_albums(small, [_route_album("Three")])
+        r = self._preview(f"{small},{big}")
         self.assertEqual(r.status_code, 200)
-        for artist_id in (big, small):
-            with self.subTest(artist_id=artist_id):
-                self.assertNotIn(
-                    "checked", self._radio_tag(r.text, "survivor_id", artist_id))
-                box = re.search(
-                    rf'<input type="checkbox" name="row_ids"'
-                    rf' value="{artist_id}"[\s\S]*?>', r.text).group(0)
-                self.assertNotIn("checked", box)
+        self.assertIn(f'name="survivor_id" value="{big}"', r.text)
+        self.assertIn(f'name="victim_ids" value="{small}"', r.text)
 
-    def test_the_survivor_radio_is_required(self):
-        # Nothing is pre-selected, and survivor_id is a required form field, so
-        # without this the operator's first submit is a 422 from FastAPI rather
-        # than a browser telling them to pick a row.
-        self._artist("Culture Shock", sid="cs-big")
-        self._artist("Culture Shock", sid="cs-small")
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
-        self.assertIn("required", r.text)
-        self.assertRegex(
-            r.text, r'<input type="radio" name="survivor_id"[^>]*required')
-
-    def test_operator_can_keep_a_row_other_than_the_default_survivor(self):
-        # default_survivor picks the row holding the catalogue, but the row
-        # worth keeping is often the other one: the surviving row's
+    def test_operator_can_keep_a_row_other_than_the_default(self):
+        # The row worth keeping is often the sparse one: the surviving row's
         # source/source_artist_id anchor is what future syncs resolve
         # through, and unlike the cross-ref ids the preview cannot steer it.
         big = self._artist("Culture Shock", sid="cs-big")
@@ -5018,12 +4930,13 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         self.db.upsert_albums(
             big, [_route_album("One"), _route_album("Two")])
         self.db.upsert_albums(small, [_route_album("Three")])
-        self.assertEqual(
-            self.db.duplicate_artist_candidates()[0]["default_survivor"], big)
+        r = self._preview(f"{big},{small}", small)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(f'name="survivor_id" value="{small}"', r.text)
 
         with self._no_csrf():
             r = self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
                 data={"csrf": "x", "survivor_id": small,
                       "victim_ids": [big]},
                 follow_redirects=False,
@@ -5035,31 +4948,24 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             sorted(a["title"] for a in self.db.get_albums_for_artist(small)),
             ["One", "Three", "Two"])
 
-    def test_unticked_rows_are_left_out_of_the_merge(self):
-        # A three-row group where the third is a genuine namesake. Before the
-        # row checkboxes existed the card offered "merge all or nothing", so
-        # the only way to spare it was to leave the whole group alone.
+    def test_only_the_ids_typed_reach_the_merge(self):
+        # A third same-named row that is a genuine namesake. It is not typed,
+        # so nothing must carry it into the plan — the page has no notion of
+        # a "group" any more, and this is what that has to mean in practice.
         keep = self._artist("Culture Shock", sid="cs-keep")
         merge = self._artist("Culture Shock", sid="cs-merge")
         namesake = self._artist("Culture Shock", sid="cs-namesake")
         self.db.upsert_albums(merge, [_route_album("Sequence")])
         self.db.upsert_albums(namesake, [_route_album("Punk Song")])
 
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/duplicate-artists/preview", headers=_HEADERS,
-                data={"csrf": "x", "survivor_id": keep,
-                      "row_ids": [keep, merge]},
-            )
+        r = self._preview(f"{keep},{merge}", keep)
         self.assertEqual(r.status_code, 200)
-        # The namesake is neither named in the preview nor carried in the
-        # form that the Merge button submits.
         self.assertNotIn(f'name="victim_ids" value="{namesake}"', r.text)
         self.assertIn(f'name="victim_ids" value="{merge}"', r.text)
 
         with self._no_csrf():
             self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
                 data={"csrf": "x", "survivor_id": keep,
                       "victim_ids": [merge]},
                 follow_redirects=False,
@@ -5070,21 +4976,103 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             [a["title"] for a in self.db.get_albums_for_artist(namesake)],
             ["Punk Song"])
 
-    def test_preview_refuses_a_selection_with_no_other_row(self):
-        # Unticking everything but the survivor is now reachable, so it gets
-        # a sentence the operator can act on rather than merge_artists'
-        # internal "a merge needs at least one victim row".
+    def test_preview_refuses_fewer_than_two_ids(self):
         survivor_id = self._artist("Culture Shock", sid="cs-survivor")
-        self._artist("Culture Shock", sid="cs-other")
+        r = self._preview(str(survivor_id))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("at least two artist ids", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_a_repeated_id_as_one_row(self):
+        # "12, 12" is a typo, not a merge. Deduplicating and then refusing is
+        # the readable outcome; passing it through would reach build_plan's
+        # "cannot be both survivor and victim" instead.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, {survivor_id}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("at least two artist ids", r.text)
+
+    def test_preview_refuses_a_token_that_is_not_a_number(self):
+        # Typed by hand, so a typo is the expected input and has to come back
+        # as a sentence rather than FastAPI's 422.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, tewnty")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("not an artist id", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_an_id_no_row_holds(self):
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, 999999")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("There is no artist 999999", r.text)
+
+    def test_preview_refuses_a_survivor_outside_the_list(self):
+        a = self._artist("Culture Shock", sid="cs-a")
+        b = self._artist("Culture Shock", sid="cs-b")
+        other = self._artist("Someone Else", sid="cs-other")
+        r = self._preview(f"{a},{b}", str(other))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("is not one of the rows being merged", r.text)
+
+    # -- the merge --------------------------------------------------------
+
+    def test_merge_runtime_error_redirects_with_mapped_message(self):
+        # merge_artists refuses (RuntimeError) when albums appear under a
+        # victim after the plan was built — an ordinary concurrent-sync race.
+        # Patched directly rather than engineered via real timing, since the
+        # route's job is just to map the exception.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        msg = (
+            "3 album(s) appeared under the merged rows after the merge was "
+            "planned; nothing was changed — re-run it"
+        )
+        with self._no_csrf(), patch.object(
+                self.db, "merge_artists", side_effect=RuntimeError(msg)):
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        # The banner rides in the signed session, so the redirect target
+        # carries no query string at all; the message has to be read off the
+        # page it lands on.
+        self.assertEqual(r.headers["location"], "/ui/merge-split-artists")
+        self.assertEqual(
+            self._banner("error"), f"Merge refused: {msg}",
+        )
+        # The lock is acquired before merge_artists runs; an exception out of
+        # the patched call must not leave it held for the next request.
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_merge_non_numeric_deezer_id_redirects_readably(self):
+        # Not reachable from the rendered form (radio values come from
+        # INTEGER columns), but it's still caller-supplied POST input, and an
+        # unguarded int() turned it into a 500 rather than the readable
+        # redirect every other bad input on this route produces.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
         with self._no_csrf():
             r = self.client.post(
-                "/ui/duplicate-artists/preview", headers=_HEADERS,
-                data={"csrf": "x", "survivor_id": survivor_id,
-                      "row_ids": [survivor_id]},
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id], "deezer_id": "not-a-number",
+                },
+                follow_redirects=False,
             )
-        self.assertEqual(r.status_code, 200)
-        self.assertIn("Select at least one other row", r.text)
-        self.assertNotIn("<button", r.text)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/merge-split-artists")
+        self.assertEqual(
+            self._banner("error"),
+            "Merge refused: deezer_id 'not-a-number' is not a number.",
+        )
+        self.assertFalse(web._artist_sync_lock.locked())
 
     def test_success_banner_links_to_the_merged_artist(self):
         # merge_artists deliberately leaves meta_synced_at unset, so the
@@ -5094,12 +5082,12 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         victim_id = self._artist("Culture Shock", sid="cs-victim")
         with self._no_csrf():
             self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
                 data={"csrf": "x", "survivor_id": survivor_id,
                       "victim_ids": [victim_id]},
                 follow_redirects=False,
             )
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertRegex(
             r.text,
             rf'<p class="notice">[\s\S]*?'
@@ -5111,7 +5099,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         # the API key, so none of them prove the page's own token round-trips.
         # That wiring is invisible to the rest of the suite: _ctx supplies
         # `csrf`, and if it stopped doing so Jinja would render value="" and
-        # every Merge button on this page would 403 with no test failing.
+        # every button on this page would 403 with no test failing.
         # So: log in for real, read the token off the rendered page the way a
         # browser would, and complete a merge with it and nothing patched.
         self.db.create_user(
@@ -5130,15 +5118,16 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         self.db.upsert_albums(survivor_id, [_route_album("Sequence")])
         self.db.upsert_albums(victim_id, [_route_album("Troubled Mind")])
 
-        page = self.client.get("/ui/duplicate-artists")
+        page = self.client.get("/ui/merge-split-artists")
         self.assertEqual(page.status_code, 200)
         token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
         self.assertTrue(token, "the page rendered a blank CSRF token")
 
         preview = self.client.post(
-            "/ui/duplicate-artists/preview",
-            data={"csrf": token, "survivor_id": survivor_id,
-                  "row_ids": [survivor_id, victim_id]},
+            "/ui/merge-split-artists/merge-preview",
+            data={"csrf": token,
+                  "artist_ids": f"{survivor_id}, {victim_id}",
+                  "survivor_id": str(survivor_id)},
         )
         self.assertEqual(preview.status_code, 200)
         # Submit exactly what the browser would: the fragment's own hidden
@@ -5151,7 +5140,8 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         form["victim_ids"] = [str(victim_id)]
 
         merged = self.client.post(
-            "/ui/duplicate-artists/merge", data=form, follow_redirects=False,
+            "/ui/merge-split-artists/merge", data=form,
+            follow_redirects=False,
         )
         self.assertEqual(merged.status_code, 303)
         self.assertIsNone(self.db.get_artist(victim_id))
@@ -5163,24 +5153,71 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             ["Sequence", "Troubled Mind"],
         )
 
-    # -- Task 7: provenance on the page -----------------------------------
+    # -- access control ----------------------------------------------------
 
-    def _id_cell(self, page, artist_id, column):
-        """The one table cell holding `column` for this row.
+    POST_ROUTES = (
+        "/ui/merge-split-artists/merge-preview",
+        "/ui/merge-split-artists/merge",
+        "/ui/merge-split-artists/split-preview",
+        "/ui/merge-split-artists/split",
+    )
 
-        Sliced out of the row rather than searched for page-wide, because the
-        whole question is WHICH id carries the marker: a page-wide `assertIn`
-        would pass on a marker attached to the other artist's id, which is the
-        exact mistake this test exists to catch.
-        """
-        row = re.search(
-            rf'<tr>\s*<td><input type="radio" name="survivor_id" '
-            rf'value="{artist_id}"[\s\S]*?</tr>', page,
+    def test_non_admin_refused_on_every_post_route(self):
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
         )
-        self.assertIsNotNone(row, f"artist {artist_id} is not on the page")
-        cells = re.findall(r"<td[^>]*>([\s\S]*?)</td>", row.group(0))
-        # Keep / Merge / ID / Anchor / Albums / Owned / MB / Deezer / Discogs.
-        return cells[{"mb_id": 6, "deezer_id": 7, "discogs_id": 8}[column]]
+        login = self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+        for path in self.POST_ROUTES:
+            with self.subTest(path=path):
+                r = self.client.post(
+                    path, data={
+                        "csrf": "x", "artist_ids": "1 2", "artist_id": "1",
+                        "survivor_id": "1", "victim_ids": ["2"],
+                        "move_source": "musicbrainz",
+                    },
+                )
+                # Default-deny allowlist bars a "user" session before either
+                # route's own _require_admin check ever runs.
+                self.assertEqual(r.status_code, 403)
+
+    def test_non_admin_refused_on_the_page(self):
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        # Denied by the default-deny role allowlist before _require_admin
+        # runs. A browser navigation to a forbidden page bounces to the
+        # Library rather than 403ing (main.py:885), so this is unfollowed —
+        # following it would land on /ui and read as a 200.
+        r = self.client.get(
+            "/ui/merge-split-artists", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    def test_bad_or_missing_csrf_refused_on_every_post_route(self):
+        body = {
+            "artist_ids": "1 2", "artist_id": "1", "survivor_id": "1",
+            "victim_ids": ["2"], "move_source": "musicbrainz",
+        }
+        for path in self.POST_ROUTES:
+            with self.subTest(path=path, csrf="missing"):
+                r = self.client.post(path, headers=_HEADERS, data=body)
+                self.assertEqual(r.status_code, 403)
+            with self.subTest(path=path, csrf="wrong"):
+                r = self.client.post(
+                    path, headers=_HEADERS,
+                    data={**body, "csrf": "wrong-token"},
+                )
+                self.assertEqual(r.status_code, 403)
+
+    # -- provenance in the preview ----------------------------------------
 
     # The marker's markup, not its word. Asserting on "guessed" alone is how
     # the first draft of these tests passed with the template mutated: an id
@@ -5189,10 +5226,11 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
     MARKER = 'class="badge guess"'
 
     def test_a_name_resolved_id_is_marked_and_a_supplied_one_is_not(self):
-        # Layer 4. Jinja renders a missing key as an empty string rather than
-        # raising, so nothing but a rendered assertion guards this: reading
-        # r.mb_id_orgin, or dropping the column from the SELECT, would leave
-        # every other test on this page green and the marker silently gone.
+        # Layer 4, and all that is left of it. Jinja renders a missing key as
+        # an empty string rather than raising, so nothing but a rendered
+        # assertion guards this: reading r.mb_id_orgin, or dropping the column
+        # from the row, would leave every other test on this page green and
+        # the marker silently gone.
         guessed = self._artist(
             "Culture Shock", sid="cs-guess", mb_id="mb-1111",
             origins={"mb_id": "name"},
@@ -5201,26 +5239,26 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             "Culture Shock", sid="cs-supplied", mb_id="mb-2222",
             origins={"mb_id": "supplied"},
         )
-        page = self.client.get(
-            "/ui/duplicate-artists", headers=_HEADERS).text
-        self.assertIn(self.MARKER, self._id_cell(page, guessed, "mb_id"))
-        self.assertNotIn(self.MARKER, self._id_cell(page, supplied, "mb_id"))
+        text = self._preview(f"{guessed},{supplied}").text
+        self.assertIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-1111"))
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-2222"))
 
     def test_an_unknown_origin_is_not_marked_a_guess(self):
         # Every row added before m023 has a NULL origin. Absence of provenance
         # is not evidence of a guess, and marking it would make the one signal
-        # this page adds meaningless on a library that is almost all NULL.
+        # this preview adds meaningless on a library that is almost all NULL.
         legacy = self._artist("Culture Shock", sid="cs-legacy", mb_id="mb-old")
-        self._artist("Culture Shock", sid="cs-other", mb_id="mb-other")
-        page = self.client.get(
-            "/ui/duplicate-artists", headers=_HEADERS).text
-        cell = self._id_cell(page, legacy, "mb_id")
-        self.assertIn("mb-old", cell)
-        self.assertNotIn(self.MARKER, cell)
+        other = self._artist("Culture Shock", sid="cs-other", mb_id="mb-other")
+        text = self._preview(f"{legacy},{other}").text
+        label = self._id_label(text, "mb_id", "mb-old")
+        self.assertIn("mb-old", label)
+        self.assertNotIn(self.MARKER, label)
 
     def test_each_id_column_carries_its_own_origin(self):
         # Three columns, three origins — a macro called with the wrong pairing
-        # (deezer's id against mb's origin) renders a page that still looks
+        # (deezer's id against mb's origin) renders a preview that still looks
         # right in a one-column test.
         mixed = self._artist(
             "Culture Shock", sid="cs-mixed", mb_id="mb-fact",
@@ -5228,14 +5266,19 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
             origins={"mb_id": "supplied", "deezer_id": "name",
                      "discogs_id": "overlap"},
         )
-        self._artist("Culture Shock", sid="cs-other2", mb_id="mb-other")
-        page = self.client.get(
-            "/ui/duplicate-artists", headers=_HEADERS).text
-        self.assertNotIn(self.MARKER, self._id_cell(page, mixed, "mb_id"))
-        self.assertIn(self.MARKER, self._id_cell(page, mixed, "deezer_id"))
+        other = self._artist(
+            "Culture Shock", sid="cs-other2", mb_id="mb-other")
+        text = self._preview(f"{mixed},{other}", str(mixed)).text
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-fact"))
+        self.assertIn(
+            self.MARKER, self._id_label(text, "deezer_id", 410770))
         # 'overlap' is name-resolved but catalogue-confirmed — evidence, so
         # not a guess.
-        self.assertNotIn(self.MARKER, self._id_cell(page, mixed, "discogs_id"))
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "discogs_id", 6197))
+
+    # -- the outcome banner ------------------------------------------------
 
     def test_merge_error_banner_is_escaped(self):
         # The refusal message quotes the operator's own input back, so the
@@ -5245,7 +5288,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         victim_id = self._artist("Culture Shock", sid="cs-victim")
         with self._no_csrf():
             self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
                 data={
                     "csrf": "x", "survivor_id": survivor_id,
                     "victim_ids": [victim_id],
@@ -5253,7 +5296,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
                 },
                 follow_redirects=False,
             )
-        r = self.client.get("/ui/duplicate-artists", headers=_HEADERS)
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("&lt;script&gt;", r.text)
         self.assertNotIn("<script>alert(1)</script>", r.text)
 
@@ -5263,7 +5306,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         # reassurance that stops them checking. The banner comes from the
         # signed session and nowhere else.
         r = self.client.get(
-            "/ui/duplicate-artists?notice=Merged+3+row(s)+into+Culture+Shock"
+            "/ui/merge-split-artists?notice=Merged+3+row(s)+into+Culture+Shock"
             "&error=Merge+refused:+fake",
             headers=_HEADERS,
         )
@@ -5278,7 +5321,7 @@ class DuplicateArtistsMergeRouteTest(_RouteFixture):
         victim_id = self._artist("Culture Shock", sid="cs-victim")
         with self._no_csrf():
             self.client.post(
-                "/ui/duplicate-artists/merge", headers=_HEADERS,
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
                 data={
                     "csrf": "x", "survivor_id": survivor_id,
                     "victim_ids": [victim_id],
@@ -6758,13 +6801,17 @@ _SPLIT_OTHER = "33333333-3333-4333-8333-333333333333"
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
-class MixedDiscographyRouteTest(_RouteFixture):
-    """/ui/mixed-discography's list, dismiss, preview and split routes.
+class MergeSplitArtistsSplitRouteTest(_RouteFixture):
+    """/ui/merge-split-artists's split half: its preview and the split.
 
     artistsplit and db.split_artist are covered by their own modules; these
     tests are about ROUTE and TEMPLATE wiring. Jinja renders a missing key as
     a blank rather than raising, so the template assertions here are the only
-    thing guarding the page's evidence panel."""
+    thing guarding the preview's panels.
+
+    The row is typed in, not offered: B5 retired the page that listed rows
+    whose sources returned disjoint catalogues, because that ranked one row's
+    sources against each other to decide identity."""
 
     def setUp(self):
         super().setUp()
@@ -6780,10 +6827,6 @@ class MixedDiscographyRouteTest(_RouteFixture):
         self.artist_id, _ = self.db.add_artist(
             source="deezer", source_artist_id="410770", name="Culture Shock",
             deezer_id=410770, mb_id=_SPLIT_PUNK, monitor_mode="all")
-        self.db.record_split_finding(self.artist_id, {
-            "sources": ("deezer", "musicbrainz"),
-            "xrefs": {"deezer": 410770, "musicbrainz": _SPLIT_PUNK},
-            "counts": {"deezer": 89, "musicbrainz": 12}, "shared": 0})
 
     def _no_csrf(self):
         return patch.multiple(
@@ -6792,12 +6835,28 @@ class MixedDiscographyRouteTest(_RouteFixture):
             _csrf_value_ok=lambda request, token: True,
         )
 
-    def test_page_lists_the_finding_with_its_counts(self):
-        r = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+    def test_preview_refuses_a_token_that_is_not_an_id(self):
+        # The id is typed by hand now, so a typo is expected input. An `int`
+        # form parameter would answer FastAPI's 422 and a 404 Response would
+        # swap an empty panel; neither tells the operator anything.
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": "tewnty",
+                      "move_source": "musicbrainz"})
         self.assertEqual(r.status_code, 200)
-        self.assertIn("Culture Shock", r.text)
-        self.assertIn("89", r.text)
-        self.assertIn("12", r.text)
+        self.assertIn("not an artist id", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_an_id_no_row_holds(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": "999999",
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("There is no artist 999999", r.text)
+        self.assertNotIn("<button", r.text)
 
     def test_page_is_denied_to_a_downloader(self):
         # A real downloader session, and deliberately NO _HEADERS: the API key
@@ -6813,31 +6872,13 @@ class MixedDiscographyRouteTest(_RouteFixture):
             "/login", data={"username": "dl", "password": "dlpass1234"},
             follow_redirects=False)
         self.assertEqual(r.status_code, 303)
-        r = self.client.get("/ui/mixed-discography", follow_redirects=False)
+        r = self.client.get("/ui/merge-split-artists", follow_redirects=False)
         self.assertEqual(r.status_code, 303)
         self.assertIn("/ui", r.headers["location"])
         # And the handler's own gate refuses too, independently of the
         # middleware — defense in depth, the way _require_admin is meant.
-        self.assertNotIn("Mixed discography", self.client.get(
+        self.assertNotIn("Merge / split artists", self.client.get(
             "/ui", follow_redirects=False).text)
-
-    def test_dismiss_hides_it(self):
-        with self._no_csrf():
-            r = self.client.post(
-                "/ui/mixed-discography/dismiss", headers=_HEADERS,
-                data={"csrf": "x", "artist_id": self.artist_id},
-                follow_redirects=False)
-        self.assertEqual(r.status_code, 303)
-        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
-        self.assertNotIn("Culture Shock", page.text)
-
-    def test_dismiss_without_csrf_is_refused(self):
-        r = self.client.post(
-            "/ui/mixed-discography/dismiss", headers=_HEADERS,
-            data={"csrf": "wrong", "artist_id": self.artist_id},
-            follow_redirects=False)
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(len(self.db.split_findings()), 1)
 
     def test_preview_renders_the_proposal(self):
         self.db.upsert_albums(self.artist_id, [
@@ -6846,7 +6887,7 @@ class MixedDiscographyRouteTest(_RouteFixture):
         ])
         with self._no_csrf():
             r = self.client.post(
-                "/ui/mixed-discography/preview", headers=_HEADERS,
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_source": "musicbrainz"})
         self.assertEqual(r.status_code, 200)
@@ -6861,7 +6902,7 @@ class MixedDiscographyRouteTest(_RouteFixture):
         ])
         with self._no_csrf():
             r = self.client.post(
-                "/ui/mixed-discography/preview", headers=_HEADERS,
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_source": "musicbrainz"})
         self.assertIn("Sequence", r.text)
@@ -6883,14 +6924,14 @@ class MixedDiscographyRouteTest(_RouteFixture):
         albums = self.db.get_albums_for_artist(self.artist_id)
         with self._no_csrf():
             self.client.post(
-                "/ui/mixed-discography/split", headers=_HEADERS,
+                "/ui/merge-split-artists/split", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_xrefs": ["mb_id", "deezer_id"],
                       "album_ids": [a["id"] for a in albums],
                       "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
                       "target_name": "Culture Shock"},
                 follow_redirects=False)
-        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("nothing behind", html.unescape(page.text))
 
     def test_split_moves_the_albums_and_reports_it(self):
@@ -6902,36 +6943,34 @@ class MixedDiscographyRouteTest(_RouteFixture):
                   if a["title"] == "Time Flies"]
         with self._no_csrf():
             self.client.post(
-                "/ui/mixed-discography/split", headers=_HEADERS,
+                "/ui/merge-split-artists/split", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_xrefs": ["mb_id"], "album_ids": moving,
                       "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
                       "target_name": "Culture Shock"},
                 follow_redirects=False)
-        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("Moved 1 release", html.unescape(page.text))
         self.assertEqual(
             [a["title"] for a in self.db.get_albums_for_artist(self.artist_id)],
             ["Whatever"])
-        # And the finding it answered is gone.
-        self.assertEqual(self.db.split_findings(), [])
 
     def test_split_needs_a_musicbrainz_choice_for_a_new_row(self):
         with self._no_csrf():
             self.client.post(
-                "/ui/mixed-discography/split", headers=_HEADERS,
+                "/ui/merge-split-artists/split", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_xrefs": ["mb_id"], "album_ids": [],
                       "target_kind": "new", "target_mb_id": "",
                       "target_name": ""},
                 follow_redirects=False)
-        page = self.client.get("/ui/mixed-discography", headers=_HEADERS)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
         self.assertIn("choose the MusicBrainz artist",
                       html.unescape(page.text))
 
     def test_split_without_csrf_is_refused(self):
         r = self.client.post(
-            "/ui/mixed-discography/split", headers=_HEADERS,
+            "/ui/merge-split-artists/split", headers=_HEADERS,
             data={"csrf": "wrong", "artist_id": self.artist_id,
                   "move_xrefs": ["mb_id"], "album_ids": [],
                   "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
@@ -6969,7 +7008,7 @@ class MixedDiscographyRouteTest(_RouteFixture):
         ])
         with self._no_csrf():
             r = self.client.post(
-                "/ui/mixed-discography/preview", headers=_HEADERS,
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_source": "musicbrainz"})
         self.assertEqual(r.status_code, 200)
@@ -6987,7 +7026,7 @@ class MixedDiscographyRouteTest(_RouteFixture):
         self.db.set_owned(album["id"], True)
         with self._no_csrf():
             r = self.client.post(
-                "/ui/mixed-discography/preview", headers=_HEADERS,
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_source": "musicbrainz"})
         self.assertIn("you own", html.unescape(r.text))
@@ -7003,13 +7042,13 @@ class MixedDiscographyRouteTest(_RouteFixture):
                   if a["title"] in ("Time Flies", "Go Wild")]
         with self._no_csrf():
             self.client.post(
-                "/ui/mixed-discography/split", headers=_HEADERS,
+                "/ui/merge-split-artists/split", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_xrefs": ["mb_id"], "album_ids": moving,
                       "target_kind": "existing", "target_artist_id": twin_id},
                 follow_redirects=False)
         page = html.unescape(
-            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+            self.client.get("/ui/merge-split-artists", headers=_HEADERS).text)
         # One relocated, one absorbed. "Moved 2" is the lie this test exists
         # to prevent -- only one album row actually arrived.
         self.assertIn("Moved 1 release", page)
@@ -7030,14 +7069,14 @@ class MixedDiscographyRouteTest(_RouteFixture):
                   if a["title"] == "Time Flies"]
         with self._no_csrf():
             self.client.post(
-                "/ui/mixed-discography/split", headers=_HEADERS,
+                "/ui/merge-split-artists/split", headers=_HEADERS,
                 data={"csrf": "x", "artist_id": self.artist_id,
                       "move_xrefs": ["mb_id"], "album_ids": moving,
                       "target_kind": "new", "target_mb_id": _SPLIT_OTHER,
                       "target_name": "Culture Shock"},
                 follow_redirects=False)
         page = html.unescape(
-            self.client.get("/ui/mixed-discography", headers=_HEADERS).text)
+            self.client.get("/ui/merge-split-artists", headers=_HEADERS).text)
         self.assertIn("Split refused", page)
         # And nothing moved.
         self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],

@@ -1,7 +1,21 @@
 {% if error %}
 <div class="error-box">{{ error }}</div>
 {% else %}
-<form method="post" action="/ui/duplicate-artists/merge" class="merge-preview">
+{#- An id the row only ever GUESSED, marked so the operator does not keep it.
+
+    'name' means a bare name search picked it, and MusicBrainz deliberately
+    holds distinct artists of one name — so that id is exactly as likely to
+    belong to the namesake as to this row. It is the only piece of evidence
+    the retired /ui/duplicate-artists page carried that was not a comparison
+    between two Seekr rows, so it is the piece worth keeping. Display only: it
+    changes nothing about what a merge does.
+
+    NULL origin is every row added before m023, and prints unmarked — absence
+    of provenance is not evidence of a guess. -#}
+{% macro guess_mark(origin) -%}
+{%- if origin == "name" %} <abbr class="badge guess" title="Resolved from a name search and never confirmed. MusicBrainz holds distinct artists of this name, so this id may belong to the other one.">guessed</abbr>{% endif %}
+{%- endmacro %}
+<form method="post" action="/ui/merge-split-artists/merge" class="merge-preview">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="survivor_id" value="{{ plan.survivor.id }}">
   {% for v in plan.victims %}
@@ -30,7 +44,7 @@
       <label>
         <input type="radio" name="mb_id" value="{{ row.mb_id }}"
                {% if row.id == mb_default %}checked{% endif %}>
-        {{ row.mb_id }}
+        {{ row.mb_id }}{{ guess_mark(row.mb_id_origin) }}
         {% if disambiguation.get(row.id) %}
           — <em>{{ disambiguation[row.id] }}</em>
         {% endif %}
@@ -42,7 +56,7 @@
       <label>
         <input type="radio" name="deezer_id" value="{{ row.deezer_id }}"
                {% if row.id == deezer_default %}checked{% endif %}>
-        Deezer {{ row.deezer_id }}
+        Deezer {{ row.deezer_id }}{{ guess_mark(row.deezer_id_origin) }}
       </label>
     {% endfor %}
     {% set discogs_default = plan.survivor.id if plan.survivor.discogs_id
@@ -51,7 +65,7 @@
       <label>
         <input type="radio" name="discogs_id" value="{{ row.discogs_id }}"
                {% if row.id == discogs_default %}checked{% endif %}>
-        Discogs {{ row.discogs_id }}
+        Discogs {{ row.discogs_id }}{{ guess_mark(row.discogs_id_origin) }}
       </label>
     {% endfor %}
   </fieldset>

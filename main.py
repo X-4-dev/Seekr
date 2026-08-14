@@ -359,8 +359,8 @@ class ArtistAddRequest(BaseModel):
     was genuinely given these ids. A client that resolved one from a NAME
     must say `'name'`, because a name search returns the most popular
     namesake and that is a guess: the `seekr` scan's Discogs name-search
-    fallback is exactly such a caller. Recording it is what keeps
-    /ui/duplicate-artists able to tell an operator which id not to trust.
+    fallback is exactly such a caller. Recording it is what lets the merge
+    preview tell an operator which id not to keep.
     """
     source: ArtistSource
     source_artist_id: str

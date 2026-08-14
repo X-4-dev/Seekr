@@ -6,8 +6,14 @@ container touches, so the "host reads break a container's WAL DB" hazard does
 not apply here -- but we still open it with mode=ro and never write.
 
 The group set is reproduced from db.duplicate_artist_candidates() with raw SQL
-plus the real artistmerge.build_candidates, so the buckets are exactly what the
-shipped page renders.
+plus a FROZEN COPY of the artistmerge bucket rule (below). It used to import
+the real one; B5 of the provenance work retired both the query and the rule,
+because deciding identity by comparing two Seekr rows to each other is the
+question that failed four times. The copy stays so the probes that quote
+figures from this group set -- the census of 73 overlapping groups, and
+everything the provenance probes measured against it -- can still be re-run
+and reproduce the same numbers. Nothing in Seekr reads this rule any more, and
+nothing should: it is a historical instrument, not a live one.
 """
 import os
 import sqlite3
@@ -20,8 +26,68 @@ DB = os.environ.get(
 MB_CACHE = os.path.join(REPO, "data", "mb_identity_cache.json")
 
 sys.path.insert(0, REPO)
-import artistmerge                       # noqa: E402
 from matching import normalize_title     # noqa: E402
+
+# ---------------------------------------------------------------------------
+# The retired artistmerge bucket rule, frozen at its shipped values.
+# ---------------------------------------------------------------------------
+SAME_RELEASE_SHARE = 0.7   # tracklist containment at which two titles agree
+MIN_DEEP_TRACKS = 3        # one agreement counts only with some depth
+MIN_SHALLOW_AGREEMENTS = 3 # ...or enough shallow ones
+_BUCKET_RANK = {"contaminated": 0, "undetermined": 1, "distinct": 2}
+
+
+def release_depth(tracks_a, tracks_b):
+    """How deep two tracklists agree for one shared title, or None."""
+    a, b = set(tracks_a), set(tracks_b)
+    if not a or not b:
+        return None
+    depth = min(len(a), len(b))
+    if len(a & b) / depth < SAME_RELEASE_SHARE:
+        return None
+    return depth
+
+
+def classify(shared_titles, agreement_depths=()):
+    """Bucket a same-named group by what its catalogues say."""
+    depths = list(agreement_depths)
+    if (any(d >= MIN_DEEP_TRACKS for d in depths)
+            or len(depths) >= MIN_SHALLOW_AGREEMENTS):
+        return "contaminated"
+    if shared_titles:
+        return "distinct"
+    return "undetermined"
+
+
+def build_candidates(rows, shared_by_name, depths_by_name):
+    """Group artist rows into same-name candidates, most actionable first."""
+    grouped = {}
+    for row in rows:
+        key = (row.get("normalized_name") or "").strip()
+        if key:
+            grouped.setdefault(key, []).append(row)
+    out = []
+    for key, members in grouped.items():
+        if len(members) < 2:
+            continue
+        members = sorted(members, key=lambda r: r["id"])
+        shared = list(shared_by_name.get(key) or ())
+        depths = list(depths_by_name.get(key) or ())
+        out.append({
+            "normalized_name": key,
+            "name": members[0]["name"],
+            "rows": members,
+            "shared_titles": shared,
+            "confirmed_releases": len(depths),
+            "bucket": classify(shared, depths),
+            "default_survivor": min(
+                members,
+                key=lambda r: (-(r.get("album_count") or 0), r["id"]))["id"],
+        })
+    out.sort(key=lambda c: (
+        _BUCKET_RANK[c["bucket"]], -len(c["shared_titles"]), c["name"].lower(),
+    ))
+    return out
 
 
 def connect():
@@ -31,10 +97,11 @@ def connect():
 
 
 def groups(conn):
-    """Exactly db.duplicate_artist_candidates(), read-only and raw.
+    """The retired db.duplicate_artist_candidates(), read-only and raw.
 
-    Mirrors the shipped query including the tracklist confirmation, so a probe
-    sees the same buckets the page renders.
+    Mirrors the query as it shipped, including the tracklist confirmation, so
+    a probe re-run today sees the same buckets the probes were written
+    against. See the module docstring: this is a frozen instrument.
     """
     names = [r["normalized_name"] for r in conn.execute(
         "SELECT normalized_name FROM artists WHERE normalized_name != ''"
@@ -91,7 +158,7 @@ def groups(conn):
             best = None
             for i in range(len(sides)):
                 for j in range(i + 1, len(sides)):
-                    d = artistmerge.release_depth(sides[i], sides[j])
+                    d = release_depth(sides[i], sides[j])
                     if d is not None and (best is None or d > best):
                         best = d
             if best is not None:
@@ -102,7 +169,7 @@ def groups(conn):
         st = stats.get(r["id"])
         r["album_count"] = st["album_count"] if st else 0
         r["owned_count"] = st["owned_count"] if st else 0
-    return artistmerge.build_candidates(rows, shared, depths)
+    return build_candidates(rows, shared, depths)
 
 
 # ---------------------------------------------------------------------------

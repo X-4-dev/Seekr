@@ -1,69 +1,8 @@
-"""The pure split rules: what counts as two artists, and what moves."""
+"""The pure split rule: which of a row's albums move with which source."""
 
 import unittest
 
 import artistsplit
-
-
-def _cat(xref, titles):
-    return {"xref": xref, "titles": set(titles)}
-
-
-class CatalogueDisagreementTest(unittest.TestCase):
-    def test_disjoint_catalogues_are_a_disagreement(self):
-        finding = artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("mbid-punk", {"time flies", "go wild", "bomb"}),
-            "deezer": _cat(410770, {"sequence", "sequel", "transit ep"}),
-        })
-        self.assertIsNotNone(finding)
-        self.assertEqual(finding["sources"], ("deezer", "musicbrainz"))
-        self.assertEqual(finding["shared"], 0)
-        self.assertEqual(finding["counts"],
-                         {"deezer": 3, "musicbrainz": 3})
-        self.assertEqual(finding["xrefs"],
-                         {"deezer": 410770, "musicbrainz": "mbid-punk"})
-
-    def test_one_shared_title_is_not_a_disagreement(self):
-        # The whole safety argument: partial overlap means one artist seen
-        # through two catalogues, not two artists.
-        self.assertIsNone(artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("m", {"sequence", "a", "b"}),
-            "deezer": _cat(1, {"sequence", "c", "d"}),
-        }))
-
-    def test_a_side_below_the_floor_is_not_a_rival(self):
-        self.assertIsNone(artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("m", {"a", "b", "c", "d"}),
-            "deezer": _cat(1, {"x", "y"}),          # 2 < CATALOGUE_FLOOR
-        }))
-
-    def test_a_single_source_cannot_disagree(self):
-        self.assertIsNone(artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("m", {"a", "b", "c"}),
-        }))
-
-    def test_empty_catalogues_are_not_evidence(self):
-        self.assertIsNone(artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("m", set()),
-            "deezer": _cat(1, set()),
-        }))
-
-    def test_three_sources_reports_the_largest_disjoint_pair(self):
-        finding = artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("m", {"a", "b", "c"}),
-            "deezer": _cat(1, {"x", "y", "z", "w", "v"}),
-            "discogs": _cat(7, {"a", "b", "c", "q"}),   # agrees with MB
-        })
-        # deezer vs discogs is disjoint and larger than deezer vs musicbrainz.
-        self.assertEqual(finding["sources"], ("deezer", "discogs"))
-
-    def test_signature_is_stable_and_identifies_the_id_pair(self):
-        finding = artistsplit.catalogue_disagreement({
-            "musicbrainz": _cat("mbid-punk", {"a", "b", "c"}),
-            "deezer": _cat(410770, {"x", "y", "z"}),
-        })
-        self.assertEqual(artistsplit.signature(finding),
-                         "deezer:410770|musicbrainz:mbid-punk")
 
 
 class ProposeSplitTest(unittest.TestCase):

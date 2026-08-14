@@ -1,5 +1,8 @@
 """P0.6 — size the contamination `duplicate_artist_candidates` CANNOT see.
 
+(That query was retired by B5; `disamb.groups` keeps a frozen copy of it,
+so the population this probe measures against is unchanged.)
+
 §2.2's 0.99% is a floor because that mechanism only compares rows whose
 `normalized_name` matches exactly. It cannot see a single row that fused two
 artists. This probe measures exactly that, offline, against the snapshots --
@@ -189,7 +192,7 @@ def main():
     print(f"  everything else              : {len(rest):>3} rows, "
           f"{sum(len(foreign[k]) for k in rest):>3} albums   "
           f"<- contamination candidates, need hand-checking")
-    print(f"\nalready visible to duplicate_artist_candidates: {len(vis)}")
+    print(f"\nalready visible to duplicate_artist_candidates (retired): {len(vis)}")
     print(f"INVISIBLE to it -- what P0.6 asked for       : "
           f"{len(foreign) - len(vis)} rows")
 

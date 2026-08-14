@@ -57,6 +57,7 @@ from fastapi.responses import (
 from fastapi.templating import Jinja2Templates
 
 import art_cache
+import artistmerge
 import artistsplit
 import downloader
 import settings as settings_catalog
@@ -3526,20 +3527,24 @@ def _mb_disambiguation(sources, mb_id: str) -> str:
     return body.get("disambiguation") or ""
 
 
-# Session key for the duplicate-artists page's one-shot outcome banner.
-_MERGE_FLASH = "duplicate_artists_flash"
+# Session key for the merge/split page's one-shot outcome banner.
+_ROWFIX_FLASH = "merge_split_artists_flash"
+
+# How the operator's free-typed id list is broken up: any run of commas,
+# whitespace or semicolons. A page that asks for ids by hand has to accept
+# them the way they get copied — "12, 45" and "12 45" and a pasted column.
+_ID_SEPARATORS = re.compile(r"[\s,;]+")
 
 
-def _duplicate_artists_redirect(
+def _merge_split_redirect(
     request: Request,
     *, notice: Optional[str] = None, error: Optional[str] = None,
     artist_id: Optional[int] = None,
 ) -> RedirectResponse:
-    """Redirect to the duplicate-artists page carrying a one-shot outcome
-    message.
+    """Redirect to the merge/split page carrying a one-shot outcome message.
 
     The message rides in the *session*, not the query string. This page
-    authorises an irreversible merge, and a banner read back out of the query
+    authorises irreversible changes, and a banner read back out of the query
     string has no provenance: any link an admin follows can put arbitrary text
     on it, including a fake "Merged 3 row(s) into …" success for a merge that
     never ran — which is exactly the reassurance that stops an operator from
@@ -3549,81 +3554,129 @@ def _duplicate_artists_redirect(
     Plain text only, never HTML built here — Jinja's autoescaping on the
     template side is what keeps a ValueError's text (which can echo
     operator-supplied ids) safe to render. `artist_id` is carried as a bare
-    int for the same reason: the template builds the link to the merged
-    artist, so no markup ever passes through the flash.
+    int for the same reason: the template builds the link to the artist, so no
+    markup ever passes through the flash.
     """
-    request.session[_MERGE_FLASH] = {
+    request.session[_ROWFIX_FLASH] = {
         "notice": notice, "error": error, "artist_id": artist_id,
     }
-    return RedirectResponse("/ui/duplicate-artists", status_code=_SEE_OTHER)
+    return RedirectResponse("/ui/merge-split-artists", status_code=_SEE_OTHER)
 
 
-@router.get("/ui/duplicate-artists", include_in_schema=False)
-def duplicate_artists_page(request: Request):
+def _parse_artist_ids(raw: str) -> list[int]:
+    """The operator's typed id list, in the order given, deduplicated.
+
+    Raises ValueError naming the offending token, because the whole point of
+    typing ids by hand is that a typo is likely and must come back as a
+    sentence rather than a 422 the operator cannot read.
+    """
+    out: list[int] = []
+    for token in _ID_SEPARATORS.split((raw or "").strip()):
+        if not token:
+            continue
+        try:
+            value = int(token)
+        except ValueError:
+            raise ValueError(f"{token!r} is not an artist id") from None
+        if value not in out:
+            out.append(value)
+    return out
+
+
+@router.get("/ui/merge-split-artists", include_in_schema=False)
+def merge_split_artists_page(request: Request):
+    """Merge two artist rows, or split one, BY ID the operator supplies.
+
+    What this page deliberately does not do is find the rows. Until B5 of the
+    provenance work two pages ranked candidates for it — /ui/duplicate-artists
+    bucketed same-named groups by how much of a catalogue they shared, and
+    /ui/mixed-discography listed rows whose sources returned disjoint
+    catalogues. Both answered "are these two rows the same artist?" by
+    comparing two Seekr rows to each other, which §0.5 rule 6 of the
+    provenance spec forbids: it is the question that had already failed four
+    times, and on 2026-08-02 the two pages were found contradicting each other
+    on the same artists. The evidence that settles identity is a source
+    catalogue or a file tag, and it lives outside this page.
+
+    So the entry is an id, and the operator brings the decision with them. The
+    dry-run preview is what survives of the old pages and is the point: it
+    shows exactly what the write will do, built by the same call that performs
+    it.
+    """
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    db = request.app.state.db
-    candidates = db.duplicate_artist_candidates()
-    flash = request.session.pop(_MERGE_FLASH, None) or {}
+    flash = request.session.pop(_ROWFIX_FLASH, None) or {}
     return templates.TemplateResponse(
-        request,
-        "duplicate_artists.html",
-        _ctx(
-            request,
-            nav_active="duplicate-artists",
-            candidates=candidates,
-            counts={
-                bucket: sum(1 for c in candidates if c["bucket"] == bucket)
-                for bucket in ("contaminated", "undetermined", "distinct")
-            },
-            notice=flash.get("notice"),
-            error=flash.get("error"),
-            merged_artist_id=flash.get("artist_id"),
-        ),
+        request, "merge_split_artists.html",
+        _ctx(request, nav_active="merge-split-artists",
+             notice=flash.get("notice"), error=flash.get("error"),
+             changed_artist_id=flash.get("artist_id")),
     )
 
 
-@router.post("/ui/duplicate-artists/preview", include_in_schema=False)
-def duplicate_artists_preview(
+@router.post("/ui/merge-split-artists/merge-preview", include_in_schema=False)
+def merge_split_merge_preview(
     request: Request,
     csrf: str = Form(""),
-    survivor_id: int = Form(...),
-    row_ids: list[int] = Form(default=[]),
+    artist_ids: str = Form(""),
+    survivor_id: str = Form(""),
 ):
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    # The card posts every row the operator ticked, survivor included — a
-    # checkbox named victim_ids would go stale the moment the survivor radio
-    # moved, since without JS the boxes cannot follow it. Subtracting here
-    # keeps merge_artists' strict "survivor cannot also be a victim" contract
-    # intact: this is the UI adapter normalising browser input, not the data
-    # layer relaxing a guard.
-    victim_ids = [i for i in dict.fromkeys(row_ids) if i != survivor_id]
-    if not victim_ids:
-        # Reachable now that rows can be unticked, so it gets a sentence the
-        # operator can act on rather than merge_artists' internal phrasing.
+    db = request.app.state.db
+
+    def refuse(message: str):
         return templates.TemplateResponse(
             request, "_merge_preview.html",
-            _ctx(request, plan=None, error=(
-                "Select at least one other row to merge into the row you are "
-                "keeping."
-            )),
+            _ctx(request, plan=None, error=message),
         )
-    db = request.app.state.db
+
+    try:
+        ids = _parse_artist_ids(artist_ids)
+    except ValueError as exc:
+        return refuse(str(exc))
+    if len(ids) < 2:
+        return refuse("Give at least two artist ids to merge.")
+
+    rows = []
+    for artist_id in ids:
+        row = db.get_artist(artist_id)
+        if row is None:
+            return refuse(f"There is no artist {artist_id}.")
+        # album_count is what default_survivor ranks on, and it is not a
+        # column — the retired page computed it in its own grouped query. Read
+        # it per row instead: this is an operator-triggered POST over the
+        # handful of ids they typed, not a page view over the whole table.
+        row["album_count"] = len(db.get_albums_for_artist(artist_id))
+        rows.append(row)
+
+    if survivor_id.strip():
+        try:
+            keep = int(survivor_id.strip())
+        except ValueError:
+            return refuse(f"{survivor_id.strip()!r} is not an artist id")
+        if keep not in ids:
+            return refuse(
+                f"Artist {keep} is not one of the rows being merged.")
+    else:
+        # Not a suggestion about WHICH rows are one artist — the operator has
+        # already ruled on that by naming them. This only picks which of their
+        # rows survives, defaulting to the one holding the catalogue so the
+        # default does not depend on the order they were typed in.
+        keep = artistmerge.default_survivor(rows)
+    victim_ids = [i for i in ids if i != keep]
+
     try:
         # dry_run=True can still raise ValueError: the survivor's new
         # (source, source_artist_id) anchor pair might already belong to a
         # third artist, and build_plan checks that before the dry-run return.
         # It cannot raise RuntimeError — that guards the transaction's own
         # albums re-check, which a dry run never reaches.
-        plan = db.merge_artists(survivor_id, victim_ids, dry_run=True)
+        plan = db.merge_artists(keep, victim_ids, dry_run=True)
     except ValueError as exc:
-        return templates.TemplateResponse(
-            request, "_merge_preview.html",
-            _ctx(request, plan=None, error=str(exc)),
-        )
+        return refuse(str(exc))
     sources = request.app.state.sources
     disambiguation = {
         row["id"]: _mb_disambiguation(sources, row["mb_id"])
@@ -3635,8 +3688,8 @@ def duplicate_artists_preview(
     )
 
 
-@router.post("/ui/duplicate-artists/merge", include_in_schema=False)
-def duplicate_artists_merge(
+@router.post("/ui/merge-split-artists/merge", include_in_schema=False)
+def merge_split_merge(
     request: Request,
     csrf: str = Form(""),
     survivor_id: int = Form(...),
@@ -3662,7 +3715,7 @@ def duplicate_artists_merge(
         try:
             keep_ids["deezer_id"] = int(deezer_id)
         except ValueError:
-            return _duplicate_artists_redirect(
+            return _merge_split_redirect(
                 request,
                 error=f"Merge refused: deezer_id {deezer_id!r} is not a number.",
             )
@@ -3670,7 +3723,7 @@ def duplicate_artists_merge(
         try:
             keep_ids["discogs_id"] = int(discogs_id)
         except ValueError:
-            return _duplicate_artists_redirect(
+            return _merge_split_redirect(
                 request,
                 error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
             )
@@ -3678,15 +3731,14 @@ def duplicate_artists_merge(
     # The same lock the empty-artists sweep reuses. A sync running for either
     # row mid-merge could re-create albums under a row being deleted.
     if not _artist_sync_lock.acquire(blocking=False):
-        return _duplicate_artists_redirect(
+        return _merge_split_redirect(
             request,
             error="An artist sync is running — try the merge again once it finishes.",
         )
     try:
         plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
     except ValueError as exc:
-        return _duplicate_artists_redirect(
-            request, error=f"Merge refused: {exc}")
+        return _merge_split_redirect(request, error=f"Merge refused: {exc}")
     except RuntimeError as exc:
         # merge_artists refuses rather than cascade-delete albums that showed
         # up under a victim row after this plan was built (a sync landed
@@ -3694,11 +3746,10 @@ def duplicate_artists_merge(
         # same as the ValueError branch above for one consistent sentence;
         # db.py's own message already ends "nothing was changed — re-run it",
         # so nothing more needs appending.
-        return _duplicate_artists_redirect(
-            request, error=f"Merge refused: {exc}")
+        return _merge_split_redirect(request, error=f"Merge refused: {exc}")
     finally:
         _artist_sync_lock.release()
-    return _duplicate_artists_redirect(
+    return _merge_split_redirect(
         request,
         notice=(
             f"Merged {len(plan['victims'])} row(s) into "
@@ -3713,66 +3764,11 @@ def duplicate_artists_merge(
     )
 
 
-# Session key for the mixed-discography page's one-shot outcome banner.
-_SPLIT_FLASH = "mixed_discography_flash"
-
-
-def _mixed_discography_redirect(
-    request: Request,
-    *, notice: Optional[str] = None, error: Optional[str] = None,
-    artist_id: Optional[int] = None,
-) -> RedirectResponse:
-    """Redirect carrying a one-shot outcome message.
-
-    In the session, not the query string, for the same reason the merge page
-    does it (see _duplicate_artists_redirect): this page authorises an
-    irreversible change, and a query-string banner has no provenance — any link
-    an admin follows could put a fake success on it. The session cookie is
-    signed. Plain text only; the artist id rides as a bare int so the template
-    builds the link and no markup passes through the flash.
-    """
-    request.session[_SPLIT_FLASH] = {
-        "notice": notice, "error": error, "artist_id": artist_id,
-    }
-    return RedirectResponse("/ui/mixed-discography", status_code=_SEE_OTHER)
-
-
-@router.get("/ui/mixed-discography", include_in_schema=False)
-def mixed_discography_page(request: Request):
-    if not _require_admin(request):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
-    db = request.app.state.db
-    flash = request.session.pop(_SPLIT_FLASH, None) or {}
-    return templates.TemplateResponse(
-        request, "mixed_discography.html",
-        _ctx(request, nav_active="mixed-discography",
-             findings=db.split_findings(),
-             notice=flash.get("notice"), error=flash.get("error"),
-             split_artist_id=flash.get("artist_id")),
-    )
-
-
-@router.post("/ui/mixed-discography/dismiss", include_in_schema=False)
-def mixed_discography_dismiss(
+@router.post("/ui/merge-split-artists/split-preview", include_in_schema=False)
+def merge_split_split_preview(
     request: Request,
     csrf: str = Form(""),
-    artist_id: int = Form(...),
-):
-    if not _require_admin(request):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
-    if not _csrf_value_ok(request, csrf):
-        return Response(status_code=status.HTTP_403_FORBIDDEN)
-    request.app.state.db.dismiss_split_finding(artist_id)
-    return _mixed_discography_redirect(
-        request, notice="Marked as one artist. It won't be reported again "
-                        "unless one of its ids changes.")
-
-
-@router.post("/ui/mixed-discography/preview", include_in_schema=False)
-def mixed_discography_preview(
-    request: Request,
-    csrf: str = Form(""),
-    artist_id: int = Form(...),
+    artist_id: str = Form(""),
     move_source: str = Form(...),
 ):
     if not _require_admin(request):
@@ -3781,10 +3777,24 @@ def mixed_discography_preview(
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if move_source not in artistsplit.XREF_OF_SOURCE:
         return Response(status_code=status.HTTP_400_BAD_REQUEST)
+
+    def refuse(message: str):
+        return templates.TemplateResponse(
+            request, "_split_preview.html", _ctx(request, error=message),
+        )
+
+    # A typed id, not one carried over from a list of findings — so a typo is
+    # the expected input, and it has to come back as a sentence in the preview
+    # panel rather than the 422 an `int` parameter would raise or the empty
+    # swap a 404 Response would produce.
+    try:
+        artist_id = int((artist_id or "").strip())
+    except ValueError:
+        return refuse(f"{artist_id.strip()!r} is not an artist id")
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
-        return Response(status_code=status.HTTP_404_NOT_FOUND)
+        return refuse(f"There is no artist {artist_id}.")
     proposal = artistsplit.propose_split(
         db.get_albums_for_artist(artist_id), {move_source})
     # What choosing an existing row would cost. A moving title that row already
@@ -3821,7 +3831,7 @@ def mixed_discography_preview(
         log.exception("MB candidate lookup failed for %s", artist["name"])
     return templates.TemplateResponse(
         request, "_split_preview.html",
-        _ctx(request, artist=artist, proposal=proposal,
+        _ctx(request, error=None, artist=artist, proposal=proposal,
              move_source=move_source,
              move_xref=artistsplit.XREF_OF_SOURCE[move_source],
              same_named=same_named, held_by_target=held_by_target,
@@ -3829,8 +3839,8 @@ def mixed_discography_preview(
     )
 
 
-@router.post("/ui/mixed-discography/split", include_in_schema=False)
-def mixed_discography_split(
+@router.post("/ui/merge-split-artists/split", include_in_schema=False)
+def merge_split_split(
     request: Request,
     csrf: str = Form(""),
     artist_id: int = Form(...),
@@ -3849,12 +3859,12 @@ def mixed_discography_split(
         try:
             target = {"artist_id": int(target_artist_id)}
         except ValueError:
-            return _mixed_discography_redirect(
+            return _merge_split_redirect(
                 request,
                 error=f"Split refused: {target_artist_id!r} is not an artist id.")
     else:
         if not target_mb_id or not target_name:
-            return _mixed_discography_redirect(
+            return _merge_split_redirect(
                 request,
                 error="Split refused: choose the MusicBrainz artist the moved "
                       "releases belong to.")
@@ -3864,7 +3874,7 @@ def mixed_discography_split(
     # The same lock the merge and empty-artists sweeps hold: a sync running for
     # this row mid-split could re-create the albums it is giving away.
     if not _artist_sync_lock.acquire(blocking=False):
-        return _mixed_discography_redirect(
+        return _merge_split_redirect(
             request,
             error="An artist sync is running — try the split again once it "
                   "finishes.")
@@ -3873,7 +3883,7 @@ def mixed_discography_split(
             artist_id, move_xrefs=move_xrefs, move_album_ids=album_ids,
             target=target)
     except ValueError as exc:
-        return _mixed_discography_redirect(request, error=f"Split refused: {exc}")
+        return _merge_split_redirect(request, error=f"Split refused: {exc}")
     finally:
         _artist_sync_lock.release()
     # len(plan["moves"]) is what was ASKED for. Anything the target already
@@ -3886,7 +3896,7 @@ def mixed_discography_split(
     if collapsed:
         notice += (f" {len(collapsed)} merged into release(s) {name} already "
                    f"had, keeping the copy that was already there.")
-    return _mixed_discography_redirect(
+    return _merge_split_redirect(
         request, notice=notice + " Both artists were kept.",
         artist_id=plan["target"]["id"],
     )

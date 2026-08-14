@@ -1,5 +1,8 @@
 """P0.6, second half — near-name rows `duplicate_artist_candidates` cannot see.
 
+(That query was retired by B5; `disamb.groups` keeps a frozen copy of it,
+so the population this probe measures against is unchanged.)
+
 That mechanism groups on EXACT `normalized_name`. `matching.normalize_title`
 already folds ligatures, accents, case, `&`->`and`, underscores, punctuation and
 whitespace runs, so a "different spelling" is one that survives all of it. Two

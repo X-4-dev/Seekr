@@ -67,15 +67,15 @@ class SplitAcceptanceTest(unittest.TestCase):
         sync.sync_artist(self.reg, self.db, artist_id, fetch_tracks=False)
         return artist_id
 
-    def test_sync_reports_the_fused_row(self):
+    def test_sync_fuses_both_discographies_onto_one_row(self):
+        # The wreckage itself. Sync used to record a finding about it as well;
+        # B5 retired that, so what is asserted is the shape the split has to
+        # undo, which is the part the remedy depends on.
         artist_id = self._fused_row()
         self.assertEqual(
             sorted(a["title"] for a in self.db.get_albums_for_artist(artist_id)),
             ["Bomb", "Go Wild", "Sequel", "Sequence", "Time Flies",
              "Transit EP"])
-        findings = self.db.split_findings()
-        self.assertEqual(len(findings), 1)
-        self.assertEqual(findings[0]["artist_id"], artist_id)
 
     def test_the_split_separates_both_discographies(self):
         artist_id = self._fused_row()
@@ -122,20 +122,6 @@ class SplitAcceptanceTest(unittest.TestCase):
         self.assertEqual(
             sorted(a["title"] for a in self.db.get_albums_for_artist(punk_id)),
             ["Bomb", "Go Wild", "Time Flies"])
-
-    def test_the_finding_does_not_come_back(self):
-        artist_id = self._fused_row()
-        ids = {a["title"]: a["id"]
-               for a in self.db.get_albums_for_artist(artist_id)}
-        plan = self.db.split_artist(
-            artist_id, move_xrefs=["mb_id"],
-            move_album_ids=[ids["Time Flies"], ids["Go Wild"], ids["Bomb"]],
-            target={"source": "musicbrainz", "source_artist_id": PUNK,
-                    "name": "Culture Shock"})
-        sync.sync_artist(self.reg, self.db, artist_id, fetch_tracks=False)
-        sync.sync_artist(self.reg, self.db, plan["target"]["id"],
-                         fetch_tracks=False)
-        self.assertEqual(self.db.split_findings(), [])
 
 
 if __name__ == "__main__":

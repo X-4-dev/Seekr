@@ -1,4 +1,4 @@
-"""Drive the Duplicate Artists merge in a real browser and verify the DB.
+"""Drive the merge in a real browser and verify the DB.
 
 Uses the 'Videoclub' group (15519 survivor / 16170 victim, 24 + 10 albums,
 9 shared titles) — small enough to verify every row by hand.
@@ -12,7 +12,6 @@ from drive import Drive  # noqa: E402
 
 DB = os.environ["SEEKR_DB_PATH"]
 SURVIVOR, VICTIM = 15519, 16170
-SLUG = "videoclub"
 
 
 def snap(label):
@@ -50,23 +49,26 @@ def main():
     before = snap("BEFORE")
 
     with Drive("admin") as d:
-        d.go("/ui/duplicate-artists")
-        form = d.page.locator(
-            f"form:has(input[name=survivor_id][value='{SURVIVOR}'])").first
-        form.locator("button[type=submit]").click()
-        # The preview is a FORM (radios + Merge button), not a table.
-        d.page.wait_for_selector(f"#preview-{SLUG} form.merge-preview", timeout=90000)
+        d.go("/ui/merge-split-artists")
+        # The page suggests nothing now: type the ids, name the row to keep.
+        d.page.fill("input[name=artist_ids]", f"{SURVIVOR}, {VICTIM}")
+        d.page.fill("input[name=survivor_id]", str(SURVIVOR))
+        d.page.locator(
+            "form[hx-post='/ui/merge-split-artists/merge-preview'] "
+            "button[type=submit]").click()
+        d.page.wait_for_selector("#merge-preview form.merge-preview",
+                                 timeout=90000)
         print("preview rendered")
         print(d.shot("dup_preview"))
         print("=== PLAN ===")
-        print(d.page.locator(f"#preview-{SLUG}").inner_text())
+        print(d.page.locator("#merge-preview").inner_text())
         print(d.report("preview"))
 
         mid = snap("AFTER PREVIEW (dry run)")
         diff(before, mid, "DRY-RUN DRIFT (must be NO CHANGE)")
 
         # Execute the merge. The button carries data-confirm -> JS modal.
-        btn = d.page.locator(f"#preview-{SLUG} button[type=submit]")
+        btn = d.page.locator("#merge-preview button[type=submit]")
         print(f"\nmerge button confirm text: {btn.get_attribute('data-confirm')!r}")
         btn.click()
         d.page.wait_for_timeout(600)

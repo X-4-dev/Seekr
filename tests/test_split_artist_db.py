@@ -214,14 +214,6 @@ class SplitArtistTest(unittest.TestCase):
                 move_album_ids=[self.ids["Time Flies"]],
                 target={"artist_id": self.src})
 
-    def test_the_finding_is_cleared_by_a_split(self):
-        self.db.record_split_finding(self.src, {
-            "sources": ("deezer", "musicbrainz"),
-            "xrefs": {"deezer": 410770, "musicbrainz": PUNK},
-            "counts": {"deezer": 2, "musicbrainz": 3}, "shared": 0})
-        self._split_to_new()
-        self.assertEqual(self.db.split_findings(), [])
-
     def test_aliases_follow_their_album(self):
         # An alias under the source pointing at a moved album must move too,
         # or the source's next sync recreates the release it just gave away.

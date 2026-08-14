@@ -235,67 +235,50 @@ class SetArtistDiscogsIdOriginTest(_DbFixture):
             self.db.set_artist_discogs_id(aid, 57105, "vibes")
 
 
-class DuplicateCandidatesPlanTest(_DbFixture):
-    """The columns must not change how /ui/duplicate-artists reads `artists`.
+class NormalizedNameLookupPlanTest(_DbFixture):
+    """The origin columns must not change how `artists` is read by name.
 
-    duplicate_artist_candidates runs on a page view and must never touch
-    artists.profile (~31 MiB of bio text). Adding columns to a table can
-    change what SQLite chooses, and it regresses silently — the page just
-    gets slow. So assert the plan on the real SQL string, the same guarantee
-    m022 pins for count_dead_at_source.
+    This guarantee used to be pinned on duplicate_artist_candidates, whose
+    grouped scan ran on every view of /ui/duplicate-artists. B5 retired that
+    query; artists_by_normalized_name is what still reads `artists` by folded
+    name — the importers' ambiguity report and the split preview's
+    same-named list — and it carries the same hazard. `artists` holds ~31 MiB
+    of bio text in `profile`, adding columns to a table is exactly what can
+    flip SQLite off an index, and it regresses silently: the page just gets
+    slow. So assert the plan on the real SQL string, the same guarantee m022
+    pins for count_dead_at_source.
     """
 
-    def test_name_query_still_resolves_through_the_covering_index(self):
+    def test_the_lookup_seeks_rather_than_scanning_artists(self):
         for i in range(3):
             self.db.add_artist(source="deezer", source_artist_id=str(i),
                                name="Culture Shock", deezer_id=i + 1)
-        with self.db._ro() as conn:
-            plan = "\n".join(
-                r["detail"] for r in conn.execute(
-                    """
-                    EXPLAIN QUERY PLAN
-                    SELECT normalized_name FROM artists
-                     WHERE normalized_name != ''
-                     GROUP BY normalized_name HAVING COUNT(*) > 1
-                    """
-                )
-            )
-        self.assertIn("idx_artists_normalized_name", plan)
-        self.assertIn("COVERING INDEX", plan)
-
-    def test_the_member_fetch_seeks_rather_than_scanning_artists(self):
-        # Task 7 added the three origin columns to this SELECT. Adding columns
-        # is exactly what can flip SQLite off an index, and it regresses
-        # silently — the page just gets slow on a table carrying ~31 MiB of
-        # bio text. The statement is captured from the real call rather than
-        # retyped, so the assertion cannot drift away from what runs.
-        for i in range(3):
-            self.db.add_artist(source="deezer", source_artist_id=str(i),
-                               name="Culture Shock", deezer_id=i + 1)
+        # Captured from the real call rather than retyped, so the assertion
+        # cannot drift away from what runs.
         seen = []
         conn = self.db._connect()
         conn.set_trace_callback(seen.append)
         try:
-            self.db.duplicate_artist_candidates()
+            self.db.artists_by_normalized_name("culture shock")
         finally:
             conn.set_trace_callback(None)
-        member = [s for s in seen if "mb_id_origin" in s]
-        self.assertEqual(len(member), 1, "the member fetch did not run")
+        statements = [s for s in seen if "FROM artists" in s]
+        self.assertEqual(len(statements), 1, "the lookup did not run")
         plan = "\n".join(
             r["detail"] for r in conn.execute(
-                "EXPLAIN QUERY PLAN " + member[0])
+                "EXPLAIN QUERY PLAN " + statements[0])
         )
         self.assertIn("idx_artists_normalized_name", plan)
         self.assertNotIn("SCAN artists", plan)
 
-    def test_the_page_query_still_runs_and_excludes_profile(self):
+    def test_the_lookup_excludes_profile(self):
         for i in range(2):
             self.db.add_artist(source="deezer", source_artist_id=str(i),
                                name="Culture Shock", deezer_id=i + 1,
                                profile="x" * 4096)
-        candidates = self.db.duplicate_artist_candidates()
-        self.assertEqual(len(candidates), 1)
-        self.assertNotIn("profile", candidates[0]["rows"][0])
+        rows = self.db.artists_by_normalized_name("culture shock")
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("profile", rows[0])
 
 
 if __name__ == "__main__":

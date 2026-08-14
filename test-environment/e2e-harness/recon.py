@@ -8,7 +8,7 @@ from drive import Drive
 PAGES = sys.argv[1:] or [
     "/ui/lastfm", "/ui/lastfm-similar", "/ui/listenbrainz", "/ui/queue",
     "/ui/wanted", "/ui/empty-artists", "/ui/recommendations",
-    "/ui/duplicate-artists", "/ui/mixed-discography",
+    "/ui/merge-split-artists",
 ]
 
 

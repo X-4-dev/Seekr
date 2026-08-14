@@ -974,9 +974,11 @@ def _m022_artists_dead_probe_index(conn: sqlite3.Connection) -> None:
 #   - `add_and_sync_artist` promotes the mb_id it was handed to
 #     `authoritative_mb_id`. The name-based importers hand it a guess, which is
 #     then granted the power to decide which sibling ids are attached.
-#   - `/ui/duplicate-artists` asks an operator to judge which rows are one
-#     artist. "This id was guessed from a name" is the single most useful thing
-#     it can tell them, and it could not.
+#   - the merge page asks an operator to judge which rows are one artist.
+#     "This id was guessed from a name" is the single most useful thing it
+#     can tell them, and it could not. (That page ranked candidates when this
+#     migration was written; B5 retired the ranking, and the marker moved to
+#     the merge preview, which is where the id is actually chosen.)
 #
 #   'supplied' -> given by the caller       (a fact)
 #   'name'     -> resolved from a name      (a guess)
@@ -1002,6 +1004,11 @@ def _m023_artist_cross_ref_origin(conn: sqlite3.Connection) -> None:
 
 def _m024_artist_split_findings(conn: sqlite3.Connection) -> None:
     """Rows that sync observed holding two artists' catalogues.
+
+    **Dropped again by m030.** Kept as written because migrations are replayed,
+    not rewritten: a fresh database still creates this table and then drops it
+    one step later. Nothing has written a finding since B5 retired the
+    detection — see _m030_drop_artist_split_findings for why.
 
     One row per artist (PK on artist_id): a later sync restates the same
     question rather than adding a second one, so the upsert in db.py overwrites.
@@ -1233,6 +1240,37 @@ def _m029_track_duration(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m030_drop_artist_split_findings(conn: sqlite3.Connection) -> None:
+    """Drop m024's table: nothing writes findings any more.
+
+    B5 of the provenance work retired the sync-time detection that filled it.
+    That detection compared the per-source release lists sync had just fetched
+    and recorded a finding when two of them shared no title — one Seekr row's
+    sources ranked against each other to decide identity, which §0.5 rule 6 of
+    `docs/superpowers/specs/2026-08-02-collection-provenance-design.md`
+    forbids. The remedy it fed (db.split_artist) is untouched and still
+    reachable; only the automatic accusation is gone.
+
+    **This destroys data and is not reversible.** The findings were derived
+    observations, re-derivable in principle by re-running detection — except
+    that detection no longer exists, so in practice they are gone. That is
+    intended, and it is what the last snapshot held: 1,246 findings over
+    18,235 artists, **none dismissed and none acted on** in the feature's
+    lifetime. Nothing had been adjudicated, so nothing adjudicated is lost.
+
+    The index goes with the table — SQLite drops an index when its table is
+    dropped — but it is named explicitly so a reader does not have to know
+    that, and so the statement is correct if the table was somehow already
+    gone.
+    """
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_split_findings_open;
+        DROP TABLE IF EXISTS artist_split_findings;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1263,6 +1301,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("027_import_drops", _m027_import_drops, False),
     ("028_identity_findings", _m028_identity_findings, False),
     ("029_track_duration", _m029_track_duration, False),
+    ("030_drop_artist_split_findings", _m030_drop_artist_split_findings,
+     False),
 ]
 
 

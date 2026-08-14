@@ -1,4 +1,8 @@
-"""Drive the Mixed Discography split in a real browser and verify the DB."""
+"""Drive the split in a real browser and verify the DB.
+
+The row is typed in: B5 retired the page that listed rows whose sources
+returned disjoint catalogues, so nothing flags one for you any more.
+"""
 import os
 import sqlite3
 import sys
@@ -42,32 +46,32 @@ def main():
     before = snap("BEFORE SPLIT")
 
     with Drive("admin") as d:
-        d.go("/ui/mixed-discography")
-        print(f"\npage title: {d.page.title()!r}  (note: no title block)")
-        print(d.shot("mixed_disco_page"))
-        card = d.page.locator(f"article.card:has(#preview-{AID})")
-        print(f"cards on page: {d.page.locator('article.card').count()}")
-        print("EVIDENCE:", card.locator("ul.evidence").inner_text().replace("\n", " | "))
-
-        opts = card.locator("select[name=move_source] option")
-        print(f"move_source options: {[opts.nth(i).inner_text() for i in range(opts.count())]}")
+        d.go("/ui/merge-split-artists")
+        print(f"\npage title: {d.page.title()!r}")
+        print(d.shot("merge_split_page"))
+        form = d.page.locator(
+            "form[hx-post='/ui/merge-split-artists/split-preview']")
+        opts = form.locator("select[name=move_source] option")
+        print(f"move_source options: "
+              f"{[opts.nth(i).inner_text() for i in range(opts.count())]}")
 
         # Move the DISCOGS side (3 releases) out - the smaller, wrong catalogue.
-        card.locator("select[name=move_source]").select_option("discogs")
-        card.locator("button:has-text('Review split')").click()
-        d.page.wait_for_selector(f"#preview-{AID} form, #preview-{AID} .error",
+        form.locator("input[name=artist_id]").fill(str(AID))
+        form.locator("select[name=move_source]").select_option("discogs")
+        form.locator("button[type=submit]").click()
+        d.page.wait_for_selector("#split-preview form, #split-preview .error-box",
                                  timeout=90000)
         d.page.wait_for_timeout(800)
         print(d.shot("split_preview"))
         print("\n=== SPLIT PREVIEW ===")
-        print(d.page.locator(f"#preview-{AID}").inner_text()[:2500])
+        print(d.page.locator("#split-preview").inner_text()[:2500])
         print(d.report("preview"))
 
         mid = snap("AFTER PREVIEW (must be unchanged)")
         drift = {k: (before[k], mid[k]) for k in before if before[k] != mid[k]}
         print(f"\nDRY-RUN DRIFT (must be empty): {drift}")
 
-        btn = d.page.locator(f"#preview-{AID} button[type=submit]").last
+        btn = d.page.locator("#split-preview button[type=submit]").last
         print(f"\nsplit button text={btn.inner_text()!r} confirm={btn.get_attribute('data-confirm')!r}")
         btn.click()
         d.page.wait_for_timeout(700)

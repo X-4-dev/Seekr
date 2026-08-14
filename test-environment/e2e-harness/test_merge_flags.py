@@ -14,7 +14,6 @@ from drive import Drive  # noqa: E402
 
 DB = os.environ["SEEKR_DB_PATH"]
 SURVIVOR, VICTIM = 18439, 18536
-SLUG = "bloodlust"
 
 
 def titles(aid):
@@ -48,14 +47,18 @@ def main():
     print(f"AT RISK wanted: {len(risk_wanted)} {sorted(risk_wanted)}")
 
     with Drive("admin") as d:
-        d.go("/ui/duplicate-artists")
-        form = d.page.locator(
-            f"form:has(input[name=survivor_id][value='{SURVIVOR}'])").first
-        form.locator("button[type=submit]").click()
-        d.page.wait_for_selector(f"#preview-{SLUG} form.merge-preview", timeout=90000)
+        d.go("/ui/merge-split-artists")
+        # The page suggests nothing now: type the ids, name the row to keep.
+        d.page.fill("input[name=artist_ids]", f"{SURVIVOR}, {VICTIM}")
+        d.page.fill("input[name=survivor_id]", str(SURVIVOR))
+        d.page.locator(
+            "form[hx-post='/ui/merge-split-artists/merge-preview'] "
+            "button[type=submit]").click()
+        d.page.wait_for_selector("#merge-preview form.merge-preview",
+                                 timeout=90000)
         print("\n=== PLAN ===")
-        print(d.page.locator(f"#preview-{SLUG}").inner_text()[:600])
-        btn = d.page.locator(f"#preview-{SLUG} button[type=submit]")
+        print(d.page.locator("#merge-preview").inner_text()[:600])
+        btn = d.page.locator("#merge-preview button[type=submit]")
         btn.click()
         d.page.wait_for_timeout(600)
         m = d.page.locator(".modal button.danger, .modal button:has-text('Merge')")

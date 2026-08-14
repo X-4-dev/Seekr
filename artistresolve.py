@@ -5,18 +5,23 @@
 MusicBrainz deliberately holds distinct entities of the same name, so whenever
 more than one exact match exists that answer is a coin flip between real
 artists. Attaching the loser's id to a row both splits one artist across two
-rows and steals the id from the artist it belongs to, which is how
-`db.duplicate_artist_candidates` came to have 73 overlapping groups to offer.
+rows and steals the id from the artist it belongs to, which is how the
+library came to hold 73 overlapping same-named groups — a census taken by
+`db.duplicate_artist_candidates`, a candidate builder B5 of the provenance
+work has since retired.
 
-This module decides the tie the only way a name cannot: by catalogue. It is the
-same evidence `artistmerge` uses to judge that two rows are one artist, applied
-one step earlier to judge that one MB entity *is* this artist.
+This module decides the tie the only way a name cannot: by catalogue. That is
+one step earlier than judging two existing rows to be one artist, and it is
+the step that survives: comparing two Seekr rows to each other is forbidden by
+§0.5 rule 6 of the provenance spec, while proving one MB entity *is* this
+artist against its own catalogue is not.
 
 Pure - it only counts and compares sets - so sync.py, the tests, and any later
 caller share one definition of the rule. The IO (searching, probing release
 groups) lives in sync.py; `matching.normalize_title` is applied by the caller,
-never here, so this module agrees with `duplicate_artist_candidates`, which
-also normalizes outside.
+never here — the retired `duplicate_artist_candidates` normalized outside the
+module too, and that agreement is why the 73-group census and this module's
+rule could be read against each other at all.
 """
 
 from __future__ import annotations

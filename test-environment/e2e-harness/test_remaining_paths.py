@@ -7,9 +7,11 @@ indistinguishable from one that worked.
   5.5 queue: reorder (drag) and remove (real selection)
   5.6 empty-artists: sync sweep
   5.7 recommendations: backfill
-  5.8 duplicate-artists: non-default survivor, unticking a row, 3+ row groups
-  5.9 mixed-discography: dismiss ("these are one artist")
+  5.8 merge-split-artists: the page suggests nothing, and every bad id
+      typed into the merge form comes back as a sentence
+  5.9 merge-split-artists: the same for the split form
 """
+import os
 import sys
 sys.path.insert(0, "/tmp")
 from drive import Drive
@@ -97,67 +99,74 @@ def recommendations_backfill(d):
     print(f"    body: {r['body'][:160]!r}")
 
 
-def duplicate_artists(d):
-    print("\n### 5.8 duplicate-artists")
-    d.go("/ui/duplicate-artists")
-    cards = d.page.locator("form[hx-post='/ui/duplicate-artists/preview']")
-    print(f"  group cards: {cards.count()}")
-    sizes = d.page.eval_on_selector_all(
-        "form[hx-post='/ui/duplicate-artists/preview']",
-        "fs => fs.map(f => f.querySelectorAll('input[name=row_ids]').length)")
-    print(f"  rows per group (first 15): {sizes[:15]}")
-    big = [i for i, n in enumerate(sizes) if n >= 3]
-    print(f"  groups with 3+ rows: {len(big)}  (indices {big[:5]})")
-    if not cards.count():
-        return
-    idx = big[0] if big else 0
-    f = cards.nth(idx)
-    rows = f.locator("input[name=row_ids]")
-    survivors = f.locator("input[name=survivor_id]")
-    n = rows.count()
-    print(f"  driving group[{idx}] with {n} rows, "
-          f"{survivors.count()} survivor radios")
-    # Non-default survivor: pick the LAST radio, not the pre-selected first.
-    surv_vals = f.eval_on_selector_all(
-        "input[name=survivor_id]", "els => els.map(e => [e.value, e.checked])")
-    print(f"    survivor radios: {surv_vals}")
-    row_vals = f.eval_on_selector_all(
-        "input[name=row_ids]", "els => els.map(e => [e.value, e.checked])")
-    print(f"    row checkboxes:  {row_vals}")
-    if len(surv_vals) < 2:
-        print("    (single-row group; nothing to vary)")
-        return
-    chosen = surv_vals[-1][0]
-    # Untick one non-survivor row, keeping the rest.
-    keep = [v for v, _ in row_vals if v != chosen][:-1] + [chosen]
-    body = [("survivor_id", chosen)] + [("row_ids", v) for v in keep]
-    r = post(d, "/ui/duplicate-artists/preview", body, header=False)
-    print(f"    preview(survivor={chosen}, rows={keep}) -> {r['status']}")
-    txt = r["body"]
-    print(f"    preview body starts: {txt[:150]!r}")
-
-
-def mixed_discography(d):
-    print("\n### 5.9 mixed-discography")
-    d.go("/ui/mixed-discography")
+def merge_by_id(d):
+    print("\n### 5.8 merge-split-artists (merge half)")
+    d.go("/ui/merge-split-artists")
     print(f"  title={d.page.title()!r}")
-    findings = d.page.locator("form[action='/ui/mixed-discography/dismiss']")
-    previews = d.page.locator("form[action='/ui/mixed-discography/preview']")
-    print(f"  dismiss forms: {findings.count()}  preview forms: {previews.count()}")
-    if findings.count() == 0:
-        print("  (no split findings — detection is forward-only; a polluted "
-              "row must be synced first)")
-        return
-    aid = findings.nth(0).locator("input[name=artist_id]").get_attribute("value")
-    r = post(d, "/ui/mixed-discography/dismiss",
-             [("artist_id", aid)], header=False)
-    print(f"  dismiss(artist_id={aid}) -> {r['status']}")
+    # The page must offer NOTHING: no candidate list, no ranked group, no id
+    # to click. That is the whole of B5 — a page that suggested pairs would be
+    # the retired /ui/duplicate-artists back again.
+    prefilled = d.page.eval_on_selector_all(
+        "input[name=artist_ids], input[name=survivor_id], "
+        "input[name=artist_id]",
+        "els => els.map(e => [e.name, e.value])")
+    print(f"  id inputs (values must all be empty): {prefilled}")
+    print(f"  radios/checkboxes on the page (must be 0): "
+          f"{d.page.locator('input[type=radio], input[type=checkbox]').count()}")
+
+    # A typo must come back as a sentence in the preview panel — not FastAPI's
+    # 422, and not an empty swap from a 404 Response.
+    r = post(d, "/ui/merge-split-artists/merge-preview",
+             [("artist_ids", "12, tewnty")], header=False)
+    print(f"  preview(bad token)  -> {r['status']}: {r['body'][:140]!r}")
+    r = post(d, "/ui/merge-split-artists/merge-preview",
+             [("artist_ids", "999999999, 999999998")], header=False)
+    print(f"  preview(unknown ids)-> {r['status']}: {r['body'][:140]!r}")
+    r = post(d, "/ui/merge-split-artists/merge-preview",
+             [("artist_ids", "12")], header=False)
+    print(f"  preview(one id)     -> {r['status']}: {r['body'][:140]!r}")
+
+    # A real pair, if the caller supplied one. IDS is two same-named row ids
+    # this instance actually holds; without it the refusal paths above are
+    # still worth running on their own.
+    ids = os.environ.get("MERGE_IDS", "")
+    if ids:
+        r = post(d, "/ui/merge-split-artists/merge-preview",
+                 [("artist_ids", ids)], header=False)
+        print(f"  preview(ids={ids!r}) -> {r['status']}")
+        print(f"    body starts: {r['body'][:200]!r}")
+
+
+def split_by_id(d):
+    print("\n### 5.9 merge-split-artists (split half)")
+    d.go("/ui/merge-split-artists")
+    forms = d.page.locator(
+        "form[hx-post='/ui/merge-split-artists/split-preview']")
+    print(f"  split forms: {forms.count()}")
+    opts = d.page.locator("select[name=move_source] option")
+    print(f"  move_source options: "
+          f"{[opts.nth(i).inner_text() for i in range(opts.count())]}")
+    r = post(d, "/ui/merge-split-artists/split-preview",
+             [("artist_id", "tewnty"), ("move_source", "musicbrainz")],
+             header=False)
+    print(f"  preview(bad id)     -> {r['status']}: {r['body'][:140]!r}")
+    r = post(d, "/ui/merge-split-artists/split-preview",
+             [("artist_id", "999999999"), ("move_source", "musicbrainz")],
+             header=False)
+    print(f"  preview(unknown id) -> {r['status']}: {r['body'][:140]!r}")
+    aid = os.environ.get("SPLIT_ID", "")
+    if aid:
+        r = post(d, "/ui/merge-split-artists/split-preview",
+                 [("artist_id", aid), ("move_source", "musicbrainz")],
+                 header=False)
+        print(f"  preview(artist {aid}) -> {r['status']}")
+        print(f"    body starts: {r['body'][:200]!r}")
 
 
 def main():
     with Drive("admin") as d:
         for fn in (queue_paths, empty_sweep, recommendations_backfill,
-                   duplicate_artists, mixed_discography):
+                   merge_by_id, split_by_id):
             try:
                 fn(d)
             except Exception as exc:

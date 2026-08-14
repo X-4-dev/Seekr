@@ -97,18 +97,17 @@
         </details>
         {% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'duplicate-artists', 'mixed-discography'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'merge-split-artists'] %}
         <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
-          {# Alphabetical: eight tools with no natural running order, so the
-             only orderings that survive someone adding a ninth are the ones a
-             reader can predict. #}
+          {# Alphabetical: seven tools with no natural running order, so the
+             only orderings that survive someone adding an eighth are the ones
+             a reader can predict. #}
           <div class="nav-group__menu">
             <a href="/ui/downloader" class="{{ 'active' if nav_active == 'downloader' else '' }}">Downloader</a>
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
-            <a href="/ui/duplicate-artists" class="{{ 'active' if nav_active == 'duplicate-artists' else '' }}">Duplicate artists</a>
             <a href="/ui/empty-artists" class="{{ 'active' if nav_active == 'empty-artists' else '' }}">Empty artists</a>
-            <a href="/ui/mixed-discography" class="{{ 'active' if nav_active == 'mixed-discography' else '' }}">Mixed discography</a>
+            <a href="/ui/merge-split-artists" class="{{ 'active' if nav_active == 'merge-split-artists' else '' }}">Merge / split artists</a>
             <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
             <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
             <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>

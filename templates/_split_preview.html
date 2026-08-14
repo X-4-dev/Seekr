@@ -1,4 +1,7 @@
-<form method="post" action="/ui/mixed-discography/split" class="split-preview">
+{% if error %}
+<div class="error-box">{{ error }}</div>
+{% else %}
+<form method="post" action="/ui/merge-split-artists/split" class="split-preview">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="artist_id" value="{{ artist.id }}">
   <input type="hidden" name="move_xrefs" value="{{ move_xref }}">
@@ -73,3 +76,4 @@
     {{ artist.name }}. Neither artist is deleted.</p>
   <button type="submit">Split</button>
 </form>
+{% endif %}

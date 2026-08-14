@@ -5,7 +5,15 @@ Four layers stand between a name search and a duplicate artist row:
   1. the anchor resolve refuses to guess          (sync._resolve_mb_anchor)
   2. the cross-ref resolve settles by catalogue   (sync._resolve_mb_guarded)
   3. authority and provenance                     (add_and_sync_artist)
-  4. the merge page shows what got through        (/ui/duplicate-artists)
+  4. the merge preview shows what got through     (/ui/merge-split-artists)
+
+Layer 4 used to be a page that FOUND the pairs — /ui/duplicate-artists ranked
+same-named groups by how much of a catalogue they shared. B5 of the provenance
+work retired that: deciding identity by comparing two Seekr rows to each other
+is the question that failed four times. What is left of the layer, and what
+these tests assert, is the part that was never a comparison — the merge
+preview marking which cross-reference id was only ever GUESSED from a name.
+An operator brings the pair; layer 4 tells them which id not to keep.
 
 Every test here DISABLES one layer — restoring the exact behaviour it
 replaced — and asserts a later one still holds. That is the only way to tell
@@ -93,13 +101,19 @@ class _LayerFixture(unittest.TestCase):
                 _mb_candidate(DNB, "Culture Shock", 90,
                               disambiguation="Drum & Bass Producer")]
 
-    def _candidate_rows(self):
-        """What the merge page renders, keyed by artist id."""
-        rows = {}
-        for group in self.db.duplicate_artist_candidates():
-            for row in group["rows"]:
-                rows[row["id"]] = row
-        return rows
+    def _preview_rows(self):
+        """What the merge preview renders, keyed by artist id.
+
+        Read through merge_artists(dry_run=True) rather than off the table,
+        because the preview's provenance markers read plan["survivor"] and
+        plan["victims"] — so this asserts the rows the operator actually sees.
+        The survivor choice is arbitrary here (lowest id): only the origins
+        are under test, and a dry run writes nothing either way.
+        """
+        ids = sorted(r["id"] for r in self.db.get_artists())
+        plan = self.db.merge_artists(ids[0], ids[1:], dry_run=True)
+        return {row["id"]: row
+                for row in (plan["survivor"], *plan["victims"])}
 
 
 class Layer1DisabledTest(_LayerFixture):
@@ -143,7 +157,8 @@ class Layer1DisabledTest(_LayerFixture):
         # The full failure, end to end, with Layer 1 off: the punk band's
         # MBID anchors a row for a name the operator meant differently, then
         # the real artist is added properly. Layer 4 must be able to tell the
-        # operator WHICH of the two ids was never confirmed.
+        # operator WHICH of the two ids was never confirmed — it no longer
+        # finds the pair for them, but it still answers that question.
         with patch.object(sync, "_resolve_mb_anchor", self._resolve_like_before):
             sync.import_lastfm_tag(
                 self._sources([{"name": "Culture Shock", "mbid": None}],
@@ -154,8 +169,8 @@ class Layer1DisabledTest(_LayerFixture):
             self._sources([]), self.db, source="musicbrainz",
             source_artist_id=DNB, name="Culture Shock", mb_id=DNB,
         )
-        rows = self._candidate_rows()
-        self.assertEqual(len(rows), 2, "the two rows are not a candidate group")
+        rows = self._preview_rows()
+        self.assertEqual(len(rows), 2, "the preview did not render both rows")
         by_mb = {r["mb_id"]: r for r in rows.values()}
         self.assertEqual(by_mb[PUNK]["mb_id_origin"],
                          artistresolve.ORIGIN_NAME)
@@ -180,13 +195,13 @@ class Layer2DisabledTest(_LayerFixture):
         row = self.db.get_artist(result["artist_id"])
         self.assertEqual(row["mb_id"], PUNK)
         self.assertEqual(row["mb_id_origin"], artistresolve.ORIGIN_NAME)
-        # And when the real artist lands, the pair reaches the page with the
-        # wrong id legible as a guess.
+        # And when the real artist lands, the pair reaches the preview with
+        # the wrong id legible as a guess.
         sync.add_and_sync_artist(
             self._sources([]), self.db, source="musicbrainz",
             source_artist_id=DNB, name="Culture Shock", mb_id=DNB,
         )
-        rows = self._candidate_rows()
+        rows = self._preview_rows()
         self.assertEqual(len(rows), 2)
         self.assertEqual(
             {r["mb_id"]: r["mb_id_origin"] for r in rows.values()},
@@ -218,10 +233,10 @@ class Layer2DisabledTest(_LayerFixture):
 
 
 class AllGuardsDisabledTest(_LayerFixture):
-    """Layers 1-3 off. The merge page is the last line and owes nothing to
+    """Layers 1-3 off. The merge preview is the last line and owes nothing to
     the others: it works off the rows themselves."""
 
-    def test_the_wreckage_still_arrives_as_a_candidate_group(self):
+    def test_the_wreckage_is_still_previewable_and_mergeable(self):
         # Rows exactly as the unguarded code produced them: two same-named
         # artists, one holding the other's MBID, no origin recorded anywhere
         # (which is every row added before m023).
@@ -233,15 +248,13 @@ class AllGuardsDisabledTest(_LayerFixture):
             source="musicbrainz", source_artist_id=DNB, name="Culture Shock",
             mb_id=DNB, monitor_mode="all",
         )
-        groups = self.db.duplicate_artist_candidates()
-        self.assertEqual(len(groups), 1)
-        self.assertEqual(len(groups[0]["rows"]), 2)
-        # No provenance to show — Layer 4 still surfaces the group, it just
-        # has less to say about it. A page that only worked for rows the
-        # other layers had annotated would be no last line at all.
-        self.assertEqual(
-            {r["mb_id_origin"] for r in groups[0]["rows"]}, {None},
-        )
+        rows = self._preview_rows()
+        self.assertEqual(len(rows), 2)
+        # No provenance to show — the preview still renders both rows and the
+        # merge still works, it just has less to say about which id to keep.
+        # A remedy that only worked for rows the other layers had annotated
+        # would be no last line at all.
+        self.assertEqual({r["mb_id_origin"] for r in rows.values()}, {None})
 
 
 if __name__ == "__main__":

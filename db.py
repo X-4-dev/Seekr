@@ -14,13 +14,12 @@ instead of relying on busy_timeout retries.
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Mapping, Optional, Sequence
+from typing import Iterator, Mapping, Optional
 
 import artistmerge
 import artistresolve
@@ -943,232 +942,6 @@ class Database:
                         out["resyncable"].append(row)
                 else:
                     out["shells"].append(row)
-        return out
-
-    def duplicate_artist_candidates(self) -> list[dict]:
-        """Same-named artist groups, bucketed by how likely they are one
-        artist. Drives the /ui/duplicate-artists maintenance page.
-
-        Three scoped queries rather than one grouped scan. The name query is an
-        index-only scan of idx_artists_normalized_name; the member fetch names
-        its columns explicitly and **must never select `profile`**, which holds
-        ~31 MiB of bio text across the table and would turn a page view into a
-        full table read (the same trap _m022_artists_dead_probe_index records).
-        The `*_origin` columns ride along so the page can mark an id that was
-        resolved from a name search rather than supplied — the evidence that
-        says *how* a row came to hold an id, which is finer than what
-        classify() can infer. They are three narrow TEXT columns on rows
-        already being read; the plan is asserted in tests/test_cross_ref_origin
-        because adding columns can silently change what SQLite picks.
-        The album queries are scoped to the collided rows, so they seek through
-        idx_albums_artist_owned_monitored instead of scanning the catalogue the
-        way empty_artists() does.
-        """
-        with self._ro() as conn:
-            names = [
-                r["normalized_name"] for r in conn.execute(
-                    """
-                    SELECT normalized_name FROM artists
-                     WHERE normalized_name != ''
-                     GROUP BY normalized_name HAVING COUNT(*) > 1
-                    """
-                )
-            ]
-            if not names:
-                return []
-            ph = ",".join("?" * len(names))
-            rows = [dict(r) for r in conn.execute(
-                f"""
-                SELECT id, name, normalized_name, source, source_artist_id,
-                       mb_id, deezer_id, discogs_id, monitor_mode,
-                       added_at, synced_at,
-                       mb_id_origin, deezer_id_origin, discogs_id_origin
-                  FROM artists WHERE normalized_name IN ({ph})
-                """,
-                names,
-            )]
-            ids = [r["id"] for r in rows]
-            iph = ",".join("?" * len(ids))
-            stats = {
-                r["artist_id"]: r for r in conn.execute(
-                    f"""
-                    SELECT artist_id, COUNT(*) AS album_count,
-                           COALESCE(SUM(owned), 0) AS owned_count
-                      FROM albums WHERE artist_id IN ({iph})
-                     GROUP BY artist_id
-                    """,
-                    ids,
-                )
-            }
-            by_id = {r["id"]: r for r in rows}
-            title_rows = conn.execute(
-                f"SELECT id, artist_id, normalized_title FROM albums"
-                f" WHERE artist_id IN ({iph})",
-                ids,
-            ).fetchall()
-
-            # Grouped per NAME GROUP, not across the whole collided set. Two
-            # unrelated same-name groups can each hold a generic title
-            # ("Greatest Hits", a self-titled record); counting them together
-            # reports a shared release for a group whose rows share nothing,
-            # and classify() turns that straight into a verdict — on the page
-            # that exists to keep genuinely different artists apart.
-            per_group: dict[str, dict[str, dict[int, list[int]]]] = {}
-            for r in title_rows:
-                key = by_id[r["artist_id"]]["normalized_name"]
-                per_group.setdefault(key, {}).setdefault(
-                    r["normalized_title"], {}).setdefault(
-                        r["artist_id"], []).append(r["id"])
-            shared = {
-                name: sorted(t for t, owners in titles.items()
-                             if len(owners) > 1)
-                for name, titles in per_group.items()
-            }
-
-            # A colliding TITLE is not a shared release — two artists share a
-            # name and a record title often enough that reading the collision
-            # alone mis-called 60 of the operator's 115 groups. So the
-            # tracklists decide, and they are fetched ONLY for the albums
-            # behind a collision: a few hundred albums, not the ~18k the
-            # collided rows hold between them.
-            contested: list[int] = []
-            for name, titles in per_group.items():
-                for t in shared.get(name) or ():
-                    for album_ids in titles[t].values():
-                        contested.extend(album_ids)
-            tracks = self._tracks_for_albums(conn, contested)
-
-        depths: dict[str, list[int]] = {}
-        for name, titles in per_group.items():
-            found: list[int] = []
-            for t in shared.get(name) or ():
-                sides = [
-                    set().union(*(tracks.get(a) or set() for a in album_ids))
-                    for album_ids in titles[t].values()
-                ]
-                # Three-row groups exist, so take the best agreeing pair
-                # rather than assuming there are only two sides.
-                best = None
-                for i in range(len(sides)):
-                    for j in range(i + 1, len(sides)):
-                        d = artistmerge.release_depth(sides[i], sides[j])
-                        if d is not None and (best is None or d > best):
-                            best = d
-                if best is not None:
-                    found.append(best)
-            depths[name] = found
-
-        for r in rows:
-            stat = stats.get(r["id"])
-            r["album_count"] = stat["album_count"] if stat else 0
-            r["owned_count"] = stat["owned_count"] if stat else 0
-        return artistmerge.build_candidates(rows, shared, depths)
-
-    @staticmethod
-    def _tracks_for_albums(
-        conn: sqlite3.Connection, album_ids: Sequence[int],
-    ) -> dict[int, set[str]]:
-        """album_id -> its normalized track titles, for a bounded id list.
-
-        Chunked because the caller's list is however many albums sit behind a
-        title collision, which is unbounded in principle and would otherwise
-        run into SQLITE_MAX_VARIABLE_NUMBER on a library with many namesakes.
-        """
-        out: dict[int, set[str]] = {}
-        for i in range(0, len(album_ids), 400):
-            chunk = album_ids[i:i + 400]
-            ph = ",".join("?" * len(chunk))
-            for r in conn.execute(
-                f"SELECT album_id, title FROM tracks WHERE album_id IN ({ph})",
-                list(chunk),
-            ):
-                t = normalize_title(r["title"] or "")
-                if t:
-                    out.setdefault(r["album_id"], set()).add(t)
-        return out
-
-    # ------------------------------------------------------------------
-    # Split findings — rows sync observed holding two artists
-    # ------------------------------------------------------------------
-
-    def record_split_finding(self, artist_id: int, finding: dict) -> None:
-        """Record (or restate) that this row's sources disagree.
-
-        The dismissal is preserved only while the id pair is unchanged. An
-        operator who ruled "these are one artist" must not be asked again on
-        every nightly sync; but if either cross-reference id moves, the row is
-        a different question and the ruling lapses. The CASE reads the
-        pre-update `signature`, which is what makes that comparison work — so
-        `signature` must be assigned AFTER it, or it would compare a column to
-        itself.
-        """
-        sig = artistsplit.signature(finding)
-        payload = json.dumps(finding, default=str, sort_keys=True)
-        with self._tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO artist_split_findings
-                    (artist_id, signature, detected_at, evidence)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(artist_id) DO UPDATE SET
-                    detected_at  = excluded.detected_at,
-                    evidence     = excluded.evidence,
-                    dismissed_at = CASE
-                        WHEN artist_split_findings.signature = excluded.signature
-                        THEN artist_split_findings.dismissed_at
-                        ELSE NULL END,
-                    signature    = excluded.signature
-                """,
-                (artist_id, sig, _now(), payload),
-            )
-
-    def clear_split_finding(self, artist_id: int) -> None:
-        """Drop the finding entirely — the disagreement is gone (the row was
-        split, or a later sync found the catalogues agree)."""
-        with self._tx() as conn:
-            conn.execute(
-                "DELETE FROM artist_split_findings WHERE artist_id = ?",
-                (artist_id,),
-            )
-
-    def dismiss_split_finding(self, artist_id: int) -> None:
-        """Operator ruling: this really is one artist. Keep the row, hide it."""
-        with self._tx() as conn:
-            conn.execute(
-                "UPDATE artist_split_findings SET dismissed_at = ? "
-                "WHERE artist_id = ?",
-                (_now(), artist_id),
-            )
-
-    def split_findings(self) -> list[dict]:
-        """Open findings, newest first, for /ui/mixed-discography.
-
-        Joins `artists` for the name only. The column list is explicit and
-        **never includes `profile`** — that column holds ~31 MiB of bio text
-        across the table and selecting it turns a page view into a full table
-        read (the trap _m022_artists_dead_probe_index records).
-        """
-        with self._ro() as conn:
-            rows = conn.execute(
-                """
-                SELECT f.artist_id, f.detected_at, f.evidence,
-                       ar.name, ar.mb_id, ar.deezer_id, ar.discogs_id
-                  FROM artist_split_findings f
-                  JOIN artists ar ON ar.id = f.artist_id
-                 WHERE f.dismissed_at IS NULL
-                 ORDER BY f.detected_at DESC, f.artist_id
-                """
-            ).fetchall()
-        out = []
-        for r in rows:
-            row = dict(r)
-            try:
-                row["evidence"] = json.loads(row["evidence"])
-            except ValueError:
-                # A finding we cannot parse must not take the page down; it is
-                # display data, and the artist link still works without it.
-                row["evidence"] = {}
-            out.append(row)
         return out
 
     def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
@@ -4415,8 +4188,13 @@ class Database:
         merges same *releases* and needs an identical tracklist to do it; that
         proof cannot decide whether two ROWS are one artist, because
         cross-source tracklists differ cosmetically (Deezer folds featured
-        credits into track titles). So the /ui/duplicate-artists page shows the
-        evidence and a human decides, and this method executes that decision.
+        credits into track titles). So an operator decides from evidence
+        Seekr does not hold — a source catalogue, the file tags,
+        MusicBrainz's own disambiguation — and this method executes that
+        decision. Nothing in Seekr picks the rows: the page that ranked
+        same-named groups for it was retired by B5 of the provenance work,
+        because comparing two Seekr rows to each other is the question that
+        failed four times.
 
         The ordering below is load-bearing. idx_artists_mb_id,
         idx_artists_deezer_id and idx_artists_discogs_id are UNIQUE partial
@@ -4766,10 +4544,10 @@ class Database:
 
         With `dry_run` nothing is written and the plan is returned, built by
         this same call so a caller that already knows its target and its albums
-        cannot drift from what the write would do. The Mixed discography page's
-        preview is NOT such a caller — it renders before the operator has
-        chosen either — so it derives its own view from artistsplit and warns
-        about collisions per candidate target instead.
+        cannot drift from what the write would do. The merge/split page's
+        split preview is NOT such a caller — it renders before the operator
+        has chosen either — so it derives its own view from artistsplit and
+        warns about collisions per candidate target instead.
         """
         bad = set(move_xrefs) - set(artistmerge.XREF_COLUMNS)
         if bad:
@@ -4990,12 +4768,6 @@ class Database:
             # unchanged: albums that just arrived carry the SOURCE's monitored
             # state, which is wrong the moment the target's mode differs.
             self._write_monitor_mode(conn, target_id, monitor_mode, now)
-
-            # 6. The finding is answered.
-            conn.execute(
-                "DELETE FROM artist_split_findings WHERE artist_id = ?",
-                (artist_id,),
-            )
 
             self._refresh_artist_genres_for(conn, artist_id)
             self._refresh_artist_genres_for(conn, target_id)
