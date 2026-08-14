@@ -2556,6 +2556,23 @@ def import_listenbrainz_chart(
             len(skipped_no_mbid),
             ", ".join(sorted(e.get("name", "?") for e in skipped_no_mbid)),
         )
+        # R19: these are drops under R18 and were reaching the operator only
+        # as a log line and a per-run count, both of which die with the
+        # process. They are filtered out BEFORE _import_artist_list, so the
+        # one call site that records a drop never sees them -- which left the
+        # one residue section 5.10 says it cannot escalate as the one class
+        # with no persistent evidence. The identifier tried is the absence
+        # itself: LB's popularity API is MBID-only, so "no artist_mbid" IS
+        # the whole ladder for this door.
+        for entry in skipped_no_mbid:
+            try:
+                db.record_import_drop(
+                    name=entry.get("name") or "?", door="chart",
+                    identifiers_tried=["listenbrainz:no artist_mbid"],
+                )
+            except Exception:
+                log.exception("could not record import drop for %s",
+                              entry.get("name"))
 
     report = _import_artist_list(
         sources, db, artists,
