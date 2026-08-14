@@ -32,8 +32,6 @@ def snap(label):
         "(SELECT count(*) FROM albums WHERE artist_id=artists.id) albums "
         "FROM artists WHERE normalized_name=(SELECT normalized_name FROM artists WHERE id=?)",
         (AID,))]
-    out["findings"] = [dict(x) for x in c.execute(
-        "SELECT artist_id,signature,dismissed_at FROM artist_split_findings")]
     c.close()
     print(f"--- {label} ---")
     for k, v in out.items():

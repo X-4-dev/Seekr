@@ -1014,7 +1014,8 @@ def _m024_artist_split_findings(conn: sqlite3.Connection) -> None:
     question rather than adding a second one, so the upsert in db.py overwrites.
     `signature` names the cross-reference id pair the finding is about, which is
     what makes a dismissal precise — if either id changes the row is a different
-    question and the dismissal lapses (db.record_split_finding).
+    question and the dismissal lapses. The writer that rule lived in
+    (db.record_split_finding) went with the detection; see m030.
 
     `evidence` is a JSON blob rather than columns: it is display-only, never
     queried, and its shape is artistsplit's business.
@@ -1255,8 +1256,11 @@ def _m030_drop_artist_split_findings(conn: sqlite3.Connection) -> None:
     observations, re-derivable in principle by re-running detection — except
     that detection no longer exists, so in practice they are gone. That is
     intended, and it is what the last snapshot held: 1,246 findings over
-    18,235 artists, **none dismissed and none acted on** in the feature's
-    lifetime. Nothing had been adjudicated, so nothing adjudicated is lost.
+    18,235 artists, **not one of them with `dismissed_at` set**. Be exact
+    about what that proves: a completed split deleted its own finding, so the
+    table cannot show that no split ever ran. What it shows is that the page
+    was never triaged — 1,246 open accusations and zero operator rulings
+    among them — so no recorded judgement is lost here.
 
     The index goes with the table — SQLite drops an index when its table is
     dropped — but it is named explicitly so a reader does not have to know
