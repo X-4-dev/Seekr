@@ -35,7 +35,11 @@ Each cycle:
 
 ```ini
 [Seekr]
-host_url = http://seekr:5000
+# Seekr serves on port 8000 inside its container; use whatever host:port your
+# deployment publishes (the reference topology is a tailnet IP on :8001).
+host_url = http://seekr:8000
+# Required whenever your Seekr instance enforces SEEKR_API_KEY.
+api_key = your_seekr_api_key
 
 [Slskd]
 api_key = your_slskd_api_key
@@ -71,6 +75,12 @@ services:
       # Optional: only needed when [Import] use_beets is on — where beets parks
       # albums it can't confidently match, for a later manual `beet import`
       # - /path/to/needs_review:/needs_review
+      # Optional: where albums beets refused because the library ALREADY has
+      # them are filed, so they don't bury the real review queue
+      # - /path/to/duplicates:/duplicates
+      # Optional: where the pre-import staging guard moves surplus audio it
+      # removes from a staged album (moved, never deleted)
+      # - /path/to/dupes:/data/dupes
     image: registry.example/soularr:latest
 ```
 
@@ -443,6 +453,19 @@ renames the album into `processed_dir` itself.
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
+
+**A failed relocation is a failure, not a quiet success.** All three outcomes above end
+in moving the album folder somewhere — `processed_dir`, `needs_review_dir` or
+`duplicates_dir` — and if that move fails (the classic cause is a bind-mounted host
+directory left `root`-owned against Soularr's uid 1000), the album is **not** recorded,
+**not** removed from Seekr's wanted list, and is re-driven on the next start. The import
+tail has exactly one failure channel: a raised error is recoverable, a normal return is
+terminal. This mattered because the move is under a hidden `.staging/<album_id>/`
+directory that no collection scan reads, so an album reported `imported` after a failed
+move could never become owned — it ended up in neither the library, the wanted list, nor
+the review queue. If you see audio accumulating in `.staging`, check the ownership of
+your `/media` subdirectories first (`prepare-env.sh` in the test environment fixes exactly
+this).
 
 **What never reaches review.** beets weights both `unmatched_tracks` and
 `missing_tracks` at 99.0 against a 0.18 threshold, so a single surplus file — or a

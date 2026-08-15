@@ -15,7 +15,7 @@ against the real prod server (a different host).
 
 > This stack downloads real, copyrighted music over the Soulseek network using a real
 > account. It is for local testing only. Nothing under `media/`, `slskd/` (except the
-> config), or `soularr/` runtime files is committed — see [What's tracked](#whats-tracked-vs-generated).
+> config), or `soularr/` runtime files is committed — see [What's tracked](#3-whats-tracked-vs-generated).
 
 ---
 
@@ -92,6 +92,7 @@ test-environment/
 ├── slskd/slskd.yml          # slskd config: real test Soulseek account + api key + slots
 ├── soularr/config.ini       # Soularr config: pre-wired to seekr + slskd, prod-shaped tuning
 ├── agent-music/.gitkeep     # drop real music here for the collection-agent overlay (§12)
+├── e2e-harness/             # browser-driven E2E tests + live probes (53 files) — see §9.1
 └── README.md                # this file
 ```
 
@@ -108,7 +109,13 @@ Generated at runtime (git-ignored; safe to delete when the stack is down):
 Local-only — **git-ignored, create by hand** (not committed):
 
 ```
-└── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+├── .env                     # Seekr env: API key, UI password, tokens, proxy (local test values)
+└── docker-compose.agent.local.yml
+                             # OPTIONAL box-specific overlay for §12: points the
+                             #   collection-agent's /music at THIS box's real
+                             #   collection (e.g. ./media/completed) instead of the
+                             #   generic ./agent-music drop-zone. Layer it LAST so
+                             #   its mount wins. Ignored by test-environment/.gitignore.
 ```
 
 `.env` is **not tracked** — the repo-root `.gitignore` ignores every `.env` (it holds
@@ -304,8 +311,26 @@ household names that reliably return real Soulseek results.
 ### `seed-db.sh` — baseline, run at seed time
 
 Marks `WANTED_TARGET` (default 300) unowned albums wanted while seeding. This is a *search*
-load, not a transfer load (see §4). Override with `WANTED_TARGET=500 ./seed-db.sh`. Re-running
-it recreates the volume from scratch — use it to reset, not to tweak a running stack.
+load, not a transfer load (see §4). Override with `WANTED_TARGET=500 ./seed-db.sh`, or seed a
+throwaway volume with `VOLUME=seekr-scratch-db ./seed-db.sh`. Re-running it recreates the
+volume from scratch — use it to reset, not to tweak a running stack.
+
+**The copy is verified, and that is not paranoia.** The script used to `cp` the multi-GB
+database into the volume and trust it. On 2026-08-15 that produced a **silently corrupt copy**
+on this box: the source verified `ok`, the copy was byte-for-byte the same *size*, and
+`quick_check` on the copy reported b-tree pages referenced twice. A bulk read of a >1 GB file
+across Docker Desktop's Windows file sharing is the suspect. Nothing downstream would have
+noticed — the container starts, most queries work, and whatever you then measured in this
+environment would be quietly wrong.
+
+So the copy now goes through SQLite's own page-level backup API where that is safe, **every**
+path ends in a mandatory `quick_check` that aborts the seed rather than handing you a bad
+database, and a failed copy is retried. It is not simply "always use `backup()`" because of
+the WAL: reading a source read-only requires `immutable=1`, and `immutable=1` does **not**
+read `-wal` — so backing up straight from a source with a hot WAL would silently seed a
+database missing every transaction still sitting in it. A clean container stop does not
+checkpoint, so that WAL is routinely non-empty. When one is present the script copies both
+files and lets SQLite replay the WAL on first open; the `quick_check` covers that path too.
 
 ---
 
@@ -387,7 +412,8 @@ instance for end-to-end checks and applies directly here.
 **Run the unit suite (host, not the container):**
 
 ```bash
-# From the repo root. ~2.3k tests, about 5 minutes.
+# From the repo root. ~3.2k tests, about 6 minutes
+# (measured 2026-08-15: 3242 passed / 1 skipped / 609 subtests in 359 s).
 ./.venv/Scripts/python.exe -m unittest discover -s tests    # Linux/macOS: .venv/bin/python
 ./.venv/Scripts/python.exe -m pytest tests/ -q              # pytest also works if installed
 ```
@@ -447,6 +473,96 @@ docker compose logs -f soularr
   `./seed-db.sh` then `docker compose up -d` — or, for a genuinely empty DB, reset the volume
   per [§13.1](#131-reset-to-a-fresh-db).
 
+### 9.1 `e2e-harness/` — driving the running stack
+
+The unit suite runs on the host against fakes. `e2e-harness/` is the other half: **53
+tracked scripts that drive the stack you just started**, in a real browser or against
+the real source APIs. Nothing here is collected by pytest — each file is a standalone
+script with a `main()`, run deliberately, because each one costs real time, real
+upstream requests, or both.
+
+Two kinds of script live here, and they run in different places.
+
+#### Browser-driven tests (`test_*.py`, `drive.py`, `recon.py`)
+
+`drive.py` is the shared harness. It runs **inside the seekr container** — the host has
+no browsers, the container ships Playwright's Chromium for the Spotify importer — logs
+in through the real login form as a real user, and hands the caller a live page. Every
+console error, page error and failed request is captured, so a silently-broken HTMX
+swap or a blank CSRF token surfaces as a finding instead of passing quietly. It knows
+three logins, one per permission group:
+
+| Role | Username | Password |
+|---|---|---|
+| admin | `admin` | `seekr-dev-admin` |
+| user | `pix` | `seekr-dev-user` |
+| downloader | `user` | `seekr-dev-dl` |
+
+```bash
+# Copy the harness plus the test you want into the container, then run it there.
+docker compose cp e2e-harness/drive.py seekr:/tmp/
+docker compose cp e2e-harness/test_core_ui.py seekr:/tmp/
+docker compose exec -e PYTHONPATH=/app:/tmp seekr python /tmp/test_core_ui.py
+```
+
+`PYTHONPATH=/app:/tmp` is not optional: a script run from `/tmp` puts `/tmp` on
+`sys.path`, not `/app`, so `import db` fails without it. Screenshots land in
+`e2e-harness/screenshots/` (git-ignored).
+
+| Script | What it drives |
+|---|---|
+| `test_core_ui.py` | Library, artist and album surfaces. |
+| `test_admin.py` | Settings, users, download log, CSRF. |
+| `test_settings.py` | Settings save + users CRUD against the **real** field names. |
+| `test_imports.py` | Every import surface. |
+| `test_oneclick_add.py`, `test_oneclick_add2.py` | The one-click Add / Hide controls on an importer's ambiguity list. |
+| `test_add_happy.py`, `test_add_poll.py` | One-click Add, happy path and badge-resolution behaviour. |
+| `test_merge.py`, `test_merge_flags.py`, `test_split.py` | The merge and split flows end to end, verifying the DB afterwards — including that a merge never loses `owned`/`wanted`/`monitored` on a collapsed album. |
+| `test_roles_mutate.py` | Whether a non-admin session can drive the artist-page mutations (it must not). |
+| `test_owned_bytes.py` | The owned-album byte paths — audition, Range requests, ZIP. |
+| `test_remaining_paths.py` | The UI actions nothing else covers. |
+| `recon.py` | Dumps the actionable controls on each page, so a targeted test can be written against real selectors instead of guessed ones. |
+| `reset_pw.py` | Resets a test account's password when you've locked yourself out. |
+
+#### Live probes (`probe_*.py`, `adjudicate_*.py`, `disamb.py`)
+
+These are **measurement instruments for the collection-provenance work**, not tests —
+they answer a question and print a number, and the numbers they produced are quoted in
+[the provenance spec](../docs/superpowers/specs/2026-08-02-collection-provenance-design.md).
+They are kept so those figures stay reproducible. Most are read-only; several are
+two-phase, building evidence on the **host** from the snapshots and then running the
+real source clients **in the container** so the proxy rotator and rate-limit profile are
+the production ones.
+
+The one you are most likely to want:
+
+```bash
+# What would the identity gate decide on YOUR library, before it decides anything?
+# Phase 1 (host): build reference sets from the beets tags + the seekr snapshot.
+./.venv/Scripts/python.exe test-environment/e2e-harness/probe_a5_verdicts.py build 60 > rs.json
+# Phase 2 (container): run the real clients over them. Writes nothing.
+docker compose cp rs.json seekr:/tmp/rs.json
+docker compose cp e2e-harness/probe_a5_verdicts.py seekr:/tmp/
+docker compose exec -e PYTHONPATH=/app seekr python /tmp/probe_a5_verdicts.py run /tmp/rs.json
+```
+
+> **Read the docstring before quoting any probe's figure.** Several carry an explicit
+> statement of what their run can and cannot say — `probe_a5_verdicts.py`'s refusal rate,
+> for instance, was a *ceiling* on the build it was written for. A figure lifted out of a
+> probe's output without its caveat is how this project produced four wrong answers to the
+> same question.
+
+`disamb.py` deserves one note of its own: it holds a **frozen copy** of the
+same-named-group bucket rule that B5 retired from `artistmerge.py`. Eight live probes
+import its group set and the figures they measured have to stay reproducible. Nothing in
+Seekr reads that rule any more, and nothing should — it is a historical instrument.
+
+`slskd_transfers.py` / `diff_transfers.py` / `mark_real.py` are the transfer-side
+equivalents: snapshot slskd's download list, diff two snapshots, or force a real transfer
+so there is something to measure. `beets_probe.py` reports what beets' autotagger would
+actually decide about a staged album, read-only.
+
+
 ---
 
 ## 10. Configuration reference
@@ -463,7 +579,9 @@ by hand from the keys below; it is not part of a fresh checkout.
 | `SEEKR_INSECURE_COOKIES` | `1` | Drops the cookie `Secure` flag so sessions work over plain `http://localhost`. |
 | `SEEKR_ENABLE_DOCS` | `1` | Serves interactive API docs at `/docs`. |
 | `DISCOGS_TOKEN` | set | Set to exercise live Discogs sync/search; blank = browse the imported DB only. |
-| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `default` / `15` | **15-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. Prod runs a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+| `PROXY_URL` / `RATE_LIMIT_PROFILE` / `PROXY_IP_COUNT` | `http://100.64.10.26:3128` / `proxy` / `15` | **15-IP tailnet proxy rotator.** `PROXY_IP_COUNT` tells the limiter how many egress IPs to rotate across — it unlocks parallelism, relaxes per-IP rate limits, and scales both server-side sync concurrency and the `seekr` importer's default worker count. Prod runs a 6-IP rotator ([delta #4](#production-fidelity-deltas)). |
+
+| `SEEKR_PROVE_IDENTITY` | unset (⇒ **on**) | The identity gate. It defaults on, so this stack proves cross-reference ids against a reference set rather than guessing them from a name — the same as prod. It is the only setting that can make an import add fewer artists than it requested, so if you are profiling import throughput, know which side of it you are measuring. Override in `.env` or live from `/ui/settings`. |
 
 `SEEKR_DB_PATH=/db/seekr.db` and `SOULARR_URL=http://soularr:8265` are set in
 `docker-compose.yml`, not `.env`.
