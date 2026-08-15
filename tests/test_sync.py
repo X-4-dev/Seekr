@@ -360,6 +360,22 @@ class _SyncDBFixture(unittest.TestCase):
         self._tmp.cleanup()
 
 
+class _GateOffFixture(_SyncDBFixture):
+    """Fixture with the A5 identity gate turned OFF.
+
+    `SEEKR_PROVE_IDENTITY` is ON by default since v2, and with it on the add
+    path never runs a name search — which is the whole point of the gate, and
+    which would make every assertion in these classes vacuously pass. What
+    they cover is the FALLBACK path, the one an operator gets when they turn
+    the gate off. That path is still reachable, so it still has to work, and
+    it is pinned here rather than left to a default that has now moved once.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+
+
 class SyncArtistTest(_SyncDBFixture):
     def _add_discogs_artist(self):
         aid, _ = self.db.add_artist(
@@ -428,7 +444,7 @@ class SyncArtistTest(_SyncDBFixture):
             sync.sync_artist(reg, self.db, 999_999)
 
 
-class AddAndSyncArtistFusionTest(_SyncDBFixture):
+class AddAndSyncArtistFusionTest(_GateOffFixture):
     """add_and_sync_artist must not fuse a distinct same-named artist into an
     existing row via a *name-resolved* cross-ref (the conflation that defeated
     the Mode-A rebind: Portuguese 'Mísia' collapsing into Japanese 'MISIA')."""
@@ -567,7 +583,7 @@ class AddAndSyncArtistEmptyResolutionTest(_SyncDBFixture):
         self.assertIsNotNone(self.db.get_artist(result["artist_id"]))
 
 
-class AddAndSyncArtistCrossRefBackfillTest(_SyncDBFixture):
+class AddAndSyncArtistCrossRefBackfillTest(_GateOffFixture):
     """An add that dedups into an existing row must leave the cross-refs it
     resolved *on* that row, instead of discarding them and re-resolving them
     on the next run.
@@ -1693,7 +1709,7 @@ def _mb_candidate(mb_id, name, score, *, exact=True, disambiguation=""):
             "exact": exact, "disambiguation": disambiguation}
 
 
-class MbResolutionGuardTest(_SyncDBFixture):
+class MbResolutionGuardTest(_GateOffFixture):
     """The cross-reference guard: a name search must not attach a namesake's
     MBID to a row anchored elsewhere.
 
@@ -1917,7 +1933,7 @@ class MbResolutionGuardTest(_SyncDBFixture):
         self.assertEqual(len(pulled), sync._ANCHOR_TITLE_PROBE)
 
 
-class OverlapVerifiedAuthorityTest(_SyncDBFixture):
+class OverlapVerifiedAuthorityTest(_GateOffFixture):
     """Task 6a — an MBID settled by catalogue overlap becomes authoritative.
 
     `authoritative_mb_id`'s only effect is to let `_resolve_distinct` refuse a
@@ -2008,7 +2024,7 @@ class OverlapVerifiedAuthorityTest(_SyncDBFixture):
         self.assertEqual(result["artist_id"], punk)
 
 
-class CrossRefOriginThreadingTest(_SyncDBFixture):
+class CrossRefOriginThreadingTest(_GateOffFixture):
     """Task 6b — `add_and_sync_artist` records where a supplied id came from.
 
     Before this, an id passed in as an argument was stored with a NULL origin,

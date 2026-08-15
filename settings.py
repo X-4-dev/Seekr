@@ -183,21 +183,23 @@ SECTIONS = (
                 default="0",
             ),
             Setting(
-                "SEEKR_PROVE_IDENTITY", KIND_PLAIN, "off",
+                "SEEKR_PROVE_IDENTITY", KIND_PLAIN, "on",
                 "Attach a cross-reference id to a new artist only when the "
-                "evidence it arrived with proves that id (A5). Off, the id is "
-                "taken from a name search and attached unless an existing row "
-                "provably contradicts it — which is how one artist's "
-                "discography ends up under a same-named artist's row. On, an "
-                "id nothing proves is simply not attached, so the artist is "
-                "added with fewer sources rather than the wrong ones. This is "
-                "the only setting that can cause an artist NOT to be added: "
-                "an import whose identity cannot be established anywhere is "
-                "dropped and recorded. Measure the verdict distribution "
-                "before turning it on.",
+                "evidence it arrived with proves that id (A5). On — the "
+                "default since v2 — an id nothing proves is simply not "
+                "attached, so the artist is added with fewer sources rather "
+                "than the wrong ones. Off, the id is taken from a name search "
+                "and attached unless an existing row provably contradicts it, "
+                "which is how one artist's discography ends up under a "
+                "same-named artist's row; that is the defect this gate exists "
+                "to close, so turning it off restores it. This is the only "
+                "setting that can cause an artist NOT to be added: an import "
+                "whose identity cannot be established anywhere is dropped and "
+                "recorded. Turning it off restores the previous add path "
+                "exactly, on the next add.",
                 editable=True,
                 value_type="bool",
-                default="0",
+                default="1",
             ),
             Setting(
                 "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",

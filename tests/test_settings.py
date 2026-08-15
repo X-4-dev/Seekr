@@ -99,6 +99,51 @@ class CatalogTest(unittest.TestCase):
                 settings.validate("SEEKR_POPULAR_TRACKS_DEFAULT", bad)
 
 
+class ProveIdentityDefaultTest(_SettingsFixture):
+    """The A5 identity gate is ON by default, and that is a decision.
+
+    It shipped off — deliberately, so the change could land dark while B2's
+    diff was taken both ways — and was turned on by default for v2, which is
+    the release whose point is that a cross-reference id is proved rather than
+    guessed. A fresh install with this off still has §1's defect: a name
+    search decides identity and one artist's discography lands under a
+    same-named artist's row.
+
+    Pinned here because the default is one character and nothing else would
+    notice it moving back. Asserted at BOTH levels on purpose: the catalog
+    entry is what the settings page renders, and `resolve_typed` is what the
+    add path actually consults — they have drifted apart before.
+    """
+
+    def test_the_catalog_default_is_on(self):
+        gate = settings.get("SEEKR_PROVE_IDENTITY")
+        self.assertEqual(gate.default, "1")
+        # The label the settings page shows for an unset value has to agree
+        # with the value resolution actually falls back to, or the page tells
+        # the operator the opposite of what the server is doing.
+        self.assertEqual(gate.default_label, "on")
+
+    def test_it_resolves_on_with_no_override(self):
+        self.assertTrue(
+            settings.resolve_typed(self.db, "SEEKR_PROVE_IDENTITY"))
+
+    def test_an_operator_can_still_turn_it_off(self):
+        # The escape hatch has to keep working: it is what the name-resolution
+        # path in test_sync.py and test_guard_layers.py is pinned to, and what
+        # an operator falls back to if the gate refuses too much of their
+        # library.
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+        self.assertFalse(
+            settings.resolve_typed(self.db, "SEEKR_PROVE_IDENTITY"))
+
+    def test_it_applies_live(self):
+        # No restart flag: the add path reads it per operation, so an operator
+        # who turns it off to get an artist in does not have to bounce the
+        # container to do it.
+        self.assertFalse(
+            settings.get("SEEKR_PROVE_IDENTITY").restart_required)
+
+
 class PrecedenceTest(_SettingsFixture):
     def test_db_override_beats_env(self):
         self.db.set_setting("config.PROXY_IP_COUNT", "7")

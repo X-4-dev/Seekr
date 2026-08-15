@@ -1963,7 +1963,8 @@ def add_and_sync_artist(
     own name search. Shape: `referenceset.SCHEMA_VERSION` / `origin` /
     `releases[]`.
 
-    **A5 consults it, when `SEEKR_PROVE_IDENTITY` is on** (default off). It
+    **A5 consults it, when `SEEKR_PROVE_IDENTITY` is on** (on by
+    default since v2). It
     governs three things, in this order:
 
     1. the **anchor** (`source`/`source_artist_id`), which was previously

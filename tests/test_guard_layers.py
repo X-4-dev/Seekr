@@ -68,6 +68,13 @@ class _LayerFixture(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db = Database(str(Path(self._tmp.name) / "test.db"))
         self.db.init()
+        # These four layers all sit on the NAME-RESOLUTION path, and since v2
+        # `SEEKR_PROVE_IDENTITY` is on by default — with it on there is no
+        # name search on the add path for them to stand between, so every
+        # test here would pass by doing nothing. The layers still matter: they
+        # are what an operator falls back to when the gate is off, and the
+        # whole point of this module is that each must hold on its own.
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
 
     def tearDown(self):
         self.db.close()

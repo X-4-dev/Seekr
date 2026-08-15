@@ -190,8 +190,12 @@ class IdentityGateTest(unittest.TestCase):
         self.assertEqual([c[0] for c in fake.calls].count("musicbrainz"), 1)
 
     def test_the_gate_off_preserves_todays_behaviour(self):
-        """SEEKR_PROVE_IDENTITY defaults off, so the change lands dark and
-        B2's diff can be taken with it both ways."""
+        """Turning SEEKR_PROVE_IDENTITY off restores the pre-A5 add path.
+
+        It shipped off and is on by default since v2, so this is no longer
+        "the change lands dark" — it is the escape hatch, and the thing an
+        operator falls back to has to keep working.
+        """
         db = _CapturingDb()
         with patch.object(sync, "prove_identity") as proved, \
              patch.object(sync, "sync_artist", return_value=_Report(3)), \

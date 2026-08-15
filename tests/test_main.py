@@ -170,6 +170,14 @@ class ArtistReadTest(_MainFixture):
 
 
 class AddArtistTest(_MainFixture):
+    def setUp(self):
+        super().setUp()
+        # POST /artists' name-resolution behaviour, which is the gate-OFF
+        # path: `SEEKR_PROVE_IDENTITY` is on by default since v2 and skips
+        # the name search entirely. Pinned so these keep testing what they
+        # were written to test — the fallback an operator can still select.
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+
     def _body(self, **kw):
         base = dict(source="discogs", source_artist_id="100",
                     name="New", discogs_id=100)
