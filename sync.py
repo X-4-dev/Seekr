@@ -5069,6 +5069,22 @@ def _import_artist_list(
             elif result["status"] == "anchor_refused":
                 summary["anchor_refused"] += 1
                 summary["anchor_refused_names"].append(artist["name"])
+            elif result["status"] == "source_unavailable":
+                # An outage, not an outcome for this artist. The bridge could
+                # not be consulted, so nothing was added and — unlike
+                # `unresolved` — nothing was recorded as a drop either,
+                # because a later run has to retry the name. Tallied as a
+                # failure with its own error line so it stays visibly
+                # outstanding. Without this branch it fell through to the
+                # catch-all below and was counted as `already_existing`,
+                # which reports an artist the operator neither gained nor
+                # already had — the same shape of loss the `anchor_refused`
+                # bucket exists to prevent.
+                summary["failed"] += 1
+                summary["errors"].append(
+                    f"{artist['name']}: source unavailable — not imported, "
+                    f"retry later"
+                )
             elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])

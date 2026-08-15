@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import sync
+from sources import SourceUnavailable
 from sources.lastfm import LastfmClient
 
 
@@ -631,6 +632,35 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(len(drops), 1)
         self.assertEqual(drops[0][0], "NoId")
         self.assertTrue(any(t.startswith("name:") for t in drops[0][2]))
+
+    def test_a_bridge_outage_is_not_reported_as_already_existing(self):
+        """A source outage during the bridge must not read as a success.
+
+        `_do` returns status "source_unavailable" for it, deliberately: the
+        entry is kept out of the drop record so a later run retries it. But
+        the tally had no branch for that status, so it fell through to the
+        catch-all `else` and was counted as `already_existing` — telling the
+        operator the artist is already in their library when nothing was
+        added, nothing was recorded, and the name needs re-importing.
+
+        Reported as a failure with its own error line instead: the import did
+        not place this artist, and the operator's action is to run it again.
+        """
+        artists = [{"name": "Bridged", "mbid": None}]
+
+        with patch.object(sync, "add_and_sync_artist") as add_mock, \
+                patch.object(sync, "bridge_artist_from_tracks",
+                             side_effect=SourceUnavailable("mb down")):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists, mb_rv=None, dz_rv=None, dc_rv=None),
+                _FakeDb(), "ambient", 25,
+            )
+        add_mock.assert_not_called()
+        self.assertEqual(summary["already_existing"], 0)
+        self.assertEqual(summary["already_existing_names"], [])
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(len(summary["errors"]), 1)
+        self.assertIn("Bridged", summary["errors"][0])
 
     # -- Task 6b: which of the importer's ids are guesses -------------------
 
