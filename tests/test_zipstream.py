@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import unittest
+import unittest.mock
 import zipfile
 
 import storage
@@ -75,18 +76,42 @@ class ZipStreamTest(unittest.TestCase):
     def test_far_future_mtime_clamped_not_crashed(self):
         # ZIP timestamps top out at 2107; a bogus future mtime (broken FS
         # clock, corrupt manifest) must clamp rather than abort the archive
-        # with a struct error. 2^40 also overflows localtime on some platforms,
-        # which must likewise be swallowed.
+        # with a struct error.
         blobs = {"a.mp3": b"x", "b.mp3": b"y"}
         members = [
             _member("a.mp3", b"x", mtime=8_000_000_000.0),   # year ~2223
-            _member("b.mp3", b"y", mtime=float(2 ** 40)),    # localtime error
+            _member("b.mp3", b"y", mtime=float(2 ** 40)),    # absurd
         ]
         blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             self.assertEqual(zf.namelist(), ["a.mp3", "b.mp3"])
             self.assertEqual(zf.getinfo("a.mp3").date_time[0], 2107)
-            self.assertEqual(zf.getinfo("b.mp3").date_time[0], 1980)
+            # 2**40 is where the two clamps meet, and WHICH one fires is a
+            # property of the platform's libc, not of this code: Windows'
+            # localtime raises on it (-> the 1980 fallback), glibc returns
+            # year ~36812 (-> clamped to 2107 by range). Asserting either one
+            # pins an accident — this test ran green on Windows and errored on
+            # CI's Linux the first time it met one. What zipstream promises is
+            # that the archive survives and the year is a legal ZIP year, so
+            # that is what is asserted; the 1980 path gets its own
+            # deterministic test below.
+            self.assertIn(zf.getinfo("b.mp3").date_time[0], (1980, 2107))
+            self.assertEqual(zf.read("b.mp3"), b"y")
+
+    def test_an_mtime_localtime_cannot_convert_falls_back_to_1980(self):
+        # The 1980 fallback, forced rather than hoped for: whether any real
+        # mtime makes localtime raise is libc's business, so the branch is
+        # driven directly. Without this, the platform that does NOT raise has
+        # no coverage of the except arm at all.
+        blobs = {"a.mp3": b"x"}
+        members = [_member("a.mp3", b"x", mtime=1_000_000_000.0)]
+        with unittest.mock.patch.object(
+                zipstream.time, "localtime", side_effect=OverflowError("boom")):
+            blob = b"".join(zipstream.zip_stream(members, _opener(blobs)))
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            self.assertEqual(zf.getinfo("a.mp3").date_time,
+                             (1980, 1, 1, 0, 0, 0))
+            self.assertEqual(zf.read("a.mp3"), b"x")
 
     def test_empty_members_yield_valid_empty_zip(self):
         blob = b"".join(zipstream.zip_stream([], _opener({})))
