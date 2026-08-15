@@ -704,6 +704,74 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(summary["added"], 1)
         self.assertEqual(summary["failed"], 0)
 
+    def test_various_artists_is_never_added(self):
+        """A compilation credit is not an artist, and syncing it is what makes
+        an import look hung.
+
+        MEASURED 2026-08-15: MusicBrainz's "Various Artists" holds 289,533
+        release groups. sync_artist enumerates a catalogue in full, 100 per
+        page, sequentially on one thread — 2,896 pages, ~1.2-2.1 hours for
+        that single entry, while `as_completed` withholds the whole run's
+        summary until it lands. 50 of that playlist's 56 artists were done in
+        35 seconds.
+
+        Refused before the pool, with a supplied MBID, because the id is not
+        the problem: the entity is real and the id is correct. It is simply
+        not something a library holds as an artist.
+        """
+        artists = [{"name": "Real", "mbid": "u1"},
+                   {"name": "Various Artists", "mbid": "u2"}]
+        added = []
+
+        def _fake_add(sources, db, **kw):
+            added.append(kw["name"])
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 1, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+            )
+        self.assertEqual(added, ["Real"], "Various Artists reached the pool")
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["various_artists"], 1)
+        self.assertEqual(summary["various_artists_names"], ["Various Artists"])
+        # requested still counts it, so the buckets account for every entry.
+        self.assertEqual(summary["requested"], 2)
+
+    def test_various_artists_spellings_are_all_refused(self):
+        # The predicate is trackbridge's, which already had to solve this for
+        # the track bridge; the point of this test is that the importer keeps
+        # using THAT set rather than growing a second one that drifts.
+        for name in ("Various Artists", "various artists", "VARIOUS",
+                     "VA", "v.a.", "Compilation"):
+            with self.subTest(name=name):
+                with patch.object(sync, "add_and_sync_artist") as add_mock:
+                    summary = sync.import_lastfm_tag(
+                        self._sources([{"name": name, "mbid": "u1"}]),
+                        _FakeDb(), "shoegaze", 25,
+                    )
+                add_mock.assert_not_called()
+                self.assertEqual(summary["various_artists"], 1)
+
+    def test_a_real_artist_whose_name_merely_contains_various_is_added(self):
+        # The guard is an exact-name match, not a substring: refusing these
+        # would silently drop real artists, which is worse than the slowness
+        # it exists to prevent.
+        for name in ("Various Cruelties", "Various Production", "VA VA VOOM"):
+            with self.subTest(name=name):
+                with patch.object(sync, "add_and_sync_artist") as add_mock:
+                    add_mock.return_value = {
+                        "status": "ok", "existed_by": None, "artist_id": 1,
+                        "albums_synced": 1, "tracks_fetched": 0}
+                    summary = sync.import_lastfm_tag(
+                        self._sources([{"name": name, "mbid": "u1"}]),
+                        _FakeDb(), "shoegaze", 25,
+                    )
+                add_mock.assert_called_once()
+                self.assertEqual(summary["various_artists"], 0)
+                self.assertEqual(summary["added"], 1)
+
     # -- Task 6b: which of the importer's ids are guesses -------------------
 
     def _effective_origin(self, kw, column):

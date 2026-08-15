@@ -4806,6 +4806,12 @@ def _import_artist_list(
         # lists artists, not parody uploads.
         "namesakes": 0,
         "namesake_details": [],
+        # Compilation credits refused before the pool (see below). Its own
+        # bucket for the same reason `empty` and `anchor_refused` have one:
+        # `requested` counts these, so folding them into nothing would leave
+        # the buckets silently failing to account for every entry.
+        "various_artists": 0,
+        "various_artists_names": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -4826,7 +4832,40 @@ def _import_artist_list(
     if fetch_genres:
         summary["genres_albums_tagged"] = 0
 
-    addable = artists
+    # A compilation credit is not an artist, and letting one through is what
+    # makes an import look hung. The cost is not in resolving it — the entity
+    # is real and the supplied id is usually correct — it is in syncing it:
+    # MusicBrainz's "Various Artists" holds 289,533 release groups, and
+    # sync_artist enumerates a catalogue in full, 100 per page, sequentially
+    # on one thread. Measured 2026-08-15: 2,896 pages, ~1.2–2.1 hours, while
+    # the `as_completed` loop below withholds the whole run's summary until it
+    # lands. The other 50 of that playlist's 56 artists finished in 35
+    # seconds.
+    #
+    # Refused here rather than in each importer because every door can carry
+    # one: a Last.fm tag, a ListenBrainz release feed and a Spotify playlist
+    # all credit compilations this way.
+    #
+    # The predicate stays trackbridge's. The bridge already had to solve this
+    # (5.8 trap 1) and a second name set here would drift from that one.
+    addable = []
+    for entry in artists:
+        if trackbridge.is_various_artists(entry.get("name")):
+            summary["various_artists"] += 1
+            summary["various_artists_names"].append(entry.get("name") or "")
+        else:
+            addable.append(entry)
+    # Sorted here, not with the other buckets at the end of the function: a
+    # list that is ENTIRELY compilation credits returns early below, and would
+    # otherwise be the one case that skipped it.
+    summary["various_artists_names"].sort()
+    if summary["various_artists"]:
+        log.info(
+            "import: refused %d compilation credit(s) — not artists: %s",
+            summary["various_artists"],
+            ", ".join(sorted(set(summary["various_artists_names"]))),
+        )
+
     if not addable:
         return summary
 
