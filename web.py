@@ -256,6 +256,10 @@ class _ImportPanel:
         return templates.TemplateResponse(
             request, self._template,
             _ctx(request, running=running, summary=summary, error=error,
+                 # Only meaningful mid-run: an idle panel renders its summary,
+                 # and a stale count beside a finished result would read as an
+                 # import still in flight.
+                 progress=state.get("progress") if running else None,
                  import_monitor_mode=state.get("monitor_mode") or "all",
                  import_want_scope=state.get("want_scope") or "none",
                  import_popular_top_n=state.get("popular_top_n"),
@@ -268,10 +272,18 @@ class _ImportPanel:
         reporting the real lock state, so a running panel keeps polling."""
         running = self.lock.locked()
         state = self.state
+        if running:
+            # Remembered, not just rendered. This message has to stay visible
+            # for the rest of the run, and the progress counter swaps the
+            # panel every time the count moves — a message that lived only in
+            # this one response would be gone within 2s. Cleared for free when
+            # the run replaces the state with its summary.
+            self.state = state = {**state, "form_error": msg}
         return self._render(request, running=running, error=msg,
                             **self._extra(state))
 
-    def poll_response(self, request: Request, poll: int) -> Response:
+    def poll_response(self, request: Request, poll: int,
+                      seen: int = -1) -> Response:
         # Lock first, then state: read the other way around, a run finishing
         # between the two reads would render idle with the stale pre-run
         # state (blank summary) and, with no poll attribute on the idle
@@ -279,27 +291,47 @@ class _ImportPanel:
         running = self.lock.locked()
         state = self.state
         if poll and running:
-            # Mid-run 2s poll with nothing new to say. 204 makes htmx skip
-            # the swap, so the aria-live region isn't re-announced (and the
-            # pulse animation isn't restarted) every 2s for the length of
-            # the run — the panel only changes at start and finish.
-            return Response(status_code=204)
+            # Mid-run 2s poll. 204 makes htmx skip the swap, so the aria-live
+            # region isn't re-announced (and the pulse animation isn't
+            # restarted) every 2s for the length of the run.
+            #
+            # `seen` is the count the polling panel currently displays, so
+            # that saving survives the progress counter: the swap happens
+            # only when the number has actually moved, not every tick. A run
+            # that has reported no count yet (the importer's pre-phase —
+            # playlist scrape, chart fetch) compares -1 to the client's
+            # default -1 and 204s exactly as it always did.
+            progress = state.get("progress")
+            done = progress["done"] if progress else -1
+            if done == seen:
+                return Response(status_code=204)
         return self._render(
             request, running=running,
             # While running, the state holds no outcome yet; gate anyway so
             # a stale read can't flash the previous run's result mid-import.
             summary=None if running else state.get("summary"),
-            error=None if running else state.get("error"),
+            # Mid-run the only error that can exist is a rejected submit
+            # (see error_response); the run's own error belongs to the idle
+            # panel that reports its outcome.
+            error=state.get("form_error") if running else state.get("error"),
             **self._extra(state),
         )
 
     def start(self, background_tasks: BackgroundTasks, request: Request,
-              run_state: dict, job: Callable[[], dict], fail_log: str,
+              run_state: dict,
+              job: Callable[[Callable[[int, int], None]], dict],
+              fail_log: str,
               friendly_error: Optional[
                   Callable[[Exception], Optional[str]]] = None,
               busy_response: Optional[Callable[[], Response]] = None,
               ) -> Response:
         """Begin a run, or show the already-running panel if one is active.
+
+        `job` is handed a `progress(done, total)` callback to pass to whatever
+        importer it calls. Handing it in rather than letting the route close
+        over one is what keeps the counter a property of the panel: every
+        panel gets the same wiring, and an importer that forgets to forward it
+        fails a test rather than silently rendering a static panel forever.
 
         `friendly_error` maps an expected exception to a user-facing message
         (logged at WARNING, not as a traceback); return None to fall through
@@ -323,9 +355,21 @@ class _ImportPanel:
                                 **self._extra(self.state))
         self.state = {**run_state, "summary": None, "error": None}
 
+        def _progress(done: int, total: int) -> None:
+            # Replaced wholesale, never mutated — the same discipline every
+            # other write to `state` follows, so a poll can never catch a
+            # half-updated snapshot. Called only from the importer's
+            # collection loop, so there is one writer.
+            # form_error is carried across: a rejected submit's message must
+            # survive the counter's own updates, which is the whole reason
+            # error_response stores it rather than only rendering it.
+            self.state = {**run_state, "summary": None, "error": None,
+                          "form_error": self.state.get("form_error"),
+                          "progress": {"done": done, "total": total}}
+
         def _run() -> None:
             try:
-                summary = job()
+                summary = job(_progress)
                 self.state = {**run_state, "summary": summary, "error": None}
             except Exception as exc:
                 msg = friendly_error(exc) if friendly_error else None
@@ -1321,20 +1365,21 @@ def lastfm_import(
         background_tasks, request, {
             "tag": tag, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n},
-        job=lambda: import_lastfm_tag(
+        job=lambda progress: import_lastfm_tag(
             sources, db, tag, count,
             monitor_mode=monitor_mode,
             offset=skip,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
+            progress=progress,
         ),
         fail_log=f"Last.fm tag import failed for {tag!r}",
     )
 
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
-def partial_lastfm_status(request: Request, poll: int = 0):
-    return _lastfm_panel.poll_response(request, poll)
+def partial_lastfm_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lastfm_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1405,21 +1450,22 @@ def lastfm_similar_import(
         background_tasks, request, {
             "seed_artist": artist, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n},
-        job=lambda: import_lastfm_similar(
+        job=lambda progress: import_lastfm_similar(
             sources, db, artist, count,
             monitor_mode=monitor_mode,
             offset=skip,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             include_listenbrainz=include_lb,
+            progress=progress,
         ),
         fail_log=f"Last.fm similar import failed for {artist!r}",
     )
 
 
 @router.get("/ui/partials/lastfm-similar-status", include_in_schema=False)
-def partial_lastfm_similar_status(request: Request, poll: int = 0):
-    return _lastfm_similar_panel.poll_response(request, poll)
+def partial_lastfm_similar_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lastfm_similar_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1471,7 +1517,7 @@ def listenbrainz_library_import(
         background_tasks, request, {
             "monitor_mode": monitor_mode, "want_scope": want_scope,
             "popular_top_n": popular_top_n, "fetch_genres": genres},
-        job=lambda: import_listenbrainz_similar_from_library(
+        job=lambda progress: import_listenbrainz_similar_from_library(
             sources, db,
             per_seed=per_seed,
             max_seeds=max_seeds_val,
@@ -1480,14 +1526,15 @@ def listenbrainz_library_import(
             popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log="ListenBrainz seed-from-library import failed",
     )
 
 
 @router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
-def partial_lb_library_status(request: Request, poll: int = 0):
-    return _lb_library_panel.poll_response(request, poll)
+def partial_lb_library_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_library_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1556,7 +1603,7 @@ def listenbrainz_chart_import(
             "range": range, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n,
             "fetch_genres": genres},
-        job=lambda: import_listenbrainz_chart(
+        job=lambda progress: import_listenbrainz_chart(
             sources, db, count,
             range_=range,
             offset=skip,
@@ -1564,14 +1611,15 @@ def listenbrainz_chart_import(
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log=f"ListenBrainz chart import failed for {range!r}",
     )
 
 
 @router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
-def partial_lb_chart_status(request: Request, poll: int = 0):
-    return _lb_chart_panel.poll_response(request, poll)
+def partial_lb_chart_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_chart_panel.poll_response(request, poll, seen)
 
 
 @router.post("/ui/listenbrainz-releases-chart", include_in_schema=False)
@@ -1624,7 +1672,7 @@ def listenbrainz_releases_chart_import(
             "range": range, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n,
             "fetch_genres": genres},
-        job=lambda: import_listenbrainz_releases_chart(
+        job=lambda progress: import_listenbrainz_releases_chart(
             sources, db, count,
             range_=range,
             offset=skip,
@@ -1632,6 +1680,7 @@ def listenbrainz_releases_chart_import(
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log=f"ListenBrainz album-chart import failed for {range!r}",
     )
@@ -1639,8 +1688,8 @@ def listenbrainz_releases_chart_import(
 
 @router.get("/ui/partials/listenbrainz-releases-chart-status",
             include_in_schema=False)
-def partial_lb_releases_chart_status(request: Request, poll: int = 0):
-    return _lb_releases_chart_panel.poll_response(request, poll)
+def partial_lb_releases_chart_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_releases_chart_panel.poll_response(request, poll, seen)
 
 
 @router.post("/ui/listenbrainz-fresh", include_in_schema=False)
@@ -1689,21 +1738,22 @@ def listenbrainz_fresh_import(
             "days": days, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n,
             "fetch_genres": genres},
-        job=lambda: import_listenbrainz_fresh(
+        job=lambda progress: import_listenbrainz_fresh(
             sources, db,
             days=days, sort=sort, past=True, future=future_flag,
             monitor_mode=monitor_mode,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log="ListenBrainz fresh-releases import failed",
     )
 
 
 @router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
-def partial_lb_fresh_status(request: Request, poll: int = 0):
-    return _lb_fresh_panel.poll_response(request, poll)
+def partial_lb_fresh_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_fresh_panel.poll_response(request, poll, seen)
 
 
 def _lb_genres_status_response(
@@ -1872,10 +1922,11 @@ def spotify_import(
         background_tasks, request, {
             "playlist": pid, "monitor_mode": monitor_mode,
             "want_scope": want_scope, "popular_top_n": popular_top_n},
-        job=lambda: import_spotify_playlist(
+        job=lambda progress: import_spotify_playlist(
             sources, db, pid,
             mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
             monitor_mode=monitor_mode, resync_existing=resync,
+            progress=progress,
         ),
         fail_log=f"Spotify playlist import failed for {pid!r}",
         # SpotifyScrapeError is an expected outcome (bad/private playlist,
@@ -1888,8 +1939,8 @@ def spotify_import(
 
 
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
-def partial_spotify_status(request: Request, poll: int = 0):
-    return _spotify_panel.poll_response(request, poll)
+def partial_spotify_status(request: Request, poll: int = 0, seen: int = -1):
+    return _spotify_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1980,11 +2031,12 @@ def imports_add_candidate(
         {"name": name, "monitor_mode": monitor_mode,
          "want_scope": want_scope, "popular_top_n": top_n,
          "fetch_genres": genres},
-        job=lambda: import_chosen_artist(
+        job=lambda progress: import_chosen_artist(
             sources, db, name=name, mb_id=mb_id,
             monitor_mode=monitor_mode,
             want_scope=want_scope, popular_top_n=top_n,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log=f"one-click add failed for {name!r} ({mb_id})",
         busy_response=_busy,
@@ -2012,10 +2064,10 @@ def imports_dismiss_candidate(request: Request, csrf: str = Form("")):
 
 
 @router.get("/ui/partials/ambiguous-add-status", include_in_schema=False)
-def partial_ambiguous_add_status(request: Request, poll: int = 0):
+def partial_ambiguous_add_status(request: Request, poll: int = 0, seen: int = -1):
     if not _is_member(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
-    return _ambiguous_add_panel.poll_response(request, poll)
+    return _ambiguous_add_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------

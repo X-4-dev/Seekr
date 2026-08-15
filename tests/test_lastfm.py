@@ -662,6 +662,48 @@ class ImportLastfmTagTest(unittest.TestCase):
         self.assertEqual(len(summary["errors"]), 1)
         self.assertIn("Bridged", summary["errors"][0])
 
+    def test_progress_is_reported_before_the_pool_and_after_each_artist(self):
+        """The panel's only signal that a long import is still moving.
+
+        Reported once with done=0 before the pool starts — which is also the
+        first moment the operator learns the importer's pre-phase (playlist
+        scrape, chart fetch) finished — then once per completed artist.
+        """
+        artists = [{"name": "A", "mbid": "u1"}, {"name": "B", "mbid": "u2"}]
+        seen = []
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+                progress=lambda done, total: seen.append((done, total)),
+            )
+        # Futures complete out of order, but the count is monotonic.
+        self.assertEqual(seen, [(0, 2), (1, 2), (2, 2)])
+
+    def test_a_failing_progress_callback_cannot_fail_the_import(self):
+        """Progress is a display detail. An import that added every artist
+        must not be reported as failed because the panel's counter raised."""
+        artists = [{"name": "A", "mbid": "u1"}]
+
+        def _fake_add(sources, db, **kw):
+            return {"status": "ok", "existed_by": None, "artist_id": 1,
+                    "albums_synced": 0, "tracks_fetched": 0}
+
+        def _boom(done, total):
+            raise RuntimeError("panel gone")
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake_add):
+            summary = sync.import_lastfm_tag(
+                self._sources(artists), _FakeDb(), "shoegaze", 25,
+                progress=_boom,
+            )
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["failed"], 0)
+
     # -- Task 6b: which of the importer's ids are guesses -------------------
 
     def _effective_origin(self, kw, column):

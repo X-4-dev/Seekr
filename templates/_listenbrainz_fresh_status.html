@@ -1,11 +1,13 @@
+{% from "_import_progress.html" import progress_line, seen_param %}
 {# ListenBrainz fresh-releases status panel — swap target for the import form
    POST, the page-load probe, and its own 2s poll while a run is active. While
    running it re-fetches itself; once idle it renders the last run's outcome via
    _listenbrainz_fresh_result.html (which shows nothing before any run). #}
-<div id="lb-fresh-result"{% if running %} hx-get="/ui/partials/listenbrainz-fresh-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+<div id="lb-fresh-result"{% if running %} hx-get="/ui/partials/listenbrainz-fresh-status?poll=1&amp;seen={{ seen_param(progress) }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if running %}
     {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
     <span class="badge running">{% if fresh_days %}Importing fresh releases (last {{ fresh_days }} days)…{% else %}Import running…{% endif %}</span>
+    {{ progress_line(progress) }}
     <p class="muted">Adding each artist and marking their new releases wanted.
       Safe to navigate away — the result will be waiting here when you come
       back.</p>

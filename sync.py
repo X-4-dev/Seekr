@@ -2392,6 +2392,7 @@ def import_lastfm_tag(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Import `count` artists of a Last.fm tag, skipping the first `offset`.
 
@@ -2415,6 +2416,7 @@ def import_lastfm_tag(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
     )
 
 
@@ -2428,6 +2430,7 @@ def import_chosen_artist(
     want_scope: str = "none",
     popular_top_n: Optional[int] = None,
     fetch_genres: bool = False,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Import one artist the operator picked out of an ambiguity report.
 
@@ -2455,6 +2458,7 @@ def import_chosen_artist(
         monitor_mode=monitor_mode,
         want_scope=want_scope, popular_top_n=popular_top_n,
         fetch_genres=fetch_genres,
+        progress=progress,
     )
 
 
@@ -2475,6 +2479,7 @@ def import_listenbrainz_chart(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import the `count` most-scrobbled artists sitewide on ListenBrainz,
@@ -2535,6 +2540,7 @@ def import_listenbrainz_chart(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
     # A count plus a log, never a work queue (R18/R19). The operator can see
@@ -2639,6 +2645,7 @@ def import_listenbrainz_fresh(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import artists behind ListenBrainz's fresh releases and want those
@@ -2664,6 +2671,7 @@ def import_listenbrainz_fresh(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
 
@@ -2680,6 +2688,7 @@ def import_listenbrainz_releases_chart(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import the `count` most-listened albums sitewide on ListenBrainz for the
@@ -2712,6 +2721,7 @@ def import_listenbrainz_releases_chart(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
 
@@ -2728,6 +2738,7 @@ def _import_release_feed(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Add the artists behind a list of releases and want those specific albums.
@@ -2872,6 +2883,7 @@ def _import_release_feed(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         per_artist_hook=_hook,
         fetch_genres=fetch_genres,
     )
@@ -2940,6 +2952,7 @@ def import_lastfm_similar(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     include_listenbrainz: bool = True,
     seed_mbid: Optional[str] = None,
 ) -> dict:
@@ -2992,6 +3005,7 @@ def import_lastfm_similar(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
     )
 
 
@@ -3006,6 +3020,7 @@ def import_listenbrainz_similar_from_library(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Grow the library from the artists you already own.
@@ -3093,6 +3108,7 @@ def import_listenbrainz_similar_from_library(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
     summary["seeds_considered"] = len(seeds)
@@ -3303,6 +3319,7 @@ def import_spotify_playlist(
     monitor_mode: str = "all",
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Import a public Spotify playlist's artists (no account needed).
 
@@ -3407,6 +3424,7 @@ def import_spotify_playlist(
         monitor_mode="all" if mode == "tracks" else monitor_mode,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         # Tracks mode wants specific albums via the hook; it must not also
         # run a per-artist whole-or-popular wanting pass.
         want_scope=(want_scope if mode == "artists" else "none"),
@@ -4680,6 +4698,7 @@ def _import_artist_list(
     popular_top_n: Optional[int] = None,  # None -> SEEKR_POPULAR_TRACKS_DEFAULT
     per_artist_hook: Optional[Callable[[dict, dict], None]] = None,
     fetch_genres: bool = False,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Add (and initial-sync) each discovered artist.
 
@@ -4709,6 +4728,16 @@ def _import_artist_list(
     operation); "none" wants nothing — albums stay monitored but are not
     flooded onto the Wanted page (the Spotify importer's track-level mode
     wants specific albums itself instead).
+
+    `progress(done, total)`, when given, is called once with ``done=0``
+    before the pool starts and once per artist as their futures complete. The
+    leading zero is load-bearing: it is the first moment the caller learns the
+    importer's pre-phase (playlist scrape, chart fetch) finished, which is
+    otherwise invisible. Calls are made from the single-threaded collection
+    loop, never the pool, so the callback needs no locking of its own.
+    Failures are logged and swallowed — a counter is a display detail, and an
+    import that did the work must not be reported as failed because the panel
+    went away.
 
     `per_artist_hook(artist, result)`, when given, runs on the pool thread for
     every artist that was added or already existed (after the want step).
@@ -5043,12 +5072,29 @@ def _import_artist_list(
         return result
 
     genre_gaps: dict[int, str] = {}
+    done = 0
+
+    def _report_progress() -> None:
+        if progress is None:
+            return
+        try:
+            progress(done, len(addable))
+        except Exception:
+            log.exception("import progress callback failed")
+
+    _report_progress()
     with ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="lastfm",
     ) as ex:
         futures = {ex.submit(_do, a): a for a in addable}
         for fut in as_completed(futures):
             artist = futures[fut]
+            # Counted at the top of the body, before the tally: the future is
+            # already complete here, and the failure branch below `continue`s
+            # past the rest of the loop — an artist that raised has still
+            # finished, and must still move the counter.
+            done += 1
+            _report_progress()
             try:
                 result = fut.result()
             except Exception as exc:

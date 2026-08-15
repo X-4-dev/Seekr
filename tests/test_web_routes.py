@@ -2383,6 +2383,81 @@ class SpotifyImportRouteTest(_RouteFixture):
         self.assertIn("Test Mix", r2.text)
         self.assertNotIn("Importing", r2.text)
 
+    def test_poll_204s_until_the_counter_moves(self):
+        """The 204 exists so htmx skips the swap and the page's aria-live
+        wrapper isn't re-announced every 2s. A progress counter must not
+        cost that: a 3-hour import would announce thousands of times. So the
+        client sends the count it last rendered and the panel answers 204
+        until the number actually changes."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+            "progress": {"done": 7, "total": 40},
+        }
+        with web._spotify_import_lock:
+            same = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=7", headers=_HEADERS)
+            moved = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=6", headers=_HEADERS)
+        self.assertEqual(same.status_code, 204)
+        self.assertEqual(moved.status_code, 200)
+        self.assertIn("7 of 40", moved.text)
+
+    def test_poll_204s_while_the_importer_has_reported_nothing_yet(self):
+        """The pre-phase (playlist scrape) reports no count at all. That must
+        keep the old behaviour exactly — 204, no swap — rather than render on
+        every tick because there is no number to compare."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+        }
+        with web._spotify_import_lock:
+            r = self.client.get(
+                "/ui/partials/spotify-status?poll=1", headers=_HEADERS)
+        self.assertEqual(r.status_code, 204)
+
+    def test_a_running_import_publishes_its_progress(self):
+        """End to end: the callback the panel hands the importer is what puts
+        the count where the poll can read it.
+
+        Sampled from inside the job, because that is the only moment it is
+        true — the finishing run replaces the state with its summary, so a
+        stale count can never sit beside a finished result."""
+        during = {}
+
+        def _fake_import(*a, progress=None, **kw):
+            progress(3, 10)
+            during.update(web._spotify_panel.state)
+            return self._SUMMARY
+
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          side_effect=_fake_import):
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "artists"},
+            )
+        self.assertEqual(during.get("progress"), {"done": 3, "total": 10})
+        self.assertNotIn("progress", web._spotify_panel.state)
+
+    def test_a_form_error_survives_the_counters_swaps(self):
+        """A rejected submit mid-run shows its error in the running panel,
+        and the panel documents that it stays visible for the rest of the
+        run. Before the counter that was free — the poll always 204'd, so
+        nothing could overwrite it. Now the panel swaps whenever the count
+        moves, so the message has to outlive the swap or it vanishes in 2s."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+            "progress": {"done": 7, "total": 40},
+        }
+        with web._spotify_import_lock, self._no_csrf():
+            bad = self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": "https://example.com/nope"},
+            )
+            moved = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=6", headers=_HEADERS)
+        self.assertIn("look like a Spotify playlist", bad.text)
+        self.assertIn("look like a Spotify playlist", moved.text)
+
     def test_bad_playlist_url_starts_nothing(self):
         with self._no_csrf(), \
              patch.object(web, "import_spotify_playlist") as imp:

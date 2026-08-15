@@ -1,3 +1,6 @@
+{# seen_param only: this panel is inline spans and a one-artist add, so it
+   round-trips the count to keep its 204 honest but renders no counter. #}
+{% from "_import_progress.html" import seen_param %}
 {# Outcome of a one-click add from an importer's ambiguity list.
 
    Swapped in over the Add button that started it (hx-target="this" on the
@@ -15,7 +18,7 @@
    so the swap is skipped and this element (with its trigger) stays put until
    there is something new to say. #}
 <span class="ambiguous-add"
-      {%- if running %} hx-get="/ui/partials/ambiguous-add-status?poll=1"
+      {%- if running %} hx-get="/ui/partials/ambiguous-add-status?poll=1&amp;seen={{ seen_param(progress) }}"
       hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {%- if running %}
   <span class="badge running">Adding {{ added_name }}…</span>
