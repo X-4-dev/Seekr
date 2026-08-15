@@ -1281,6 +1281,13 @@ a.genre-chip { text-decoration: none; }
   background: rgba(255,255,255,0.012);
 }
 
+/* Identity page: cells holding ONE short token — a source name, an importer
+   door, a source artist id. `code` sets `overflow-wrap: anywhere` so a long
+   key cannot overflow its cell, which is right for evidence strings but wrong
+   here: it broke `lastfm` across two lines as "lastf/m" in a column with
+   plenty of room. These cells never hold prose, so they never need to wrap. */
+.albums td.tok, .albums td.tok code { white-space: nowrap; }
+
 /* ---------- Artist detail ---------- */
 
 /* Dimensions here are deliberately tight: the hero is the largest single block

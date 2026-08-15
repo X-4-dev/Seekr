@@ -1275,6 +1275,60 @@ def _m030_drop_artist_split_findings(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m031_provenance_quarantined_index(conn: sqlite3.Connection) -> None:
+    """Make the quarantined rows findable without scanning the table.
+
+    `album_provenance` is the LARGEST table in this schema -- 2,408,037 rows
+    against `albums`' 1,753,596 on the 2026-08-15 production snapshot, because
+    one album accumulates a row per id it has arrived under -- and
+    `quarantined` had no index at all, because until the identity page nothing
+    ever SELECTed on it. Writes reached it by primary key or by
+    idx_album_provenance_artist; only a reader asking "what is quarantined?"
+    pays for its absence.
+
+    MEASURED on that snapshot before building this, against the page's real
+    SQL rather than a simplified stand-in:
+
+        quarantined_albums count      502 ms
+        quarantined_ids count       1,328 ms
+        the grouped summary     1,501-4,914 ms
+        ------------------------------------
+        whole page render       3.3-7.5 SECONDS, every view
+
+    All three read the same 2.4M rows to find 46. PARTIAL on
+    `WHERE quarantined = 1` so the index holds only those 46 -- the flag is
+    overwhelmingly 0, so a full index would be 2.4M entries to answer a
+    question about a handful, and would cost every provenance write.
+
+    The column order is (source, source_artist_id) because the summary GROUPs
+    by exactly that pair, so the grouping reads the index in order instead of
+    building a temp b-tree; `album_id` rides along to keep the join's lookup
+    off the table for the ids it needs.
+
+    Cheap to BUILD, which is not a given here: the repo has a recorded case of
+    a single CREATE INDEX costing ~33 s on this database, because SQLite scans
+    every row to evaluate a partial index's WHERE even when almost none match.
+    Measured on the same snapshot, this one takes **809 ms** over all 2,408,037
+    rows -- comfortably inside the container's 90 s healthcheck start_period,
+    so it does not put a deploy at risk.
+
+    PARTIAL INDEXES REGRESS SILENTLY. SQLite uses one only when the query's
+    WHERE provably implies the index's, so an innocuous edit to the predicate
+    -- `quarantined` instead of `quarantined = 1`, or a wrapping function --
+    drops it back to the 2.4M-row scan with no error and no warning, exactly
+    the m022 lesson. tests/test_identity_page.py asserts EXPLAIN QUERY PLAN
+    against the SHIPPED query string for this reason; do not relax it into a
+    check that merely counts rows correctly, because the slow plan does too.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_album_provenance_quarantined
+            ON album_provenance(source, source_artist_id, album_id)
+         WHERE quarantined = 1;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -1306,6 +1360,8 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("028_identity_findings", _m028_identity_findings, False),
     ("029_track_duration", _m029_track_duration, False),
     ("030_drop_artist_split_findings", _m030_drop_artist_split_findings,
+     False),
+    ("031_provenance_quarantined_index", _m031_provenance_quarantined_index,
      False),
 ]
 

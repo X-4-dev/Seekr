@@ -89,7 +89,7 @@ def main():
         "/ui", "/ui/genres", "/ui/add", "/ui/lastfm", "/ui/lastfm-similar",
         "/ui/listenbrainz", "/ui/spotify", "/ui/imports", "/ui/queue",
         "/ui/wanted", "/ui/sync", "/ui/downloader", "/ui/recommendations",
-        "/ui/empty-artists", "/ui/merge-split-artists",
+        "/ui/empty-artists", "/ui/identity", "/ui/merge-split-artists",
         "/ui/settings", "/ui/users", "/ui/download-log",
     ]
     import os

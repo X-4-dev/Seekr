@@ -5132,6 +5132,67 @@ _DOWNLOAD_LOG_SHARE_IPS = 2
 _DOWNLOAD_LOG_ROWS = 500
 
 
+# Rows shown per identity-log table. The tables are unbounded in
+# principle -- import_drops grows with every unplaceable name -- so the
+# page caps each list and reports the true total from identity_overview()
+# beside it.
+_IDENTITY_ROWS = 500
+
+
+# ---------------------------------------------------------------------------
+# The identity page. READ-ONLY, AND THAT IS THE DESIGN, NOT AN MVP.
+#
+# The gate refuses adds, quarantines catalogue and records contradictions, and
+# until this page the only way to see any of it was sqlite3. That is the gap
+# this closes: a setting that is on by default and can stop an artist being
+# added had no surface at all.
+#
+# What it must never become is a work queue. m027 and m028 both say so in their
+# own migrations -- no status, no dismissed_at, no assignee -- because the
+# moment a finding grows an actionable column it has become the review list
+# R18 forbids, by accretion rather than by decision. So this route renders
+# counts and rows and offers no verb: nothing here dismisses, retries, adds
+# anyway, or proposes a merge.
+#
+# The one link out is `held_by_artist_id` -> that artist's page, which is
+# navigation to a row that exists, not a suggested action on it. Deliberately
+# NOT a pre-filled link into /ui/merge-split-artists: C153 ruled the automatic
+# merge unbuilt, and pre-filling the remedy is acting on the finding. The merge
+# page takes ids the operator types, and that is the whole of what keeps it
+# honest.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/identity", include_in_schema=False)
+def identity_page(request: Request):
+    """What the identity gate refused, disputed, quarantined and dropped.
+
+    Every list is capped; `overview` carries the true totals, so a library
+    past the cap is told the table is truncated rather than shown a short
+    list that reads as a complete one.
+    """
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    return templates.TemplateResponse(
+        request,
+        "identity.html",
+        _ctx(
+            request,
+            nav_active="identity",
+            overview=db.identity_overview(),
+            drops=db.import_drop_summary(limit=_IDENTITY_ROWS),
+            disputes=db.anchor_dispute_summary(limit=_IDENTITY_ROWS),
+            collisions=db.proved_collision_summary(limit=_IDENTITY_ROWS),
+            quarantined=db.quarantined_provenance_summary(
+                limit=_IDENTITY_ROWS),
+            row_cap=_IDENTITY_ROWS,
+            gate_on=bool(settings_catalog.resolve_typed(
+                db, "SEEKR_PROVE_IDENTITY")),
+        ),
+    )
+
+
 @router.get("/ui/download-log", include_in_schema=False)
 def download_log_page(request: Request):
     if not _require_admin(request):

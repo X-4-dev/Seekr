@@ -1708,6 +1708,107 @@ class Database:
                 (limit,),
             )]
 
+    def quarantined_provenance_summary(
+        self, *, limit: int = 500,
+    ) -> list[dict]:
+        """Catalogue attached under a PROVISIONAL id, grouped by that id.
+
+        A5 attaches a provisional id so its catalogue is fetched -- refusing
+        would discard real, downloadable releases -- and then flags every row
+        it produced, so the catalogue contributes no evidence to any later
+        identity decision. Nothing has ever shown an operator that this
+        happened; the flag was readable only from sqlite3.
+
+        Grouped by (source, source_artist_id) rather than listed per album
+        because the id is what was quarantined. One id typically covers a
+        whole discography, so a per-album list would be thousands of rows
+        restating one fact.
+
+        `owned_albums` is the column worth reading. A quarantined row that is
+        OWNED is backed by audio on disk, so the identity behind it is about
+        to be re-proved from a files reference set at the next scan (R11) --
+        those resolve themselves. A quarantined row that is not owned is
+        catalogue held on one release's word and nothing more.
+
+        Joined through `albums` to reach the artist rather than mapping
+        source -> cross-ref column: the album already carries `artist_id`, so
+        the join is exact where a column mapping would have to assume the id
+        still sits where it was attached.
+
+        A LOG, NOT A QUEUE (R18). Ordered by size because that is a fact
+        about the rows, and deliberately carrying no status, dismissal or
+        suggested action.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                self._QUARANTINE_SUMMARY_SQL, (limit,))]
+
+    #: Hoisted so the test can EXPLAIN the SHIPPED string rather than a copy.
+    #: m031's index is PARTIAL, and SQLite silently abandons a partial index
+    #: the moment a query's WHERE stops provably implying the index's -- which
+    #: an innocent-looking edit here can do without changing a single result.
+    #: The 2.4M-row scan it falls back to costs 3.1 s a page view (measured);
+    #: a duplicated string in the test would keep passing through exactly that.
+    _QUARANTINE_SUMMARY_SQL = """
+                SELECT p.source,
+                       p.source_artist_id,
+                       COUNT(*)                              AS albums,
+                       SUM(CASE WHEN a.owned = 1 THEN 1 ELSE 0 END)
+                                                             AS owned_albums,
+                       COUNT(DISTINCT a.artist_id)           AS artists,
+                       GROUP_CONCAT(DISTINCT ar.name)        AS artist_names,
+                       MIN(p.first_seen)                     AS first_seen
+                  FROM album_provenance p
+                  JOIN albums  a  ON a.id  = p.album_id
+             LEFT JOIN artists ar ON ar.id = a.artist_id
+                 WHERE p.quarantined = 1
+              GROUP BY p.source, p.source_artist_id
+              ORDER BY albums DESC, p.source ASC, p.source_artist_id ASC
+                 LIMIT ?
+                """
+
+    def identity_overview(self) -> dict:
+        """Total counts behind the identity page's four logs.
+
+        Separate from the four `*_summary` readers because those are CAPPED
+        (500 by default) so a page render cannot pull an unbounded table into
+        memory. `len()` of a capped list is not a total, and a page that
+        showed one as a total would understate the very thing it exists to
+        report the moment a library passed the cap.
+
+        `quarantined_ids` counts the distinct (source, source_artist_id)
+        pairs -- the rows the summary above groups into -- while
+        `quarantined_albums` counts the album rows they cover. Both are
+        reported because one provisional id can carry a whole discography,
+        so either number alone tells a misleading story about the size of it.
+        """
+        with self._ro() as conn:
+            def _scalar(sql: str) -> int:
+                return int(conn.execute(sql).fetchone()[0] or 0)
+
+            return {
+                "import_drops": _scalar("SELECT COUNT(*) FROM import_drops"),
+                "anchor_disputes": _scalar(
+                    "SELECT COUNT(*) FROM anchor_disputes"),
+                "proved_collisions": _scalar(
+                    "SELECT COUNT(*) FROM proved_collisions"),
+                "quarantined_albums": _scalar(
+                    self._QUARANTINE_COUNT_SQL),
+                "quarantined_ids": _scalar(self._QUARANTINE_IDS_SQL),
+            }
+
+    #: Same partial-index dependency as _QUARANTINE_SUMMARY_SQL, and the same
+    #: reason for living out here: these two scanned 2.4M rows to count 46
+    #: (502 ms and 1,328 ms) before m031.
+    _QUARANTINE_COUNT_SQL = (
+        "SELECT COUNT(*) FROM album_provenance WHERE quarantined = 1"
+    )
+    _QUARANTINE_IDS_SQL = (
+        "SELECT COUNT(*) FROM ("
+        " SELECT 1 FROM album_provenance WHERE quarantined = 1"
+        " GROUP BY source, source_artist_id)"
+    )
+
     def albums_under_provenance(
         self, source: str, source_artist_id: str,
     ) -> list[int]:

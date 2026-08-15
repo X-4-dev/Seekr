@@ -520,6 +520,7 @@ docker compose exec -e PYTHONPATH=/app:/tmp seekr python /tmp/test_core_ui.py
 | `test_merge.py`, `test_merge_flags.py`, `test_split.py` | The merge and split flows end to end, verifying the DB afterwards — including that a merge never loses `owned`/`wanted`/`monitored` on a collapsed album. |
 | `test_roles_mutate.py` | Whether a non-admin session can drive the artist-page mutations (it must not). |
 | `test_owned_bytes.py` | The owned-album byte paths — audition, Range requests, ZIP. |
+| `test_identity.py` | The admin **Identity** page — the identity gate's four logs. Checks the rendered counts against the DB, and two things a unit test structurally cannot: that the page renders in **milliseconds at 2.4M `album_provenance` rows** (it took 3.1–7.5 s before m031's partial index), and that it holds **zero** forms/buttons/inputs *counted in the DOM* rather than grepped from the HTML. |
 | `test_remaining_paths.py` | The UI actions nothing else covers. |
 | `recon.py` | Dumps the actionable controls on each page, so a targeted test can be written against real selectors instead of guessed ones. |
 | `reset_pw.py` | Resets a test account's password when you've locked yourself out. |
