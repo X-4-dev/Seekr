@@ -120,3 +120,38 @@ class TestApplyControl:
         s.write_control(s.control_file_path, "run", nonce=12)
         assert s.apply_control() == "run"
         assert s.wake_event.is_set()
+
+
+class TestImportCommand:
+    def test_apply_import_queues_a_force_import(self, s):
+        s.write_control(s.control_file_path, "import", nonce=42)
+        assert s.apply_control(s.control_file_path) == "import"
+        assert s.tasks.snapshot()["state"] == s.tasks.QUEUED
+
+    def test_apply_import_carries_the_nonce_through(self, s):
+        # The nonce is the request's identity: completion is recorded against it
+        # so the same command is not replayed after a restart.
+        s.write_control(s.control_file_path, "import", nonce=42)
+        s.apply_control(s.control_file_path)
+        assert s.tasks._nonce == 42
+
+    def test_apply_import_wakes_the_daemon(self, s):
+        # A discrete-mode daemon parked in _interruptible_sleep must service the
+        # request promptly rather than at the end of the poll interval.
+        s.write_control(s.control_file_path, "import", nonce=42)
+        s.apply_control(s.control_file_path)
+        assert s.wake_event.is_set() is True
+
+    def test_replayed_import_after_completion_does_not_queue(self, s):
+        # run_daemon resets _last_control_nonce on start, so the SAME command is
+        # re-applied; a finished pass must not run again.
+        s.tasks.record_completed(42)
+        s.write_control(s.control_file_path, "import", nonce=42)
+        assert s.apply_control(s.control_file_path) == "import"
+        assert s.tasks.snapshot()["state"] == s.tasks.IDLE
+
+    def test_import_is_edge_triggered_like_every_other_command(self, s):
+        s.write_control(s.control_file_path, "import", nonce=42)
+        assert s.apply_control(s.control_file_path) == "import"
+        # Same nonce, second poll: already applied.
+        assert s.apply_control(s.control_file_path) is None

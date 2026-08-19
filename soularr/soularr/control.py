@@ -1,7 +1,7 @@
 """
 Daemon control file (Seekr integration Phase 2).
 
-The long-running daemon exposes pause / resume / run-now over a small
+The long-running daemon exposes pause / resume / run-now / force-import over a small
 ``control.json`` command file, written by the API server (a separate
 process — see Phase 3) and read by the daemon at the top of each cycle and each
 windowed poll. This is the cross-process IPC channel: the API server cannot touch
@@ -36,7 +36,7 @@ _tmp_seq = itertools.count()
 
 # The only commands the daemon acts on. Anything else is consumed (its nonce is
 # recorded so it isn't re-evaluated) but otherwise ignored.
-_VALID_COMMANDS = ("run", "pause", "resume")
+_VALID_COMMANDS = ("run", "pause", "resume", "import")
 
 
 def write_control(path, command, nonce=None):
@@ -105,13 +105,14 @@ def read_control(path):
 def apply_control(path=None):
     """
     Read the control file and apply a not-yet-seen command to the daemon's control
-    events, returning the command applied ("run"/"pause"/"resume") or None.
+    events, returning the command applied ("run"/"pause"/"resume"/"import") or None.
 
     Edge-triggered on the command's nonce (soularr._last_control_nonce): a command
     already applied — or no/corrupt file — is a no-op. An unrecognised command
     consumes its nonce (so it isn't re-checked forever) but takes no action.
 
       run    -> wake_event.set()    (collapse the idle sleep / start a cycle now)
+      import -> tasks.request_force_import()  (queue a force import, wake now)
       pause  -> pause_event.set()   (suspend admission of new albums)
       resume -> pause_event.clear() (re-enable admission)
     """
@@ -141,4 +142,12 @@ def apply_control(path=None):
     elif command == "run":
         soularr.wake_event.set()
         logger.info("Control command: run — waking the daemon to start a cycle now.")
+    elif command == "import":
+        # Edge-triggered WORK, unlike pause/resume's level-held state: queue a
+        # force import and wake the daemon so a discrete-mode idle sleep does not
+        # sit on the request for a whole poll interval. request_force_import
+        # refuses a replayed command whose pass already completed.
+        if soularr.tasks.request_force_import(nonce):
+            soularr.wake_event.set()
+            logger.info("Control command: import — force import queued.")
     return command
