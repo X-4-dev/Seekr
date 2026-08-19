@@ -52,6 +52,9 @@ _started_at = None
 _drain_deadline_at = None
 _last_result = None
 _worker = None
+# One-slot handoff from the worker thread to the servicing thread. A list rather
+# than a plain global so the worker's assignment needs no `global` declaration.
+_result_holder = []
 
 
 def _zero_counters():
@@ -82,6 +85,7 @@ def reset():
         _last_result = None
         _worker = None
         _counters = _zero_counters()
+        _result_holder.clear()
 
 
 def snapshot():
@@ -135,6 +139,11 @@ def request_force_import(nonce=None):
         "Force import requested: admission suspended; waiting for in-flight "
         "transfers to finish (up to %ss).", soularr.force_import_drain_timeout,
     )
+    # Publish immediately: service() returns early for the whole drain, so
+    # without this the status payload would jump straight from idle to running
+    # and an operator would see nothing for up to force_import_drain_timeout
+    # seconds. A no-op unless the daemon enabled reporting.
+    soularr.update_status(force_import=snapshot())
     return True
 
 
@@ -555,3 +564,104 @@ def run_pass(grab_list):
         result["imported"], result["parked"], result["duplicates"], result["failed"],
     )
     return result
+
+
+def join(timeout=None):
+    """Wait for the worker thread, if any. For the test suite and shutdown."""
+    with _lock:
+        worker = _worker
+    if worker is not None:
+        worker.join(timeout)
+
+
+def _finish(result):
+    """
+    Retire a finished pass: restore the pause, record completion, publish.
+
+    Runs on the servicing thread, not the worker, so a worker that died still
+    gets its state cleaned up (see service's _worker.is_alive check). A pause
+    left set here would silently stop the downloader forever, so this must run
+    on EVERY exit path.
+    """
+    global _state, _worker, _last_result, _nonce
+    with _lock:
+        pause_was_set = _pause_was_set
+        nonce = _nonce
+    if not pause_was_set:
+        soularr.pause_event.clear()
+        logger.info("Force import complete; admission of new albums resumed.")
+    else:
+        # control.json holds ONE command, so the "import" we acted on
+        # overwrote the operator's level-held "pause". Restoring the in-memory
+        # event is not enough — write the pause back, or it dies at the next
+        # restart when apply_control replays the file.
+        soularr.write_control(soularr.control_file_path, "pause")
+        logger.info(
+            "Force import complete; the daemon stays paused as it was before."
+        )
+    if result is not None and not result.get("interrupted"):
+        record_completed(nonce)
+    with _lock:
+        _state = IDLE
+        _worker = None
+        _nonce = None
+        _last_result = result
+    soularr.update_status(force_import=snapshot())
+
+
+def service(grab_list=None, import_threads=None, pending_enqueues=None):
+    """
+    Advance the force-import state machine. Non-blocking; call it from a poll.
+
+    queued  -> starts the worker once the download side is drained, or once the
+               drain deadline expires.
+    running -> retires the pass when the worker has exited.
+
+    Never blocks: the caller is the monitor's 5s poll, which is what observes
+    transfers finishing. Blocking here would stall the very thing the drain is
+    waiting for.
+    """
+    global _state, _started_at, _worker
+    with _lock:
+        state = _state
+        worker = _worker
+    if state == IDLE:
+        return
+    if state == QUEUED:
+        if not (drained(grab_list, import_threads, pending_enqueues)
+                or deadline_expired()):
+            return
+        if deadline_expired() and not drained(grab_list, import_threads,
+                                              pending_enqueues):
+            logger.warning(
+                "Force import: in-flight transfers did not finish within %ss; "
+                "importing anyway. Stragglers import normally afterwards.",
+                soularr.force_import_drain_timeout,
+            )
+        captured = grab_list if grab_list is not None else {}
+
+        def _work():
+            try:
+                result = run_pass(captured)
+            except Exception:
+                logger.exception("Force import failed; the daemon is unaffected.")
+                result = dict(snapshot(), interrupted=False, error=True)
+            with _lock:
+                _result_holder.append(result)
+
+        with _lock:
+            _state = RUNNING
+            _started_at = time.time()
+            _result_holder.clear()
+            _worker = threading.Thread(
+                target=_work, name="force-import", daemon=True)
+            worker = _worker
+        soularr.update_status(force_import=snapshot())
+        worker.start()
+        return
+    # RUNNING: retire the pass once the worker has exited.
+    if worker is not None and worker.is_alive():
+        return
+    with _lock:
+        result = _result_holder[-1] if _result_holder else None
+    _finish(result)

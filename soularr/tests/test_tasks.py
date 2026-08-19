@@ -458,3 +458,120 @@ class TestRunPass:
                             lambda gl: pytest.fail("must not sweep"))
         result = s.tasks.run_pass({})
         assert result["skipped"] == "beets disabled"
+
+
+class TestService:
+    def _stub_pass(self, s, monkeypatch, result=None):
+        done = threading.Event()
+
+        def fake_pass(grab_list):
+            done.set()
+            return result or dict(s.tasks.snapshot(), interrupted=False)
+
+        monkeypatch.setattr(s.tasks, "run_pass", fake_pass)
+        return done
+
+    def test_service_is_a_noop_when_idle(self, s, monkeypatch):
+        monkeypatch.setattr(s.tasks, "run_pass",
+                            lambda gl: pytest.fail("must not run"))
+        s.tasks.service({})
+        assert s.tasks.snapshot()["state"] == s.tasks.IDLE
+
+    def test_service_waits_while_downloads_are_in_flight(self, s, monkeypatch):
+        monkeypatch.setattr(s.tasks, "run_pass",
+                            lambda gl: pytest.fail("must not run"))
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({1: {"title": "A"}})
+        assert s.tasks.snapshot()["state"] == s.tasks.QUEUED
+
+    def test_service_starts_the_pass_once_drained(self, s, monkeypatch):
+        done = self._stub_pass(s, monkeypatch)
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({})
+        assert done.wait(timeout=5) is True
+        s.tasks.join(timeout=5)
+        # The pass is retired by the NEXT service() call, not by the worker
+        # exiting — the worker must never touch the pause or the control file.
+        s.tasks.service({})
+        assert s.tasks.snapshot()["state"] == s.tasks.IDLE
+
+    def test_service_starts_the_pass_when_the_deadline_expires(self, s, monkeypatch):
+        s.force_import_drain_timeout = 0  # expire immediately
+        done = self._stub_pass(s, monkeypatch)
+        s.tasks.request_force_import(nonce=1)
+        # Still downloading — but the deadline has passed, so it proceeds.
+        s.tasks.service({1: {"title": "A"}})
+        assert done.wait(timeout=5) is True
+
+    def test_completion_clears_a_pause_it_imposed(self, s, monkeypatch):
+        self._stub_pass(s, monkeypatch)
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})  # observe completion
+        assert s.pause_event.is_set() is False
+
+    def test_completion_keeps_a_pause_the_operator_set(self, s, monkeypatch):
+        self._stub_pass(s, monkeypatch)
+        s.pause_event.set()
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})
+        assert s.pause_event.is_set() is True
+
+    def test_a_pre_existing_pause_is_written_back_to_the_control_file(
+            self, s, monkeypatch):
+        # control.json has one slot, so "import" overwrote the operator's
+        # "pause". Without writing it back the pause dies at the next restart.
+        self._stub_pass(s, monkeypatch)
+        s.pause_event.set()
+        s.write_control(s.control_file_path, "import", nonce=1)
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})
+        assert s.read_control(s.control_file_path)["command"] == "pause"
+
+    def test_completion_records_the_nonce(self, s, monkeypatch):
+        self._stub_pass(s, monkeypatch)
+        s.tasks.request_force_import(nonce=99)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})
+        assert s.tasks.already_completed(99) is True
+
+    def test_an_interrupted_pass_does_not_record_the_nonce(self, s, monkeypatch):
+        self._stub_pass(s, monkeypatch,
+                        result=dict(s.tasks.snapshot(), interrupted=True))
+        s.tasks.request_force_import(nonce=99)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})
+        # Deliberately unrecorded: the request resumes on the next start.
+        assert s.tasks.already_completed(99) is False
+
+    def test_a_crashing_pass_still_restores_the_pause(self, s, monkeypatch):
+        def boom(grab_list):
+            raise RuntimeError("pass exploded")
+
+        monkeypatch.setattr(s.tasks, "run_pass", boom)
+        s.tasks.request_force_import(nonce=1)
+        s.tasks.service({})
+        s.tasks.join(timeout=5)
+        s.tasks.service({})
+        # A wedged pause would silently stop the downloader forever.
+        assert s.pause_event.is_set() is False
+        assert s.tasks.snapshot()["state"] == s.tasks.IDLE
+
+    def test_queueing_publishes_the_state(self, s):
+        # service() returns early while queued, so without a publish here the
+        # status payload would never show the drain — the part an operator most
+        # wants to see, since it can last the full timeout.
+        s._status_enabled = True
+        try:
+            s.tasks.request_force_import(nonce=1)
+            with open(s.status_file_path, encoding="utf-8") as f:
+                assert json.load(f)["force_import"]["state"] == "queued"
+        finally:
+            s._status_enabled = False
