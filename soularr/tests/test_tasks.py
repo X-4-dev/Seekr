@@ -175,3 +175,71 @@ class TestImportOwnership:
         # but it must NOT leave the id permanently owned, or the force import
         # would skip it forever.
         assert s._import_owned == set()
+
+
+class TestJournalHalf:
+    def _entry(self, **over):
+        base = {"artist": "A", "title": "T", "files": [],
+                "import_state": "importing"}
+        base.update(over)
+        return base
+
+    def test_redrives_every_importing_entry(self, s, monkeypatch):
+        driven = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry(), 2: self._entry()}
+        s.tasks.run_journal_half(grab_list)
+        assert sorted(driven) == [1, 2]
+        assert s.tasks.snapshot()["journal_done"] == 2
+
+    def test_ignores_entries_that_are_still_downloading(self, s, monkeypatch):
+        driven = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry(), 2: self._entry(import_state=None)}
+        s.tasks.run_journal_half(grab_list)
+        assert driven == [1]
+
+    def test_skips_an_album_a_live_thread_owns(self, s, monkeypatch):
+        # The drain normally empties _import_owned first; this is the
+        # drain-timeout path, where a straggler may still be importing.
+        driven = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda ad, failed, recovering=False: driven.append(ad["album_id"]))
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        s._import_owned.add(1)
+        grab_list = {1: self._entry(), 2: self._entry()}
+        s.tasks.run_journal_half(grab_list)
+        assert driven == [2]
+
+    def test_terminal_entries_are_removed_from_the_grab_list(self, s, monkeypatch):
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda ad, failed, recovering=False: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry()}
+        s.tasks.run_journal_half(grab_list)
+        assert grab_list == {}
+
+    def test_a_raising_album_stays_journaled_and_counts_failed(self, s, monkeypatch):
+        def boom(ad, failed, recovering=False):
+            raise RuntimeError("beets exploded")
+
+        monkeypatch.setattr(s, "process_completed_album", boom)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda p, gl: None)
+        grab_list = {1: self._entry()}
+        s.tasks.run_journal_half(grab_list)
+        # Left marked importing so the next pass (or restart) retries it.
+        assert grab_list[1]["import_state"] == "importing"
+        assert s.tasks.snapshot()["failed"] == 1
+
+    def test_persists_the_grab_list_after_mutating_it(self, s, monkeypatch):
+        saved = []
+        monkeypatch.setattr(s, "process_completed_album",
+                            lambda ad, failed, recovering=False: None)
+        monkeypatch.setattr(s, "save_grab_list_locked",
+                            lambda p, gl: saved.append(dict(gl)))
+        s.tasks.run_journal_half({1: self._entry()})
+        assert saved and saved[-1] == {}
