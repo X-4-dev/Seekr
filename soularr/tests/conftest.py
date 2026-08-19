@@ -168,6 +168,10 @@ def reset_state(monkeypatch, tmp_path):
     # Phase 4.4: a fresh grab_list_lock per test so a pooled-enqueue test that holds
     # it can never leak a held lock (or a deadlock) into a later test.
     monkeypatch.setattr(soularr, "grab_list_lock", threading.Lock())
+    # Album ids a live import thread owns. A module-level set like the caches
+    # above, so an abandoned thread's id would otherwise leak into every later
+    # test and make the force import skip that album forever.
+    monkeypatch.setattr(soularr, "_import_owned", set())
     # Phase 4.3 live status payload — fresh per test so accumulated fields can't leak.
     monkeypatch.setattr(soularr, "_status", {})
 

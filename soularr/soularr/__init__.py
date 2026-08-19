@@ -332,6 +332,11 @@ enqueue_lock = threading.Lock()
 # the on-disk write itself (see save_grab_list_locked). user_load stays under
 # enqueue_lock; this lock is independent of it.
 grab_list_lock = threading.Lock()
+# Album ids currently owned by a live import thread. Guarded by grab_list_lock.
+# A force import consults it so it can never re-drive an album another thread is
+# already importing — the drain normally empties this set first, so it matters
+# only on the drain-timeout path where stragglers may still be running.
+_import_owned = set()
 # Guards the immediate search-failure handling (denylist read/increment/save,
 # failure_list.txt append, and the Seekr wanted DELETE) so concurrent search
 # workers don't corrupt the denylist file or interleave failure-list writes.
@@ -424,6 +429,7 @@ from soularr.search import (  # noqa: E402,F401
 )
 from soularr.monitor import (  # noqa: E402,F401
     _poll_cycle,
+    _run_threaded_import,
     _release_album_load,
     _apply_not_started_grace,
     _resolve_window,

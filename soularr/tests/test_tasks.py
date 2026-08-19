@@ -5,6 +5,7 @@ untracked album folders, the per-folder import, and the service() lifecycle.
 """
 import os
 import json
+import threading
 
 
 class TestRequestForceImport:
@@ -139,3 +140,38 @@ class TestDeadline:
         s.force_import_drain_timeout = 0
         s.tasks.request_force_import(nonce=1)
         assert s.tasks.deadline_expired(now=s.tasks.snapshot()["requested_at"]) is True
+
+
+class TestImportOwnership:
+    def test_threaded_import_marks_and_releases_ownership(self, s, monkeypatch):
+        seen = {}
+
+        def fake_process(album_data, failed, recovering=False):
+            # Observed from inside the import, i.e. while the thread owns it.
+            seen["owned_during"] = set(s._import_owned)
+
+        monkeypatch.setattr(s, "process_completed_album", fake_process)
+        grab_list = {5: {"artist": "A", "title": "T", "files": [],
+                         "import_state": "importing"}}
+        monkeypatch.setattr(s, "_remove_album_downloads", lambda files: None)
+        monkeypatch.setattr(s, "_release_album_load", lambda entry: None)
+        monkeypatch.setattr(s, "save_grab_list_locked", lambda path, gl: None)
+
+        s.monitor._run_threaded_import({"album_id": 5, "files": []},
+                                       grab_list, [], threading.Lock())
+
+        assert seen["owned_during"] == {5}
+        # Released on the way out, so a later force import may re-drive it.
+        assert s._import_owned == set()
+
+    def test_ownership_is_released_even_when_the_import_raises(self, s, monkeypatch):
+        def boom(album_data, failed, recovering=False):
+            raise RuntimeError("beets exploded")
+
+        monkeypatch.setattr(s, "process_completed_album", boom)
+        s.monitor._run_threaded_import({"album_id": 5, "files": []},
+                                       {}, [], threading.Lock())
+        # A crashed import leaves the album journaled "importing" for recovery —
+        # but it must NOT leave the id permanently owned, or the force import
+        # would skip it forever.
+        assert s._import_owned == set()
