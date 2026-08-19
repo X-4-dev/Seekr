@@ -4685,6 +4685,12 @@ def _downloader_view(result: dict, *, has_key: bool) -> dict:
         "cycle": result.get("cycle"),
         "slskd_healthy": result.get("slskd_healthy"),
         "last_cycle_outcome": result.get("last_cycle_outcome"),
+        # Force-import progress, passed through as the block Soularr publishes
+        # (state + counters). This dict is an ALLOWLIST — anything not copied
+        # here reaches the template as Undefined, which is falsy, so a missing
+        # entry does not error, it silently renders the idle branch. Absent on
+        # Soularr builds predating the feature, which is the idle branch too.
+        "force_import": result.get("force_import"),
     }
 
 

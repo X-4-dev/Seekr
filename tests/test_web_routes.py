@@ -1222,6 +1222,39 @@ class DownloaderUiTest(_RouteFixture):
         self.assertIn("SOULARR_API_KEY", r.text)
         self.assertNotIn("hx-post=\"/ui/downloader/run\"", r.text)
 
+    def test_force_import_button_tracks_a_pass_in_flight(self):
+        # Through the REAL route, so _downloader_view runs. That view is an
+        # explicit allowlist of fields; a block Soularr reports but the view
+        # does not copy reaches the template as Undefined, which is falsy, so
+        # the button silently renders enabled for the whole pass. Rendering the
+        # template with a hand-built context does NOT catch that.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        live = dict(self._LIVE, force_import={
+            "state": "running", "sweep_done": 6, "sweep_total": 77})
+        with patch.object(web.downloader, "status", return_value=live),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn("Force import: running", r.text)
+        self.assertIn("(6/77)", r.text)
+        # The disabled button carries no hx-post, which IS the single-flight
+        # guard in the UI.
+        self.assertNotIn('hx-post="/ui/downloader/import"', r.text)
+
+    def test_force_import_button_is_offered_when_idle(self):
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        live = dict(self._LIVE, force_import={"state": "idle"})
+        with patch.object(web.downloader, "status", return_value=live),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn('hx-post="/ui/downloader/import"', r.text)
+
+    def test_force_import_button_is_offered_when_soularr_omits_the_block(self):
+        # A Soularr build predating the feature sends no force_import at all;
+        # the button must still be offered, not hidden or crashed on.
+        self.db.set_setting("config.SOULARR_URL", "http://host:8265")
+        self.assertNotIn("force_import", self._LIVE)
+        with patch.object(web.downloader, "status", return_value=dict(self._LIVE)),                 patch.dict(os.environ, {"SOULARR_API_KEY": "k"}, clear=False):
+            r = self.client.get("/ui/partials/downloader-status", headers=_HEADERS)
+        self.assertIn('hx-post="/ui/downloader/import"', r.text)
+
     def test_run_forwards_and_flashes(self):
         self.db.set_setting("config.SOULARR_URL", "http://host:8265")
         called = {}
