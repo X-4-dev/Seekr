@@ -68,6 +68,14 @@ beets_config_dir = None
 # before the import runs (quarantine, not delete, so a wrong call is recoverable).
 # Empty = log-only: surplus is detected and reported but nothing is moved.
 dupe_quarantine_dir = ""
+# Seconds a force import waits for in-flight transfers to reach a terminal state
+# before it proceeds anyway. The wait must be bounded: a stalled peer would
+# otherwise hold the queued pass forever. See tasks.drained.
+force_import_drain_timeout = 900
+# Path of the durable force-import record (set in setup_file_paths as
+# <var_dir>/force_import.json). Holds the nonce of the last COMPLETED pass, so a
+# command left in control.json is not re-run on every restart.
+force_import_file_path = None
 slskd_host_url = None
 seekr_host_url = None
 # Optional API key sent as X-API-Key on every outbound Seekr call (get_records /
@@ -379,6 +387,9 @@ from soularr.monitor import *  # noqa: E402,F401,F403
 from soularr.config_loader import *  # noqa: E402,F401,F403
 from soularr.cli import *  # noqa: E402,F401,F403
 from soularr.daemon import *  # noqa: E402,F401,F403
+# Not a star-import: tasks is reached as soularr.tasks.x (the whole module is the
+# interface), and the daemon/monitor call sites name it that way.
+from soularr import tasks  # noqa: E402,F401
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.

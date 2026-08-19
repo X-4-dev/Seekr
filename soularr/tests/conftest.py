@@ -126,6 +126,8 @@ _DEFAULT_GLOBALS = {
     # Phase 4.3 status reporting is off unless the daemon turns it on, so the
     # suite never emits status files.
     "_status_enabled": False,
+    # Force-import drain budget. The suite drives it explicitly where it matters.
+    "force_import_drain_timeout": 900,
 }
 
 
@@ -183,6 +185,7 @@ def reset_state(monkeypatch, tmp_path):
     monkeypatch.setattr(soularr, "stats_db_path", str(tmp_path / "stats.db"))
     monkeypatch.setattr(soularr, "status_file_path", str(tmp_path / "status.json"))
     monkeypatch.setattr(soularr, "control_file_path", str(tmp_path / "control.json"))
+    monkeypatch.setattr(soularr, "force_import_file_path", str(tmp_path / "force_import.json"))
 
     # The shutdown signal is a persistent module-level Event; clear it so a daemon
     # test that sets it can't leak a "shutting down" state into later tests.
@@ -193,6 +196,10 @@ def reset_state(monkeypatch, tmp_path):
     soularr.pause_event.clear()
     soularr.wake_event.clear()
     monkeypatch.setattr(soularr, "_last_control_nonce", None)
+    # tasks.py keeps the force-import state machine in module globals, so a test
+    # that queues a pass would otherwise leave every later test "already queued"
+    # and silently refusing new requests.
+    soularr.tasks.reset()
 
     # Paths whose load failed unreadably, so saves to them are refused. A
     # module-level set like the caches above, so reset it too — otherwise a test
