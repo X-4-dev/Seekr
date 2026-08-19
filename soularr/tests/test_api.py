@@ -462,3 +462,23 @@ class TestStatsReviewDir:
         shutil.rmtree(album)
         payload = client.get("/api/stats").get_json()
         assert payload["review_dir"] == {"configured": True, "albums": []}
+
+
+class TestImportEndpoint:
+    def test_import_writes_the_control_command(self, keyed_client, data_dir):
+        resp = keyed_client.post("/api/import", headers={"X-API-Key": "secret"})
+        assert resp.status_code == 200
+        assert resp.get_json()["command"] == "import"
+        with open(os.path.join(str(data_dir), "control.json")) as f:
+            assert json.load(f)["command"] == "import"
+
+    def test_import_requires_the_api_key(self, keyed_client):
+        assert keyed_client.post("/api/import").status_code == 401
+
+    def test_import_is_refused_when_no_key_is_configured(self, client):
+        # Same gate as run/pause/resume: an unconfigured instance on a shared
+        # network must not be triggerable by anyone.
+        assert client.post("/api/import").status_code == 403
+
+    def test_import_is_allowed_in_open_control_mode(self, open_client):
+        assert open_client.post("/api/import").status_code == 200
