@@ -1,7 +1,12 @@
 {# Shared row macro for every importer result panel (Last.fm, ListenBrainz,
    Spotify): a labeled count that expands into the per-artist name list when
    one was collected. Pull it in with
-   {% from "_import_result_row.html" import result_row %} #}
+   {% from "_import_result_row.html" import result_row with context %}
+
+   `with context` is not optional. The candidate macros below read `csrf` and
+   the import_* settings off the panel's context, and an import without it
+   gives them none: Jinja renders the missing names as blank, so the Add
+   buttons post no token and 403, with nothing on screen to say why. #}
 {% macro result_row(label, count, names) %}
   {% if names %}
   <li class="result">
@@ -14,5 +19,178 @@
   </li>
   {% else %}
   <li class="result"><span class="rname">{{ label }}</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+
+{# Names MusicBrainz holds several distinct artists for. Deliberately not a
+   plain result_row: "skipped" would be the wrong word and a bare name list
+   would be useless. The importer had only a name to go on and no catalogue to
+   tell the candidates apart, so what it shows is the evidence needed to
+   finish the job by hand — every candidate with MB's own disambiguation
+   comment and how much it has released, plus any same-named rows already in
+   the library. The release count is what makes this a decision rather than a
+   coin flip: the guard only refuses when two candidates BOTH have real
+   catalogues, so seeing "85 releases" against "63 releases" is seeing why. #}
+{# One MusicBrainz candidate, as a line the operator can actually judge: the
+   name links straight to its MB page in a NEW TAB, because deciding between
+   two same-named artists means reading their pages, and losing the import
+   panel to do it would lose the list itself — the panel's state is in memory
+   and there is no history to come back to.
+
+   rel="noopener noreferrer" because target="_blank" otherwise hands the
+   opened page a live handle on this one.
+
+   `add_name` turns the line into something the operator can act on: one Add
+   button per candidate, so holding both same-named artists is two clicks with
+   no pre-selected default to misread. It is the name the OPERATOR asked for,
+   not MusicBrainz's spelling of the candidate — posting MB's would file the
+   row under a name the import never used. Callers pass it for every candidate
+   that is NOT already in the library; omitting it (the namesake row's chosen
+   artist) renders the line with no button, because offering to add something
+   already held is the kind of control that teaches an operator the panel is
+   lying.
+
+   The form swaps ITSELF (hx-target="this"). Not a shared status region: a
+   summary can carry namesakes with no ambiguous names at all, so a region
+   rendered by one of the two candidate lists would sometimes not exist, and
+   htmx pointed at a missing element does nothing whatsoever — silently. The
+   clicked control is the one target that cannot be absent, the rest of the
+   list survives, and the second same-named artist is still one click away.
+
+   csrf and the three import_* settings come from the panel's context, which
+   macros only see because every panel imports this file `with context`. Drop
+   that and they render blank: the settings silently revert to the route's
+   defaults and the blank token makes every button 403. #}
+{% macro mb_candidate(c, add_name=None) -%}
+<a href="https://musicbrainz.org/artist/{{ c.mb_id }}" target="_blank"
+   rel="noopener noreferrer">{{ c.name }}</a>
+{%- if c.disambiguation %} <em>({{ c.disambiguation }})</em>{% endif %}
+{%- if c.release_groups is not none %}
+<span class="muted">· {{ c.release_groups }} release{{ "" if c.release_groups == 1 else "s" }}</span>
+{%- endif %}
+{%- if add_name %}
+{%- set label = c.name ~ (" (" ~ c.disambiguation ~ ")" if c.disambiguation else "") %}
+{{ add_form(c.mb_id, add_name, label) }}
+{%- endif %}
+{%- endmacro %}
+
+{# The Add control itself, extracted so the busy response can re-render the
+   exact same button rather than keeping a second copy of these fields in
+   step. `note` is set only on that path.
+
+   `label` is MusicBrainz's own name-plus-disambiguation for the candidate.
+   It is the button's accessible name -- three buttons all reading "Add"
+   would give a screen-reader user "Add, Add, Add" on the one control whose
+   whole purpose is telling two identically-named artists apart -- and it
+   rides in a hidden field so the busy re-render can name the candidate back
+   to the operator; the route has no candidate dict of its own. #}
+{% macro add_form(mb_id, add_name, label, note=None) -%}
+<form hx-post="/ui/imports/add-candidate" hx-target="this"
+      hx-swap="outerHTML" class="candidate-add">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="mb_id" value="{{ mb_id }}">
+  <input type="hidden" name="name" value="{{ add_name }}">
+  <input type="hidden" name="monitor_mode" value="{{ import_monitor_mode }}">
+  <input type="hidden" name="want_scope" value="{{ import_want_scope }}">
+  <input type="hidden" name="popular_top_n" value="{{ import_popular_top_n or 0 }}">
+  <input type="hidden" name="fetch_genres" value="{{ "1" if import_fetch_genres else "" }}">
+  <input type="hidden" name="label" value="{{ label }}">
+  <button type="submit" aria-label="Add {{ label }}">Add</button>
+  {%- if note %}
+  <span class="error-box" role="alert">{{ note }}</span>
+  {%- endif %}
+</form>
+{%- endmacro %}
+
+{% macro ambiguous_row(count, details) %}
+  {% if details %}
+  <li class="result">
+    <details class="result-names">
+      <summary><span class="rname">Several artists share this name (add by
+        MusicBrainz id)</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for d in details %}
+        <li>
+          <strong>{{ d.name }}</strong>
+          <ul>
+            {% for c in d.candidates %}
+            <li><code>{{ c.mb_id }}</code> — {{ mb_candidate(c, d.name) }}</li>
+            {% endfor %}
+          </ul>
+          {% if d.existing %}
+          <p class="muted">Already in your library:
+            {% for r in d.existing %}<a href="/ui/artists/{{ r.id }}">{{ r.id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+          </p>
+          {% endif %}
+          {# Hides this NAME — the whole row, both candidates — from the list,
+             so an operator working down a long refusal list can see what they
+             have left. Nothing is recorded: the artist is not added either
+             way, and the panel's state is replaced wholesale by the next run.
+             The label says "Hide" rather than "Reject" for exactly that
+             reason; a word implying a decision was stored would be a lie the
+             operator only discovers by re-running the import. #}
+          <form hx-post="/ui/imports/dismiss-candidate"
+                hx-target="closest li" hx-swap="outerHTML"
+                class="candidate-hide">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            {# button.link is the codebase's quiet text button (nav sign-out,
+               table row actions). Hiding is a minor housekeeping action and
+               must not compete with the Add buttons above it. #}
+            <button type="submit" class="link">Hide</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">Several artists share this name (add
+    by MusicBrainz id)</span><strong>{{ count }}</strong></li>
+  {% endif %}
+{% endmacro %}
+
+{# The quiet half of the same problem. When MusicBrainz holds several entities
+   of a name, the guard settles it by catalogue size and imports the winner —
+   which is right for "The Beatles" against a parody upload, but means a real
+   same-named artist is passed over with nothing said. Measured on 400 popular
+   names: 99 settled that way, and 22 of them passed over an artist with a
+   genuine catalogue (the 1960s UK Nirvana, the experimental composer Chris
+   Brown, the 70s Belgian Placebo).
+
+   These imports SUCCEEDED — this is a note, not a bucket of failures, and it
+   is worded so nobody reads it as one. Fragments are filtered out upstream by
+   CATALOGUE_FLOOR, so every line here is an artist worth knowing about. #}
+{% macro namesake_row(count, details) %}
+  {% if details %}
+  <li class="result">
+    {# data-row lets a test assert about THIS row rather than the whole
+       panel — "skipped" appears in a sibling row's label, so a page-wide
+       assertion about wording proves nothing. #}
+    <details class="result-names" data-row="namesake">
+      <summary><span class="rname">Imported, but another artist shares the
+        name</span><strong>{{ count }}</strong></summary>
+      <ul class="result-artists">
+        {% for d in details %}
+        <li>
+          <strong>{{ d.name }}</strong>
+          <ul>
+            {# No add_name on the chosen one: it is already in the library. #}
+            <li>Imported: {{ mb_candidate(d.chosen) }}</li>
+            {# The id moves ahead of the name so this reads like the ambiguity
+               list above and, more to the point, so the Add button the macro
+               appends lands at the end of the line rather than mid-sentence. #}
+            {% for c in d.others %}
+            <li class="muted">Also on MusicBrainz: <code>{{ c.mb_id }}</code>
+              — {{ mb_candidate(c, d.name) }}</li>
+            {% endfor %}
+          </ul>
+        </li>
+        {% endfor %}
+      </ul>
+    </details>
+  </li>
+  {% else %}
+  <li class="result"><span class="rname">Imported, but another artist shares
+    the name</span><strong>{{ count }}</strong></li>
   {% endif %}
 {% endmacro %}

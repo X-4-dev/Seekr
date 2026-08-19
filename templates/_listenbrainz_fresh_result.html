@@ -1,4 +1,4 @@
-{% from "_listenbrainz_feed_result.html" import feed_result %}
+{% from "_listenbrainz_feed_result.html" import feed_result with context %}
 {% set lead %}Fresh releases — {{ summary.releases if summary else 0 }}
   artist{{ '' if summary and summary.releases == 1 else 's' }} with new releases.{% endset %}
 {{ feed_result(summary, error, lead, "New releases marked wanted") }}

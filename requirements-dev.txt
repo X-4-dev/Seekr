@@ -8,3 +8,15 @@
 
 httpx>=0.27.0
 coverage>=7.0.0
+
+# Read by tests/ that build REAL tagged audio files (FLAC/MP3) and read them
+# back, rather than mocking the tag layer — test_cli_helpers, test_seekr_scan,
+# test_import_collection, test_diag_doctor.
+#
+# It is declared in requirements-cli.txt as a dependency of the host-side
+# `seekr` CLI, and NOT in requirements.txt: the server image does not need it
+# (diagnostics/checks/doctor.py imports it inside a try and degrades to a
+# warning). That is exactly why it was missing here — a dev machine has it via
+# beets, so the suite passed locally and 30 tests errored on CI's clean
+# install the first time CI ever saw them.
+mutagen>=1.47.0

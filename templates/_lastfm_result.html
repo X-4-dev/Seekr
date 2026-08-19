@@ -1,4 +1,4 @@
-{% from "_import_result_row.html" import result_row %}
+{% from "_import_result_row.html" import result_row, ambiguous_row, namesake_row with context %}
 {% if error %}
   <div class="error-box">{{ error }}</div>
 {% elif summary is not none %}
@@ -9,6 +9,14 @@
       {{ result_row("Added", summary.added, summary.added_names) }}
       {{ result_row("Already present" ~ (" (resynced)" if summary.resync_existing else ""), summary.already_existing, summary.already_existing_names) }}
       {{ result_row("Not found on any source (skipped)", summary.no_mbid, summary.no_mbid_names) }}
+      {# Resolved to a real identity that has no releases on any source — a
+         name matched the wrong entity. Distinct from "not found": something
+         WAS found, it just has no catalogue, so no row was kept. #}
+      {{ result_row("Resolved to an artist with no releases (not added)", summary.empty, summary.empty_names) }}
+      {{ result_row("Identity contradicted by the files own tags (not added)", summary.anchor_refused, summary.anchor_refused_names) }}
+      {{ result_row("Compilation credits (not artists, not added)", summary.various_artists, summary.various_artists_names) }}
+      {{ ambiguous_row(summary.ambiguous, summary.ambiguous_details) }}
+      {{ namesake_row(summary.namesakes, summary.namesake_details) }}
       {% if summary.failed %}
       <li class="result"><span class="rname">Failed</span><strong>{{ summary.failed }}</strong></li>
       {% endif %}

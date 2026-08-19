@@ -120,6 +120,157 @@ class FindMatchingAlbumTest(unittest.TestCase):
         m = find_matching_album("Dummy", 1994, candidates)
         self.assertEqual(m["title"], "Dummy (Reissue)")
 
+    def test_substring_must_land_on_token_boundaries(self):
+        # A one- or two-character title is a substring of almost any folder
+        # name, which made short-titled albums act as a wildcard inside their
+        # own artist's catalogue. Measured on the production snapshot: 63 real
+        # folders matched a <=3-char title this way, 55 of them already owned.
+        for local, candidate in (
+            ("Minstrel in the Gallery", "A"),        # 'a' inside "gallery"
+            ("Diamond Star Halos (deluxe)", "X"),    # 'x' inside "deluxe"
+            ("All We Know Is Falling", "Now"),       # 'now' inside "know"
+            ("God Forgives, I Don't", "Go"),         # 'go' inside "god"
+            ("OCS: 35 Reasons Why Life Goes On", "C"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_short_title_still_matches_as_a_whole_token(self):
+        # The guard is about word boundaries, not length: a genuinely short
+        # album title still matches when it stands alone in the folder name.
+        for local, candidate in (
+            ("C.M.B. (Expanded Edition)", "C.M.B."),
+            ("R.I.B. (Rest In Beer)", "R.I.B."),
+            ("Si (deluxe edition)", "Si"),
+            ("Rez / Cowgirl (Atomic Hooligan Mix)", "Rez"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                m = find_matching_album(local, None, [{"title": candidate}])
+                self.assertIsNotNone(m)
+                self.assertEqual(m["title"], candidate)
+
+    def test_unspecific_guard_costs_a_real_match_and_that_is_the_trade(self):
+        # "A (40th Anniversary Edition)" IS Jethro Tull's album "A", and this
+        # refuses it — because it is indistinguishable from "A Song For
+        # Jeffrey" -> "A", which is wrong. The tie is broken toward refusing:
+        # a missed match leaves the album unowned and it gets re-fetched, which
+        # is visible and self-correcting, while a wrong match marks an album
+        # owned that the collection does not have, so it is never fetched and
+        # nothing ever reports it. A plain "A (1980)" folder is unaffected —
+        # YEAR_DIR_RE strips the year and the exact tier takes it.
+        self.assertIsNone(
+            find_matching_album("A (40th Anniversary Edition)", None,
+                                [{"title": "A"}]))
+        self.assertEqual(
+            find_matching_album("A", 1980, [{"title": "A", "year": 1980}])["title"],
+            "A")
+
+    def test_single_unspecific_token_is_not_a_substring_match(self):
+        # Token alignment alone still lets a title that normalizes to one
+        # throwaway word match anything containing that word: "A Song For
+        # Jeffrey" -> "A", "Armand Van Helden EP" -> "EP", "Orient & Occident"
+        # -> "... and ...". If the album really were titled "EP" the folder
+        # would be "EP (year)" and the exact tier would have taken it already.
+        for local, candidate in (
+            ("A Song For Jeffrey", "A"),
+            ("Armand Van Helden EP", "EP"),
+            ("The Time Frequency EP", "EP"),
+            ("Orient & Occident", "... and ..."),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": candidate}]))
+
+    def test_exact_match_on_an_unspecific_title_still_works(self):
+        # The guard is on the SUBSTRING tier only — an album genuinely titled
+        # "EP" still matches its own folder through the exact tier.
+        m = find_matching_album("EP", 2001, [{"title": "EP", "year": 2001}])
+        self.assertEqual(m["title"], "EP")
+
+    def test_underscore_separator_does_not_weld_tokens_together(self):
+        # normalize_title strips "_" with no replacement so that "4_00 AM"
+        # matches "4:00 AM" — but on a split release the same "_" stands in for
+        # a "/" and welds two words into one ("Plumpy Chunks_Electric Disco" ->
+        # "plumpy chunkselectric disco"), which defeats the token-boundary
+        # comparison. Measured: 28 real albums lost their match to this.
+        for local, candidate in (
+            ("Plumpy Chunks_Electric Disco", "Plumpy Chunks"),
+            ("Let Loose_Deluxe", "Let Loose"),
+            ("808_90", "90"),
+        ):
+            with self.subTest(local=local, candidate=candidate):
+                m = find_matching_album(local, None, [{"title": candidate}])
+                self.assertIsNotNone(m)
+                self.assertEqual(m["title"], candidate)
+
+    def test_underscore_variant_does_not_reopen_the_wildcard(self):
+        # Splitting on "_" must not hand the guard back what it just took:
+        # a welded title still cannot match a throwaway token.
+        self.assertIsNone(
+            find_matching_album("Rez _ Cowgirl", None, [{"title": "A"}]))
+        self.assertIsNone(
+            find_matching_album("Some Album_Bonus", None, [{"title": "EP"}]))
+
+    def test_multi_token_substring_still_matches(self):
+        m = find_matching_album(
+            "Greatest Hits Deluxe Edition", None, [{"title": "Greatest Hits"}])
+        self.assertEqual(m["title"], "Greatest Hits")
+
+    def test_numbered_siblings_spelled_out_never_fuzzy_match(self):
+        # The fuzzy tier's digit guard is what stops "Vol 1" collapsing into
+        # "Vol 2", but it only sees DIGITS — a number spelled as a word leaves
+        # both multisets empty and the guard waves the pair through on ratio
+        # alone. Measured on the production snapshot: 4,216 sibling pairs are
+        # mutually fuzzy-matchable this way, including every part of Björk's
+        # eight-part Biophilia Remixes.
+        for local, sibling in (
+            ("The Lost Songs Volume One", "The Lost Songs Volume Two"),
+            ("Biophilia Remixes, Part Five", "Biophilia Remixes, Part Seven"),
+            ("The Best of UB40, Volume One", "The Best Of UB40 - Volume Two"),
+        ):
+            with self.subTest(local=local, sibling=sibling):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": sibling}]))
+
+    def test_roman_numerals_above_the_folded_range_are_guarded(self):
+        # _ROMAN_MAP stopped at xii, so anything above it also reached the
+        # fuzzy tier carrying no digits at all.
+        for local, sibling in (
+            ("Anthology Volume XIII", "Anthology Volume XIV"),
+            ("The Collection Part XIV", "The Collection Part XV"),
+            ("Retrospective Chapter XVIII", "Retrospective Chapter XVII"),
+        ):
+            with self.subTest(local=local, sibling=sibling):
+                self.assertIsNone(
+                    find_matching_album(local, None, [{"title": sibling}]))
+
+    def test_the_same_number_written_two_ways_now_matches(self):
+        # The same fold that separates siblings joins duplicates: 619 real
+        # groups in the library are one release written both ways.
+        for local, same in (
+            ("Anjunabeats, Volume One", "Anjunabeats Volume 1"),
+            ("Ten Years of Akala", "10 Years of Akala"),
+            ("The Four Seasons", "The 4 Seasons"),
+            ("World Peace III", "World Peace Three"),
+            ("Trigram Eight", "Trigram 8"),
+        ):
+            with self.subTest(local=local, same=same):
+                m = find_matching_album(local, None, [{"title": same}])
+                self.assertIsNotNone(m)
+                self.assertEqual(m["title"], same)
+
+    def test_genuine_spelling_drift_still_fuzzy_matches(self):
+        # The tier must keep doing its job — these differ by typos, not by a
+        # number, so nothing above should block them.
+        for local, other in (
+            ("Farewell Andromedia", "Farewell Andromeda"),
+            ("Higher State Of Conciousness", "Higher State of Consciousness"),
+        ):
+            with self.subTest(local=local, other=other):
+                self.assertIsNotNone(
+                    find_matching_album(local, None, [{"title": other}]))
+
     def test_no_match_returns_none(self):
         self.assertIsNone(
             find_matching_album("Unrelated", None, [{"title": "Foo"}])
@@ -270,6 +421,34 @@ class FindMatchingAlbumTest(unittest.TestCase):
             [{"title": "Concerto VI", "year": 1990}],
         ))
 
+    def test_fuzzy_digit_guard_ignores_leading_zeros(self):
+        # A zero-padded number is the SAME number, so the guard must not treat
+        # "Sampler 05" and "Sampler 5" as numbered siblings. Real pair from the
+        # 2026-07-29 scan, rejected at ratio 0.99.
+        m = find_matching_album(
+            "KMS 25th Anniversary Classics - Sampler 05", None,
+            [{"title": "KMS 25th Anniversary Classics - Sampler 5",
+              "year": 2012}],
+        )
+        self.assertIsNotNone(m)
+        self.assertEqual(m["title"],
+                         "KMS 25th Anniversary Classics - Sampler 5")
+
+    def test_fuzzy_digit_guard_still_separates_padded_siblings(self):
+        # Stripping the padding must not also collapse genuinely different
+        # numbers. Also from the 2026-07-29 scan, and correctly rejected.
+        self.assertIsNone(find_matching_album(
+            "Epic Action & Adventure, Volume 03", None,
+            [{"title": "Epic Action & Adventure Volume 01", "year": 2007}],
+        ))
+
+    def test_fuzzy_digit_guard_keeps_a_padded_zero(self):
+        # "00" and "0" are both zero; "10" is not.
+        self.assertIsNone(find_matching_album(
+            "Test Series Volume 00", None,
+            [{"title": "Test Series Volume 10", "year": 2000}],
+        ))
+
     def test_fuzzy_min_length_excludes_short_titles(self):
         # Short titles where one edit swings the ratio too far stay exact-only:
         # "Fear" must not fuzzy-match "Year".
@@ -285,6 +464,93 @@ class FindMatchingAlbumTest(unittest.TestCase):
             "2007 Xmas Mix", None,
             [{"title": "Justice XMAS Mix", "year": 2007}],
         ))
+
+
+class NoiseTokenAbbreviationTest(unittest.TestCase):
+    """Tier 4's noise set mixes two different kinds of word.
+
+    "ep"/"lp" name different *formats* and "side"/"act" different *positions*,
+    so substituting one for the other must stay refused. But "vol"/"volume",
+    "pt"/"part" and "disk"/"disc" are the same word spelled two ways, and
+    refusing that substitution costs real matches: tier 4 rejects them, tier 5
+    can't help (the letters differ), and tier 6 only rescues a title that
+    reaches MIN_FUZZY_LEN — so short titles like "Vol. 2" never bind to
+    "Volume Two" at all. Measured on the production snapshot: 29 within-artist
+    pairs, 11 of them with byte-identical tracklists that dedupe would merge.
+    """
+
+    def test_vol_matches_volume(self):
+        self.assertIsNotNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume 2", "year": 1996}]))
+
+    def test_vol_matches_volume_spelled_out(self):
+        # Below MIN_FUZZY_LEN on the "Vol. 2" side, so tier 6 cannot rescue it.
+        self.assertIsNotNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume Two", "year": 1996}]))
+
+    def test_pt_matches_part(self):
+        self.assertIsNotNone(find_matching_album(
+            "Motor, Pt. 1", None, [{"title": "Motor EP, Part I", "year": 2011}]))
+
+    def test_disk_matches_disc(self):
+        self.assertIsNotNone(find_matching_album(
+            "Anthology Disk 2", None, [{"title": "Anthology Disc 2", "year": 1999}]))
+
+    def test_abbreviation_fold_still_respects_numbers(self):
+        # Canonicalising the unit word must not make the number irrelevant.
+        self.assertIsNone(find_matching_album(
+            "Vol. 2", None, [{"title": "Volume 3", "year": 1996}]))
+
+    def test_ep_and_lp_are_still_not_interchangeable(self):
+        # The whole point of the subsequence rule (§16.4). Different formats.
+        self.assertIsNone(find_matching_album(
+            "Live EP", 2000, [{"title": "Live LP", "year": 2000}]))
+
+    def test_side_and_vol_are_still_not_interchangeable(self):
+        self.assertIsNone(find_matching_album(
+            "Songs Vol", 2000, [{"title": "Songs Side", "year": 2000}]))
+
+    def test_chapter_and_part_are_still_not_interchangeable(self):
+        # "Chapter 3" and "Part 3" are different divisions, not two spellings.
+        self.assertIsNone(find_matching_album(
+            "The Archive Chapter 3", None,
+            [{"title": "The Archive Part 3", "year": 2012}]))
+
+
+class NoiseTokenGuardTest(unittest.TestCase):
+    """Tier 4 must not undo the guard tier 3 applies one tier earlier.
+
+    `_contains_token_run` refuses a needle that is a single unspecific token
+    ("A", "EP", "The") because it would otherwise wildcard its way through the
+    artist's catalogue — the §15.3 defect that marked 55 albums wrongly owned.
+    `_noise_token_equivalent` had no equivalent guard, so the same one-token
+    needle still matched anything that was itself only noise tokens plus that
+    word.
+    """
+
+    def test_single_unspecific_token_does_not_match_via_noise_drop(self):
+        # Jethro Tull's "A" must not bind to a "Side A".
+        self.assertIsNone(find_matching_album(
+            "A", None, [{"title": "Side A", "year": 1980}]))
+
+    def test_single_unspecific_token_does_not_match_trailing_noise(self):
+        self.assertIsNone(find_matching_album(
+            "A", None, [{"title": "A EP", "year": 1980}]))
+
+    def test_specific_one_token_title_still_matches(self):
+        # The guard keys on *unspecific*, not on length: a real one-word title
+        # keeps its noise-drop match.
+        self.assertIsNotNone(find_matching_album(
+            "Marquee", None, [{"title": "Marquee EP", "year": 1999}]))
+
+    def test_empty_token_list_is_not_noise_equivalent(self):
+        # A title that normalizes away has no tokens. find_matching_album
+        # guards this upstream, but the helper must not depend on that: an
+        # empty needle matching every all-noise title is the empty-needle
+        # hazard `_symbol_key` exists to avoid.
+        from matching import _noise_token_equivalent
+        self.assertFalse(_noise_token_equivalent([], ["ep"]))
+        self.assertFalse(_noise_token_equivalent(["chapter"], []))
 
 
 class YearDirRegexTest(unittest.TestCase):

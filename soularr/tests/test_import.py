@@ -682,16 +682,44 @@ class TestMoveAlbumToProcessed:
         # The incoming album is still parked somewhere, not dropped.
         assert os.path.isfile(os.path.join(final, "01 second album track.flac"))
 
-    def test_failure_leaves_folder_in_place(self, s, tmp_path, monkeypatch):
+    def test_failure_reports_none_and_leaves_folder_in_place(
+            self, s, tmp_path, monkeypatch):
+        # A failed relocation must NOT return a path. Returning the original path
+        # is the same shape of value a success returns, so every caller read it as
+        # "the move happened" and went on to delete_from_wanted -- leaving the
+        # album in neither the library, the wanted list, nor review, with its audio
+        # in the hidden staging dir. None is the only answer the caller cannot
+        # mistake for success.
         processed = tmp_path / "processed"
         s.processed_dir = str(processed)
         staged = self._staged(s, tmp_path)
         monkeypatch.setattr(s.shutil, "move",
                             MagicMock(side_effect=OSError("cross-device fail")))
         result = s.move_album_to_processed(_album_data([]), str(staged))
-        # Best-effort: returns the original path and leaves the folder untouched.
-        assert result == str(staged)
+        assert result is None
+        # The audio is still where it was -- nothing is destroyed by the failure.
         assert (staged / "song.flac").exists()
+
+    def test_park_failure_reports_none(self, s, tmp_path, monkeypatch):
+        s.needs_review_dir = str(tmp_path / "review")
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
+        (staging / "song.flac").write_text("data")
+        monkeypatch.setattr(s.shutil, "move",
+                            MagicMock(side_effect=PermissionError("denied")))
+        assert s.park_album_for_review(_album_data([]), str(staging)) is None
+        assert (staging / "song.flac").exists()
+
+    def test_unset_dest_dir_is_success_not_failure(self, s, tmp_path):
+        # A falsy dest_dir is a configured no-op, not a failure: the album stays
+        # put deliberately and the caller must carry on. It must keep returning a
+        # path so it stays distinguishable from the failure above.
+        s.needs_review_dir = None
+        staging = _staging(tmp_path)
+        staging.mkdir(parents=True)
+        (staging / "song.flac").write_text("data")
+        assert s.park_album_for_review(
+            _album_data([]), str(staging)) == str(staging)
 
 
 # --------------------------------------------------------------------------- #
@@ -734,6 +762,39 @@ class TestWriteAudioTags:
 # process_completed_album
 # --------------------------------------------------------------------------- #
 class TestProcessCompletedAlbum:
+    def test_failed_move_to_processed_is_not_recorded_as_imported(
+            self, s, tmp_path, monkeypatch):
+        # The legacy tail's relocation used to be genuinely cosmetic -- the album
+        # was tagged in place and "leaving it in the download directory" left it
+        # somewhere visible. Since staging moved under a hidden .staging/<id>/,
+        # a failed move strands the album where no scan will ever find it, so
+        # recording "imported" and dropping it from wanted loses it while
+        # reporting success.
+        s.slskd_download_dir = str(tmp_path)
+        s.processed_dir = str(tmp_path / "processed")
+        src_dir = tmp_path / "SrcFolder"
+        src_dir.mkdir()
+        (src_dir / "song.flac").write_text("data")
+        files = [{"file_dir": "r\\SrcFolder", "filename": "r\\SrcFolder\\song.flac"}]
+        monkeypatch.setattr(s.music_tag, "load_file", MagicMock())
+        deleted, recorded = [], []
+        monkeypatch.setattr(s, "delete_from_wanted",
+                            lambda aid: deleted.append(aid) or True)
+        monkeypatch.setattr(s, "stats_record_grab",
+                            lambda ad, outcome: recorded.append(outcome))
+        real_move = s.shutil.move
+
+        def move(src, dst):
+            if os.path.normpath(s.processed_dir) in os.path.normpath(dst):
+                raise OSError(28, "No space left on device", dst)
+            return real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", move)
+        with pytest.raises(RuntimeError, match="could not be moved"):
+            s.process_completed_album(_album_data(files), [])
+        assert recorded == []     # never claim an import that did not happen
+        assert deleted == []      # still wanted, so it can be retried
+
     def test_full_flow(self, s, tmp_path, monkeypatch):
         s.slskd_download_dir = str(tmp_path)
         src_dir = tmp_path / "SrcFolder"
@@ -993,6 +1054,126 @@ class TestProcessCompletedAlbumBeets:
         parked = tmp_path / "review" / "Artist - Album (2020)"
         assert (parked / "song.flac").exists()
         assert not staging.exists()
+        assert album["import_folder"] == str(parked)
+
+    def test_failed_park_keeps_album_wanted_and_journaled(
+            self, s, tmp_path, monkeypatch):
+        # The album could not be parked, so it is in neither the library nor the
+        # review queue. Dropping it from the wanted list here loses it outright.
+        # Raising is what keeps it: process_completed_album's caller leaves a
+        # raised album marked import_state="importing" (monitor.py) for
+        # recover_pending_imports, and never reaches delete_from_wanted.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        real_move = s.shutil.move
+
+        def move(src, dst):
+            if os.path.normpath(s.needs_review_dir) in os.path.normpath(dst):
+                raise PermissionError(13, "Permission denied", dst)
+            return real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", move)
+        album = _album_data(files)
+        with pytest.raises(RuntimeError, match="could not be parked"):
+            s.process_completed_album(album, [])
+        assert deleted == []      # still wanted, so it can be retried
+        assert recorded == []     # not accounted as a completed park
+        # The audio is still staged, which is what makes recovery possible.
+        assert (staging / "song.flac").exists()
+
+    def test_album_stranded_by_a_failed_park_is_recovered_on_the_next_pass(
+            self, s, tmp_path, monkeypatch):
+        # End-to-end on the premise the raise depends on: an album whose park
+        # failed must still be journaled "importing", so recover_pending_imports
+        # re-drives it -- and once the destination is writable again it parks
+        # properly and completes its accounting. Without this the raise would
+        # merely trade silent loss for a stuck album.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        # The already-staged branch of move_files_to_import_folder (importer.py:211)
+        # identifies a file a prior attempt already moved by size, so a recovery
+        # pass needs it — real slskd file records always carry one.
+        files[0]["size"] = len("data")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "needs_review")
+        real_move = s.shutil.move
+        broken = {"yes": True}
+
+        def move(src, dst):
+            if broken["yes"] and os.path.normpath(s.needs_review_dir) in \
+                    os.path.normpath(dst):
+                raise PermissionError(13, "Permission denied", dst)
+            return real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", move)
+
+        # Pass 1: the review dir is unwritable. The monitor journals the album
+        # before launching the import and only unjournals it on a normal return.
+        album = _album_data(files)
+        loaded = {1: dict(album, import_state="importing")}
+        with pytest.raises(RuntimeError):
+            s.process_completed_album(album, [])
+        assert loaded[1]["import_state"] == "importing"  # still journaled
+
+        # Pass 2: the operator fixed the permissions; recovery re-drives it.
+        broken["yes"] = False
+        s.recover_pending_imports(loaded)
+        assert loaded == {}                              # terminal, unjournaled
+        assert deleted == [1]
+        assert recorded == ["needs_review"]
+        assert (tmp_path / "review" / "Artist - Album (2020)" / "song.flac").exists()
+
+    def test_failed_divert_of_duplicate_still_drops_it_from_wanted(
+            self, s, tmp_path, monkeypatch):
+        # Deliberately unlike the park above. beets refused this album because the
+        # library ALREADY has it, so the copy that failed to move is surplus: the
+        # album is not at risk and keeping it wanted would re-download it forever.
+        # Drop it as usual; the stranded staging folder is a disk leak to report,
+        # not a lost album.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.duplicates_dir = str(tmp_path / "dupes")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        real_move = s.shutil.move
+
+        def move(src, dst):
+            if os.path.normpath(s.duplicates_dir) in os.path.normpath(dst):
+                raise OSError(28, "No space left on device", dst)
+            return real_move(src, dst)
+
+        monkeypatch.setattr(s.shutil, "move", move)
+        s.process_completed_album(_album_data(files), [])
+        assert deleted == [1]
+        assert recorded == ["duplicate"]
+
+    def test_duplicate_diverts_to_duplicates_dir_and_deletes_wanted(
+            self, s, tmp_path, monkeypatch):
+        # The library already has this album: nothing to review and nothing to fix,
+        # so it must not land in the needs-review queue alongside real metadata
+        # problems. Still dropped from wanted — re-downloading cannot help.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.duplicates_dir = str(tmp_path / "dupes")
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["duplicate"]
+        assert deleted == [1]
+        diverted = tmp_path / "dupes" / "Artist - Album (2020)"
+        assert (diverted / "song.flac").exists()
+        assert not (tmp_path / "review" / "Artist - Album (2020)").exists()
+        assert not staging.exists()
+        assert album["import_folder"] == str(diverted)
+
+    def test_duplicate_falls_back_to_the_review_dir_when_unconfigured(
+            self, s, tmp_path, monkeypatch):
+        # An existing install has no duplicates_dir in its config.ini. Losing the
+        # album would be far worse than filing it in the old place, so the divert
+        # degrades to the pre-change behaviour.
+        files, staging, deleted, recorded = self._setup(s, tmp_path, monkeypatch)
+        s.duplicates_dir = None
+        monkeypatch.setattr(s, "beets_import_album", lambda folder: "duplicate")
+        album = _album_data(files)
+        s.process_completed_album(album, [])
+        assert recorded == ["duplicate"]
+        parked = tmp_path / "review" / "Artist - Album (2020)"
+        assert (parked / "song.flac").exists()
         assert album["import_folder"] == str(parked)
 
     def test_hard_failure_propagates_and_keeps_wanted(self, s, tmp_path, monkeypatch):

@@ -9,6 +9,7 @@ must never be written."""
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,7 +43,9 @@ class CatalogTest(unittest.TestCase):
                 "HTTP_CONNECT_TIMEOUT", "HTTP_READ_TIMEOUT",
                 "SEEKR_BIO_SOURCE", "SEEKR_META_REFRESH_DAYS",
                 "SEEKR_ART_CACHE", "SEEKR_MUSIC_ROOT",
-                "SEEKR_DEDUPE_ALBUMS", "SEEKR_POPULAR_TRACKS_DEFAULT",
+                "SEEKR_DEDUPE_ALBUMS", "SEEKR_DEDUPE_ACROSS_SAME_NAMED",
+                "SEEKR_PROVE_IDENTITY", "SEEKR_B2_REPORT_NAME_ORIGIN",
+                "SEEKR_POPULAR_TRACKS_DEFAULT",
                 "SEEKR_BUILD_SIMILAR_GRAPH", "SEEKR_SIMILAR_TTL_DAYS",
                 "SEEKR_SIMILAR_COUNT",
                 "SEEKR_DOWNLOAD_LOG_RETENTION_DAYS", "SOULARR_URL",
@@ -94,6 +97,51 @@ class CatalogTest(unittest.TestCase):
         for bad in ("0", "101"):
             with self.assertRaises(ValueError):
                 settings.validate("SEEKR_POPULAR_TRACKS_DEFAULT", bad)
+
+
+class ProveIdentityDefaultTest(_SettingsFixture):
+    """The A5 identity gate is ON by default, and that is a decision.
+
+    It shipped off — deliberately, so the change could land dark while B2's
+    diff was taken both ways — and was turned on by default for v2, which is
+    the release whose point is that a cross-reference id is proved rather than
+    guessed. A fresh install with this off still has §1's defect: a name
+    search decides identity and one artist's discography lands under a
+    same-named artist's row.
+
+    Pinned here because the default is one character and nothing else would
+    notice it moving back. Asserted at BOTH levels on purpose: the catalog
+    entry is what the settings page renders, and `resolve_typed` is what the
+    add path actually consults — they have drifted apart before.
+    """
+
+    def test_the_catalog_default_is_on(self):
+        gate = settings.get("SEEKR_PROVE_IDENTITY")
+        self.assertEqual(gate.default, "1")
+        # The label the settings page shows for an unset value has to agree
+        # with the value resolution actually falls back to, or the page tells
+        # the operator the opposite of what the server is doing.
+        self.assertEqual(gate.default_label, "on")
+
+    def test_it_resolves_on_with_no_override(self):
+        self.assertTrue(
+            settings.resolve_typed(self.db, "SEEKR_PROVE_IDENTITY"))
+
+    def test_an_operator_can_still_turn_it_off(self):
+        # The escape hatch has to keep working: it is what the name-resolution
+        # path in test_sync.py and test_guard_layers.py is pinned to, and what
+        # an operator falls back to if the gate refuses too much of their
+        # library.
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+        self.assertFalse(
+            settings.resolve_typed(self.db, "SEEKR_PROVE_IDENTITY"))
+
+    def test_it_applies_live(self):
+        # No restart flag: the add path reads it per operation, so an operator
+        # who turns it off to get an artist in does not have to bounce the
+        # container to do it.
+        self.assertFalse(
+            settings.get("SEEKR_PROVE_IDENTITY").restart_required)
 
 
 class PrecedenceTest(_SettingsFixture):
@@ -318,3 +366,46 @@ class RedactUrlTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EnvExampleContractTest(unittest.TestCase):
+    """settings.py's catalog claims to mirror env.example. Nothing enforced
+    that, and it drifted: SEEKR_PROVE_IDENTITY and
+    SEEKR_DEDUPE_ACROSS_SAME_NAMED shipped in the catalog (and so on the
+    settings page) while env.example never mentioned them, so an operator
+    reading the documented file could not discover them at all.
+
+    env.example is host-side documentation and is NOT in the Docker image,
+    which is exactly why the catalog is hardcoded rather than parsed from it --
+    and exactly why the two can drift silently."""
+
+    _ASSIGN = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]{2,})\s*=", re.M)
+
+    #: Read straight from os.environ at import time (main.py:_env_flag) rather
+    #: than through the catalog, deliberately: a DB override for these would be
+    #: a security hole -- SEEKR_ALLOW_OPEN_API is what stands between a keyless
+    #: deployment and an open API.
+    BOOT_ONLY = {"SEEKR_ALLOW_OPEN_API", "SEEKR_ENABLE_DOCS",
+                 "SEEKR_SESSION_MAX_AGE"}
+
+    @classmethod
+    def _env_names(cls):
+        path = Path(__file__).resolve().parent.parent / "env.example"
+        return set(cls._ASSIGN.findall(path.read_text(encoding="utf-8")))
+
+    def test_every_catalog_entry_is_documented(self):
+        catalog = {s.name for sec in settings.SECTIONS for s in sec["vars"]}
+        missing = sorted(catalog - self._env_names())
+        self.assertEqual(
+            missing, [],
+            f"in settings.SECTIONS but absent from env.example: {missing}. "
+            f"Add them there, with the default and whether they apply live.")
+
+    def test_env_example_has_no_undocumented_extras(self):
+        catalog = {s.name for sec in settings.SECTIONS for s in sec["vars"]}
+        extra = sorted(self._env_names() - catalog - self.BOOT_ONLY)
+        self.assertEqual(
+            extra, [],
+            f"in env.example but in no catalog section: {extra}. Either add a "
+            f"Setting for it or, if it is read at boot from os.environ, list "
+            f"it in BOOT_ONLY with the reason.")

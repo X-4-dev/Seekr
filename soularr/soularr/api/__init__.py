@@ -16,7 +16,7 @@ import configparser
 
 from flask import Flask, Response, jsonify, request
 
-from soularr import stats, control, beets_import
+from soularr import stats, control, beets_import, status
 
 # Default log filename, kept in sync with soularr's setup_file_paths default.
 DEFAULT_LOG_FILENAME = "soularr.log"
@@ -112,7 +112,7 @@ def _signal_daemon(var_dir):
     if not hasattr(signal, "SIGUSR1"):
         return False
     try:
-        with open(os.path.join(var_dir, LOCK_FILENAME)) as f:
+        with open(os.path.join(var_dir, LOCK_FILENAME), encoding="utf-8") as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
@@ -315,8 +315,13 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
 
     def _read_key_error():
         """
-        Auth guard for read-only endpoints (/api/stats, /stream): required when a key
-        is configured, open when no key is configured (no key = no secret to enforce).
+        Auth guard for the read-only endpoints that expose library detail
+        (/api/stats, /stream, /api/queue): required when a key is configured, open
+        when no key is configured (no key = no secret to enforce).
+
+        /api/status is deliberately NOT in that list and stays open unconditionally:
+        it carries only counts and a heartbeat, which is what makes it usable as a
+        health probe by something that has no key to offer.
         """
         if not control_api_key:
             return None
@@ -408,10 +413,39 @@ def create_app(config_dir, var_dir, control_api_key=None, allow_open_control=Fal
         data["exists"] = True
         return jsonify(data)
 
+    @app.route("/api/queue")
+    def get_queue():
+        # Key-gated like /api/stats, NOT open like /api/status. The original
+        # version of this endpoint was open on the reasoning that it carries
+        # "only the album ids Seekr handed us" — but it also carries artist and
+        # album titles, which is the same class of data /api/stats is gated to
+        # protect. An operator who configures a key has said they want the
+        # read-only endpoints closed, and this one leaking what they are
+        # downloading would quietly defeat that. With no key configured
+        # _read_key_error returns None and this stays open, so nothing breaks
+        # for deployments that never set one.
+        rejection = _read_key_error()
+        if rejection is not None:
+            return rejection
+        # The daemon writes queue.json next to status.json at var_dir. Absent
+        # (run-once mode, or no poll cycle yet) reports exists=False, matching
+        # /api/status, so a caller can tell "no daemon" from a real error. A
+        # half-written/corrupt read is treated the same as absent.
+        path = os.path.join(app.config["VAR_DIR"], status.QUEUE_FILENAME)
+        if not os.path.exists(path):
+            return jsonify({"exists": False})
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return jsonify({"exists": False})
+        data["exists"] = True
+        return jsonify(data)
+
     # --- Mutating control endpoints (Seekr integration Phase 3) -----------------
     # Drive the daemon's Phase 2 pause/resume/run primitives over HTTP by writing
     # control.json (read by the daemon loop + windowed monitor). Auth-gated;
-    # /api/status above stays open for Seekr to poll keyless.
+    # /api/status and /api/queue above stay open for Seekr to poll keyless.
     @app.route("/api/run", methods=["POST"])
     def run_now():
         # "run now": write the command AND send SIGUSR1 to collapse the daemon's

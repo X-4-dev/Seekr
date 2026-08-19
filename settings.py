@@ -145,6 +145,63 @@ SECTIONS = (
                 default="1",
             ),
             Setting(
+                "SEEKR_DEDUPE_ACROSS_SAME_NAMED", KIND_PLAIN, "on",
+                "Let that merge also collapse a release held under a "
+                "SAME-NAMED artist row. MusicBrainz carries duplicate entities "
+                "for one artist and the discovery importers add them by MBID, "
+                "so the same release ends up under two rows — one marked owned "
+                "by the scan, the other left unowned and re-wanted forever. A "
+                "row must share a multi-track release before it is paired, so "
+                "two genuinely different same-named artists — who can each have "
+                "a single of the same name — are not merged. Off keeps the "
+                "per-artist behaviour only.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
+                "SEEKR_B2_REPORT_NAME_ORIGIN", KIND_PLAIN, "off",
+                "Report only — never writes. On a re-POST of an artist we "
+                "already hold, also re-prove the cross-reference ids that "
+                "arrived as GUESSES — origin 'name', or no recorded origin "
+                "at all, which is how every id attached before migration "
+                "023 reads — and log whether the evidence agrees with the "
+                "id held or names a different one. An overturn was measured "
+                "wrong 64% (Deezer) / 80% (Discogs) of the time against a "
+                "4.2% / 10.3% base rate, so the disagreements are a "
+                "high-precision work list rather than a diff to apply. "
+                "Nothing is attached, promoted or retracted whatever it "
+                "finds. NOTE this fires only on a re-POST of an "
+                "already-monitored artist: neither `seekr scan` nor `seekr "
+                "import-collection` re-POSTs one (they short-circuit on the "
+                "monitored branch), so a bulk run is NOT a driver for it "
+                "(C122). The library-wide report is "
+                "tools/probe_b2prime_report.py. Requires "
+                "SEEKR_PROVE_IDENTITY.",
+                editable=True,
+                value_type="bool",
+                default="0",
+            ),
+            Setting(
+                "SEEKR_PROVE_IDENTITY", KIND_PLAIN, "on",
+                "Attach a cross-reference id to a new artist only when the "
+                "evidence it arrived with proves that id (A5). On — the "
+                "default since v2 — an id nothing proves is simply not "
+                "attached, so the artist is added with fewer sources rather "
+                "than the wrong ones. Off, the id is taken from a name search "
+                "and attached unless an existing row provably contradicts it, "
+                "which is how one artist's discography ends up under a "
+                "same-named artist's row; that is the defect this gate exists "
+                "to close, so turning it off restores it. This is the only "
+                "setting that can cause an artist NOT to be added: an import "
+                "whose identity cannot be established anywhere is dropped and "
+                "recorded. Turning it off restores the previous add path "
+                "exactly, on the next add.",
+                editable=True,
+                value_type="bool",
+                default="1",
+            ),
+            Setting(
                 "SEEKR_POPULAR_TRACKS_DEFAULT", KIND_PLAIN, "10",
                 "Default top-track count for the 'popular releases only' "
                 "wanted scope when adding or importing artists: the albums "

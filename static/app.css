@@ -46,6 +46,10 @@
   --mono:  "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
 
   --maxw: 1080px;
+  /* One prose measure for the whole app. The page column is 1080px, which is
+     right for tables and the artist index but ~130ch for body copy — well past
+     the readable limit. Every run of explanatory text is capped here instead. */
+  --measure: 72ch;
 }
 
 * { box-sizing: border-box; }
@@ -111,6 +115,13 @@ a:hover { color: var(--gold); }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
 .error { color: var(--error); }
+/* Risk signal on non-button elements — the download log's aborted/errored
+   status cell and its "more distinct IPs than the sharing threshold" count.
+   Only `button.danger` existed, so both rendered exactly like a healthy row:
+   the one thing that page is for was invisible. A glyph carries the meaning
+   alongside the colour so it doesn't read on hue alone. */
+.danger:not(button) { color: var(--coral-2); font-weight: 600; }
+.danger:not(button)::before { content: "\25B2\00a0"; font-size: 0.78em; }
 .notice {
   color: var(--fg-dim);
   background: var(--panel);
@@ -139,7 +150,11 @@ code {
   border-radius: 5px;
   border: 1px solid var(--line);
   color: var(--gold-2);
-  word-break: break-all;
+  /* `word-break: break-all` broke at any character, so a two-word snippet like
+     `seekr scan` split as "seekr sc" / "an" rather than at its space.
+     `overflow-wrap: anywhere` still rescues a long unbreakable token (a path, a
+     key) from overflowing, but only after normal wrap opportunities are used. */
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Load bar (HTMX request lifecycle) ---------- */
@@ -248,8 +263,15 @@ code {
   background:
     radial-gradient(circle at 50% 50%, var(--bg) 0 14%, var(--gold) 15% 26%, var(--bg) 27% 33%, var(--gold-deep) 34% 100%);
   box-shadow: inset 0 0 0 1px rgba(0,0,0,0.5), 0 0 13px rgba(230,169,60,0.4);
+  /* The platter keeps its spin, but parked until you reach for the brand —
+     it was previously turning forever in the corner of the eye on every page,
+     the only permanent motion in the UI. Hover/focus starts it from where it
+     stopped, so the flourish survives without running unprompted. */
   animation: spin 9s linear infinite;
+  animation-play-state: paused;
 }
+.brand:hover .brand__disc,
+.brand:focus-visible .brand__disc { animation-play-state: running; }
 
 .nav {
   display: flex;
@@ -342,6 +364,122 @@ code {
 .nav-group--end > .nav-group__menu { left: auto; right: 0; }
 .nav-group__menu a { display: block; white-space: nowrap; }
 
+/* ---------- Topbar catalogue search ---------- */
+
+/* Sits between the brand and the nav, and is the only control there that
+   flexes — the nav items are fixed-width labels, so the search absorbs
+   whatever is left.
+
+   That leftover is small and must not be exceeded. `.topbar__inner` is capped
+   at --maxw (1080px) so the bar lines up with the content column, and the
+   brand (~130px) plus the admin nav plus the row's two 1.6rem gaps already
+   claim most of it. A wider *basis* would make the nav wrap to a second row,
+   which would take the sticky bar from ~95px to ~155px and cost that on every
+   scroll of every page: the same viewport tax the bar goes static below 1000px
+   to avoid. So the basis stays small and only the cap moves — flex-grow claims
+   free space, never the nav's, so raising max-width cannot force a wrap.
+
+   The cap is 20rem rather than the original 14rem because folding Discover
+   into the Import menu returned ~110px of row to the search: the nav is one
+   fixed-width label shorter, and this is the only item that flexes into it. */
+.topsearch {
+  position: relative;
+  flex: 1 1 5rem;
+  min-width: 5rem;
+  max-width: 20rem;
+  margin: 0;
+}
+.topsearch__input {
+  width: 100%;
+  padding: 0.45rem 0.75rem;
+  font-size: 0.92rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--fg);
+}
+.topsearch__input::placeholder { color: var(--faint); }
+
+/* The results panel hangs off the field like the nav dropdowns do, and shares
+   their surface treatment so the topbar has one popover language. */
+.search-panel {
+  position: absolute;
+  top: calc(100% + 0.4rem);
+  /* Anchored to the field's left edge but deliberately NOT its width. The
+     field is only as wide as the topbar row has spare — 320px at the very
+     most, and well under that on a narrower window (see .topsearch); a panel
+     pinned to `right: 0` inherited that width, which truncated album titles to
+     a single letter and clipped the Owned badge — the two things a result row
+     exists to show. It hangs to the right instead, over
+     the nav, which is exactly the space the nav dropdowns already borrow. */
+  left: 0;
+  right: auto;
+  width: 28rem;
+  max-width: min(88vw, 32rem);
+  z-index: 60;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 0.5rem;
+  background: linear-gradient(180deg, rgba(34, 30, 23, 0.98), rgba(26, 23, 18, 0.98));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+}
+.search-panel[hidden] { display: none; }
+.search-panel__hint {
+  margin: 0.35rem 0.4rem;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.search-panel__heading {
+  margin: 0.5rem 0.4rem 0.3rem;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.search-hits { list-style: none; margin: 0; padding: 0; }
+.search-hit {
+  display: flex;
+  align-items: baseline;
+  gap: 0.55rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  transition: background 0.12s, color 0.12s;
+}
+.search-hit:hover, .search-hit:focus-visible {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--fg);
+}
+.search-hit__name {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-hit__meta {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+/* Own row below the wrap point (same 1000px threshold the topbar goes static
+   at): the bar is already two rows there, so squeezing the field down to
+   ~96px buys nothing — give it the width instead. */
+@media (max-width: 999px) {
+  .topsearch { flex-basis: 100%; max-width: none; order: 3; }
+  /* The field owns a full row here, so the panel matches it rather than
+     hanging off to one side. */
+  .search-panel { right: 0; width: auto; max-width: none; }
+}
+
 /* ---------- Container ---------- */
 
 .container {
@@ -382,6 +520,36 @@ button.danger {
   color: #2a0f08;
 }
 
+/* Quiet destructive variant. The filled .danger is for a destructive action the
+   operator went looking for and which owns its panel (Delete selected inside an
+   opened Empty-Artists bucket, Restart server, Delete in the users table). This
+   outline variant is for one that shares space with ordinary content and must
+   not be the loudest thing on screen — "Remove" beside an artist's name, and
+   "Remove selected" in the Wanted toolbar. Both still read as destructive; they
+   just stop out-shouting the page's actual subject. */
+button.danger--quiet {
+  background: transparent;
+  color: var(--coral-2);
+  border: 1px solid rgba(226, 103, 74, 0.45);
+  box-shadow: none;
+}
+button.danger--quiet:hover {
+  border-color: var(--coral);
+  background: rgba(226, 103, 74, 0.10);
+  filter: none;
+}
+/* Disabled = nothing is selected, so there is nothing to remove. Drop the hover
+   lift too, or the control still feels live under the cursor. */
+button.danger--quiet:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+button.danger--quiet:disabled:hover {
+  transform: none;
+  background: transparent;
+  border-color: rgba(226, 103, 74, 0.45);
+}
+
 /* Quiet text button (nav sign-out + table row actions). The anchor variant
    covers row actions that are real links (album download). */
 button.link,
@@ -397,6 +565,35 @@ button.link,
 button.link:hover,
 .actions a.link:hover { color: var(--gold-2); filter: none; transform: none; }
 .logout { margin: 0; }
+/* Sign-out is a nav label that happens to be a <button> (it posts, so it can
+   carry the CSRF token) — so it takes the same treatment as `.nav a` above:
+   mono, uppercase, letter-spaced, same size/colour/padding/hover. Keep the two
+   in step if the nav's label style changes.
+
+   Scoped to .logout rather than button.link because that class is shared with
+   the table row actions (album download), which stay sentence-case sans. The
+   caps are CSS, not literal caps in the markup, so the accessible name stays
+   "Sign Out" — screen readers spell some all-caps strings out letter by letter.
+   `button` also sets font-weight 600, which `.nav a` doesn't, hence the 400. */
+.logout button.link {
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  font-weight: 400;
+  /* A <button> defaults to line-height:normal where the nav's anchors inherit
+     the body's, which left this 3px taller than its neighbours — and so a 3px
+     taller pill on hover. */
+  line-height: inherit;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 0.55rem 0.9rem;
+  border-radius: var(--radius-pill);
+  transition: color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.logout button.link:hover {
+  color: var(--fg);
+  background: rgba(255,255,255,0.04);
+}
 
 /* ---------- Inputs ---------- */
 
@@ -484,14 +681,38 @@ select { cursor: pointer; }
    reach that form's flex-end baseline, which does not apply here. */
 .sweep-option {
   display: inline-flex;
+  /* The base `label` rule is flex-column, and inline-flex alone does not undo
+     it — so these read as a caption stacked over its control while the
+     checkbox option beside them stayed on one line. Three different vertical
+     alignments in one row; the row only looks deliberate when every option
+     runs horizontally. */
+  flex-direction: row;
   align-items: center;
   gap: 0.5rem;
-  margin-right: 0.9rem;
   cursor: pointer;
   font-size: 0.95rem;
   color: var(--fg);
 }
 .sweep-option input, .sweep-option select { width: auto; margin: 0; }
+.sweep-option input[type="number"] { width: 5.5rem; }
+/* Top-N has no say under the "whole discography" scope, so it greys out
+   rather than sitting there looking live. */
+.sweep-option.disabled { opacity: 0.45; cursor: default; }
+/* The action row those options share with the sweep/delete buttons. As bare
+   inline siblings they sat on a text baseline, so options of differing
+   heights left the buttons floating at their own level. One flex line centres
+   everything and takes over the spacing — which is why .sweep-option no
+   longer carries a margin of its own. */
+.sweep-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.7rem 1.1rem;
+  margin-top: 1rem;
+}
+/* The buttons wrap as one unit rather than letting the destructive one strand
+   itself on a line of its own. */
+.sweep-actions { display: flex; flex-wrap: wrap; gap: 0.7rem; }
 /* Divider between two importer panels sharing a page (e.g. seed-by-name and
    seed-from-library on the Similar page). Themed line, generous breathing room. */
 .section-rule {
@@ -553,6 +774,31 @@ select { cursor: pointer; }
   overflow-y: auto;
 }
 .result-artists li { color: var(--muted); font-size: 0.95rem; }
+
+/* One-click add of a MusicBrainz candidate, from an importer's ambiguity or
+   namesake list. The form is the last thing on the candidate's line, so it
+   must not claim a block of its own the way a <form> does by default — that
+   would push the button under the release count and make a two-candidate
+   refusal four lines tall. The button is scaled down to sit beside the count
+   rather than dominate the evidence the operator is reading. */
+.candidate-add { display: inline; }
+
+.candidate-add button {
+  font-size: 0.8rem;
+  padding: 0.2rem 0.6rem;
+  margin-left: 0.4rem;
+  vertical-align: baseline;
+}
+
+/* Outcome of an add, swapped in over the button that started it. Sits on the
+   same line for the same reason. */
+.ambiguous-add { display: inline; margin-left: 0.4rem; }
+
+/* Hide-this-name, at the foot of a refused name's block. Its own line (a
+   name-level action, not a candidate-level one) and set small and quiet so it
+   never competes with the Add buttons above it. */
+.candidate-hide { margin-top: 0.35rem; }
+.candidate-hide button { font-size: 0.8rem; }
 
 /* The page search field */
 .search {
@@ -630,6 +876,18 @@ select { cursor: pointer; }
   color: var(--gold-2);
   border-color: rgba(230, 169, 60, 0.45);
   background: rgba(230, 169, 60, 0.10);
+}
+/* Provenance marker in the merge preview: a cross-reference id that was
+   resolved from a name search and never confirmed (artists.*_origin = 'name').
+   Gold, not coral — it is a caution about which id to keep, not a failure.
+   On an <abbr>, so the UA's dotted underline is dropped in favour of the pill
+   and `cursor: help` carries the "there is a tooltip" affordance instead. */
+.badge.guess {
+  color: var(--gold-2);
+  border-color: rgba(230, 169, 60, 0.45);
+  background: rgba(230, 169, 60, 0.10);
+  text-decoration: none;
+  cursor: help;
 }
 .badge.err {
   color: var(--coral-2);
@@ -1023,26 +1281,39 @@ a.genre-chip { text-decoration: none; }
   background: rgba(255,255,255,0.012);
 }
 
+/* Identity page: cells holding ONE short token — a source name, an importer
+   door, a source artist id. `code` sets `overflow-wrap: anywhere` so a long
+   key cannot overflow its cell, which is right for evidence strings but wrong
+   here: it broke `lastfm` across two lines as "lastf/m" in a column with
+   plenty of room. These cells never hold prose, so they never need to wrap. */
+.albums td.tok, .albums td.tok code { white-space: nowrap; }
+
 /* ---------- Artist detail ---------- */
 
+/* Dimensions here are deliberately tight: the hero is the largest single block
+   of chrome between the topbar and the album table, and on a 900px viewport
+   every pixel it takes is a pixel of discography you cannot see. It was 163px
+   without a bio and 242px with one. Nothing was removed to shrink it — the
+   source links moved onto the meta line (see artist_detail.html) and the
+   remaining values are simply smaller. */
 .hero {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 1.2rem;
+  gap: 1rem;
   align-items: center;
-  padding: 1.1rem;
-  margin-bottom: 1.3rem;
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.9rem;
   background: linear-gradient(180deg, var(--panel-2), var(--panel));
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
-/* With a bio in the body the column is much taller than the 116px artwork;
-   top-align so the art sits beside the name rather than floating mid-height.
-   Bio-less heroes keep the centred balance. */
+/* With a bio in the body the column is much taller than the artwork; top-align
+   so the art sits beside the name rather than floating mid-height. Bio-less
+   heroes keep the centred balance. */
 .hero:has(.hero__bio) { align-items: start; }
 .hero__art {
-  width: 116px; height: 116px;
+  width: 96px; height: 96px;
   border-radius: 12px;
   overflow: hidden;
   display: grid;
@@ -1056,7 +1327,7 @@ a.genre-chip { text-decoration: none; }
   border: 1px solid var(--line);
   flex-shrink: 0;
 }
-.hero__art .monogram { font-size: 3.4rem; }
+.hero__art .monogram { font-size: 2.9rem; }
 /* Artist image and monogram share the single grid cell; the image sits on
    top and removes itself on load failure, revealing the monogram. The
    monogram's opacity forms a stacking context that would otherwise paint
@@ -1086,20 +1357,20 @@ a.genre-chip { text-decoration: none; }
   font-size: 0.85rem;
 }
 .hero__meta .dot { color: var(--faint); }
-.hero .genre-tags { margin-top: 0.6rem; }
+.hero .genre-tags { margin-top: 0.45rem; }
+/* Now an inline group inside .hero__meta rather than its own row, so it takes
+   the meta line's size and adds no vertical space of its own. */
 .hero__links {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 0.9rem;
-  margin-top: 0.45rem;
-  font-size: 0.82rem;
+  gap: 0.75rem;
 }
 
 /* Artist biography — sits inside the hero body, clamped to a few lines with a
    no-JS click-to-expand toggle (Navidrome-style). A visually-hidden checkbox
    holds the open state; the bio text is its <label>, so clicking the text (or
    focusing the box and pressing space) expands/collapses it. */
-.hero__bio { margin-top: 0.75rem; max-width: 72ch; }
+.hero__bio { margin-top: 0.5rem; max-width: var(--measure); }
 /* Hidden from view but kept focusable so the toggle is keyboard-reachable. */
 .hero__bio .bio-toggle {
   position: absolute;
@@ -1113,7 +1384,10 @@ a.genre-chip { text-decoration: none; }
 .bio-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;          /* the collapsed teaser; ellipsis cues "more" */
+  /* Two lines, not three: the bio is reference material you read once, and it
+     is click-to-expand, so the collapsed teaser only has to say what kind of
+     artist this is. The third line cost ~21px above the table on every visit. */
+  -webkit-line-clamp: 2;          /* the collapsed teaser; ellipsis cues "more" */
   overflow: hidden;
   white-space: pre-line;          /* stored bio is plain text with \n paragraphs */
   line-height: 1.55;
@@ -1170,7 +1444,8 @@ a.genre-chip { text-decoration: none; }
 }
 .controls .ghost,
 .modal .ghost,
-.tracks-all-bar .ghost {
+.nav-group__menu .ghost,
+.album-filter .ghost {
   background: transparent;
   color: var(--fg-dim);
   border: 1px solid var(--line);
@@ -1178,7 +1453,8 @@ a.genre-chip { text-decoration: none; }
 }
 .controls .ghost:hover,
 .modal .ghost:hover,
-.tracks-all-bar .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+.nav-group__menu .ghost:hover,
+.album-filter .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
 .synced-tag {
   font-family: var(--mono);
   font-size: 0.72rem;
@@ -1217,14 +1493,11 @@ a.genre-chip { text-decoration: none; }
   letter-spacing: 0;
 }
 
-/* "Show all tracks" toggle sits above the table, right-aligned. The ghost
-   look comes from the shared .tracks-all-bar .ghost rule (with .controls /
-   .modal above); only the smaller mono typography is this button's own. */
-.tracks-all-bar {
-  display: flex;
-  justify-content: flex-end;
-  margin: 0 0 0.6rem;
-}
+/* "Show all tracks" now rides the filter line rather than owning a row of its
+   own (see .album-filter .tracks-toggle-all below, which pushes it to the far
+   end). Its ghost look comes from the shared .ghost rule above — the old
+   `.tracks-all-bar` wrapper it used to be scoped by is gone, which is why
+   .album-filter is listed there. Only the smaller mono type is its own. */
 .tracks-toggle-all {
   font-family: var(--mono);
   font-size: 0.7rem;
@@ -1265,9 +1538,9 @@ a.genre-chip { text-decoration: none; }
   border-bottom: 1px solid var(--line);
   background: var(--bg-2);
 }
-/* The Status column's content (tracks / own / want actions) is right-pinned
-   via td.actions; right-align its header so the label sits over that content
-   instead of floating at the column's left edge. */
+/* The Status column now holds only status — the Owned/Wanted badge — since the
+   actions moved next to the title. Its content is still right-pinned by
+   td.actions, so right-align the header to sit over it. */
 .albums thead th.status { text-align: right; }
 .albums td {
   padding: 0.5rem 0.7rem;
@@ -1292,6 +1565,86 @@ a.genre-chip { text-decoration: none; }
 .sort-arrow { font-size: 0.62rem; }
 
 .albums td.year { color: var(--muted); width: 4rem; font-family: var(--mono); font-size: 0.86rem; }
+/* Full-date sibling of td.year — same mono treatment so the digits line up
+   column-wise, pinned so a date column can't claim the table's leftover
+   width the way an unconstrained one does. */
+.albums td.date { color: var(--muted); width: 7rem; font-family: var(--mono); font-size: 0.86rem; white-space: nowrap; }
+/* Numeric columns (byte totals, counts). Left-aligned proportional digits made
+   "18.4 MB" / "448.2 MB" / "97.7 KB" impossible to scan down, and an unpinned
+   cell let a two-token value wrap mid-figure. Right-align on tabular numerals
+   so the magnitudes line up, and never wrap a value onto two lines. */
+.albums th.num, .albums td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Scroll-in sentinel inside the album table. Reuses the library index's
+   hairline-sweep language (.load-sentinel__bar / __text) so both lists load the
+   same way; the wrapper is a <tbody> because the parser hoists a <div> between
+   table sections out of the table. */
+.album-sentinel td {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.85rem 0.7rem;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  border-bottom: 0;
+}
+/* Title filter, sized to sit in the control line with the two selects. */
+.album-filter__q {
+  width: 12rem;
+  padding: 0.35rem 0.55rem;
+  font-size: 0.9rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+}
+.album-filter__q::placeholder { color: var(--faint); }
+
+/* The artist page's bulk actions, as a disclosure on the topbar's .nav-group
+   component. Its panel is wider and stacks rather than running one line, since
+   these are a mix of labelled selects, a number input and buttons rather than
+   a list of nav links. */
+.actions-menu > summary { font-size: 0.8rem; }
+.nav-group__menu--wide {
+  min-width: 17rem;
+  gap: 0.55rem;
+  padding: 0.75rem;
+}
+/* Labelled controls read as caption-then-control on one line here, and the
+   base `label` rule is flex-column, so restate the row direction. */
+.nav-group__menu--wide .inline-control {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+.nav-group__menu--wide .inline-control select,
+.nav-group__menu--wide .inline-control input[type="number"] { width: 7rem; }
+/* "Showing 100 of 2,125" — the only cue that more rows exist, since the
+   sentinel that fetches them is below the fold by definition. */
+.album-tally {
+  margin: 0 0 0.45rem;
+  font-size: 0.78rem;
+  font-family: var(--mono);
+}
+/* The expand-all toggle joins the filter line instead of owning a row of its
+   own, and is pushed to the far end of it. */
+.album-filter .tracks-toggle-all { margin-left: auto; }
+
+/* Row-select column. Left to the table's auto layout a checkbox column takes
+   a proportional share of the width like any other, pushing the first real
+   column a third of the way across the table; pinned like td.year it hugs its
+   control, matching the Wanted list's `auto` select column. 1% is the table
+   idiom for shrink-to-content — auto layout floors it at the min content
+   width and hands the slack to the text columns. */
+.albums th.pick, .albums td.pick { width: 1%; white-space: nowrap; }
 
 .album-title-cell { min-width: 0; }
 .album-title-flex {
@@ -1327,7 +1680,15 @@ a.genre-chip { text-decoration: none; }
   z-index: 1;
 }
 .album-cover__ph { color: var(--faint); font-size: 1rem; }
-.album-name { font-weight: 500; }
+/* The actions now sit in this cell after the title, so a long title must
+   ellipsis rather than shove them out of the row. */
+.album-name {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .albums td.actions {
   display: flex;
@@ -1335,6 +1696,62 @@ a.genre-chip { text-decoration: none; }
   align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+/* ---------- Per-row album actions ---------- */
+
+/* These were bare `button.link`: no border, no background, no underline, in the
+   same muted colour as inert labels — so "own" and "want", which mutate state,
+   looked exactly like "tracks", which only expands a panel, and like the row's
+   static text. The mutating verbs now read as controls. `tracks` deliberately
+   keeps the quiet text style: it is a disclosure and should not compete.
+
+   They are quiet but always VISIBLE, not revealed on hover. Hiding a row's only
+   affordance until the pointer arrives makes it undiscoverable, is invisible to
+   touch, and is the same "important thing behind hover" problem as the library
+   tally. Low contrast at rest, full contrast on row hover or keyboard focus. */
+.album-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+  margin-left: 0.7rem;
+}
+button.row-action {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 0.16rem 0.5rem;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-pill);
+  box-shadow: none;
+  white-space: nowrap;
+  transform: none;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
+}
+/* Row hover lifts every action in that row out of its resting state together,
+   so the row reads as one actionable unit rather than N separate widgets. */
+.album-group:hover button.row-action { color: var(--fg-dim); border-color: var(--line); }
+button.row-action:hover {
+  border-color: var(--gold);
+  color: var(--fg);
+  background: rgba(230, 169, 60, 0.08);
+  filter: none;
+  transform: none;
+}
+button.row-action:focus-visible {
+  border-color: var(--gold);
+  color: var(--fg);
+}
+/* "un-own" retracts a claim on a file you have — available, but it should not
+   invite the same casual click as the two additive verbs beside it. */
+button.row-action--undo:hover {
+  border-color: var(--coral);
+  color: var(--coral-2);
+  background: rgba(226, 103, 74, 0.08);
 }
 
 /* tracklist expander row */
@@ -1388,10 +1805,11 @@ button.listen-track.play-failed {
   text-decoration: line-through;
 }
 .listen-unplayable { font-size: 0.84rem; }
-/* Per-track download action: right-pinned so it stacks directly beneath the
-   album row's own download button (td.actions right-pins its content and both
-   cells share the 0.7rem inset), in the same type as the track name. Hovering
-   anywhere in the row lights the name and the download action together. */
+/* Per-track download action: right-pinned within the tracks panel, in the same
+   type as the track name, so a column of them reads as one list. (It used to
+   line up under the album row's own download button; that button moved next to
+   the title, so the alignment is now just the panel's own.) Hovering anywhere
+   in the row lights the name and the download action together. */
 .listen-list .listen-dl { float: right; font: inherit; }
 .listen-list li:hover .listen-track:not(.play-failed),
 .listen-list li:hover .listen-dl { color: var(--gold-2); }
@@ -1558,7 +1976,17 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 }
 .settings-card h2 { margin-top: 0; }
 
-.lead { color: var(--fg-dim); max-width: 60ch; margin: 0.2rem 0 1rem; }
+/* Page intro. Was pinned to 60ch (~504px inside the 1080px column) while the
+   body copy inside every card ran unconstrained to ~960px — two measures, and
+   the wide one past the readable limit. Both now share --measure. */
+.lead { color: var(--fg-dim); max-width: var(--measure); margin: 0.2rem 0 1rem; }
+/* The explanatory paragraphs inside cards: bucket descriptions, panel notes,
+   the live-log blurb. (.env-desc keeps its own tighter 64ch — it's set smaller
+   and sits under a setting name, not as a standalone run of prose.) */
+.env-section > p,
+.panel-card > p,
+.settings-card > p,
+.import-card > p { max-width: var(--measure); }
 
 /* import / sync */
 .import-form { max-width: 540px; }
@@ -1698,19 +2126,29 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
 /* ---------- Responsive ---------- */
 
 /* Sticky only while the bar is a single row. Bisected against the admin nav
-   (the widest), it goes one-row at >=871px; below that it wraps to 2 rows
-   (~137px) and to 3 (~174px) at phone width, which sticky would cost the
-   viewport permanently on every scroll. Below the wrap point let it scroll
-   away instead — one flick back to the top. Narrower roles (no Admin menu)
-   wrap lower still, so they just go static a little early: the safe way to
-   be wrong, since a static bar never steals space. */
-@media (max-width: 870px) {
+   (the widest), it wraps to 2 rows (~139px) and to 3 (~174px) at phone width,
+   which sticky would cost the viewport permanently on every scroll. Below the
+   wrap point let it scroll away instead — one flick back to the top. Narrower
+   roles (no Admin menu) wrap lower still, so they just go static a little
+   early: the safe way to be wrong, since a static bar never steals space.
+
+   The threshold was 871px before the topbar gained a search field; re-bisected
+   with it, one-row now holds down to ~1000px (at 980px the bar jumps 82px ->
+   139px). Moving the breakpoint rather than shrinking the field further keeps
+   the rule intact: a sticky bar is only ever one row. */
+@media (max-width: 999px) {
   .topbar { position: static; }
 }
 
 @media (max-width: 620px) {
-  .hero { grid-template-columns: 1fr; text-align: left; }
-  .hero__art { width: 92px; height: 92px; }
+  /* Keep the artwork BESIDE the body rather than stacking it above. Stacked, it
+     claimed a whole 92px row of its own, which is most of why the phone hero ran
+     to 300px — and 300px of a 844px viewport is a third of the screen before the
+     first album. A 64px thumbnail beside the name still leaves ~300px for the
+     text and costs no vertical space at all. */
+  .hero { grid-template-columns: auto 1fr; text-align: left; gap: 0.8rem; }
+  .hero__art { width: 64px; height: 64px; }
+  .hero__art .monogram { font-size: 2rem; }
   .artist-index { grid-template-columns: 1fr; }
   .az { min-width: 1.55rem; padding: 0.34rem 0.26rem; }
   .albums td.actions { justify-content: flex-start; }
@@ -1730,7 +2168,19 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
     min-height: 44px;
     padding: 0 0.35rem;
   }
+  /* The pill row actions need the same treatment — .row-action is not a
+     .link, so it would otherwise stay a ~20px tall tap target. */
+  button.row-action {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 0.6rem;
+  }
+  /* No hover on a touch device, so the resting dim state would never lift.
+     Show them at full strength. */
+  button.row-action { color: var(--fg-dim); border-color: var(--line); }
   .albums td.actions { gap: 0.35rem 0.9rem; }
+  .album-row-actions { flex-wrap: wrap; gap: 0.3rem; }
   .nav a {
     display: inline-flex;
     align-items: center;
@@ -1780,6 +2230,42 @@ button.wanted-group__toggle:hover { color: var(--gold-2); }
   color: var(--muted);
   white-space: nowrap;
 }
+
+/* Empty-artists buckets. Each list collapses to its header + description, the
+   same show/hide affordance as the Wanted page's artist groups — these run to
+   hundreds of rows and the page is a switchboard, not a report. The whole form
+   collapses, action buttons included, so a destructive button is never in
+   reach of a list the operator hasn't opened. */
+.bucket .env-section__head { align-items: center; }
+.bucket__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  flex-shrink: 0;
+}
+button.bucket-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  transition: color 0.15s;
+}
+button.bucket-toggle:hover { color: var(--gold-2); }
+/* Mirrors .wanted-group__caret: down when the list is open, right when shut. */
+.bucket-caret {
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  display: inline-block;
+  padding: 2px;
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+.bucket.collapsed .bucket-caret { transform: rotate(-45deg); }
+.bucket.collapsed .bucket__body { display: none; }
 
 .env-list { list-style: none; margin: 0; padding: 0; }
 .env-row { padding: 0.6rem 0 0.55rem; border-top: 1px solid var(--line-soft); }
@@ -2120,3 +2606,231 @@ tr.is-disabled:hover { opacity: 1; }
   justify-content: center;
   padding: 0.6rem 0;
 }
+
+/* ---------------------------------------------------------------------------
+   Queue page (Phase 3) — the live-state column on each wanted row. Appended
+   rather than woven into the badge/wanted blocks above so this lands as an
+   additive diff.
+   --------------------------------------------------------------------------- */
+
+/* The state badge is the row's primary signal, so give it a fixed minimum so
+   the column reads as a column rather than ragged text. */
+.queue-state {
+  min-width: 6.6rem;
+  justify-content: center;
+}
+/* A thin inline meter beside the badge. Purely supplementary — the percentage
+   is also given as text and in the badge's title, so this is never the only
+   carrier of the information. */
+.queue-progress {
+  display: inline-block;
+  width: 4.5rem;
+  height: 0.3rem;
+  border-radius: var(--radius-pill);
+  background: var(--line);
+  overflow: hidden;
+  vertical-align: middle;
+}
+.queue-progress__bar {
+  display: block;
+  height: 100%;
+  background: var(--gold);
+  transition: width 0.4s ease;
+}
+.queue-progress__pct {
+  font-family: var(--mono);
+  font-size: 0.68rem;
+}
+/* Per-artist rollup, so a collapsed group still says whether anything of
+   theirs is moving. */
+.queue-group__live { margin-left: 0.2rem; }
+/* ---------- Phase 4: surfaces & polish ----------
+   Appended as one block rather than folded into the sections above, so this
+   pass stays reviewable as a unit. Every rule carries the reason it exists. */
+
+/* Empty state with an action. The bare .empty box states a fact; this one also
+   offers the fix, because an empty state that names a remedy without providing
+   it just relocates the work (Discover told the operator to "run the
+   similar-graph backfill" and gave no way to run it). */
+.empty__action { margin-top: 0.9rem; }
+.empty p { margin: 0 auto; max-width: var(--measure); }
+/* .ghost is only defined inside .controls/.modal/.nav-group__menu/
+   .album-filter, so a ghost control in an empty state fell through to the loud
+   filled default. Give the empty-state CTA the same outline treatment. */
+.empty .ghost {
+  background: transparent;
+  color: var(--fg-dim);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+.empty .ghost:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+
+/* Importer controls. Field widths came from flex rules, so whichever field
+   came first grew to fill the row whatever it held — the ListenBrainz "all
+   time" select rendered 340px wide beside a 110px number input. Size each to
+   its content and let the row wrap instead.
+
+   Scoped away from .sync-form: the full-sync page shares .lastfm-form but has
+   its own first-field rule (flex: 0 0 auto) and is not part of this change. */
+.lastfm-form:not(.sync-form) .field:first-of-type { flex: 0 1 auto; }
+.lastfm-form select { min-width: 9rem; }
+/* The one genuinely free-text field per importer (the Last.fm tag, the
+   similar-artist seed, the Spotify URL) is the one that should grow — marked
+   explicitly rather than inferred from document order. Needs the extra .field
+   to out-specify the :first-of-type rule above, which it usually also is. */
+.lastfm-form .field.field--wide { flex: 1 1 16rem; }
+
+/* The options every importer shares (monitor mode, want scope, top tracks,
+   resync/genres) become one labelled group, so the row reads as "what to
+   import" then "how" rather than seven peers on one line. */
+.import-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.9rem;
+  margin: 0;
+  padding: 0.7rem 0.9rem 0.9rem;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  /* A fieldset defaults to min-width: min-content, which stops it shrinking
+     and makes it overflow a narrow viewport instead of wrapping inside. */
+  min-width: 0;
+}
+.import-options > legend {
+  padding: 0 0.4rem;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* Library tally. Up from 0.62rem: at ~10px this was below the size at which it
+   could be read at a glance, which is the only thing it is for. The meaning
+   used to live solely in a title attribute — hover-only, so invisible on touch
+   entirely — and is now in the text. */
+.artist-row__count { font-size: 0.68rem; }
+.artist-row__count-own { margin-left: 0.4rem; }
+.artist-row__count-label { opacity: 0.7; }
+/* Below the grid's two-column point (a ~358px full-width row) the labels cost
+   nothing. From there up, drop the words and keep the digits so the artist name
+   never gives up space for them. No upper bound on purpose: .container is
+   capped at --maxw, so the grid column stops growing at ~247px and a wider
+   viewport buys the row nothing — measured, "The Rolling Stones" truncated at
+   1440px with the labels on and does not at 900px with them off. */
+@media (min-width: 621px) {
+  .artist-row__count-label { display: none; }
+}
+
+/* The hamburger only exists below the nav's wrap point; above it the nav is
+   the nav. Sized as a 44px touch target from the start — it is a phone-only
+   control, so there is no coarse-pointer branch to add it later. */
+.nav-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.6rem;
+  font-size: 1.15rem;
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+.nav-toggle:hover { border-color: var(--gold); color: var(--fg); filter: none; }
+
+/* Below the nav's wrap point (the same 999px the bar goes static at, see the
+   Responsive section above) the full bar is three rows / ~168px, which is why
+   sticky was given up there — it would cost a fifth of a phone viewport on
+   every scroll. Collapse the nav into the disclosure above instead, so the bar
+   is one row, and let that be sticky: switching pages no longer means
+   scrolling to the top of a page that may be tens of thousands of pixels
+   tall. */
+@media (max-width: 999px) {
+  .topbar { position: sticky; top: 0; }
+  /* nowrap is what holds the bar to one row: brand + search + toggle, with the
+     nav lifted out of flow below. */
+  .topbar__inner { flex-wrap: nowrap; gap: 0.6rem; }
+  .nav {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    left: 0;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.1rem;
+    padding: 0.5rem;
+    background: linear-gradient(180deg, rgba(34, 30, 23, 0.98), rgba(26, 23, 18, 0.98));
+    border-bottom: 1px solid var(--line);
+    box-shadow: var(--shadow);
+  }
+  .topbar:not(.nav-open) .nav { display: none; }
+  .nav-toggle { display: inline-flex; }
+  /* The nav dropdowns are absolutely positioned against their own summary; in
+     a stretched column that leaves them narrower than the menu they sit in. */
+  .nav .nav-group__menu { left: 0; right: 0; min-width: 0; }
+  .nav-group--end > .nav-group__menu { left: 0; right: 0; }
+  /* The brand is the largest thing competing with the search field for the one
+     remaining row. */
+  .brand__word { font-size: 1.4rem; }
+}
+
+/* Error-toast history marker. The toast auto-hides after 7s; without this a
+   failure the operator looked away from left no trace at all. Quiet and out of
+   the way — it is a record, not an alert — and shares the toast's corner so
+   there is one place failures live. */
+.hx-error-log {
+  position: fixed;
+  top: 0.85rem;
+  right: 1rem;
+  z-index: 199;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 0.3rem 0.6rem;
+  font-weight: 400;
+  /* The base `button` rule is a filled gold pill with a shadow and a hover
+     lift; strip all of it — this is a marker, not a call to action. */
+  box-shadow: none;
+}
+.hx-error-log:hover {
+  color: var(--coral-2);
+  border-color: var(--coral);
+  filter: none;
+  transform: none;
+}
+.hx-error-log[hidden] { display: none; }
+
+/* Library attention strip. Sits between the masthead and the filters, and is
+   absent entirely when nothing needs attention — a strip that usually says
+   "all fine" trains the eye to skip it. Glyph plus colour, never colour
+   alone. */
+.status-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.5rem 0 0.9rem;
+}
+.status-strip__item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.88rem;
+  color: var(--fg-dim);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--gold);
+  border-radius: var(--radius-sm);
+  transition: border-color 0.14s, color 0.14s;
+}
+.status-strip__item:hover { color: var(--fg); border-color: var(--gold); }
+.status-strip__item--err { border-left-color: var(--coral); }
+.status-strip__glyph { color: var(--gold); font-size: 0.8em; }
+.status-strip__item--err .status-strip__glyph { color: var(--coral-2); }

@@ -1,14 +1,16 @@
+{% from "_import_progress.html" import progress_line, seen_param %}
 {# ListenBrainz chart-import status panel — swap target for the import form
    POST, the page-load probe, and its own 2s poll while a run is active. While
    running it re-fetches itself; once idle it renders the last run's outcome via
    _listenbrainz_chart_result.html (which shows nothing before any run). #}
-<div id="lb-chart-result"{% if running %} hx-get="/ui/partials/listenbrainz-chart-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+<div id="lb-chart-result"{% if running %} hx-get="/ui/partials/listenbrainz-chart-status?poll=1&amp;seen={{ seen_param(progress) }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if running %}
     {# A rejected submit (stale CSRF) while a run is active shows its error here
        without losing the running panel. The poll returns 204 until the run
        ends, so the error stays visible meanwhile. #}
     {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
     <span class="badge running">{% if chart_range %}Importing the ListenBrainz top artists ({{ chart_range|replace('_', ' ') }})…{% else %}Import running…{% endif %}</span>
+    {{ progress_line(progress) }}
     <p class="muted">Adding and syncing each artist. Safe to navigate away —
       the result will be waiting here when you come back.</p>
   {% else %}

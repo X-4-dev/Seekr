@@ -1,0 +1,47 @@
+{# seen_param only: this panel is inline spans and a one-artist add, so it
+   round-trips the count to keep its 204 honest but renders no counter. #}
+{% from "_import_progress.html" import seen_param %}
+{# Outcome of a one-click add from an importer's ambiguity list.
+
+   Swapped in over the Add button that started it (hx-target="this" on the
+   form), NOT into a shared region: a summary can carry namesakes with no
+   ambiguous names at all, so a single region rendered by one of the two lists
+   would sometimes not exist, and htmx targeting a missing element does
+   nothing at all — silently. Swapping the clicked control is the one target
+   that cannot be absent. The rest of the candidate list survives untouched,
+   which is what lets the operator come straight back and add the second
+   same-named artist too.
+
+   Inline elements throughout: this lands inside the candidate's <li>.
+
+   While running it re-fetches itself every 2s; the poll returns 204 mid-run
+   so the swap is skipped and this element (with its trigger) stays put until
+   there is something new to say. #}
+<span class="ambiguous-add"
+      {%- if running %} hx-get="/ui/partials/ambiguous-add-status?poll=1&amp;seen={{ seen_param(progress) }}"
+      hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {%- if running %}
+  <span class="badge running">Adding {{ added_name }}…</span>
+  {%- elif error %}
+  <span class="error-box" role="alert">{{ error }}</span>
+  {%- elif summary %}
+    {%- if summary.added %}
+    {# Links to the filtered library, NOT /ui/artists/<id>: the summary
+       carries added_names but no ids (verified — grep added_ids in sync.py
+       returns nothing), and inventing the key would render a blank href
+       that looks like a working link. #}
+  <span class="add-result" role="status">Added
+    {{ summary.added_names|join(", ") }}.
+    <a href="/ui?q={{ added_name|urlencode }}">Open it in your library</a>.</span>
+    {%- elif summary.already_existing %}
+    {# The bucket is `already_existing`, not `existing`. This is a success:
+       the operator asked for an artist they already hold, and saying so is
+       not the same as saying the add failed. #}
+  <span class="add-result" role="status">{{ added_name }} was already in your
+    library.</span>
+    {%- else %}
+  <span class="error-box" role="alert">{{ added_name }} could not be
+    added.</span>
+    {%- endif %}
+  {%- endif %}
+</span>

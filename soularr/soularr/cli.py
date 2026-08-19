@@ -302,8 +302,28 @@ def main():
             if daemon_mode:
                 # Long-lived process: it owns the per-cycle reset/reconcile/stats
                 # loop (run_daemon), so cli.main only does one-time setup here.
-                soularr.run_daemon()
+                # False means it stopped because it could not run rather than
+                # because it was asked to; exit non-zero so a supervisor or
+                # healthcheck reading the code sees that, as the run-once path
+                # below already does. SystemExit is a BaseException, so it passes
+                # through the `except Exception` below and still runs the finally.
+                if not soularr.run_daemon():
+                    sys.exit(1)
             else:
+                # Confirm slskd is answering before touching the queue. Run-once is
+                # the scheduled/cron shape, so it can easily fire while slskd is
+                # restarting; a cycle run against a dead slskd searches every wanted
+                # album and fails every search. Waits up to slskd_startup_timeout
+                # (the same knob the daemon's startup wait uses) so a restart in
+                # progress is ridden out, then exits non-zero so the scheduler sees
+                # the run did not happen. Nothing is fetched, so the wanted list is
+                # untouched.
+                if not soularr.wait_for_slskd_healthy(soularr.slskd_startup_timeout):
+                    logger.error(
+                        "slskd is not available; exiting without processing the "
+                        "wanted list."
+                    )
+                    sys.exit(1)
                 # Clear last run's failure record up front: failures are appended as
                 # they happen (search failures immediately, download failures at the
                 # end), covering both the in-flight resume and the new cycle in one

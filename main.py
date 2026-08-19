@@ -33,6 +33,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import downloader
 import pathsafe
+import referenceset
 import settings as settings_catalog
 import storage
 from db import Database
@@ -290,6 +291,47 @@ WantScope = Literal["all", "popular", "none"]
 ListenBrainzRange = Literal[*SITEWIDE_RANGES]
 ListenBrainzFreshSort = Literal[*FRESH_SORTS]
 ArtistSource = Literal["discogs", "musicbrainz", "deezer"]
+CrossRefColumn = Literal["mb_id", "discogs_id", "deezer_id"]
+# Mirrors artistresolve.ORIGINS. Spelled as a Literal rather than validated in
+# the handler so a bad value is a 422 at the boundary, and so /docs lists the
+# three words a client may send.
+CrossRefOrigin = Literal["supplied", "name", "overlap"]
+
+
+class ReferenceReleaseModel(BaseModel):
+    """One release attributable to the artist by something other than a name
+    search. Every field optional: a door supplies what it has.
+
+    Mirrors `referenceset.normalize`'s output. The `seekr` CLI builds the same
+    shape by hand -- it ships standalone and cannot import this module -- and
+    tests/test_reference_set_contract.py is what keeps the two in step.
+    """
+    title: Optional[str] = None
+    year: Optional[int] = None
+    # Which namespace issued the ids and the catalogue-number spelling. A
+    # catno is only a key inside its own source (spec 13.28), so A5 must not
+    # fan one string at all three sources.
+    source: Optional[str] = None
+    artist_id: Optional[str] = None
+    release_id: Optional[str] = None
+    release_group_id: Optional[str] = None
+    isrc: Optional[str] = None
+    barcode: Optional[str] = None
+    catalognum: Optional[str] = None
+    label: Optional[str] = None
+    track_titles: Optional[list[str]] = None
+    track_durations: Optional[list[int]] = None
+    #: Every MB artist this release's own credit names, `artist_id` first.
+    #: A5 reads its LENGTH, not its members: two or more means the credit is
+    #: about the release, not about the row (P0.6).
+    credited_artist_ids: Optional[list[str]] = None
+
+
+class ReferenceSetModel(BaseModel):
+    """The evidence one artist arrives with (spec section 5.2)."""
+    version: int = referenceset.SCHEMA_VERSION
+    origin: str = "files"
+    releases: list[ReferenceReleaseModel] = []
 
 
 class ArtistAddRequest(BaseModel):
@@ -311,6 +353,14 @@ class ArtistAddRequest(BaseModel):
     fallback; `popular_top_n=None` uses SEEKR_POPULAR_TRACKS_DEFAULT).
     Defaults to 'none' — this endpoint never wanted anything before, and
     the `seekr` CLI scan posts here.
+
+    `origins` says where each supplied cross-ref id came from, per column
+    (see artistresolve.ORIGINS). Omitting it means 'supplied' — the caller
+    was genuinely given these ids. A client that resolved one from a NAME
+    must say `'name'`, because a name search returns the most popular
+    namesake and that is a guess: the `seekr` scan's Discogs name-search
+    fallback is exactly such a caller. Recording it is what lets the merge
+    preview tell an operator which id not to keep.
     """
     source: ArtistSource
     source_artist_id: str
@@ -323,6 +373,20 @@ class ArtistAddRequest(BaseModel):
     monitor_mode: MonitorMode = "all"
     want: WantScope = "none"
     popular_top_n: Optional[int] = Field(None, ge=1, le=100)
+    origins: Optional[dict[CrossRefColumn, CrossRefOrigin]] = None
+    # The evidence this artist arrives with (spec A3/D12). Optional so an
+    # older CLI keeps working; threaded through add_and_sync_artist but not
+    # consulted by anything until A5's identityproof.
+    reference_set: Optional[ReferenceSetModel] = None
+    # C70. Drop the row again when the initial sync completes cleanly and
+    # finds no releases at all, instead of keeping a shell with nothing to
+    # want and nothing to own. Defaults False and must stay that way: sync's
+    # recorded rule is that "found nothing" only means "wrong artist" when
+    # something GUESSED the identity. The `seekr` scan resolves folder names
+    # in bulk and is such a guesser (17 of the 64 rows its 2026-08-05 run
+    # created are shells); the Add page was handed an artist a human picked,
+    # and refusing that is a separate decision.
+    drop_if_empty: bool = False
 
 
 class MonitorModeRequest(BaseModel):
@@ -521,15 +585,23 @@ class AlbumOwnRequest(BaseModel):
     """Optional body for POST /albums/{id}/own. `path` is the album's
     directory relative to the music root, POSIX separators (e.g.
     'Pink Floyd/Animals (1977)'), as matched by `seekr scan` /
-    `import-collection`. Old clients POST with no body; that stays valid."""
+    `import-collection`. Old clients POST with no body; that stays valid.
+
+    `mb_release_group_id` backfills the column the scan's id tier matches on,
+    for a row that had none and could only be bound by resolving the link
+    through MusicBrainz. Writing it back turns that one-off lookup into a
+    permanent binding (see db.set_album_release_group_id for when it's
+    refused)."""
     path: Optional[str] = None
+    mb_release_group_id: Optional[str] = None
 
 
 class AlbumOwnBulkItem(BaseModel):
-    """One album in a bulk own request. `path` is optional and validated the
-    same way as the single endpoint's body."""
+    """One album in a bulk own request. `path` and `mb_release_group_id` are
+    optional and validated the same way as the single endpoint's body."""
     album_id: int
     path: Optional[str] = None
+    mb_release_group_id: Optional[str] = None
 
 
 class AlbumOwnBulkRequest(BaseModel):
@@ -613,6 +685,18 @@ def _validate_album_path(path: str) -> str:
     ):
         raise HTTPException(422, "invalid album path")
     return path.rstrip("/")
+
+
+def _validate_release_group_id(rg_id: str) -> str:
+    """Validate a scan-reported MusicBrainz release-group id before it's
+    persisted. The scan derives these from file tags and an upstream lookup —
+    both outside our control — and the column is a matching key, so a malformed
+    value would silently poison the id tier for that album rather than fail
+    loudly here."""
+    rg_id = rg_id.strip()
+    if not _MB_UUID_RE.match(rg_id):
+        raise HTTPException(422, "invalid MusicBrainz release group id")
+    return rg_id.lower()
 
 
 def _validate_album_files(
@@ -1025,6 +1109,13 @@ def add_artist(body: ArtistAddRequest):
             mb_id=body.mb_id,
             deezer_id=body.deezer_id,
             monitor_mode=body.monitor_mode,
+            origins=dict(body.origins) if body.origins else None,
+            # exclude_none keeps the payload the shape referenceset.normalize
+            # produces: a key present-but-null is not the same as absent, and
+            # A5 reads presence.
+            reference_set=(body.reference_set.model_dump(exclude_none=True)
+                           if body.reference_set else None),
+            drop_if_empty=body.drop_if_empty,
         )
     except HTTPException:
         raise
@@ -1033,6 +1124,39 @@ def add_artist(body: ArtistAddRequest):
         # (it can carry proxy URLs / paths / upstream internals) to clients.
         log.exception("add + initial sync failed for %s", body.name)
         raise HTTPException(500, "Initial sync failed — check the server logs.")
+
+    if result["status"] == "anchor_refused":
+        # A5, R1 door two: the reference set PROVED an artist id other than
+        # the one this add declared, so the row would have carried another
+        # artist's discography. 422 rather than 409 — nothing conflicts, the
+        # request itself is contradicted by its own evidence — and it must
+        # not fall through to _apply_want_scope, which dereferences
+        # artist_id and would raise on the None A5 returns.
+        raise HTTPException(422, {
+            "detail": "The supplied artist id is contradicted by the "
+                      "reference set supplied with it.",
+            "artist_id": None,
+        })
+
+    if result["status"] == "empty":
+        # C70. `drop_if_empty` fired: the sync completed cleanly, found no
+        # releases at all, and the row has been removed again. 200 rather than
+        # 4xx — nothing failed and nothing conflicts, the server did exactly
+        # what was asked — but `artist_id` is None on purpose. sync returns the
+        # id the row briefly held for logging only, and handing it to a client
+        # invites a write against a deleted row.
+        #
+        # Returned BEFORE _apply_want_scope, which dereferences artist_id and
+        # would want albums on that deleted row. Only a caller that opted in
+        # can see this shape, so no existing client can be broken by it.
+        log.info("not adding %s: its sources returned no releases at all",
+                 body.name)
+        return {
+            "status": "empty",
+            "artist_id": None,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+        }
 
     if result["status"] == "exists":
         # A cross-reference hit is a clean 409 (the collection importer reuses
@@ -1457,6 +1581,72 @@ def lookup_musicbrainz_release(release_id: str):
     return {"id": body.get("id"), "title": title, "release_group_id": rg_id}
 
 
+# Cross-namespace bridge. A collection folder's files carry ids from whichever
+# source *beets* matched (overwhelmingly MusicBrainz), while an album row carries
+# ids from whichever source *Seekr's sync* used — and half of them hold no
+# MusicBrainz release-group id at all. When those namespaces don't meet, neither
+# id tier in the scan can bind the folder and the album is never marked owned.
+# MusicBrainz records the links between them as URL relationships, so one lookup
+# translates a release-group id into the Deezer / Discogs ids Seekr stores.
+#
+# The paths carry optional locale segments (deezer.com/en/album/123) and Discogs
+# appends a title slug (master/751852-Artist-Title), so both are matched loosely
+# up to the id. Discogs master and release links are captured into SEPARATE
+# fields and must never be conflated: the two are different id spaces that
+# overlap (master 21070 and release 21070 are unrelated records), so treating
+# one as the other would bind the wrong row. Seekr stores both since m025,
+# which is what makes the release link usable at all — before that a /release/
+# link had nowhere to match and was simply dropped.
+_DEEZER_ALBUM_URL_RE = re.compile(
+    r"deezer\.com/(?:[a-z]{2}/)?album/(\d+)", re.IGNORECASE)
+_DISCOGS_MASTER_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?master/(\d+)", re.IGNORECASE)
+_DISCOGS_RELEASE_URL_RE = re.compile(
+    r"discogs\.com/(?:[a-z]{2}/)?release/(\d+)", re.IGNORECASE)
+
+
+@app.get("/sources/musicbrainz/release-groups/{release_group_id}")
+def lookup_musicbrainz_release_group(release_group_id: str):
+    if not _MB_UUID_RE.match(release_group_id):
+        raise HTTPException(400, "Invalid MusicBrainz release group id")
+    try:
+        body = sources.musicbrainz.get(
+            f"/release-group/{release_group_id}",
+            params={"inc": "url-rels"},
+        )
+    except Exception:
+        log.exception(
+            "MusicBrainz release-group lookup failed for id=%s", release_group_id)
+        raise HTTPException(502, "MusicBrainz release group lookup failed")
+    if not body:
+        raise HTTPException(404, "Release group not found on source")
+
+    deezer_id = discogs_id = discogs_release = None
+    for rel in body.get("relations") or []:
+        url = ((rel or {}).get("url") or {}).get("resource") or ""
+        if deezer_id is None:
+            m = _DEEZER_ALBUM_URL_RE.search(url)
+            if m:
+                deezer_id = int(m.group(1))
+        if discogs_id is None:
+            m = _DISCOGS_MASTER_URL_RE.search(url)
+            if m:
+                discogs_id = int(m.group(1))
+        if discogs_release is None:
+            m = _DISCOGS_RELEASE_URL_RE.search(url)
+            if m:
+                discogs_release = int(m.group(1))
+    # No links is a valid answer ("this release group can't be bridged"), not a
+    # missing release group — a 404 here would read as a bad id to the caller.
+    return {
+        "id": body.get("id") or release_group_id,
+        "title": body.get("title"),
+        "deezer_album_id": deezer_id,
+        "discogs_master_id": discogs_id,
+        "discogs_release_id": discogs_release,
+    }
+
+
 @app.get("/sources/discogs/releases/{release_id}")
 def lookup_discogs_release(release_id: int):
     try:
@@ -1511,6 +1701,41 @@ def artist_albums(artist_id: int):
     return db.get_albums_for_artist(artist_id)
 
 
+@app.get("/albums/by-source-id")
+def albums_by_source_id(
+    mb_release_group_id: Optional[str] = None,
+    discogs_master_id: Optional[int] = None,
+    discogs_release_id: Optional[int] = None,
+    deezer_album_id: Optional[int] = None,
+):
+    """Find albums by source id across the whole library, unbound by artist.
+
+    The scan's own tiers can only compare against the discography of the
+    artist a folder bound to. A release credited to several artists is filed
+    under whichever one the sync saw it as — routinely not the one the folder
+    names — so a collaboration or multi-composer compilation reads back as
+    "not in discography" while the files' tags carry an exact id for it.
+
+    Criteria are OR-ed. Every row carrying the id is returned (the same
+    release is often duplicated across contributor rows and the caller wants
+    to own it on each), capped so a pathological id cannot stream the table.
+    """
+    if mb_release_group_id is not None and not _MB_UUID_RE.match(
+            mb_release_group_id):
+        # beets writes the Discogs master id — or the literal "0" — into its
+        # MusicBrainz-named release-group field, so junk arrives here often.
+        raise HTTPException(422, "Invalid MusicBrainz release group id")
+    if (mb_release_group_id is None and discogs_master_id is None
+            and discogs_release_id is None and deezer_album_id is None):
+        raise HTTPException(422, "Supply at least one source id")
+    return db.find_albums_by_source_id(
+        mb_release_group_id=mb_release_group_id,
+        discogs_master_id=discogs_master_id,
+        discogs_release_id=discogs_release_id,
+        deezer_album_id=deezer_album_id,
+    )
+
+
 @app.post("/albums/own")
 def mark_owned_bulk(body: AlbumOwnBulkRequest):
     """Bulk form of POST /albums/{id}/own: one write transaction for the whole
@@ -1525,6 +1750,14 @@ def mark_owned_bulk(body: AlbumOwnBulkRequest):
         for item in body.items
     ]
     missing = db.set_owned_bulk(items)
+    # Release-group backfills are applied after the own writes and one row at a
+    # time: each is independently refusable (already set, or claimed by a
+    # sibling), so folding them into the bulk own's single statement would
+    # either lose that check or make one refusal abort the batch.
+    for item in body.items:
+        if item.mb_release_group_id and item.album_id not in missing:
+            db.set_album_release_group_id(
+                item.album_id, _validate_release_group_id(item.mb_release_group_id))
     return {
         "status": "ok",
         "updated": len(items) - len(missing),
@@ -1538,6 +1771,14 @@ def mark_owned(album_id: int, body: Optional[AlbumOwnRequest] = None):
     if not album:
         raise HTTPException(404, "Album not found")
     path = _validate_album_path(body.path) if body and body.path else None
+    rg_id = (_validate_release_group_id(body.mb_release_group_id)
+             if body and body.mb_release_group_id else None)
+    # Applied on both branches: an already-owned album whose row still has no
+    # release-group id is exactly the row that will fail to bind on the NEXT
+    # scan, so skipping the backfill here would leave it paying the bridge
+    # lookup forever.
+    if rg_id:
+        db.set_album_release_group_id(album_id, rg_id)
     if album["owned"]:
         # The scan's already-owned branch re-POSTs only to report a new or
         # backfilled location; keep the status old clients expect.
@@ -1639,11 +1880,7 @@ def fetch_album_tracks(album_id: int):
 
     db.save_tracks(
         album_id,
-        [{
-            "medium_number": t.medium_number,
-            "position": t.position,
-            "title": t.title,
-        } for t in tracks],
+        [x.as_row() for x in tracks],
     )
     return {
         "status": "ok",

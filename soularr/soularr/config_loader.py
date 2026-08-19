@@ -13,6 +13,37 @@ import soularr
 
 logger = logging.getLogger("soularr")
 
+# Default seconds for any single slskd HTTP call. See resolve_slskd_timeout for
+# why this must never be None.
+DEFAULT_SLSKD_TIMEOUT = 300
+
+
+def resolve_slskd_timeout(cfg):
+    """Seconds any single slskd HTTP call may take, or None to leave it unbounded.
+
+    Must be set explicitly. slskd_api defaults to ``timeout=None``, and its
+    ``HTTPAdapterTimeout.send`` OVERWRITES whatever timeout a call site passes
+    with the client's own — so without this, every request blocks forever when
+    slskd accepts the connection and then stops answering, and no call site can
+    protect itself.
+
+    That is worse here than it sounds. Every mechanism soularr uses to bound bad
+    behaviour — ENQUEUE_STALL_POLLS, stalled_speed_polls, folder_fetch_retries,
+    DIRECTORY_FETCH_WAIT — sits *above* the call, so a hang underneath defeats
+    all of them at once: the monitor's poll loop stops, a wedged fetcher keeps
+    ``directory_fetch_semaphore`` against every other worker, and the daemon's
+    ``admit_pool.shutdown(wait=True)`` never returns.
+
+    Generous rather than tight. A peer browse is proxied through slskd and can
+    legitimately be slow, and a timeout is treated as a transient fetch error —
+    retried, then the folder is negative-cached — so too short a value silently
+    costs matches. The default bounds the hang without being reachable in normal
+    operation. ``0`` restores the old unbounded behaviour, but only as a
+    deliberate choice rather than by omission.
+    """
+    timeout = cfg.getint("Slskd", "timeout", fallback=DEFAULT_SLSKD_TIMEOUT)
+    return timeout if timeout > 0 else None
+
 
 class EnvInterpolation(configparser.ExtendedInterpolation):
     """
@@ -75,6 +106,26 @@ def parse_args():
             "— auto-import rate and the cause breakdown of the needs-review "
             "queue — instead of running the interactive importer. Ignored by the "
             "main run."
+        ),
+    )
+    parser.add_argument(
+        "--divert-duplicates",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only: move albums the beets library ALREADY has out of "
+            "needs_review_dir into [Import] duplicates_dir. They are not metadata "
+            "problems and only bury the ones that are. Lists what it would move and "
+            "changes nothing without --apply. Ignored by the main run."
+        ),
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help=(
+            "Review tool only: make --divert-duplicates actually move the folders "
+            "instead of listing them. Ignored by the main run."
         ),
     )
     return parser.parse_args()
@@ -161,6 +212,12 @@ def load_settings(cfg):
     soularr.beets_config_dir = cfg.get("Import", "beets_config_dir", fallback="/data/beets").strip()
     _needs_review = cfg.get("Import", "needs_review_dir", fallback="").strip()
     soularr.needs_review_dir = _needs_review or None
+    # Albums beets refuses because the library already has them are NOT metadata
+    # problems, and left in needs_review_dir they swamp the queue that is. Optional
+    # on purpose: unset falls back to needs_review_dir (the behaviour before this
+    # key), so an existing config.ini keeps working instead of failing validation.
+    _duplicates = cfg.get("Import", "duplicates_dir", fallback="").strip()
+    soularr.duplicates_dir = _duplicates or None
     soularr.use_beets = cfg.getboolean("Import", "use_beets", fallback=False)
     # Where the staging guard puts surplus audio it removes before the import runs.
     # Quarantine rather than delete, so a wrong call is always recoverable. Empty =
@@ -188,6 +245,16 @@ def load_settings(cfg):
                 "Beets import enabled: matches -> %s, unmatched -> %s (config dir %s)",
                 soularr.processed_dir, soularr.needs_review_dir, soularr.beets_config_dir,
             )
+            if soularr.duplicates_dir:
+                logger.info(
+                    "Albums already in the beets library -> %s", soularr.duplicates_dir)
+            else:
+                logger.warning(
+                    "[Import] duplicates_dir is not set: albums beets refuses because "
+                    "the library ALREADY has them will be parked in %s alongside real "
+                    "metadata problems. Set it to keep the review queue meaningful.",
+                    soularr.needs_review_dir,
+                )
 
     soularr.slskd_host_url = cfg["Slskd"]["host_url"]
     soularr.seekr_host_url = cfg["Seekr"]["host_url"]
@@ -211,6 +278,30 @@ def load_settings(cfg):
     soularr.vanished_transfer_polls = cfg.getint("Slskd", "vanished_transfer_polls", fallback=6)
     soularr.delete_searches = cfg.getboolean("Slskd", "delete_searches", fallback=True)
     soularr.slskd_url_base = cfg.get("Slskd", "url_base", fallback="/")
+    # Seconds any single slskd HTTP call may take before it is abandoned.
+    #
+    # This has to be set explicitly: slskd_api defaults to timeout=None, and its
+    # HTTPAdapterTimeout OVERWRITES whatever timeout a call site passes, so
+    # without this every request blocks forever if slskd accepts the connection
+    # and then stops answering. Everything soularr does to bound bad behaviour —
+    # ENQUEUE_STALL_POLLS, stalled_speed_polls, folder_fetch_retries,
+    # DIRECTORY_FETCH_WAIT — sits above the call, so a hang below defeats all of
+    # it: the poll loop stops, the wedged fetcher keeps directory_fetch_semaphore
+    # against every other worker, and the daemon's admit_pool.shutdown(wait=True)
+    # never returns.
+    #
+    # Generous by default rather than tight. A peer browse is proxied through
+    # slskd and can legitimately take a while, and a timeout here is treated as a
+    # transient fetch error — retried, then the folder is negative-cached — so
+    # too short a value silently costs matches. 300s bounds the hang without
+    # being reachable in normal operation. 0 restores the old unbounded
+    # behaviour for anyone who needs it, but only as a deliberate choice.
+    soularr.slskd_timeout = resolve_slskd_timeout(cfg)
+    # Seconds an "is slskd answering?" result stays cached before it is re-probed.
+    # Every driver gates admission on it and the failure accounting refuses to drop
+    # an album while it is False, so this is how long an outage (or a recovery) can
+    # go unnoticed. Floored at 0 (0 = probe on every check). Default 15.
+    soularr.slskd_health_interval = max(0, cfg.getint("Slskd", "health_check_interval", fallback=15))
     # Extra attempts on a transient (non-HTTP, e.g. timeout/connection) directory
     # fetch error before giving up on a folder. Floored at 0 (0 = a single attempt,
     # no retry). Default 2 (up to 3 attempts).
@@ -489,7 +580,15 @@ def initialize_runtime_state(cfg):
 
 def initialize_api_clients():
     """Configure the thread-local SLSKD client proxy with the connection settings."""
-    soularr.slskd.configure(host=soularr.slskd_host_url, api_key=soularr.slskd_api_key, url_base=soularr.slskd_url_base)
+    # timeout is forwarded to every per-thread SlskdClient the proxy builds; it is
+    # the only place a timeout can be set, because HTTPAdapterTimeout discards any
+    # supplied per call. getattr keeps a caller that builds clients without having
+    # run load_settings (tests, tools) on the safe default rather than unbounded.
+    soularr.slskd.configure(
+        host=soularr.slskd_host_url, api_key=soularr.slskd_api_key,
+        url_base=soularr.slskd_url_base,
+        timeout=getattr(soularr, "slskd_timeout", DEFAULT_SLSKD_TIMEOUT),
+    )
 
 
 def maybe_reload_config():

@@ -276,9 +276,13 @@ class TestRejectedUsers:
         assert all(ts for ts in loaded.values())
 
     def test_roundtrip_preserves_ban_timestamps(self, s, tmp_path):
+        # Compute the timestamp ONCE. Calling _ts() on both sides re-reads the
+        # clock, so the two differ whenever the test straddles a second boundary —
+        # a flake that fires roughly once every few hundred runs.
         path = str(tmp_path / "ru.txt")
-        s.save_rejected_users(path, {"alice": _ts(hours_ago=3)})
-        assert s.load_rejected_users(path)["alice"] == _ts(hours_ago=3)
+        banned_at = _ts(hours_ago=3)
+        s.save_rejected_users(path, {"alice": banned_at})
+        assert s.load_rejected_users(path)["alice"] == banned_at
 
     def test_load_skips_blank_lines(self, s, tmp_path):
         path = tmp_path / "ru.txt"
@@ -628,13 +632,248 @@ class TestGrabList:
         assert list(loaded.keys()) == [123]
         assert isinstance(list(loaded.keys())[0], int)
 
-    def test_load_corrupt_returns_empty(self, s, tmp_path):
+    # A journal that EXISTS but cannot be read is not "nothing was in flight".
+    # reconcile_in_flight short-circuits on an empty list before it ever queries
+    # slskd, so returning {} here resumed nothing while slskd was still holding
+    # the transfers — orphaning them and re-downloading the same albums on top.
+    def test_load_corrupt_raises(self, s, tmp_path):
         path = tmp_path / "gl.json"
         path.write_text("nope")
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
+
+    def test_load_noninteger_keys_raises(self, s, tmp_path):
+        # One unparseable album id used to discard every other in-flight album.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"notanint": {}, "7": {"title": "Real"}}))
+        with pytest.raises(RuntimeError, match="non-numeric album id"):
+            s.load_grab_list(str(path))
+
+    def test_load_wrong_toplevel_type_raises(self, s, tmp_path):
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps([1, 2, 3]))
+        with pytest.raises(RuntimeError, match="not an object of album ids"):
+            s.load_grab_list(str(path))
+
+    def test_load_unreadable_raises(self, s, tmp_path, monkeypatch):
+        # An I/O error on /data must not read as an empty journal either.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def boom(*a, **k):
+            raise OSError("EIO")
+
+        monkeypatch.setattr("builtins.open", boom)
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
+
+    def test_load_deleted_between_exists_and_open_is_empty(self, s, tmp_path, monkeypatch):
+        # A genuine "no journal" that merely raced with a delete stays an empty
+        # result — only an actual failure to read one is an error.
+        path = tmp_path / "gl.json"
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def gone(*a, **k):
+            raise FileNotFoundError(path)
+
+        monkeypatch.setattr("builtins.open", gone)
         assert s.load_grab_list(str(path)) == {}
 
-    def test_load_noninteger_keys_returns_empty(self, s, tmp_path):
+
+class TestGrabListEncoding:
+    def test_undecodable_journal_raises_with_the_actionable_message(self, s, tmp_path,
+                                                                   monkeypatch):
+        # A journal holding a byte that is invalid in the process's locale encoding
+        # (UTF-8 in the container) raises UnicodeDecodeError, which is a ValueError
+        # and NOT an OSError — catching only (JSONDecodeError, OSError) would let it
+        # escape without the "fix it or delete it" guidance. Raised directly rather
+        # than written as bytes, because which bytes are undecodable depends on the
+        # platform's locale encoding (cp1252 on the Windows dev box decodes anything).
         path = tmp_path / "gl.json"
-        path.write_text(json.dumps({"notanint": {}}))
-        # int() conversion raises ValueError -> caught -> empty
-        assert s.load_grab_list(str(path)) == {}
+        path.write_text(json.dumps({"1": {"title": "T"}}))
+
+        def undecodable(*a, **k):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+        monkeypatch.setattr("builtins.open", undecodable)
+        with pytest.raises(RuntimeError, match="Could not read the in-flight grab list"):
+            s.load_grab_list(str(path))
+
+
+# --------------------------------------------------------------------------- #
+# "Don't overwrite what you failed to load"
+#
+# Each of these files accumulates state over weeks (search-failure tallies, peer
+# blocks, auto-bans, rejection history). Their loaders return an empty structure
+# on failure and their savers later write the current state back over the file —
+# so a momentary read error used to become permanent loss: load {} -> run with
+# nothing -> save {} over months of tallies.
+# --------------------------------------------------------------------------- #
+class TestUnreadableFilesAreNotOverwritten:
+    def _deny_reads_of(self, monkeypatch, target):
+        real_open = open
+
+        def denied(path, *a, **k):
+            if str(path) == str(target):
+                raise PermissionError(13, "Permission denied", str(target))
+            return real_open(path, *a, **k)
+
+        monkeypatch.setattr("builtins.open", denied)
+
+    def test_denylist_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "dl.json"
+        real = {"1": {"failures": 3, "last_attempt": _ts(), "album_id": 1}}
+        s.save_search_denylist(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_search_denylist(str(path)) == {}      # empty guess
+        s.save_search_denylist(str(path), {})               # must be refused
+        monkeypatch.undo()
+        assert s.load_search_denylist(str(path)) == real    # still on disk
+
+    def test_blocklist_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "bl.json"
+        real = {"1|u": {"album_id": 1, "username": "u", "blocked_at": _ts()}}
+        s.save_download_blocklist(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_download_blocklist(str(path)) == {}
+        s.save_download_blocklist(str(path), {})
+        monkeypatch.undo()
+        assert s.load_download_blocklist(str(path)) == real
+
+    def test_bans_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "ru.txt"
+        banned_at = _ts()
+        s.save_rejected_users(str(path), {"alice": banned_at})
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_rejected_users(str(path)) == {}
+        s.save_rejected_users(str(path), {})
+        monkeypatch.undo()
+        assert s.load_rejected_users(str(path)) == {"alice": banned_at}
+
+    def test_rejections_save_refused_after_an_unreadable_load(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "rj.json"
+        real = {"alice": [_ts()]}
+        s.save_rejections(str(path), real)
+        self._deny_reads_of(monkeypatch, path)
+        assert s.load_rejections(str(path), 0) == {}
+        s.save_rejections(str(path), {})
+        monkeypatch.undo()
+        assert s.load_rejections(str(path), 0) == real
+
+    def test_a_corrupt_file_is_still_overwritable(self, s, tmp_path):
+        # Unparseable is NOT unreadable: the bytes were read and are unusable, so
+        # the tallies really are gone and a fresh save must go through. Refusing
+        # here would wedge the file permanently.
+        path = tmp_path / "dl.json"
+        path.write_text("{not json")
+        assert s.load_search_denylist(str(path)) == {}
+        fresh = {"9": {"failures": 1, "last_attempt": _ts(), "album_id": 9}}
+        s.save_search_denylist(str(path), fresh)
+        assert s.load_search_denylist(str(path)) == fresh
+
+    def test_an_absent_file_is_still_writable(self, s, tmp_path):
+        path = tmp_path / "dl.json"
+        assert s.load_search_denylist(str(path)) == {}
+        fresh = {"9": {"failures": 1, "last_attempt": _ts(), "album_id": 9}}
+        s.save_search_denylist(str(path), fresh)
+        assert s.load_search_denylist(str(path)) == fresh
+
+    def test_a_later_successful_load_lifts_the_refusal(self, s, tmp_path, monkeypatch):
+        # The guard must not be permanent: refresh_ignored_users re-loads the bans
+        # every cycle, so fixing the permissions self-heals without a restart.
+        path = tmp_path / "ru.txt"
+        s.save_rejected_users(str(path), {"alice": _ts()})
+        self._deny_reads_of(monkeypatch, path)
+        s.load_rejected_users(str(path))
+        monkeypatch.undo()
+        s.load_rejected_users(str(path))                      # succeeds -> lifts
+        s.save_rejected_users(str(path), {"bob": _ts()})
+        assert list(s.load_rejected_users(str(path))) == ["bob"]
+
+
+# --------------------------------------------------------------------------- #
+# Reading a persisted file: the three failures told apart
+# --------------------------------------------------------------------------- #
+class TestReadFileClassification:
+    def test_absent(self, s, tmp_path):
+        assert s.read_json_file(str(tmp_path / "nope.json"))[0] == s.persistence.ABSENT
+        assert s.read_text_file(str(tmp_path / "nope.txt"))[0] == s.persistence.ABSENT
+
+    def test_ok(self, s, tmp_path):
+        path = tmp_path / "f.json"
+        path.write_text(json.dumps({"a": 1}), encoding="utf-8")
+        state, value, error = s.read_json_file(str(path))
+        assert (state, value, error) == (s.persistence.OK, {"a": 1}, None)
+
+    def test_bad_json_is_corrupt_not_unreadable(self, s, tmp_path):
+        path = tmp_path / "f.json"
+        path.write_text("{not json", encoding="utf-8")
+        assert s.read_json_file(str(path))[0] == s.persistence.CORRUPT
+
+    def test_undecodable_bytes_are_corrupt_not_unreadable(self, s, tmp_path):
+        # The trap this helper exists to remove: UnicodeDecodeError is a
+        # ValueError and NOT an OSError, so hand-written handlers that catch
+        # OSError miss it and ones that catch ValueError may call it unreadable.
+        # It means the bytes WERE read and are unusable — corrupt, not unreadable.
+        path = tmp_path / "f.txt"
+        path.write_bytes(b"\xff\xfe\x00 not utf-8")
+        assert s.read_text_file(str(path))[0] == s.persistence.CORRUPT
+        assert s.read_json_file(str(path))[0] == s.persistence.CORRUPT
+
+    def test_oserror_is_unreadable(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "f.json"
+        path.write_text(json.dumps({"a": 1}), encoding="utf-8")
+
+        def denied(*a, **k):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr("builtins.open", denied)
+        state, value, error = s.read_json_file(str(path))
+        assert state == s.persistence.UNREADABLE
+        assert isinstance(error, OSError)
+
+    def test_delete_race_reads_as_absent(self, s, tmp_path, monkeypatch):
+        # exists() then open() is a race the callers used to have to remember.
+        path = tmp_path / "f.json"
+        path.write_text("{}", encoding="utf-8")
+
+        def gone(*a, **k):
+            raise FileNotFoundError(str(path))
+
+        monkeypatch.setattr("builtins.open", gone)
+        assert s.read_json_file(str(path))[0] == s.persistence.ABSENT
+
+
+class TestPersistedFilesAreUtf8:
+    """The persisted files are written with an explicit encoding rather than
+    whatever the locale happens to resolve to. The JSON ones are ASCII on disk
+    anyway (json.dump defaults to ensure_ascii=True), but rejected_users.txt and
+    failure_list.txt write Soulseek usernames and artist/album names RAW, and
+    those are routinely non-ASCII."""
+
+    def test_a_non_ascii_ban_roundtrips_as_utf8(self, s, tmp_path):
+        path = tmp_path / "ru.txt"
+        user = "Sigur Rós"
+        banned_at = _ts()
+        s.save_rejected_users(str(path), {user: banned_at})
+        raw = path.read_bytes()
+        # Byte-level: "o-acute" is \xc3\xb3 in UTF-8 but \xf3 in cp1252/latin-1, so
+        # this fails on any platform whose locale encoding is not UTF-8 if the
+        # explicit encoding is ever dropped. Newlines are normalised because
+        # Windows text mode translates \n to \r\n — a line-ending concern, not
+        # an encoding one.
+        assert "ó".encode("utf-8") in raw
+        assert raw.decode("utf-8").replace("\r\n", "\n") == f"{user}\t{banned_at}\n"
+        assert s.load_rejected_users(str(path)) == {user: banned_at}
+
+    def test_a_non_ascii_failure_line_is_written_as_utf8(self, s, tmp_path, monkeypatch):
+        path = tmp_path / "failures.txt"
+        monkeypatch.setattr(s, "failure_file_path", str(path))
+        monkeypatch.setattr(s, "delete_from_wanted", lambda _id: True)
+        s.reset_failure_list()
+        s.purge_failed_from_wanted(
+            [{"id": 1, "artistName": "Sigur Rós", "title": "Ágætis byrjun"}]
+        )
+        raw = path.read_bytes()
+        assert "ó".encode("utf-8") in raw and "Á".encode("utf-8") in raw
+        assert raw.decode("utf-8").replace("\r\n", "\n") == "Sigur Rós - Ágætis byrjun\n"

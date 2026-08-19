@@ -38,13 +38,19 @@ def _empty(folder):
                 os.remove(os.path.join(root, n))
 
 
-def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None):
+def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None,
+              log_tags=None):
     """Build a fake subprocess.run. Records the last call on `.calls`.
 
     empties=True simulates a confident beets import (move: yes) by deleting the
     audio from EVERY staging folder in the call; empties=False leaves it (a skip).
     raises, when set, is raised instead of returning (for timeout /
     FileNotFoundError paths).
+
+    log_tags maps a staging folder's BASENAME to the tag beets would append to the
+    `-l` log for it ("skip", "duplicate-keep", ...). beets writes a session banner
+    plus one line per unimported album, and appends to a log that survives across
+    runs — both of which the wrapper's tag parsing has to cope with.
     """
     calls = []
 
@@ -52,6 +58,14 @@ def _fake_run(*, returncode=0, stdout="", stderr="", empties=False, raises=None)
         calls.append((cmd, kwargs))
         if raises is not None:
             raise raises
+        if log_tags:
+            log = cmd[cmd.index("-l") + 1]
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("import started Sun Jul 26 22:57:59 2026\n")
+                for folder in _cmd_folders(cmd):
+                    tag = log_tags.get(os.path.basename(folder))
+                    if tag:
+                        fh.write(f"{tag} {folder}\n")
         if empties:
             for folder in _cmd_folders(cmd):
                 _empty(folder)
@@ -123,6 +137,94 @@ class TestBeetsImportAlbum:
         )
         with pytest.raises(RuntimeError, match="not installed"):
             s.beets_import_album(str(folder))
+
+
+class TestDuplicateOutcome:
+    """beets skips an album already in the library rather than importing it twice
+    (quiet mode answers its own duplicate prompt with "Skip new"), and says so ONLY
+    in the `-l` log — the staging folder looks exactly like a weak-match skip. These
+    cover splitting the two apart so a duplicate isn't parked as a metadata problem.
+    """
+
+    def test_duplicate_tag_returns_duplicate(self, s, tmp_path, monkeypatch):
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            log_tags={folder.name: "duplicate-keep"}))
+        assert s.beets_import_album(str(folder)) == "duplicate"
+        # Audio is left in place either way — the caller relocates it.
+        assert (folder / "01 Song.flac").exists()
+
+    def test_skip_tag_returns_needs_review(self, s, tmp_path, monkeypatch):
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            log_tags={folder.name: "skip"}))
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
+    def test_only_the_lines_this_run_appended_are_read(self, s, tmp_path, monkeypatch):
+        # The log is append-only and never pruned, so the same album can appear in
+        # it from a previous run with a different outcome. Reading the whole file
+        # would resurrect that stale tag.
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        (tmp_path / "needs_review.log").write_text(
+            f"duplicate-keep {folder}\n", encoding="utf-8")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            log_tags={folder.name: "skip"}))
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
+    def test_an_unsizeable_log_reads_no_tags_rather_than_a_stale_one(
+            self, s, tmp_path, monkeypatch):
+        # _log_size marks where THIS run's lines begin. When it can't be read, a 0
+        # offset would read the whole append-only log and apply the previous run's
+        # "duplicate-keep" as today's verdict — diverting the album to
+        # duplicates_dir, where an operator never reviews it. No tag is the safe
+        # answer; the album is parked for review as it would be with no log at all.
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        # An earlier run parked this album as an already-in-library duplicate.
+        (tmp_path / "needs_review.log").write_text(
+            f"duplicate-keep {folder}\n", encoding="utf-8")
+
+        real_getsize = os.path.getsize
+
+        def unsizeable(path):
+            if str(path).endswith("needs_review.log"):
+                raise OSError("EIO")
+            return real_getsize(path)
+
+        monkeypatch.setattr(s.os.path, "getsize", unsizeable)
+        # This run leaves the album in staging and logs no line of its own for it
+        # (beets stops walking at an error), so nothing overwrites the stale tag.
+        monkeypatch.setattr(s.subprocess, "run", _fake_run())
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
+    def test_an_untagged_album_in_a_tagged_run_is_needs_review(self, s, tmp_path, monkeypatch):
+        # beets stops walking at an error, so an album can be left in staging with
+        # no line of its own. Absent evidence of a duplicate, it needs review.
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        other = _make_staging(tmp_path, name="Other - Album (2021)")
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            log_tags={other.name: "duplicate-keep"}))
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
+    def test_an_unreadable_log_falls_back_to_needs_review(self, s, tmp_path, monkeypatch):
+        s.beets_config_dir = str(tmp_path / "nonexistent")
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run())
+        assert s.beets_import_album(str(folder)) == "needs_review"
+
+    def test_an_imported_album_is_never_reported_duplicate(self, s, tmp_path, monkeypatch):
+        # "duplicate-replace" means beets removed the old copy and imported this
+        # one. The staging folder is empty, which is the import signal, and the tag
+        # must not override it.
+        s.beets_config_dir = str(tmp_path)
+        folder = _make_staging(tmp_path)
+        monkeypatch.setattr(s.subprocess, "run", _fake_run(
+            empties=True, log_tags={folder.name: "duplicate-replace"}))
+        assert s.beets_import_album(str(folder)) == "imported"
 
 
 class TestRecoveryIdempotency:
@@ -333,6 +435,34 @@ class TestBatching:
         assert out["Good - Album (2020)"] == "imported"
         assert out["Skip - Album (2020)"] == "needs_review"
 
+    def test_batched_albums_get_their_own_log_tag(self, s, tmp_path, monkeypatch):
+        # A duplicate and a weak match left in staging by the SAME `beet` run look
+        # identical on disk; only the log tells them apart, and each album must read
+        # its OWN line out of the chunk that run appended.
+        s.beets_config_dir = str(tmp_path)
+        held = _make_staging(tmp_path, name="Held - Album (2020)")
+        dupe = _make_staging(tmp_path, name="Dupe - Album (2020)")
+        weak = _make_staging(tmp_path, name="Weak - Album (2020)")
+        monkeypatch.setattr(s.beets_import, "BEETS_BATCH_MAX", 8)
+        tags = {"Dupe - Album (2020)": "duplicate-keep", "Weak - Album (2020)": "skip"}
+
+        def on_call(cmd):
+            log = cmd[cmd.index("-l") + 1]
+            with open(log, "a", encoding="utf-8") as fh:
+                for folder in _cmd_folders(cmd):
+                    tag = tags.get(os.path.basename(folder))
+                    if tag:
+                        fh.write(f"{tag} {folder}\n")
+                    else:
+                        _empty(folder)
+
+        calls, out, errors = self._drive_coalesced(
+            s, monkeypatch, held, [dupe, weak], on_call)
+        assert not errors
+        assert sorted(_cmd_folders(calls[1])) == sorted([str(dupe), str(weak)])
+        assert out["Dupe - Album (2020)"] == "duplicate"
+        assert out["Weak - Album (2020)"] == "needs_review"
+
     def test_batch_size_is_capped(self, s, tmp_path, monkeypatch):
         monkeypatch.setattr(s.beets_import, "BEETS_BATCH_MAX", 2)
         folders = [_make_staging(tmp_path, name=f"A{i} - Album (2020)") for i in range(5)]
@@ -426,11 +556,14 @@ class TestBatching:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         monkeypatch.setattr(s.subprocess, "run", run)
-        s.beets_import._invoke_beets(["/a"], "/cfg")
-        s.beets_import._invoke_beets(["/a", "/b"], "/cfg")
-        s.beets_import._invoke_beets([f"/{i}" for i in range(8)], "/cfg")
+        def pending(*folders):
+            return [s.beets_import._PendingImport(f) for f in folders]
+
+        s.beets_import._invoke_beets(pending("/a"), "/cfg")
+        s.beets_import._invoke_beets(pending("/a", "/b"), "/cfg")
+        s.beets_import._invoke_beets(pending(*[f"/{i}" for i in range(8)]), "/cfg")
         # A caller-supplied budget caps it further (the shared fallback deadline).
-        s.beets_import._invoke_beets(["/a"], "/cfg", budget=120)
+        s.beets_import._invoke_beets(pending("/a"), "/cfg", budget=120)
         assert seen == [900, 1800, 3600, 120]
 
     def test_failed_batch_retries_share_one_deadline(self, s, tmp_path, monkeypatch):

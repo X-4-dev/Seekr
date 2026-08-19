@@ -110,10 +110,44 @@ def _default_cache_path() -> Path:
 
 
 @dataclass(slots=True)
+class SpotifyTrack:
+    """One playlist entry, with the identifiers the response already carries.
+
+    Measured present at 100% on page 1 of a real playlist: the artist uri,
+    the track uri, albumOfTrack.uri and trackDuration. fetch_playlist used to
+    keep (artist_names, title) and drop all four -- and the artist uri is the
+    one that resolves 85.7% of a playlist to an MBID through MusicBrainz's
+    url relationships, with no name used at any point.
+
+    Every identifier is optional: an entry that carries none is still
+    importable by name, which is what happens today.
+    """
+    artist_names: list[str]
+    title: str
+    artist_uris: list[str] = field(default_factory=list)
+    track_uri: Optional[str] = None
+    album_uri: Optional[str] = None
+    duration_ms: Optional[int] = None
+
+    @property
+    def artist_ids(self) -> list[str]:
+        """Bare Spotify artist ids, for
+        ``/ws/2/url?resource=https://open.spotify.com/artist/{id}``."""
+        return [u.rsplit(":", 1)[-1] for u in self.artist_uris if u]
+
+    @property
+    def duration_s(self) -> Optional[int]:
+        """Seconds, which is what the track bridge's duration gate compares."""
+        if self.duration_ms is None:
+            return None
+        return int(round(self.duration_ms / 1000))
+
+
+@dataclass(slots=True)
 class SpotifyPlaylist:
     playlist_id: str
     name: Optional[str]  # best-effort; None when the API/page didn't yield one
-    tracks: list[tuple[list[str], str]] = field(default_factory=list)
+    tracks: list[SpotifyTrack] = field(default_factory=list)
     total: int = 0
     truncated: bool = False
 
@@ -150,7 +184,7 @@ class SpotifyScrapeClient:
     # ------------------------------------------------------------------
 
     def fetch_playlist(self, playlist_id: str) -> SpotifyPlaylist:
-        """Return every (artist_names, title) pair of a public playlist.
+        """Return every track of a public playlist as a `SpotifyTrack`.
 
         Uses the cached session when present; on a 401/403 at any page the
         session is recaptured once and the failed page retried. Raises
@@ -185,14 +219,33 @@ class SpotifyScrapeClient:
                 )
             for item in content.get("items") or []:
                 data = (item.get("itemV2") or {}).get("data") or {}
+                artist_items = (data.get("artists") or {}).get("items") or []
                 artists = [
-                    name
-                    for a in ((data.get("artists") or {}).get("items") or [])
+                    name for a in artist_items
                     if (name := (a.get("profile") or {}).get("name"))
                 ]
                 title = data.get("name")
-                if title and artists:
-                    result.tracks.append((artists, title))
+                if not (title and artists):
+                    continue
+                # Everything below is already in the response and was being
+                # discarded one line before the name was kept. No extra
+                # request is involved.
+                duration = (data.get("trackDuration") or {}).get(
+                    "totalMilliseconds")
+                result.tracks.append(SpotifyTrack(
+                    artist_names=artists,
+                    title=title,
+                    # NB: not `uri` -- a walrus in a comprehension binds in
+                    # the ENCLOSING scope, and `uri` here is the playlist uri
+                    # the next page is fetched with. Shadowing it made page 2
+                    # query None while page 1 looked fine.
+                    artist_uris=[au for a in artist_items
+                                 if (au := a.get("uri"))],
+                    track_uri=data.get("uri"),
+                    album_uri=(data.get("albumOfTrack") or {}).get("uri"),
+                    duration_ms=(duration if isinstance(duration, int)
+                                 else None),
+                ))
             offset += PAGE_SIZE
 
         result.total = total or 0

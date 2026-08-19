@@ -1,0 +1,138 @@
+{# The queue list: seekr's own wanted groups with the downloader's live
+   per-album state hung off each row. Swapped wholesale by the remove-selected
+   action and by the slow (5-minute) full refresh, so everything here has to
+   re-initialise cleanly. The 15s tick does NOT come through here — it patches
+   badges in place from JSON. See _queue_scripts.html. #}
+{% if not live.configured %}
+<div class="notice">Downloader not configured — set <code>SOULARR_URL</code> to
+  see live state. The wanted list below is seekr's own record.</div>
+{% elif not live.reachable %}
+<div class="error-box">Downloader unreachable: {{ live.error }}. Showing seekr's
+  wanted list without live state.</div>
+{% elif not live.supported %}
+{# A missing endpoint is an older downloader, not a fault — a notice, not an
+   error box. #}
+<div class="notice">{{ live.error }}. Showing seekr's wanted list without live
+  state.</div>
+{% elif live.stale %}
+{# Reachable, and answering, but with a snapshot too old to believe: the daemon
+   writes that file and the API server merely serves it, so a dead daemon keeps
+   the last snapshot being served forever. Say so rather than showing its
+   contents — and a notice, not an error box, since nothing here has failed
+   from seekr's side. #}
+<div class="notice">{{ live.error }}. Showing seekr's wanted list without live
+  state.</div>
+{% endif %}
+{% if not groups %}
+  <div class="empty">Nothing wanted yet. Open an artist and mark albums wanted.</div>
+{% else %}
+<div class="wanted-summary">
+  <strong>{{ total }}</strong> wanted release{{ '' if total == 1 else 's' }}
+  across <strong>{{ groups|length }}</strong> artist{{ '' if groups|length == 1 else 's' }}
+  {% if show_live %}
+  {# One element, both phrasings, so the 15s poll can keep this figure honest
+     without waiting for the next full refresh. #}
+  <span class="queue-inflight">
+    {%- if in_flight %} — <strong>{{ in_flight }}</strong> with the downloader now
+    {%- else %} — none with the downloader yet{% endif %}
+  </span>
+  {% endif %}
+</div>
+<form class="wanted-form"
+      hx-post="/ui/wanted/remove" hx-target="#queue-list" hx-swap="innerHTML"
+      hx-confirm="Remove the selected releases from your wanted list?">
+  <div class="wanted-toolbar">
+    <label class="inline">
+      <input type="checkbox" id="select-all-wanted"> Select all
+    </label>
+    <button type="button" class="link" id="toggle-all-wanted" aria-expanded="false"
+            title="Show or hide every artist's wanted releases">Show all</button>
+    {# Quiet variant, and inert until something is actually selected — it was
+       the brightest element on the page while it had nothing to act on.
+       Starts disabled because nothing is checked on first render; the
+       selection handler in _queue_scripts.html keeps it in step. #}
+    <button type="submit" class="danger danger--quiet"
+            id="remove-selected-wanted" disabled>Remove selected</button>
+    <a class="wanted-export" href="/ui/wanted.txt" download
+       title="Download the wanted list as plain text">Export .txt</a>
+  </div>
+  {# Drag a handle to reorder the queue; the new order is posted to
+     /ui/wanted/reorder and persisted as each artist's manual priority. #}
+  <div id="wanted-groups">
+  {% for artist_name, albums in groups %}
+  <section class="wanted-group collapsed" data-artist-id="{{ albums[0].artistId }}">
+    <h2>
+      <span class="wanted-group__drag" aria-label="Drag to reorder"
+            title="Drag to reorder the queue">⠿</span>
+      <label class="wanted-check wanted-group__check"
+             title="Select all wanted releases for this artist">
+        <input type="checkbox" class="select-all-group">
+      </label>
+      {# Clicking the artist name collapses/expands its release list, the same
+         way the per-album "tracks" button toggles its panel. #}
+      <button type="button" class="link wanted-group__toggle" aria-expanded="false"
+              title="Show or hide this artist's wanted releases">
+        <span class="wanted-group__caret" aria-hidden="true"></span>
+        <span class="wanted-group__artist">{{ artist_name }}</span>
+      </button>
+      <span class="muted count">({{ albums|length }})</span>
+      {# Roll the group's live states up to the header so a collapsed artist
+         still says whether anything of theirs is moving. #}
+      {% set live_here = albums | selectattr('id', 'in', states) | list %}
+      {% if show_live and live_here %}
+      <span class="badge running queue-group__live">{{ live_here|length }} in flight</span>
+      {% endif %}
+      <a class="wanted-group__link" href="/ui/artists/{{ albums[0].artistId }}">view artist</a>
+    </h2>
+    <ul>
+      {% for al in albums %}
+      {% set st = states.get(al.id) %}
+      {# data-album-id is the hook the 15s badge poll patches through; see
+         _queue_scripts.html. #}
+      <li class="wanted-item" data-album-id="{{ al.id }}">
+        <label class="wanted-check">
+          <input type="checkbox" name="album_ids" value="{{ al.id }}">
+        </label>
+        <div class="wanted-item__body">
+          <div class="wanted-item__head">
+            <span class="wanted-item__title">{{ al.title }}</span>
+            {% if al.releaseDate %}<span class="wanted-item__year">{{ al.releaseDate[:4] }}</span>{% endif %}
+            {# The state badge. Present on every row so the column reads as one
+               list: rows the downloader has never seen say "Waiting". Only
+               rendered when live state is actually available — against an
+               unreachable or older Soularr the column would be a wall of
+               meaningless "Waiting". #}
+            {% if show_live %}
+            <span class="{{ st.css if st else 'badge' }} queue-state"
+                  {% if st and st.percent is not none %}title="{{ st.percent }}% of {{ st.files }} file{{ '' if st.files == 1 else 's' }} transferred"{% endif %}>{{ st.label if st else 'Waiting' }}</span>
+            {% if st and st.percent is not none %}
+            <span class="queue-progress" aria-hidden="true">
+              <span class="queue-progress__bar" style="width: {{ st.percent }}%"></span>
+            </span>
+            {# aria-hidden: this sits inside the list's aria-live region and is
+               repainted every 15s, so leaving it exposed made a screen reader
+               read a changing percentage aloud on every tick. The badge beside
+               it carries the state that actually matters, and announces only
+               when it genuinely changes. #}
+            <span class="muted queue-progress__pct" aria-hidden="true">{{ st.percent }}%</span>
+            {% endif %}
+            {% endif %}
+            <span class="badge">{{ al.release_type }}</span>
+            {# hx-confirm is inherited from the remove-form; cancel it here so
+               opening the track list doesn't prompt to remove the album. #}
+            <button type="button" class="link tracks-toggle wanted-item__tracks"
+                    aria-expanded="false"
+                    hx-get="/ui/albums/{{ al.id }}/tracks"
+                    hx-target="#wtracks-{{ al.id }}" hx-swap="innerHTML"
+                    hx-confirm="unset">tracks</button>
+          </div>
+          <div id="wtracks-{{ al.id }}" class="wanted-tracks"></div>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+  </div>
+</form>
+{% endif %}

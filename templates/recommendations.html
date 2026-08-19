@@ -14,13 +14,36 @@
   {% include "_add_status.html" %}
 </div>
 
+{% if is_admin %}
+{# Outside the empty-state branch on purpose: it is the swap target for the
+   backfill button below, and it must still be here on the next page view — a
+   successful backfill produces recommendations, which takes the empty state
+   (and any target inside it) away. #}
+<div aria-live="polite">
+  {% include "_similar_backfill_status.html" %}
+</div>
+{% endif %}
+
 {% if recs %}
 <ul id="rec-list" class="rec-list">
   {% include "_recommendations_rows.html" %}
 </ul>
 {% else %}
-<p class="muted">No recommendations yet. Once your artists' related-artist lists
-  are built (they fill in as artists sync, or run the similar-graph backfill),
-  the ones you don't own will surface here.</p>
+{# The empty state carries the remedy it names. It used to say "run the
+   similar-graph backfill" and offer no way to do so, which just relocated the
+   work to a host-side script. #}
+<div class="empty">
+  <p>No recommendations yet. These fill in as your artists sync, or you can
+     build the similar-artist graph now.</p>
+  {% if is_admin %}
+  <div class="empty__action">
+    <button class="ghost" type="button"
+            hx-post="/ui/recommendations/backfill"
+            hx-target="#similar-backfill-status" hx-swap="outerHTML">
+      Build the similar-artist graph
+    </button>
+  </div>
+  {% endif %}
+</div>
 {% endif %}
 {% endblock %}

@@ -2,17 +2,19 @@
 # scripts, README). Everything below is runtime/generated and must NOT be
 # committed — it includes downloaded (copyrighted) music.
 
-# Shared transfer dirs (downloaded audio, moved/imported albums, review queue).
-# All three live under a SINGLE parent (media/) that is bind-mounted once, so moves
-# between them are intra-mount renames instead of cross-mount (EXDEV) copies — the
-# recommended prod layout. Ignore contents but keep the dirs present via .gitkeep so
-# the bind mount resolves.
+# Shared transfer dirs (downloaded audio, moved/imported albums, review queue, and
+# albums beets refused as already-in-library). All live under a SINGLE parent
+# (media/) that is bind-mounted once, so moves between them are intra-mount renames
+# instead of cross-mount (EXDEV) copies — the recommended prod layout. Ignore
+# contents but keep the dirs present via .gitkeep so the bind mount resolves.
 media/slskd_downloads/*
 !media/slskd_downloads/.gitkeep
 media/completed/*
 !media/completed/.gitkeep
 media/to_review/*
 !media/to_review/.gitkeep
+media/duplicates/*
+!media/duplicates/.gitkeep
 
 # Build/run logs.
 build.log
@@ -39,6 +41,16 @@ agent-music/*
 # Box-specific compose override that repoints the collection-agent's /music at
 # the real local collection (e.g. ./media/completed). Local wiring, not scaffolding.
 docker-compose.agent.local.yml
+
+# e2e-harness: the scripts are tracked, everything they PRODUCE is not.
+#   beets-scratch/ holds copies of real albums (copyrighted audio, ~365MB per
+#     probe) written by beets_probe.py's isolated-import runs
+#   screenshots/ is browser output, regenerable and full of library contents
+#   transfers_*.json are slskd snapshots carrying real Soulseek peer usernames
+e2e-harness/beets-scratch/
+e2e-harness/screenshots/
+e2e-harness/transfers_*.json
+e2e-harness/*.bak.*
 
 # Keep the empty shared dirs present on a fresh checkout so compose's bind
 # mount resolves.

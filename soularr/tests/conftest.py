@@ -29,6 +29,9 @@ _DEFAULT_GLOBALS = {
     # legacy music_tag import path byte-for-byte; the beets tests set these explicitly.
     "use_beets": False,
     "needs_review_dir": None,
+    # Optional divert for albums beets refuses as already-in-library. None = fall
+    # back to needs_review_dir, which is what an install without the key does.
+    "duplicates_dir": None,
     "beets_config_dir": "/data/beets",
     # Staging-guard quarantine. Empty in the suite = log-only, so existing tests see
     # the pre-guard behaviour byte-for-byte; guard tests set it explicitly.
@@ -43,6 +46,10 @@ _DEFAULT_GLOBALS = {
     "stalled_speed_polls": 12,
     "vanished_transfer_polls": 6,
     "slskd_url_base": "/",
+    # Availability-probe cache window. Long enough that a test making many failure
+    # calls probes once, short enough to stay a real cache; the availability tests
+    # drive it explicitly.
+    "slskd_health_interval": 15,
     "ignored_users": [],
     "download_filtering": False,
     "use_extension_whitelist": False,
@@ -133,6 +140,17 @@ def reset_state(monkeypatch, tmp_path):
         # Use copies for mutable containers so tests can't leak into each other.
         monkeypatch.setattr(soularr, name, list(value) if isinstance(value, list) else value)
 
+    # A healthy stand-in slskd for every test. The availability gate (see
+    # slskd_client.slskd_available) probes the client before admitting albums or
+    # accounting a failure, so without a client here every test would run against
+    # the unconfigured proxy and read as "slskd is down". Tests that want an outage
+    # install their own failing mock and call invalidate_slskd_health().
+    monkeypatch.setattr(soularr, "slskd", MagicMock())
+    soularr.invalidate_slskd_health()
+    # Module-level set, so a disrupted-search marker would otherwise leak into
+    # every later test and silently stop albums being dropped.
+    soularr.clear_all_search_disruptions()
+
     # Runtime caches.
     monkeypatch.setattr(soularr, "search_cache", {})
     monkeypatch.setattr(soularr, "folder_cache", {})
@@ -175,6 +193,19 @@ def reset_state(monkeypatch, tmp_path):
     soularr.pause_event.clear()
     soularr.wake_event.clear()
     monkeypatch.setattr(soularr, "_last_control_nonce", None)
+
+    # Paths whose load failed unreadably, so saves to them are refused. A
+    # module-level set like the caches above, so reset it too — otherwise a test
+    # that marks a path leaks a refusal into every later test using that path.
+    monkeypatch.setattr(soularr.persistence, "_unread_paths", set())
+
+    # Stats entry points that have already logged a failure at warning. Also a
+    # module-level set, so reset it or the first test to trip one silences the
+    # warning for every test after it.
+    monkeypatch.setattr(soularr.stats, "_warned_failures", set())
+    # Read-path outage flag. Reset too, or a test that trips a read failure
+    # suppresses the first-failure warning for every test after it.
+    monkeypatch.setattr(soularr.stats, "_read_failing", False)
 
     # Never actually sleep.
     monkeypatch.setattr(soularr.time, "sleep", lambda *a, **k: None)

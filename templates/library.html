@@ -14,6 +14,10 @@
   </div>
 </div>
 
+{# Loaded after first paint so the index never waits on the downloader probe.
+   Stays empty unless something actually needs attention. #}
+<div hx-get="/ui/partials/status-strip" hx-trigger="load" hx-swap="innerHTML"></div>
+
 {# The search box lives inside #filters so every control can hx-include the
    form and compose its filters. Genres now have their own subpage (reached
    from the A–Z rail's "Genres" tab); an active genre filter rides along as

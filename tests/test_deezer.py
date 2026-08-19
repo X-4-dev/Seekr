@@ -22,7 +22,10 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
+from sources import SourceUnavailable
+from sources.lookupcache import clear_all_caches
 from sources.deezer import DeezerClient, DeezerError
+from tests.test_base_client import _FakeResp, _FakeSession
 
 
 def _make_client() -> DeezerClient:
@@ -133,6 +136,29 @@ class ListAlbumsTest(unittest.TestCase):
             out = list(client.list_albums_with_catalog(123))
         self.assertEqual([a.title for a, _ in out], ["A", "B"])
 
+    def test_edge_403_mid_pagination_is_retried_not_fatal(self):
+        """Deezer's edge answers an IP-reputation block with 403 + an HTML
+        "Access Denied" body (app-level errors come back as 200 + an error
+        envelope, so a 403 from api.deezer.com is never an auth failure).
+        That block lands most often on page 2+, because only artists with
+        >100 releases paginate at all. It must back off and retry rather
+        than abort the whole discography."""
+        client = _make_client()
+        page1 = {"data": [{"id": 1, "title": "A", "record_type": "album"}],
+                 "next": "https://api.deezer.com/artist/1/albums?limit=100&index=100"}
+        page2 = {"data": [{"id": 2, "title": "B", "record_type": "album"}]}
+        session = _FakeSession([
+            _FakeResp(200, page1),
+            _FakeResp(403, text="<HTML><H1>Access Denied</H1>"),
+            _FakeResp(200, page2),
+        ])
+        client._pool._lanes[0].session = session
+        with patch("sources.time.sleep"):
+            out = list(client.list_albums_with_catalog(1))
+        self.assertEqual([a.title for a, _ in out], ["A", "B"])
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(client.rate_limit_hits, 1)
+
     def test_raises_on_transport_failure(self):
         """get_json returns None on HTTP/transport failure. The album listing
         must surface that as an exception so sync_artist refuses to stamp
@@ -225,6 +251,72 @@ class FetchTracksTest(unittest.TestCase):
         # Second request follows the absolute `next` URL verbatim.
         self.assertEqual(get.call_args.args[0], page1["next"])
 
+    def test_falls_back_to_the_album_payloads_inline_tracklist(self):
+        # Deezer answers /album/{id}/tracks with a DataException for albums
+        # whose tracklist it will still hand over inline on /album/{id}.
+        # Real case: album 10543632 ('Touched'), 5 tracks.
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"error": {"type": "DataException", "message": "no data",
+                                  "code": 800}}
+            return {"nb_tracks": 2, "tracks": {"data": [
+                {"title": "You Mean So Much To Me"},
+                {"title": "Second"},
+            ]}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            tracks = client.fetch_tracks(10543632)
+        self.assertEqual([t.title for t in tracks],
+                         ["You Mean So Much To Me", "Second"])
+        # The inline payload carries no disk/position, so number sequentially.
+        self.assertEqual([t.position for t in tracks], [1, 2])
+        self.assertTrue(all(t.medium_number == 1 for t in tracks))
+
+    def test_fallback_returns_none_when_album_has_no_inline_tracks(self):
+        # Album resolves and even reports nb_tracks, but Deezer holds no
+        # tracklist for it anywhere. Not recoverable — must stay None so the
+        # album is retried rather than stamped empty.
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"data": []}
+            return {"nb_tracks": 4, "tracks": {"data": []}}
+
+        with patch.object(client, "get", side_effect=fake_get):
+            self.assertIsNone(client.fetch_tracks(1265503))
+
+    def test_fallback_returns_none_when_album_itself_is_gone(self):
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            return {"error": {"type": "DataException", "message": "no data",
+                              "code": 800}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            self.assertIsNone(client.fetch_tracks(1023156811))
+
+    def test_no_fallback_request_when_the_tracks_endpoint_succeeds(self):
+        client = _make_client()
+        body = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}]}
+        with patch.object(client, "get", return_value=body) as g:
+            client.fetch_tracks(1)
+        self.assertEqual(g.call_count, 1)
+
+    def test_no_fallback_after_a_partial_pagination_failure(self):
+        # A mid-pagination failure means we already hold a partial list; the
+        # inline payload is capped and would silently truncate the album.
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        with patch.object(client, "get", side_effect=[page1, None]) as g:
+            self.assertIsNone(client.fetch_tracks(1))
+        self.assertEqual(g.call_count, 2)
+
     def test_partial_page_failure_returns_none(self):
         """A failed page mid-pagination must yield None, not a truncated
         list — a partial save would be stamped tracks_synced_at and the
@@ -233,6 +325,29 @@ class FetchTracksTest(unittest.TestCase):
         page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
                  "next": "https://api.deezer.com/album/1/tracks?index=200"}
         with patch.object(client, "get", side_effect=[page1, None]):
+            self.assertIsNone(client.fetch_tracks(1))
+
+    def test_partial_page_error_envelope_returns_none(self):
+        """Same contract as test_partial_page_failure_returns_none, for the
+        other way Deezer reports a fault: 200 OK + an error envelope (that is
+        how quota exhaustion arrives). The envelope carries no "data" key, so
+        without an explicit check the page adds no tracks, "next" is absent,
+        the loop exits normally and the page-1 tracks are returned as if
+        complete — then saved and stamped tracks_synced_at, never retried.
+        Only Deezer paginates tracks, so only Deezer is exposed to this."""
+        client = _make_client()
+        page1 = {"data": [{"title": "One", "disk_number": 1, "track_position": 1}],
+                 "next": "https://api.deezer.com/album/1/tracks?index=200"}
+        envelope = {"error": {"code": 4, "message": "Quota limit exceeded",
+                              "type": "Exception"}}
+        with patch.object(client, "get", side_effect=[page1, envelope]):
+            self.assertIsNone(client.fetch_tracks(1))
+
+    def test_error_envelope_on_first_page_returns_none(self):
+        client = _make_client()
+        envelope = {"error": {"code": 800, "message": "no data",
+                              "type": "DataException"}}
+        with patch.object(client, "get", return_value=envelope):
             self.assertIsNone(client.fetch_tracks(1))
 
     def test_none_when_no_data(self):
@@ -341,5 +456,265 @@ class GetArtistMetaTest(unittest.TestCase):
         self.assertIsNone(self._meta(None))
 
 
+_TRACK_BODY = {
+    "id": 3135556,
+    "isrc": "GBDUW0000059",
+    "title": "Harder Better Faster Stronger",
+    "duration": 224,
+    "artist": {"id": 27, "name": "Daft Punk"},
+    "album": {"id": 302127},
+}
+
+# Deezer reports "no such item" as HTTP 200 with this envelope, so get_json
+# hands it back as a success. Code 800 is DataException -- a real answer.
+_NOT_FOUND_BODY = {
+    "error": {"type": "DataException", "message": "no data", "code": 800},
+}
+
+# Any OTHER error code is a fault, not an answer. Quota exhaustion arrives
+# this way, and reading it as "this ISRC does not exist" would turn an outage
+# into evidence -- the exact failure mode Stage 1 must never have.
+_QUOTA_BODY = {
+    "error": {"type": "Exception", "message": "Quota limit exceeded",
+              "code": 4},
+}
+
+
+class _CacheIsolated(unittest.TestCase):
+    """Base for tests of the cached identifier lookups.
+
+    Lookup results are cached process-wide (sources/lookupcache.py), so a
+    value cached by one test would be served to the next and the fake `get`
+    would never run -- making a test pass while asserting nothing. Clearing
+    per test keeps each one honest about the requests it actually makes.
+    """
+
+    def setUp(self):
+        clear_all_caches()
+
+
+class TrackByIsrcTest(_CacheIsolated):
+    """Deezer's only Stage 1 key -- /album/upc: was dropped at 46.7%.
+    Measured 100% answered at n=30."""
+
+    def test_returns_normalized_track(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_TRACK_BODY):
+            self.assertEqual(client.track_by_isrc("GBDUW0000059"), {
+                "track_id": 3135556,
+                "isrc": "GBDUW0000059",
+                "title": "Harder Better Faster Stronger",
+                "duration": 224,
+                "artist_id": 27,
+                "artist_name": "Daft Punk",
+                "album_id": 302127,
+            })
+
+    def test_data_not_found_envelope_is_a_clean_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertIsNone(client.track_by_isrc("ZZZZZ0000000"))
+
+    def test_other_error_envelope_raises(self):
+        """Quota exhaustion is an outage wearing a 200. Treating it as "no
+        such ISRC" would let Stage 1 record a refusal it never earned."""
+        client = _make_client()
+        with patch.object(client, "get", return_value=_QUOTA_BODY):
+            with self.assertRaises(SourceUnavailable):
+                client.track_by_isrc("GBDUW0000059")
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.track_by_isrc("GBDUW0000059")
+
+    def test_isrc_is_normalized_before_the_request(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen["url"] = url
+            return _TRACK_BODY
+
+        with patch.object(client, "get", side_effect=fake):
+            client.track_by_isrc(" gbduw-0000059 ")
+        self.assertEqual(seen["url"], "/track/isrc:GBDUW0000059")
+
+    def test_blank_isrc_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.track_by_isrc(""))
+        get.assert_not_called()
+
+    def test_track_without_an_artist_is_not_an_answer(self):
+        """The artist id is the whole payload of the bridge."""
+        client = _make_client()
+        body = dict(_TRACK_BODY, artist={})
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.track_by_isrc("GBDUW0000059"))
+
+
+class GetTrackTest(_CacheIsolated):
+    def test_returns_normalized_track(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_TRACK_BODY):
+            self.assertEqual(
+                client.get_track(3135556)["isrc"], "GBDUW0000059")
+
+    def test_not_found_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertIsNone(client.get_track(1))
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.get_track(1)
+
+
+class SearchTrackTest(_CacheIsolated):
+    """The first half of the section 5.10 bridge. Returns CANDIDATES: the
+    caller accepts one only if its duration is within tolerance, which is
+    what keeps the decision a countable threshold rather than a name
+    judgement."""
+
+    def test_builds_the_fielded_query_the_probe_measured(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen.update({"url": url, "params": params})
+            return {"data": [_TRACK_BODY]}
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_track("Da Funk", "Daft Punk")
+        self.assertEqual(seen["url"], "/search/track")
+        self.assertEqual(
+            seen["params"]["q"], 'artist:"Daft Punk" track:"Da Funk"')
+
+    def test_returns_every_usable_candidate_in_order(self):
+        client = _make_client()
+        second = dict(_TRACK_BODY, id=2, duration=300)
+        with patch.object(
+            client, "get", return_value={"data": [_TRACK_BODY, second]}
+        ):
+            got = client.search_track("x", "y")
+        self.assertEqual([t["track_id"] for t in got], [3135556, 2])
+
+    def test_quotes_are_neutralized(self):
+        """An unescaped quote breaks the fielded query and Deezer silently
+        returns unrelated results -- a wrong answer, not an error."""
+        client = _make_client()
+        seen = {}
+
+        def fake(url, params=None):
+            seen["params"] = params
+            return {"data": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_track('12" Mix', 'The "Band"')
+        self.assertNotIn('12" Mix', seen["params"]["q"])
+        self.assertEqual(seen["params"]["q"].count('"'), 4)
+
+    def test_no_results_returns_empty_list(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"data": []}):
+            self.assertEqual(client.search_track("x", "y"), [])
+
+    def test_data_not_found_envelope_returns_empty_list(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_NOT_FOUND_BODY):
+            self.assertEqual(client.search_track("x", "y"), [])
+
+    def test_other_error_envelope_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_QUOTA_BODY):
+            with self.assertRaises(SourceUnavailable):
+                client.search_track("x", "y")
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.search_track("x", "y")
+
+    def test_malformed_entry_does_not_lose_the_good_ones(self):
+        client = _make_client()
+        body = {"data": [{"id": None}, {"id": 5, "artist": {}}, _TRACK_BODY]}
+        with patch.object(client, "get", return_value=body):
+            got = client.search_track("x", "y")
+        self.assertEqual([t["track_id"] for t in got], [3135556])
+
+    def test_blank_terms_make_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertEqual(client.search_track("", "Artist"), [])
+            self.assertEqual(client.search_track("Title", ""), [])
+        get.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackDurationTest(unittest.TestCase):
+    """Deezer serves a duration in the very payload the parser already reads.
+
+    `/album/{id}/tracks` returns `"duration": 320` alongside `disk_number`,
+    `track_position` and `title`, and the parser took the other three and
+    dropped this one. Stage 3 was recorded as unbuildable because
+    `RemoteTrack` had no duration to compare — the data was there and paid
+    for the whole time.
+    """
+
+    def test_the_duration_is_kept(self):
+        client = _make_client()
+        body = {"data": [{"title": "One More Time", "disk_number": 1,
+                          "track_position": 1, "duration": 320}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(302127)
+        self.assertEqual(tracks[0].duration_s, 320)
+
+    def test_a_missing_duration_is_None_not_zero(self):
+        """Zero is a duration; None is the absence of one. Stage 3 skips a
+        track it cannot compare, and a zero would compare — wrongly, against
+        every other zero."""
+        client = _make_client()
+        body = {"data": [{"title": "X", "disk_number": 1, "track_position": 1}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_an_unparsable_duration_is_None_rather_than_an_exception(self):
+        client = _make_client()
+        body = {"data": [{"title": "X", "duration": "not a number"}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_the_inline_fallback_keeps_it_too(self):
+        """The fallback path is a second parser of the same shape. It dropped
+        position handling once already, which is why it has its own test."""
+        client = _make_client()
+
+        def fake_get(path, params=None):
+            if path.endswith("/tracks"):
+                return {"error": {"type": "DataException", "code": 800}}
+            return {"tracks": {"data": [{"title": "A", "duration": 210}]}}
+
+        with patch.object(client, "get", side_effect=fake_get), \
+                self.assertLogs("sources.deezer", level="WARNING"):
+            tracks = client.fetch_tracks(10543632)
+        self.assertEqual(tracks[0].duration_s, 210)
+
+    def test_a_zero_duration_is_None(self):
+        """Deezer returns `"duration": 0` for tracks it has no length for.
+        Kept as 0 it would compare equal to every other zero-length track and
+        agree with all of them."""
+        client = _make_client()
+        body = {"data": [{"title": "X", "duration": 0}]}
+        with patch.object(client, "get", return_value=body):
+            tracks = client.fetch_tracks(1)
+        self.assertIsNone(tracks[0].duration_s)

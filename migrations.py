@@ -737,6 +737,598 @@ def _m018_artist_similar(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m019_album_source_id_indexes(conn: sqlite3.Connection) -> None:
+    """Indexes for the scan's global album-id lookup.
+
+    The scan's per-artist tiers can only see the bound artist's rows, so a
+    release filed under a different contributor is invisible to them. The
+    global lookup resolves an album by source id across the whole library,
+    which without these is a full scan of ~1.4M rows per unmatched album.
+
+    Partial (``WHERE ... IS NOT NULL``) because most rows hold at most one of
+    the three: roughly half the library has no release-group id at all, and
+    the Discogs/Deezer columns are sparser still.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_albums_deezer_album_id
+            ON albums(deezer_album_id)
+            WHERE deezer_album_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_discogs_master_id
+            ON albums(discogs_master_id)
+            WHERE discogs_master_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_mb_release_group_id
+            ON albums(mb_release_group_id)
+            WHERE mb_release_group_id IS NOT NULL;
+        """
+    )
+
+
+def _m020_album_release_key(conn: sqlite3.Connection) -> None:
+    """A per-row "which release is this" key, so tallies can count releases
+    rather than rows.
+
+    An album is filed once per credited artist (UNIQUE(artist_id,
+    normalized_title)), which is what makes an artist page work — a
+    collaboration has to appear under each contributor. The cost is that a
+    release with N credited artists occupies N rows, so counting rows
+    over-reports the library. On the production DB that is ~7.8k of 76.6k
+    owned rows: compilations and classical anthologies credit up to ten
+    artists apiece.
+
+    The key is the first source release id the row carries, in
+    MusicBrainz > Discogs > Deezer order, falling back to the row's own id so
+    a row with no ids at all stays distinct from every other row (two albums
+    that merely share a title are NOT the same release). The prefixes keep the
+    id spaces from colliding — Discogs master 42 and Deezer album 42 are
+    unrelated.
+
+    The column is VIRTUAL (ALTER TABLE cannot add a STORED one) and costs
+    nothing at write time; the indexes materialize it. Both are needed:
+    COUNT(DISTINCT <expression>) builds a temp b-tree over every row (~35s at
+    1.4M rows), while GROUP BY over these indexes is an ordered index-only
+    scan (~0.5s). The (owned, release_key) index makes the owned tally a range
+    scan of just the owned rows.
+
+    Deliberately NOT a merge: dedupe.py collapses duplicate *rows*, and these
+    are not duplicates — each is a real credit that must keep showing on its
+    artist's page. This only changes how they are counted.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN release_key TEXT
+            GENERATED ALWAYS AS (
+                COALESCE(
+                    'mb:' || mb_release_group_id,
+                    'dg:' || discogs_master_id,
+                    'dz:' || deezer_album_id,
+                    'row:' || id
+                )
+            ) VIRTUAL;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_release_key
+            ON albums(release_key);
+
+        CREATE INDEX IF NOT EXISTS idx_albums_owned_release_key
+            ON albums(owned, release_key);
+        """
+    )
+
+
+def _m021_album_search_index(conn: sqlite3.Connection) -> None:
+    """Full-text index over album title + artist name, so the UI can search
+    the catalogue rather than only the 15k artist names.
+
+    Why FTS5 and not LIKE: the production catalogue is ~1.27M albums. A
+    leading-wildcard `LIKE '%term%'` cannot use an index and scans every row;
+    only a prefix match ('radioh%') would be fast, which is not the question
+    the search box exists to answer. FTS5 also matches word-order-independently,
+    so "dark side moon" finds "The Dark Side of the Moon".
+
+    Why a self-contained table and not `content='albums'`: an external-content
+    FTS5 table fetches column values from its content table, so every column it
+    declares must exist there. The searchable text spans two tables — the album
+    title and its artist's name — and `artist_name` is not a column of
+    `albums`, so external content cannot serve it: even `SELECT COUNT(*)`
+    fails with "no such column: T.artist_name". Pointing `content=` at a
+    joining view would work, but then every read re-runs that join, including
+    the ones FTS5 does internally. A plain table stores its own copy of two
+    short strings per album, which is a few tens of MB at 1.27M rows and buys
+    a search index that is self-sufficient.
+
+    Why triggers and not a Python refresh call: `albums` has ~20 write sites
+    in db.py. A derived table that depends on every writer remembering to
+    refresh it has already gone stale in this codebase once (see the
+    artist_genres materialization). A trigger fires in the database whatever
+    wrote the row, so a future writer cannot forget.
+
+    The UPDATE trigger is scoped `OF title, artist_id` so the ordinary
+    hot-path writes — wanted, owned, monitored, path, updated_at — cost
+    nothing. The artists trigger re-indexes an artist's albums when they are
+    renamed, which is rare and worth the scan.
+    """
+    conn.executescript(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS album_search USING fts5(
+            title,
+            artist_name,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS album_search_ai
+        AFTER INSERT ON albums BEGIN
+            INSERT INTO album_search(rowid, title, artist_name)
+            VALUES (new.id, new.title,
+                    (SELECT name FROM artists WHERE id = new.artist_id));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_ad
+        AFTER DELETE ON albums BEGIN
+            DELETE FROM album_search WHERE rowid = old.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_au
+        AFTER UPDATE OF title, artist_id ON albums BEGIN
+            DELETE FROM album_search WHERE rowid = old.id;
+            INSERT INTO album_search(rowid, title, artist_name)
+            VALUES (new.id, new.title,
+                    (SELECT name FROM artists WHERE id = new.artist_id));
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS album_search_artist_rename
+        AFTER UPDATE OF name ON artists BEGIN
+            DELETE FROM album_search
+             WHERE rowid IN (SELECT id FROM albums WHERE artist_id = old.id);
+            INSERT INTO album_search(rowid, title, artist_name)
+            SELECT a.id, a.title, new.name
+              FROM albums a WHERE a.artist_id = new.id;
+        END;
+        """
+    )
+    # Backfill, batched by id so a 1.27M-row catalogue does not build one
+    # enormous statement. (FTS5's 'rebuild' command only works for an
+    # external-content table, which this deliberately is not — see above.)
+    #
+    # Positional indexing throughout: migrations.run() is handed whatever
+    # connection the caller has, and only db.Database sets row_factory=Row.
+    # A migration that assumed named access would break for any other caller.
+    row = conn.execute("SELECT COUNT(*) FROM album_search").fetchone()
+    if row is not None and row[0]:
+        return  # already populated (idempotent re-run)
+    last_id = 0
+    while True:
+        rows = conn.execute(
+            """
+            SELECT a.id, a.title, ar.name
+              FROM albums a JOIN artists ar ON ar.id = a.artist_id
+             WHERE a.id > ?
+             ORDER BY a.id
+             LIMIT 5000
+            """,
+            (last_id,),
+        ).fetchall()
+        if not rows:
+            break
+        conn.executemany(
+            "INSERT INTO album_search(rowid, title, artist_name) "
+            "VALUES (?, ?, ?)",
+            [(r[0], r[1], r[2]) for r in rows],
+        )
+        last_id = rows[-1][0]
+
+
+def _m022_artists_dead_probe_index(conn: sqlite3.Connection) -> None:
+    """Make the library status strip's "dead at source" count affordable.
+
+    ``db.count_dead_at_source()`` runs on every library page view. Without this
+    index it is a full ``SCAN`` of ``artists``, and that table carries ~31 MiB
+    of ``profile`` bio text, so the scan pages all of it in: measured 65-88 ms
+    at 18,165 artists / 1.41M albums, against a 50 ms budget. The album half was
+    never the problem — it already resolves through the covering index
+    ``idx_albums_artist_owned_monitored``.
+
+    Partial, on exactly the predicate that query uses, for two reasons: the
+    index holds only the rows the count can possibly care about, and SQLite can
+    then satisfy the whole artist side from the index. Measured on a snapshot of
+    the real catalogue:
+
+        full table scan (before)                  65.5 ms
+        covering index on the four columns        50.3 ms   (on the line)
+        this partial index                        26.8 ms
+
+    A plain covering index over (synced_at, discogs_id, mb_id, deezer_id) also
+    works and lands right on the 50 ms line, which is no margin at all. This
+    shape is 2.4x better and smaller.
+
+    **The predicate must keep matching the query.** SQLite only uses a partial
+    index when the statement's WHERE implies the index's WHERE. If
+    ``count_dead_at_source``'s conditions are reworded, SQLite silently falls
+    back to the full scan and the strip gets slow again rather than wrong —
+    which is why ``tests/test_db.py`` asserts the query plan names this index.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_artists_dead_probe
+            ON artists(id)
+            WHERE synced_at IS NOT NULL
+              AND (discogs_id IS NOT NULL
+                   OR mb_id IS NOT NULL
+                   OR deezer_id IS NOT NULL);
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# Migration 023: where each artist cross-reference id came from
+#
+# A cross-ref id on `artists` can be a fact the caller supplied (an MBID typed
+# into Add, or one Last.fm gave us) or a guess this codebase made by searching
+# the source's catalogue for the artist's *name*. Nothing recorded which, and
+# the two are not interchangeable:
+#
+#   - sync's `_resolve_distinct` refuses to attach a sibling id whose owning
+#     row carries a contradicting `mb_id`. That refusal is only as good as the
+#     mb_id it trusts, and a name-resolved one is a guess.
+#   - `add_and_sync_artist` promotes the mb_id it was handed to
+#     `authoritative_mb_id`. The name-based importers hand it a guess, which is
+#     then granted the power to decide which sibling ids are attached.
+#   - the merge page asks an operator to judge which rows are one artist.
+#     "This id was guessed from a name" is the single most useful thing it
+#     can tell them, and it could not. (That page ranked candidates when this
+#     migration was written; B5 retired the ranking, and the marker moved to
+#     the merge preview, which is where the id is actually chosen.)
+#
+#   'supplied' -> given by the caller       (a fact)
+#   'name'     -> resolved from a name      (a guess)
+#   'overlap'  -> resolved from a name, then confirmed by catalogue overlap
+#   NULL       -> unknown; every row predating this migration
+#
+# No CHECK constraint: SQLite cannot add one with ALTER TABLE ADD COLUMN, and
+# rebuilding `artists` (~31 MiB of bio text, several unique partial indexes)
+# to gain one is not worth it. db.py validates against a fixed tuple instead,
+# which it must do anyway because these column names are interpolated into SQL.
+# ---------------------------------------------------------------------------
+
+
+def _m023_artist_cross_ref_origin(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        ALTER TABLE artists ADD COLUMN mb_id_origin TEXT;
+        ALTER TABLE artists ADD COLUMN deezer_id_origin TEXT;
+        ALTER TABLE artists ADD COLUMN discogs_id_origin TEXT;
+        """
+    )
+
+
+def _m024_artist_split_findings(conn: sqlite3.Connection) -> None:
+    """Rows that sync observed holding two artists' catalogues.
+
+    **Dropped again by m030.** Kept as written because migrations are replayed,
+    not rewritten: a fresh database still creates this table and then drops it
+    one step later. Nothing has written a finding since B5 retired the
+    detection — see _m030_drop_artist_split_findings for why.
+
+    One row per artist (PK on artist_id): a later sync restates the same
+    question rather than adding a second one, so the upsert in db.py overwrites.
+    `signature` names the cross-reference id pair the finding is about, which is
+    what makes a dismissal precise — if either id changes the row is a different
+    question and the dismissal lapses. The writer that rule lived in
+    (db.record_split_finding) went with the detection; see m030.
+
+    `evidence` is a JSON blob rather than columns: it is display-only, never
+    queried, and its shape is artistsplit's business.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS artist_split_findings (
+            artist_id    INTEGER PRIMARY KEY
+                REFERENCES artists(id) ON DELETE CASCADE,
+            signature    TEXT NOT NULL,
+            detected_at  TEXT NOT NULL,
+            evidence     TEXT NOT NULL,
+            dismissed_at TEXT
+        );
+
+        -- The page lists open findings only; this keeps that an index seek
+        -- rather than a scan of every finding ever recorded.
+        CREATE INDEX IF NOT EXISTS idx_split_findings_open
+            ON artist_split_findings(detected_at)
+            WHERE dismissed_at IS NULL;
+        """
+    )
+
+
+def _m025_album_discogs_release_id(conn: sqlite3.Connection) -> None:
+    """The Discogs release id, for releases that have no master page.
+
+    Discogs `/artists/{id}/releases` returns two item types. A `master` has a
+    master page and a canonical, de-duplicated tracklist at /masters/{id}. A
+    `release` is a standalone edition — singles, splits, promos — with no
+    master, and its tracklist lives only at /releases/{id}. On a large artist
+    the second kind is roughly half the catalogue.
+
+    sync only ever stored the master id, so a standalone release landed with
+    no source id in any column. _fetch_tracks_for_album then had nothing to
+    call: it made no request, logged nothing, and returned no tracks, which
+    left the album's tracks_synced_at NULL forever. Because
+    artist_needs_track_sync counts such a row as outstanding work, the artist
+    could never be stamped synced_at — defeating --skip-synced-within and
+    making every sync redo the whole library.
+
+    Nothing is back-filled: the id is not derivable from what is already
+    stored, and the next sync of each artist fills it from the listing that
+    was already being fetched. Existing rows stay NULL until then.
+
+    The index mirrors m019's: partial, because most rows will never carry
+    this id (MusicBrainz- and Deezer-anchored albums never do).
+    """
+    conn.executescript(
+        """
+        ALTER TABLE albums ADD COLUMN discogs_release_id INTEGER;
+
+        CREATE INDEX IF NOT EXISTS idx_albums_discogs_release_id
+            ON albums(discogs_release_id)
+            WHERE discogs_release_id IS NOT NULL;
+        """
+    )
+
+
+def _m026_album_provenance(conn: sqlite3.Connection) -> None:
+    """Which (source, source_artist_id) each album arrived under.
+
+    upsert_albums merges by (artist_id, normalized_title) and COALESCEs every
+    source's ids onto one row, so after the merge "MusicBrainz returned this"
+    and "Deezer returned this" are indistinguishable on `albums`. That is why
+    a mis-resolved Deezer id was untraceable: 95.7% of album rows come from a
+    sync, and nothing recorded which id fetched them.
+
+    The key includes source_artist_id so an album keeps a record of EVERY id
+    it has arrived under. That is not the collaboration case — albums.artist_id
+    is a single FK with UNIQUE(artist_id, normalized_title), so a collaboration
+    produces separate rows and could never collide here. The real cases are an
+    artist's id changing, a quarantine promote/discard, and a merge re-homing
+    albums.
+
+    `quarantined` lives here rather than on `albums` for the same reason the
+    table exists: a flag on `albums` would be laundered away by the COALESCE
+    merge, while a flag per (album, source, source_artist_id) survives it.
+
+    Nothing is back-filled. Which existing rows came from a guess is not
+    knowable retroactively — m023's origin columns are NULL for all 18,188
+    artists — so provenance starts accumulating from the next sync forward.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS album_provenance (
+            album_id          INTEGER NOT NULL
+                REFERENCES albums(id) ON DELETE CASCADE,
+            source            TEXT    NOT NULL,
+            source_artist_id  TEXT    NOT NULL,
+            origin            TEXT    NOT NULL,
+            quarantined       INTEGER NOT NULL DEFAULT 0,
+            first_seen        TEXT    NOT NULL,
+            PRIMARY KEY (album_id, source, source_artist_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_album_provenance_artist
+            ON album_provenance(source, source_artist_id);
+        """
+    )
+
+
+def _m027_import_drops(conn: sqlite3.Connection) -> None:
+    """Entries an import could not place, and what was tried (R19).
+
+    R18 drops them rather than queueing them: an artist no source can place
+    has no discography to fetch, and a row with no releases is an empty shell
+    the operator has to delete by hand, which defeats the point of adding it.
+    But a drop with no record makes the rule unfalsifiable -- the residue
+    would be discarded with no way to ever check the assumption that
+    justifies discarding it.
+
+    Deliberately NOT a work queue. No status, no dismissed_at, no assignee.
+    Recording is not escalating; the moment this grows an actionable column
+    it has become the review list R18 exists to forbid.
+
+    Keyed on (name, door) so a recurring import does not multiply rows --
+    which door failed is part of the evidence, since an entry Spotify cannot
+    place may be trivially placeable from Last.fm.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS import_drops (
+            name               TEXT NOT NULL,
+            door               TEXT NOT NULL,
+            identifiers_tried  TEXT NOT NULL DEFAULT '',
+            first_seen         TEXT NOT NULL,
+            last_seen          TEXT NOT NULL,
+            times_seen         INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (name, door)
+        );
+        """
+    )
+
+
+def _m028_identity_findings(conn: sqlite3.Connection) -> None:
+    """Two things A5 found and deliberately did NOT act on.
+
+    Both are logs, not queues. No status, no dismissed_at, no assignee --
+    the same rule m027 carries, and for the same reason: the moment either
+    grows an actionable column it has become the review list R18 forbids, by
+    accretion rather than by decision.
+
+    `anchor_disputes` — the reference set proves an artist id that is not the
+    one the row was created under (R1, door two). For an import the add is
+    refused; for an owned artist the row must exist because it is backed by
+    files on disk, so the contradiction is recorded instead. Keyed on
+    (source, declared, proved) so a recurring import does not multiply rows,
+    and both ids are kept because "which wrong id" is the evidence.
+
+    `proved_collisions` — an id A5 PROVED is already held by another row.
+    Under the old rules that was two guesses disagreeing; under A5 it is
+    evidence the two rows are one artist. Nothing is merged on it. R20 says
+    merge and A9 says report when both rows own albums, and those contradict
+    for exactly the population with the strongest evidence — so this makes
+    the population countable and the rule gets chosen from data instead of
+    from argument.
+
+    Worth knowing what a collision looks like today, because it is not an
+    error: db.add_artist catches the UNIQUE violation and returns the
+    conflicting row with created=False, so the second artist is silently
+    bound to the first and the caller is told "already known". This table is
+    the only trace that anything happened.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS anchor_disputes (
+            name        TEXT NOT NULL,
+            source      TEXT NOT NULL,
+            declared    TEXT NOT NULL,
+            proved      TEXT NOT NULL,
+            evidence    TEXT NOT NULL DEFAULT '',
+            first_seen  TEXT NOT NULL,
+            last_seen   TEXT NOT NULL,
+            times_seen  INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (source, declared, proved)
+        );
+
+        CREATE TABLE IF NOT EXISTS proved_collisions (
+            name               TEXT NOT NULL,
+            column_name        TEXT NOT NULL,
+            value              TEXT NOT NULL,
+            held_by_artist_id  INTEGER,
+            evidence           TEXT NOT NULL DEFAULT '',
+            first_seen         TEXT NOT NULL,
+            last_seen          TEXT NOT NULL,
+            times_seen         INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (column_name, value)
+        );
+        """
+    )
+
+
+def _m029_track_duration(conn: sqlite3.Connection) -> None:
+    """The per-track duration every source was already sending us.
+
+    Deezer returns `duration` (integer seconds) in the same `/album/{id}/tracks`
+    item the parser took `disk_number`, `track_position` and `title` from;
+    Discogs writes it as "m:ss" text on each tracklist entry; MusicBrainz sends
+    `length` in milliseconds on the track and again on its recording. All three
+    parsers read the other fields out of those payloads and dropped this one,
+    which is why 5.7.1 records stage 3 as unbuildable for want of durations to
+    compare -- the data was fetched and paid for the whole time.
+
+    NULL, not 0, for a track whose source gives no duration. The distinction is
+    load-bearing rather than tidy: `identityproof._durationed` drops a track
+    that carries no duration, because a title-only comparison is a name
+    judgement wearing a tracklist's clothes -- but a zero would NOT be dropped,
+    and would compare equal to every other zero. A DEFAULT 0 here would quietly
+    make every un-synced track a zero-second one.
+
+    Nothing is back-filled. The value is not derivable from what is stored, and
+    the next track sync of each album fills it from the payload already being
+    fetched -- the same rule m025 states for `discogs_release_id`.
+
+    No index. Nothing looks a track up BY its duration; stage 3 reads a whole
+    album's tracklist by `album_id`, which `idx_tracks_album_id` already serves.
+    """
+    conn.executescript(
+        """
+        ALTER TABLE tracks ADD COLUMN duration_s INTEGER;
+        """
+    )
+
+
+def _m030_drop_artist_split_findings(conn: sqlite3.Connection) -> None:
+    """Drop m024's table: nothing writes findings any more.
+
+    B5 of the provenance work retired the sync-time detection that filled it.
+    That detection compared the per-source release lists sync had just fetched
+    and recorded a finding when two of them shared no title — one Seekr row's
+    sources ranked against each other to decide identity, which §0.5 rule 6 of
+    `docs/superpowers/specs/2026-08-02-collection-provenance-design.md`
+    forbids. The remedy it fed (db.split_artist) is untouched and still
+    reachable; only the automatic accusation is gone.
+
+    **This destroys data and is not reversible.** The findings were derived
+    observations, re-derivable in principle by re-running detection — except
+    that detection no longer exists, so in practice they are gone. That is
+    intended, and it is what the last snapshot held: 1,246 findings over
+    18,235 artists, **not one of them with `dismissed_at` set**. Be exact
+    about what that proves: a completed split deleted its own finding, so the
+    table cannot show that no split ever ran. What it shows is that the page
+    was never triaged — 1,246 open accusations and zero operator rulings
+    among them — so no recorded judgement is lost here.
+
+    The index goes with the table — SQLite drops an index when its table is
+    dropped — but it is named explicitly so a reader does not have to know
+    that, and so the statement is correct if the table was somehow already
+    gone.
+    """
+    conn.executescript(
+        """
+        DROP INDEX IF EXISTS idx_split_findings_open;
+        DROP TABLE IF EXISTS artist_split_findings;
+        """
+    )
+
+
+def _m031_provenance_quarantined_index(conn: sqlite3.Connection) -> None:
+    """Make the quarantined rows findable without scanning the table.
+
+    `album_provenance` is the LARGEST table in this schema -- 2,408,037 rows
+    against `albums`' 1,753,596 on the 2026-08-15 production snapshot, because
+    one album accumulates a row per id it has arrived under -- and
+    `quarantined` had no index at all, because until the identity page nothing
+    ever SELECTed on it. Writes reached it by primary key or by
+    idx_album_provenance_artist; only a reader asking "what is quarantined?"
+    pays for its absence.
+
+    MEASURED on that snapshot before building this, against the page's real
+    SQL rather than a simplified stand-in:
+
+        quarantined_albums count      502 ms
+        quarantined_ids count       1,328 ms
+        the grouped summary     1,501-4,914 ms
+        ------------------------------------
+        whole page render       3.3-7.5 SECONDS, every view
+
+    All three read the same 2.4M rows to find 46. PARTIAL on
+    `WHERE quarantined = 1` so the index holds only those 46 -- the flag is
+    overwhelmingly 0, so a full index would be 2.4M entries to answer a
+    question about a handful, and would cost every provenance write.
+
+    The column order is (source, source_artist_id) because the summary GROUPs
+    by exactly that pair, so the grouping reads the index in order instead of
+    building a temp b-tree; `album_id` rides along to keep the join's lookup
+    off the table for the ids it needs.
+
+    Cheap to BUILD, which is not a given here: the repo has a recorded case of
+    a single CREATE INDEX costing ~33 s on this database, because SQLite scans
+    every row to evaluate a partial index's WHERE even when almost none match.
+    Measured on the same snapshot, this one takes **809 ms** over all 2,408,037
+    rows -- comfortably inside the container's 90 s healthcheck start_period,
+    so it does not put a deploy at risk.
+
+    PARTIAL INDEXES REGRESS SILENTLY. SQLite uses one only when the query's
+    WHERE provably implies the index's, so an innocuous edit to the predicate
+    -- `quarantined` instead of `quarantined = 1`, or a wrapping function --
+    drops it back to the 2.4M-row scan with no error and no warning, exactly
+    the m022 lesson. tests/test_identity_page.py asserts EXPLAIN QUERY PLAN
+    against the SHIPPED query string for this reason; do not relax it into a
+    check that merely counts rows correctly, because the slow plan does too.
+    """
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_album_provenance_quarantined
+            ON album_provenance(source, source_artist_id, album_id)
+         WHERE quarantined = 1;
+        """
+    )
+
+
 MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("001_initial_schema", _m001_initial_schema, False),
     ("002_unique_cross_refs", _m002_unique_cross_refs, False),
@@ -756,6 +1348,21 @@ MIGRATIONS: list[tuple[str, Callable[[sqlite3.Connection], None], bool]] = [
     ("016_users_disabled", _m016_users_disabled, False),
     ("017_album_files", _m017_album_files, False),
     ("018_artist_similar", _m018_artist_similar, False),
+    ("019_album_source_id_indexes", _m019_album_source_id_indexes, False),
+    ("020_album_release_key", _m020_album_release_key, False),
+    ("021_album_search_index", _m021_album_search_index, False),
+    ("022_artists_dead_probe_index", _m022_artists_dead_probe_index, False),
+    ("023_artist_cross_ref_origin", _m023_artist_cross_ref_origin, False),
+    ("024_artist_split_findings", _m024_artist_split_findings, False),
+    ("025_album_discogs_release_id", _m025_album_discogs_release_id, False),
+    ("026_album_provenance", _m026_album_provenance, False),
+    ("027_import_drops", _m027_import_drops, False),
+    ("028_identity_findings", _m028_identity_findings, False),
+    ("029_track_duration", _m029_track_duration, False),
+    ("030_drop_artist_split_findings", _m030_drop_artist_split_findings,
+     False),
+    ("031_provenance_quarantined_index", _m031_provenance_quarantined_index,
+     False),
 ]
 
 

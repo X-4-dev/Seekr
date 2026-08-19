@@ -1,0 +1,279 @@
+{% extends "base.html" %}
+{% block title %}Identity — seekr{% endblock %}
+{% block content %}
+{#
+  READ-ONLY BY DESIGN. Every table below is a LOG, not a work queue: m027 and
+  m028 both refuse a status/dismissed_at/assignee column, because the moment a
+  finding becomes actionable it has become the review list R18 forbids. So this
+  template renders counts, rows and evidence, and offers NO verb — nothing here
+  dismisses, retries, adds anyway, or proposes a merge. The assertion rendered
+  at the foot of the page pins that, the way the merge/split page pins its own.
+
+  The one link out is a collision's held-by artist, which is navigation to a
+  row that exists. Do not turn it into a pre-filled merge.
+#}
+<h1>Identity</h1>
+<p class="lead">
+  What the identity gate did, and what it could not settle. Seekr attaches a
+  source id to an artist only when the evidence that artist arrived with
+  <em>proves</em> it; this page is the record of everything that decision
+  refused, disputed, quarantined or dropped. It is a log — nothing here is a
+  to-do list, and there is deliberately nothing to click.
+</p>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Overview</h2>
+    <span class="stat-window-caption muted">
+      Identity gate is {% if gate_on %}on{% else %}<strong class="danger">off</strong>{% endif %}
+    </span>
+  </header>
+  <ul class="results dl-stats dl-stats--overview">
+    <li class="result"><span class="rname">Dropped imports</span><strong>{{ overview.import_drops }}</strong></li>
+    <li class="result"><span class="rname">Anchor disputes</span><strong>{{ overview.anchor_disputes }}</strong></li>
+    <li class="result"><span class="rname">Proved collisions</span><strong>{{ overview.proved_collisions }}</strong></li>
+    <li class="result"><span class="rname">Quarantined ids</span><strong>{{ overview.quarantined_ids }}</strong></li>
+    <li class="result"><span class="rname">Quarantined albums</span><strong>{{ overview.quarantined_albums }}</strong></li>
+  </ul>
+  {% if not gate_on %}
+  <p class="muted">
+    The gate is currently <strong>off</strong>, so nothing new is being
+    recorded here. With it off, a cross-reference id is taken from a name
+    search and attached unless an existing row provably contradicts it — which
+    is how one artist's discography ends up under a same-named artist's row.
+    The rows below are whatever was recorded while it was on.
+  </p>
+  {% endif %}
+</section>
+
+{% macro evidence_list(blob) %}
+  {%- set items = (blob or '').split('\n') | reject('equalto', '') | list -%}
+  {%- if items -%}
+    <code>{{ items | join(", ") }}</code>
+  {%- else -%}
+    <span class="muted">—</span>
+  {%- endif -%}
+{% endmacro %}
+
+{% macro truncation_note(shown, total, cap) %}
+  {% if total > shown %}
+  <p class="muted">
+    Showing the {{ shown }} most recent of {{ total }}. The list is capped at
+    {{ cap }} rows per table; the Overview counts above are the true totals.
+  </p>
+  {% endif %}
+{% endmacro %}
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Dropped imports</h2>
+  </header>
+  <p class="env-desc">
+    Names a discovery import could not place on any source, at any door. These
+    were <strong>not added</strong>: an artist no source can identify has no
+    discography to fetch, and a row with no releases is an empty shell you
+    would have to delete by hand. They are recorded rather than queued, so the
+    rule stays checkable. An entry is keyed on <em>(name, door)</em> — one
+    Spotify cannot place may be trivially placeable from Last.fm.
+  </p>
+  {% if drops %}
+  <div class="table-scroll">
+  <table class="albums albums--wide">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Door</th>
+        <th>Identifiers tried</th>
+        <th class="num">Times</th>
+        <th>First seen</th>
+        <th>Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in drops %}
+      <tr>
+        <td>{{ r.name }}</td>
+        <td class="tok"><code>{{ r.door }}</code></td>
+        <td>{{ evidence_list(r.identifiers_tried) }}</td>
+        <td class="num">{{ r.times_seen }}</td>
+        <td class="muted date">{{ r.first_seen[:16]|replace("T", " ") }}</td>
+        <td class="muted date">{{ r.last_seen[:16]|replace("T", " ") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ truncation_note(drops | length, overview.import_drops, row_cap) }}
+  {% else %}
+  <div class="empty"><p>No import has been dropped. Every entry every importer
+  has seen was placed on at least one source.</p></div>
+  {% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Anchor disputes</h2>
+  </header>
+  <p class="env-desc">
+    An artist's own files proved a source id that is <em>not</em> the one its
+    row was created under. For an import that refuses the add outright; for an
+    artist you <strong>own</strong>, the row has to exist — it is backed by
+    audio on disk — so the contradiction is recorded here instead of acted on.
+    Only a <em>proved</em> disagreement appears: silence is not a
+    contradiction, and neither is a single reference release.
+  </p>
+  {% if disputes %}
+  <div class="table-scroll">
+  <table class="albums albums--wide">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Source</th>
+        <th>Row was created under</th>
+        <th>Evidence proves</th>
+        <th>Evidence</th>
+        <th class="num">Times</th>
+        <th>Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in disputes %}
+      <tr>
+        <td>{{ r.name }}</td>
+        <td class="tok"><code>{{ r.source }}</code></td>
+        <td class="tok"><code>{{ r.declared }}</code></td>
+        <td class="tok"><code><strong>{{ r.proved }}</strong></code></td>
+        <td>{{ evidence_list(r.evidence) }}</td>
+        <td class="num">{{ r.times_seen }}</td>
+        <td class="muted date">{{ r.last_seen[:16]|replace("T", " ") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ truncation_note(disputes | length, overview.anchor_disputes, row_cap) }}
+  {% else %}
+  <div class="empty"><p>No anchor dispute recorded. Nothing has arrived
+  carrying evidence that contradicts the id it was added under.</p></div>
+  {% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Proved collisions</h2>
+  </header>
+  <p class="env-desc">
+    An id the gate <em>proved</em> turned out to be held already by another
+    row. Under the old name-search rules that was two guesses disagreeing;
+    under the gate it is evidence the two rows are one artist. <strong>Nothing
+    is merged on it</strong>, and this page proposes nothing — the artist link
+    is there so you can look, not so you can act. If you decide two rows are
+    one, the remedy is
+    <a href="/ui/merge-split-artists">Merge / split artists</a>, which takes
+    ids you type.
+  </p>
+  {% if collisions %}
+  <div class="table-scroll">
+  <table class="albums albums--wide">
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Column</th>
+        <th>Value</th>
+        <th>Already held by</th>
+        <th>Evidence</th>
+        <th class="num">Times</th>
+        <th>Last seen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in collisions %}
+      <tr>
+        <td>{{ r.name }}</td>
+        <td class="tok"><code>{{ r['column'] }}</code></td>
+        <td class="tok"><code>{{ r.value }}</code></td>
+        <td>
+          {% if r.held_by_artist_id %}
+          <a href="/ui/artists/{{ r.held_by_artist_id }}">artist {{ r.held_by_artist_id }}</a>
+          {% else %}<span class="muted">—</span>{% endif %}
+        </td>
+        <td>{{ evidence_list(r.evidence) }}</td>
+        <td class="num">{{ r.times_seen }}</td>
+        <td class="muted date">{{ r.last_seen[:16]|replace("T", " ") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ truncation_note(collisions | length, overview.proved_collisions, row_cap) }}
+  {% else %}
+  <div class="empty"><p>No proved collision recorded. No id the gate proved has
+  turned out to belong to a row that already held it.</p></div>
+  {% endif %}
+</section>
+
+<section class="env-section">
+  <header class="env-section__head">
+    <h2>Quarantined catalogue</h2>
+  </header>
+  <p class="env-desc">
+    Albums fetched under a <em>provisional</em> id — one that exactly one
+    reference release named, with nothing rivalling it. The id is attached
+    anyway, because withholding it would throw away a real, downloadable
+    catalogue; the albums it produced are then flagged so they contribute no
+    evidence to any later identity decision. This is not damage, and there is
+    nothing to clean up: a quarantined album you <strong>own</strong> gets
+    re-proved from its file tags at the next scan, and clears itself when the
+    evidence agrees.
+  </p>
+  {% if quarantined %}
+  <div class="table-scroll">
+  <table class="albums albums--wide">
+    <thead>
+      <tr>
+        <th>Source</th>
+        <th>Source artist id</th>
+        <th>Artist(s)</th>
+        <th class="num">Albums</th>
+        <th class="num">Owned</th>
+        <th>First seen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in quarantined %}
+      <tr>
+        <td class="tok"><code>{{ r.source }}</code></td>
+        <td class="tok"><code>{{ r.source_artist_id }}</code></td>
+        <td>
+          {# Normally one artist. Truncated because GROUP_CONCAT has no
+             ceiling: after a merge re-homes albums, one provisional id can
+             span several rows, and an untruncated cell would then be the
+             widest thing on the page. The count beside it stays exact. #}
+          {{ (r.artist_names or '—') | truncate(80, true) }}
+          {% if r.artists > 1 %}<span class="muted">({{ r.artists }} rows)</span>{% endif %}
+        </td>
+        <td class="num">{{ r.albums }}</td>
+        <td class="num">{{ r.owned_albums }}</td>
+        <td class="muted date">{{ r.first_seen[:16]|replace("T", " ") }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {{ truncation_note(quarantined | length, overview.quarantined_ids, row_cap) }}
+  {% else %}
+  <div class="empty"><p>Nothing is quarantined. Every id the gate attached was
+  proved by two independent reference releases.</p></div>
+  {% endif %}
+</section>
+
+<p class="muted">
+  {# The rendered assertion. If someone ever adds a button to this page, this
+     paragraph is the thing that should stop them — and the test that reads it
+     is the thing that will. #}
+  This page ranks nothing, suggests nothing, and changes nothing. Every table
+  is a record of a decision already made, kept so the rules behind it stay
+  checkable. Nothing here is back-filled: these logs began accumulating when
+  the gate was first turned on, so an old library can be legitimately empty.
+</p>
+{% endblock %}

@@ -13,11 +13,21 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Iterator, Optional
+from typing import Iterator, Mapping, Optional
 
 from matching import normalize_title
 
-from . import BaseClient, RateLimiter, RemoteAlbum, RemoteArtistMeta, RemoteTrack
+from .lookupcache import cached_lookup
+
+from . import (
+    BaseClient,
+    RateLimiter,
+    RemoteAlbum,
+    RemoteArtistMeta,
+    RemoteTrack,
+    SourceUnavailable,
+    barcode_variants,
+)
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +86,18 @@ _RATE_PROFILE_PER_LANE = dict(
 )
 
 
+def _barcode_matches(requested: str, found: Optional[str]) -> bool:
+    """Whether two barcode spellings are the same barcode.
+
+    Compared through barcode_variants, so UPC-12 vs EAN-13 padding and the
+    spacing real catalogues use ("7 24384 96061 4") do not read as a
+    mismatch. A missing barcode never matches: unverifiable is not equal.
+    """
+    if not found:
+        return False
+    return bool(set(barcode_variants(requested)) & set(barcode_variants(found)))
+
+
 class DiscogsClient(BaseClient):
     def __init__(
         self,
@@ -110,6 +132,28 @@ class DiscogsClient(BaseClient):
     def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         url = path if path.startswith("http") else f"{API_BASE}{path}"
         return self.get_json(
+            url,
+            params=params,
+            rate_limit_header="X-Discogs-Ratelimit-Remaining",
+        )
+
+    def get_strict(self, path: str,
+                   params: Optional[dict] = None) -> Optional[dict]:
+        """`get`, but telling "Discogs answered 404" apart from "Discogs did
+        not answer".
+
+        Returns the body, **None only for a 404**, and raises
+        SourceUnavailable for a 5xx, a transport failure, a non-JSON body or
+        a throttle that outlived its retry.
+
+        `get` cannot make that distinction — it maps 404, 500 and a read
+        timeout all to None — which is the right contract for a sync loop
+        that just skips the record. It is the wrong one anywhere a "not
+        found" is read as *evidence*, because an outage then becomes a
+        finding. See BaseClient.get_json_strict and SourceUnavailable.
+        """
+        url = path if path.startswith("http") else f"{API_BASE}{path}"
+        return self.get_json_strict(
             url,
             params=params,
             rate_limit_header="X-Discogs-Ratelimit-Remaining",
@@ -195,32 +239,53 @@ class DiscogsClient(BaseClient):
     # Release listing
     # ------------------------------------------------------------------
 
-    def _classify_release(self, item: dict) -> str:
+    def _classify_release(
+        self, item: dict, release: Optional[dict] = None,
+    ) -> str:
         """
-        Best-effort release-type detection from /artists/{id}/releases.
+        Best-effort release-type detection for a /artists/{id}/releases item.
 
-        Discogs's format data on master entries is sparse, but format
-        descriptions occasionally carry category hints like 'Compilation',
-        'Live', 'Remix', 'Mixtape', 'Soundtrack', 'Demo'. We sniff those
-        when present; fall back to Album otherwise. MusicBrainz takes
-        precedence on merged records via the source-priority override in
-        db.upsert_albums.
+        The listing exposes format data in exactly one shape, and it is not
+        the one this function originally read:
 
-        Order matters: Single/EP are checked first because they're the
-        most format-specific. The richer categories (Live, Remix, …) come
-        next so e.g. a 'Live Album' wins as Live rather than Album.
+          - type='release' items carry a flat `format` STRING
+            ('7", 45 RPM, Single'), never a `formats` list.
+          - type='master' items carry neither. Nor does /masters/{id}. Only
+            the release page has `formats`, which is what `release` is: the
+            already-fetched /releases/{main_release} payload, or None.
+
+        Reading only `formats` on the listing item therefore matched nothing
+        and every Discogs album in the library came out as 'Album' — 557,856
+        of them, without a single EP, Single or Compilation.
+
+        Order matters: Single/EP are checked first because they're the most
+        format-specific. The richer categories (Live, Remix, …) come next so
+        e.g. a 'Live Album' wins as Live rather than Album.
+
+        MusicBrainz still takes precedence on merged records via the
+        source-priority override in db.upsert_albums.
         """
         descs: list[str] = []
         names: list[str] = []
-        for fmt in item.get("formats") or []:
-            names.append((fmt.get("name") or "").lower())
-            descs.extend(d.lower() for d in (fmt.get("descriptions") or []))
+        for source in (item, release or {}):
+            for fmt in source.get("formats") or []:
+                names.append((fmt.get("name") or "").lower())
+                descs.extend(d.lower() for d in (fmt.get("descriptions") or []))
 
-        if "single" in descs or "single" in names:
+        # The flat string is comma-separated and mixes the medium with the
+        # descriptors: '7", Promo, Smplr, Single'.
+        raw_format = item.get("format")
+        if isinstance(raw_format, str):
+            descs.extend(part.strip().lower() for part in raw_format.split(","))
+
+        if "single" in descs or "maxi-single" in descs or "single" in names:
             return "Single"
         if "ep" in descs or "ep" in names:
             return "EP"
-        if "compilation" in descs:
+        # 'Comp' is how the flat `format` string spells Compilation, and it
+        # is the second most common descriptor after Promo. Matching is on
+        # whole tokens, never substrings — 'ep' would otherwise hit 'Deep'.
+        if "compilation" in descs or "comp" in descs:
             return "Compilation"
         if "live" in descs:
             return "Live"
@@ -234,7 +299,10 @@ class DiscogsClient(BaseClient):
             return "Demo"
         return "Album"
 
-    def list_albums(self, artist_id: int) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
+    def list_albums(
+        self, artist_id: int, *, classify: bool = True,
+        known_types: Optional[Mapping[str, str]] = None,
+    ) -> Iterator[tuple[RemoteAlbum, Optional[int]]]:
         """
         Yield (album, master_id) tuples for an artist's releases.
 
@@ -242,33 +310,94 @@ class DiscogsClient(BaseClient):
         track fetching but isn't part of the canonical RemoteAlbum shape.
         master_id is None for standalone releases (Discogs type="release"):
         these are real releases with no master page, usually older singles.
-        Track fetching is skipped for them; they are still stored so the
-        scanner can match local folders against them.
+
+        `album.source_album_id` is the RELEASE this album maps to — the item's
+        own id for a standalone release, and `main_release` for a master.
+        Never the master id: the two id spaces overlap and resolve to
+        unrelated records (master 21070 is The Cure's 'Killing An Arab';
+        release 21070 is a Maas record), so treating one as the other would
+        attach another artist's tracklist. It is what /releases/{id} serves,
+        which is both the only tracklist a standalone release has and the
+        only place a master's format data can be read.
+
+        A master costs one extra request for that format lookup. It is
+        skipped when the item carries no main_release, and a failed lookup
+        degrades to 'Album' rather than raising — unlike a failed listing
+        page, it is not evidence of a truncated discography.
+
+        `classify=False` suppresses that lookup for callers that only want
+        titles, so a bounded probe stays bounded — sync._anchor_titles walks
+        100 items and would otherwise pay 100 release lookups on the
+        artist-add path. Everything else about the yielded album, including
+        source_album_id, is unchanged; only release_type falls back to
+        'Album'.
+
+        `known_types` maps an already-stored album's normalized title to its
+        release_type, and is what stops the lookup being paid on every sync
+        forever: a master listed there is yielded with the stored answer and
+        costs no request. The stored value is REPLAYED rather than replaced
+        by the 'Album' default, because db.upsert_albums lets a Discogs
+        record overwrite release_type — yielding the default would clobber a
+        correct Single on every sync. Standalone releases are never taken
+        from the map: their `format` string types them for free and is more
+        current than anything stored.
 
         Raises DiscogsError on HTTP/transport failure (including a failure
         partway through pagination) so a dropped request can't silently
         truncate the discography and let sync_artist stamp synced_at. A
         legitimate 200-OK with no releases yields nothing without raising.
         (Mirrors MusicBrainz.list_albums.)
+
+        **A 404 on the first page also yields nothing without raising**: an
+        artist id Discogs does not know is an ANSWER, not an outage. This
+        listing therefore goes through `get_strict`, not `get` — the latter
+        maps 404, 500 and a read timeout all to None, so the two were
+        indistinguishable and both raised. sync._catalogue_titles depends on
+        the distinction: it abstains from a stage 2b tie whenever a rival's
+        catalogue could not be read, and a rival that provably is not an
+        artist was therefore blocking the decision instead of losing it.
+        A 404 at page > 1 still raises — page 1 answered, so the artist
+        exists and the 404 is a truncated read.
         """
         page = 1
         while True:
-            data = self.get(
-                f"/artists/{artist_id}/releases",
-                params={
-                    "sort": "year",
-                    "sort_order": "asc",
-                    "per_page": 100,
-                    "page": page,
-                },
-            )
-            if data is None:
+            try:
+                data = self.get_strict(
+                    f"/artists/{artist_id}/releases",
+                    params={
+                        "sort": "year",
+                        "sort_order": "asc",
+                        "per_page": 100,
+                        "page": page,
+                    },
+                )
+            except SourceUnavailable as exc:
                 raise DiscogsError(
                     f"Discogs /artists/{artist_id}/releases request failed "
-                    f"at page={page}"
+                    f"at page={page}: {exc}"
+                ) from exc
+            if data is None:
+                # A 404, and only a 404 — get_strict raises for everything
+                # else. On page 1 that is Discogs answering: there is no such
+                # artist, so the catalogue is empty rather than unread.
+                if page == 1:
+                    log.info(
+                        "[discogs] artist %s does not exist (404) — empty "
+                        "catalogue, not an outage", artist_id,
+                    )
+                    return
+                # Page 1 answered, so the artist DOES exist. A 404 after that
+                # cannot mean "no such artist"; it is a read that stopped
+                # partway, and returning here would yield a truncated
+                # discography as though it were complete.
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases returned 404 at "
+                    f"page={page} after page 1 answered — truncated read, "
+                    f"not a missing artist"
                 )
 
-            for item in data.get("releases", []):
+            releases = data.get("releases") or []
+            for item in releases:
                 if item.get("role") not in (None, "Main"):
                     continue
                 item_type = item.get("type")
@@ -280,19 +409,53 @@ class DiscogsClient(BaseClient):
                 if year is not None and not (1900 <= year <= 2100):
                     year = None
 
+                is_master = item_type == "master"
+                release_id = item.get("main_release") if is_master else item_id
+                title = item.get("title", "Unknown")
+
+                stored = (known_types or {}).get(normalize_title(title))
+                if is_master and stored:
+                    release_type = stored
+                else:
+                    # Masters carry no format data anywhere but their release
+                    # page; standalone releases already carry `format`.
+                    detail = None
+                    if classify and is_master and release_id:
+                        detail = self.get(f"/releases/{release_id}")
+                    release_type = self._classify_release(item, detail)
+
                 yield (
                     RemoteAlbum(
-                        title=item.get("title", "Unknown"),
+                        title=title,
                         year=year,
-                        release_type=self._classify_release(item),
+                        release_type=release_type,
                         thumb=item.get("thumb"),
-                        source_album_id=str(item_id) if item_id else None,
+                        source_album_id=str(release_id) if release_id else None,
                     ),
-                    item_id if item_type == "master" else None,
+                    item_id if is_master else None,
                 )
 
-            pagination = data.get("pagination") or {}
-            if page >= pagination.get("pages", 1):
+            # The page count is what tells "that was everything" apart from
+            # "that was page 1 of 9". Treating a missing count as 1 would end
+            # pagination here: the discography would be truncated to this page,
+            # nothing would raise, and sync would stamp synced_at on the
+            # truncated result. An absent or non-numeric count means we cannot
+            # know, so fail loudly like a dropped request.
+            pagination = data.get("pagination")
+            pages = pagination.get("pages") if isinstance(pagination, dict) else None
+            if not isinstance(pages, int) or isinstance(pages, bool):
+                # An empty page has nothing to truncate, so a missing count
+                # there is not evidence of a lost discography — keep it on the
+                # "artist has no releases" path rather than blocking synced_at
+                # forever on an artist that legitimately has none.
+                if not releases:
+                    return
+                raise DiscogsError(
+                    f"Discogs /artists/{artist_id}/releases response at "
+                    f"page={page} has no usable pagination.pages ({pages!r}) "
+                    f"— cannot tell a complete listing from a truncated one"
+                )
+            if page >= pages:
                 return
             page += 1
 
@@ -301,7 +464,27 @@ class DiscogsClient(BaseClient):
     # ------------------------------------------------------------------
 
     def fetch_tracks(self, master_id: int) -> Optional[list[RemoteTrack]]:
-        data = self.get(f"/masters/{master_id}")
+        """Tracks from a master's canonical, de-duplicated tracklist."""
+        return self._tracks_from(f"/masters/{master_id}")
+
+    def fetch_tracks_for_release(
+        self, release_id: int,
+    ) -> Optional[list[RemoteTrack]]:
+        """Tracks from a single release page.
+
+        The fallback for Discogs items of type='release' — standalone
+        editions with no master page, which /masters/{id} cannot serve at
+        all. Same response shape, so the same parser applies.
+
+        A release page is one physical edition rather than the merged view a
+        master gives, so it can carry edition-specific extras (bonus discs,
+        regional bonus tracks). That is why the master is still preferred
+        wherever one exists; this is what the album has instead of nothing.
+        """
+        return self._tracks_from(f"/releases/{release_id}")
+
+    def _tracks_from(self, path: str) -> Optional[list[RemoteTrack]]:
+        data = self.get(path)
         if not data:
             return None
 
@@ -309,7 +492,139 @@ class DiscogsClient(BaseClient):
         if not tracklist:
             return None
 
-        return _parse_tracklist(tracklist)
+        return _parse_tracklist(tracklist) or None
+
+    # ------------------------------------------------------------------
+    # Stage 1 — release-first lookup by a global identifier
+    #
+    # Discogs takes two requests per lookup, unavoidably. Its search results
+    # name the artist only as text inside a "Artist - Title" string, and
+    # Stage 1's entire output is an artist ID — so the matched release has to
+    # be fetched. That is what probe_stage1_endpoints.py did to score
+    # agreement, in its own words: "resolve the release to its artist ids
+    # (not names)".
+    # ------------------------------------------------------------------
+
+    @cached_lookup()
+    def get_release(self, release_id: int) -> Optional[dict]:
+        """One release, flattened to its ids and global identifiers.
+
+        Returns None when the release names no artist: the artist id is the
+        whole point of the lookup, and a release we cannot attribute is not
+        an answer. Raises SourceUnavailable when Discogs did not respond.
+
+        `barcode`, `catno` and `label` come back too — they are what the
+        pre-insert dedup tier compares when two sources spell one release's
+        title differently.
+        """
+        data = self.get(f"/releases/{int(release_id)}")
+        if data is None:
+            raise SourceUnavailable(
+                f"discogs: release {release_id} did not answer")
+        artists = data.get("artists") or []
+        artist = artists[0] if artists else {}
+        if not data.get("id") or not artist.get("id"):
+            return None
+
+        labels = data.get("labels") or []
+        label = labels[0] if labels else {}
+        barcode = None
+        for identifier in data.get("identifiers") or []:
+            # The identifiers list mixes barcodes with matrix/runout strings,
+            # rights-society codes and mould SIDs. Only one of them is a
+            # global identifier.
+            if (identifier.get("type") or "").strip().lower() == "barcode":
+                barcode = identifier.get("value")
+                break
+
+        master_id = data.get("master_id") or None
+        return {
+            "release_id": int(data["id"]),
+            "master_id": int(master_id) if master_id else None,
+            "artist_id": int(artist["id"]),
+            "artist_name": artist.get("name"),
+            "title": data.get("title"),
+            "label": label.get("name"),
+            "catno": label.get("catno"),
+            "barcode": barcode,
+        }
+
+    def _search_release_id(self, params: dict) -> Optional[int]:
+        """First release id matching a search, or None if nothing matched.
+
+        Discogs answers an unmatched search with 200 and an empty `results`
+        list, so a None from get() is unambiguously an outage and raises
+        rather than reading as "no such release".
+        """
+        merged = {"type": "release", "per_page": 5}
+        merged.update(params)
+        body = self.get("/database/search", params=merged)
+        if body is None:
+            raise SourceUnavailable("discogs: search did not answer")
+        for result in body.get("results") or []:
+            if result.get("id"):
+                return int(result["id"])
+        return None
+
+    @cached_lookup()
+    def search_by_barcode(self, barcode: str) -> Optional[dict]:
+        """The release carrying this barcode, trying each padding variant.
+
+        **Discogs' `barcode=` parameter does not filter**, which was found by
+        running this method against the live API: searching
+        `barcode=000000000000` returns three real releases whose own barcodes
+        are '0 56775 09082 1', None and '886979846029'. Meanwhile a barcode
+        that IS in the catalogue can return zero hits. The parameter is a
+        hint, not a constraint.
+
+        So the returned release is verified to actually carry the barcode
+        before it is accepted. Without that check this route would attribute
+        an artist from a release it never matched — "silence means yes",
+        the inversion §5.8 exists to remove. The release is fetched anyway
+        for its artist id, so the check costs no extra request.
+
+        A release carrying no barcode is refused: unverifiable is not the
+        same as matching.
+
+        Note the catno/label route needs no such guard — those parameters do
+        filter, verified live against three nonsense combinations, all of
+        which returned zero hits.
+
+        P0.1 measured 63.3% answered for this route with agreement n/a: no
+        sample was checkable, so its precision was never measured and this
+        hole was invisible.
+        """
+        for variant in barcode_variants(barcode):
+            release_id = self._search_release_id({"barcode": variant})
+            if not release_id:
+                continue
+            found = self.get_release(release_id)
+            if found and _barcode_matches(variant, found.get("barcode")):
+                return found
+        return None
+
+    @cached_lookup()
+    def search_by_catno_label(
+        self, catno: str, label: str,
+    ) -> Optional[dict]:
+        """The release matching a catalogue number on a label.
+
+        Discogs exposes `catno` and `label` as real search fields, so this
+        narrows at search time rather than after. Measured 90.0% answered at
+        n=30 — Discogs' strongest Stage 1 route.
+
+        Both terms are required: a catalogue number alone collides across
+        labels ("001" is thousands of releases).
+        """
+        catno = (catno or "").strip()
+        label = (label or "").strip()
+        if not catno or not label:
+            return None
+        release_id = self._search_release_id(
+            {"catno": catno, "label": label})
+        if not release_id:
+            return None
+        return self.get_release(release_id)
 
 
 # ---------------------------------------------------------------------------
@@ -360,9 +675,70 @@ def _parse_position(raw: str, default_medium: int) -> tuple[int, Optional[int]]:
         return default_medium, None
 
 
+# Depth bound for the sub_tracks walk below. Real Discogs data nests one
+# level (occasionally two, for staged works); the bound exists only so
+# malformed remote data can't drive unbounded recursion.
+_MAX_SUBTRACK_DEPTH = 4
+
+
+def _iter_track_entries(
+    entries: Optional[list[dict]], depth: int = 0,
+) -> Iterator[dict]:
+    """Yield the playable ('track') entries of a Discogs tracklist.
+
+    Work-structured releases — classical above all — put nothing playable
+    at the top level: it is headings and 'index' entries, and every real
+    track hangs off an index's `sub_tracks`. Skipping non-track entries
+    without descending returns zero tracks for such a release, which
+    fetch_tracks cannot tell apart from "no tracklist", so the album is
+    never stamped tracks_synced_at and its artist reports
+    incomplete_tracks on every sync forever.
+
+    A 'track' entry is yielded and NOT descended into: when one carries
+    sub_tracks they are a movement break-down of that same track, so
+    taking both would count the music twice.
+    """
+    for entry in entries or []:
+        if entry.get("type_") == "track":
+            yield entry
+        elif depth < _MAX_SUBTRACK_DEPTH:
+            yield from _iter_track_entries(entry.get("sub_tracks"), depth + 1)
+
+
+def _duration_seconds(value) -> Optional[int]:
+    """Discogs writes a duration as text — "4:32", "1:02:33", or "".
+
+    Unlike Deezer's integer seconds this needs parsing, and the hour form is
+    not optional: a DJ mix or a live set read as m:ss becomes 62 seconds and
+    agrees with nothing.
+
+    Returns None for absent or unparsable text — never 0. Discogs genuinely
+    holds no duration for a great many tracks, and a zero would be a
+    duration that compares equal to every other missing one.
+
+    Seconds past 59 ("0:75") are accepted rather than rejected: real Discogs
+    data carries them, they are unambiguous, and refusing them loses a
+    comparable track for nothing.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(p.strip().isdigit() for p in parts):
+        return None
+    total = 0
+    for part in parts:
+        total = total * 60 + int(part)
+    return total or None
+
+
 def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
     """
     Parse a Discogs tracklist into normalized RemoteTrack entries.
+
+    Tracks nested under 'index' entries are pulled up and parsed in place
+    — see _iter_track_entries. Their positions ('1-1', '2-3') carry the
+    disc, so a nested release still resolves its media correctly.
 
     Medium is derived from track positions ('2-03' -> medium 2, 'C1' ->
     medium 2). Headings are NOT used to bump the medium counter: on
@@ -380,16 +756,13 @@ def _parse_tracklist(tracklist: list[dict]) -> list[RemoteTrack]:
     """
     tracks: list[RemoteTrack] = []
 
-    for entry in tracklist:
-        if entry.get("type_") != "track":
-            # headings, index entries, etc. — skipped, never counted.
-            continue
-
+    for entry in _iter_track_entries(tracklist):
         medium, pos = _parse_position(entry.get("position", ""), 1)
         tracks.append(RemoteTrack(
             medium_number=medium,
             position=pos if pos is not None else 0,
             title=entry.get("title", "Unknown"),
+            duration_s=_duration_seconds(entry.get("duration")),
         ))
 
     # Renumber positions sequentially within each medium where missing/zero,

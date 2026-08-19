@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
@@ -49,12 +50,15 @@ from fastapi import (
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
+    JSONResponse,
     RedirectResponse,
     StreamingResponse,
 )
 from fastapi.templating import Jinja2Templates
 
 import art_cache
+import artistmerge
+import artistsplit
 import downloader
 import settings as settings_catalog
 import storage
@@ -73,10 +77,12 @@ from sources.listenbrainz import (
 )
 from sync import (
     add_and_sync_artist,
+    backfill_similar_graph,
     default_parallel_artists,
     enrich_library_genres,
     fetch_tracks_for_single_album,
     fetch_tracks_only_for_artist,
+    import_chosen_artist,
     import_lastfm_similar,
     import_lastfm_tag,
     import_listenbrainz_chart,
@@ -236,9 +242,28 @@ class _ImportPanel:
     def _render(self, request: Request, *, running: bool,
                 summary: Optional[dict] = None,
                 error: Optional[str] = None, **extra) -> Response:
+        # The settings this panel's import ran with, so a one-click add from
+        # the ambiguity list can reproduce them exactly. First-class rather
+        # than per-panel extra_ctx: every importer that reaches
+        # _import_artist_list has all three, so mapping them seven times
+        # would be seven chances to forget one.
+        #
+        # The defaults are the SAFE reading of "this panel never recorded
+        # them", not the common one: monitor everything, want nothing. A
+        # default of want_scope="all" would turn a missing key into a
+        # library-wide download.
+        state = self.state
         return templates.TemplateResponse(
             request, self._template,
             _ctx(request, running=running, summary=summary, error=error,
+                 # Only meaningful mid-run: an idle panel renders its summary,
+                 # and a stale count beside a finished result would read as an
+                 # import still in flight.
+                 progress=state.get("progress") if running else None,
+                 import_monitor_mode=state.get("monitor_mode") or "all",
+                 import_want_scope=state.get("want_scope") or "none",
+                 import_popular_top_n=state.get("popular_top_n"),
+                 import_fetch_genres=bool(state.get("fetch_genres")),
                  **extra),
         )
 
@@ -247,10 +272,18 @@ class _ImportPanel:
         reporting the real lock state, so a running panel keeps polling."""
         running = self.lock.locked()
         state = self.state
+        if running:
+            # Remembered, not just rendered. This message has to stay visible
+            # for the rest of the run, and the progress counter swaps the
+            # panel every time the count moves — a message that lived only in
+            # this one response would be gone within 2s. Cleared for free when
+            # the run replaces the state with its summary.
+            self.state = state = {**state, "form_error": msg}
         return self._render(request, running=running, error=msg,
                             **self._extra(state))
 
-    def poll_response(self, request: Request, poll: int) -> Response:
+    def poll_response(self, request: Request, poll: int,
+                      seen: int = -1) -> Response:
         # Lock first, then state: read the other way around, a run finishing
         # between the two reads would render idle with the stale pre-run
         # state (blank summary) and, with no poll attribute on the idle
@@ -258,39 +291,85 @@ class _ImportPanel:
         running = self.lock.locked()
         state = self.state
         if poll and running:
-            # Mid-run 2s poll with nothing new to say. 204 makes htmx skip
-            # the swap, so the aria-live region isn't re-announced (and the
-            # pulse animation isn't restarted) every 2s for the length of
-            # the run — the panel only changes at start and finish.
-            return Response(status_code=204)
+            # Mid-run 2s poll. 204 makes htmx skip the swap, so the aria-live
+            # region isn't re-announced (and the pulse animation isn't
+            # restarted) every 2s for the length of the run.
+            #
+            # `seen` is the count the polling panel currently displays, so
+            # that saving survives the progress counter: the swap happens
+            # only when the number has actually moved, not every tick. A run
+            # that has reported no count yet (the importer's pre-phase —
+            # playlist scrape, chart fetch) compares -1 to the client's
+            # default -1 and 204s exactly as it always did.
+            progress = state.get("progress")
+            done = progress["done"] if progress else -1
+            if done == seen:
+                return Response(status_code=204)
         return self._render(
             request, running=running,
             # While running, the state holds no outcome yet; gate anyway so
             # a stale read can't flash the previous run's result mid-import.
             summary=None if running else state.get("summary"),
-            error=None if running else state.get("error"),
+            # Mid-run the only error that can exist is a rejected submit
+            # (see error_response); the run's own error belongs to the idle
+            # panel that reports its outcome.
+            error=state.get("form_error") if running else state.get("error"),
             **self._extra(state),
         )
 
     def start(self, background_tasks: BackgroundTasks, request: Request,
-              run_state: dict, job: Callable[[], dict], fail_log: str,
+              run_state: dict,
+              job: Callable[[Callable[[int, int], None]], dict],
+              fail_log: str,
               friendly_error: Optional[
-                  Callable[[Exception], Optional[str]]] = None) -> Response:
+                  Callable[[Exception], Optional[str]]] = None,
+              busy_response: Optional[Callable[[], Response]] = None,
+              ) -> Response:
         """Begin a run, or show the already-running panel if one is active.
+
+        `job` is handed a `progress(done, total)` callback to pass to whatever
+        importer it calls. Handing it in rather than letting the route close
+        over one is what keeps the counter a property of the panel: every
+        panel gets the same wiring, and an importer that forgets to forward it
+        fails a test rather than silently rendering a static panel forever.
 
         `friendly_error` maps an expected exception to a user-facing message
         (logged at WARNING, not as a traceback); return None to fall through
         to the generic failed-run handling. The Spotify importer uses it for
-        SpotifyScrapeError."""
+        SpotifyScrapeError.
+
+        `busy_response` replaces the default already-running render. The six
+        importer panels want the default: they have one form, the response
+        lands in the panel itself, and showing the running import's status is
+        exactly right. The one-click add does not — its response replaces the
+        individual button that was clicked, so naming the *running* add there
+        would tell the operator a different artist is being added in place of
+        the one they chose. Taken inside the failed acquire, so there is no
+        window between testing the lock and answering.
+        """
         if not self.lock.acquire(blocking=False):
+            if busy_response is not None:
+                return busy_response()
             # An import is already running; show its status and keep polling.
             return self._render(request, running=True,
                                 **self._extra(self.state))
         self.state = {**run_state, "summary": None, "error": None}
 
+        def _progress(done: int, total: int) -> None:
+            # Replaced wholesale, never mutated — the same discipline every
+            # other write to `state` follows, so a poll can never catch a
+            # half-updated snapshot. Called only from the importer's
+            # collection loop, so there is one writer.
+            # form_error is carried across: a rejected submit's message must
+            # survive the counter's own updates, which is the whole reason
+            # error_response stores it rather than only rendering it.
+            self.state = {**run_state, "summary": None, "error": None,
+                          "form_error": self.state.get("form_error"),
+                          "progress": {"done": done, "total": total}}
+
         def _run() -> None:
             try:
-                summary = job()
+                summary = job(_progress)
                 self.state = {**run_state, "summary": summary, "error": None}
             except Exception as exc:
                 msg = friendly_error(exc) if friendly_error else None
@@ -324,6 +403,11 @@ _lb_fresh_panel = _ImportPanel("_listenbrainz_fresh_status.html",
                                extra_ctx={"fresh_days": "days"})
 _spotify_panel = _ImportPanel("_spotify_status.html",
                               extra_ctx={"playlist": "playlist"})
+# One-click add of a candidate an importer refused to choose between. Its own
+# lock, so it neither blocks nor is blocked by a running import — the operator
+# works through the refusal list while the next import runs.
+_ambiguous_add_panel = _ImportPanel("_ambiguous_add_status.html",
+                                    extra_ctx={"added_name": "name"})
 # The Lock objects under their historical names — tests hold these.
 _lastfm_import_lock = _lastfm_panel.lock
 _lastfm_similar_import_lock = _lastfm_similar_panel.lock
@@ -332,6 +416,7 @@ _lb_chart_import_lock = _lb_chart_panel.lock
 _lb_releases_chart_import_lock = _lb_releases_chart_panel.lock
 _lb_fresh_import_lock = _lb_fresh_panel.lock
 _spotify_import_lock = _spotify_panel.lock
+_ambiguous_add_lock = _ambiguous_add_panel.lock
 
 # ListenBrainz library-wide genre backfill — admin-only, one job at a time.
 # progress holds {done, total, albums_tagged} while running.
@@ -339,6 +424,22 @@ _lb_genres_import_lock = threading.Lock()
 _lb_genres_import_state: dict = {
     "summary": None, "error": None, "progress": None,
 }
+
+# Similar-artist graph backfill (the Discover page's empty-state action) —
+# admin-only, one job at a time. sync.backfill_similar_graph does a single
+# resumable batch, so filling a whole library is a loop over it fed by each
+# batch's `last_id` cursor (the same driver tools/backfill_similar.py runs from
+# the host). That walks every monitored artist through the rate-limited
+# sources, so it can never run inside a request. progress holds
+# {processed, stored, remaining} and is updated after every batch.
+_similar_backfill_lock = threading.Lock()
+_similar_backfill_state: dict = {
+    "summary": None, "error": None, "progress": None,
+}
+# Artists per batch. Matches tools/backfill_similar.py's default: big enough
+# that the per-batch DB round trips are noise against the source fetches,
+# small enough that the progress counter moves visibly.
+_SIMILAR_BACKFILL_BATCH = 200
 
 # Library is paged so a 15k-artist collection renders a bounded slice up
 # front and streams the rest in on scroll (HTMX `revealed` sentinel) instead
@@ -454,6 +555,11 @@ _ALBUM_SORTS = {
     "type": lambda a: ((a["release_type"] or "").lower(), (a["title"] or "").lower()),
 }
 _OWNED_FILTERS = ("all", "owned", "missing")
+# Rows per scroll-in page. Keeps the first paint small — unpaged, The Rolling
+# Stones' 2,125 releases rendered as 36,245 DOM nodes and 2.4 MB of HTML in
+# 4.9 s — while being enough that an ordinary discography arrives whole in one
+# or two pages.
+_ALBUM_PAGE = 100
 # Canonical display order for the release-type filter dropdown — the common
 # types first, then the rest. Only types actually present on the artist are
 # offered, so the menu never lists an option that filters to nothing.
@@ -463,18 +569,62 @@ _RELEASE_TYPE_ORDER = (
 )
 
 
+@dataclass(frozen=True)
+class AlbumPage:
+    """One page of an artist's albums plus the state needed to render around it.
+
+    A dataclass rather than a tuple because this grew to nine values consumed
+    positionally at seven sites, and two tests were already reading the wrong
+    field via tail-relative `*_` slicing without failing.
+
+    `albums` is the requested slice. `total` is the count after filtering but
+    before slicing, and `has_more` says whether rows follow the slice — the
+    scroll sentinel needs both. `release_types` and `has_downloadable` describe
+    the artist's *whole* discography, not the page: the type dropdown must not
+    empty itself as you filter with it, and ?owned=missing must not hide the
+    download button. The rest is the caller's own request, normalised.
+    """
+
+    albums: list[dict]
+    sort: str
+    direction: str
+    owned: str
+    rtype: str
+    release_types: list[str]
+    has_downloadable: bool
+    total: int
+    has_more: bool
+    # Counts for the artist's WHOLE discography, unaffected by any filter or by
+    # paging. The hero describes the artist, not the current view, so it must
+    # not use len(albums) — that silently became the page size once paging
+    # landed and the hero started claiming "100 releases" for a 2,125-release
+    # artist.
+    total_all: int
+    owned_all: int
+
+
 def _prepare_albums(
-    db, artist_id: int, sort: str, direction: str, owned: str, rtype: str = "all"
-) -> tuple[list[dict], str, str, str, str, list[str], bool]:
-    """Fetch an artist's albums and apply the requested owned/release-type
-    filters and column sort. Returns the albums plus the normalized state
-    (sort, direction, owned, rtype), the release types present on the
-    artist (in canonical order) so callers can echo valid state and build
-    the type dropdown, and ``has_downloadable`` — whether any of the
-    artist's albums is owned with a scan-reported path. The last is computed
-    over the *unfiltered* fetch so ?owned=missing doesn't hide the
-    discography download button, and is returned here so callers don't
-    re-query the whole album list to learn it."""
+    db,
+    artist_id: int,
+    sort: str,
+    direction: str,
+    owned: str,
+    rtype: str = "all",
+    q: str = "",
+    offset: int = 0,
+    limit: int | None = None,
+) -> AlbumPage:
+    """Fetch an artist's albums, apply the requested owned / release-type /
+    title filters and the column sort, and return one page of the result.
+
+    See :class:`AlbumPage` for what comes back.
+
+    The slice happens in Python, after the sort, because the sort keys are
+    Python callables (``_ALBUM_SORTS``) rather than SQL. The win is not the
+    fetch — it is not *rendering* 2,125 rows: unpaged, The Rolling Stones' page
+    was 36,245 DOM nodes and 2.4 MB of HTML. If the fetch itself later becomes
+    the bottleneck, that is a db.py change, not a change here.
+    """
     if sort not in _ALBUM_SORTS:
         sort = "year"
     if direction not in ("asc", "desc"):
@@ -485,13 +635,15 @@ def _prepare_albums(
     albums = db.get_albums_for_artist(artist_id)
     # Release types present on the artist, in canonical order — the options
     # the dropdown offers. Computed before any filtering so the menu is stable
-    # regardless of the active owned/type filter.
+    # regardless of the active owned/type/title filter.
     present = {a["release_type"] for a in albums if a["release_type"]}
     release_types = [t for t in _RELEASE_TYPE_ORDER if t in present]
     if rtype not in present:
         rtype = "all"
     # Likewise computed over the full list, before the filters below prune it.
     has_downloadable = any(a["owned"] and a.get("path") for a in albums)
+    total_all = len(albums)
+    owned_all = sum(1 for a in albums if a["owned"])
 
     if owned == "owned":
         albums = [a for a in albums if a["owned"]]
@@ -499,8 +651,27 @@ def _prepare_albums(
         albums = [a for a in albums if not a["owned"]]
     if rtype != "all":
         albums = [a for a in albums if a["release_type"] == rtype]
+    needle = (q or "").strip().casefold()
+    if needle:
+        albums = [a for a in albums if needle in (a["title"] or "").casefold()]
     albums.sort(key=_ALBUM_SORTS[sort], reverse=(direction == "desc"))
-    return albums, sort, direction, owned, rtype, release_types, has_downloadable
+
+    total = len(albums)
+    offset = max(0, offset)
+    page = albums[offset:] if limit is None else albums[offset:offset + limit]
+    return AlbumPage(
+        albums=page,
+        sort=sort,
+        direction=direction,
+        owned=owned,
+        rtype=rtype,
+        release_types=release_types,
+        has_downloadable=has_downloadable,
+        total=total,
+        has_more=offset + len(page) < total,
+        total_all=total_all,
+        owned_all=owned_all,
+    )
 
 
 def _tracks_ctx(db, albums: list[dict], tracks: str) -> dict:
@@ -550,29 +721,58 @@ def _albums_fragment(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
+    offset: int = 0,
 ) -> Response:
-    """Render just the albums table — the HTMX swap target shared by the
-    sort/filter controls, the expand-all-tracks toggle, and the monitor-mode
-    and want-all actions."""
-    albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
-        db, artist["id"], sort, direction, owned, rtype
+    """Render the albums table — the HTMX swap target shared by the sort
+    headers, the owned/type/title filters, the expand-all-tracks toggle, and
+    the monitor-mode and want-all actions.
+
+    offset 0 renders the whole table (chrome plus the first page); a positive
+    offset renders rows only, because that request comes from the scroll
+    sentinel appending to a table already on the page.
+    """
+    offset = max(0, offset)
+    page = _prepare_albums(
+        db, artist["id"], sort, direction, owned, rtype,
+        q=q, offset=offset, limit=_ALBUM_PAGE,
     )
     return templates.TemplateResponse(
         request,
-        "_albums_table.html",
+        "_albums_page.html" if offset else "_albums_table.html",
         {
             "artist": artist,
-            "albums": albums,
-            "sort": sort,
-            "dir": direction,
-            "owned": owned,
-            "rtype": rtype,
-            "release_types": release_types,
+            **_albums_ctx(page, q, offset),
             "downloads_enabled": _downloads_enabled(request),
-            **_tracks_ctx(db, albums, tracks),
+            **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
         },
     )
+
+
+def _albums_ctx(page: AlbumPage, q: str, offset: int) -> dict:
+    """The album-table template context derived from an :class:`AlbumPage`.
+
+    Shared by every site that renders the table or a page of it — the artist
+    page, the fragment endpoint, and the sync-status out-of-band refresh — so
+    the sentinel's `offset`/`has_more` and the filter's `q` can't be wired up
+    correctly in one place and forgotten in another.
+    """
+    return {
+        "albums": page.albums,
+        "sort": page.sort,
+        "dir": page.direction,
+        "owned": page.owned,
+        "rtype": page.rtype,
+        "release_types": page.release_types,
+        "q": q,
+        "offset": offset,
+        "total": page.total,
+        "has_more": page.has_more,
+        "next_offset": offset + len(page.albums),
+        "total_all": page.total_all,
+        "owned_all": page.owned_all,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +921,83 @@ def library(
     )
 
 
+@router.get("/ui/partials/status-strip", include_in_schema=False)
+def partial_status_strip(request: Request):
+    """Things that want the operator's attention, above the library index.
+
+    Renders empty when there is nothing to say — an always-present strip that
+    usually reads "all fine" is chrome, and chrome that is always there stops
+    being read. Every source is optional: an unreachable or older downloader
+    contributes what it can and nothing else, and an outright failure of any
+    probe renders nothing rather than breaking the page it decorates.
+    """
+    if not _is_member(request):
+        return HTMLResponse("")
+    try:
+        alerts = _status_strip_alerts(request)
+    except Exception:
+        # The strip is decoration on the library index. Losing it is a far
+        # better outcome than 500ing the fragment that carries it.
+        log.exception("status strip probe failed")
+        return HTMLResponse("")
+    if not alerts:
+        return HTMLResponse("")
+    return templates.TemplateResponse(
+        request, "_status_strip.html", _ctx(request, alerts=alerts),
+    )
+
+
+def _status_strip_alerts(request: Request) -> list[dict]:
+    """The alert list, worst first. Each carries the page that can fix it —
+    an alert you cannot act on from where it appears is just noise.
+
+    Only faults qualify. A downloader that was never configured, and one too
+    old to serve /api/queue, are deployment facts rather than alerts: reporting
+    them on every library view would be exactly the chrome this strip avoids.
+
+    The dead-at-source count is affordable here only because of m022's partial
+    index — before it, the same query was a 65-88 ms scan of `artists` and this
+    alert was left out for that reason. See `db.count_dead_at_source()`.
+    """
+    db = request.app.state.db
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
+    alerts: list[dict] = []
+    if live.get("configured") and not live.get("reachable"):
+        alerts.append({
+            "kind": "err",
+            "text": f"Downloader unreachable: {live.get('error')}",
+            "href": "/ui/downloader",
+        })
+    if live.get("stale"):
+        # Reachable and answering, but serving a snapshot too old to believe —
+        # the daemon writes that file and the API server only serves it, so this
+        # is what a dead or wedged daemon looks like from here. Silent by
+        # nature: the queue just stops advancing, and the stalled-album alert
+        # below cannot catch it because a stale snapshot carries no albums.
+        alerts.append({
+            "kind": "err",
+            "text": "Downloader stopped reporting its queue",
+            "href": "/ui/downloader",
+        })
+    stalled = [a for a in live.get("albums") or []
+               if a.get("state") == "stalled"]
+    if stalled:
+        alerts.append({
+            "kind": "warn",
+            "text": f"{len(stalled)} album(s) stalled in the queue",
+            "href": "/ui/queue",
+        })
+    dead = db.count_dead_at_source()
+    if dead:
+        alerts.append({
+            "kind": "warn",
+            "text": f"{dead} artist(s) synced but returned no releases",
+            "href": "/ui/empty-artists",
+        })
+    return alerts
+
+
 @router.get("/ui/partials/artists", include_in_schema=False)
 def partial_artists(
     request: Request,
@@ -755,6 +1032,31 @@ def partial_artists(
             "count": count,
             "prev_initial": prev_initial,
         },
+    )
+
+
+# How many of each kind the search panel shows. Deliberately small: this is a
+# jump-to affordance, not a browse surface — the library index and the artist
+# page are where you browse.
+_SEARCH_LIMIT = 8
+
+
+@router.get("/ui/partials/search", include_in_schema=False)
+def partial_search(request: Request):
+    """Topbar search results. Both kinds come from one db call; a blank query
+    renders the resting prompt rather than an empty result, so opening the
+    panel never looks like a failed search."""
+    db = request.app.state.db
+    q = (request.query_params.get("q") or "").strip()
+    results = (
+        db.search_catalogue(q, limit=_SEARCH_LIMIT)
+        if q else {"artists": [], "albums": []}
+    )
+    return templates.TemplateResponse(
+        request,
+        "_search_results.html",
+        _ctx(request, q=q, artists=results["artists"],
+             albums=results["albums"]),
     )
 
 
@@ -1060,21 +1362,24 @@ def lastfm_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lastfm_panel.start(
-        background_tasks, request, {"tag": tag},
-        job=lambda: import_lastfm_tag(
+        background_tasks, request, {
+            "tag": tag, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
+        job=lambda progress: import_lastfm_tag(
             sources, db, tag, count,
             monitor_mode=monitor_mode,
             offset=skip,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
+            progress=progress,
         ),
         fail_log=f"Last.fm tag import failed for {tag!r}",
     )
 
 
 @router.get("/ui/partials/lastfm-status", include_in_schema=False)
-def partial_lastfm_status(request: Request, poll: int = 0):
-    return _lastfm_panel.poll_response(request, poll)
+def partial_lastfm_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lastfm_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1142,22 +1447,25 @@ def lastfm_similar_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lastfm_similar_panel.start(
-        background_tasks, request, {"seed_artist": artist},
-        job=lambda: import_lastfm_similar(
+        background_tasks, request, {
+            "seed_artist": artist, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
+        job=lambda progress: import_lastfm_similar(
             sources, db, artist, count,
             monitor_mode=monitor_mode,
             offset=skip,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             include_listenbrainz=include_lb,
+            progress=progress,
         ),
         fail_log=f"Last.fm similar import failed for {artist!r}",
     )
 
 
 @router.get("/ui/partials/lastfm-similar-status", include_in_schema=False)
-def partial_lastfm_similar_status(request: Request, poll: int = 0):
-    return _lastfm_similar_panel.poll_response(request, poll)
+def partial_lastfm_similar_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lastfm_similar_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1206,8 +1514,10 @@ def listenbrainz_library_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_library_panel.start(
-        background_tasks, request, {},
-        job=lambda: import_listenbrainz_similar_from_library(
+        background_tasks, request, {
+            "monitor_mode": monitor_mode, "want_scope": want_scope,
+            "popular_top_n": popular_top_n, "fetch_genres": genres},
+        job=lambda progress: import_listenbrainz_similar_from_library(
             sources, db,
             per_seed=per_seed,
             max_seeds=max_seeds_val,
@@ -1216,14 +1526,15 @@ def listenbrainz_library_import(
             popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log="ListenBrainz seed-from-library import failed",
     )
 
 
 @router.get("/ui/partials/listenbrainz-library-status", include_in_schema=False)
-def partial_lb_library_status(request: Request, poll: int = 0):
-    return _lb_library_panel.poll_response(request, poll)
+def partial_lb_library_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_library_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -1288,8 +1599,11 @@ def listenbrainz_chart_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_chart_panel.start(
-        background_tasks, request, {"range": range},
-        job=lambda: import_listenbrainz_chart(
+        background_tasks, request, {
+            "range": range, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
+        job=lambda progress: import_listenbrainz_chart(
             sources, db, count,
             range_=range,
             offset=skip,
@@ -1297,14 +1611,15 @@ def listenbrainz_chart_import(
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log=f"ListenBrainz chart import failed for {range!r}",
     )
 
 
 @router.get("/ui/partials/listenbrainz-chart-status", include_in_schema=False)
-def partial_lb_chart_status(request: Request, poll: int = 0):
-    return _lb_chart_panel.poll_response(request, poll)
+def partial_lb_chart_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_chart_panel.poll_response(request, poll, seen)
 
 
 @router.post("/ui/listenbrainz-releases-chart", include_in_schema=False)
@@ -1353,8 +1668,11 @@ def listenbrainz_releases_chart_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_releases_chart_panel.start(
-        background_tasks, request, {"range": range},
-        job=lambda: import_listenbrainz_releases_chart(
+        background_tasks, request, {
+            "range": range, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
+        job=lambda progress: import_listenbrainz_releases_chart(
             sources, db, count,
             range_=range,
             offset=skip,
@@ -1362,6 +1680,7 @@ def listenbrainz_releases_chart_import(
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log=f"ListenBrainz album-chart import failed for {range!r}",
     )
@@ -1369,8 +1688,8 @@ def listenbrainz_releases_chart_import(
 
 @router.get("/ui/partials/listenbrainz-releases-chart-status",
             include_in_schema=False)
-def partial_lb_releases_chart_status(request: Request, poll: int = 0):
-    return _lb_releases_chart_panel.poll_response(request, poll)
+def partial_lb_releases_chart_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_releases_chart_panel.poll_response(request, poll, seen)
 
 
 @router.post("/ui/listenbrainz-fresh", include_in_schema=False)
@@ -1415,22 +1734,26 @@ def listenbrainz_fresh_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _lb_fresh_panel.start(
-        background_tasks, request, {"days": days},
-        job=lambda: import_listenbrainz_fresh(
+        background_tasks, request, {
+            "days": days, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n,
+            "fetch_genres": genres},
+        job=lambda progress: import_listenbrainz_fresh(
             sources, db,
             days=days, sort=sort, past=True, future=future_flag,
             monitor_mode=monitor_mode,
             want_scope=want_scope, popular_top_n=popular_top_n,
             resync_existing=resync,
             fetch_genres=genres,
+            progress=progress,
         ),
         fail_log="ListenBrainz fresh-releases import failed",
     )
 
 
 @router.get("/ui/partials/listenbrainz-fresh-status", include_in_schema=False)
-def partial_lb_fresh_status(request: Request, poll: int = 0):
-    return _lb_fresh_panel.poll_response(request, poll)
+def partial_lb_fresh_status(request: Request, poll: int = 0, seen: int = -1):
+    return _lb_fresh_panel.poll_response(request, poll, seen)
 
 
 def _lb_genres_status_response(
@@ -1596,11 +1919,14 @@ def spotify_import(
     sources = request.app.state.sources
     db = request.app.state.db
     return _spotify_panel.start(
-        background_tasks, request, {"playlist": pid},
-        job=lambda: import_spotify_playlist(
+        background_tasks, request, {
+            "playlist": pid, "monitor_mode": monitor_mode,
+            "want_scope": want_scope, "popular_top_n": popular_top_n},
+        job=lambda progress: import_spotify_playlist(
             sources, db, pid,
             mode=mode, want_scope=want_scope, popular_top_n=popular_top_n,
             monitor_mode=monitor_mode, resync_existing=resync,
+            progress=progress,
         ),
         fail_log=f"Spotify playlist import failed for {pid!r}",
         # SpotifyScrapeError is an expected outcome (bad/private playlist,
@@ -1613,8 +1939,135 @@ def spotify_import(
 
 
 @router.get("/ui/partials/spotify-status", include_in_schema=False)
-def partial_spotify_status(request: Request, poll: int = 0):
-    return _spotify_panel.poll_response(request, poll)
+def partial_spotify_status(request: Request, poll: int = 0, seen: int = -1):
+    return _spotify_panel.poll_response(request, poll, seen)
+
+
+# ---------------------------------------------------------------------------
+# One-click add from an importer's ambiguity report
+#
+# Shared by every panel above, because the report they render is the same one.
+# When a name is ambiguous the importer refuses to guess and lists the
+# candidates instead; these two routes are what turn that list from something
+# the operator must retype MusicBrainz ids out of into something they can
+# click.
+# ---------------------------------------------------------------------------
+
+
+@router.post("/ui/imports/add-candidate", include_in_schema=False)
+def imports_add_candidate(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    csrf: str = Form(""),
+    mb_id: str = Form(""),
+    name: str = Form(""),
+    monitor_mode: str = Form("all"),
+    want_scope: str = Form("none"),
+    popular_top_n: int = Form(0),
+    fetch_genres: str = Form(""),
+    label: str = Form(""),
+):
+    """Add one candidate the importer refused to choose between.
+
+    The importer stopped because the NAME was ambiguous; the operator has now
+    resolved that by picking an MBID off the list. Handing that id back to
+    _import_artist_list as a one-artist list is what makes this identical to
+    the import that would have happened otherwise: _do takes the supplied-mbid
+    branch, anchors on MusicBrainz, applies the same monitor/want settings,
+    and records the origin as 'supplied' — which it is, a human chose it.
+
+    Deliberately NOT a re-run of the ambiguous resolve: nothing here consults
+    the name again, so the guard cannot refuse the operator's own decision.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    mb_id = (mb_id or "").strip()
+    name = (name or "").strip()
+    if not mb_id or not name:
+        return _ambiguous_add_panel.error_response(
+            request, "Nothing to add — reload the page and try again.")
+
+    # Form values are operator-supplied and reach sync directly, so they are
+    # clamped here exactly as the import handlers clamp their own.
+    if not _is_admin(request) or monitor_mode not in _MONITOR_MODES:
+        monitor_mode = "all"
+    # Junk falls back to "none", as the release-oriented importers do, not to
+    # the "all" the four artist-oriented ones use. Their fallback restates a
+    # choice the operator made at a visible form control; this value arrives
+    # from a hidden field, so an unreadable one is a bug rather than a choice,
+    # and the safe reading of a bug is to want nothing.
+    if want_scope not in _WANT_SCOPES:
+        want_scope = "none"
+    top_n = _clamp_popular_top_n(popular_top_n)
+    # Unchecked checkboxes aren't posted at all; the macro sends "1" or "".
+    genres = fetch_genres.strip().lower() in ("on", "true", "1", "yes")
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    def _busy() -> Response:
+        """One add at a time — but say so about the RIGHT artist.
+
+        This response replaces the button that was clicked, so it re-renders
+        that button (the operator can retry once the running add finishes)
+        with the refusal beside it, and it never polls: a polling element
+        here would resolve to the other add's outcome in this candidate's
+        place, reporting an artist as added that was not.
+        """
+        return templates.TemplateResponse(
+            request, "_ambiguous_add_busy.html",
+            _ctx(request, mb_id=mb_id, add_name=name,
+                 candidate_label=label or name,
+                 import_monitor_mode=monitor_mode,
+                 import_want_scope=want_scope,
+                 import_popular_top_n=top_n,
+                 import_fetch_genres=genres),
+        )
+
+    return _ambiguous_add_panel.start(
+        background_tasks, request,
+        {"name": name, "monitor_mode": monitor_mode,
+         "want_scope": want_scope, "popular_top_n": top_n,
+         "fetch_genres": genres},
+        job=lambda progress: import_chosen_artist(
+            sources, db, name=name, mb_id=mb_id,
+            monitor_mode=monitor_mode,
+            want_scope=want_scope, popular_top_n=top_n,
+            fetch_genres=genres,
+            progress=progress,
+        ),
+        fail_log=f"one-click add failed for {name!r} ({mb_id})",
+        busy_response=_busy,
+    )
+
+
+@router.post("/ui/imports/dismiss-candidate", include_in_schema=False)
+def imports_dismiss_candidate(request: Request, csrf: str = Form("")):
+    """Remove one refused name from the panel. View-only, by construction.
+
+    There is nothing to record: the artist was never added, and the panel's
+    state is replaced wholesale by the next run anyway. This exists so an
+    operator working down an eleven-name list can clear the ones they have
+    handled. It returns an empty body, which htmx swaps in place of the row.
+
+    Still CSRF-gated. It changes nothing, but it is a POST, and leaving one
+    route in the set unguarded is how the next one written beside it ends up
+    unguarded too.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return Response("", media_type="text/html")
+
+
+@router.get("/ui/partials/ambiguous-add-status", include_in_schema=False)
+def partial_ambiguous_add_status(request: Request, poll: int = 0, seen: int = -1):
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _ambiguous_add_panel.poll_response(request, poll, seen)
 
 
 # ---------------------------------------------------------------------------
@@ -2438,6 +2891,7 @@ def artist_detail(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
 ):
     db = request.app.state.db
     artist = db.get_artist(artist_id)
@@ -2448,8 +2902,8 @@ def artist_detail(
     # "user" group and admins see the whole discography.
     if not _is_member(request):
         owned = "owned"
-    albums, sort, direction, owned, rtype, release_types, has_downloadable = (
-        _prepare_albums(db, artist_id, sort, direction, owned, rtype)
+    page = _prepare_albums(
+        db, artist_id, sort, direction, owned, rtype, q=q, limit=_ALBUM_PAGE,
     )
     downloads_enabled = _downloads_enabled(request)
     return templates.TemplateResponse(
@@ -2458,19 +2912,14 @@ def artist_detail(
         _ctx(
             request,
             nav_active="library",
-            albums=albums,
             genres=db.get_genres_for_artist(artist_id),
-            sort=sort,
-            dir=direction,
-            owned=owned,
-            rtype=rtype,
-            release_types=release_types,
-            **_tracks_ctx(db, albums, tracks),
+            **_albums_ctx(page, q, 0),
+            **_tracks_ctx(db, page.albums, tracks),
             downloads_enabled=downloads_enabled,
             # has_downloadable comes from _prepare_albums (computed over the
             # unfiltered list, so ?owned=missing doesn't hide the discography
             # download button) — no second full album query needed.
-            has_downloadable=downloads_enabled and has_downloadable,
+            has_downloadable=downloads_enabled and page.has_downloadable,
             popular_default=_popular_default(db),
             # Includes `artist`, plus the sync-panel state so the page can
             # render the panel inline instead of probing on every visit.
@@ -2488,9 +2937,11 @@ def artist_albums(
     owned: str = "all",
     rtype: str = "all",
     tracks: str = "none",
+    q: str = "",
+    offset: int = 0,
 ):
-    """HTMX fragment behind the sort-header links, the owned/type filters and
-    the expand-all-tracks toggle."""
+    """HTMX fragment behind the sort-header links, the owned/type/title
+    filters, the expand-all-tracks toggle, and the scroll-in sentinel."""
     db = request.app.state.db
     artist = db.get_artist(artist_id)
     if artist is None:
@@ -2499,7 +2950,8 @@ def artist_albums(
     if not _is_member(request):
         owned = "owned"
     return _albums_fragment(
-        request, db, artist, sort, direction, owned, rtype, tracks
+        request, db, artist, sort, direction, owned, rtype, tracks,
+        q=q, offset=offset,
     )
 
 
@@ -2540,8 +2992,120 @@ def recommendations_page(request: Request):
             # Shared add-status panel state, rendered inline like the Add page
             # so a revisit mid-add shows the running import.
             **_add_status_ctx(),
+            # Rendered inline for the same reason: a revisit mid-backfill shows
+            # the running job rather than an idle button that would refuse.
+            **_similar_backfill_ctx(),
         ),
     )
+
+
+def _similar_backfill_ctx() -> dict:
+    """Template context for the similar-graph backfill panel.
+
+    Lock before state, like the genre backfill's poll: the job writes its final
+    state and only then releases, so reading `running` first guarantees the
+    state read below is the finished summary rather than a half-written one."""
+    running = _similar_backfill_lock.locked()
+    state = _similar_backfill_state
+    return {
+        "backfill_running": running,
+        "backfill_progress": state.get("progress") if running else None,
+        "backfill_summary": None if running else state.get("summary"),
+        "backfill_error": None if running else state.get("error"),
+    }
+
+
+def _similar_backfill_response(request: Request) -> Response:
+    return templates.TemplateResponse(
+        request, "_similar_backfill_status.html",
+        _ctx(request, **_similar_backfill_ctx()),
+    )
+
+
+@router.post("/ui/recommendations/backfill", include_in_schema=False)
+def recommendations_backfill(request: Request, background_tasks: BackgroundTasks):
+    """Fill the similar-artist graph the Discover page reads from.
+
+    The empty state names this as the remedy, so it has to be reachable from
+    there — an empty state that names a fix without offering it is the defect
+    the surrounding work exists to remove. Same shape as the genre backfill:
+    admin-only, one job at a time behind a module-level lock, run on a
+    background thread, with a polled status panel. Never synchronous — the job
+    walks every monitored artist through the rate-limited sources."""
+    global _similar_backfill_state
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_header_ok(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+
+    sources = request.app.state.sources
+    db = request.app.state.db
+
+    if _similar_backfill_lock.acquire(blocking=False):
+        _similar_backfill_state = {
+            "summary": None, "error": None, "progress": None,
+        }
+
+        def _run() -> None:
+            global _similar_backfill_state
+            processed = 0
+            stored = 0
+            remaining = 0
+            after_id = 0
+            try:
+                while True:
+                    result = backfill_similar_graph(
+                        sources, db,
+                        batch=_SIMILAR_BACKFILL_BATCH, after_id=after_id,
+                    )
+                    batch_processed = int(result.get("processed", 0))
+                    processed += batch_processed
+                    stored += int(result.get("stored", 0))
+                    remaining = int(result.get("remaining", 0))
+                    _similar_backfill_state = {
+                        "summary": None, "error": None,
+                        "progress": {"processed": processed, "stored": stored,
+                                     "remaining": remaining},
+                    }
+                    # A batch that processed nothing means the cursor has swept
+                    # the library (every artist past after_id was fresh) or the
+                    # SEEKR_BUILD_SIMILAR_GRAPH gate is off. Either way there is
+                    # no next batch, and looping on `remaining` alone would spin
+                    # forever.
+                    if batch_processed == 0 or remaining <= 0:
+                        break
+                    last_id = result.get("last_id")
+                    if last_id is None:
+                        break
+                    # Advance the resume cursor past this batch, or a re-fetched
+                    # artist still counting as stale would be re-selected.
+                    after_id = int(last_id)
+                _similar_backfill_state = {
+                    "summary": {"processed": processed, "stored": stored,
+                                "remaining": remaining},
+                    "error": None, "progress": None,
+                }
+            except Exception:
+                log.exception("similar-artist graph backfill failed")
+                _similar_backfill_state = {
+                    "summary": None, "progress": None,
+                    "error": "Backfill failed — check the server logs.",
+                }
+            finally:
+                _similar_backfill_lock.release()
+
+        background_tasks.add_task(_run)
+    return _similar_backfill_response(request)
+
+
+@router.get("/ui/partials/similar-backfill-status", include_in_schema=False)
+def partial_similar_backfill_status(request: Request):
+    """Poll target for the backfill panel. Renders the live tallies rather than
+    a 204 while running — unlike a per-artist sync this job takes many minutes,
+    and the counter moving is the only sign it is alive."""
+    if not _is_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _similar_backfill_response(request)
 
 
 @router.get("/ui/partials/recommendations", include_in_schema=False)
@@ -2756,17 +3320,20 @@ def _want_whole_discography(sources, db, artist_id: int, name: str) -> int:
 
 def _run_empty_sweep(
     sources, db, artist_ids: list[int], *, resync: bool, want_scope: str,
+    popular_top_n: int,
 ) -> dict:
     """Loop the targeted artists sequentially. With `resync` each artist is
     re-synced (pull discography) before the want step; `want_scope` picks
     what that step marks — "popular" for the albums holding their top tracks,
-    "all" for the whole unowned discography.
+    "all" for the whole unowned discography — and `popular_top_n` sizes that
+    top-tracks set (ignored by the "all" scope, which consults no popularity).
 
-    The two axes are independent, hence two keyword arguments rather than one
+    The axes are independent, hence separate keyword arguments rather than one
     mode string. A per-artist failure is tallied and skipped so one bad
     artist never aborts the batch (mirrors sync_all_artists)."""
     summary = {
         "resync": resync, "want_scope": want_scope,
+        "popular_top_n": popular_top_n,
         "processed": 0, "albums_synced": 0,
         "albums_wanted": 0, "no_popularity": 0, "errors": 0,
         "error_names": [],
@@ -2785,7 +3352,8 @@ def _run_empty_sweep(
                     sources, db, aid, name,
                 )
             else:
-                stats = want_popular_for_artist(sources, db, aid)
+                stats = want_popular_for_artist(
+                    sources, db, aid, top_n=popular_top_n)
                 summary["albums_wanted"] += stats.get("albums_marked", 0)
                 if not stats.get("top_tracks_found"):
                     summary["no_popularity"] += 1
@@ -2814,6 +3382,7 @@ def empty_artists_page(request: Request):
             dead=buckets["dead"],
             phantom=buckets["phantom"],
             shells=buckets["shells"],
+            popular_default=_popular_default(db),
             **_empty_sweep_ctx(running=_artist_sync_lock.locked()),
         ),
     )
@@ -2844,16 +3413,21 @@ def _empty_sweep_ctx(*, running: bool) -> dict:
         # the running copy for this combination of axes.
         "sweep_resync": state.get("resync"),
         "sweep_want_scope": state.get("want_scope"),
+        "sweep_top_n": state.get("popular_top_n"),
     }
 
 
 def _start_empty_sweep(
     request: Request, background_tasks: BackgroundTasks,
-    ids: list[int], *, resync: bool, want_scope: str,
+    ids: list[int], *, resync: bool, want_scope: str, popular_top_n: int,
 ) -> Response:
     """Start a sequential sweep over `ids`, or show the running panel if a
     sync/sweep already holds _artist_sync_lock. Reusing that lock keeps the
-    sweep mutually exclusive with a manual per-artist sync."""
+    sweep mutually exclusive with a manual per-artist sync.
+
+    `popular_top_n` is always a concrete number by the time it gets here —
+    callers resolve the setting default themselves — so the status panel can
+    name it whether or not the operator typed one."""
     global _artist_sync_state, _empty_sweep_state
     sources = request.app.state.sources
     db = request.app.state.db
@@ -2861,6 +3435,7 @@ def _start_empty_sweep(
         _empty_sweep_state = {
             "summary": None, "error": None,
             "resync": resync, "want_scope": want_scope,
+            "popular_top_n": popular_top_n,
         }
         # Make the per-artist sync panel report the sweep rather than a stale
         # single-artist name while the shared lock is held.
@@ -2874,10 +3449,12 @@ def _start_empty_sweep(
             try:
                 summary = _run_empty_sweep(
                     sources, db, ids, resync=resync, want_scope=want_scope,
+                    popular_top_n=popular_top_n,
                 )
                 _empty_sweep_state = {
                     "summary": summary, "error": None,
                     "resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                 }
             except Exception:
                 log.exception("empty-artist sweep crashed")
@@ -2885,6 +3462,7 @@ def _start_empty_sweep(
                     "summary": None,
                     "error": "Sweep failed — check the server logs.",
                     "resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                 }
             finally:
                 _artist_sync_lock.release()
@@ -2908,9 +3486,11 @@ def empty_artists_sync_sweep(
     if not _csrf_value_ok(request, csrf):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     # The Re-syncable bucket's whole point is the discography pull, and it
-    # gathers popular releases after it — no controls, so both axes are fixed.
+    # gathers popular releases after it — no controls, so every axis is fixed
+    # and top-N stays on the resolved setting default.
     return _start_empty_sweep(
         request, background_tasks, ids, resync=True, want_scope="popular",
+        popular_top_n=_popular_default(request.app.state.db),
     )
 
 
@@ -2922,13 +3502,14 @@ def empty_artists_want(
     ids: list[int] = Form(default=[]),
     resync: str = Form(""),
     want_scope: str = Form("popular"),
+    popular_top_n: int = Form(0),
 ):
     """Add the selected shells' releases to the Wanted list. `want_scope`
     picks how much — their popular releases (default) or the whole unowned
-    discography — and the optional `resync` checkbox promotes the run to a
-    full re-sync first (the same path as the Re-syncable bucket's sweep), off
-    by default because a discography pull through the rate-limited proxy
-    costs minutes per artist."""
+    discography — `popular_top_n` sizes that popular set, and the optional
+    `resync` checkbox promotes the run to a full re-sync first (the same path
+    as the Re-syncable bucket's sweep), off by default because a discography
+    pull through the rate-limited proxy costs minutes per artist."""
     if not _require_admin(request):
         return Response(status_code=status.HTTP_403_FORBIDDEN)
     if not _csrf_value_ok(request, csrf):
@@ -2939,8 +3520,15 @@ def empty_artists_want(
     # A stale form or a hand-rolled POST falls back to the cheaper scope
     # rather than flooding the Wanted page off an unrecognised value.
     scope = want_scope if want_scope in _EMPTY_WANT_SCOPES else "popular"
+    # The importers' top-N convention: out of 1–100 (which includes the
+    # unposted-field 0, and the field IS unposted when the scope select
+    # disables it) means "use the setting default". Resolved here rather than
+    # down in want_popular_for_artist so the status panel can name the number.
+    top_n = _clamp_popular_top_n(popular_top_n) or _popular_default(
+        request.app.state.db)
     return _start_empty_sweep(
         request, background_tasks, ids, resync=want_resync, want_scope=scope,
+        popular_top_n=top_n,
     )
 
 
@@ -2954,6 +3542,415 @@ def empty_artists_sweep_status(request: Request, poll: int = 0):
     return templates.TemplateResponse(
         request, "_empty_sweep_status.html",
         _ctx(request, **_empty_sweep_ctx(running=running)),
+    )
+
+
+# Same pattern as main.py:1406 — an MBID before it is spliced into a
+# MusicBrainz path. Duplicated rather than imported because main.py imports
+# this module, not the other way round.
+_MB_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def _mb_disambiguation(sources, mb_id: str) -> str:
+    """MusicBrainz's own disambiguation comment for an artist id.
+
+    This is the evidence that actually settles a merge: two rows named
+    "Culture Shock" read as "ex Subhumans, UK punk band" and "Drum & Bass
+    Producer, James Pountney". Best-effort — MusicBrainz is rate-limited and
+    proxied, so a slow or failed lookup renders the preview without it rather
+    than blocking the operator.
+
+    The id is validated before it becomes a path segment, the same guard
+    main.py:1415-1417 puts on this exact call. `artists.mb_id` is only
+    *usually* an MBID — POST /artists takes it from the caller — so an
+    unvalidated value here would let a stored string steer the request at
+    another MusicBrainz endpoint.
+    """
+    if not _MB_UUID_RE.match(mb_id or ""):
+        return ""
+    try:
+        body = sources.musicbrainz.get(f"/artist/{mb_id}") or {}
+    except Exception:
+        log.exception("MB disambiguation lookup failed for %s", mb_id)
+        return ""
+    return body.get("disambiguation") or ""
+
+
+# Session key for the merge/split page's one-shot outcome banner.
+_ROWFIX_FLASH = "merge_split_artists_flash"
+
+# How the operator's free-typed id list is broken up: any run of commas,
+# whitespace or semicolons. A page that asks for ids by hand has to accept
+# them the way they get copied — "12, 45" and "12 45" and a pasted column.
+_ID_SEPARATORS = re.compile(r"[\s,;]+")
+
+
+def _merge_split_redirect(
+    request: Request,
+    *, notice: Optional[str] = None, error: Optional[str] = None,
+    artist_id: Optional[int] = None,
+) -> RedirectResponse:
+    """Redirect to the merge/split page carrying a one-shot outcome message.
+
+    The message rides in the *session*, not the query string. This page
+    authorises irreversible changes, and a banner read back out of the query
+    string has no provenance: any link an admin follows can put arbitrary text
+    on it, including a fake "Merged 3 row(s) into …" success for a merge that
+    never ran — which is exactly the reassurance that stops an operator from
+    checking. The session cookie is signed (SessionMiddleware, main.py:835),
+    so only this handler can write the banner. One-shot: the GET pops it.
+
+    Plain text only, never HTML built here — Jinja's autoescaping on the
+    template side is what keeps a ValueError's text (which can echo
+    operator-supplied ids) safe to render. `artist_id` is carried as a bare
+    int for the same reason: the template builds the link to the artist, so no
+    markup ever passes through the flash.
+    """
+    request.session[_ROWFIX_FLASH] = {
+        "notice": notice, "error": error, "artist_id": artist_id,
+    }
+    return RedirectResponse("/ui/merge-split-artists", status_code=_SEE_OTHER)
+
+
+def _parse_artist_ids(raw: str) -> list[int]:
+    """The operator's typed id list, in the order given, deduplicated.
+
+    Raises ValueError naming the offending token, because the whole point of
+    typing ids by hand is that a typo is likely and must come back as a
+    sentence rather than a 422 the operator cannot read.
+    """
+    out: list[int] = []
+    for token in _ID_SEPARATORS.split((raw or "").strip()):
+        if not token:
+            continue
+        try:
+            value = int(token)
+        except ValueError:
+            raise ValueError(f"{token!r} is not an artist id") from None
+        if value not in out:
+            out.append(value)
+    return out
+
+
+@router.get("/ui/merge-split-artists", include_in_schema=False)
+def merge_split_artists_page(request: Request):
+    """Merge two artist rows, or split one, BY ID the operator supplies.
+
+    What this page deliberately does not do is find the rows. Until B5 of the
+    provenance work two pages ranked candidates for it — /ui/duplicate-artists
+    bucketed same-named groups by how much of a catalogue they shared, and
+    /ui/mixed-discography listed rows whose sources returned disjoint
+    catalogues. Both answered "are these two rows the same artist?" by
+    comparing two Seekr rows to each other, which §0.5 rule 6 of the
+    provenance spec forbids: it is the question that had already failed four
+    times, and on 2026-08-02 the two pages were found contradicting each other
+    on the same artists. The evidence that settles identity is a source
+    catalogue or a file tag, and it lives outside this page.
+
+    So the entry is an id, and the operator brings the decision with them. The
+    dry-run preview is what survives of the old pages and is the point: it
+    shows exactly what the write will do, built by the same call that performs
+    it.
+    """
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    flash = request.session.pop(_ROWFIX_FLASH, None) or {}
+    return templates.TemplateResponse(
+        request, "merge_split_artists.html",
+        _ctx(request, nav_active="merge-split-artists",
+             notice=flash.get("notice"), error=flash.get("error"),
+             changed_artist_id=flash.get("artist_id")),
+    )
+
+
+@router.post("/ui/merge-split-artists/merge-preview", include_in_schema=False)
+def merge_split_merge_preview(
+    request: Request,
+    csrf: str = Form(""),
+    artist_ids: str = Form(""),
+    survivor_id: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+
+    def refuse(message: str):
+        return templates.TemplateResponse(
+            request, "_merge_preview.html",
+            _ctx(request, plan=None, error=message),
+        )
+
+    try:
+        ids = _parse_artist_ids(artist_ids)
+    except ValueError as exc:
+        return refuse(str(exc))
+    if len(ids) < 2:
+        return refuse("Give at least two artist ids to merge.")
+
+    rows = []
+    for artist_id in ids:
+        row = db.get_artist(artist_id)
+        if row is None:
+            return refuse(f"There is no artist {artist_id}.")
+        # album_count is what default_survivor ranks on, and it is not a
+        # column — the retired page computed it in its own grouped query. Read
+        # it per row instead: this is an operator-triggered POST over the
+        # handful of ids they typed, not a page view over the whole table.
+        row["album_count"] = len(db.get_albums_for_artist(artist_id))
+        rows.append(row)
+
+    if survivor_id.strip():
+        try:
+            keep = int(survivor_id.strip())
+        except ValueError:
+            return refuse(f"{survivor_id.strip()!r} is not an artist id")
+        if keep not in ids:
+            return refuse(
+                f"Artist {keep} is not one of the rows being merged.")
+    else:
+        # Not a suggestion about WHICH rows are one artist — the operator has
+        # already ruled on that by naming them. This only picks which of their
+        # rows survives, defaulting to the one holding the catalogue so the
+        # default does not depend on the order they were typed in.
+        keep = artistmerge.default_survivor(rows)
+    victim_ids = [i for i in ids if i != keep]
+
+    try:
+        # dry_run=True can still raise ValueError: the survivor's new
+        # (source, source_artist_id) anchor pair might already belong to a
+        # third artist, and build_plan checks that before the dry-run return.
+        # It cannot raise RuntimeError — that guards the transaction's own
+        # albums re-check, which a dry run never reaches.
+        plan = db.merge_artists(keep, victim_ids, dry_run=True)
+    except ValueError as exc:
+        return refuse(str(exc))
+    sources = request.app.state.sources
+    disambiguation = {
+        row["id"]: _mb_disambiguation(sources, row["mb_id"])
+        for row in (plan["survivor"], *plan["victims"]) if row.get("mb_id")
+    }
+    return templates.TemplateResponse(
+        request, "_merge_preview.html",
+        _ctx(request, plan=plan, error=None, disambiguation=disambiguation),
+    )
+
+
+@router.post("/ui/merge-split-artists/merge", include_in_schema=False)
+def merge_split_merge(
+    request: Request,
+    csrf: str = Form(""),
+    survivor_id: int = Form(...),
+    victim_ids: list[int] = Form(default=[]),
+    mb_id: str = Form(""),
+    deezer_id: str = Form(""),
+    discogs_id: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    keep_ids: dict = {}
+    if mb_id:
+        keep_ids["mb_id"] = mb_id
+    # deezer_id/discogs_id only ever reach the form as one of the preview's
+    # own radio values (real INTEGER columns), so a non-numeric value can't
+    # come from the rendered page — but it's still caller-supplied input on a
+    # POST route, and this route's one job is to never 500 on a stray one
+    # (the same reasoning as _csrf_value_ok's "a stray value must fail, not
+    # 500", web.py:389-394). Refuse readably instead of letting int() raise.
+    if deezer_id:
+        try:
+            keep_ids["deezer_id"] = int(deezer_id)
+        except ValueError:
+            return _merge_split_redirect(
+                request,
+                error=f"Merge refused: deezer_id {deezer_id!r} is not a number.",
+            )
+    if discogs_id:
+        try:
+            keep_ids["discogs_id"] = int(discogs_id)
+        except ValueError:
+            return _merge_split_redirect(
+                request,
+                error=f"Merge refused: discogs_id {discogs_id!r} is not a number.",
+            )
+    db = request.app.state.db
+    # The same lock the empty-artists sweep reuses. A sync running for either
+    # row mid-merge could re-create albums under a row being deleted.
+    if not _artist_sync_lock.acquire(blocking=False):
+        return _merge_split_redirect(
+            request,
+            error="An artist sync is running — try the merge again once it finishes.",
+        )
+    try:
+        plan = db.merge_artists(survivor_id, victim_ids, keep_ids=keep_ids)
+    except ValueError as exc:
+        return _merge_split_redirect(request, error=f"Merge refused: {exc}")
+    except RuntimeError as exc:
+        # merge_artists refuses rather than cascade-delete albums that showed
+        # up under a victim row after this plan was built (a sync landed
+        # concurrently) — an ordinary race, not a bug report. Prefixed the
+        # same as the ValueError branch above for one consistent sentence;
+        # db.py's own message already ends "nothing was changed — re-run it",
+        # so nothing more needs appending.
+        return _merge_split_redirect(request, error=f"Merge refused: {exc}")
+    finally:
+        _artist_sync_lock.release()
+    return _merge_split_redirect(
+        request,
+        notice=(
+            f"Merged {len(plan['victims'])} row(s) into "
+            f"{plan['survivor']['name']}: {len(plan['moves'])} album(s) moved, "
+            f"{len(plan['collisions'])} collapsed."
+        ),
+        # The merged row deliberately keeps no meta_synced_at (see
+        # merge_artists' identity write), so its image and bio are refetched
+        # on the next sync. Linking straight to the artist puts that one
+        # click away instead of leaving the operator to find the row again.
+        artist_id=survivor_id,
+    )
+
+
+@router.post("/ui/merge-split-artists/split-preview", include_in_schema=False)
+def merge_split_split_preview(
+    request: Request,
+    csrf: str = Form(""),
+    artist_id: str = Form(""),
+    move_source: str = Form(...),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if move_source not in artistsplit.XREF_OF_SOURCE:
+        return Response(status_code=status.HTTP_400_BAD_REQUEST)
+
+    def refuse(message: str):
+        return templates.TemplateResponse(
+            request, "_split_preview.html", _ctx(request, error=message),
+        )
+
+    # A typed id, not one carried over from a list of findings — so a typo is
+    # the expected input, and it has to come back as a sentence in the preview
+    # panel rather than the 422 an `int` parameter would raise or the empty
+    # swap a 404 Response would produce.
+    try:
+        artist_id = int((artist_id or "").strip())
+    except ValueError:
+        return refuse(f"{artist_id.strip()!r} is not an artist id")
+    db = request.app.state.db
+    artist = db.get_artist(artist_id)
+    if artist is None:
+        return refuse(f"There is no artist {artist_id}.")
+    proposal = artistsplit.propose_split(
+        db.get_albums_for_artist(artist_id), {move_source})
+    # What choosing an existing row would cost. A moving title that row already
+    # holds is not moved but COLLAPSED into its twin (db.split_artist step 2,
+    # so the UPDATE cannot violate UNIQUE(artist_id, normalized_title)) —
+    # nothing is lost, but an album row disappears, and this page's promise is
+    # that a split deletes nothing. Named per candidate target before the
+    # operator picks one, because the choice is what decides it.
+    #
+    # db.split_artist(dry_run=True) is the exact answer, and cannot be used
+    # here: this preview renders before the target OR the album selection
+    # exists. The split route reports what actually collapsed afterwards.
+    moving_titles = {a["normalized_title"] for a in proposal["move"]}
+    same_named = [
+        row for row in db.artists_by_normalized_name(artist["normalized_name"])
+        if row["id"] != artist_id
+    ]
+    held_by_target = {}
+    for row in same_named:
+        shared = sorted(
+            a["title"] for a in db.get_albums_for_artist(row["id"])
+            if a["normalized_title"] in moving_titles)
+        if shared:
+            held_by_target[row["id"]] = shared
+    owned_moving = [a["title"] for a in proposal["move"] if a.get("owned")]
+    # Same-name MusicBrainz candidates, so the operator can anchor the new row
+    # on the right entity. Best-effort: a slow or unavailable MusicBrainz must
+    # render the preview without candidates rather than block it.
+    candidates = []
+    try:
+        candidates = request.app.state.sources.musicbrainz \
+            .search_artist_candidates(artist["name"])
+    except Exception:
+        log.exception("MB candidate lookup failed for %s", artist["name"])
+    return templates.TemplateResponse(
+        request, "_split_preview.html",
+        _ctx(request, error=None, artist=artist, proposal=proposal,
+             move_source=move_source,
+             move_xref=artistsplit.XREF_OF_SOURCE[move_source],
+             same_named=same_named, held_by_target=held_by_target,
+             owned_moving=owned_moving, candidates=candidates),
+    )
+
+
+@router.post("/ui/merge-split-artists/split", include_in_schema=False)
+def merge_split_split(
+    request: Request,
+    csrf: str = Form(""),
+    artist_id: int = Form(...),
+    move_xrefs: list[str] = Form(default=[]),
+    album_ids: list[int] = Form(default=[]),
+    target_kind: str = Form("new"),
+    target_artist_id: str = Form(""),
+    target_mb_id: str = Form(""),
+    target_name: str = Form(""),
+):
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if not _csrf_value_ok(request, csrf):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    if target_kind == "existing":
+        try:
+            target = {"artist_id": int(target_artist_id)}
+        except ValueError:
+            return _merge_split_redirect(
+                request,
+                error=f"Split refused: {target_artist_id!r} is not an artist id.")
+    else:
+        if not target_mb_id or not target_name:
+            return _merge_split_redirect(
+                request,
+                error="Split refused: choose the MusicBrainz artist the moved "
+                      "releases belong to.")
+        target = {"source": "musicbrainz", "source_artist_id": target_mb_id,
+                  "name": target_name}
+    db = request.app.state.db
+    # The same lock the merge and empty-artists sweeps hold: a sync running for
+    # this row mid-split could re-create the albums it is giving away.
+    if not _artist_sync_lock.acquire(blocking=False):
+        return _merge_split_redirect(
+            request,
+            error="An artist sync is running — try the split again once it "
+                  "finishes.")
+    try:
+        plan = db.split_artist(
+            artist_id, move_xrefs=move_xrefs, move_album_ids=album_ids,
+            target=target)
+    except ValueError as exc:
+        return _merge_split_redirect(request, error=f"Split refused: {exc}")
+    finally:
+        _artist_sync_lock.release()
+    # len(plan["moves"]) is what was ASKED for. Anything the target already
+    # held was collapsed into its own copy instead of arriving as a row, so
+    # reporting the request as the outcome would overstate it by exactly the
+    # albums that no longer exist — the one loss this page can inflict.
+    name = plan["target"]["name"]
+    collapsed = plan["collapsed"]
+    notice = f"Moved {len(plan['moves']) - len(collapsed)} release(s) to {name}."
+    if collapsed:
+        notice += (f" {len(collapsed)} merged into release(s) {name} already "
+                   f"had, keeping the copy that was already there.")
+    return _merge_split_redirect(
+        request, notice=notice + " Both artists were kept.",
+        artist_id=plan["target"]["id"],
     )
 
 
@@ -3030,18 +4027,20 @@ def artist_sync_status(
     # sort/filter, carried by hx-include) so the new discography shows up
     # without a manual reload.
     if poll and _artist_sync_state.get("artist_id") == artist_id:
-        albums, sort, direction, owned, rtype, release_types, _ = _prepare_albums(
-            db, artist_id, sort, direction, owned, rtype
+        # Paged like every other render of this table, so a sync that just
+        # pulled a 2,000-release discography refreshes one page rather than
+        # pushing all of it down an out-of-band swap.
+        page = _prepare_albums(
+            db, artist_id, sort, direction, owned, rtype, limit=_ALBUM_PAGE,
         )
         # downloads_enabled + caps were previously omitted here, so the
         # refreshed table rendered without the download/admin row actions
         # until a manual reload.
         ctx.update(
-            refresh_albums=True, albums=albums,
-            sort=sort, dir=direction, owned=owned,
-            rtype=rtype, release_types=release_types,
+            refresh_albums=True,
+            **_albums_ctx(page, "", 0),
             downloads_enabled=_downloads_enabled(request),
-            **_tracks_ctx(db, albums, tracks),
+            **_tracks_ctx(db, page.albums, tracks),
             **_caps(request),
         )
     return templates.TemplateResponse(
@@ -3068,7 +4067,17 @@ def _album_row_or_remove(request: Request, album: dict, owned: str) -> Response:
         return Response(content=b"", media_type="text/html")
     return templates.TemplateResponse(
         request, "_album_row.html",
-        {"album": album, "downloads_enabled": _downloads_enabled(request)},
+        {
+            "album": album,
+            "downloads_enabled": _downloads_enabled(request),
+            # _caps was missing here, so every permission read false and the
+            # re-rendered row came back stripped of its own / want / un-own
+            # controls — and its Wanted badge came back as an inert span rather
+            # than the admin's un-want toggle — until a manual page reload.
+            # Same omission that was already found and fixed at the
+            # sync-status refresh site.
+            **_caps(request),
+        },
     )
 
 
@@ -3161,11 +4170,7 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
         if tracks:
             db.save_tracks(
                 album_id,
-                [{
-                    "medium_number": t.medium_number,
-                    "position": t.position,
-                    "title": t.title,
-                } for t in tracks],
+                [t.as_row() for t in tracks],
             )
     return templates.TemplateResponse(
         request,
@@ -3183,7 +4188,7 @@ def fetch_album_tracks_ui(request: Request, album_id: int):
 
 
 # ---------------------------------------------------------------------------
-# Wanted
+# Queue — the wanted list joined to the downloader's live per-album state
 # ---------------------------------------------------------------------------
 
 
@@ -3203,11 +4208,86 @@ def _wanted_context(db) -> dict:
     return {"groups": groups, "total": len(rows)}
 
 
+# Live states Soularr reports, mapped to the label and badge class the queue
+# renders. Anything unrecognised — a null state Soularr couldn't classify, or a
+# state a newer Soularr adds — falls through to "Waiting", so a future state can
+# never blank a row.
+_QUEUE_STATE_LABELS = {
+    "downloading": ("Downloading", "badge running"),
+    "not_started": ("Queued", "badge"),
+    "stalled": ("Stalled", "badge err"),
+}
+_QUEUE_STATE_DEFAULT = ("Waiting", "badge")
+
+
+def _queue_percent(entry: dict) -> Optional[int]:
+    """Transfer progress as a whole percent, or None when it isn't known.
+
+    bytes_total is 0 until slskd reports sizes, and a peer can over-deliver, so
+    clamp rather than trusting the ratio."""
+    total = entry.get("bytes_total") or 0
+    done = entry.get("bytes_done") or 0
+    if total <= 0:
+        return None
+    return max(0, min(100, int(done * 100 // total)))
+
+
+def _queue_state_index(live: dict) -> dict[int, dict]:
+    """The downloader's live rows keyed by seekr album id, ready to render.
+
+    The join is on album id, not name: Soularr is handed the wanted list by
+    seekr and keeps the ids (it posts them back to /albums/{id}/wanted), so the
+    live half needs no fuzzy matching. A row whose album_id never resolved has
+    nothing to join to and is dropped."""
+    index: dict[int, dict] = {}
+    for entry in live.get("albums") or []:
+        album_id = entry.get("album_id")
+        if not isinstance(album_id, int) or isinstance(album_id, bool):
+            continue
+        label, css = _QUEUE_STATE_LABELS.get(
+            entry.get("state"), _QUEUE_STATE_DEFAULT
+        )
+        index[album_id] = {
+            **entry, "label": label, "css": css,
+            "percent": _queue_percent(entry),
+        }
+    return index
+
+
+def _queue_context(request: Request, db) -> dict:
+    """Everything both the Queue page and its polling fragment render: seekr's
+    own wanted groups, the downloader's transport state (for the banner), and
+    the per-album live states to hang off each row."""
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
+    states = _queue_state_index(live)
+    wanted = _wanted_context(db)
+    return {
+        **wanted,
+        "live": live,
+        "states": states,
+        # Whether to render the live column at all. A stale snapshot has had its
+        # albums dropped by downloader.queue(), so without this the column would
+        # be a wall of "Waiting" rows implying the downloader had said so — a
+        # confident wrong answer where the honest one is "we don't know".
+        "show_live": bool(live.get("supported")) and not live.get("stale"),
+        # Scoped to rows this page actually renders, which is not the same as
+        # the size of the downloader's grab list: Soularr can still be holding
+        # an album that has since been downloaded, un-wanted or removed, and
+        # counting those put "2 with the downloader now" above a single visible
+        # row. Intersecting costs nothing — both sides are already in memory.
+        "in_flight": sum(
+            1 for _name, albums in wanted["groups"]
+            for al in albums if al["id"] in states
+        ),
+    }
+
+
 def _wanted_fragment(request: Request, db) -> Response:
-    """Render just the wanted list + counts — the HTMX swap target the
-    remove-selected action replaces after un-wanting albums."""
+    """Render just the queue list + counts — the HTMX swap target that both the
+    15s live-state poll and the remove-selected action replace."""
     return templates.TemplateResponse(
-        request, "_wanted_list.html", _wanted_context(db)
+        request, "_queue_list.html", _ctx(request, **_queue_context(request, db))
     )
 
 
@@ -3233,10 +4313,75 @@ def wanted_export(request: Request):
 
 @router.get("/ui/wanted", include_in_schema=False)
 def wanted(request: Request):
+    """Retired in favour of /ui/queue, which is the same list plus what the
+    downloader is doing with it. Bookmarks and Soularr's own docs point here, so
+    redirect rather than 404 an operator mid-task."""
+    return RedirectResponse("/ui/queue", status_code=_SEE_OTHER)
+
+
+@router.get("/ui/queue", include_in_schema=False)
+def queue_page(request: Request):
+    """The download queue: what is wanted, and what the downloader is doing
+    about it. Members only — it exposes the whole wanted list."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
     return templates.TemplateResponse(
         request,
-        "wanted.html",
-        _ctx(request, nav_active="wanted", **_wanted_context(request.app.state.db)),
+        "queue.html",
+        _ctx(request, nav_active="queue",
+             **_queue_context(request, request.app.state.db)),
+    )
+
+
+@router.get("/ui/partials/queue", include_in_schema=False)
+def partial_queue(request: Request):
+    """The whole queue list. This is the *expensive* refresh — it re-runs the
+    unpaged wanted query and replaces every row — so the page calls it rarely
+    (and never while the operator has a selection, an open group or a drag in
+    flight). The 15s tick goes to /ui/partials/queue-states instead."""
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    return _wanted_fragment(request, request.app.state.db)
+
+
+@router.get("/ui/partials/queue-states", include_in_schema=False)
+def partial_queue_states(request: Request):
+    """Just the live per-album states, as JSON, for the 15s tick.
+
+    Deliberately does no database work at all. The wanted query behind the full
+    list is an unindexed scan over every album and is not bounded by anything
+    the page shows; running it four times a minute per open tab was the cost
+    this endpoint removes. What comes back here is bounded by the downloader's
+    admit window — tens of rows — however long the wanted list is.
+
+    The page patches badges in place from this, which also means live state now
+    advances while a selection or an open group is suppressing the full refresh,
+    where before those states simply froze.
+    """
+    if not _is_member(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    base_url, key = _downloader_config(request)
+    live = downloader.queue(base_url, key)
+    states = _queue_state_index(live)
+    return JSONResponse(
+        {
+            # Keys are strings: JSON object keys always are, and the page looks
+            # them up by each row's data-album-id, which is a string too.
+            # Deliberately no in-flight count here — that figure is scoped to
+            # the rows the page rendered, and only the page knows those. The
+            # client counts how many of its own rows matched. Answering it from
+            # here would mean re-running the wanted query, which is the whole
+            # cost this endpoint exists to avoid.
+            "states": {str(k): v for k, v in states.items()},
+            # False means the page rendered no badge column (unreachable or
+            # older downloader), so there is nothing to patch and the poll must
+            # not invent "Waiting" rows.
+            "supported": bool(live.get("supported")),
+        },
+        # The poll must never be served from cache: nothing here sets validators
+        # and browsers will heuristically cache a bare 200, which would freeze
+        # the badges at whatever the first tick returned.
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -3985,6 +5130,67 @@ def users_page(request: Request):
 _DOWNLOAD_LOG_WINDOW_DAYS = 30
 _DOWNLOAD_LOG_SHARE_IPS = 2
 _DOWNLOAD_LOG_ROWS = 500
+
+
+# Rows shown per identity-log table. The tables are unbounded in
+# principle -- import_drops grows with every unplaceable name -- so the
+# page caps each list and reports the true total from identity_overview()
+# beside it.
+_IDENTITY_ROWS = 500
+
+
+# ---------------------------------------------------------------------------
+# The identity page. READ-ONLY, AND THAT IS THE DESIGN, NOT AN MVP.
+#
+# The gate refuses adds, quarantines catalogue and records contradictions, and
+# until this page the only way to see any of it was sqlite3. That is the gap
+# this closes: a setting that is on by default and can stop an artist being
+# added had no surface at all.
+#
+# What it must never become is a work queue. m027 and m028 both say so in their
+# own migrations -- no status, no dismissed_at, no assignee -- because the
+# moment a finding grows an actionable column it has become the review list
+# R18 forbids, by accretion rather than by decision. So this route renders
+# counts and rows and offers no verb: nothing here dismisses, retries, adds
+# anyway, or proposes a merge.
+#
+# The one link out is `held_by_artist_id` -> that artist's page, which is
+# navigation to a row that exists, not a suggested action on it. Deliberately
+# NOT a pre-filled link into /ui/merge-split-artists: C153 ruled the automatic
+# merge unbuilt, and pre-filling the remedy is acting on the finding. The merge
+# page takes ids the operator types, and that is the whole of what keeps it
+# honest.
+# ---------------------------------------------------------------------------
+
+
+@router.get("/ui/identity", include_in_schema=False)
+def identity_page(request: Request):
+    """What the identity gate refused, disputed, quarantined and dropped.
+
+    Every list is capped; `overview` carries the true totals, so a library
+    past the cap is told the table is truncated rather than shown a short
+    list that reads as a complete one.
+    """
+    if not _require_admin(request):
+        return Response(status_code=status.HTTP_403_FORBIDDEN)
+    db = request.app.state.db
+    return templates.TemplateResponse(
+        request,
+        "identity.html",
+        _ctx(
+            request,
+            nav_active="identity",
+            overview=db.identity_overview(),
+            drops=db.import_drop_summary(limit=_IDENTITY_ROWS),
+            disputes=db.anchor_dispute_summary(limit=_IDENTITY_ROWS),
+            collisions=db.proved_collision_summary(limit=_IDENTITY_ROWS),
+            quarantined=db.quarantined_provenance_summary(
+                limit=_IDENTITY_ROWS),
+            row_cap=_IDENTITY_ROWS,
+            gate_on=bool(settings_catalog.resolve_typed(
+                db, "SEEKR_PROVE_IDENTITY")),
+        ),
+    )
 
 
 @router.get("/ui/download-log", include_in_schema=False)

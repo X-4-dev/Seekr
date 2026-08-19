@@ -22,13 +22,34 @@ from unittest.mock import patch
 
 import sync
 from db import Database
-from sources.spotify_scrape import SpotifyPlaylist
+from sources.spotify_scrape import SpotifyPlaylist, SpotifyTrack
 
 _PID = "37i9dQZF1DXcBWIGoYBM5M"
 
 
+def _as_tracks(items):
+    """Accept the legacy (artist_names, title) fixture shape.
+
+    A4 turned playlist entries into SpotifyTrack so the artist/track/album
+    uris and the duration stop being discarded. Converting here keeps every
+    fixture literal in this file unchanged and focused on what it tests --
+    dedup, primary-artist selection and want-scope routing -- while the new
+    identifiers get their own coverage in tests/test_spotify_scrape.py.
+    """
+    out = []
+    for item in items:
+        if isinstance(item, SpotifyTrack):
+            out.append(item)
+        else:
+            artist_names, title = item
+            out.append(SpotifyTrack(artist_names=list(artist_names),
+                                    title=title))
+    return out
+
+
 class _FakeSpotify:
     def __init__(self, tracks, name="Test Mix", total=None, truncated=False):
+        tracks = _as_tracks(tracks)
         self.playlist = SpotifyPlaylist(
             playlist_id=_PID, name=name, tracks=tracks,
             total=total if total is not None else len(tracks),
@@ -42,11 +63,23 @@ class _FakeSpotify:
 
 
 class _FakeResolver:
-    def __init__(self, return_value=None):
+    def __init__(self, return_value=None, candidates=None):
         self._rv = return_value
+        self._candidates = candidates
 
     def resolve_artist(self, name):
         return self._rv
+
+    def search_artist_candidates(self, name):
+        # The MB anchor path searches rather than resolves now. A fixed
+        # return value means "MB knows exactly one artist by this name",
+        # which is what every existing test here intends.
+        if self._candidates is not None:
+            return list(self._candidates)
+        if not self._rv:
+            return []
+        return [{"mb_id": self._rv, "name": name, "score": 100,
+                 "exact": True, "disambiguation": ""}]
 
 
 class _FakeDb:
@@ -126,6 +159,40 @@ class ImportSpotifyArtistsModeTest(unittest.TestCase):
         self.assertEqual(summary["mode"], "artists")
         self.assertEqual(summary["total_tracks"], 3)
         self.assertNotIn("tracks_matched", summary)
+
+    def test_a_compilation_credit_is_refused_and_the_rest_still_import(self):
+        """The door this actually came through.
+
+        A playlist of compilation tracks credits them to "Various Artists",
+        which resolves to a real MusicBrainz entity holding 289,533 release
+        groups; syncing it enumerates that catalogue 100 per page on one
+        thread while the summary waits. Measured on the operator's own
+        playlist 2026-08-15: 50 of 56 artists done in 35s, then hours on this
+        one entry.
+
+        The rest of the playlist must be unaffected — this is a refusal of one
+        credit, not of the import.
+        """
+        tracks = [(["A"], "T1"), (["Various Artists"], "T2"), (["B"], "T3")]
+        added = []
+
+        def _fake(sources, db, **kw):
+            added.append(kw["name"])
+            return {"status": "ok", "existed_by": None,
+                    "artist_id": len(added), "albums_synced": 0,
+                    "tracks_fetched": 0}
+
+        with patch.object(sync, "add_and_sync_artist", side_effect=_fake):
+            summary = sync.import_spotify_playlist(
+                _sources(tracks), _FakeDb(), _PID, mode="artists",
+            )
+        self.assertEqual(added, ["A", "B"])
+        self.assertEqual(summary["various_artists"], 1)
+        self.assertEqual(summary["various_artists_names"], ["Various Artists"])
+        self.assertEqual(summary["added"], 2)
+        # It was a credited artist on the playlist, so it is still counted as
+        # one: the refusal is an outcome, not a rewriting of what was found.
+        self.assertEqual(summary["unique_artists"], 3)
 
     def test_want_scope_all_drives_want_all(self):
         tracks = [(["A"], "T1"), (["B"], "T2")]

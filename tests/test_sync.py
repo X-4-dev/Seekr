@@ -12,9 +12,10 @@ import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import art_cache
+import artistresolve
 import settings as settings_module
 import sync
 from db import Database
@@ -92,10 +93,16 @@ from sources import RemoteAlbum, RemoteArtistMeta, RemoteTrack  # noqa: E402
 
 class _FakeDiscogs:
     def __init__(self, albums=None, tracks=None, raises=False, meta=None,
-                 resolve_map=None):
+                 resolve_map=None, release_tracks=None):
         # albums: list of (RemoteAlbum, master_id); tracks: {master_id: [RemoteTrack]}
+        # release_tracks: {release_id: [RemoteTrack]} for standalone releases.
         self._albums = albums or []
         self._tracks = tracks or {}
+        self._release_tracks = release_tracks or {}
+        # Records the `classify` flag of each list_albums call, so a caller
+        # that only wants titles can be held to not paying for typing.
+        self.classify_calls: list[bool] = []
+        self.known_types_calls: list = []
         self._raises = raises
         self._meta = meta if meta is not None else RemoteArtistMeta()
         # resolve_map: {name -> discogs_id} for resolve_artist; unknown -> None.
@@ -107,23 +114,43 @@ class _FakeDiscogs:
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
 
-    def list_albums(self, discogs_id):
+    def list_albums(self, discogs_id, *, classify=True, known_types=None):
         if self._raises:
             raise RuntimeError("discogs boom")
+        self.classify_calls.append(classify)
+        self.known_types_calls.append(known_types)
         return iter(self._albums)
 
     def fetch_tracks(self, master_id):
         return self._tracks.get(int(master_id))
 
+    def fetch_tracks_for_release(self, release_id):
+        return self._release_tracks.get(int(release_id))
+
 
 class _FakeMB:
-    def __init__(self, albums=None, tracks=None, resolve_map=None):
+    def __init__(self, albums=None, tracks=None, resolve_map=None,
+                 candidate_map=None, rg_titles=None):
         self._albums = albums or []
         self._tracks = tracks or {}
         self._resolve_map = resolve_map or {}
+        # candidate_map: {name -> list[dict]} as search_artist_candidates
+        # returns them; rg_titles: {mb_id -> set[str]} for the bounded probe.
+        self._candidate_map = candidate_map or {}
+        self._rg_titles = rg_titles or {}
+        self.search_calls: list[str] = []
+        self.probe_calls: list[str] = []
 
     def resolve_artist(self, name):
         return self._resolve_map.get(name)
+
+    def search_artist_candidates(self, name):
+        self.search_calls.append(name)
+        return list(self._candidate_map.get(name, []))
+
+    def release_group_titles(self, mb_id, limit=100):
+        self.probe_calls.append(mb_id)
+        return set(self._rg_titles.get(mb_id, set()))
 
     def list_albums(self, mb_id):
         return iter(self._albums)
@@ -148,6 +175,12 @@ class _FakeDeezer:
 
     def list_albums_with_catalog(self, deezer_id):
         return iter(self._albums)
+
+    def list_albums(self, deezer_id):
+        # The anchor-catalogue probe reads this; the real client yields bare
+        # RemoteAlbums here and (album, id) pairs from the _with_catalog form.
+        for album, _ in self._albums:
+            yield album
 
     def build_catalog(self, deezer_id):
         from matching import normalize_title
@@ -231,6 +264,67 @@ class CollectHelpersTest(unittest.TestCase):
         self.assertEqual(recs[0]["source"], "discogs")
         self.assertEqual(recs[0]["source_priority"], 0)
 
+    def test_collect_discogs_keeps_standalone_release_id(self):
+        # A Discogs type='release' item has no master page, so master_id is
+        # None — but it does carry a release id, and /releases/{id} serves its
+        # tracklist. Dropping it left the row with no source id at all, which
+        # made the album permanently untrackable and its artist permanently
+        # unstampable.
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Single", 1984, "Single", source_album_id="1469870"),
+             None),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertIsNone(recs[0]["discogs_master_id"])
+        self.assertEqual(recs[0]["discogs_release_id"], 1469870)
+
+    def test_collect_discogs_keeps_release_id_for_masters_too(self):
+        # For a master, list_albums resolves source_album_id to the master's
+        # main_release — a real release id, NOT the master id, which belongs
+        # to a separate id space and would fetch an unrelated record.
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="424930"), 100),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertEqual(recs[0]["discogs_master_id"], 100)
+        self.assertEqual(recs[0]["discogs_release_id"], 424930)
+
+    def test_anchor_probe_does_not_pay_for_release_typing(self):
+        # The probe wants titles only. Discogs types a master by fetching its
+        # main_release, so classifying here would cost one extra request per
+        # item across the whole probe window on the artist-add path.
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        from matching import normalize_title
+        reg = _FakeRegistry(discogs=dc)
+        titles = sync._anchor_titles(reg, "discogs", "10")
+        self.assertEqual(titles, {normalize_title("Alpha")})
+        self.assertEqual(dc.classify_calls, [False])
+
+    def test_collect_discogs_asks_for_typing(self):
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        sync._collect_discogs(_FakeRegistry(discogs=dc), 10)
+        self.assertEqual(dc.classify_calls, [True])
+
+    def test_collect_discogs_forwards_known_types(self):
+        dc = _FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id="1"), 100),
+        ])
+        known = {"alpha": "Single"}
+        sync._collect_discogs(_FakeRegistry(discogs=dc), 10, known_types=known)
+        self.assertEqual(dc.known_types_calls, [known])
+
+    def test_collect_discogs_tolerates_master_without_main_release(self):
+        reg = _FakeRegistry(discogs=_FakeDiscogs(albums=[
+            (RemoteAlbum("Alpha", 2000, "Album", source_album_id=None), 100),
+        ]))
+        recs = sync._collect_discogs(reg, 10)
+        self.assertEqual(recs[0]["discogs_master_id"], 100)
+        self.assertIsNone(recs[0]["discogs_release_id"])
+
     def test_collect_musicbrainz_uses_source_album_id_as_rg(self):
         reg = _FakeRegistry(musicbrainz=_FakeMB(albums=[
             RemoteAlbum("Beta", 2001, "EP", source_album_id="rg-uuid"),
@@ -264,6 +358,22 @@ class _SyncDBFixture(unittest.TestCase):
     def tearDown(self):
         self.db.close()
         self._tmp.cleanup()
+
+
+class _GateOffFixture(_SyncDBFixture):
+    """Fixture with the A5 identity gate turned OFF.
+
+    `SEEKR_PROVE_IDENTITY` is ON by default since v2, and with it on the add
+    path never runs a name search — which is the whole point of the gate, and
+    which would make every assertion in these classes vacuously pass. What
+    they cover is the FALLBACK path, the one an operator gets when they turn
+    the gate off. That path is still reachable, so it still has to work, and
+    it is pinned here rather than left to a default that has now moved once.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
 
 
 class SyncArtistTest(_SyncDBFixture):
@@ -334,7 +444,7 @@ class SyncArtistTest(_SyncDBFixture):
             sync.sync_artist(reg, self.db, 999_999)
 
 
-class AddAndSyncArtistFusionTest(_SyncDBFixture):
+class AddAndSyncArtistFusionTest(_GateOffFixture):
     """add_and_sync_artist must not fuse a distinct same-named artist into an
     existing row via a *name-resolved* cross-ref (the conflation that defeated
     the Mode-A rebind: Portuguese 'Mísia' collapsing into Japanese 'MISIA')."""
@@ -391,6 +501,203 @@ class AddAndSyncArtistFusionTest(_SyncDBFixture):
         # deezer 999 still attached → add_artist dedups into the owner row.
         self.assertEqual(result["status"], "exists")
         self.assertEqual(result["artist_id"], owner)
+
+
+class AddAndSyncArtistEmptyResolutionTest(_SyncDBFixture):
+    """An add whose initial sync succeeds and finds NOTHING resolved to the
+    wrong identity.
+
+    add_and_sync_artist only rolled the new row back when sync_artist *raised*.
+    A sync that completed cleanly with zero albums returned "ok", so the row was
+    kept — and because it had no errors, synced_at was stamped, which puts it
+    permanently outside --skip-synced-within. The result is a shell row nothing
+    ever revisits, for an identity with no catalogue: exactly what the importers
+    produced (an MB entity of the right name holding no release groups).
+
+    The distinction that must survive: zero albums *with* errors is a transient
+    source failure, not a bad identity. synced_at is withheld there, so the next
+    sync heals it, and the row must be kept.
+    """
+
+    MB = "33333333-3333-4333-8333-333333333333"
+
+    def _registry(self, albums=(), explode_deezer=False):
+        deezer = _FakeDeezer(resolve_map={})
+        if explode_deezer:
+            def _boom(_name):
+                raise RuntimeError("deezer down")
+            deezer.resolve_artist = _boom
+        return _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(
+                albums=list(albums),
+                tracks={"rg1": [RemoteTrack(1, 1, "t")]}),
+            deezer=deezer,
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+
+    def test_clean_sync_finding_no_releases_is_not_persisted(self):
+        reg = self._registry(albums=())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "empty")
+        # The row is gone: an identity with no catalogue is a failed
+        # resolution, not an artist.
+        self.assertIsNone(self.db.get_artist(result["artist_id"]))
+
+    def test_a_sync_that_found_releases_is_kept(self):
+        reg = self._registry(albums=[
+            RemoteAlbum("Real Record", 2020, "Album", source_album_id="rg1")])
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(self.db.get_artist(result["artist_id"]))
+
+    def test_zero_releases_after_a_source_error_is_kept_for_retry(self):
+        # Nothing was found because a source failed, not because the identity is
+        # wrong. sync_artist withholds synced_at when it has errors, so a later
+        # sync fills this row in — dropping it would discard a real artist over
+        # a transient outage.
+        reg = self._registry(albums=(), explode_deezer=True)
+        reg.musicbrainz.list_albums = MagicMock(
+            side_effect=RuntimeError("mb down"))
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB, drop_if_empty=True)
+        self.assertEqual(result["status"], "ok")
+        row = self.db.get_artist(result["artist_id"])
+        self.assertIsNotNone(row)
+        self.assertIsNone(row["synced_at"])   # so a later sync revisits it
+
+    def test_default_keeps_the_row_so_the_add_page_is_unchanged(self):
+        # POST /artists and the Add page hand over an artist the operator picked
+        # deliberately; refusing it is a separate product decision. The guard is
+        # opt-in and only the importers ask for it.
+        reg = self._registry(albums=())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Ghost", mb_id=self.MB)
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNotNone(self.db.get_artist(result["artist_id"]))
+
+
+class AddAndSyncArtistCrossRefBackfillTest(_GateOffFixture):
+    """An add that dedups into an existing row must leave the cross-refs it
+    resolved *on* that row, instead of discarding them and re-resolving them
+    on the next run.
+
+    The production shape is the `Tiësto` collection folder: Seekr holds row
+    'DJ Tiësto' (source=discogs, discogs 6197, deezer 434, mb_id NULL). The
+    folder matches it by no cheap tier, so every scan resolves the MB artist
+    from the file's tag, POSTs it, and the server name-resolves Discogs 6197
+    straight back onto the same row — three upstream calls, every run, for an
+    answer nothing keeps.
+    """
+
+    MB = "aabb1d9f-be12-45b3-a84d-a1fc3e8181fd"
+
+    def test_a_dedup_by_index_collision_backfills_the_missing_mb_id(self):
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, monitor_mode="all",
+        )
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(),
+            # The name search finds the same artist's Discogs id, so the INSERT
+            # collides with the unique partial index on discogs_id.
+            discogs=_FakeDiscogs(resolve_map={"Tiësto": 6197}),
+            deezer=_FakeDeezer(resolve_map={}),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], existing)
+        # discogs_id is reported but refused — the row already holds 6197,
+        # which is how the INSERT collided in the first place.
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": True, "discogs_id": False})
+        # The point of the exercise: the next scan binds on the tag.
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], self.MB)
+
+    def test_the_cross_ref_pre_check_path_backfills_too(self):
+        # Caller supplies deezer 434 (a fact from the file's tag), which finds
+        # the row before any name resolution runs; its mb_id is still missing.
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(), deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB, deezer_id=434)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["existed_by"], "cross_ref")
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": True, "deezer_id": False})
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], self.MB)
+
+    def test_an_existing_mb_id_is_left_alone(self):
+        # Reached via the pre-check: the caller supplies deezer 434, which
+        # finds the row outright. The row's own mb_id stands.
+        other = "99999999-9999-4999-8999-999999999999"
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, deezer_id=434, mb_id=other, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(), deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB, deezer_id=434)
+
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["cross_refs_written"],
+                         {"mb_id": False, "deezer_id": False})
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], other)
+
+    def test_the_fusion_guard_keeps_the_collision_path_to_rows_without_an_mb_id(self):
+        # Not a backfill case, but the reason the collision path is safe to
+        # persist from: when the colliding row HAS an mb_id and it differs,
+        # _resolve_distinct drops the name-resolved id, no collision happens,
+        # and the artist lands as its own row. So the inference is only ever
+        # stored on a row that had no mb_id to contradict it.
+        other = "99999999-9999-4999-8999-999999999999"
+        existing, _ = self.db.add_artist(
+            source="discogs", source_artist_id="6197", name="DJ Tiësto",
+            discogs_id=6197, mb_id=other, monitor_mode="all",
+        )
+        reg = _FakeRegistry(order=("musicbrainz",), musicbrainz=_FakeMB(),
+                            discogs=_FakeDiscogs(resolve_map={"Tiësto": 6197}),
+                            deezer=_FakeDeezer())
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertNotEqual(result["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], other)
+
+    def test_a_fresh_add_reports_no_backfill(self):
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(albums=[
+                RemoteAlbum("Elements of Life", 2007, "Album",
+                            source_album_id="rg1")],
+                tracks={"rg1": [RemoteTrack(1, 1, "t")]}),
+            discogs=_FakeDiscogs(), deezer=_FakeDeezer(),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Tiësto", mb_id=self.MB)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["cross_refs_written"], {})
 
 
 class SyncAllArtistsTest(_SyncDBFixture):
@@ -809,6 +1116,64 @@ class FetchTracksForAlbumFallbackTest(_SyncDBFixture):
         self.assertEqual(len(tracks), 1)
         # The resolved deezer_album_id was persisted on the row.
         self.assertEqual(self.db.get_album(album["id"])["deezer_album_id"], 55)
+
+    def _discogs_album(self, *, master_id, release_id):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="A",
+            discogs_id=10, monitor_mode="all",
+        )
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0,
+            "discogs_master_id": master_id, "discogs_release_id": release_id,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return (
+            self.db.get_albums_for_artist(aid)[0],
+            self.db.get_artist(aid),
+        )
+
+    def test_standalone_release_falls_back_to_release_endpoint(self):
+        # No master id: the album is only reachable via /releases/{id}.
+        # Before the fallback existed no request was made at all, so the
+        # album returned no tracks without ever logging a failure.
+        album, artist = self._discogs_album(master_id=None, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                release_tracks={1469870: [RemoteTrack(1, 1, "Shake Dog Shake")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["Shake Dog Shake"])
+
+    def test_master_id_preferred_over_release_id(self):
+        # The master is the canonical, de-duplicated tracklist; the release id
+        # is only a fallback. Both present -> the master is used.
+        album, artist = self._discogs_album(master_id=100, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                tracks={100: [RemoteTrack(1, 1, "From Master")]},
+                release_tracks={1469870: [RemoteTrack(1, 1, "From Release")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["From Master"])
+
+    def test_release_id_used_when_master_returns_nothing(self):
+        # A master with an unparseable or absent tracklist must not strand the
+        # album when the release page has one.
+        album, artist = self._discogs_album(master_id=100, release_id=1469870)
+        reg = _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(
+                tracks={},  # master yields nothing
+                release_tracks={1469870: [RemoteTrack(1, 1, "From Release")]},
+            ),
+        )
+        tracks = sync._fetch_tracks_for_album(reg, self.db, album, artist, None)
+        self.assertEqual([t.title for t in tracks], ["From Release"])
 
     def test_one_album_fetch_swallows_exception(self):
         aid, _ = self.db.add_artist(
@@ -1337,6 +1702,548 @@ class SyncArtistSimilarHookTest(_SyncDBFixture):
         )
         sync.sync_artist(reg, self.db, aid)
         self.assertFalse(self.db.artist_similar_stale(aid, ttl_days=30))
+
+
+def _mb_candidate(mb_id, name, score, *, exact=True, disambiguation=""):
+    return {"mb_id": mb_id, "name": name, "score": score,
+            "exact": exact, "disambiguation": disambiguation}
+
+
+class MbResolutionGuardTest(_GateOffFixture):
+    """The cross-reference guard: a name search must not attach a namesake's
+    MBID to a row anchored elsewhere.
+
+    This is the defect that produced 73 same-named groups with overlapping
+    catalogues. resolve_artist answers an ambiguous name with the
+    highest-scoring entity, so a Deezer-anchored "Culture Shock" was handed
+    the punk band's MBID; the real D&B artist then could not dedup onto that
+    row and landed as a second one.
+    """
+
+    PUNK = "11111111-1111-1111-1111-111111111111"
+    DNB = "22222222-2222-2222-2222-222222222222"
+
+    def _registry(self, *, candidates, rg_titles, deezer_albums):
+        return _FakeRegistry(
+            order=("deezer",),
+            musicbrainz=_FakeMB(
+                candidate_map={"Culture Shock": candidates},
+                rg_titles=rg_titles,
+            ),
+            deezer=_FakeDeezer(albums=deezer_albums),
+        )
+
+    def _deezer_catalogue(self, *titles):
+        return [
+            (RemoteAlbum(t, 2000, "Album", source_album_id=str(i)), i)
+            for i, t in enumerate(titles, start=1)
+        ]
+
+    def _add(self, reg, **kw):
+        return sync.add_and_sync_artist(
+            reg, self.db, source="deezer", source_artist_id="410770",
+            name="Culture Shock", deezer_id=410770, **kw,
+        )
+
+    def _ambiguous_registry(self):
+        return self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100,
+                              disambiguation="ex Subhumans, UK punk band"),
+                _mb_candidate(self.DNB, "Culture Shock", 90,
+                              disambiguation="Drum & Bass Producer"),
+            ],
+            rg_titles={
+                self.PUNK: {"go wild", "onward"},
+                self.DNB: {"sequence", "attitude"},
+            },
+            deezer_albums=self._deezer_catalogue("Sequence", "Attitude"),
+        )
+
+    # -- the acceptance test --------------------------------------------
+
+    def test_the_right_twin_is_chosen_and_the_real_artist_dedups_onto_it(self):
+        # Step 1: the Deezer-anchored add must take the D&B MBID, not the
+        # higher-scoring punk band's.
+        reg = self._ambiguous_registry()
+        result = self._add(reg)
+        artist_id = result["artist_id"]
+        row = self.db.get_artist(artist_id)
+        self.assertEqual(row["mb_id"], self.DNB)
+        self.assertEqual(row["mb_id_origin"], "overlap")
+
+        # Step 2 — the point of the whole task. Adding the real D&B artist by
+        # its own MBID must now find that row instead of creating a second
+        # one. Before the guard, step 1 stored the PUNK id, this lookup
+        # missed, and the library gained a duplicate.
+        second = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.DNB,
+            name="Culture Shock", mb_id=self.DNB,
+        )
+        self.assertEqual(second["status"], "exists")
+        self.assertEqual(second["existed_by"], "cross_ref")
+        self.assertEqual(second["artist_id"], artist_id)
+        with self.db._ro() as conn:
+            n = conn.execute("SELECT COUNT(*) AS n FROM artists").fetchone()
+        self.assertEqual(n["n"], 1, "a second row means the defect is back")
+
+    # -- refusal ---------------------------------------------------------
+
+    def test_ambiguous_with_no_overlap_attaches_nothing_but_still_adds(self):
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"go wild"}, self.DNB: {"onward"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        # A row with no MBID is recoverable; a row with the wrong one is not.
+        self.assertIsNone(row["mb_id"])
+        self.assertIsNone(row["mb_id_origin"])
+        self.assertEqual(row["deezer_id"], 410770)
+
+    def test_a_tie_refuses(self):
+        # Both candidates share the anchor's only title — the generic-title
+        # case. Nothing is attached.
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"greatest hits"},
+                       self.DNB: {"greatest hits"}},
+            deezer_albums=self._deezer_catalogue("Greatest Hits"),
+        )
+        self.assertIsNone(
+            self.db.get_artist(self._add(reg)["artist_id"])["mb_id"])
+
+    def test_a_failed_anchor_probe_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.deezer, "list_albums",
+                          side_effect=RuntimeError("deezer boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    def test_a_failed_candidate_probe_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.musicbrainz, "release_group_titles",
+                          side_effect=RuntimeError("mb boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    def test_a_failed_search_refuses_rather_than_raising(self):
+        reg = self._ambiguous_registry()
+        with patch.object(reg.musicbrainz, "search_artist_candidates",
+                          side_effect=RuntimeError("mb boom")):
+            row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertIsNone(row["mb_id"])
+
+    # -- unambiguous paths, unchanged ------------------------------------
+
+    def test_one_exact_match_is_attached_and_marked_a_guess(self):
+        reg = self._registry(
+            candidates=[_mb_candidate(self.DNB, "Culture Shock", 90)],
+            rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], self.DNB)
+        # Unambiguous, but still resolved from a name: a guess, not a fact.
+        self.assertEqual(row["mb_id_origin"], "name")
+
+    def test_punctuation_settles_the_pair_without_probing(self):
+        # Same tier as the anchor guard, and the cheaper win here: a name
+        # only normalization confused needs no release-group probes at all,
+        # so an ambiguous-looking add stays a one-request add.
+        reg = self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock!", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            rg_titles={self.PUNK: {"go wild"}, self.DNB: {"sequence"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], self.DNB)
+        # A name search settled it, not a catalogue comparison.
+        self.assertEqual(row["mb_id_origin"], artistresolve.ORIGIN_NAME)
+        self.assertEqual(reg.musicbrainz.probe_calls, [])
+
+    def test_no_exact_match_keeps_the_best_effort_pick(self):
+        reg = self._registry(
+            candidates=[
+                _mb_candidate("aaaa", "Culture Shocked", 95, exact=False),
+                _mb_candidate("bbbb", "Kulture Shock", 80, exact=False),
+            ],
+            rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        row = self.db.get_artist(self._add(reg)["artist_id"])
+        self.assertEqual(row["mb_id"], "aaaa")
+        self.assertEqual(row["mb_id_origin"], "name")
+
+    # -- the call budget --------------------------------------------------
+
+    def test_unambiguous_add_makes_exactly_one_mb_request(self):
+        # The budget the plan promises: only ambiguity pays. This regresses
+        # silently — an extra request is invisible except as slowness at MB's
+        # 1 req/sec floor.
+        reg = self._registry(
+            candidates=[_mb_candidate(self.DNB, "Culture Shock", 90)],
+            rg_titles={self.DNB: {"sequence"}},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.search_calls), 1)
+        self.assertEqual(reg.musicbrainz.probe_calls, [])
+
+    def test_ambiguous_add_probes_each_candidate_once(self):
+        reg = self._ambiguous_registry()
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.search_calls), 1)
+        self.assertEqual(sorted(reg.musicbrainz.probe_calls),
+                         sorted([self.PUNK, self.DNB]))
+
+    def test_probing_is_capped(self):
+        many = [_mb_candidate(f"{i}" * 8, "Culture Shock", 100 - i)
+                for i in range(9)]
+        reg = self._registry(
+            candidates=many, rg_titles={},
+            deezer_albums=self._deezer_catalogue("Sequence"),
+        )
+        self._add(reg)
+        self.assertEqual(len(reg.musicbrainz.probe_calls),
+                         sync._MB_CANDIDATE_PROBE_CAP)
+
+    def test_anchor_probe_stops_after_one_page(self):
+        # list_albums is a lazy generator, so islice must stop it pulling the
+        # next page rather than draining the discography.
+        pulled = []
+
+        def counting_albums(_deezer_id):
+            for i in range(sync._ANCHOR_TITLE_PROBE + 50):
+                pulled.append(i)
+                yield RemoteAlbum(f"Title {i}", 2000, "Album")
+
+        reg = self._ambiguous_registry()
+        with patch.object(reg.deezer, "list_albums", counting_albums):
+            self._add(reg)
+        self.assertEqual(len(pulled), sync._ANCHOR_TITLE_PROBE)
+
+
+class OverlapVerifiedAuthorityTest(_GateOffFixture):
+    """Task 6a — an MBID settled by catalogue overlap becomes authoritative.
+
+    `authoritative_mb_id`'s only effect is to let `_resolve_distinct` refuse a
+    sibling id that provably belongs to a different MB artist. On this path —
+    anchored somewhere other than MusicBrainz, no MBID supplied — it was
+    captured before the resolve and was therefore always None, so every guard
+    was dead on precisely the path that mints duplicates. The overlap guard now
+    produces an MBID there on catalogue evidence, and handing it over can only
+    add refusals it can prove.
+    """
+
+    PUNK = "11111111-1111-4111-8111-111111111111"
+    DNB = "22222222-2222-4222-8222-222222222222"
+    DEEZER_ID = 410770
+
+    def _seed_punk_row(self):
+        """The namesake that already owns the Deezer id, with a contradicting
+        MBID — the only thing that makes 'different artist' provable."""
+        aid, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=self.PUNK,
+            name="Culture Shock", mb_id=self.PUNK, deezer_id=self.DEEZER_ID,
+            monitor_mode="all",
+        )
+        return aid
+
+    def _registry(self, candidates, rg_titles):
+        # Anchored on Discogs so BOTH the MB and the Deezer resolves run: an
+        # anchor of deezer would skip the very _resolve_distinct call under
+        # test, and an anchor of musicbrainz would skip the MB guard.
+        return _FakeRegistry(
+            order=("discogs",),
+            discogs=_FakeDiscogs(albums=[
+                (RemoteAlbum("Sequence", 2010, "Album",
+                             source_album_id="m1"), 1),
+            ]),
+            musicbrainz=_FakeMB(
+                candidate_map={"Culture Shock": candidates},
+                rg_titles=rg_titles,
+            ),
+            deezer=_FakeDeezer(resolve_map={"Culture Shock": self.DEEZER_ID}),
+        )
+
+    def _ambiguous_registry(self):
+        return self._registry(
+            candidates=[
+                _mb_candidate(self.PUNK, "Culture Shock", 100),
+                _mb_candidate(self.DNB, "Culture Shock", 90),
+            ],
+            # Only the D&B catalogue overlaps the Discogs anchor's "Sequence".
+            rg_titles={self.PUNK: {"go wild"}, self.DNB: {"sequence"}},
+        )
+
+    def _add(self, reg):
+        return sync.add_and_sync_artist(
+            reg, self.db, source="discogs", source_artist_id="999",
+            name="Culture Shock", discogs_id=999,
+        )
+
+    def test_an_overlap_settled_mbid_refuses_a_contradicted_sibling_id(self):
+        punk = self._seed_punk_row()
+        result = self._add(self._ambiguous_registry())
+
+        # Without the promotion the Deezer id is attached, add_artist's unique
+        # cross-ref index collides with the punk row, and the D&B artist is
+        # silently swallowed by it — status "exists", one row, wrong artist.
+        self.assertEqual(result["status"], "ok")
+        self.assertNotEqual(result["artist_id"], punk)
+        row = self.db.get_artist(result["artist_id"])
+        self.assertEqual(row["mb_id"], self.DNB)
+        self.assertEqual(row["mb_id_origin"], artistresolve.ORIGIN_OVERLAP)
+        self.assertIsNone(row["deezer_id"], "the contradicted id was attached")
+        # And the punk band keeps what was always its own.
+        self.assertEqual(self.db.get_artist(punk)["deezer_id"], self.DEEZER_ID)
+
+    def test_a_merely_name_resolved_mbid_is_not_promoted(self):
+        # The deliberate boundary. One exact match is still a guess, and a
+        # guess is not granted authority it never had here — it keeps only the
+        # authority a caller passing it in already gives it (the 2026-08-01
+        # ruling). So this add behaves exactly as it did before Task 6a: the
+        # Deezer id is attached and the row dedups into the punk row.
+        punk = self._seed_punk_row()
+        reg = self._registry(
+            candidates=[_mb_candidate(self.DNB, "Culture Shock", 90)],
+            rg_titles={},
+        )
+        result = self._add(reg)
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], punk)
+
+
+class CrossRefOriginThreadingTest(_GateOffFixture):
+    """Task 6b — `add_and_sync_artist` records where a supplied id came from.
+
+    Before this, an id passed in as an argument was stored with a NULL origin,
+    because a human-supplied MBID and one an importer name-resolved a moment
+    earlier were indistinguishable at the boundary. The caller knows; it now
+    says so, and 'supplied' is the default because that is what an argument
+    means.
+    """
+
+    MB = "33333333-3333-4333-8333-333333333333"
+    OTHER = "44444444-4444-4444-8444-444444444444"
+
+    def _registry(self):
+        return _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(),
+            deezer=_FakeDeezer(resolve_map={}),
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+
+    def _origins(self, artist_id):
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT mb_id_origin, deezer_id_origin, discogs_id_origin "
+                "FROM artists WHERE id = ?", (artist_id,),
+            ).fetchone()
+        return dict(row)
+
+    def test_a_supplied_id_defaults_to_supplied(self):
+        result = sync.add_and_sync_artist(
+            self._registry(), self.db, source="musicbrainz",
+            source_artist_id=self.MB, name="Someone", mb_id=self.MB,
+            deezer_id=77,
+        )
+        self.assertEqual(
+            self._origins(result["artist_id"]),
+            {"mb_id_origin": artistresolve.ORIGIN_SUPPLIED,
+             "deezer_id_origin": artistresolve.ORIGIN_SUPPLIED,
+             "discogs_id_origin": None},
+        )
+
+    def test_a_caller_may_override_to_name(self):
+        # What the importers do: they name-resolved the id themselves a moment
+        # ago, so calling it 'supplied' would launder a guess into a fact.
+        result = sync.add_and_sync_artist(
+            self._registry(), self.db, source="musicbrainz",
+            source_artist_id=self.MB, name="Someone", mb_id=self.MB,
+            origins={"mb_id": artistresolve.ORIGIN_NAME},
+        )
+        self.assertEqual(self._origins(result["artist_id"])["mb_id_origin"],
+                         artistresolve.ORIGIN_NAME)
+
+    def test_a_deduped_add_backfills_the_origin_with_the_id(self):
+        # The "exists" path writes cross-refs onto the row it deduped into.
+        # An id landing there without its origin is exactly the untrustworthy
+        # column m023 exists to prevent.
+        existing, _ = self.db.add_artist(
+            source="deezer", source_artist_id="77", name="Someone",
+            deezer_id=77, monitor_mode="all",
+        )
+        result = sync.add_and_sync_artist(
+            self._registry(), self.db, source="musicbrainz",
+            source_artist_id=self.MB, name="Someone", mb_id=self.MB,
+            deezer_id=77, origins={"mb_id": artistresolve.ORIGIN_NAME},
+        )
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], self.MB)
+        self.assertEqual(self._origins(existing)["mb_id_origin"],
+                         artistresolve.ORIGIN_NAME)
+
+    def test_a_dedup_on_add_backfills_origins_too(self):
+        # The other "exists" exit: nothing the caller supplied matched, but a
+        # name-resolved id collided with the unique cross-ref index during the
+        # INSERT. Both ids reach the backfill and each carries its own origin —
+        # the supplied MBID is a fact, the Deezer id was a guess.
+        existing, _ = self.db.add_artist(
+            source="deezer", source_artist_id="77", name="Someone",
+            deezer_id=77, monitor_mode="all",
+        )
+        reg = _FakeRegistry(
+            order=("musicbrainz",),
+            musicbrainz=_FakeMB(),
+            deezer=_FakeDeezer(resolve_map={"Someone": 77}),
+            discogs=_FakeDiscogs(resolve_map={}),
+        )
+        result = sync.add_and_sync_artist(
+            reg, self.db, source="musicbrainz", source_artist_id=self.MB,
+            name="Someone", mb_id=self.MB,
+        )
+        self.assertEqual(result["status"], "exists")
+        self.assertEqual(result["artist_id"], existing)
+        origins = self._origins(existing)
+        self.assertEqual(origins["mb_id_origin"],
+                         artistresolve.ORIGIN_SUPPLIED)
+        # Refused (the row already had 77), so its origin is left alone rather
+        # than relabelled — the rule that keeps the column trustworthy.
+        self.assertIsNone(origins["deezer_id_origin"])
+
+    def test_a_bogus_origin_still_reaches_the_validation(self):
+        # Caller keys are passed through rather than filtered, so db's check
+        # against SQL-interpolated column names still sees them.
+        with self.assertRaises(ValueError):
+            sync.add_and_sync_artist(
+                self._registry(), self.db, source="musicbrainz",
+                source_artist_id=self.MB, name="Someone", mb_id=self.MB,
+                origins={"profile": artistresolve.ORIGIN_NAME},
+            )
+
+
+
+class ImportChosenArtistTest(unittest.TestCase):
+    """The operator resolving an ambiguity by hand.
+
+    The importer refused because the NAME was ambiguous. The operator has
+    now supplied an MBID, so nothing may consult that name again -- this must
+    take the supplied-mbid branch and never re-run the guard that refused.
+    """
+
+    def test_it_imports_exactly_the_supplied_mbid(self):
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls["artists"] = artists
+            calls["kw"] = kw
+            return {"added": 1}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            out = sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid",
+                monitor_mode="all", want_scope="popular", popular_top_n=7)
+        self.assertEqual(out, {"added": 1})
+        self.assertEqual(calls["artists"],
+                         [{"name": "Justice", "mbid": "dnb-uuid"}])
+        self.assertEqual(calls["kw"]["want_scope"], "popular")
+        self.assertEqual(calls["kw"]["popular_top_n"], 7)
+        self.assertEqual(calls["kw"]["monitor_mode"], "all")
+
+    def test_the_genre_setting_is_passed_through(self):
+        # The import it is reproducing may have been fetching genres; an add
+        # that drops the flag lands an artist unlike its own peers.
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid",
+                fetch_genres=True)
+        self.assertIs(calls["fetch_genres"], True)
+
+    def test_genres_are_not_fetched_unless_asked(self):
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid")
+        self.assertIs(calls["fetch_genres"], False)
+
+    def test_the_default_want_scope_is_none(self):
+        # A one-click add must not silently want a discography the operator
+        # did not ask for; the caller passes the import's own scope.
+        calls = {}
+
+        def _fake_list(sources, db, artists, **kw):
+            calls.update(kw)
+            return {}
+
+        with patch.object(sync, "_import_artist_list", _fake_list):
+            sync.import_chosen_artist(
+                object(), object(), name="Justice", mb_id="dnb-uuid")
+        self.assertEqual(calls["want_scope"], "none")
+
+
+
+class ImportChosenArtistRealPathTest(_SyncDBFixture):
+    """The claim the mocked tests above cannot make.
+
+    The wrapper's whole point is that the guard never sees the name again.
+    Patching _import_artist_list proves the mbid reaches its argument list;
+    it proves nothing about which branch _do then takes. This drives the
+    REAL _import_artist_list with _resolve_mb_anchor booby-trapped, so the
+    name-resolution branch cannot be entered without failing the test.
+    """
+
+    def test_the_refused_name_is_never_resolved_again(self):
+        anchored = {}
+
+        def _explode(*a, **kw):
+            raise AssertionError(
+                "_resolve_mb_anchor was called -- _do took the "
+                "name-resolution branch, so the guard can refuse the "
+                "operator's own choice")
+
+        def _fake_add(sources, db, **kw):
+            anchored.update(kw)
+            return {"status": "ok", "artist_id": 1}
+
+        with patch.object(sync, "_resolve_mb_anchor", _explode),              patch.object(sync, "add_and_sync_artist", _fake_add):
+            summary = sync.import_chosen_artist(
+                object(), self.db, name="Culture Shock", mb_id="dnb-uuid")
+
+        self.assertEqual(summary["added"], 1)
+        self.assertEqual(summary["added_names"], ["Culture Shock"])
+        # Anchored on MusicBrainz at the operator's id, under the name the
+        # operator asked for -- not MusicBrainz's spelling of it.
+        self.assertEqual(anchored["source"], "musicbrainz")
+        self.assertEqual(anchored["source_artist_id"], "dnb-uuid")
+        self.assertEqual(anchored["mb_id"], "dnb-uuid")
+        self.assertEqual(anchored["name"], "Culture Shock")
+        # No origins override: 'supplied' is add_and_sync_artist's default
+        # and is the truth here -- a human picked this id off a list.
+        self.assertNotIn("origins", anchored)
 
 
 if __name__ == "__main__":

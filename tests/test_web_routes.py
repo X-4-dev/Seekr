@@ -17,6 +17,7 @@ runtime-only environment still passes the suite.
 
 from __future__ import annotations
 
+import html
 import io
 import os
 import re
@@ -27,6 +28,8 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+
+from sources import RemoteTrack
 from unittest.mock import patch
 
 try:
@@ -36,6 +39,7 @@ except Exception:  # pragma: no cover - exercised only without httpx
     _HAS_TESTCLIENT = False
 
 import art_cache
+import downloader
 import main
 import storage
 import web
@@ -44,6 +48,17 @@ from db import Database
 
 _KEY = "testkey"
 _HEADERS = {"X-API-Key": _KEY}
+
+
+class _FakeRequest:
+    """Minimal stand-in for starlette's Request for panel-render tests.
+
+    _ctx only reads request.session and request.url.path.
+    """
+
+    def __init__(self):
+        self.session = {}
+        self.url = SimpleNamespace(path="/ui/lastfm")
 
 
 class _FakeDiscogs:
@@ -707,8 +722,8 @@ class ArtRouteTest(_RouteFixture):
         r = self.client.get("/ui/albums/999/tracks", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
 
-    def test_wanted_sync_pages(self):
-        for path in ("/ui/wanted", "/ui/sync", "/ui/partials/sync-status"):
+    def test_queue_sync_pages(self):
+        for path in ("/ui/queue", "/ui/sync", "/ui/partials/sync-status"):
             with self.subTest(path=path):
                 self.assertEqual(
                     self.client.get(path, headers=_HEADERS).status_code, 200,
@@ -740,6 +755,44 @@ class UiPostTest(_RouteFixture):
             )
         self.assertEqual(r.status_code, 200)
         self.assertEqual(self.db.get_album(album_id)["owned"], 1)
+
+    def _one_album(self):
+        aid = self._artist("A")
+        self.db.upsert_albums(aid, [{
+            "title": "Alb", "year": 2000, "thumb": None, "release_type": "Album",
+            "source": "discogs", "source_priority": 0, "discogs_master_id": 1,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+        return self.db.get_albums_for_artist(aid)[0]["id"]
+
+    def test_row_swap_keeps_the_permission_driven_actions(self):
+        # The single-row swap re-renders _album_row.html. It passed no caps, so
+        # every permission read false and the row came back stripped of its own
+        # / want / un-want controls until a manual page reload. The same bug was
+        # already found and fixed at the sync-status refresh site.
+        album_id = self._one_album()
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/albums/{album_id}/wanted", headers=_HEADERS,
+                data={"owned": "all"},
+            )
+        self.assertEqual(r.status_code, 200)
+        # Now wanted: the row must still offer "own", and the Wanted badge must
+        # be the admin's un-want *button*, not an inert span.
+        self.assertIn(">own<", r.text)
+        self.assertIn('class="badge wanted"', r.text)
+        self.assertIn("<button", r.text.split('class="badge wanted"')[0][-120:])
+
+    def test_row_swap_keeps_un_own_after_owning(self):
+        album_id = self._one_album()
+        with self._no_csrf():
+            r = self.client.post(
+                f"/ui/albums/{album_id}/own", headers=_HEADERS,
+                data={"owned": "all"},
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("un-own", r.text)
+        self.assertIn("Owned", r.text)
 
     def test_toggle_owned_403_without_csrf(self):
         # No csrf patch + no session token -> _csrf_header_ok is False.
@@ -916,9 +969,9 @@ class UiPostTest(_RouteFixture):
         )
         self.assertEqual(r.status_code, 403)
 
-    def test_wanted_page_shows_counts(self):
+    def test_queue_page_shows_counts(self):
         self._wanted_album("Aphex Twin")
-        r = self.client.get("/ui/wanted", headers=_HEADERS)
+        r = self.client.get("/ui/queue", headers=_HEADERS)
         self.assertEqual(r.status_code, 200)
         self.assertIn("Aphex Twin", r.text)
         self.assertIn("wanted release", r.text)
@@ -969,9 +1022,30 @@ class UiPostTest(_RouteFixture):
         r = self.client.get(f"/ui/albums/{album_id}/tracks", headers=_HEADERS)
         self.assertIn("Fetch from sources", r.text)
 
+    def test_a_ui_fetch_stores_the_duration(self):
+        """The duration survives the UI's own fetch path — the one a person
+        triggers by hand, and the last of the three call sites to be
+        converted to `as_row`."""
+        album_id = self._bare_album()
+        remote = [RemoteTrack(medium_number=1, position=1, title="T1",
+                              duration_s=320)]
+        with self._no_csrf(),              patch.object(web, "fetch_tracks_for_single_album",
+                          return_value=remote):
+            self.client.post(f"/ui/albums/{album_id}/tracks/fetch",
+                             headers=_HEADERS)
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT duration_s FROM tracks WHERE album_id = ?",
+                (album_id,)).fetchone()
+        self.assertEqual(row["duration_s"], 320)
+
     def test_album_tracks_fetch_saves_and_renders(self):
         album_id = self._bare_album()
-        remote = [SimpleNamespace(medium_number=1, position=1, title="T1")]
+        # The REAL dataclass, not a SimpleNamespace stand-in. The fake had
+        # no `as_row`, which is the point: a stub that merely resembles the
+        # domain type cannot catch a field the production path relies on.
+        remote = [RemoteTrack(medium_number=1, position=1, title="T1",
+                              duration_s=320)]
         with self._no_csrf(), \
              patch.object(web, "fetch_tracks_for_single_album",
                           return_value=remote):
@@ -1188,6 +1262,89 @@ class DownloaderUiTest(_RouteFixture):
         with self._no_csrf():
             r = self.client.post("/ui/downloader/explode", headers=_HEADERS)
         self.assertEqual(r.status_code, 404)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ImportPanelSettingsContextTest(_RouteFixture):
+    """The panel must remember the settings its import ran with.
+
+    A one-click add from the refusal list has to reproduce them, and they
+    were previously reachable only from inside the job lambda's closure.
+    """
+
+    def test_render_exposes_the_settings_from_state(self):
+        panel = web._ImportPanel("_lastfm_status.html")
+        panel.state = {"tag": "electro", "summary": None, "error": None,
+                       "monitor_mode": "selected", "want_scope": "popular",
+                       "popular_top_n": 7}
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "selected")
+        self.assertEqual(captured["import_want_scope"], "popular")
+        self.assertEqual(captured["import_popular_top_n"], 7)
+
+    def test_defaults_when_a_panel_never_recorded_them(self):
+        # Every panel state predating this change, and the idle state built
+        # in __init__. Must not raise, and must not silently claim "popular".
+        panel = web._ImportPanel("_lastfm_status.html")
+        captured = {}
+
+        def _fake(request, name, ctx):
+            captured.update(ctx)
+            return web.Response("ok")
+
+        with patch.object(web.templates, "TemplateResponse", _fake):
+            panel.poll_response(_FakeRequest(), 0)
+        self.assertEqual(captured["import_monitor_mode"], "all")
+        self.assertEqual(captured["import_want_scope"], "none")
+        self.assertIsNone(captured["import_popular_top_n"])
+
+    def test_every_importer_records_its_settings(self):
+        # Seven importers share this list; one that forgets would silently
+        # give its one-click adds the safe defaults instead of the settings
+        # the operator chose.
+        starts = []
+
+        # Patched onto the CLASS, so the panel arrives as `self` — the plain
+        # function becomes a bound method. A four-positional-arg signature
+        # here would be a TypeError, not a failing assertion.
+        def _fake_start(panel, bg, request, run_state, **kw):
+            starts.append(run_state)
+            return web.Response("ok")
+
+        posts = [
+            ("/ui/lastfm", {"tag": "electro"}),
+            # The form field is `artist`, not `seed_artist` (web.py:1340) —
+            # the run_state key is what differs, not the parameter.
+            ("/ui/lastfm-similar", {"artist": "Justice"}),
+            ("/ui/listenbrainz-library", {}),
+            ("/ui/listenbrainz-chart", {"range": "week"}),
+            ("/ui/listenbrainz-releases-chart", {"range": "week"}),
+            ("/ui/listenbrainz-fresh", {"days": "7"}),
+        ]
+        for path, form in posts:
+            with self.subTest(path=path):
+                starts.clear()
+                with patch.object(web._ImportPanel, "start", _fake_start), \
+                     patch.multiple(
+                         web,
+                         _csrf_header_ok=lambda request: True,
+                         _csrf_value_ok=lambda request, token: True):
+                    self.client.post(path, data={"csrf": "x", **form},
+                                     headers=_HEADERS)
+                self.assertTrue(starts, f"{path} did not start a panel")
+                self.assertIn("monitor_mode", starts[0])
+                self.assertIn("want_scope", starts[0])
+                self.assertIn("popular_top_n", starts[0])
+                # Only the ListenBrainz importers offer genre enrichment.
+                if "listenbrainz" in path:
+                    self.assertIn("fetch_genres", starts[0])
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -1708,6 +1865,469 @@ class ListenBrainzGenreBackfillRouteTest(_RouteFixture):
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class RecommendationsBackfillTest(_RouteFixture):
+    """POST /ui/recommendations/backfill — the action the Discover empty state
+    offers. Admin-only, lock-guarded, and driven on a background thread:
+    sync.backfill_similar_graph does one resumable batch, so filling the whole
+    library is a loop over it and cannot happen inside a request."""
+
+    _BATCH_DONE = {"processed": 0, "stored": 0, "remaining": 0, "last_id": None}
+
+    def setUp(self):
+        super().setUp()
+        web._similar_backfill_state = {
+            "summary": None, "error": None, "progress": None,
+        }
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_requires_admin(self):
+        # A real session login, not the API key: a valid key is full-trust and
+        # would sail past the role gate this test exists to pin.
+        self.client.base_url = "https://testserver"
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        login = self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph") as job:
+            r = self.client.post("/ui/recommendations/backfill")
+        self.assertEqual(r.status_code, 403)
+        job.assert_not_called()
+
+    def test_starts_the_job_and_reports_running(self):
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                return_value=self._BATCH_DONE) as job:
+            r = self.client.post(
+                "/ui/recommendations/backfill", headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        job.assert_called_once()
+        # The response is rendered before the background task runs, so it is
+        # the running panel.
+        self.assertIn("Building", r.text)
+        self.assertFalse(web._similar_backfill_lock.locked())
+
+    def test_loops_batches_and_advances_the_resume_cursor(self):
+        results = [
+            {"processed": 2, "stored": 4, "remaining": 2, "last_id": 7},
+            {"processed": 2, "stored": 3, "remaining": 0, "last_id": 9},
+        ]
+        calls: list[dict] = []
+
+        def _fake(sources, db, **kw):
+            calls.append(kw)
+            return results[len(calls) - 1]
+
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph", _fake):
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["after_id"], 0)
+        self.assertEqual(calls[1]["after_id"], 7)
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", headers=_HEADERS,
+        )
+        # Cumulative totals across both batches, not just the last one.
+        self.assertIn("4 artists", r.text)
+        self.assertIn("7 similar-artist edges", r.text)
+
+    def test_a_batch_that_processes_nothing_stops_the_loop(self):
+        # processed == 0 with remaining > 0 means the cursor is exhausted (or
+        # SEEKR_BUILD_SIMILAR_GRAPH is off). Looping on that never terminates.
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                return_value={"processed": 0, "stored": 0,
+                              "remaining": 5, "last_id": None}) as job:
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertEqual(job.call_count, 1)
+
+    def test_second_start_is_refused_while_one_runs(self):
+        # The lock exists so a double-click cannot start two full-library
+        # walks against the same rate-limited sources.
+        self.assertTrue(web._similar_backfill_lock.acquire(blocking=False))
+        try:
+            with self._no_csrf(), patch.object(
+                    web, "backfill_similar_graph") as job:
+                r = self.client.post(
+                    "/ui/recommendations/backfill", headers=_HEADERS,
+                )
+            self.assertEqual(r.status_code, 200)
+            job.assert_not_called()
+            self.assertIn("Building", r.text)
+        finally:
+            web._similar_backfill_lock.release()
+
+    def test_failure_reports_error_and_releases_lock(self):
+        with self._no_csrf(), patch.object(
+                web, "backfill_similar_graph",
+                side_effect=RuntimeError("boom")):
+            self.client.post("/ui/recommendations/backfill", headers=_HEADERS)
+        self.assertFalse(web._similar_backfill_lock.locked())
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", headers=_HEADERS,
+        )
+        self.assertIn("failed", r.text.lower())
+
+    def test_status_partial_is_not_reachable_by_a_plain_user(self):
+        # The panel is admin-only, so it is deliberately absent from webauth's
+        # user allowlist: the middleware bounces it before the route's own
+        # _is_admin check ever runs.
+        self.client.base_url = "https://testserver"
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        r = self.client.get(
+            "/ui/partials/similar-backfill-status", follow_redirects=False,
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/ui", r.headers["location"])
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class EmptyStateActionTest(_RouteFixture):
+    """Empty states are .empty boxes carrying the action they name (#12)."""
+
+    def test_discover_empty_state_offers_the_backfill(self):
+        r = self.client.get("/ui/recommendations", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('class="empty"', r.text)
+        self.assertIn("/ui/recommendations/backfill", r.text)
+
+    def test_empty_artist_buckets_render_empty_boxes(self):
+        r = self.client.get("/ui/empty-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        # Four buckets, all empty on a fresh DB — no bare "None." paragraphs.
+        self.assertNotIn("<p class=\"muted\">None.</p>", r.text)
+        self.assertEqual(r.text.count("Nothing in this bucket."), 4)
+
+    def test_import_activity_empty_state_is_an_empty_box(self):
+        def _fake_stats(base_url, api_key, **kw):
+            return {"configured": False, "reachable": False, "ok": False,
+                    "exists": False, "error": None}
+
+        with patch.object(web.downloader, "stats", _fake_stats):
+            r = self.client.get(
+                "/ui/partials/import-activity", headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn('class="empty"', r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class ConfirmDialogTest(_RouteFixture):
+    """One confirmation language (#16): forms declare `data-confirm` and the
+    shared #modal dialog in base.html handles it. No native confirm() remains,
+    and no template needs the |tojson escaping workaround it forced."""
+
+    # The same pattern the phase checkpoint greps the templates for.
+    _NATIVE_CONFIRM = re.compile(r"on(?:submit|click)=[^>]*confirm\(")
+
+    def assertNoNativeConfirm(self, html):
+        hit = self._NATIVE_CONFIRM.search(html)
+        self.assertIsNone(hit, f"inline confirm() handler still present: {hit}")
+
+    def test_artist_delete_uses_data_confirm(self):
+        # The quote case the |tojson workaround existed for. Autoescaping puts
+        # the apostrophe in the attribute as an entity, so it cannot break it.
+        aid = self._artist("Guns N' Roses")
+        r = self.client.get(f"/ui/artists/{aid}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("data-confirm=", r.text)
+        self.assertIn("Guns N&#39; Roses", r.text)
+        # base.html legitimately mentions confirm() in the dialog IIFE and
+        # carries onsubmit="return false" on the search form, so pin exactly
+        # what the checkpoint greps for: an inline handler calling confirm().
+        self.assertNoNativeConfirm(r.text)
+
+    def test_empty_artists_deletes_use_data_confirm(self):
+        # An artist with a source id, no albums and no sync yet lands in the
+        # re-syncable bucket, so its delete form renders.
+        self._artist("Nobody", sid="99")
+        r = self.client.get("/ui/empty-artists", headers=_HEADERS)
+        self.assertNoNativeConfirm(r.text)
+        self.assertIn("data-confirm=", r.text)
+
+    def test_users_page_uses_data_confirm(self):
+        # `&` is a legal username character, so the message text has to be
+        # autoescaped inside the attribute — the property the old |tojson
+        # workaround provided by hand.
+        self.db.create_user(
+            "ev&e", webauth.hash_password("evepass1234"), "user", "Eve",
+        )
+        r = self.client.get("/ui/users", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNoNativeConfirm(r.text)
+        self.assertIn('data-confirm="Delete user ev&amp;e?', r.text)
+        self.assertIn('data-confirm="Disable user ev&amp;e?', r.text)
+
+
+# A summary carrying one refused name with two real candidates -- the shape
+# _resolve_mb_anchor reports when it will not guess between namesakes.
+_AMBIGUOUS_SUMMARY = {
+    "tag": "punk", "requested": 1, "added": 0, "already_existing": 0,
+    "no_mbid": 0, "ambiguous": 1, "failed": 0, "errors": [],
+    "resync_existing": False, "added_names": [], "already_existing_names": [],
+    "no_mbid_names": [], "ambiguous_names": ["Culture Shock"],
+    "ambiguous_details": [{
+        "name": "Culture Shock",
+        "candidates": [
+            {"mb_id": "punk-uuid", "name": "Culture Shock", "score": 100,
+             "exact": True, "release_groups": 12,
+             "disambiguation": "ex Subhumans, UK punk band"},
+            {"mb_id": "dnb-uuid", "name": "Culture Shock", "score": 90,
+             "exact": True, "release_groups": 9,
+             "disambiguation": "Drum & Bass Producer"},
+        ],
+        "existing": [],
+    }],
+    "namesakes": 0, "namesake_details": [],
+}
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class AmbiguousAddRouteTest(_RouteFixture):
+    """One-click add of a candidate the importer refused to choose between."""
+
+    FORM = {"csrf": "x", "mb_id": "dnb-uuid", "name": "Justice",
+            "monitor_mode": "all", "want_scope": "popular",
+            "popular_top_n": "7"}
+
+    # Shaped as _import_artist_list really builds one: the bucket is
+    # `already_existing`, and there is NO `added_ids` key (sync.py:3038).
+    _SUMMARY = {"artist": "Justice", "requested": 1, "added": 1,
+                "already_existing": 0, "no_mbid": 0, "ambiguous": 0,
+                "failed": 0, "errors": [], "resync_existing": False,
+                "added_names": ["Justice"], "already_existing_names": [],
+                "no_mbid_names": [], "ambiguous_names": [],
+                "ambiguous_details": [], "namesakes": 0,
+                "namesake_details": []}
+
+    def setUp(self):
+        super().setUp()
+        web._ambiguous_add_panel.state = {"summary": None, "error": None}
+
+    def _post(self, **over):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True):
+            return self.client.post("/ui/imports/add-candidate",
+                                    data={**self.FORM, **over},
+                                    headers=_HEADERS)
+
+    def _status(self):
+        # Whitespace-normalised: the template wraps its sentences for
+        # readability, so a raw assertIn on a phrase is really an assertion
+        # about indentation.
+        return re.sub(r"\s+", " ", self.client.get(
+            "/ui/partials/ambiguous-add-status", headers=_HEADERS).text)
+
+    def test_the_chosen_candidate_is_imported_as_itself(self):
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append((name, mb_id, kw))
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            r = self._post()
+        self.assertEqual(r.status_code, 200)
+        name, mb_id, kw = calls[0]
+        # The operator's own choice, passed straight through: nothing here
+        # re-resolves the ambiguous name.
+        self.assertEqual((name, mb_id), ("Justice", "dnb-uuid"))
+        self.assertEqual(kw["monitor_mode"], "all")
+        self.assertEqual(kw["want_scope"], "popular")
+        self.assertEqual(kw["popular_top_n"], 7)
+
+    def test_a_bad_csrf_is_refused(self):
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/add-candidate",
+                                 data=self.FORM, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+        imp.assert_not_called()
+
+    def test_a_missing_mb_id_is_refused_without_importing(self):
+        # assertNotEqual(500) would pass for almost any response, including
+        # one that says nothing. The operator has to be told.
+        with patch.object(web, "import_chosen_artist") as imp:
+            r = self._post(mb_id="")
+        imp.assert_not_called()
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nothing to add", re.sub(r"\s+", " ", r.text))
+
+    def test_an_unknown_want_scope_falls_back_to_none(self):
+        # The form is operator-supplied. An unvalidated value reaching
+        # _import_artist_list would be a want scope nothing recognises.
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(want_scope="everything")
+        self.assertEqual(calls[0]["want_scope"], "none")
+
+    def test_the_operator_is_told_the_add_succeeded(self):
+        # Rendered, not dict-level: Jinja resolves a missing key to blank, so
+        # an assertion about the summary proves nothing about the page. This
+        # branch has been burned by that twice.
+        with patch.object(web, "import_chosen_artist",
+                          return_value=dict(self._SUMMARY)):
+            self._post()
+        page = self._status()
+        self.assertIn("Added Justice", page)
+        self.assertIn("/ui?q=Justice", page)
+
+    def test_an_artist_already_held_is_not_reported_as_a_failure(self):
+        # The bucket is `already_existing`. Reading a key that does not
+        # exist would send this down the "could not be added" branch and
+        # tell the operator a successful no-op had failed.
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "already_existing": 1,
+                   "already_existing_names": ["Justice"]}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        page = self._status()
+        self.assertIn("already in your library", page)
+        self.assertNotIn("could not be added", page)
+
+    def test_a_real_panel_render_carries_a_usable_csrf_token(self):
+        """The token has to survive _ctx AND the macro import.
+
+        The panels import _import_result_row.html `with context`; without it
+        the macro sees no `csrf` at all and Jinja renders the hidden field
+        blank, so every Add button 403s with nothing on screen to say why.
+        Neither the panel nor the macro is exercised by the route tests
+        above, which supply the context by hand -- so this drives the real
+        _ImportPanel through the real template chain.
+        """
+        from starlette.requests import Request as _Request
+
+        panel = web._lastfm_panel
+        saved = panel.state
+        panel.state = {"tag": "punk", "summary": _AMBIGUOUS_SUMMARY,
+                       "error": None, "monitor_mode": "all",
+                       "want_scope": "popular", "popular_top_n": 7}
+        try:
+            req = _Request({
+                "type": "http", "method": "GET", "path": "/ui/lastfm",
+                "headers": [], "query_string": b"", "app": main.app,
+                "router": main.app.router,
+                "session": {"csrf": "real-token", "role": "admin",
+                            "authed": True},
+            })
+            body = panel.poll_response(req, 0).body.decode()
+        finally:
+            panel.state = saved
+
+        self.assertIn('name="csrf" value="real-token"', body)
+        self.assertNotIn('name="csrf" value=""', body)
+        # And the settings the panel recorded, not the route's defaults.
+        self.assertIn('name="want_scope" value="popular"', body)
+        self.assertIn('name="popular_top_n" value="7"', body)
+
+    def test_a_second_add_while_one_runs_names_what_was_clicked(self):
+        """The panel has one lock, so the second click is refused. What it
+        must NOT do is narrate the FIRST add in the second candidate's place.
+
+        With hx-target="this" the response replaces the button that was
+        clicked. Rendering the running add's name there tells the operator
+        their artist is being added when it never will be -- and takes away
+        the button they would retry with. Both halves are the silent-failure
+        mode this whole feature exists to remove.
+        """
+        panel = web._ambiguous_add_panel
+        panel.state = {"name": "Culture Shock", "monitor_mode": "all",
+                       "want_scope": "none", "popular_top_n": None,
+                       "summary": None, "error": None}
+        self.assertTrue(panel.lock.acquire(blocking=False))
+        try:
+            with patch.object(web, "import_chosen_artist") as imp:
+                r = self._post(name="Nirvana", mb_id="sixties-uuid",
+                               label="Nirvana (60s band from the UK)")
+        finally:
+            panel.lock.release()
+        imp.assert_not_called()
+        body = re.sub(r"\s+", " ", r.text)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Nirvana", body)
+        # The other add's artist must not appear where Nirvana was clicked.
+        self.assertNotIn("Culture Shock", body)
+        # The button survives, so the operator can retry.
+        self.assertIn('name="mb_id" value="sixties-uuid"', body)
+        self.assertIn("<button", body)
+        # And it must never poll: a polling element here would later render
+        # the OTHER add's outcome in this candidate's place.
+        self.assertNotIn("hx-trigger", body)
+
+    def test_the_genre_setting_travels_with_the_add(self):
+        # Four ListenBrainz importers can fetch genres. Without this, a
+        # one-click add from such an import lands an artist with no genres
+        # while every peer from the same run has them.
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(fetch_genres="1")
+        self.assertIs(calls[0]["fetch_genres"], True)
+
+    def test_the_genre_setting_defaults_off(self):
+        calls = []
+
+        def _fake_import(sources, db, *, name, mb_id, **kw):
+            calls.append(kw)
+            return dict(self._SUMMARY)
+
+        with patch.object(web, "import_chosen_artist", _fake_import):
+            self._post(fetch_genres="")
+        self.assertIs(calls[0]["fetch_genres"], False)
+
+    def test_dismiss_removes_the_row_and_changes_nothing(self):
+        # View-only: it must not touch the library, and it must not pretend
+        # a decision was recorded -- the artist is simply still not added.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: True),              patch.object(web, "import_chosen_artist") as imp:
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+        imp.assert_not_called()
+
+    def test_dismiss_refuses_a_bad_csrf(self):
+        # It changes nothing, but it is still a POST: leaving it unguarded
+        # would be one route in the set that any other origin may drive.
+        with patch.object(web, "_csrf_value_ok", lambda r, t: False):
+            r = self.client.post("/ui/imports/dismiss-candidate",
+                                 data={"csrf": "x"}, headers=_HEADERS)
+        self.assertEqual(r.status_code, 403)
+
+    def test_a_failed_add_says_so(self):
+        summary = {**self._SUMMARY, "added": 0, "added_names": [],
+                   "failed": 1}
+        with patch.object(web, "import_chosen_artist",
+                          return_value=summary):
+            self._post()
+        self.assertIn("could not be added", self._status())
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
 class SpotifyImportRouteTest(_RouteFixture):
     """POST /ui/spotify mirrors the Last.fm importer shell: background task,
     module-global lock/state, polled status partial. import_spotify_playlist
@@ -1762,6 +2382,81 @@ class SpotifyImportRouteTest(_RouteFixture):
         r2 = self.client.get("/ui/partials/spotify-status", headers=_HEADERS)
         self.assertIn("Test Mix", r2.text)
         self.assertNotIn("Importing", r2.text)
+
+    def test_poll_204s_until_the_counter_moves(self):
+        """The 204 exists so htmx skips the swap and the page's aria-live
+        wrapper isn't re-announced every 2s. A progress counter must not
+        cost that: a 3-hour import would announce thousands of times. So the
+        client sends the count it last rendered and the panel answers 204
+        until the number actually changes."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+            "progress": {"done": 7, "total": 40},
+        }
+        with web._spotify_import_lock:
+            same = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=7", headers=_HEADERS)
+            moved = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=6", headers=_HEADERS)
+        self.assertEqual(same.status_code, 204)
+        self.assertEqual(moved.status_code, 200)
+        self.assertIn("7 of 40", moved.text)
+
+    def test_poll_204s_while_the_importer_has_reported_nothing_yet(self):
+        """The pre-phase (playlist scrape) reports no count at all. That must
+        keep the old behaviour exactly — 204, no swap — rather than render on
+        every tick because there is no number to compare."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+        }
+        with web._spotify_import_lock:
+            r = self.client.get(
+                "/ui/partials/spotify-status?poll=1", headers=_HEADERS)
+        self.assertEqual(r.status_code, 204)
+
+    def test_a_running_import_publishes_its_progress(self):
+        """End to end: the callback the panel hands the importer is what puts
+        the count where the poll can read it.
+
+        Sampled from inside the job, because that is the only moment it is
+        true — the finishing run replaces the state with its summary, so a
+        stale count can never sit beside a finished result."""
+        during = {}
+
+        def _fake_import(*a, progress=None, **kw):
+            progress(3, 10)
+            during.update(web._spotify_panel.state)
+            return self._SUMMARY
+
+        with self._no_csrf(), \
+             patch.object(web, "import_spotify_playlist",
+                          side_effect=_fake_import):
+            self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": self._PID, "mode": "artists"},
+            )
+        self.assertEqual(during.get("progress"), {"done": 3, "total": 10})
+        self.assertNotIn("progress", web._spotify_panel.state)
+
+    def test_a_form_error_survives_the_counters_swaps(self):
+        """A rejected submit mid-run shows its error in the running panel,
+        and the panel documents that it stays visible for the rest of the
+        run. Before the counter that was free — the poll always 204'd, so
+        nothing could overwrite it. Now the panel swaps whenever the count
+        moves, so the message has to outlive the swap or it vanishes in 2s."""
+        web._spotify_panel.state = {
+            "playlist": self._PID, "summary": None, "error": None,
+            "progress": {"done": 7, "total": 40},
+        }
+        with web._spotify_import_lock, self._no_csrf():
+            bad = self.client.post(
+                "/ui/spotify", headers=_HEADERS,
+                data={"playlist": "https://example.com/nope"},
+            )
+            moved = self.client.get(
+                "/ui/partials/spotify-status?poll=1&seen=6", headers=_HEADERS)
+        self.assertIn("look like a Spotify playlist", bad.text)
+        self.assertIn("look like a Spotify playlist", moved.text)
 
     def test_bad_playlist_url_starts_nothing(self):
         with self._no_csrf(), \
@@ -3841,11 +4536,12 @@ class RoleAccessTest(_RouteFixture):
 
     @staticmethod
     def _sweep_stub(seen):
-        """Stand-in for _run_empty_sweep recording the two axes it was
-        started with, so route tests can assert on the wiring alone."""
-        def fake_run(sources, db, ids, *, resync, want_scope):
-            seen.append((resync, want_scope, list(ids)))
+        """Stand-in for _run_empty_sweep recording the axes it was started
+        with, so route tests can assert on the wiring alone."""
+        def fake_run(sources, db, ids, *, resync, want_scope, popular_top_n):
+            seen.append((resync, want_scope, list(ids), popular_top_n))
             return {"resync": resync, "want_scope": want_scope,
+                    "popular_top_n": popular_top_n,
                     "processed": len(ids), "albums_synced": 0,
                     "albums_wanted": 0, "no_popularity": 0, "errors": 0,
                     "error_names": []}
@@ -3856,6 +4552,12 @@ class RoleAccessTest(_RouteFixture):
              patch.object(web, "_run_empty_sweep", self._sweep_stub(seen)):
             return self.client.post(path, data={"csrf": "x", **fields})
 
+    def _default_top_n(self):
+        """What the routes resolve when the form posts no usable top-N.
+        Read from the setting rather than hardcoded, so changing the default
+        doesn't silently rewrite what the assertions below mean."""
+        return web._popular_default(self.db)
+
     def test_sync_sweep_starts_and_reports_admin(self):
         # The Re-syncable bucket has no controls: both axes are fixed.
         self._login("admin", "adminpass1")
@@ -3864,7 +4566,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep("/ui/empty-artists/sync-sweep", seen, ids=[aid])
         self.assertEqual(r.status_code, 200)
         # The BackgroundTask runs after the response is sent by TestClient.
-        self.assertEqual(seen, [(True, "popular", [aid])])
+        self.assertEqual(seen, [(True, "popular", [aid], self._default_top_n())])
 
     def test_want_defaults_to_popular_without_resync(self):
         # The shells bucket is a cheap metadata pass by default: no discography
@@ -3874,7 +4576,7 @@ class RoleAccessTest(_RouteFixture):
         seen = []
         r = self._post_sweep("/ui/empty-artists/want", seen, ids=[aid])
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "popular", [aid])])
+        self.assertEqual(seen, [(False, "popular", [aid], self._default_top_n())])
 
     def test_want_resync_checkbox_opts_into_sync(self):
         # Ticked, the shells sweep runs the same path as the Re-syncable
@@ -3885,7 +4587,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], resync="on")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(True, "popular", [aid])])
+        self.assertEqual(seen, [(True, "popular", [aid], self._default_top_n())])
 
     def test_want_scope_all_reaches_the_runner(self):
         self._login("admin", "adminpass1")
@@ -3894,7 +4596,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], want_scope="all")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "all", [aid])])
+        self.assertEqual(seen, [(False, "all", [aid], self._default_top_n())])
 
     def test_want_scope_and_resync_are_independent(self):
         # The two controls are orthogonal — both set at once must both land.
@@ -3905,7 +4607,7 @@ class RoleAccessTest(_RouteFixture):
             "/ui/empty-artists/want", seen,
             ids=[aid], want_scope="all", resync="on")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(True, "all", [aid])])
+        self.assertEqual(seen, [(True, "all", [aid], self._default_top_n())])
 
     def test_unknown_want_scope_falls_back_to_popular(self):
         # A stale form or hand-rolled POST must not flood the Wanted page;
@@ -3916,7 +4618,7 @@ class RoleAccessTest(_RouteFixture):
         r = self._post_sweep(
             "/ui/empty-artists/want", seen, ids=[aid], want_scope="everything")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(seen, [(False, "popular", [aid])])
+        self.assertEqual(seen, [(False, "popular", [aid], self._default_top_n())])
 
     def test_shells_bucket_offers_scope_dropdown_and_unticked_resync(self):
         self._login("admin", "adminpass1")
@@ -3944,6 +4646,76 @@ class RoleAccessTest(_RouteFixture):
         self.assertIsNotNone(select, "shells bucket has no want_scope select")
         self.assertIn('<option value="popular" selected>', select.group(0))
         self.assertIn('<option value="all">', select.group(0))
+        # Top-N rides alongside, prefilled from the setting like the importers'.
+        num = re.search(r'<input[^>]*name="popular_top_n"[^>]*>', r.text, re.S)
+        self.assertIsNotNone(num, "shells bucket has no popular_top_n input")
+        self.assertIn('type="number"', num.group(0))
+        self.assertIn('min="1"', num.group(0))
+        self.assertIn('max="100"', num.group(0))
+        self.assertIn('value="%d"' % self._default_top_n(), num.group(0))
+
+    def test_buckets_render_collapsed_with_a_toggle_and_tally(self):
+        # Hundreds of rows per bucket: the page opens as headers, and every
+        # list — table and its action buttons — is behind its own toggle.
+        self._login("admin", "adminpass1")
+        self._artist("Ghost")   # phantom: 0 albums, no xref
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        section = re.search(
+            r'<section class="env-section bucket collapsed">'
+            r'(?:(?!</section>).)*?Phantom \(1\).*?</section>', r.text, re.S)
+        self.assertIsNotNone(section, "phantom bucket is not a collapsed bucket")
+        body = section.group(0)
+        self.assertIn('class="link bucket-toggle"', body)
+        self.assertIn('aria-expanded="false"', body)
+        # The tally is the only pre-expansion answer to "how many will Delete
+        # selected touch?", since every row ships checked.
+        self.assertIn("1 selected", body)
+        # The form sits inside the collapsible body, buttons included.
+        self.assertLess(body.index('class="bucket__body"'),
+                        body.index("Delete selected"))
+
+    def test_top_n_reaches_the_runner(self):
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        r = self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=25)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(seen, [(False, "popular", [aid], 25)])
+        self.assertIn("top 25 tracks", r.text)
+
+    def test_out_of_range_top_n_falls_back_to_the_setting_default(self):
+        # The importers' convention: anything outside 1-100 means "use the
+        # default". 0 is what an absent field posts as — and the field IS
+        # absent whenever the scope select has disabled it.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        default = self._default_top_n()
+        for bad in (0, -5, 101):
+            seen = []
+            self._post_sweep(
+                "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=bad)
+            self.assertEqual(
+                seen, [(False, "popular", [aid], default)],
+                "top_n=%r should have degraded to the default" % bad)
+
+    def test_all_scope_summary_omits_the_top_n_sentence(self):
+        # Nothing consults popularity under the whole-discography scope, so
+        # reporting a top-N there would describe work that never happened.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Ghost")
+        seen = []
+        self._post_sweep(
+            "/ui/empty-artists/want", seen,
+            ids=[aid], want_scope="all", popular_top_n=25)
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertNotIn("top 25 tracks", done.text)
+
+        self._post_sweep(
+            "/ui/empty-artists/want", seen, ids=[aid], popular_top_n=25)
+        done = self.client.get("/ui/empty-artists/sweep-status")
+        self.assertIn("top 25 tracks", done.text)
 
     def test_sweep_running_copy_matches_both_axes(self):
         # The running panel must describe the sweep actually in flight, not a
@@ -4014,6 +4786,625 @@ class RoleAccessTest(_RouteFixture):
         self.assertEqual(r.status_code, 200)
         self.assertIn("Dead at source", r.text)
         self.assertIn("Barker", r.text)
+
+    def test_last_synced_renders_a_date_not_a_raw_timestamp(self):
+        # The stored value is a full ISO timestamp; a column scanned for
+        # "when" shouldn't carry microseconds and a UTC offset.
+        self._login("admin", "adminpass1")
+        aid = self._artist("Barker", sid="mb-barker", mb_id="mb-barker")
+        self.db.update_artist_synced_at(aid)
+        stored = self.db.get_artist(aid)["synced_at"]
+        r = self.client.get("/ui/empty-artists")
+        cell = re.search(r'<td class="muted date"[^>]*>([^<]*)</td>', r.text)
+        self.assertIsNotNone(cell, "no formatted last-synced cell")
+        self.assertEqual(cell.group(1).strip(), stored[:10])
+        # Exactly a date: four-digit year, two-digit month and day.
+        self.assertRegex(cell.group(1).strip(), r"^\d{4}-\d{2}-\d{2}$")
+        # The full timestamp survives as the cell's tooltip.
+        self.assertIn('title="%s"' % stored, r.text)
+
+    def test_never_synced_artist_shows_a_dash(self):
+        # Re-syncable artists have no sync to date — the slice must not run
+        # against None.
+        self._login("admin", "adminpass1")
+        self._artist("Ghost", sid="d-ghost", discogs_id="d-ghost")
+        r = self.client.get("/ui/empty-artists")
+        self.assertEqual(r.status_code, 200)
+        cell = re.search(r'<td class="muted date"[^>]*>([^<]*)</td>', r.text)
+        self.assertIsNotNone(cell, "no last-synced cell")
+        self.assertEqual(cell.group(1).strip(), "—")
+
+
+def _route_album(title, **kw):
+    """An upsert_albums record. _RouteFixture has no album helper of its own
+    (the one at line 276 belongs to a subclass)."""
+    return {
+        "title": title, "year": 2000, "thumb": None, "release_type": "Album",
+        "source": "musicbrainz", "source_priority": 1,
+        "discogs_master_id": None, "mb_release_group_id": None,
+        "deezer_album_id": None, **kw,
+    }
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class MergeSplitArtistsMergeRouteTest(_RouteFixture):
+    """/ui/merge-split-artists's merge half: the page, its preview and the
+    merge itself.
+
+    merge_artists/build_plan are covered by test_artistmerge.py and
+    test_merge_artists_db.py; these tests are about the ROUTE and TEMPLATE
+    wiring — in particular the per-column "which row's id is pre-checked"
+    logic and the guessed-id markers in _merge_preview.html, which live
+    entirely in the template and are guarded by nothing: Jinja renders a
+    missing/wrong key as a blank rather than raising, so a template edit that
+    broke them would pass every other test in this suite silently.
+
+    The page itself is asserted to name NO artist. B5 retired the ranked
+    /ui/duplicate-artists because deciding identity by comparing two Seekr
+    rows to each other is the question that failed four times; a later edit
+    that helpfully listed same-named rows here would reinstate it."""
+
+    def setUp(self):
+        super().setUp()
+        # The outcome banner rides in the session cookie, which is Secure by
+        # default (main.py:838) — as it is wherever this page actually runs.
+        # TestClient drops a Secure cookie over plain http, so drive the whole
+        # class over https rather than relaxing the cookie.
+        self.client.base_url = "https://testserver"
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def _preview(self, artist_ids, survivor_id=""):
+        """The preview fragment for a typed id list, CSRF patched off."""
+        with self._no_csrf():
+            return self.client.post(
+                "/ui/merge-split-artists/merge-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_ids": artist_ids,
+                      "survivor_id": survivor_id},
+            )
+
+    def _banner(self, kind):
+        """The page's outcome banner, fetched the way the browser gets it —
+        by following the redirect. The message lives in the signed session,
+        so it can only be read by rendering the page; the redirect target
+        itself carries nothing. Unescaped on the way out — these messages can
+        quote operator-supplied input, so what lands in the HTML is escaped
+        (test_merge_error_banner_is_escaped pins that separately)."""
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        m = re.search(
+            rf'<p class="{kind}"[^>]*>(.*?)</p>', r.text, re.S,
+        )
+        if not m:
+            return None
+        # The success banner nests an <a> to the merged artist, so the tags
+        # come out before the text is compared.
+        return html.unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+
+    @staticmethod
+    def _radio_tag(html, name, value):
+        """The full `<input type="radio" name=... value=...>` tag, so a test
+        can check whether `checked` landed inside THIS tag rather than merely
+        appearing somewhere else on the page."""
+        m = re.search(
+            rf'<input type="radio" name="{name}" value="{value}"[\s\S]*?>',
+            html,
+        )
+        return m.group(0) if m else None
+
+    def _id_label(self, fragment, column, value):
+        """The one <label> holding this id's radio, sliced out of the
+        preview.
+
+        Sliced rather than searched for fragment-wide, because the whole
+        question the marker tests ask is WHICH id carries it: a fragment-wide
+        assertIn would pass on a marker attached to the other row's id, which
+        is the exact mistake those tests exist to catch.
+        """
+        wanted = f'name="{column}" value="{value}"'
+        # Split rather than regex: a non-greedy `<label>...</label>` still
+        # starts at the FIRST label on the fragment and swallows every one in
+        # between, which passes the marker test whichever id carries it.
+        labels = [chunk for chunk in fragment.split("<label>")
+                  if wanted in chunk.split("</label>")[0]]
+        self.assertEqual(len(labels), 1,
+                         f"{column}={value} is not in the preview exactly once")
+        return labels[0].split("</label>")[0]
+
+    # -- the page suggests nothing ----------------------------------------
+
+    def test_the_page_names_no_artist(self):
+        # The rule B5 exists to enforce. Two same-named rows, one of them a
+        # textbook duplicate — and the page must still be a pair of empty
+        # forms. Nothing ranks, nothing suggests, no id is offered for
+        # copying: the operator brings the decision from evidence Seekr's own
+        # rows cannot supply.
+        big = self._artist("Culture Shock", sid="cs-big", deezer_id=410770)
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(big, [_route_album("One")])
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Culture Shock", r.text)
+        for artist_id in (big, small):
+            with self.subTest(artist_id=artist_id):
+                self.assertNotRegex(r.text, rf'value="{artist_id}"')
+
+    def test_the_id_field_is_required(self):
+        # Nothing is pre-filled, so without `required` the operator's first
+        # submit is an empty preview rather than a browser telling them to
+        # type something.
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertRegex(
+            r.text, r'<input type="text" name="artist_ids"[^>]*required')
+
+    # -- the preview -------------------------------------------------------
+
+    def test_preview_prechecks_victim_id_when_survivor_has_none(self):
+        # The shape where exactly one row carries the side cross-ref id, and
+        # it is the VICTIM. An unchecked radio here would mean keep_ids gets
+        # no "deezer_id" entry and build_plan falls back to the survivor's
+        # NULL, silently dropping the id for good.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", deezer_id=42,
+        )
+        r = self._preview(f"{survivor_id}, {victim_id}", survivor_id)
+        self.assertEqual(r.status_code, 200)
+        tag = self._radio_tag(r.text, "deezer_id", 42)
+        self.assertIsNotNone(tag, "no deezer_id radio rendered")
+        self.assertIn("checked", tag)
+
+    def test_preview_prechecks_survivor_id_on_a_genuine_conflict(self):
+        # Both rows carry a value: a real conflict, which the spec says
+        # defaults to the survivor's — the operator picks per id from there.
+        # Distinct from the case above, where the survivor has no value at
+        # all and pre-checking it would silently drop the victim's.
+        survivor_id = self._artist(
+            "Culture Shock", sid="cs-survivor", discogs_id=100,
+        )
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", discogs_id=200,
+        )
+        r = self._preview(f"{survivor_id} {victim_id}", survivor_id)
+        self.assertEqual(r.status_code, 200)
+        survivor_tag = self._radio_tag(r.text, "discogs_id", 100)
+        victim_tag = self._radio_tag(r.text, "discogs_id", 200)
+        self.assertIsNotNone(survivor_tag)
+        self.assertIsNotNone(victim_tag)
+        self.assertIn("checked", survivor_tag)
+        self.assertNotIn("checked", victim_tag)
+
+    def test_preview_defaults_the_survivor_to_the_row_holding_the_catalogue(
+            self):
+        # The only thing left that is computed for the operator, and it is
+        # not a claim about identity — they have already ruled on that by
+        # naming the rows. It exists so the default does not depend on the
+        # order the ids were typed in, which is why the id holding the
+        # albums is typed SECOND here.
+        small = self._artist("Culture Shock", sid="cs-small")
+        big = self._artist("Culture Shock", sid="cs-big")
+        self.db.upsert_albums(
+            big, [_route_album("One"), _route_album("Two")])
+        self.db.upsert_albums(small, [_route_album("Three")])
+        r = self._preview(f"{small},{big}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(f'name="survivor_id" value="{big}"', r.text)
+        self.assertIn(f'name="victim_ids" value="{small}"', r.text)
+
+    def test_operator_can_keep_a_row_other_than_the_default(self):
+        # The row worth keeping is often the sparse one: the surviving row's
+        # source/source_artist_id anchor is what future syncs resolve
+        # through, and unlike the cross-ref ids the preview cannot steer it.
+        big = self._artist("Culture Shock", sid="cs-big")
+        small = self._artist("Culture Shock", sid="cs-small")
+        self.db.upsert_albums(
+            big, [_route_album("One"), _route_album("Two")])
+        self.db.upsert_albums(small, [_route_album("Three")])
+        r = self._preview(f"{big},{small}", small)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(f'name="survivor_id" value="{small}"', r.text)
+
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": small,
+                      "victim_ids": [big]},
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertIsNone(self.db.get_artist(big))
+        self.assertIsNotNone(self.db.get_artist(small))
+        self.assertEqual(
+            sorted(a["title"] for a in self.db.get_albums_for_artist(small)),
+            ["One", "Three", "Two"])
+
+    def test_only_the_ids_typed_reach_the_merge(self):
+        # A third same-named row that is a genuine namesake. It is not typed,
+        # so nothing must carry it into the plan — the page has no notion of
+        # a "group" any more, and this is what that has to mean in practice.
+        keep = self._artist("Culture Shock", sid="cs-keep")
+        merge = self._artist("Culture Shock", sid="cs-merge")
+        namesake = self._artist("Culture Shock", sid="cs-namesake")
+        self.db.upsert_albums(merge, [_route_album("Sequence")])
+        self.db.upsert_albums(namesake, [_route_album("Punk Song")])
+
+        r = self._preview(f"{keep},{merge}", keep)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn(f'name="victim_ids" value="{namesake}"', r.text)
+        self.assertIn(f'name="victim_ids" value="{merge}"', r.text)
+
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": keep,
+                      "victim_ids": [merge]},
+                follow_redirects=False,
+            )
+        self.assertIsNone(self.db.get_artist(merge))
+        self.assertIsNotNone(self.db.get_artist(namesake))
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(namesake)],
+            ["Punk Song"])
+
+    def test_preview_refuses_fewer_than_two_ids(self):
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(str(survivor_id))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("at least two artist ids", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_a_repeated_id_as_one_row(self):
+        # "12, 12" is a typo, not a merge. Deduplicating and then refusing is
+        # the readable outcome; passing it through would reach build_plan's
+        # "cannot be both survivor and victim" instead.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, {survivor_id}")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("at least two artist ids", r.text)
+
+    def test_preview_refuses_a_token_that_is_not_a_number(self):
+        # Typed by hand, so a typo is the expected input and has to come back
+        # as a sentence rather than FastAPI's 422.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, tewnty")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("not an artist id", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_an_id_no_row_holds(self):
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        r = self._preview(f"{survivor_id}, 999999")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("There is no artist 999999", r.text)
+
+    def test_preview_refuses_a_survivor_outside_the_list(self):
+        a = self._artist("Culture Shock", sid="cs-a")
+        b = self._artist("Culture Shock", sid="cs-b")
+        other = self._artist("Someone Else", sid="cs-other")
+        r = self._preview(f"{a},{b}", str(other))
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("is not one of the rows being merged", r.text)
+
+    # -- the merge --------------------------------------------------------
+
+    def test_merge_runtime_error_redirects_with_mapped_message(self):
+        # merge_artists refuses (RuntimeError) when albums appear under a
+        # victim after the plan was built — an ordinary concurrent-sync race.
+        # Patched directly rather than engineered via real timing, since the
+        # route's job is just to map the exception.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        msg = (
+            "3 album(s) appeared under the merged rows after the merge was "
+            "planned; nothing was changed — re-run it"
+        )
+        with self._no_csrf(), patch.object(
+                self.db, "merge_artists", side_effect=RuntimeError(msg)):
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        # The banner rides in the signed session, so the redirect target
+        # carries no query string at all; the message has to be read off the
+        # page it lands on.
+        self.assertEqual(r.headers["location"], "/ui/merge-split-artists")
+        self.assertEqual(
+            self._banner("error"), f"Merge refused: {msg}",
+        )
+        # The lock is acquired before merge_artists runs; an exception out of
+        # the patched call must not leave it held for the next request.
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_merge_non_numeric_deezer_id_redirects_readably(self):
+        # Not reachable from the rendered form (radio values come from
+        # INTEGER columns), but it's still caller-supplied POST input, and an
+        # unguarded int() turned it into a 500 rather than the readable
+        # redirect every other bad input on this route produces.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id], "deezer_id": "not-a-number",
+                },
+                follow_redirects=False,
+            )
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/merge-split-artists")
+        self.assertEqual(
+            self._banner("error"),
+            "Merge refused: deezer_id 'not-a-number' is not a number.",
+        )
+        self.assertFalse(web._artist_sync_lock.locked())
+
+    def test_success_banner_links_to_the_merged_artist(self):
+        # merge_artists deliberately leaves meta_synced_at unset, so the
+        # merged row refetches its image and bio on the next sync; the banner
+        # puts that one click away.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={"csrf": "x", "survivor_id": survivor_id,
+                      "victim_ids": [victim_id]},
+                follow_redirects=False,
+            )
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertRegex(
+            r.text,
+            rf'<p class="notice">[\s\S]*?'
+            rf'<a href="/ui/artists/{survivor_id}">',
+        )
+
+    def test_full_merge_through_a_real_session_and_csrf(self):
+        # Every other test in this class patches the CSRF helpers off or rides
+        # the API key, so none of them prove the page's own token round-trips.
+        # That wiring is invisible to the rest of the suite: _ctx supplies
+        # `csrf`, and if it stopped doing so Jinja would render value="" and
+        # every button on this page would 403 with no test failing.
+        # So: log in for real, read the token off the rendered page the way a
+        # browser would, and complete a merge with it and nothing patched.
+        self.db.create_user(
+            "root", webauth.hash_password("rootpass1234"), "admin", "Root",
+        )
+        login = self.client.post(
+            "/login", data={"username": "root", "password": "rootpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist(
+            "Culture Shock", sid="cs-victim", deezer_id=410770,
+        )
+        self.db.upsert_albums(survivor_id, [_route_album("Sequence")])
+        self.db.upsert_albums(victim_id, [_route_album("Troubled Mind")])
+
+        page = self.client.get("/ui/merge-split-artists")
+        self.assertEqual(page.status_code, 200)
+        token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        self.assertTrue(token, "the page rendered a blank CSRF token")
+
+        preview = self.client.post(
+            "/ui/merge-split-artists/merge-preview",
+            data={"csrf": token,
+                  "artist_ids": f"{survivor_id}, {victim_id}",
+                  "survivor_id": str(survivor_id)},
+        )
+        self.assertEqual(preview.status_code, 200)
+        # Submit exactly what the browser would: the fragment's own hidden
+        # fields plus only the radios that came back `checked`.
+        form = {"csrf": token}
+        radio = self._radio_tag(preview.text, "deezer_id", 410770)
+        self.assertIn("checked", radio)
+        form["deezer_id"] = "410770"
+        form["survivor_id"] = str(survivor_id)
+        form["victim_ids"] = [str(victim_id)]
+
+        merged = self.client.post(
+            "/ui/merge-split-artists/merge", data=form,
+            follow_redirects=False,
+        )
+        self.assertEqual(merged.status_code, 303)
+        self.assertIsNone(self.db.get_artist(victim_id))
+        survivor = self.db.get_artist(survivor_id)
+        self.assertEqual(survivor["deezer_id"], 410770)
+        self.assertEqual(
+            sorted(a["title"] for a in
+                   self.db.get_albums_for_artist(survivor_id)),
+            ["Sequence", "Troubled Mind"],
+        )
+
+    # -- access control ----------------------------------------------------
+
+    POST_ROUTES = (
+        "/ui/merge-split-artists/merge-preview",
+        "/ui/merge-split-artists/merge",
+        "/ui/merge-split-artists/split-preview",
+        "/ui/merge-split-artists/split",
+    )
+
+    def test_non_admin_refused_on_every_post_route(self):
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        login = self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        self.assertEqual(login.status_code, 303)
+        for path in self.POST_ROUTES:
+            with self.subTest(path=path):
+                r = self.client.post(
+                    path, data={
+                        "csrf": "x", "artist_ids": "1 2", "artist_id": "1",
+                        "survivor_id": "1", "victim_ids": ["2"],
+                        "move_source": "musicbrainz",
+                    },
+                )
+                # Default-deny allowlist bars a "user" session before either
+                # route's own _require_admin check ever runs.
+                self.assertEqual(r.status_code, 403)
+
+    def test_non_admin_refused_on_the_page(self):
+        self.db.create_user(
+            "bob", webauth.hash_password("bobpass1234"), "user", "Bob",
+        )
+        self.client.post(
+            "/login", data={"username": "bob", "password": "bobpass1234"},
+            follow_redirects=False,
+        )
+        # Denied by the default-deny role allowlist before _require_admin
+        # runs. A browser navigation to a forbidden page bounces to the
+        # Library rather than 403ing (main.py:885), so this is unfollowed —
+        # following it would land on /ui and read as a 200.
+        r = self.client.get(
+            "/ui/merge-split-artists", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui")
+
+    def test_bad_or_missing_csrf_refused_on_every_post_route(self):
+        body = {
+            "artist_ids": "1 2", "artist_id": "1", "survivor_id": "1",
+            "victim_ids": ["2"], "move_source": "musicbrainz",
+        }
+        for path in self.POST_ROUTES:
+            with self.subTest(path=path, csrf="missing"):
+                r = self.client.post(path, headers=_HEADERS, data=body)
+                self.assertEqual(r.status_code, 403)
+            with self.subTest(path=path, csrf="wrong"):
+                r = self.client.post(
+                    path, headers=_HEADERS,
+                    data={**body, "csrf": "wrong-token"},
+                )
+                self.assertEqual(r.status_code, 403)
+
+    # -- provenance in the preview ----------------------------------------
+
+    # The marker's markup, not its word. Asserting on "guessed" alone is how
+    # the first draft of these tests passed with the template mutated: an id
+    # of "mb-guessed" contains the word, so the assertion held whether or not
+    # the marker rendered at all.
+    MARKER = 'class="badge guess"'
+
+    def test_a_name_resolved_id_is_marked_and_a_supplied_one_is_not(self):
+        # Layer 4, and all that is left of it. Jinja renders a missing key as
+        # an empty string rather than raising, so nothing but a rendered
+        # assertion guards this: reading r.mb_id_orgin, or dropping the column
+        # from the row, would leave every other test on this page green and
+        # the marker silently gone.
+        guessed = self._artist(
+            "Culture Shock", sid="cs-guess", mb_id="mb-1111",
+            origins={"mb_id": "name"},
+        )
+        supplied = self._artist(
+            "Culture Shock", sid="cs-supplied", mb_id="mb-2222",
+            origins={"mb_id": "supplied"},
+        )
+        text = self._preview(f"{guessed},{supplied}").text
+        self.assertIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-1111"))
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-2222"))
+
+    def test_an_unknown_origin_is_not_marked_a_guess(self):
+        # Every row added before m023 has a NULL origin. Absence of provenance
+        # is not evidence of a guess, and marking it would make the one signal
+        # this preview adds meaningless on a library that is almost all NULL.
+        legacy = self._artist("Culture Shock", sid="cs-legacy", mb_id="mb-old")
+        other = self._artist("Culture Shock", sid="cs-other", mb_id="mb-other")
+        text = self._preview(f"{legacy},{other}").text
+        label = self._id_label(text, "mb_id", "mb-old")
+        self.assertIn("mb-old", label)
+        self.assertNotIn(self.MARKER, label)
+
+    def test_each_id_column_carries_its_own_origin(self):
+        # Three columns, three origins — a macro called with the wrong pairing
+        # (deezer's id against mb's origin) renders a preview that still looks
+        # right in a one-column test.
+        mixed = self._artist(
+            "Culture Shock", sid="cs-mixed", mb_id="mb-fact",
+            deezer_id=410770, discogs_id=6197,
+            origins={"mb_id": "supplied", "deezer_id": "name",
+                     "discogs_id": "overlap"},
+        )
+        other = self._artist(
+            "Culture Shock", sid="cs-other2", mb_id="mb-other")
+        text = self._preview(f"{mixed},{other}", str(mixed)).text
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "mb_id", "mb-fact"))
+        self.assertIn(
+            self.MARKER, self._id_label(text, "deezer_id", 410770))
+        # 'overlap' is name-resolved but catalogue-confirmed — evidence, so
+        # not a guess.
+        self.assertNotIn(
+            self.MARKER, self._id_label(text, "discogs_id", 6197))
+
+    # -- the outcome banner ------------------------------------------------
+
+    def test_merge_error_banner_is_escaped(self):
+        # The refusal message quotes the operator's own input back, so the
+        # banner is the one place on this page where caller-controlled text
+        # reaches the HTML. Jinja's autoescaping is what makes that safe.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                    "deezer_id": "<script>alert(1)</script>",
+                },
+                follow_redirects=False,
+            )
+        r = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("&lt;script&gt;", r.text)
+        self.assertNotIn("<script>alert(1)</script>", r.text)
+
+    def test_outcome_banner_cannot_be_forged_from_the_query_string(self):
+        # The page authorises an irreversible merge, so a crafted link must
+        # not be able to show an admin a fake "Merged ... " success — the
+        # reassurance that stops them checking. The banner comes from the
+        # signed session and nowhere else.
+        r = self.client.get(
+            "/ui/merge-split-artists?notice=Merged+3+row(s)+into+Culture+Shock"
+            "&error=Merge+refused:+fake",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Merged 3 row(s)", r.text)
+        self.assertNotIn("Merge refused: fake", r.text)
+
+    def test_outcome_banner_is_one_shot(self):
+        # A flash that outlives its one render would re-announce a completed
+        # merge on every later visit to the page.
+        survivor_id = self._artist("Culture Shock", sid="cs-survivor")
+        victim_id = self._artist("Culture Shock", sid="cs-victim")
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/merge", headers=_HEADERS,
+                data={
+                    "csrf": "x", "survivor_id": survivor_id,
+                    "victim_ids": [victim_id],
+                },
+                follow_redirects=False,
+            )
+        self.assertIn("Merged 1 row(s)", self._banner("notice"))
+        self.assertIsNone(self._banner("notice"))
 
 
 @unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
@@ -4685,13 +6076,14 @@ class EmptySweepRunnerTest(unittest.TestCase):
             return _Rep(3)
 
         def fake_want(sources, d, aid, top_n=None):
-            calls.append(("want", aid))
+            calls.append(("want", aid, top_n))
             return {"albums_marked": 2, "top_tracks_found": 5}
 
         with patch.object(web, "sync_artist", fake_sync), \
              patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1, a2], resync=True, want_scope="popular")
+                None, db, [a1, a2], resync=True, want_scope="popular",
+                popular_top_n=25)
 
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_synced"], 6)
@@ -4700,7 +6092,10 @@ class EmptySweepRunnerTest(unittest.TestCase):
         self.assertEqual(out["errors"], 0)
         # sync precedes want for each artist
         self.assertEqual(calls[0], ("sync", a1))
-        self.assertEqual(calls[1], ("want", a1))
+        # ...and the sweep's top-N reaches every want call, not just the first.
+        self.assertEqual(calls[1], ("want", a1, 25))
+        self.assertEqual(calls[3], ("want", a2, 25))
+        self.assertEqual(out["popular_top_n"], 25)
 
     def test_want_mode_counts_no_popularity(self):
         db = self._db()
@@ -4711,7 +6106,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="popular")
+                None, db, [a1], resync=False, want_scope="popular",
+                popular_top_n=10)
         self.assertEqual(out["processed"], 1)
         self.assertEqual(out["no_popularity"], 1)
         self.assertEqual(out["albums_wanted"], 0)
@@ -4728,7 +6124,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "want_popular_for_artist", fake_want):
             out = web._run_empty_sweep(
-                None, db, [a1, a2], resync=False, want_scope="popular")
+                None, db, [a1, a2], resync=False, want_scope="popular",
+                popular_top_n=10)
         self.assertEqual(out["errors"], 1)
         self.assertEqual(out["processed"], 2)
         self.assertEqual(out["albums_wanted"], 1)
@@ -4749,7 +6146,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
         with patch.object(web, "want_popular_for_artist", fake_want), \
              patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         # The whole-discography branch bypasses the popularity matcher.
         self.assertEqual(called, [])
@@ -4767,7 +6165,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(out["albums_wanted"], 0)
         self.assertFalse(any(a["wanted"] for a in db.get_albums_for_artist(a1)))
@@ -4784,7 +6183,8 @@ class EmptySweepRunnerTest(unittest.TestCase):
 
         with patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=False, want_scope="all")
+                None, db, [a1], resync=False, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(out["albums_wanted"], 1)
 
@@ -4806,12 +6206,962 @@ class EmptySweepRunnerTest(unittest.TestCase):
         with patch.object(web, "sync_artist", fake_sync), \
              patch.object(web, "fetch_tracks_only_for_artist", lambda *a: None):
             out = web._run_empty_sweep(
-                None, db, [a1], resync=True, want_scope="all")
+                None, db, [a1], resync=True, want_scope="all",
+                popular_top_n=10)
 
         self.assertEqual(calls, ["sync"])
         self.assertEqual(out["albums_synced"], 1)
         self.assertEqual(out["albums_wanted"], 1)
 
 
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class ArtistAlbumPagingTest(_RouteFixture):
+    """The artist album table pages via a revealed sentinel, the same idiom the
+    library index uses. Seeds more albums than one page holds so the sentinel
+    and the cap are both exercised."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Prolific")
+        self.db.upsert_albums(self.artist_id, [
+            {
+                "title": f"Release {i:03d}", "year": 1970 + i, "thumb": None,
+                "release_type": "Album", "source": "discogs",
+                "source_priority": 0, "discogs_master_id": i,
+                "mb_release_group_id": None, "deezer_album_id": None,
+            }
+            for i in range(web._ALBUM_PAGE + 20)
+        ])
+
+    def _rows(self, text):
+        return text.count('class="album-group"')
+
+    def test_first_load_renders_the_table_chrome(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<table", r.text)
+
+    def test_first_page_is_capped(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertEqual(self._rows(r.text), web._ALBUM_PAGE)
+
+    def test_first_page_carries_a_sentinel(self):
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        self.assertIn("album-sentinel", r.text)
+
+    def test_scroll_in_page_returns_rows_without_table_chrome(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset={web._ALBUM_PAGE}",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("<table", r.text)
+        self.assertEqual(self._rows(r.text), 20)
+
+    def test_last_page_has_no_sentinel(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset={web._ALBUM_PAGE}",
+            headers=_HEADERS,
+        )
+        self.assertNotIn("album-sentinel", r.text)
+
+    def test_sort_change_restarts_from_the_first_page(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?sort=title&dir=desc",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("<table", r.text)
+        self.assertEqual(self._rows(r.text), web._ALBUM_PAGE)
+
+    def test_title_filter_narrows_the_table(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?q=Release+005",
+            headers=_HEADERS,
+        )
+        self.assertEqual(self._rows(r.text), 1)
+        self.assertIn("Release 005", r.text)
+
+    def test_title_filter_no_match_names_the_term(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?q=zzzznothing&owned=all",
+            headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("zzzznothing", r.text)
+
+    def test_negative_offset_does_not_error(self):
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}/albums?offset=-5", headers=_HEADERS,
+        )
+        self.assertEqual(r.status_code, 200)
+
+    def test_hero_counts_the_discography_not_the_page(self):
+        # The hero describes the artist. Counting `albums` (one page) made it
+        # claim "100 releases" for a 120-release artist.
+        r = self.client.get(f"/ui/artists/{self.artist_id}", headers=_HEADERS)
+        total = web._ALBUM_PAGE + 20
+        self.assertIn(f"{total:,} releases", r.text)
+        self.assertNotIn(f"{web._ALBUM_PAGE} releases", r.text)
+
+    def test_hero_counts_survive_a_filter(self):
+        # A filtered view must not shrink the hero's description of the artist.
+        r = self.client.get(
+            f"/ui/artists/{self.artist_id}?q=Release+005", headers=_HEADERS,
+        )
+        self.assertIn(f"{web._ALBUM_PAGE + 20:,} releases", r.text)
+
+    def test_downloader_role_still_pinned_to_owned(self):
+        # The role gate must survive the paging rewrite: a downloader never
+        # sees an unowned release, whatever ?owned= the URL asks for.
+        with patch.object(web, "_is_member", return_value=False):
+            r = self.client.get(
+                f"/ui/artists/{self.artist_id}/albums?owned=all",
+                headers=_HEADERS,
+            )
+        self.assertEqual(r.status_code, 200)
+        # Nothing is owned in this fixture, so an owned-pinned view is empty.
+        self.assertEqual(self._rows(r.text), 0)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class SearchPartialTest(_RouteFixture):
+    """GET /ui/partials/search — the topbar search fragment."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs",
+            "source_priority": 0, "discogs_master_id": None,
+            "mb_release_group_id": None, "deezer_album_id": None,
+        }])
+
+    def test_requires_auth(self):
+        r = self.client.get("/ui/partials/search?q=kid",
+                            follow_redirects=False)
+        self.assertIn(r.status_code, (303, 401, 403))
+
+    def test_blank_query_renders_the_prompt_state(self):
+        r = self.client.get("/ui/partials/search?q=", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Search artists and albums", r.text)
+
+    def test_no_match_renders_an_empty_state_naming_the_term(self):
+        r = self.client.get("/ui/partials/search?q=zzzznothing",
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("zzzznothing", r.text)
+        self.assertIn("No matches", r.text)
+
+    def test_match_renders_the_album_and_links_to_its_artist(self):
+        r = self.client.get("/ui/partials/search?q=kid", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn(f"/ui/artists/{self.artist_id}", r.text)
+
+    def test_artist_hit_is_rendered(self):
+        r = self.client.get("/ui/partials/search?q=radio", headers=_HEADERS)
+        self.assertIn("Radiohead", r.text)
+
+    def test_punctuation_does_not_500(self):
+        for term in ['kid"', "kid (", "AND", "*", "-kid"]:
+            with self.subTest(term=term):
+                r = self.client.get("/ui/partials/search",
+                                    params={"q": term}, headers=_HEADERS)
+                self.assertEqual(r.status_code, 200)
+
+    def test_html_in_the_term_is_escaped(self):
+        # The term is echoed back in the no-match state, so it must not be
+        # able to inject markup into the panel.
+        r = self.client.get("/ui/partials/search",
+                            params={"q": "<script>x</script>"},
+                            headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("<script>x</script>", r.text)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueuePageTest(_RouteFixture):
+    """/ui/queue — seekr's wanted rows joined to Soularr's live per-album state
+    by album id. The page is seekr data first: a downloader that is missing,
+    unreachable or too old degrades to a banner, never a blank page or a 500."""
+
+    _UNREACHABLE = {"configured": True, "reachable": False, "supported": False,
+                    "albums": [],
+                    "error": "connection refused or host unreachable"}
+    _UNCONFIGURED = {"configured": False, "reachable": False,
+                     "supported": False, "albums": [],
+                     "error": "downloader not configured: set SOULARR_URL"}
+    _OLD_SOULARR = {"configured": True, "reachable": True, "supported": False,
+                    "albums": [],
+                    "error": "this Soularr has no /api/queue — live state "
+                             "needs a newer downloader"}
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self, **over):
+        """A supported, reachable queue carrying this album in `state`."""
+        album = {"album_id": self.album_id, "state": "downloading",
+                 "artist": "Radiohead", "title": "Kid A", "files": 9,
+                 "bytes_done": 50, "bytes_total": 100}
+        album.update(over)
+        return {"configured": True, "reachable": True, "supported": True,
+                "albums": [album], "error": None,
+                "updated_at": "2026-07-30T00:00:00+00:00"}
+
+    def _get(self, live, path="/ui/queue"):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get(path, headers=_HEADERS)
+
+    # --- access ------------------------------------------------------------
+    def test_downloader_role_cannot_reach_the_queue(self):
+        # The enforced boundary is webauth's default-deny allowlist (the
+        # handler's _is_member check is defence in depth) — the queue exposes
+        # the whole wanted list, which a downloader never sees.
+        self.assertFalse(webauth.can_access("downloader", "GET", "/ui/queue"))
+        self.assertFalse(
+            webauth.can_access("downloader", "GET", "/ui/partials/queue"))
+
+    def test_user_role_can_reach_the_queue(self):
+        self.assertTrue(webauth.can_access("user", "GET", "/ui/queue"))
+        self.assertTrue(
+            webauth.can_access("user", "GET", "/ui/partials/queue"))
+
+    # --- degraded downloader ----------------------------------------------
+    def test_renders_wanted_rows_when_downloader_is_unreachable(self):
+        # The whole point: a dead Soularr must not blank the page. The
+        # operator's own wanted list is seekr data and always renders.
+        r = self._get(self._UNREACHABLE)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("connection refused", r.text)
+        self.assertIn("Kid A", r.text)
+
+    def test_renders_wanted_rows_when_downloader_is_unconfigured(self):
+        r = self._get(self._UNCONFIGURED)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("SOULARR_URL", r.text)
+        self.assertIn("Kid A", r.text)
+
+    def test_older_soularr_renders_without_live_state(self):
+        r = self._get(self._OLD_SOULARR)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("newer downloader", r.text)
+        # A missing endpoint is not a fault, so no error box.
+        self.assertNotIn("error-box", r.text)
+
+    # --- the join ----------------------------------------------------------
+    def test_live_state_is_joined_by_album_id(self):
+        r = self._get(self._live())
+        self.assertIn("Downloading", r.text)
+
+    def test_unknown_album_id_does_not_label_a_row(self):
+        # Soularr may be downloading an album seekr no longer wants; that row
+        # simply isn't on this page, and the wanted row stays "Waiting".
+        r = self._get(self._live(album_id=self.album_id + 9999))
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Waiting", r.text)
+        self.assertNotIn("Downloading", r.text)
+
+    def test_null_state_falls_through_to_waiting(self):
+        # Soularr publishes state=null for an album it couldn't classify.
+        r = self._get(self._live(state=None))
+        self.assertIn("Waiting", r.text)
+
+    def test_unrecognised_state_falls_through_to_waiting(self):
+        # A future Soularr state must not blank a row.
+        r = self._get(self._live(state="teleporting"))
+        self.assertIn("Waiting", r.text)
+        self.assertEqual(r.status_code, 200)
+
+    def test_state_labels_cover_every_soularr_state(self):
+        for state, label in (("downloading", "Downloading"),
+                             ("not_started", "Queued"),
+                             ("stalled", "Stalled")):
+            with self.subTest(state=state):
+                r = self._get(self._live(state=state))
+                self.assertIn(label, r.text)
+
+    def test_stalled_state_index_is_keyed_by_album_id(self):
+        index = web._queue_state_index(self._live(state="stalled"))
+        self.assertEqual(index[self.album_id]["label"], "Stalled")
+        self.assertEqual(index[self.album_id]["percent"], 50)
+
+    def test_state_index_skips_rows_without_an_album_id(self):
+        # A snapshot row whose album_id never resolved (None) has nothing to
+        # join to and must not become a key.
+        index = web._queue_state_index(
+            {"albums": [{"album_id": None, "state": "downloading"}]})
+        self.assertEqual(index, {})
+
+    def test_percent_is_none_without_a_known_total(self):
+        index = web._queue_state_index(self._live(bytes_total=0))
+        self.assertIsNone(index[self.album_id]["percent"])
+
+    # --- the list itself ---------------------------------------------------
+    def test_empty_queue_renders_the_empty_state(self):
+        self.db.set_album_wanted(self.album_id, False)
+        r = self._get(self._live())
+        self.assertIn("Nothing wanted yet", r.text)
+
+    def test_every_wanted_control_survived_the_move(self):
+        r = self._get(self._live())
+        for needle in (
+            'id="select-all-wanted"',        # select all
+            'id="toggle-all-wanted"',        # collapse/expand all
+            'id="remove-selected-wanted"',   # select-and-remove
+            'class="wanted-export"',         # Export .txt
+            'wanted-group__drag',            # drag-to-reorder handle
+            'data-artist-id=',               # what Sortable posts back
+            'wanted-group__toggle',          # per-artist collapse
+            'tracks-toggle',                 # per-album tracks toggle
+            'name="album_ids"',              # the selection checkboxes
+            '/ui/wanted/remove',             # the remove form's action
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, r.text)
+
+    def test_links_to_import_history(self):
+        r = self._get(self._live())
+        self.assertIn("/ui/imports", r.text)
+
+    # --- the polling fragment ---------------------------------------------
+    def test_partial_renders_the_list_alone(self):
+        r = self._get(self._live(), path="/ui/partials/queue")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)
+        self.assertNotIn("<html", r.text)   # a fragment, not a page
+
+    def test_a_stale_snapshot_is_shown_as_such_not_as_live_state(self):
+        # downloader.queue() drops the albums of a stale snapshot, so the page
+        # must not then render a badge column of "Waiting" rows implying the
+        # downloader said so. It reports why instead.
+        stale = {"configured": True, "reachable": True, "supported": True,
+                 "albums": [], "stale": True,
+                 "error": "the downloader stopped reporting its queue — "
+                          "showing no live state"}
+        r = self._get(stale)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Kid A", r.text)                  # seekr's own data stands
+        self.assertIn("stopped reporting", r.text)
+        # No badge column: without this every row would render "Waiting",
+        # implying the downloader had told us so. (Matching on the rendered
+        # label, not the class — the poll script mentions .queue-state too.)
+        self.assertNotIn(">Waiting<", r.text)
+        self.assertNotIn("in flight", r.text)           # nor the group rollup
+        # Not a fault of the transport, so not an error box.
+        self.assertNotIn("error-box", r.text)
+
+    def test_unknown_staleness_still_shows_live_state(self):
+        # stale=None means "cannot tell", which must not cost the operator the
+        # live column they would otherwise have.
+        live = self._live()
+        live["stale"] = None
+        r = self._get(live)
+        self.assertIn("Downloading", r.text)
+
+    def test_in_flight_counts_only_rows_the_page_shows(self):
+        # The downloader's grab list is not the wanted list: it can still be
+        # holding an album that has been downloaded, un-wanted or removed since.
+        # Counting those made the summary contradict the rows underneath it —
+        # "2 with the downloader now" above a single visible row.
+        live = self._live()
+        live["albums"].append({"album_id": self.album_id + 9999,
+                               "state": "downloading", "artist": "Ghost",
+                               "title": "Not wanted", "files": 1,
+                               "bytes_done": 1, "bytes_total": 2})
+        r = self._get(live)
+        self.assertIn("<strong>1</strong> with the downloader now", r.text)
+        self.assertNotIn("<strong>2</strong> with the downloader", r.text)
+
+    def test_page_polls_on_two_cadences(self):
+        # The frequent tick must be the cheap states endpoint, and the full
+        # list — which re-runs the unpaged wanted query and rebuilds every row
+        # — must be the slow one. Getting these the wrong way round is the
+        # regression this pins: it is invisible on a short wanted list and
+        # expensive on a long one.
+        r = self._get(self._live())
+        self.assertIn("/ui/partials/queue-states", r.text)
+        self.assertIn("every 300s", r.text)
+        self.assertNotIn("every 15s", r.text)
+        # ...and the cheap tick is driven from script, not an hx-trigger, so it
+        # keeps running while a selection suppresses the full refresh.
+        self.assertIn("setInterval(pollStates, 15000)", r.text)
+
+    def test_remove_re_renders_the_queue_list_with_live_state(self):
+        # The remove action swaps the same container the poll does, so its
+        # response has to be the queue list — not the retired wanted list.
+        second = self._artist("Portishead", sid="99")
+        self.db.upsert_albums(second, [{
+            "title": "Dummy", "year": 1994, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 2, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        other = self.db.get_albums_for_artist(second)[0]["id"]
+        self.db.set_album_wanted(other, True)
+        with patch.multiple(web, _csrf_header_ok=lambda r: True), \
+             patch.object(downloader, "queue", return_value=self._live()):
+            r = self.client.post("/ui/wanted/remove", headers=_HEADERS,
+                                 data={"album_ids": [other]})
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("Dummy", r.text)
+        self.assertIn("Kid A", r.text)
+        self.assertIn("Downloading", r.text)   # live state survives the swap
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueStatePollTest(_RouteFixture):
+    """/ui/partials/queue-states — the cheap poll that advances the badges.
+
+    The page used to re-render the entire, unpaged wanted list every 15s. This
+    endpoint exists so the frequent poll costs one downloader call and nothing
+    else: live states are bounded by the downloader's admit window, not by how
+    many albums the operator has marked wanted.
+    """
+
+    _UNREACHABLE = QueuePageTest._UNREACHABLE
+    _OLD_SOULARR = QueuePageTest._OLD_SOULARR
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id = self._artist("Radiohead")
+        self.db.upsert_albums(self.artist_id, [{
+            "title": "Kid A", "year": 2000, "thumb": None,
+            "release_type": "Album", "source": "discogs", "source_priority": 0,
+            "discogs_master_id": 1, "mb_release_group_id": None,
+            "deezer_album_id": None,
+        }])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+        self.db.set_album_wanted(self.album_id, True)
+
+    def _live(self):
+        return {"configured": True, "reachable": True, "supported": True,
+                "albums": [{"album_id": self.album_id, "state": "downloading",
+                            "artist": "Radiohead", "title": "Kid A",
+                            "files": 9, "bytes_done": 50, "bytes_total": 100}],
+                "error": None}
+
+    def _poll(self, live):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get("/ui/partials/queue-states", headers=_HEADERS)
+
+    def test_never_touches_the_database(self):
+        # The whole reason this endpoint exists. get_all_wanted_missing() is an
+        # unindexed scan over every album; running it every 15s is what this
+        # replaces, so a regression that reintroduces it must fail loudly.
+        with patch.object(downloader, "queue", return_value=self._live()):
+            with patch.object(self.db, "get_all_wanted_missing") as q:
+                self.client.get("/ui/partials/queue-states", headers=_HEADERS)
+        q.assert_not_called()
+
+    def test_returns_states_keyed_by_album_id(self):
+        body = self._poll(self._live()).json()
+        self.assertIn(str(self.album_id), body["states"])
+        entry = body["states"][str(self.album_id)]
+        self.assertEqual(entry["label"], "Downloading")
+        self.assertEqual(entry["percent"], 50)
+
+    def test_does_not_claim_a_page_scoped_count(self):
+        # The in-flight figure is "rows on THIS page the downloader holds", and
+        # only the page knows its own rows. Answering it here would mean
+        # re-running the wanted query — the cost this endpoint exists to avoid.
+        self.assertNotIn("in_flight", self._poll(self._live()).json())
+
+    def test_is_not_cacheable(self):
+        # Nothing sets validators on this response, and a browser will
+        # heuristically cache a bare 200 — which would freeze every badge at
+        # whatever the first tick returned.
+        r = self._poll(self._live())
+        self.assertEqual(r.headers["cache-control"], "no-store")
+
+    def test_states_are_bounded_by_the_downloader_not_the_wanted_list(self):
+        # An album the downloader is not holding contributes nothing to the
+        # payload, which is what keeps this poll cheap for a large wanted list.
+        body = self._poll({"configured": True, "reachable": True,
+                           "supported": True, "albums": [], "error": None})
+        self.assertEqual(body.json()["states"], {})
+
+    def test_supported_flag_lets_the_page_leave_badges_alone(self):
+        # Against an older or unreachable downloader the page renders no badge
+        # column at all, so the poll must say so rather than blanking rows.
+        body = self._poll(self._OLD_SOULARR).json()
+        self.assertFalse(body["supported"])
+        self.assertEqual(body["states"], {})
+
+    def test_unreachable_downloader_is_not_an_error(self):
+        r = self._poll(self._UNREACHABLE)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["supported"])
+
+    def test_downloader_role_cannot_poll_it(self):
+        self.assertFalse(webauth.can_access(
+            "downloader", "GET", "/ui/partials/queue-states"))
+
+    def test_user_role_can_poll_it(self):
+        self.assertTrue(webauth.can_access(
+            "user", "GET", "/ui/partials/queue-states"))
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class QueueNavigationTest(_RouteFixture):
+    """The Wanted and Activity nav entries collapse into one Queue entry, and
+    the old URLs keep working."""
+
+    def test_wanted_redirects_to_queue(self):
+        # Bookmarks and the Soularr docs both point at /ui/wanted; a 303 keeps
+        # them working rather than 404ing an operator mid-task.
+        r = self.client.get("/ui/wanted", headers=_HEADERS,
+                            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertEqual(r.headers["location"], "/ui/queue")
+
+    def test_wanted_stays_reachable_for_the_user_role(self):
+        # The redirect only helps if the middleware still lets a non-admin
+        # session reach the old URL.
+        self.assertTrue(webauth.can_access("user", "GET", "/ui/wanted"))
+
+    def test_nav_shows_queue_not_wanted(self):
+        with patch.object(downloader, "queue", return_value={
+                "configured": False, "reachable": False, "supported": False,
+                "albums": [], "error": "x"}):
+            r = self.client.get("/ui/queue", headers=_HEADERS)
+        self.assertIn(">Queue<", r.text)
+        self.assertNotIn(">Wanted<", r.text)
+        self.assertNotIn(">Activity<", r.text)
+
+    def test_wanted_txt_export_still_works(self):
+        r = self.client.get("/ui/wanted.txt", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("attachment", r.headers["content-disposition"])
+
+    def test_imports_page_survives_without_a_nav_slot(self):
+        r = self.client.get("/ui/imports", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "starlette TestClient unavailable")
+class StatusStripTest(_RouteFixture):
+    """The library's attention strip. It must never be the reason the page
+    fails: every source it reads is optional, and it renders nothing at all
+    when there is nothing to say."""
+
+    def _get(self, live):
+        with patch.object(downloader, "queue", return_value=live):
+            return self.client.get("/ui/partials/status-strip",
+                                   headers=_HEADERS)
+
+    def _healthy(self, **over):
+        out = {"configured": True, "reachable": True, "supported": True,
+               "albums": [], "error": None}
+        out.update(over)
+        return out
+
+    def test_renders_nothing_when_all_is_well(self):
+        r = self._get(self._healthy())
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+
+    def test_reports_a_stalled_album(self):
+        r = self._get(self._healthy(
+            albums=[{"album_id": 1, "state": "stalled"}]))
+        self.assertIn("stalled", r.text)
+        # An alert you cannot act on from where it appears is noise, so it
+        # links to the page that can fix it.
+        self.assertIn("/ui/queue", r.text)
+
+    def test_downloader_unreachable_is_worth_reporting(self):
+        r = self._get(self._healthy(
+            reachable=False, supported=False,
+            error="connection refused or host unreachable"))
+        self.assertIn("Downloader unreachable", r.text)
+
+    def test_a_downloader_that_stopped_reporting_is_an_alert(self):
+        # Reachable but not reporting is a real fault and a silent one: the
+        # queue simply stops advancing. The stalled-album alert cannot fire for
+        # it either, because a stale snapshot carries no albums.
+        r = self._get(self._healthy(
+            stale=True, albums=[],
+            error="the downloader stopped reporting its queue"))
+        self.assertIn("stopped reporting", r.text)
+        self.assertIn("/ui/downloader", r.text)
+
+    def test_unknown_staleness_is_not_an_alert(self):
+        r = self._get(self._healthy(stale=None))
+        self.assertEqual(r.text.strip(), "")
+
+    def test_renders_without_phase3(self):
+        # An older Soularr with no /api/queue must not produce a warning strip
+        # of its own — that is a deployment fact, not an alert.
+        r = self._get(self._healthy(supported=False, error="no /api/queue"))
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("no /api/queue", r.text)
+
+    def test_unconfigured_downloader_is_not_an_alert(self):
+        # Never setting SOULARR_URL is a choice, not a fault.
+        r = self._get(self._healthy(
+            configured=False, reachable=False, supported=False,
+            error="downloader not configured: set SOULARR_URL"))
+        self.assertEqual(r.text.strip(), "")
+
+    def test_reports_dead_at_source_artists(self):
+        # Affordable only because of m022's partial index; before it this count
+        # was a 65-88ms scan of `artists` and the alert was left out.
+        # Needs a cross-ref id: `source_artist_id` is not `discogs_id`, and an
+        # artist with no source id at all is a phantom, which is not an alert.
+        aid = self._artist("Ghost", mb_id="mb-ghost")
+        self.db.update_artist_synced_at(aid)
+        r = self._get(self._healthy())
+        self.assertIn("no releases", r.text)
+        self.assertIn("/ui/empty-artists", r.text)
+
+    def test_phantom_artist_is_not_reported(self):
+        # Zero albums and no source id: the Empty Artists page's phantom
+        # bucket. A re-sync cannot help it, so it is maintenance, not an alert.
+        aid = self._artist("Nameless")
+        self.db.update_artist_synced_at(aid)
+        r = self._get(self._healthy())
+        self.assertEqual(r.text.strip(), "")
+
+    def test_every_alert_renders_not_just_the_first(self):
+        aid = self._artist("Ghost", mb_id="mb-ghost")
+        self.db.update_artist_synced_at(aid)
+        r = self._get(self._healthy(
+            reachable=False, supported=False, error="connection refused",
+            albums=[{"album_id": 1, "state": "stalled"}]))
+        self.assertIn("Downloader unreachable", r.text)
+        self.assertIn("stalled in the queue", r.text)
+        self.assertIn("no releases", r.text)
+        # One modifier class per item, so this counts items rather than class
+        # tokens: all three, in worst-first order.
+        self.assertEqual(r.text.count("status-strip__item--"), 3)
+        self.assertLess(r.text.index("Downloader unreachable"),
+                        r.text.index("no releases"))
+
+    def test_downloader_role_cannot_reach_the_strip(self):
+        self.assertFalse(
+            webauth.can_access("downloader", "GET",
+                               "/ui/partials/status-strip"))
+
+    def test_user_role_can_reach_the_strip(self):
+        self.assertTrue(
+            webauth.can_access("user", "GET", "/ui/partials/status-strip"))
+
+    def test_a_broken_downloader_probe_does_not_break_the_page(self):
+        # The strip is decoration on the library index. If anything it reads
+        # raises, the page must still render — so the route swallows and
+        # returns empty rather than 500ing the fragment.
+        with patch.object(downloader, "queue",
+                          side_effect=RuntimeError("boom")):
+            r = self.client.get("/ui/partials/status-strip", headers=_HEADERS)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.text.strip(), "")
+
+
+_SPLIT_PUNK = "11111111-1111-4111-8111-111111111111"
+_SPLIT_OTHER = "33333333-3333-4333-8333-333333333333"
+
+
+@unittest.skipUnless(_HAS_TESTCLIENT, "httpx/TestClient not installed")
+class MergeSplitArtistsSplitRouteTest(_RouteFixture):
+    """/ui/merge-split-artists's split half: its preview and the split.
+
+    artistsplit and db.split_artist are covered by their own modules; these
+    tests are about ROUTE and TEMPLATE wiring. Jinja renders a missing key as
+    a blank rather than raising, so the template assertions here are the only
+    thing guarding the preview's panels.
+
+    The row is typed in, not offered: B5 retired the page that listed rows
+    whose sources returned disjoint catalogues, because that ranked one row's
+    sources against each other to decide identity."""
+
+    def setUp(self):
+        super().setUp()
+        # The outcome banner rides in the session cookie, Secure by default
+        # (main.py:838); TestClient drops a Secure cookie over plain http.
+        self.client.base_url = "https://testserver"
+        # _RouteFixture provides self.db and self.client, but NOT _login or
+        # any user rows — those are per-class throughout this module (see
+        # RoleAccessTest). The admin-path tests below authenticate with
+        # _HEADERS; only the negative test needs a real non-admin session.
+        self.db.create_user(
+            "dl", webauth.hash_password("dlpass1234"), "downloader", "Downie")
+        self.artist_id, _ = self.db.add_artist(
+            source="deezer", source_artist_id="410770", name="Culture Shock",
+            deezer_id=410770, mb_id=_SPLIT_PUNK, monitor_mode="all")
+
+    def _no_csrf(self):
+        return patch.multiple(
+            web,
+            _csrf_header_ok=lambda request: True,
+            _csrf_value_ok=lambda request, token: True,
+        )
+
+    def test_preview_refuses_a_token_that_is_not_an_id(self):
+        # The id is typed by hand now, so a typo is expected input. An `int`
+        # form parameter would answer FastAPI's 422 and a 404 Response would
+        # swap an empty panel; neither tells the operator anything.
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": "tewnty",
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("not an artist id", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_preview_refuses_an_id_no_row_holds(self):
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": "999999",
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("There is no artist 999999", r.text)
+        self.assertNotIn("<button", r.text)
+
+    def test_page_is_denied_to_a_downloader(self):
+        # A real downloader session, and deliberately NO _HEADERS: the API key
+        # satisfies _require_admin, so sending it would test nothing.
+        #
+        # webauth's downloader allowlist is default-deny, so a new admin page
+        # is protected the moment it exists — the middleware bounces the GET
+        # with a 303 to /ui rather than 403ing it (403 is for mutations; see
+        # RoleAccessTest). follow_redirects MUST be off: following the bounce
+        # lands on /ui and returns 200, which is what a careless version of
+        # this test asserts against and passes for the wrong reason.
+        r = self.client.post(
+            "/login", data={"username": "dl", "password": "dlpass1234"},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        r = self.client.get("/ui/merge-split-artists", follow_redirects=False)
+        self.assertEqual(r.status_code, 303)
+        self.assertIn("/ui", r.headers["location"])
+        # And the handler's own gate refuses too, independently of the
+        # middleware — defense in depth, the way _require_admin is meant.
+        self.assertNotIn("Merge / split artists", self.client.get(
+            "/ui", follow_redirects=False).text)
+
+    def test_preview_renders_the_proposal(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Whatever", source="deezer", deezer_album_id=5001),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("Time Flies", r.text)
+        # The Deezer-only album is not offered as moving.
+        self.assertNotIn("Whatever", r.text)
+
+    def test_preview_surfaces_an_album_carrying_both_sides(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Sequence", mb_release_group_id="rg3",
+                         deezer_album_id=88123),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertIn("Sequence", r.text)
+        # Literal template text is not autoescaped (only interpolation is),
+        # so the apostrophe reaches the page as itself.
+        self.assertIn("can't settle", r.text)
+        self.assertIn("deezer + musicbrainz", r.text)
+        # It is offered UNTICKED: an album the evidence cannot place must not
+        # move by default.
+        self.assertRegex(
+            r.text, r'name="album_ids" value="\d+">\s*\n\s*Sequence')
+
+    def test_split_refusal_reaches_the_banner_as_a_sentence(self):
+        # Moving everything is refused by db.split_artist; the operator must
+        # get a sentence, not a 500.
+        self.db.upsert_albums(
+            self.artist_id, [_route_album("Time Flies",
+                                          mb_release_group_id="rg1")])
+        albums = self.db.get_albums_for_artist(self.artist_id)
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id", "deezer_id"],
+                      "album_ids": [a["id"] for a in albums],
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("nothing behind", html.unescape(page.text))
+
+    def test_split_moves_the_albums_and_reports_it(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Whatever", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("Moved 1 release", html.unescape(page.text))
+        self.assertEqual(
+            [a["title"] for a in self.db.get_albums_for_artist(self.artist_id)],
+            ["Whatever"])
+
+    def test_split_needs_a_musicbrainz_choice_for_a_new_row(self):
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": [],
+                      "target_kind": "new", "target_mb_id": "",
+                      "target_name": ""},
+                follow_redirects=False)
+        page = self.client.get("/ui/merge-split-artists", headers=_HEADERS)
+        self.assertIn("choose the MusicBrainz artist",
+                      html.unescape(page.text))
+
+    def test_split_without_csrf_is_refused(self):
+        r = self.client.post(
+            "/ui/merge-split-artists/split", headers=_HEADERS,
+            data={"csrf": "wrong", "artist_id": self.artist_id,
+                  "move_xrefs": ["mb_id"], "album_ids": [],
+                  "target_kind": "new", "target_mb_id": _SPLIT_PUNK,
+                  "target_name": "Culture Shock"},
+            follow_redirects=False)
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
+                         _SPLIT_PUNK)
+
+    # --- Splitting INTO AN EXISTING ROW ------------------------------------
+    #
+    # The destructive path, and the one the tests above never walk. A moving
+    # title the target already holds is not moved: db.split_artist collapses
+    # it into the target's twin (_merge_album_group) so the UPDATE cannot
+    # violate UNIQUE(artist_id, normalized_title). Nothing is lost -- files,
+    # ids and genres are absorbed and the victim's title becomes an alias --
+    # but an album ROW disappears, and this page's whole promise is that a
+    # split deletes nothing. The operator has to be told, before and after.
+
+    def _existing_twin(self, *, titles=("Time Flies",)):
+        """A second same-named row already holding `titles`."""
+        twin_id, _ = self.db.add_artist(
+            source="musicbrainz", source_artist_id=_SPLIT_OTHER,
+            name="Culture Shock", monitor_mode="none")
+        self.db.upsert_albums(twin_id, [
+            _route_album(t, mb_release_group_id=f"rg-twin-{i}")
+            for i, t in enumerate(titles)])
+        return twin_id
+
+    def test_preview_names_the_titles_an_existing_row_already_holds(self):
+        self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+        ])
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertEqual(r.status_code, 200)
+        page = html.unescape(r.text)
+        self.assertIn("already has", page)
+        # The colliding title is named; the one that moves cleanly is not
+        # dragged into the warning with it.
+        self.assertRegex(page, r"already has[^<]*Time Flies")
+        self.assertNotRegex(page, r"already has[^<]*Go Wild")
+
+    def test_preview_warns_that_owned_releases_are_moving(self):
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1")])
+        album = self.db.get_albums_for_artist(self.artist_id)[0]
+        self.db.set_owned(album["id"], True)
+        with self._no_csrf():
+            r = self.client.post(
+                "/ui/merge-split-artists/split-preview", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_source": "musicbrainz"})
+        self.assertIn("you own", html.unescape(r.text))
+
+    def test_split_into_an_existing_row_reports_what_collapsed(self):
+        twin_id = self._existing_twin(titles=("Time Flies",))
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Go Wild", mb_release_group_id="rg2"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] in ("Time Flies", "Go Wild")]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "existing", "target_artist_id": twin_id},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/merge-split-artists", headers=_HEADERS).text)
+        # One relocated, one absorbed. "Moved 2" is the lie this test exists
+        # to prevent -- only one album row actually arrived.
+        self.assertIn("Moved 1 release", page)
+        self.assertIn("merged into", page)
+        self.assertEqual(
+            sorted(a["title"] for a in self.db.get_albums_for_artist(twin_id)),
+            ["Go Wild", "Time Flies"])
+
+    def test_split_refuses_a_candidate_that_contradicts_the_moving_id(self):
+        # The candidate radio anchors the NEW row; mb_id moving across sets
+        # the same row's mb_id. If they disagree the row would claim one
+        # MusicBrainz artist and sync another, silently.
+        self.db.upsert_albums(self.artist_id, [
+            _route_album("Time Flies", mb_release_group_id="rg1"),
+            _route_album("Sequence", source="deezer", deezer_album_id=5001),
+        ])
+        moving = [a["id"] for a in self.db.get_albums_for_artist(self.artist_id)
+                  if a["title"] == "Time Flies"]
+        with self._no_csrf():
+            self.client.post(
+                "/ui/merge-split-artists/split", headers=_HEADERS,
+                data={"csrf": "x", "artist_id": self.artist_id,
+                      "move_xrefs": ["mb_id"], "album_ids": moving,
+                      "target_kind": "new", "target_mb_id": _SPLIT_OTHER,
+                      "target_name": "Culture Shock"},
+                follow_redirects=False)
+        page = html.unescape(
+            self.client.get("/ui/merge-split-artists", headers=_HEADERS).text)
+        self.assertIn("Split refused", page)
+        # And nothing moved.
+        self.assertEqual(self.db.get_artist(self.artist_id)["mb_id"],
+                         _SPLIT_PUNK)
+        self.assertEqual(
+            sorted(a["title"]
+                   for a in self.db.get_albums_for_artist(self.artist_id)),
+            ["Sequence", "Time Flies"])
+
+
 if __name__ == "__main__":
     unittest.main()
+

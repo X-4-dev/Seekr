@@ -1,15 +1,17 @@
+{% from "_import_progress.html" import progress_line, seen_param %}
 {# Last.fm import status panel — swap target for the import form POST, the
    page-load probe, and its own 2s poll while a run is active. While running
    it re-fetches itself (like _sync_status.html); once idle it renders the
    last run's outcome via _lastfm_result.html (which shows nothing when
    there's no summary and no error, i.e. before any run). #}
-<div id="lastfm-result"{% if running %} hx-get="/ui/partials/lastfm-status?poll=1" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+<div id="lastfm-result"{% if running %} hx-get="/ui/partials/lastfm-status?poll=1&amp;seen={{ seen_param(progress) }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
   {% if running %}
     {# A rejected submit (blank tag, stale CSRF) while a run is active shows
        its error here without losing the running panel. The poll returns 204
        until the run ends, so the error stays visible meanwhile. #}
     {% if error %}<div class="error-box">{{ error }}</div>{% endif %}
     <span class="badge running">{% if tag %}Importing tag &ldquo;{{ tag }}&rdquo;…{% else %}Import running…{% endif %}</span>
+    {{ progress_line(progress) }}
     <p class="muted">Adding and syncing each artist. Safe to navigate away —
       the result will be waiting here when you come back.</p>
   {% else %}

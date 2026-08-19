@@ -39,3 +39,8 @@ htmlcov/
 *.swp
 *.swo
 .docs/
+beets-diagnostics/
+import-diagnostics/
+sync-diagnostics/
+# Probe response caches (regenerable; MB/Discogs API bodies)
+test-environment/e2e-harness/*.json

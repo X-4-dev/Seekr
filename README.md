@@ -21,6 +21,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 - [Walkthrough: from artist to wanted list](#walkthrough-from-artist-to-wanted-list)
 - [CLI reference](#cli-reference)
 - [API reference](#api-reference)
+- [Artist identity](#artist-identity-proving-a-cross-reference-id)
 - [Importers](#importers)
 - [Related artists & discovery](#related-artists--discovery)
 - [Artwork & biographies](#artwork--biographies)
@@ -41,7 +42,7 @@ Artists are source-agnostic — each is anchored on whichever service first iden
 
 ## How it works
 
-1. **Add an artist** — seekr anchors them on one of three sources (Discogs, MusicBrainz, or Deezer), then cross-resolves the remaining sources by name so all three IDs end up on the row when possible.
+1. **Add an artist** — seekr anchors them on one of three sources (Discogs, MusicBrainz, or Deezer), then fills in the other two. Where the caller supplies evidence — an id from a file tag, an ISRC, a barcode, a catalogue number — the missing ids are **proved** against it rather than guessed from a name search (see [Artist identity](#artist-identity-proving-a-cross-reference-id)). Where it does not, a name search still runs and the id it returns is recorded as a guess.
 2. **Sync** — albums are upserted into a local SQLite database. Duplicate titles from different sources are merged, with the highest-priority source winning. Release types are normalised across sources to one of: Album, EP, Single, Compilation, Live, Soundtrack, Remix, Mixtape, Demo, or Other. All releases are kept — nothing is filtered. MusicBrainz wins on release-type classification (it has the richest vocabulary) while other metadata follows the configured source priority.
 3. **Ownership** — mark albums as owned via the API, CLI, or by importing a tagged music collection (which reads tag IDs for accurate artist resolution). Owned albums drop out of the missing/wanted lists.
 4. **Wanted list** — mark artists or albums as wanted. seekr fetches track listings for those albums (trying each configured source in priority order) and exposes them via `/wanted`.
@@ -54,8 +55,9 @@ Track listings are fetched lazily — by default only for monitored, unowned alb
 
 - **No push notifications** — there's no webhook or notification system. You poll `/wanted` or run the CLI to check for new releases.
 - **Per-IP rate limits on all three sources** — Discogs (60/min), MusicBrainz (~60/min), and Deezer (~600/min) all throttle by source IP. A single-IP sync of a large library can take a day or more on Discogs alone. The sync respects these limits automatically; to go faster, route through a multi-IP sticky proxy (see [Tuning workers and rate limits](#tuning-workers-and-rate-limits)).
-- **Name-based cross-source resolution is approximate** — when an artist is added by name (CLI `add`) the secondary-source ID resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. The collection importer avoids this entirely by reading source IDs directly from file tags.
-- **Album deduplication is title-based (with a tracklist-backed second pass)** — albums from different sources are merged by normalised title at sync time. A same-titled release from two sources becomes one row. Releases whose titles differ (e.g. "Splitting The Atom" vs "Splitting The Atom EP") land as separate rows, then a post-sync **dedupe pass** (`SEEKR_DEDUPE_ALBUMS`, on by default) merges any pair whose *tracklists* prove identical and remembers the merged-away title so a later sync doesn't re-create it. What still slips through is a genuine edition difference — a deluxe edition with bonus tracks has a different tracklist, so it stays a distinct entry by design.
+- **A name search is still the last resort, and it is still a guess** — when an artist arrives with no evidence beyond its name (CLI `add`, the Add page, a Spotify playlist), the secondary-source id resolution does a name search and takes the best match. Ambiguous or common names ("Phoenix", "James") may pick the wrong artist on MusicBrainz or Deezer. Two things narrow this now. The [identity gate](#artist-identity-proving-a-cross-reference-id) (`SEEKR_PROVE_IDENTITY`, on by default) refuses to attach an id that a supplied reference set contradicts, and every id is stamped with its origin (`supplied` / `name` / `overlap`) so a guess is visible afterwards rather than indistinguishable from a fact. The scan and collection importers largely sidestep the problem by reading source ids straight out of your file tags.
+- **The identity gate can refuse to add an artist** — it is the only setting that can. An import entry whose identity cannot be established at any door is dropped rather than added under a guessed id, and recorded in the `import_drops` table. That trade is deliberate (an artist added under the wrong id is silent; one not added is recorded), but it means a discovery import's `requested` count and its `added` count can legitimately differ. See [Artist identity](#artist-identity-proving-a-cross-reference-id).
+- **Album deduplication is title-based (with a tracklist-backed second pass)** — albums from different sources are merged by normalised title at sync time. A same-titled release from two sources becomes one row. Releases whose titles differ (e.g. "Splitting The Atom" vs "Splitting The Atom EP") land as separate rows, then a post-sync **dedupe pass** (`SEEKR_DEDUPE_ALBUMS`, on by default) merges any pair whose *tracklists* prove identical and remembers the merged-away title so a later sync doesn't re-create it. With `SEEKR_DEDUPE_ACROSS_SAME_NAMED` (also on by default) that pass reaches across **same-named artist rows** too, which is what stops one row being marked owned by the scan while its twin's copy stays unowned and re-wanted forever; a row must share a *multi-track* release before it is paired, so two genuinely different same-named artists are not merged on a same-titled single. What still slips through is a genuine edition difference — a deluxe edition with bonus tracks has a different tracklist, so it stays a distinct entry by design.
 - **Collaborations create multiple artist rows** — a release credited to two artists is imported under each one separately. This is intentional (you get the full discography of each contributor) but means the same album appears in two artist views.
 - **Single-process server** — the container runs uvicorn with `--workers 1`. The in-process write lock, the module-level job locks (full sync, per-artist sync, add, Last.fm import, Discogs back-fill), and the `BackgroundTasks`-based scheduler all assume one process; do not scale this horizontally.
 
@@ -110,15 +112,20 @@ Every page, control, and mutation outside a group's remit is hidden in the UI **
 | **Spotify** | `/ui/spotify` | Import a **public Spotify playlist** — no Spotify account or API key needed (see [Spotify playlist importer](#spotify-playlist-importer)). Two modes: add every credited artist, or track-level (add primary artists and mark only the albums containing the playlist's tracks wanted). |
 | **ListenBrainz** | `/ui/listenbrainz` | Import from [ListenBrainz](https://listenbrainz.org/) — MusicBrainz-native, so artists anchor straight on their MBID (see [ListenBrainz importers](#listenbrainz-importers)). Three importers on one page: the **sitewide charts** (most-scrobbled artists over a time window), **fresh releases** (the artists behind newly-out/upcoming albums, wanting those specific releases), and **similar-from-library** (seedless — fans your owned artists out to their ListenBrainz neighbours). Shares the Add page's monitor-mode / **Want** / **Skip** controls. Admins additionally get a **genre backfill** panel that fills ListenBrainz genre tags across the whole library. |
 | **Discover** | `/ui/recommendations` | Artists your library keeps pointing at but you don't own yet, ranked by how many of your artists list them as related (Last.fm + ListenBrainz similarity). One-click **Add** pulls a recommendation into the library (marking its popular releases wanted), reusing the Add page's background job. See [Related artists & discovery](#related-artists--discovery). |
-| **Wanted** | `/ui/wanted` | The wanted list grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. Artist groups can be **dragged into a manual order**; that order is persisted and drives the order the downloader works the queue (it flows through `GET /wanted` — see [Step 6](#step-6--the-wanted-list)). Un-reordered artists stay in date-added (FIFO) order behind any you've ranked. |
+| **Queue** | `/ui/queue` | The wanted list *and* what the downloader is doing with it. Grouped by artist, with bulk un-want and a plain-text export at `/ui/wanted.txt`. Artist groups can be **dragged into a manual order**; that order is persisted and drives the order the downloader works the queue (it flows through `GET /wanted` — see [Step 6](#step-6--the-wanted-list)). Un-reordered artists stay in date-added (FIFO) order behind any you've ranked. Live per-album downloader state is patched in on a 15s tick from `/ui/partials/queue-states`, which does **no database work** — it returns only the states inside the downloader's admit window (tens of rows) rather than re-running the unpaged wanted scan, so the tick costs the same whether you have 50 wanted albums or 50,000. The full list refreshes rarely, and never while a selection, an open group, or a drag is in flight. `/ui/wanted` still resolves — it redirects here, because bookmarks and Soularr's docs point at the old path. |
+| **Import activity** | `/ui/imports` | Reached from the Queue page ("Import history →"), and sharing its nav entry. Shows what the downloader has recently **imported** and what recently **failed**, read live from Soularr's stats rather than from seekr's own DB, and polled every 60s. This is where a wanted album that quietly stopped moving becomes visible — it's the other half of the queue: the queue says what you asked for, this says what actually landed. |
 | **Sync** | `/ui/sync` | Start a full sync (skip-window, name prefix, track scope) with a live status panel, plus a "Check sources" button that probes each source's connectivity. |
 | **Downloader** | `/ui/downloader` | *(admin only)* Status and control for a [Soularr](#downloader-soularr) downloader on the tailnet: live admitted/transferring/pending counts and a Run / Pause / Resume control. Liveness is read from Soularr's heartbeat (a stale one shows as **Down**), so a crashed daemon can't masquerade as running. |
 | **Settings** | `/ui/settings` | Edit non-sensitive configuration live (see [Configuration](#configuration)); secrets render masked and stay env-only. Includes a restart button for keys that take effect only on restart. |
 | **Users** | `/ui/users` | *(admin only)* Manage accounts: create users (with an optional **display name** distinct from the login handle), reset passwords, set the permission group (admin / user / downloader), rename, and delete users. Guard rails prevent removing or demoting the last admin. Changes bite immediately: sessions are revalidated against the user table on every request, so a delete, role change, or password reset takes effect on the target's next request — not at cookie expiry. |
 | **Download log** | `/ui/download-log` | *(admin only)* Recent download and audition-stream activity — who pulled which album, from which IP, and how many bytes actually moved — with a per-IP roll-up that flags a single account seen from multiple IPs (possible account sharing). See [Download activity log](#download-activity-log). |
 | **Empty artists** | `/ui/empty-artists` | *(admin only)* A maintenance sweep of artists carrying no useful albums, split into four buckets by the remedy that fits: **re-syncable** (zero albums but linked to a source and not yet synced — a background *sync sweep* pulls the discography and marks their *popular releases* wanted), **dead at source** (zero albums, a completed sync returned nothing — a wrong or empty source link, so **delete** only), **phantom** (zero albums and no source link, so re-sync can't help — bulk **delete** only), and **empty shells** (they list releases but you own none — **add to Wanted**, with a *Want* dropdown choosing the popular releases only (default) or the whole unowned discography, and an optional *resync discography first* box, unticked by default, that re-pulls each artist's release list from its source before marking anything). The whole-discography scope respects each artist's monitor mode rather than forcing monitor-all, so a deliberately narrowed artist stays narrowed. Selection is per-row (whole bucket by default); the sync sweep runs sequentially through the shared per-artist-sync lock so it never contends with a manual sync. |
+| **Identity** | `/ui/identity` | *(admin only)* **Read-only.** What the [identity gate](#artist-identity-proving-a-cross-reference-id) refused, disputed, quarantined and dropped — the four logs (`import_drops`, `anchor_disputes`, `proved_collisions`, and the quarantined rows of `album_provenance`) that until now were readable only from `sqlite3`. Counts across the top, then a table per category with the evidence behind each row. **It offers no verb**: nothing here dismisses, retries, adds anyway, or proposes a merge, because a finding that grows an action has become the review list the design forbids — a test fails if a form or button ever appears on it. A collision's holder links to that artist's page (navigation, not a suggestion); the remedy, if you decide two rows are one, is the merge page, which takes ids you type. Most libraries will see zeros: nothing is back-filled, so these logs start accumulating when the gate is first turned on. |
+| **Merge / split artists** | `/ui/merge-split-artists` | *(admin only)* Fold one artist row into another, or move a namesake's releases off a row that holds two artists — **by row id, which the operator supplies**. The page finds nothing and suggests nothing: until August 2026 two pages did (`/ui/duplicate-artists` bucketed same-named groups by how much of a catalogue they shared, `/ui/mixed-discography` listed rows whose sources returned disjoint catalogues), and both answered "are these two rows the same artist?" by comparing two Seekr rows to each other — the question that had already failed four times, and the two pages were found contradicting each other about the same artists. What settles identity is a source catalogue or a file tag, and it lives outside Seekr's own rows. **Review merge** previews the plan — which albums move, which collapse into a release the kept row already holds, and any owned-on-two-paths warning — before anything is written, marks any cross-reference id that was only ever *guessed* from a name search, and lets the operator pick which row's ids the merged row keeps (default: the row holding the most albums, overridable). The merge is **operator-confirmed and has no undo**: it deletes the victim row(s) after moving/collapsing their albums onto the survivor. Nothing destroyed is unrecoverable in the sense that matters — a re-sync and a re-scan rebuild the same discography and ownership from source — but choosing the correct `mb_id` when prompted is what stops the twin being re-minted on the next sync. **Review split** previews which albums would move to the new row, which stay, and which are **unsettled** (carrying ids from both sides — those stay put and are listed with the sources involved, because guessing is what created the mess); the split creates or reuses a second row anchored on its own cross-reference id and moves the albums, deleting nothing. |
 
-Long-running actions (add, per-artist sync, full sync, the Last.fm tag/similar, Spotify, and ListenBrainz imports, the ListenBrainz genre backfill, and the empty-artists sync sweep) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work.
+On the six importer pages (Last.fm tag/similar, Spotify, and the three ListenBrainz artist importers) the **result panel is itself actionable**: alongside the summary it lists the names the importer *refused to choose between* — MusicBrainz holds several distinct artists under that name — and the *namesakes* it passed over, each with its MusicBrainz disambiguation comment, a one-click **Add** that imports exactly the candidate you pick, and a **Hide** for names you've dealt with. Picking a candidate never re-asks the ambiguous question, so the guard cannot refuse your own decision.
+
+Long-running actions (add, per-artist sync, full sync, the Last.fm tag/similar, Spotify, and ListenBrainz imports, the ListenBrainz genre backfill, and the empty-artists sync sweep) run as background tasks guarded by their own locks and surface progress through polling status panels, so a browser timeout never orphans the work. Every importer panel shows a live **`done / total` counter** rather than a static "Importing…", including a leading `0 / N` that marks the moment the importer's pre-phase (playlist scrape, chart fetch, seed gather) finished — which is the part that used to be indistinguishable from a hang. Polls still return `204 No Content` until the number actually moves, so a long run never re-announces the panel to a screen reader every two seconds.
 
 ---
 
@@ -128,8 +135,8 @@ All configuration is via environment variables. Copy `env.example` to `.env` to 
 
 Non-sensitive settings can also be edited from the web UI's **Settings** page: an edit is stored in seekr's database and overrides the environment value until you reset it. Settings fall into three buckets:
 
-- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), `SEEKR_MUSIC_ROOT`, `SEEKR_DEDUPE_ALBUMS`, `SEEKR_POPULAR_TRACKS_DEFAULT`, the related-artists knobs (`SEEKR_BUILD_SIMILAR_GRAPH`, `SEEKR_SIMILAR_TTL_DAYS`, `SEEKR_SIMILAR_COUNT`), and `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`.
-- **Restart-required** — baked into the source clients at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts). These are flagged "applies after restart" on the page, which offers a restart button.
+- **Live** — take effect on the next request, no restart: the genre knobs, `MAX_WORKERS`, the artist-metadata knobs (`SEEKR_BIO_SOURCE`, `SEEKR_META_REFRESH_DAYS`, `SEEKR_ART_CACHE`), `SEEKR_MUSIC_ROOT`, `SEEKR_DEDUPE_ALBUMS`, `SEEKR_DEDUPE_ACROSS_SAME_NAMED`, `SEEKR_PROVE_IDENTITY`, `SEEKR_B2_REPORT_NAME_ORIGIN`, `SEEKR_POPULAR_TRACKS_DEFAULT`, the related-artists knobs (`SEEKR_BUILD_SIMILAR_GRAPH`, `SEEKR_SIMILAR_TTL_DAYS`, `SEEKR_SIMILAR_COUNT`), and `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`.
+- **Restart-required** — baked into the source clients or the storage backend at startup (source priority, user agents, proxy/rate-limit shape, HTTP timeouts, `SEEKR_COLLECTION_MODE`). These are flagged "applies after restart" on the page, which offers a restart button.
 - **Env-only** — sensitive values (tokens, keys, passwords, secrets, and `PROXY_URL`) are never editable from the browser and render masked.
 
 | Variable | Required | Description |
@@ -140,6 +147,9 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `LASTFM_API_KEY` | No | Last.fm API key for the tag importer. seekr ships a bundled public key, so the importer works with no setup; set your own to use a private key's rate budget. |
 | `SOURCE_PRIORITY` | No | Comma-separated source order for album metadata and track lookups (default: `discogs,musicbrainz,deezer`) |
 | `SEEKR_DEDUPE_ALBUMS` | No | When on (default), a post-sync pass merges albums that are the same release spelled differently across sources (e.g. "Splitting The Atom" vs "Splitting The Atom EP") once their tracklists prove identical, and remembers the merged-away title so a later sync doesn't re-create it. Set to `0` to leave such duplicates as separate rows. Applies live. |
+| `SEEKR_DEDUPE_ACROSS_SAME_NAMED` | No | When on (default), that same dedupe pass may also collapse a release held under a **same-named artist row**. MusicBrainz carries duplicate entities for one artist and the discovery importers add them by MBID, so the same release can end up under two rows — one marked owned by the scan, the other left unowned and re-wanted forever. A row must share a *multi-track* release before it is paired, so two genuinely different same-named artists (who can each have a single of the same name) are not merged. Set to `0` to keep the per-artist behaviour only. Applies live. |
+| `SEEKR_PROVE_IDENTITY` | No | The **identity gate**, on by default. Attach a cross-reference id to a new artist only when the evidence it arrived with *proves* that id; an unproven id is attached provisionally with its catalogue quarantined, and an id nothing supports is not attached at all. Off, an id is taken from a name search and attached unless an existing row provably contradicts it — which is how one artist's discography ends up under a same-named artist's row. **This is the only setting that can cause an artist not to be added at all.** Prefer editing it in the UI (a DB override beats this file and applies live). Applies live. See [Artist identity](#artist-identity-proving-a-cross-reference-id). |
+| `SEEKR_B2_REPORT_NAME_ORIGIN` | No | Report-only diagnostic, off by default. **It never writes.** On a re-POST of an artist seekr already holds, also re-prove the cross-reference ids that came from the old path's name search and log whether the evidence agrees with the id held or names a different one. Costs a full identity proof per source for most of the library, so turn it on for a deliberate scan or `import-collection` pass and off again. Needs `SEEKR_PROVE_IDENTITY` on and a reference set, which only the CLI builds. Applies live. |
 | `SEEKR_POPULAR_TRACKS_DEFAULT` | No | Default top-track count for the "popular releases only" want scope on the Add and Last.fm (tag/similar) importers: the albums containing the artist's N most-streamed tracks (Last.fm, Deezer fallback) are marked wanted. Range 1–100. Default: `10`. Applies live. |
 | `SEEKR_BUILD_SIMILAR_GRAPH` | No | When on (default), each artist sync stores that artist's Last.fm + ListenBrainz similar-artists list, powering the artist page's **Related Artists** strip and the **Discover** page. Set to `0` to skip the fetch and leave those lists empty. Applies live. See [Related artists & discovery](#related-artists--discovery). |
 | `SEEKR_SIMILAR_TTL_DAYS` | No | How long stored similar-artist edges stay fresh: a sync or backfill re-fetches an artist's related artists only once they're older than this, so re-syncs inside the window cost no extra API calls. Range 1–3650. Default: `30`. Applies live. |
@@ -170,8 +180,11 @@ Non-sensitive settings can also be edited from the web UI's **Settings** page: a
 | `HTTP_READ_TIMEOUT` | No | Response read timeout in seconds (default: 30) |
 | `SEEKR_MUSIC_ROOT` | No | Music library path *as the server sees it* (in Docker: the read-only mount, e.g. `/music` — see the commented volume in `docker-compose.yaml`). Enables ZIP downloads and in-browser [audition](#auditioning-owned-albums) of owned albums from the web UI at the locations reported by `seekr scan`. Blank (default) disables and hides the download/audition links. The host-side CLI reads the same variable as its default scan root; both must point at the same tree. |
 | `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS` | No | How long (days) to keep [download-activity](#download-activity-log) rows (who downloaded/streamed what, from which IP). Older rows are pruned on startup. IP and User-Agent are personal data, so keep this no longer than you need; `0` retains everything forever. Default: `180`. Applies live. |
-| `SOULARR_URL` | No | Base URL of a [Soularr](#downloader-soularr) downloader's WebUI on the tailnet, e.g. `http://100.64.0.x:8265` (no trailing path). Enables the admin **Downloader** panel — reading Soularr's status and triggering run/pause/resume. Editable from the Settings page; blank (default) disables the panel. Status polling needs only this; the controls also need `SOULARR_API_KEY`. |
-| `SOULARR_API_KEY` | No | Shared secret seekr sends as `X-API-Key` when forwarding run/pause/resume to Soularr; must equal Soularr's `[WebUI] api_key`. **Independent of `SEEKR_API_KEY`** — that secures the reverse (Soularr → seekr data path); this secures seekr → Soularr (control path). Env-only and masked. Blank leaves the panel status-only. |
+| `SOULARR_URL` | No | Base URL of a [Soularr](#downloader-soularr) downloader's API server on the tailnet, e.g. `http://100.64.0.x:8265` (no trailing path). Enables the admin **Downloader** panel — reading Soularr's status and triggering run/pause/resume. Editable from the Settings page; blank (default) disables the panel. Status polling needs only this; the controls also need `SOULARR_API_KEY`. |
+| `SOULARR_API_KEY` | No | Shared secret seekr sends as `X-API-Key` when forwarding run/pause/resume to Soularr; must equal Soularr's `[API] api_key`. **Independent of `SEEKR_API_KEY`** — that secures the reverse (Soularr → seekr data path); this secures seekr → Soularr (control path). Env-only and masked. Blank leaves the panel status-only. |
+| `SEEKR_COLLECTION_MODE` | No | `local` (default — the music library is a mount seekr can read directly) or `remote` (the library lives on another host and its bytes are fetched from a [collection agent](collection-agent/README.md) over the tailnet). **Restart required**: the mode is snapshotted at boot so no in-flight request can switch backends mid-stream. |
+| `SEEKR_COLLECTION_URL` | No | Base URL of the collection agent, e.g. `http://100.64.0.x:8080`. Blank **disables remote mode even when the mode says `remote`**, silently falling back to local — so setting the mode without the URL changes nothing. |
+| `SEEKR_COLLECTION_KEY` | No | Shared secret seekr sends to the collection agent when reading bytes. Env-only and masked. Easy to transpose with `SEEKR_API_KEY` and they point opposite ways: this one authenticates **seekr → agent** (byte reads), `SEEKR_API_KEY` authenticates **agent → seekr** (the manifest/ownership pushes the agent's bundled CLI makes). A 404 where you expected a 403 usually means you swapped them. |
 
 Data is persisted to `./data/` via a Docker volume.
 
@@ -332,7 +345,7 @@ You can also mark individual albums wanted with `seekr want album <id>`, which d
 
 `GET /wanted` returns every album where `wanted = 1`, `monitored = 1`, and `owned = 0`. Each entry includes the full track listing nested by disc, grouped by artist. This is the endpoint designed to be consumed by a download client or shopping list.
 
-**Queue order.** Artists come back in the order the downloader should work them: any you've manually ranked by dragging groups on the [Wanted page](#web-ui) lead, in your chosen order, and the rest follow FIFO by when they were first added to the queue (a newly wanted artist lands at the back rather than jumping ahead alphabetically). The manual rank lives in `artists.priority` (NULL = automatic) and is honoured by `GET /wanted` itself, so reordering in the UI changes the order Soularr picks albums up — no separate API call.
+**Queue order.** Artists come back in the order the downloader should work them: any you've manually ranked by dragging groups on the [Queue page](#web-ui) lead, in your chosen order, and the rest follow FIFO by when they were first added to the queue (a newly wanted artist lands at the back rather than jumping ahead alphabetically). The manual rank lives in `artists.priority` (NULL = automatic) and is honoured by `GET /wanted` itself, so reordering in the UI changes the order Soularr picks albums up — no separate API call.
 
 `GET /wanted/artists` returns a summary: just the artists that have at least one wanted album, with a count, in the same queue order.
 
@@ -359,7 +372,10 @@ The `seekr` CLI talks to the API and is the easiest way to manage your library d
 export SEEKR_URL=http://localhost:8000
 export SEEKR_API_KEY=your_key   # if auth is enabled
 export SEEKR_MUSIC_ROOT=/music  # default path for `seekr scan`
+export SEEKR_HTTP_TIMEOUT=900   # optional; per-request timeout in seconds (default 300, floor 60)
 ```
+
+> **When to raise `SEEKR_HTTP_TIMEOUT`.** `POST /artists` makes the server add *and* initial-sync the artist inline — 50–200 upstream requests, more once the [identity gate](#artist-identity-proving-a-cross-reference-id) is proving ids — and `POST` is deliberately absent from the retry allowlist, since re-sending it double-adds. If the client gives up first, the row is written anyway but the CLI records a failure it can't distinguish from a real one and the folder goes unowned. One production add measured 771 s against the 300 s default. It's an environment variable rather than a flag so a collection host with no `.env` can set it on the container (`docker exec -e`, compose `environment:`), which is where scans get run from. Values below 60 s and unparseable values are ignored with a warning.
 
 ```bash
 seekr search <query>                   # Search Discogs for artists (already-monitored hits are flagged "[monitored]")
@@ -407,10 +423,14 @@ seekr user remove <username> [...]     # Delete accounts (the last admin is prot
 
 seekr scan [path]                      # Scan filesystem, add missing artists,
                                        #   and mark owned (--no-add-artists to skip,
-                                       #   --incremental to skip unchanged folders)
+                                       #   --incremental to skip unchanged folders,
+                                       #   --workers N, --diagnose to classify no-matches)
 
 seekr import-collection <path>         # Bulk-import a tagged music library
-                                       #   (reads source IDs from MP3 tags)
+                                       #   (reads source IDs from file tags;
+                                       #   --workers N, --monitor-mode MODE,
+                                       #   --rebuild-cache, --summary-file PATH,
+                                       #   --fallback-report PATH)
 
 seekr lastfm-tag-import <tag>          # Add the top artists for a Last.fm tag
                                        #   (--count N, --skip N, --monitor-mode
@@ -489,7 +509,8 @@ curl "http://localhost:8000/artists/search/releases/123456?page=1&per_page=50"
 # 'source' must be 'discogs', 'musicbrainz', or 'deezer'.
 # 'source_artist_id' is the identifier on that source (UUID for MB, integer otherwise).
 # Cross-references (discogs_id, mb_id, deezer_id) are optional — when omitted the
-# server attempts name-based resolution on the missing sources.
+# server resolves the missing sources, proving each id against 'reference_set'
+# where one was sent and falling back to a name search where it wasn't.
 curl -X POST http://localhost:8000/artists \
   -H "Content-Type: application/json" \
   -d '{
@@ -498,6 +519,37 @@ curl -X POST http://localhost:8000/artists \
     "name": "Portishead",
     "discogs_id": 123456,
     "monitor_mode": "all"
+  }'
+
+# The full body, as the `seekr` CLI sends it. 'reference_set' is the evidence
+# this artist arrives with — releases attributable to them by something other
+# than a name search (see "Artist identity"). Every field of a release is
+# optional: a door supplies what it has, and a release carrying only a title
+# is discarded as evidence.
+curl -X POST http://localhost:8000/artists \
+  -H "Content-Type: application/json" \
+  -d '{
+    "source": "musicbrainz",
+    "source_artist_id": "8f6bd1e4-fbe1-4f50-aa9b-94c450ec0f11",
+    "name": "Portishead",
+    "monitor_mode": "all",
+    "want": "none",
+    "origins": {"mb_id": "supplied"},
+    "drop_if_empty": true,
+    "reference_set": {
+      "version": 1,
+      "origin": "files",
+      "releases": [
+        {"title": "Dummy", "year": 1994, "source": "musicbrainz",
+         "artist_id": "8f6bd1e4-fbe1-4f50-aa9b-94c450ec0f11",
+         "release_group_id": "50f14b83-1e73-3c40-9b30-6dc9e1e3fedc",
+         "barcode": "042282855121", "catalognum": "8558551",
+         "label": "Go! Beat",
+         "track_titles": ["Mysterons", "Sour Times"],
+         "track_durations": [305, 254],
+         "credited_artist_ids": ["8f6bd1e4-fbe1-4f50-aa9b-94c450ec0f11"]}
+      ]
+    }
   }'
 
 # Sync a single artist (albums + tracks)
@@ -517,6 +569,14 @@ curl -X PUT http://localhost:8000/artists/42/monitor-mode \
   -H "Content-Type: application/json" \
   -d '{"monitor_mode": "selected"}'
 ```
+
+Three further fields govern how the row is created:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `reference_set` | absent | The evidence this artist arrives with. Drives the [identity gate](#artist-identity-proving-a-cross-reference-id): missing cross-reference ids are proved against these releases instead of guessed from the name. Optional, so an older CLI keeps working. |
+| `origins` | all `supplied` | Where each supplied cross-ref id came from, per column — `supplied` (the caller was genuinely given it), `name` (the caller resolved it from a name search, i.e. it is a guess), or `overlap`. A client that name-resolved an id **must** say so: it is what lets the merge preview tell an operator which id not to keep. |
+| `drop_if_empty` | `false` | Drop the row again if the initial sync completes cleanly and finds no releases at all, instead of keeping a shell with nothing to want and nothing to own. Set by callers that *guessed* the identity (the `seekr` scan resolves folder names in bulk and is such a guesser); left `false` for an artist a human picked on the Add page. |
 
 `monitor_mode` options: `all` (monitor every release), `selected` (manual selection), `none` (track only). It is set at artist-creation time and can be changed afterwards via `PUT /artists/{id}/monitor-mode`, which backfills `albums.monitored` to match (owned albums excepted).
 
@@ -556,6 +616,18 @@ curl http://localhost:8000/sources/discogs/releases/123456
 
 # Deezer album id -> {id, title}
 curl http://localhost:8000/sources/deezer/albums/123456
+
+# MB release-group UUID -> its external links, for the scan's cross-namespace
+# bridge: {id, title, deezer_album_id, discogs_master_id, discogs_release_id}
+# — each null when MusicBrainz has no such link. The two Discogs ids are
+# reported separately and must never be conflated (different id spaces).
+# No links is a valid answer, not a 404.
+curl http://localhost:8000/sources/musicbrainz/release-groups/<uuid>
+
+# Find albums anywhere in the library by a source id (OR-ed; at least one
+# required). This is the lookup that binds a release filed under a different
+# contributor than the folder names.
+curl "http://localhost:8000/albums/by-source-id?discogs_release_id=424930"
 ```
 
 ### Albums
@@ -575,6 +647,44 @@ curl -X POST http://localhost:8000/albums/100/own
 curl -X POST http://localhost:8000/albums/100/own \
   -H "Content-Type: application/json" \
   -d '{"path": "Portishead/Dummy (1994)"}'
+
+# Bulk form of the own call: one write transaction for the whole batch.
+# This is what the scan actually calls. Each item may also carry a
+# mb_release_group_id, which back-fills the album's release-group id from the
+# cross-namespace bridge; those are applied one at a time after the owns,
+# because each is independently refusable (already set, or claimed by a
+# sibling album of the same artist) and one refusal must not abort the batch.
+# Unknown album ids are skipped and reported back rather than failing the batch.
+curl -X POST http://localhost:8000/albums/own \
+  -H "Content-Type: application/json" \
+  -d '{"items": [
+        {"album_id": 100, "path": "Portishead/Dummy (1994)"},
+        {"album_id": 101, "path": "Portishead/Third (2008)",
+         "mb_release_group_id": "0d0c1e35-1a3c-3d64-9a5b-4c98a8a3b6f1"}
+      ]}'
+# => {"status": "ok", "updated": 2, "missing": []}
+
+# Replace one album's file manifest — (relpath, size, mtime) per file, with
+# relpath POSIX and relative to the ALBUM directory (not the music root), so
+# it survives a move. Written by `seekr scan`; read by the remote-collection
+# backend to serve listings and ZIP size previews without touching the
+# collection host. See migration 017.
+curl -X POST http://localhost:8000/albums/100/files \
+  -H "Content-Type: application/json" \
+  -d '{"files": [
+        {"relpath": "01 Mysterons.flac", "size": 41234567, "mtime": 1699999999},
+        {"relpath": "CD2/02 Sour Times.flac", "size": 39876543, "mtime": 1699999999}
+      ]}'
+
+# Bulk form, one write transaction for the whole batch — what the scan
+# actually calls. Same per-item semantics; unknown album ids are reported,
+# not fatal.
+curl -X POST http://localhost:8000/albums/files \
+  -H "Content-Type: application/json" \
+  -d '{"items": [{"album_id": 100, "files": [
+        {"relpath": "01 Mysterons.flac", "size": 41234567, "mtime": 1699999999}
+      ]}]}'
+# => {"status": "ok", "updated": 1, "missing": []}
 
 # Replace an album's genres (the importers call this with the genres read
 # from the album's file tags; sent independently of ownership so a re-tag
@@ -738,7 +848,7 @@ curl -X POST http://localhost:8000/import/listenbrainz-genres \
   -d '{"limit": 500, "overwrite_owned": false}'
 ```
 
-The chart, album-chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, failed}` summary (plus per-importer extras — the album-chart and fresh imports add `feed_albums_marked` / `feed_releases_matched` / `feed_releases_unmatched`, similar adds seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
+The chart, album-chart, fresh, and similar imports return the usual `{requested, added, already_existing, no_mbid, ambiguous, empty, anchor_refused, various_artists, namesakes, failed}` summary (see [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry)) (plus per-importer extras — the album-chart and fresh imports add `feed_albums_marked` / `feed_releases_matched` / `feed_releases_unmatched`, similar adds seed tallies, etc.). The genre backfill returns `{albums_considered, release_groups, chunks, albums_tagged, owned_overwritten, overwrite_owned, errors}`. On a large library the backfill is a very long, network-bound job — use `limit` to run it in windowed chunks, or drive it from the admin panel on `/ui/listenbrainz`, which runs it in the background with live progress.
 
 ### Users
 
@@ -759,6 +869,14 @@ curl -X POST http://localhost:8000/users \
 curl -X PUT http://localhost:8000/users/2/password -H "Content-Type: application/json" -d '{"password": "new-s3cret"}'
 curl -X PUT http://localhost:8000/users/2/role     -H "Content-Type: application/json" -d '{"role": "admin"}'
 curl -X PUT http://localhost:8000/users/2/name     -H "Content-Type: application/json" -d '{"name": "Robert"}'
+
+# Suspend an account without deleting it. A disabled user can't log in, and
+# any live session is revoked on its next request. Non-destructive — role,
+# display name, password hash and download-log history are untouched, so
+# re-enabling restores access.
+curl -X PUT http://localhost:8000/users/2/disabled \
+  -H "Content-Type: application/json" \
+  -d '{"disabled": true}'
 
 # Delete a user
 curl -X DELETE http://localhost:8000/users/2
@@ -793,16 +911,113 @@ If `SOULARR_URL`/`SOULARR_API_KEY` are unset the control routes short-circuit wi
 
 ---
 
+## Artist identity: proving a cross-reference id
+
+Every artist row can hold three cross-reference ids — `mb_id`, `discogs_id`, `deezer_id` — and getting one wrong is the most damaging thing that can quietly happen to a library. The row keeps its name, its page still renders, and the next sync fills it with a *different* artist's discography. Albums you own stop matching the rows that represent them, and albums you don't own get re-wanted forever.
+
+Until August 2026 those ids came from a **name search** on each source. A name search returns the most popular namesake, so for any of the thousands of names two real artists share it was a guess — and nothing recorded that it was one. The rule now inverts the question:
+
+> Never ask a source *"who is the artist called X?"*
+>
+> Ask *"which artist id's catalogue matches the releases I can already attribute to this artist?"*
+
+That gate is `SEEKR_PROVE_IDENTITY`, **on by default**. Turning it off restores the old add path exactly, on the next add.
+
+### The reference set
+
+The evidence an artist arrives with, and the one thing the gate cannot work without. A reference set is a list of releases attributable to the artist by something that is *not* seekr's own name search — each carrying whatever the door had: a source artist id, a release or release-group id, an ISRC, a barcode, a catalogue number + label, a tracklist, track durations, and the full list of artists the release's own credit names.
+
+Today one door builds one: the **`seekr` CLI**, from your file tags (`origin: "files"`). Both `seekr scan` and `seekr import-collection` read the tags they are already opening each album to read, and send the result on the `reference_set` field of [`POST /artists`](#artists). A release carrying only a *title* is not evidence and is dropped — a title is what the name search already gives you.
+
+An artist arriving with no reference set (the Add page, the discovery importers, a bare `seekr add`) is not refused. The gate governs what gets **attached**, and with nothing to prove an id against it leaves the previous behaviour in place for that add.
+
+### The ladder
+
+`identityproof.py` is pure — no IO, no network, no DB. `sync.prove_identity` fetches; `identityproof` decides. Every decision is a threshold on something countable (identifiers matched, tracks matched, seconds of duration difference); there are no scores, rankings or probabilities. One source's id is proved at a time.
+
+| Stage | Question | Cost |
+|---|---|---|
+| **0** | Does the reference set already name an id in the target source's own namespace? | Free |
+| **1** | Ask the target source who made a release we already attribute here — by ISRC, barcode, catalogue number + label, or release id. | One request per release per route |
+| **1b** | Follow a **proved** MBID to its sibling Deezer/Discogs id through MusicBrainz's editor-curated URL relationships. Second-line: it buys nothing if stage 1 already proved the id, but it is most of Deezer's reach (67.6% → 82.5% of owned artists). | One request |
+| **1c** | A second global key for Discogs, via release URL relationships — the only Discogs route that isn't the barcode most collections lack. | Bounded per artist |
+| **2** | **Corroboration, mandatory.** Two *distinct* reference releases must name the same id before it is proved. Evidence is keyed on the release, not on the lookup that answered, so one record carrying both an ISRC and a barcode counts once. | Free |
+| **2c** | A credit naming several artists makes a stage-1 answer a fact about the **release**, not about this row — which dissolves a tie without spending a request. Runs before 2b on purpose. | Free |
+| **2b** | Break a genuine tie by **catalogue overlap**: whose discography holds the releases our tags already attribute here. Only on a refusal, only with rivals, and only for a *tie* — never a collision between two independently corroborated ids. | A discography fetch |
+| **3** | Verify a lone unrivalled candidate by comparing **tracklists** — our tracks against theirs, matched on title and duration (±5s), rather than their titles against ours. | A tracklist fetch |
+
+### Three verdicts
+
+- **`proved`** — two independent reference releases resolved to this id. Attached, trusted, and recorded in `artists.<column>_origin` as `supplied`.
+- **`provisional`** — exactly one release named it, and nothing rivals it. The id is **attached anyway**, because withholding it would throw away a real, downloadable catalogue — and then every album row that arrived under it is flagged `quarantined` in `album_provenance`, so it contributes no evidence to any later identity decision. A later sync with a larger reference set can promote it and clear the quarantine.
+- **`refused`** — nothing supports the id. It is simply not attached, so the artist is added with fewer sources rather than the wrong ones.
+
+Stages 2b and 3 produce a fourth *stage* but not a fourth status: their id is attached un-quarantined and its origin recorded as `overlap`, kept deliberately distinct from `proved` because it is a different class of evidence.
+
+A **source outage is never a refusal.** `SourceUnavailable` propagates out of `prove_identity` rather than being converted into "no", because a refusal derived from a 503 would go on to delete a real artist.
+
+### A refusal is recoverable
+
+A verdict is not permanent. When you download an album and the next `seekr scan` marks it owned, that artist's reference set grows — and the identification **re-runs against the stronger evidence**. This is the narrowest thing that can be: only a `proved` id is attached on this path (a provisional one may only be attached where the sync that fetches its catalogue is followed by the quarantine that flags it, which is the add path), a provisional id whose re-proof *agrees* is promoted and its quarantine cleared, and **nothing is overwritten** — a contradicted id is reported and left, because acting on it means retracting a catalogue and doing that silently on a re-POST is the kind of cleverness this design forbids.
+
+An id whose origin is `supplied`, `proved` or `overlap` is a fact and is not re-proved at all. An id whose origin is `name`, or absent, is the old path's guess — re-proving *those* is what `SEEKR_B2_REPORT_NAME_ORIGIN` turns on, and it only ever reports.
+
+### What a proved contradiction does at each door
+
+| Door | Result |
+|---|---|
+| A **discovery import** (Last.fm, ListenBrainz, Spotify) | The add is **refused** — no row is created. Tallied in the `anchor_refused` summary bucket, with the artist named. |
+| An **owned** artist (`scan` / `import-collection`) | The row is kept — it is backed by files on disk, so it must exist. The contradiction is written to `anchor_disputes` instead. |
+
+Only a *proved* disagreement counts. Silence is not a contradiction (6.6% of owned artists carry no release key at all), and neither is a *provisional* one — refusing an import on the strength of a single reference release would be the guessing this design removes.
+
+### What it records, and what it deliberately doesn't
+
+Four tables. All four are **logs, not work queues** — no status column, no `dismissed_at`, no assignee. The moment one grows an actionable column it has become the review list this design exists to avoid.
+
+| Table | Holds |
+|---|---|
+| `album_provenance` (m026) | Which `(source, source_artist_id)` each album arrived under, plus its `quarantined` flag. The upsert that builds an album row COALESCEs every source's ids onto one row, so without this "MusicBrainz returned this" and "Deezer returned this" are indistinguishable afterwards. |
+| `import_drops` (m027) | Import entries no door could place, and what was tried. Keyed on `(name, door)`, because an entry Spotify cannot place may be trivially placeable from Last.fm. |
+| `anchor_disputes` (m028) | The reference set proved an id that is not the one the row was created under. |
+| `proved_collisions` (m028) | An id the ladder *proved* is already held by another row — under the old rules two guesses disagreeing, under this one evidence that the two rows are one artist. Nothing is merged on it automatically; the [merge page](#web-ui) is the operator-driven remedy. |
+
+Nothing is back-filled into any of them. Which existing rows came from a guess is not knowable retroactively, so provenance accumulates from the next sync forward.
+
+**Where to read them.** The admin **Identity** page (`/ui/identity`) renders all four, with the evidence behind each row and true totals rather than a capped count. It is read-only by construction — see the [Web UI](#web-ui) table.
+
+### Before you trust it on your own library
+
+`SEEKR_PROVE_IDENTITY` is the only setting that can cause an artist **not** to be added. To see what it would refuse on *your* library before it refuses anything, run the harness probe against a copy of your database — it reports and writes nothing:
+
+```bash
+# Phase 1, on the host: build reference sets from your beets tags + a seekr snapshot.
+python test-environment/e2e-harness/probe_a5_verdicts.py build 60 > rs.json
+
+# Phase 2, in the container, so the real clients / proxy / rate limits apply.
+docker cp rs.json seekr:/tmp/rs.json
+docker cp test-environment/e2e-harness/probe_a5_verdicts.py seekr:/tmp/
+docker exec -e PYTHONPATH=/app seekr python /tmp/probe_a5_verdicts.py run /tmp/rs.json
+```
+
+Read its docstring before quoting a figure from it: it states explicitly what a given run can and cannot say.
+
+Prefer setting the gate from **Settings** (`/ui/settings`) rather than `.env`: a DB override takes precedence over the file, and the UI value applies live where an `.env` change needs the container recreated.
+
+The full design, its measurements, and the claims register behind every figure quoted here live in [`docs/superpowers/specs/2026-08-02-collection-provenance-design.md`](docs/superpowers/specs/2026-08-02-collection-provenance-design.md).
+
+---
+
 ## Importers
 
 ### Filesystem scan
 
 Scan a local music folder and mark albums as owned. Expects the standard `Artist/Album (Year)/` directory layout.
 
-Artist folders that aren't yet monitored are resolved and added the same way the [collection importer](#collection-importer) does — MusicBrainz/Discogs/Deezer IDs read from the album's tags first, Discogs name search as a fallback — and their albums are marked owned in the same pass. Unlike `import-collection`, `mutagen` is optional here: without it, missing artists are resolved by name search only. Pass `--no-add-artists` for the old behaviour (skip any artist not already in the DB).
+Artist folders that aren't yet monitored are resolved and added the same way the [collection importer](#collection-importer) does — MusicBrainz/Discogs/Deezer IDs read from the album's tags first, Discogs name search as a fallback — and their albums are marked owned in the same pass. Each folder's tags also build a **[reference set](#artist-identity-proving-a-cross-reference-id)**, sent with the artist so the remaining source ids are proved against real releases instead of guessed from the name. Unlike `import-collection`, `mutagen` is optional here: without it, missing artists are resolved by name search only and there is no reference set to prove anything with. Pass `--no-add-artists` for the old behaviour (skip any artist not already in the DB).
 
 ```bash
-seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|all|selected] [--incremental]
+seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|all|selected] \n                          [--incremental] [--workers N] [--diagnose] [--verbose]
 ```
 
 | Flag | Default | Effect |
@@ -811,8 +1026,27 @@ seekr scan /path/to/music [--dry-run] [--no-add-artists] [--monitor-mode none|al
 | `--no-add-artists` | off | Skip directories whose artist isn't already monitored (no resolution, no Discogs/MB/Deezer lookups) |
 | `--monitor-mode` | `all` | Monitor mode for artists added during the scan |
 | `--incremental` | off | Skip album folders whose audio is unchanged since the last successful scan, using a per-music-root signature cache |
+| `--workers` | `MAX_WORKERS`, else `PROXY_IP_COUNT`, else `2` | Client-side concurrency for the per-artist scan (clamped 1–64). Mirrors `import-collection`, so one `PROXY_IP_COUNT` flip scales both. |
+| `--diagnose` | off | For every album matching no monitored row, classify the cause (unmatchable title, empty discography, digit mismatch, near-miss below the fuzzy threshold, or simply absent), log the nearest candidate, and print a per-cause breakdown at the end. Adds a similarity pass per no-match, so it's opt-in. |
+| `--verbose` | off | Debug logging |
 
 Both importers also report each matched album's directory (relative to the scan root) to the server, which powers the web UI's [ZIP downloads](#downloading-your-albums); a full scan over an already-owned library backfills these locations. Like `import-collection`, `scan` also reads each matched album's genre frame (`TCON`) and pushes it to the server (batched through the bulk `POST /albums/genres` endpoint), so a plain `seekr scan` over an already-owned library backfills genres. `mutagen` is now imported for this even with `--no-add-artists` (it stays best-effort — without `mutagen`, genre reading silently no-ops).
+
+**How an artist folder binds to an artist.** By exact name first (Unicode-normalised, case-folded). If that misses, a **path fold** retries: a filesystem won't take `\ / < > : " ? * |` or a trailing dot, so a tagger writing `R.E.M.` to disk produces `R.E.M_`, which can never equal the stored name — and that artist's entire discography then goes unowned. The fold maps every replaceable character (and `_` itself) onto one placeholder so both sides compare equal. Because the replacement is lossy, an ambiguous fold — two real artists differing only in destroyed characters, e.g. `AC/DC` and `AC.DC` — is **refused rather than guessed**, logged, and counted as `Artists Ambiguous Path Fold`; rename the directory to disambiguate. Recoveries show up as `Artists Matched Via Path Fold`.
+
+**When several artists share a name.** MusicBrainz genuinely holds distinct artists of the same name, and the discovery importers add a fresh row for each MBID they are handed, so a name is routinely held by two or three rows — one established, the others near-empty. The name index used to keep only the last row written, which meant a folder bound to an arbitrary one: land on the empty twin and every album under it reports `no match` while the established row's copies stay unowned and re-wantable. The folder's own files settle it — they carry the artist id beets matched, so the scan intersects those tags (MusicBrainz UUID, Discogs or Deezer numeric) against the same-named rows and searches the one(s) they name, counted as `Artists Same Named Narrowed By Tag`. This is a pure in-memory narrowing against caches already loaded; it costs no extra request. Only rows already sharing the folder's exact name are eligible, so a numeric id colliding across the Discogs and Deezer spaces can never pull a folder onto an unrelated artist. When no tag names any of them the scan searches **all** of them rather than guessing — the album matcher already owns a release under every artist that lists it — and logs it as `Artists Same Named Ambiguous`; a non-zero count there means folders worth re-tagging, or duplicate rows worth removing.
+
+**Collaboration folders.** A folder for a joint release is named for the whole credit (`Ben Sims _ Mark Broom`, `Augustus Pablo And Rockers All Stars`) while the files' artist-id tag names one contributor, so the scan has to decide whether that id is plausibly part of the credit before trusting it. It splits the folder name into credited artists in two passes, tightest first: punctuation (`,` `;` `&` `×` `•`), then the wider set — spaced `+ / _ w/`, and the joining words `feat ft featuring vs versus v and with meet(s) present(s) pres x`. Tightest-first matters because a separator word can occur inside one artist's name: `1 X 1 X` is a real artist, and the punctuation pass isolates it exactly where the word pass would shred it. Symbols count only when **spaced** — beets rewrites a `/` credit to `_` on disk, so `Ben Sims _ Mark Broom` is two artists while `AC_DC` (its `AC/DC`) is one. A separator the set doesn't know costs the whole folder: the contributor's id is rejected, the scan falls back to a Discogs name search for the full credit string, and that finds nothing (`Name Search No Results`). This guard still does real work — it is what rejects a numeric Discogs id that collides with an unrelated artist's Deezer id.
+
+**How an album folder binds to a row.** Three tiers, cheapest first. (1) The files' `MusicBrainz Release Group Id` tag against the row's `mb_release_group_id` — free, no lookup. (2) beets' unified `MusicBrainz Album Id` tag resolved through the server to whichever id space it belongs to. (3) The folder name against the row title, via the six-tier title matcher.
+
+The fuzzy tier's only protection against collapsing numbered siblings is a digit check — `Vol 1` never fuzzy-matches `Vol 2` because their digit runs differ. That check sees **digits**, so a sibling numbered in words (`Volume One` / `Volume Two`) or in a roman numeral outside the folded range arrived with no digits on either side and was waved through on character similarity alone: 4,216 sibling pairs in this library were mutually fuzzy-matchable that way, including every part of Björk's eight-part *Biophilia Remixes*. Roman numerals **i–xx** and number words **one–twenty** are therefore folded to digits before the check. The same fold makes the matcher see `Anjunabeats, Volume One` and `Anjunabeats Volume 1` as one release — 619 such groups exist here, and 239 of them share an identical tracklist and so become mergeable by the cross-source duplicate collapser (`dedupe.py`). Roman numerals are listed explicitly rather than parsed, because a general parser reads common album words as numerals (`MIX` = 1009).
+
+The title matcher's substring tier compares on **token boundaries**, not raw characters. A bare `in` test made any album whose title normalizes to one or two characters a substring of nearly every folder name — a wildcard inside its own artist's catalogue, matching `Now` against *All We Know Is Falling* (inside "know"), `Go` against *God Forgives, I Don't*, and `A` against *Minstrel in the Gallery*. Those are wrong in both directions: the real album stays unowned, and an album you do not have is marked owned, so it is never fetched and nothing reports it. A title that normalizes to a single unspecific token (`a`, `the`, `and`, `ep`, `lp`, `vol`, …) is refused outright. The guard is token alignment rather than a length floor, because a short title standing on its own is perfectly valid — `C.M.B.` really is the album behind *C.M.B. (Expanded Edition)*. It costs one real match: *A (40th Anniversary Edition)* no longer binds to `A`, because that case is indistinguishable from *A Song For Jeffrey*. The tie breaks toward refusing — a missed match is visible and self-correcting, a wrong `owned` is silent. Plain `A (1980)` is unaffected: the year is stripped and the exact tier takes it.
+
+If all three miss, a **cross-namespace bridge** runs. It exists because the two halves of the system are identified differently: your files carry ids from whichever source *beets* matched (overwhelmingly MusicBrainz), while an album row carries ids from whichever source *Seekr's sync* used — and a row supplied by Deezer or Discogs holds no MusicBrainz id at all, so tiers 1 and 2 can never compare them. The bridge asks MusicBrainz for the release group's external links (`GET /sources/musicbrainz/release-groups/{id}`) and matches the resulting Deezer album, Discogs master or Discogs release id against the candidate rows. The two Discogs ids are kept strictly apart and never compared across: they are different id spaces that overlap, so master `21070` and release `21070` are unrelated records. A Discogs `/release/` link used to be discarded because Seekr stored only masters; since m025 it stores `discogs_release_id` too, which is what standalone releases — singles, splits, promos, roughly half a large artist's Discogs catalogue — are identified by.
+
+It is deliberately last: it is the only tier costing an upstream call, at MusicBrainz's per-IP rate floor. Results are memoised per run (including negatives), and the resolved release-group id is **written back with the `own` POST**, so the next scan binds on tier 1 and never pays the lookup again. The server refuses the backfill if the row already has an id (its own sync's value is authoritative) or if a sibling album of the same artist already claims it (which would make tier 1 ambiguous). Watch `Albums Matched Via Xref Bridge` in the scan summary to see how much work it is doing.
 
 **Incremental scans.** `--incremental` skips album folders whose audio hasn't changed since the last successful scan, so re-running over a large mostly-static library avoids the `/artists/{id}/albums` GET and the `own`/`genres` POSTs for unchanged folders. Each folder is keyed by a cheap signature — the audio file count, total size, and newest mtime — so re-tagging (which moves a file's mtime/size) or adding/removing tracks reprocesses just that folder; a folder with no matching album row is never cached, so a later run retries it. A plain `seekr scan` (no flag) also rebuilds the cache, so it doubles as the way to seed or refresh the baseline. The cache lives at `$XDG_CACHE_HOME/seekr/scan-state-<hash>.json` (or `~/.cache/seekr/...`), keyed by the absolute music-root path.
 
@@ -843,6 +1077,8 @@ For each album it reads the `MusicBrainz Album Artist Id` (or `MusicBrainz Artis
 
 Various Artists (the MusicBrainz "various artists" UUID) is detected and skipped — importing it as a single artist would attach tens of thousands of compilations to one row.
 
+**And then the ids are proved, not assumed.** Everything above decides which artist a folder is *about*; the [identity gate](#artist-identity-proving-a-cross-reference-id) decides which **cross-reference ids** the resulting row is allowed to carry. The tags the importer has already read become that artist's reference set — release-group ids, release ids, ISRCs, barcodes, catalogue numbers, tracklists and durations — and each missing source id is looked up *from a release* rather than from the name. An id two reference releases agree on is attached and trusted; one only a single release names is attached but its catalogue quarantined; one nothing supports is not attached at all. Where a folder's own tags prove an artist id that contradicts the anchor the row was created under, the row is **kept** (it owns files on disk) and the contradiction is recorded in `anchor_disputes`.
+
 **How it matches albums to owned:**
 
 Once the artist is resolved, the importer reads two more tag frames per album to decide which row in seekr's DB the folder corresponds to:
@@ -871,6 +1107,7 @@ seekr import-collection /path/to/music --monitor-mode all --workers 4
 | `--monitor-mode` | `all` | Monitor mode for newly added artists — one of `none`, `all`, `selected` |
 | `--rebuild-cache` | off | Ignore any cached scan and walk the filesystem fresh |
 | `--summary-file` | timestamped default | Write the post-import summary to this path instead of the default location |
+| `--fallback-report` | none | Write a TSV naming every album that did **not** bind to an artist id from its own tags: the reason, the album's path, and — for albums a Discogs name search resolved — the guessed artist it landed on. This is the work list for tag problems; omitting the flag writes no report. |
 | `--verbose` | off | Debug logging |
 
 The import summary reports per-album resolution outcomes (`albums_resolved_via_tags`, `albums_resolved_via_name_search`, `albums_skipped_various_artists`, `albums_skipped_compilation_name`, `tag_resolve_cache_hits`, `tag_resolve_name_mismatch`, `tag_resolve_mb_404`, etc.) so you can see exactly how each album was handled. `albums_skipped_compilation_name` counts albums in bucket folders (`Compilations`, `Various Artists`, …) that skipped the Discogs name-search fallback — extend `_SKIP_ARTIST_NAMES` in the `seekr` script to add more such folder names.
@@ -904,7 +1141,7 @@ seekr lastfm-tag-import shoegaze --count 50 --monitor-mode all
 
 The web form additionally exposes the **Want** scope (the same control as the Add page): mark nothing wanted, the whole discography, or *popular releases only* (the albums holding each artist's top tracks — see `SEEKR_POPULAR_TRACKS_DEFAULT`).
 
-Every matched artist gets a full initial sync, so a large `--count` can take several minutes. The JSON endpoint runs the work synchronously in the request (the CLI sizes its request timeout to the count automatically); the web UI instead starts the import in the background and polls a status panel, so the page returns immediately and the result is waiting even if you navigate away. Per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, and `failed`.
+Every matched artist gets a full initial sync, so a large `--count` can take several minutes. The JSON endpoint runs the work synchronously in the request (the CLI sizes its request timeout to the count automatically); the web UI instead starts the import in the background and polls a status panel, so the page returns immediately and the result is waiting even if you navigate away. Per-artist syncs run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT` (the same worker model as `/sync`). The summary reports `requested`, `added`, `already_existing`, `no_mbid`, `failed` and the several buckets described under [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry).
 
 **Similar-artists variant.** The **Last.fm similar** page (`/ui/lastfm-similar`), CLI `seekr lastfm-similar-import <artist>`, and `POST /import/lastfm-similar` do the same thing seeded by an **artist name** instead of a tag: they pull the artists Last.fm considers similar (`artist.getsimilar`) and run them through the identical add-and-sync path, options, and summary. Use it to fan a library out from a handful of anchor artists.
 
@@ -923,7 +1160,7 @@ Matching is exact (accent/punctuation-folded) rather than fuzzy, so a remaster s
 
 ### ListenBrainz importers
 
-[ListenBrainz](https://listenbrainz.org/) is the open, MusicBrainz-native listening database. Because every artist it returns carries a MusicBrainz id, seekr anchors them straight on their MBID and feeds them through the normal add-and-sync path (the rare entry without one is resolved by name across MusicBrainz → Deezer → Discogs). No API key or account is needed. All five live on the **ListenBrainz** page (`/ui/listenbrainz`) as background jobs with polling status panels, and each has a synchronous JSON endpoint (see [ListenBrainz import](#listenbrainz-import)).
+[ListenBrainz](https://listenbrainz.org/) is the open, MusicBrainz-native listening database. Because every artist it returns carries a MusicBrainz id, seekr anchors them straight on their MBID and feeds them through the normal add-and-sync path (the rare entry without one goes down the shared resolution path described [below](#what-every-discovery-importer-does-with-an-entry)). No API key or account is needed. All five live on the **ListenBrainz** page (`/ui/listenbrainz`) as background jobs with polling status panels, and each has a synchronous JSON endpoint (see [ListenBrainz import](#listenbrainz-import)).
 
 - **Sitewide artist charts** (`POST /import/listenbrainz-chart`) — the most-scrobbled artists across all of ListenBrainz over a time `range` (`week`, `month`, `year`, `all_time`, …). `count` artists are added, past an `offset` into the ranking so you can page down to lesser-known artists. Artist-centric — the chart names no albums, so **Want** derives them (whole discography or the popular slice). Shares the Add page's monitor-mode / **Want** scope controls.
 - **Sitewide album charts** (`POST /import/listenbrainz-releases-chart`) — the most-*listened* albums across all of ListenBrainz over a time `range`, the album counterpart to the artist chart. `count` albums are imported past an `offset`; each album's artist is added as needed and, release-centric like fresh releases, `want_scope` defaults to `none` so **exactly those charting release-groups** are wanted (via a per-artist hook) — widen it to `all`/`popular` to also want each artist's broader catalogue.
@@ -931,7 +1168,35 @@ Matching is exact (accent/punctuation-folded) rather than fuzzy, so a remaster s
 - **Similar-from-library** (`POST /import/listenbrainz-similar-library`) — **seedless**: every artist you already own is a seed, and ListenBrainz's `per_seed` nearest neighbours to each are pulled, unioned, and added. `max_seeds` caps how many owned artists seed the run (blank = all). Use it to grow a library outward from what you already have, with no anchor to name.
 - **Genre backfill** *(admin only)* (`POST /import/listenbrainz-genres`) — fills ListenBrainz genre tags onto the library independently of any artist import. It targets **unowned albums that have a MusicBrainz release-group id and no genres yet** — the gap left by wanted-but-unowned albums added before genre enrichment existed, which otherwise stay untagged until they're downloaded and file-scanned. Albums are grouped by release-group and their tags fetched in parallel batches; the pass is **idempotent and resumable** (an already-genred album is skipped next run), so `limit` lets you work a huge library in windowed chunks. An opt-in **`overwrite_owned`** flag additionally replaces owned albums' file-scanned genres with ListenBrainz's — but only where ListenBrainz actually has genres for the album (an LB-empty album keeps its file genres), and note a later `seekr scan` re-reads the file tags, so that overwrite is not permanent. The admin panel on `/ui/listenbrainz` runs it in the background with a live "N albums, M/T batches" progress counter.
 
-Per-artist syncs across all four run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT`, the same worker model as `/sync`. There are no CLI equivalents — these importers are UI/API only.
+Per-artist syncs across all five run in parallel bounded by `MAX_WORKERS`/`PROXY_IP_COUNT`, the same worker model as `/sync`. There are no CLI equivalents — these importers are UI/API only.
+
+### What every discovery importer does with an entry
+
+The Last.fm, Spotify and ListenBrainz importers all funnel through one shared routine, so they behave identically past the point where the feed hands over a name. Six things can happen to an entry, and **every one of them is counted** — the buckets always sum back to `requested`, so an import can never quietly lose an artist.
+
+**The feed supplied a MusicBrainz id.** It is used directly and recorded as `supplied`, because seekr did not guess it. (Whether *Last.fm* guessed it is Last.fm's business and not something the row can honestly assert either way.)
+
+**It didn't.** Then, in order:
+
+1. **Resolve the name on MusicBrainz.** If MusicBrainz holds several distinct artists under that name and nothing separates them, the entry stops here and lands in the **`ambiguous`** bucket — it does *not* fall through to Deezer or Discogs, because the *name* is what is ambiguous and the next source is no more trustworthy. The result panel lists each candidate with its MusicBrainz disambiguation comment and an **Add** button that imports exactly the one you pick (and a **Hide** button for names you've dealt with). Picking a candidate is not a re-run of the ambiguous resolve — nothing consults the name again, so the guard cannot refuse your own decision.
+2. **The Spotify artist id**, where the door supplied one — one MusicBrainz request, name-free.
+3. **The track bridge** (`trackbridge.py`), which rescues most of what step 2 misses because the two fail for unrelated reasons. It turns a *named track* into a global identifier: title + artist + duration → a Deezer track search (accepting a match within ±5s) → the track's ISRC → the artist that ISRC belongs to. This replaced the bare Deezer-then-Discogs name searches that used to stand here — the worst of the three doors, because a name search returns the most popular namesake and either pollutes a row with someone else's discography or fuses two real artists into one.
+4. **Nothing placed it.** The entry is **dropped, not queued**, and recorded in `import_drops` with the identifiers that were tried. A row with no releases is an empty shell you would have to delete by hand, so adding one is not a kindness; but the drop is recorded, which is what keeps the rule falsifiable.
+
+Beyond those, three outcomes are worth knowing by name:
+
+| Bucket | Meaning |
+|---|---|
+| `namesakes` | The entry **did** import, but MusicBrainz holds another real artist of the same name that was passed over. Not a problem and not skipped work — you are simply entitled to know a second one exists, which is the only way you can decide to hold both. Listed with the same one-click **Add** as the ambiguity list. |
+| `empty` | The name resolved to an identity whose sources hold **no releases at all**. The row is not kept, so this bucket is the only record the name was tried. |
+| `anchor_refused` | The reference set *proved* the declared anchor wrong (see [Artist identity](#artist-identity-proving-a-cross-reference-id)). Only ever non-zero with `SEEKR_PROVE_IDENTITY` on. |
+| `various_artists` | A compilation credit (`Various Artists` and friends), refused **before** the worker pool. The entity is real and the id is correct; the problem is that syncing it means enumerating 289,533 release groups, 100 per page, on one thread — which held an entire import for over an hour while the panel said "Importing…". The match is on the exact name, so `Various Cruelties` and `Various Production` still import. |
+| `source_unavailable` | A source was down mid-resolution. Counted as a **failure** with its own error line naming the artist, not as "already in your library" — and deliberately kept out of `import_drops`, so a later run retries the name instead of a transient 503 becoming a permanent drop. |
+
+Alongside those, `added`, `already_existing`, `no_mbid` and `failed` carry their obvious meanings, and each has a matching `*_names` list so the panel can show you exactly who fell into it.
+
+**Progress.** Every importer panel shows a live `done / total` counter rather than a static "Importing…", so a slow import and a wedged one are distinguishable. The count is reported once with `done = 0` *before* the worker pool starts — that leading zero is the moment the importer's pre-phase finished (a playlist scrape, a chart fetch, a library-wide seed gather), which is exactly the part that used to look like a hang. Polling still returns `204 No Content` until the number actually moves, so a long run doesn't re-announce the panel to a screen reader every two seconds.
+
 
 ---
 
@@ -1071,7 +1336,7 @@ seekr doesn't fetch audio itself — it produces the **wanted list** and lets an
 
 On top of it, seekr can act as the **control plane** for a Soularr instance: the admin **Downloader** panel (`/ui/downloader`) reads Soularr's status and triggers run / pause / resume over HTTP. This control path runs the reverse direction, **seekr → Soularr**. Soularr stays its own container — seekr never spawns, stops, or restarts it; lifecycle belongs to each host's container runtime.
 
-The intended topology is two containers on a [Tailscale](https://headscale.com/) tailnet secured by ACLs: Soularr reaches seekr on `:8001` (data), seekr reaches Soularr's WebUI on `:8265` (control). The API keys below are defense-in-depth on top of the network boundary.
+The intended topology is two containers on a [Tailscale](https://headscale.com/) tailnet secured by ACLs: Soularr reaches seekr on `:8001` (data), seekr reaches Soularr's API server on `:8265` (control). The API keys below are defense-in-depth on top of the network boundary.
 
 **`owned` is never reported by Soularr.** Soularr only ever *removes* albums from the wanted list; it does not mark anything owned. Ownership is reconciled separately by `seekr scan` walking the music library (see [Importers](#importers) and [Downloading your albums](#downloading-your-albums)). So the end-to-end loop is: mark wanted → Soularr downloads it into the library and un-wants it → a later `seekr scan` finds the files and marks the album owned.
 
@@ -1082,13 +1347,13 @@ Two independent secrets, one per direction — **don't conflate them**:
 | Secret | Direction | In seekr | In Soularr |
 |---|---|---|---|
 | `SEEKR_API_KEY` | Soularr → seekr (data) | `SEEKR_API_KEY` env | `[Seekr] api_key`, sent as `X-API-Key` |
-| `SOULARR_API_KEY` | seekr → Soularr (control) | `SOULARR_API_KEY` env | `[WebUI] api_key` / `SOULARR_API_KEY` |
+| `SOULARR_API_KEY` | seekr → Soularr (control) | `SOULARR_API_KEY` env | `[API] api_key` / `SOULARR_API_KEY` |
 
-1. On Soularr, enable its WebUI (listens on `:8265`) and set `[WebUI] api_key`. Point Soularr at seekr with `seekr_host_url` and `[Seekr] api_key = <SEEKR_API_KEY>`.
-2. On seekr, set `SOULARR_URL = http://<soularr-tailscale-ip>:8265` and `SOULARR_API_KEY` to the same value as Soularr's `[WebUI] api_key`. `SOULARR_URL` is editable from the Settings page; `SOULARR_API_KEY` is env-only.
+1. On Soularr, enable its API server (listens on `:8265`; `API_ENABLED=true` is the Docker default) and set `[API] api_key`. Point Soularr at seekr with `[Seekr] host_url` and `[Seekr] api_key = <SEEKR_API_KEY>`.
+2. On seekr, set `SOULARR_URL = http://<soularr-tailscale-ip>:8265` and `SOULARR_API_KEY` to the same value as Soularr's `[API] api_key`. `SOULARR_URL` is editable from the Settings page; `SOULARR_API_KEY` is env-only.
 3. Open **Admin → Downloader**. With only `SOULARR_URL` set you get live status (read-only); add `SOULARR_API_KEY` to enable the Run / Pause / Resume controls.
 
-The Soularr control surface ships on Soularr's `seekr-integration` branch (outbound `X-API-Key`, the daemon control primitives, and the WebUI control endpoints) — build or pull an image from that branch. An older build has no `[WebUI]` control endpoints and ignores `[Seekr] api_key`.
+The Soularr control surface (outbound `X-API-Key`, the daemon control primitives, and the `[API]` control endpoints) lives in the **[`soularr/`](soularr/README.md) directory of this repo** — that vendored copy is what ships, and `docker-compose.yaml`'s `../soularr` build context resolves into it. An older upstream build has no `[API]` control endpoints and ignores `[Seekr] api_key`.
 
 **Daemon vs run-once.** Control works in both Soularr modes, but `DAEMON_MODE=true` is recommended: a long-lived daemon takes the low-latency `SIGUSR1` wake, so **Run now** starts a cycle within a second and pause/resume apply immediately. In run-once / cron mode (`DAEMON_MODE=false`) there's no persistent process to signal — `/api/run`, `/api/pause`, `/api/resume` write a `control.json` the next scheduled launch reads, so commands apply within one `SCRIPT_INTERVAL` and the panel often shows "No daemon" between runs. Functional, just not live.
 
@@ -1099,7 +1364,7 @@ The relevant Soularr `config.ini` / environment:
 host_url = http://<seekr-tailnet-ip>:8001
 api_key  = ${SEEKR_API_KEY}        ; must equal seekr's SEEKR_API_KEY
 
-[WebUI]
+[API]
 api_key  = ${SOULARR_API_KEY}      ; the control secret seekr will send
 # With no key the mutating endpoints are disabled (403) — the safe default.
 # Only set true on a fully trusted network to allow keyless control:
@@ -1109,24 +1374,24 @@ allow_unauthenticated_control = false
 ```yaml
     environment:
       - DAEMON_MODE=true          # recommended for live control
-      - WEBUI_ENABLED=true        # starts the WebUI / control API on :8265
+      - API_ENABLED=true          # starts the metrics + control API on :8265 (default true)
       - SOULARR_API_KEY=<control secret>   # resolves ${SOULARR_API_KEY} above
     ports:
       - "8265:8265"
 ```
 
-`config.ini` precedence: a non-empty `[WebUI] api_key` wins; if blank, the `SOULARR_API_KEY` env var is the fallback. Using `api_key = ${SOULARR_API_KEY}` keeps the secret env-only.
+`config.ini` precedence: a non-empty `[API] api_key` wins; if blank, the `SOULARR_API_KEY` env var is the fallback. Using `api_key = ${SOULARR_API_KEY}` keeps the secret env-only.
 
 ### Migrating an already-running Soularr
 
 If a Soularr instance is already reading seekr's wanted list and you're adding the control path, sequence the changes so the data path never 403s. The one hazard: the moment seekr enforces `SEEKR_API_KEY`, any Soularr call **without** a matching `X-API-Key` gets a 403 and the wanted pull silently returns empty. So set Soularr's outbound key *before* seekr starts requiring one. The control wiring is independent and goes on last.
 
 ```
-1. Upgrade Soularr to the seekr-integration build      (no behavior change yet)
+1. Upgrade Soularr to this repo's `soularr/` build     (no behavior change yet)
 2. Soularr: set [Seekr] api_key = <future SEEKR_API_KEY>   ── data path, send side
 3. Seekr:   set SEEKR_API_KEY = <same value>; restart      ── data path, enforce
    └─ verify the wanted pull still works before continuing
-4. Soularr: enable + secure the WebUI control surface       ── control path, Soularr
+4. Soularr: enable + secure the [API] control surface       ── control path, Soularr
 5. Seekr:   set SOULARR_URL + SOULARR_API_KEY; restart      ── control path, seekr
    └─ verify from the Downloader panel
 ```
@@ -1156,9 +1421,9 @@ If a control call fails:
 
 | Symptom on seekr | Meaning | Fix |
 |---|---|---|
-| `502` / "Soularr rejected the API key" (upstream 401) | `SOULARR_API_KEY` ≠ Soularr's `[WebUI] api_key` | Make the two values match; restart the side you changed |
-| `502` / "Soularr has no control API key configured" (upstream 403) | Soularr has no key set and `allow_unauthenticated_control` is false | Set `[WebUI] api_key` / `SOULARR_API_KEY` on Soularr |
-| Panel shows **Unreachable** | `SOULARR_URL` wrong, WebUI not running, or ACL/port closed | Check `WEBUI_ENABLED`, the `:8265` mapping, and `curl` from the seekr host |
+| `502` / "Soularr rejected the API key" (upstream 401) | `SOULARR_API_KEY` ≠ Soularr's `[API] api_key` | Make the two values match; restart the side you changed |
+| `502` / "Soularr has no control API key configured" (upstream 403) | Soularr has no key set and `allow_unauthenticated_control` is false | Set `[API] api_key` / `SOULARR_API_KEY` on Soularr |
+| Panel shows **Unreachable** | `SOULARR_URL` wrong, the API server not running, or ACL/port closed | Check `API_ENABLED`, the `:8265` mapping, and `curl` from the seekr host |
 | `400` / "downloader not configured" | `SOULARR_URL`/`SOULARR_API_KEY` unset on seekr | Set them (status needs only the URL; controls need both) |
 | Soularr logs show `403` on the wanted pull | `[Seekr] api_key` missing/wrong after seekr enforced `SEEKR_API_KEY` | Set `[Seekr] api_key` to match `SEEKR_API_KEY` (the step-2/3 hazard) |
 
@@ -1167,7 +1432,7 @@ If a control call fails:
 The control wiring is additive and removable without touching the data path:
 
 - **Disable control from seekr only:** clear `SOULARR_API_KEY` (controls go status-only) or clear `SOULARR_URL` (panel disabled). No Soularr change needed.
-- **Close the control surface on Soularr:** set `WEBUI_ENABLED=false` (drops the `:8265` listener) or clear `[WebUI] api_key`/`SOULARR_API_KEY` (mutating endpoints return 403). The daemon keeps downloading the wanted list.
+- **Close the control surface on Soularr:** set `API_ENABLED=false` (drops the `:8265` listener) or clear `[API] api_key`/`SOULARR_API_KEY` (mutating endpoints return 403). The daemon keeps downloading the wanted list.
 - **Full revert:** redeploy the previous Soularr image. The data path is unaffected as long as `[Seekr] api_key` still matches `SEEKR_API_KEY` (or both are unset).
 
 ### What the panel shows
@@ -1239,7 +1504,15 @@ Each source throttles by source IP — Discogs at 60/min is the tightest. A larg
 `urllib3` sometimes labels connect timeouts as "read timeout=X" in its warnings — the value reported is actually the connect timeout. If you see these frequently under load, raise `HTTP_CONNECT_TIMEOUT` (default 10s) rather than `HTTP_READ_TIMEOUT`.
 
 **Wrong MusicBrainz or Deezer artist resolved**
-This only happens with name-based addition (the CLI `add` command or `POST /artists` without cross-references supplied). The collection importer reads source IDs directly from file tags so it isn't subject to name ambiguity. To correct an incorrect cross-reference manually, edit `artists.mb_id` / `artists.deezer_id` directly in the SQLite DB — seekr doesn't currently expose a corrective API.
+This happens on the name-based path — the CLI `add` command, the Add page, or `POST /artists` with no cross-references *and* no `reference_set`. The scan and collection importers read source ids straight out of your file tags and build a reference set from them, so the [identity gate](#artist-identity-proving-a-cross-reference-id) proves each id against real releases rather than guessing from the name.
+
+Two remedies, in order. If the row now holds **two artists' catalogues**, use **Merge / split artists** (`/ui/merge-split-artists`, admin only) — the split moves the namesake's releases onto their own row, and both actions preview before they write. If the row simply carries a **wrong id**, the merge preview marks any cross-reference that was only ever *guessed* from a name search (that's what `artists.mb_id_origin` / `deezer_id_origin` / `discogs_id_origin` record), so you can see which one to distrust; editing the column directly in the SQLite DB still works and is the shortest route for a single row. Re-running `seekr scan` over the affected artist's folder afterwards is what stops the wrong id being re-derived.
+
+**An import added fewer artists than it requested**
+That is usually correct behaviour, not a failure, and the result panel says which. The buckets always sum back to `requested`: `ambiguous` (MusicBrainz holds several artists of that name — pick one from the panel's list), `empty` (the name resolved, but the identity holds no releases at all), `anchor_refused` (the reference set proved the declared anchor wrong), `various_artists` (a compilation credit, refused before the pool), or an entry no door could place, which is dropped and recorded in the `import_drops` table. Only `failed` and `source_unavailable` are worth retrying as-is. See [What every discovery importer does with an entry](#what-every-discovery-importer-does-with-an-entry).
+
+**An import panel sits on "Importing…" for a long time**
+Every panel now shows a live `done / total` counter, so first check whether it's moving. A counter still at `0 / N` means the importer's *pre-phase* is running — a playlist scrape, a chart fetch, or the library-wide seed gather the similar-from-library importer does. A counter that has stopped moving means one artist is holding the pool: an artist with an enormous catalogue is enumerated in full, 100 releases per page, sequentially on one thread, and the summary is only published once every worker has drained. `Various Artists` was the pathological case (289,533 release groups, measured at 1.2–2.1 hours for that one entry) and is now refused before the pool, but any genuinely huge discography can still dominate a run.
 
 **Healthcheck failing / container restarting**
 `/health` checks SQLite is reachable. The most common cause of failures is permissions on the `./data` volume — the container runs as UID 1000 and needs write access. `chown -R 1000:1000 ./data` on the host typically resolves it.
@@ -1252,6 +1525,9 @@ The sync-time deduplicator matches by normalised title, and the post-sync dedupe
 
 **No download links appear in the web UI**
 Download links only show for albums that are both **owned** and **located**. Check, in order: (1) `SEEKR_MUSIC_ROOT` is set to the container-side mount path (e.g. `/music`) — if it's blank, every link is hidden; (2) the `/music` volume is actually mounted (`docker exec seekr ls /music` should list your library — recreate the container with `docker compose up -d` after editing the volume); (3) you've run a full, non-`--incremental` `seekr scan` since enabling the feature, so the server has learned each album's path. Manual owns carry no path until a scan finds them on disk.
+
+**Every artist logs `NOT stamping synced_at (errors=0, incomplete_tracks=True)` and `0 tracks`**
+This is not an error. `errors=0` means every source call succeeded and the albums *were* written; the message means only that at least one monitored, unowned album still has no tracklist after the run, so `synced_at` is withheld. Two things make it look worse than it is. First, `--skip-synced-within` **selects for** the artists that can't stamp: one that stamps is skipped for the window, one that can't is in every run, so after a full sync the next run's population is mostly the failing ones — "it started happening to everything" is usually the filter sorting your library, not a new fault. Check the `sync: N artists (of M) … (skipped K recently-synced)` header before assuming a regression. Second, `0 tracks` together with **zero 429s** and almost no failures means no HTTP request was made at all, not that requests failed — the track fetch skips any source whose id column is empty and returns silently. If it persists after a full sync on a current build, the album genuinely has no obtainable tracklist upstream (a MusicBrainz release group with no releases or no `media`, or a Deezer album answering code 800), and sync will keep retrying it on each pass.
 
 **A download returns 404**
 The album's folder has moved or vanished since the last scan (or `SEEKR_MUSIC_ROOT` and the `seekr scan` root point at different trees, so the stored relative path doesn't resolve under the server's root). Re-scan from the library root to refresh the stored paths, and confirm both the server's `SEEKR_MUSIC_ROOT` and the CLI's scan root point at the same tree — see [Downloading your albums](#downloading-your-albums).
@@ -1274,6 +1550,8 @@ To restore: stop the container, replace the file, restart. The schema migration 
 
 There's no separate config to back up — settings live in environment variables (your `.env`) plus any overrides saved from the web UI's Settings page, which are stored in the same SQLite file and ride along with the DB backup. Sensitive values (tokens, passwords, secrets, `PROXY_URL`) stay env-only and are never written to the DB.
 
+**Working copies in this repo.** A current copy of the live production database is kept at `beets-diagnostics/seekr.db`, and `data/seekr.db` holds the older, smaller snapshot that seeds the test environment. Both directories are gitignored; the two are **not** interchangeable, and quoting a figure from the seed as a statement about production is the easiest mistake to make here. See [`test-environment/README.md`](test-environment/README.md#where-to-find-a-real-production-database) for which to use and how to open either one safely — a WAL database opened from a Windows host is left unreadable to every other process until a restart.
+
 ---
 
 ## Project structure
@@ -1290,9 +1568,18 @@ There's no separate config to back up — settings live in environment variables
 ├── migrations.py         # Idempotent schema migrations
 ├── matching.py           # Title normalisation + cross-source album matching
 ├── dedupe.py             # Post-sync merge of same-release albums with identical tracklists
+├── identityproof.py      # The identity ladder's DECISIONS: verdicts, corroboration, thresholds (pure — no IO)
+├── referenceset.py       # The evidence an artist arrives with, as a wire schema (pure)
+├── trackbridge.py        # Turn a named track into a global identifier: title+artist+duration → ISRC → artist (pure)
+├── artistresolve.py      # Choosing between same-named MusicBrainz entities (catalogue-overlap evidence)
+├── artistmerge.py        # What merging one artist row into another does (operator-confirmed)
+├── artistsplit.py        # What moving a namesake's releases off a row does (operator-confirmed)
+├── storage.py            # Music-file backends: local mount or remote collection over the tailnet
+├── pathsafe.py           # Path containment/traversal guards for the file-serving routes
 ├── art_cache.py          # Persistent on-disk image cache (artist/album artwork)
 ├── art_migrate.py        # One-off cache recompression/prune pass (see Artwork & biographies)
 ├── zipstream.py          # Streaming ZIP builder for the album downloads
+├── collection_agent.py   # Remote-collection agent: serves file bytes from the host holding the music
 ├── templates/            # Jinja2 templates for the web UI (pages + HTMX partials)
 ├── static/               # CSS + bundled htmx.min.js (no build step)
 ├── sources/              # Source clients
@@ -1300,7 +1587,9 @@ There's no separate config to back up — settings live in environment variables
 │   ├── discogs.py        #   Discogs client (releases, masters, artist meta/bio)
 │   ├── musicbrainz.py    #   MusicBrainz client
 │   ├── deezer.py         #   Deezer client (releases + artist images)
-│   └── lastfm.py         #   Last.fm client (tag → top artists; artist bios)
+│   ├── lastfm.py         #   Last.fm client (tag → top artists; artist bios)
+│   ├── listenbrainz.py   #   ListenBrainz client (charts, fresh releases, similar, genre tags)
+│   └── spotify_scrape.py #   Anonymous Spotify web-player scrape (playlist importer; no API key)
 │
 ├── diagnostics/          # Diagnostics suite — shipped in BOTH images as `seekr-diag`
 │   ├── cli.py            #   The seekr-diag dispatcher (role-gated command table)
@@ -1311,10 +1600,24 @@ There's no separate config to back up — settings live in environment variables
 │   ├── seekr-diag        #   /usr/local/bin shim installed by both Dockerfiles
 │   └── checks/           #   Check framework + db / files / doctor sweeps
 │
-├── tools/                # Host-side one-shot operational tools (see tools/README.md)
+├── tools/                # Host-side one-shot tools + measurement probes (see tools/README.md)
 │   ├── dedupe_albums.py  #   One-time cross-source duplicate cleanup (also in-image: seekr-diag dedupe)
-│   ├── backfill_similar.py# Fill the related-artists similarity graph (needs a running server)
-│   └── import_listenbrainz.py# One-off ListenBrainz top-albums chart import (needs a running server)
+│   ├── backfill_similar.py#  Fill the related-artists similarity graph (needs a running server)
+│   ├── import_listenbrainz.py# One-off ListenBrainz top-albums chart import (needs a running server)
+│   ├── export_residue.py #   Save/re-apply the operator state a rebuild would destroy (B1/R8)
+│   ├── apply_b2prime.py  #   Act on the adjudicated overturn list — the one tool here that mutates identity
+│   ├── report_residue.py #   Recompute the identity residue (never quote that figure from prose)
+│   └── probe_*.py, verify_*.py, adjudicate_*.py
+│                         #   Read-only measurement probes for the provenance work; each one
+│                         #   exists because a figure was about to be asserted unmeasured
+│
+├── collection-agent/     # Container for the remote-collection agent (Dockerfile, run.sh, build)
+├── test-environment/     # Self-contained Seekr + Soularr + slskd stack for real-load testing
+│   └── e2e-harness/      #   Browser-driven end-to-end tests + live provenance probes
+├── tests/                # Test suite (unittest, run with pytest)
+├── docs/                 # Specs, implementation plans and hand-off notes
+│   └── superpowers/specs/2026-08-02-collection-provenance-design.md
+│                         #   The identity/provenance design and its claims register
 │
 ├── seekr                 # Single-file CLI (chmod +x; or `python seekr`).
 │                         #   Self-contained: includes the HTTP client,
@@ -1333,7 +1636,9 @@ There's no separate config to back up — settings live in environment variables
 ├── env.example           # Annotated env-var template
 ├── requirements.txt      # Server runtime dependencies
 ├── requirements-cli.txt  # Minimal deps for the `seekr` CLI on a host machine
-└── requirements-dev.txt  # Test-only deps (httpx for TestClient, coverage) on top of runtime
+└── requirements-dev.txt  # Test-only deps on top of runtime: httpx (TestClient),
+                          #   coverage, and mutagen — six test modules build REAL
+                          #   FLAC/MP3 files rather than mocking the tag layer
 ```
 
 > **Note on flattening:** the on-disk source clients are in a real `sources/` package; the docs view may show them flattened (`discogs.py`, `musicbrainz.py`, etc. at the top level alongside `__init__.py`). They are imported as `sources.discogs`, `sources.musicbrainz`, `sources.deezer` regardless.
@@ -1408,13 +1713,27 @@ Both `main.add_artist` (the JSON API) and `web.add_artist` (the UI) delegate to 
 
 ```
 HTTP request
-    │ {source, source_artist_id, name, [discogs_id], [mb_id], [deezer_id], monitor_mode}
+    │ {source, source_artist_id, name, [discogs_id], [mb_id], [deezer_id],
+    │  monitor_mode, [reference_set], [origins], [drop_if_empty]}
     ▼
 sync.add_and_sync_artist
     ├─► db.find_artist_by_any_cross_ref       (idempotency check; "exists" → 409 on the API)
-    ├─► sources.musicbrainz.resolve_artist    (name → MB ID — only if mb_id not supplied)
-    ├─► sources.deezer.resolve_artist         (name → Deezer ID — only if deezer_id not supplied)
-    ├─► db.add_artist                         (returns new local id)
+    │
+    ├─ (with a reference set, and SEEKR_PROVE_IDENTITY on) ────────────────┐
+    │   ├─► prove_identity(<anchor source>)   validate the DECLARED anchor │
+    │   │      └─ proved disagreement → refuse the add (an import), or     │
+    │   │         record it in anchor_disputes (an owned artist)           │
+    │   ├─► prove_identity("musicbrainz")     FIRST — stage 1b follows a   │
+    │   │                                     proved MBID to its siblings  │
+    │   ├─► prove_identity("deezer")          proved / provisional / refused
+    │   └─► prove_identity("discogs")                                      │
+    │                                          (identityproof.py decides;  │
+    │                                           sync.py does the fetching) │
+    ├─ (without one) ──────────────────────────────────────────────────────┤
+    │   ├─► sources.musicbrainz.resolve_artist (name → MB ID — a guess,    │
+    │   └─► sources.deezer.resolve_artist       recorded as origin 'name') │
+    │                                                                      │
+    ├─► db.add_artist                         (returns new local id) ◄─────┘
     └─► sync.sync_artist(artist_id)
             ├─► _collect_discogs     ─┐ (only if discogs_id present)
             ├─► _collect_musicbrainz ─┼─► merge by normalised title
@@ -1424,9 +1743,15 @@ sync.add_and_sync_artist
             │       └─► tries each source in priority order
             ├─► _fetch_artist_meta        (images + bio, gated by SEEKR_META_REFRESH_DAYS)
             └─► _warm_art_for_artist      (download artwork into the disk cache; if SEEKR_ART_CACHE)
+    │
+    ├─► db.quarantine_provenance(...)         (per provisional id: flag every album
+    │                                          row it produced so it contributes no
+    │                                          evidence to a later identity decision)
+    └─► db.remove_artist(...)                 (only if drop_if_empty and the sync
+                                               completed cleanly with zero releases)
 ```
 
-If the sync raises, `add_and_sync_artist` calls `db.remove_artist(artist_id)` to roll back the row — no half-added artists.
+If the sync raises, `add_and_sync_artist` calls `db.remove_artist(artist_id)` to roll back the row — no half-added artists. A caller that *guessed* the identity can additionally pass `drop_if_empty`, which rolls the row back when the sync succeeds but finds no releases at all, rather than leaving an empty shell somebody has to delete by hand.
 
 Each source's `_collect_*` step is guarded by whether the corresponding cross-reference ID is present on the artist row. An artist anchored on MusicBrainz with no Discogs or Deezer IDs will only sync from MusicBrainz; that's the expected behaviour for artists who don't exist on all three services.
 
@@ -1448,9 +1773,12 @@ Lane count and floors come from `RATE_LIMIT_PROFILE`:
 `SOURCE_PRIORITY` (default `discogs,musicbrainz,deezer`) controls two things:
 
 1. **Album metadata wins** — when two sources report the same album (matched by normalised title), the higher-priority source's title/year/thumb are kept. **`release_type` is an exception**: MusicBrainz always wins for it, regardless of source priority, because MB is the only source with a rich type vocabulary (Compilation/Live/Soundtrack/Remix/Mixtape/Demo/Other on top of Album/EP/Single).
-2. **Track fetch order** — when fetching track listings, sources are tried in priority order; the first one that returns a non-empty list wins.
+2. **Track fetch order** — when fetching track listings, sources are tried in priority order; the first one that returns a non-empty list wins. Each source also has an internal fallback, because "the obvious endpoint returned nothing" is usually a gap in one record rather than an absent tracklist:
+   - **Discogs** prefers a master's canonical de-duplicated tracklist, and falls back to the release page when there is no master (a standalone release) or the master comes back empty. It also descends into `sub_tracks`: on work-structured releases — classical above all, but also megamixes, DJ medleys and box sets — the top level is headings and `index` entries with every real track hanging off them.
+   - **MusicBrainz** ranks the release group's releases (earliest Official first, which avoids reissue bonus tracks) and tries them **in order** until one yields tracks, capped at 3 attempts. MB routinely files a release with empty `media` alongside a sibling holding the full tracklist, and the ranking puts the empty one first about as often as not.
+   - **Deezer** falls back to the tracklist embedded in the album payload when `/album/{id}/tracks` returns nothing — but never after a *partial* pagination failure, where a known-partial list is already in hand and the embedded list is capped.
 
-Cross-source IDs are stored once per album, so re-fetching tracks doesn't re-resolve them.
+Cross-source IDs are stored once per album (`mb_release_group_id`, `discogs_master_id`, `discogs_release_id`, `deezer_album_id`), so re-fetching tracks doesn't re-resolve them. The two Discogs columns are **never compared against each other** — masters and releases are different id spaces that overlap, so crossing them binds an unrelated record.
 
 ### Performance: caches, materialized views, and connection tuning
 
@@ -1483,8 +1811,24 @@ Currently shipped migrations:
 | 011 | `artists_normalized_name` | Adds `artists.normalized_name` (`matching.normalize_title` output: lowercased, punctuation stripped, accents folded; `COLLATE NOCASE`) plus an index on it, and backfills every existing row. The library search and A–Z letter rail previously folded names at query time via a `seekr_normalize` SQL callback — a per-row trip into the Python interpreter that full-scanned `artists` on every keystroke (and twice per request: page rows + header COUNT). The stored, indexed column lets SQLite's prefix `LIKE` use the index instead. **Invariant:** any path that writes `artists.name` must write `normalized_name` in step (today `add_artist` is the only name writer). |
 | 012 | `users_name` | Adds `users.name` — a **display name** distinct from the login `username` — and backfills it to the username for existing rows so nothing renders blank. Surfaced on the Users page and settable via `seekr user add --name` / `seekr user name`. |
 | 013 | `download_log` | Adds the `download_log` table backing the [Download activity log](#download-activity-log) — one row per album/discography download **or audition stream**, recording user/role/IP/User-Agent snapshots, `kind`, target id, denormalized title, `planned_bytes` vs actual `bytes_sent`, and a `started`→`completed`/`aborted`/`error` status. `user_id` is `ON DELETE SET NULL` (a deleted account's history survives for audit) while the denormalized `username`/`title` keep the row legible after the referenced rows are gone. Indexed on `user_id` and `started_at`. Rows are pruned on startup per `SEEKR_DOWNLOAD_LOG_RETENTION_DAYS`. |
-| 014 | `artist_priority` | Adds `artists.priority` — the manual [Wanted-queue](#step-6--the-wanted-list) rank set by dragging artist groups on `/ui/wanted`. `NULL` means automatic (fall back to date-added FIFO); a non-NULL value is the manual rank (lower = higher in the queue). Honoured directly by `GET /wanted`, so the UI order drives the downloader. |
+| 014 | `artist_priority` | Adds `artists.priority` — the manual [Wanted-queue](#step-6--the-wanted-list) rank set by dragging artist groups on `/ui/queue`. `NULL` means automatic (fall back to date-added FIFO); a non-NULL value is the manual rank (lower = higher in the queue). Honoured directly by `GET /wanted`, so the UI order drives the downloader. |
 | 015 | `album_aliases` | Adds `album_aliases` — cross-source dedup memory. When two sources spell the same release differently, both land as separate rows and the [dedupe pass](#limitations) (`SEEKR_DEDUPE_ALBUMS`) merges them once their tracklists prove identical; this table records each merged-away `(artist_id, normalized_title)` → canonical `album_id` so the *next* sync's upsert redirects the variant onto the survivor instead of re-creating it (and re-fetching its tracks through the rate-limited proxy). The PK mirrors the `albums` unique key for a single keyed lookup; both FKs cascade, so dropping an artist or the canonical album clears its aliases and a re-added album can't be shadowed by a stale redirect. |
+| 016 | `users_disabled` | Adds `users.disabled` — suspend an account without deleting it. A disabled user can't log in, and any live session is revoked on its next request (the auth middleware re-reads the row and treats it like a revoked one). Non-destructive: role, display name, password hash, and download-log references are untouched, so re-enabling restores access. `DEFAULT 0` leaves every existing account active. |
+| 017 | `album_files` | Adds `album_files` — the per-album file manifest, `(album_id, relpath) → size, mtime`, with `relpath` in POSIX form **relative to the album directory** (not the music root), so it survives a move and is independent of `albums.path`. A local mount can answer "what files make up this album" with a live `os.walk` + `stat`; a remote collection reached over a tailnet cannot afford a per-file round trip at hundreds of thousands of tracks. `seekr scan` already walks every album, so it records the manifest here and the remote storage backend serves listings and ZIP size previews straight from the DB — leaving the remote host responsible only for streaming bytes. FK cascades on album delete. |
+| 018 | `artist_similar` | Adds `artist_similar` — the persisted similarity edges behind [Related artists & discovery](#related-artists--discovery). Last.fm and ListenBrainz each expose a per-artist "similar artists" ranking, which sync unions into one list; previously those edges seeded imports and were then discarded. Storing them lets the artist page list the related artists you *own* and the Discover page rank the ones you *don't* by how many of your artists point at them, without re-hitting the rate-limited APIs on every view. The neighbour is stored by name plus its normalized form (matching `artists.normalized_name`, so ownership resolves by a case/accent-folded match) and its MusicBrainz id when the source supplied one. |
+| 019 | `album_source_id_indexes` | Partial indexes on `albums.deezer_album_id`, `discogs_master_id`, and `mb_release_group_id` for the scan's **global** album-id lookup. The scan's per-artist tiers only see the bound artist's rows, so a release filed under a different contributor is invisible to them; the global lookup resolves an album by source id across the whole library, which without these is a full scan of ~1.4M rows per unmatched album. Partial (`WHERE ... IS NOT NULL`) because most rows carry at most one of the three. |
+| 020 | `album_release_key` | Adds a per-row "which release is this" key so tallies can count **releases** rather than rows. An album is filed once per credited artist (`UNIQUE(artist_id, normalized_title)`) — that's what makes an artist page work, since a collaboration has to appear under each contributor — but it means a naive `COUNT(*)` over `albums` overcounts a collaboration once per credit. The column is `VIRTUAL` (`ALTER TABLE` cannot add a `STORED` one), so it costs no rewrite of the table. |
+| 021 | `album_search_index` | Adds `album_search`, an **FTS5** virtual table over album title + artist name, so the UI can search the catalogue rather than only the ~18k artist names. `LIKE '%term%'` cannot use an index and scans every row — unusable at ~1.3M albums, and a prefix-only match isn't the question users are asking. The index is kept current by **triggers** (`album_search_ai` / `_ad` / `_au` on `albums`, plus `album_search_artist_rename` on `artists`), not by application code, so any writer stays consistent automatically. |
+| 022 | `artists_dead_probe_index` | A partial index making the library status strip's "dead at source" count affordable. `db.count_dead_at_source()` runs on **every library page view**; without the index it is a full `SCAN` of `artists`, and that table carries ~31 MiB of `profile` bio text, so the scan pages all of it in — measured 65–88 ms at 18k artists against a 50 ms budget. Partial on `WHERE synced_at IS NOT NULL`. Partial indexes regress silently, so assert `EXPLAIN QUERY PLAN` against the real SQL string when touching that query. |
+| 023 | `artist_cross_ref_origin` | Adds `artists.mb_id_origin` / `deezer_id_origin` / `discogs_id_origin` — whether each cross-reference id is a **fact** the caller supplied (an MBID typed into Add, or one Last.fm returned) or a **guess** this codebase made by searching the source's catalogue for the artist's *name*. Nothing recorded the difference, and the two are not interchangeable: sync's `_resolve_distinct` refuses to attach a sibling id whose owning row carries a contradicting `mb_id`, and that refusal is only as good as the id it trusts. The merge page also surfaces the origin, so an operator judging which row's ids to keep can see which are guesses. |
+| 024 | `artist_split_findings` | **Dropped again by migration 030 — this table no longer exists.** It held rows that sync observed holding **two artists' catalogues** (one `artists` row that two sources disagree about), backing the retired Mixed discography page. The detection that filled it compared one row's per-source release lists to each other to decide identity, which the provenance work forbids, so B5 removed it; the split *remedy* is untouched and still reachable from [Merge / split artists](#web-ui). 024 still runs on a fresh database and 030 drops it immediately after — migrations are replayed, not rewritten. |
+| 025 | `album_discogs_release_id` | Adds `albums.discogs_release_id` plus a partial index. Discogs `/artists/{id}/releases` returns two item types: a **master** (canonical de-duplicated tracklist at `/masters/{id}`) and a **standalone release** with no master page — singles, splits, promos, roughly half a large artist's catalogue — whose tracklist exists only at `/releases/{id}`. Sync stored only the master id, so a standalone release landed with **no source id in any column**: the track fetch had nothing to call, made no request, logged nothing, and left `tracks_synced_at` NULL forever, which in turn kept its artist from ever stamping `synced_at`. **Master and release ids are different id spaces that overlap** — master `21070` and release `21070` are unrelated records — so the two columns are never compared or OR-ed against each other. Nothing is back-filled: the id isn't derivable from what's stored, and each artist's next sync fills it from the listing already being fetched. |
+| 026 | `album_provenance` | Adds `album_provenance` — which `(source, source_artist_id)` each album arrived under, plus a `quarantined` flag and `first_seen`. `upsert_albums` merges by `(artist_id, normalized_title)` and COALESCEs every source's ids onto one row, so after the merge "MusicBrainz returned this" and "Deezer returned this" are indistinguishable on `albums` — which is exactly why a mis-resolved Deezer id was untraceable when 95.7% of album rows come from a sync. The key includes `source_artist_id` so an album keeps a record of **every** id it has arrived under (an artist's id changing, a quarantine promote/discard, a merge re-homing albums). `quarantined` lives here rather than on `albums` for the same reason the table exists: a flag on `albums` would be laundered away by the COALESCE merge, while a flag per `(album, source, source_artist_id)` survives it. Nothing is back-filled — which existing rows came from a guess is not knowable retroactively — so provenance accumulates from the next sync forward. See [Artist identity](#artist-identity-proving-a-cross-reference-id). |
+| 027 | `import_drops` | Adds `import_drops` — discovery-import entries no door could place, keyed on `(name, door)` with the identifiers that were tried and a `times_seen` counter. An artist no source can place has no discography to fetch, so it is dropped rather than queued; but a drop with no record would make that rule unfalsifiable. **Deliberately not a work queue**: no status, no `dismissed_at`, no assignee — the moment it grows an actionable column it has become the review list the design exists to forbid. Keyed on the door as well as the name because an entry Spotify cannot place may be trivially placeable from Last.fm. |
+| 028 | `identity_findings` | Adds two tables, both logs rather than queues for the same reason as 027. `anchor_disputes` — the reference set proves an artist id that is **not** the one the row was created under; for an import the add is refused, but an owned artist's row must exist (it is backed by files on disk), so the contradiction is recorded instead. Keyed on `(source, declared, proved)`, keeping both ids because *which* wrong id is the evidence. `proved_collisions` — an id the ladder **proved** is already held by another row. Under the old rules that was two guesses disagreeing; under the identity gate it is evidence that the two rows are one artist. Nothing is merged on it: this makes the population countable so the merge rule gets chosen from data rather than from argument. Worth knowing that a collision is not an error today — `db.add_artist` catches the UNIQUE violation and returns the conflicting row with `created=False`, so this table is the only trace anything happened. |
+| 029 | `track_duration` | Adds `tracks.duration_s` — the per-track duration all three sources were already sending and every parser was throwing away (Deezer's integer `duration`, Discogs's `"m:ss"` text, MusicBrainz's `length` in milliseconds). Without it the identity ladder's tracklist stage was unbuildable for want of durations to compare, while the data was being fetched and paid for the whole time. **NULL, not 0**, for a track whose source gives none: the comparison drops a track carrying no duration, because a title-only match is a name judgement wearing a tracklist's clothes — but a zero would *not* be dropped and would compare equal to every other zero, so a `DEFAULT 0` would quietly make every un-synced track a zero-second one. Nothing is back-filled; each album's next track sync fills it from the payload already being fetched. No index — nothing looks a track up *by* its duration. |
+| 030 | `drop_artist_split_findings` | Drops m024's `artist_split_findings` table. Nothing writes findings any more: B5 retired the sync-time detection that filled it, which compared one Seekr row's per-source release lists to each other to decide identity — the row-to-row comparison the provenance work forbids. The table held 1,246 findings over 18,235 artists on the 2026-08-13 snapshot, but none had ever been dismissed or acted on, so this destroys no operator judgement. The split **remedy** is untouched and still reachable from [Merge / split artists](#web-ui). |
+| 031 | `provenance_quarantined_index` | A **partial** index on `album_provenance(source, source_artist_id, album_id) WHERE quarantined = 1`, for the [Identity page](#web-ui). `album_provenance` is the second-largest table in the schema — 2,408,037 rows on the 2026-08-15 snapshot — and `quarantined` had no index at all, because until that page nothing ever *selected* on it. All three of the page's quarantine queries read those 2.4M rows to find 46, measured at 502 ms / 1,328 ms / 1.5–4.9 s, so the page took **3.1–7.5 seconds to render, every view**; with the index it is **0.6 ms**. Partial because the flag is overwhelmingly 0 — a full index would be 2.4M entries answering a question about a handful, and would tax every provenance write. The column order matches the summary's `GROUP BY` so the grouping reads the index in order. **Partial indexes regress silently**: SQLite uses one only where the query's `WHERE` provably implies the index's, so changing `quarantined = 1` to `quarantined > 0` returns identical rows and quietly restores the 2.4M-row scan. The queries are therefore hoisted to constants in `db.py` and `tests/test_identity_page.py` asserts `EXPLAIN QUERY PLAN` against those shipped strings — the same lesson as m022. |
 
 The third tuple element (`manages_own_tx`) is reserved for migrations that need to toggle `PRAGMA foreign_keys` — which can't be done inside a transaction. Such migrations manage their own `BEGIN`/`COMMIT` and call `_record()` themselves. Neither m001 nor m002 needs this; future table-rebuild migrations might.
 
@@ -1518,9 +1862,9 @@ pip install -r requirements-cli.txt
 
 ### Running the tests
 
-The project ships a `unittest` suite (under `tests/`) covering the pure helpers (title normalisation, album matching, duration parsing), the `Database` schema + ownership/monitor-mode interactions, the settings catalog and migrations, each source client, the art cache and ZIP streamer, the CLI's inline helpers (tag-ID classification, summary rendering), the auth layer (`webauth`: the per-role request-gating matrix, password hashing/verification, and the login throttle — `test_web_auth.py`), and the JSON API + web UI routes (exercised through the real ASGI stack with Starlette's `TestClient`). It's a regression safety net, not exhaustive end-to-end coverage.
+The project ships a `unittest` suite (under `tests/`, ~3,240 tests) covering the pure helpers (title normalisation, album matching, duration parsing), the [identity ladder](#artist-identity-proving-a-cross-reference-id) (`identityproof` verdicts and thresholds, `referenceset` normalisation — including a contract test pinning the CLI's hand-built reference set against the server's schema — and `trackbridge`), the `Database` schema + ownership/monitor-mode interactions, the settings catalog and migrations, each source client, the art cache and ZIP streamer, the CLI's inline helpers (tag-ID classification, summary rendering), the auth layer (`webauth`: the per-role request-gating matrix, password hashing/verification, and the login throttle — `test_web_auth.py`), and the JSON API + web UI routes (exercised through the real ASGI stack with Starlette's `TestClient`). It's a regression safety net, not exhaustive end-to-end coverage — for that, see [`test-environment/e2e-harness/`](test-environment/README.md#91-e2e-harness--driving-the-running-stack), which drives a real browser against a real stack.
 
-The route tests need `httpx` (which backs `TestClient`), so install the dev requirements rather than just the runtime ones:
+The route tests need `httpx` (which backs `TestClient`), and six modules build real tagged FLAC/MP3 files with `mutagen` rather than mocking the tag layer, so install the dev requirements rather than just the runtime ones:
 
 ```bash
 python -m venv .venv
@@ -1528,7 +1872,9 @@ python -m venv .venv
 .venv/Scripts/python -m unittest discover -v
 ```
 
-Runs in a few seconds, no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
+Takes about **6 minutes** (measured 2026-08-15: 3242 passed / 1 skipped / 609 subtests in 359 s), with no network or third-party service required. The DB tests use a throwaway file under `tempfile.TemporaryDirectory()`, so nothing persists between runs.
+
+> **Use the repo's `.venv`, not a bare `python` or `py -3.14`.** A system interpreter without `Pillow` fails *collection* on 16 test modules (`art_cache` imports `PIL` at module scope), producing a wall of import errors that looks nothing like a test failure. `requirements-dev.txt` on top of `requirements.txt` is what makes the suite runnable. The suite also cannot run **inside** the container: the image ships server modules only, so there is no `/app/tests` and no `pytest`.
 
 The same suite runs in CI on every push and pull request to `main` via `.github/workflows/test.yml`. The workflow file lives under `.github/workflows/` because that path is recognised by both GitHub Actions and Gitea/Forgejo Actions, so the same file works on either host.
 

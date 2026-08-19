@@ -8,6 +8,11 @@ import pytest
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
+def _denied(*a, **k):
+    """sqlite3.connect stand-in for "the DB is there but cannot be opened"."""
+    raise sqlite3.OperationalError("unable to open database file")
+
+
 def _backdate(path, days, album_id=None):
     """Push album rows' recorded_at (and, when album_id is None, every run's
     finished_at) into the past so wall-clock window filters and day-based
@@ -162,6 +167,26 @@ class TestCapture:
         assert run["bytes_downloaded"] == 300
 
 
+    def test_duplicate_outcome_is_recorded_without_a_run_column(self, s):
+        # An album beets refused because the library already has it is recorded
+        # under its own outcome so it can be queried, but has no runs rollup
+        # column. finish_run must ignore it rather than fail on the unknown key,
+        # and it must not be counted as anything it isn't.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_record_grab(_imported_album(2), "duplicate")
+        s.stats_finish_run()
+        s.stats_close()
+
+        run = s.stats_recent_runs(s.stats_db_path)[0]
+        assert run["imported_count"] == 1
+        assert run["needs_review_count"] == 0
+        # Not in the review queue: it needs no review.
+        assert s.stats_recent_review(s.stats_db_path) == []
+        assert s.stats_totals(s.stats_db_path)["needs_review"] == 0
+
+
 class TestReadApi:
     def test_totals_and_breakdowns(self, s):
         _recorder(s)
@@ -278,7 +303,10 @@ class TestReadApi:
         ov = s.stats_overview(s.stats_db_path)
         assert ov["exists"] is True
         assert ov["window"] == "7d"  # default window echoed back
-        assert "runs" not in ov  # the per-run table was retired
+        # The per-run table was retired with the run-centric UI and later wired
+        # back in on request; stats_recent_runs had survived as dead code
+        # throughout. See TestOverviewIncludesRuns for its behaviour.
+        assert "runs" in ov
         assert ov["totals"]["imported"] == 1
         assert ov["totals"]["failed"] == 1
         assert ov["quality"] == [{"filetype": "flac", "albums": 1, "bytes": 300}]
@@ -319,8 +347,8 @@ class TestReadApi:
     def test_overview_missing_db_reports_not_exists(self, s, tmp_path):
         ov = s.stats_overview(str(tmp_path / "nope.db"))
         assert ov == {"exists": False, "window": "7d", "totals": {},
-                      "quality": [], "peers": [], "imports": [], "review": [],
-                      "failures": []}
+                      "quality": [], "peers": [], "runs": [], "imports": [],
+                      "review": [], "failures": []}
 
     def test_overview_normalises_invalid_window_to_default(self, s, tmp_path):
         # A bogus ?window= must not error or leak through — it falls back to the
@@ -607,3 +635,239 @@ class TestTimeRetention:
         _backdate(s.stats_db_path, days=999, album_id=1)
         s.stats_prune()
         assert _query(s.stats_db_path, "SELECT COUNT(*) AS n FROM albums")[0]["n"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# WAL verification
+#
+# PRAGMA journal_mode reports failure by VALUE, never by exception -- it returns
+# the mode actually in effect. This module's whole cross-process design rests on
+# WAL, so a silently rejected WAL (network mounts cannot do it) means a writing
+# run blocks the API's reads and the stats page reads as empty exactly while a run
+# is active. Nothing else in the system would ever say why.
+# --------------------------------------------------------------------------- #
+class _NoWalConnection:
+    """A real connection that refuses WAL the way an unsupporting filesystem does:
+    by quietly reporting a different mode rather than raising."""
+
+    def __init__(self, real):
+        object.__setattr__(self, "_real", real)
+
+    def execute(self, sql, *args):
+        if "journal_mode=WAL" in sql:
+            return self._real.execute("PRAGMA journal_mode=DELETE")
+        return self._real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __setattr__(self, name, value):
+        # Writes must reach the real connection too -- _read_rows sets
+        # row_factory on whatever it is handed, and a wrapper that absorbed it
+        # would make the fake fail in a way the real thing never does.
+        setattr(self._real, name, value)
+
+
+class TestWalVerification:
+    def test_wal_success_is_silent(self, s, tmp_path, caplog):
+        with caplog.at_level("WARNING"):
+            conn = s.init_stats_db(str(tmp_path / "ok.db"))
+        conn.close()
+        assert "WAL" not in caplog.text
+
+    def test_a_silently_rejected_wal_warns_with_the_consequence(
+            self, s, tmp_path, caplog, monkeypatch):
+        real_connect = s.stats.sqlite3.connect
+        monkeypatch.setattr(
+            s.stats.sqlite3, "connect",
+            lambda *a, **k: _NoWalConnection(real_connect(*a, **k)),
+        )
+        with caplog.at_level("WARNING"):
+            conn = s.init_stats_db(str(tmp_path / "nowal.db"))
+        conn.close()
+        assert "could not enable WAL" in caplog.text
+        # The consequence, not just the fact -- this is the only place it is said.
+        assert "empty while a run is active" in caplog.text
+
+    def test_the_db_still_works_without_wal(self, s, tmp_path, monkeypatch):
+        # Warning only: statistics are still recorded, just without concurrent
+        # reads. Refusing to record would be a worse trade than a degraded page.
+        real_connect = s.stats.sqlite3.connect
+        monkeypatch.setattr(
+            s.stats.sqlite3, "connect",
+            lambda *a, **k: _NoWalConnection(real_connect(*a, **k)),
+        )
+        path = str(tmp_path / "nowal.db")
+        rec = s.create_stats_recorder(path)
+        assert rec is not None
+        rec.start_run()
+        rec.record_album(outcome="imported", album_id=1, artist="A", title="T")
+        rec.finish_run()
+        rec.close()
+        assert s.stats_totals(path)["imported"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Swallowed-failure visibility
+#
+# Every capture point swallows so a broken stats DB can never cost a download.
+# Swallowing at debug forever made a DB that breaks AFTER startup invisible:
+# create_stats_recorder warns only at open time, and production does not show
+# debug, so the stats page would just stop advancing with nothing saying why.
+# --------------------------------------------------------------------------- #
+class TestStatsFailureVisibility:
+    def _broken_recorder(self, s, monkeypatch):
+        class Broken:
+            def __getattr__(self, name):
+                def boom(*a, **k):
+                    raise sqlite3.OperationalError("disk I/O error")
+                return boom
+        monkeypatch.setattr(s, "stats_recorder", Broken())
+
+    def test_the_first_failure_is_visible_at_warning(self, s, monkeypatch, caplog):
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            s.stats_start_run()
+        assert "start_run failed" in caplog.text
+        # Says what it does and does not mean, so nobody chases a download bug.
+        assert "Downloads are unaffected" in caplog.text
+
+    def test_later_failures_of_the_same_kind_drop_to_debug(self, s, monkeypatch, caplog):
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            for _ in range(5):
+                s.stats_start_run()
+        assert caplog.text.count("start_run failed") == 1
+
+    def test_each_entry_point_reports_once(self, s, monkeypatch, caplog):
+        # A run that fails to record albums but succeeds elsewhere should still
+        # surface the album failure, so the tally is per entry point.
+        self._broken_recorder(s, monkeypatch)
+        with caplog.at_level("WARNING"):
+            s.stats_start_run()
+            s.stats_start_run()
+            s.stats_record_grab({"artist": "A", "title": "T"}, "imported", album_id=1)
+        assert caplog.text.count("start_run failed") == 1
+        assert caplog.text.count("record_grab failed") == 1
+
+    def test_a_failure_never_propagates_to_the_caller(self, s, monkeypatch):
+        # The contract that matters most: no stats failure may abort a run.
+        self._broken_recorder(s, monkeypatch)
+        s.stats_start_run()
+        s.stats_set_run_fields(wanted_count=1)
+        s.stats_record_wanted({"id": 1}, "no_match")
+        s.stats_record_grab({"artist": "A", "title": "T"}, "imported", album_id=1)
+        s.stats_prune()
+        s.stats_finish_run()
+        s.stats_close()
+
+
+class TestOverviewIncludesRuns:
+    """Per-cycle history is the one thing the stats page could not show:
+    stats_recent_runs existed, fully commented, with live-value fallbacks for the
+    in-progress run — and no caller."""
+
+    def test_overview_carries_the_runs_panel(self, s):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run(exit_status="ok")
+        s.stats_close()
+
+        ov = s.stats_overview(s.stats_db_path)
+        assert ov["exists"] is True
+        assert len(ov["runs"]) == 1
+        run = ov["runs"][0]
+        assert run["imported_count"] == 1
+        assert run["bytes_downloaded"] == 300
+        assert run["exit_status"] == "ok"
+
+    def test_the_empty_payload_has_the_same_shape(self, s, tmp_path):
+        # A caller iterating payload["runs"] must not KeyError just because the
+        # DB is missing — every other section is present-but-empty here.
+        ov = s.stats_overview(str(tmp_path / "nope.db"))
+        assert ov["exists"] is False
+        assert ov["runs"] == []
+        assert set(ov) == {"exists", "window", "totals", "quality", "peers",
+                           "runs", "imports", "review", "failures"}
+
+    def test_runs_are_not_windowed(self, s):
+        # Runs stay "recent N" like imports/review/failures: they are inherently
+        # time-ordered, and the list carries the in-progress run, which any
+        # window filter would have to special-case.
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        _backdate(s.stats_db_path, days=90)
+        ov = s.stats_overview(s.stats_db_path, window="24h")
+        assert ov["totals"]["imported"] == 0     # windowed away
+        assert len(ov["runs"]) == 1              # still listed
+
+    def test_runs_limit_is_honoured(self, s):
+        _recorder(s)
+        for _ in range(4):
+            s.stats_start_run()
+            s.stats_finish_run()
+        s.stats_close()
+        assert len(s.stats_overview(s.stats_db_path, runs_limit=2)["runs"]) == 2
+
+
+class TestReadFailureIsReportedOncePerOutage:
+    """One /api/stats request runs six panel queries, so a DB the reader cannot
+    open used to log a warning per query per request — 84 lines in one observed
+    window, none of which said what to conclude. Report the outage, not each
+    symptom of it."""
+
+    def test_a_persistent_outage_warns_once(self, s, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "s.db"
+        db.write_text("")  # exists, so the path branch tries to open it
+        monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+        with caplog.at_level("WARNING"):
+            for _ in range(6):          # one request's worth of panel queries
+                assert s.stats_recent_imports(str(db)) == []
+        assert caplog.text.count("cannot read the statistics DB") == 1
+
+    def test_recovery_is_announced_and_re_arms_the_warning(self, s, tmp_path, monkeypatch, caplog):
+        _recorder(s)
+        s.stats_start_run()
+        s.stats_record_grab(_imported_album(1), "imported")
+        s.stats_finish_run()
+        s.stats_close()
+        path = s.stats_db_path
+
+        # Restore `connect` by name, NOT monkeypatch.undo(): undo() reverts every
+        # patch the fixture has applied, including conftest's autouse global
+        # resets, which quietly unpicks the whole test environment.
+        real_connect = s.stats.sqlite3.connect
+        with caplog.at_level("INFO"):
+            monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+            for _ in range(3):
+                s.stats_recent_imports(path)
+            monkeypatch.setattr(s.stats.sqlite3, "connect", real_connect)
+            assert len(s.stats_recent_imports(path)) == 1        # recovered
+            assert "readable again" in caplog.text
+            caplog.clear()
+            # A LATER outage must warn again rather than stay silent because an
+            # earlier one already did — this path lives in a long-lived process.
+            monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+            s.stats_recent_imports(path)
+        assert caplog.text.count("cannot read the statistics DB") == 1
+
+    def test_an_absent_db_is_neither_a_failure_nor_a_recovery(self, s, tmp_path, caplog):
+        # "No DB" is a definite answer. It must not raise an outage, nor clear one.
+        s.stats._read_failing = True
+        with caplog.at_level("INFO"):
+            assert s.stats_recent_imports(str(tmp_path / "nope.db")) == []
+        assert caplog.text == ""
+        assert s.stats._read_failing is True
+
+    def test_the_overview_open_failure_uses_the_same_rule(self, s, tmp_path, monkeypatch, caplog):
+        db = tmp_path / "s.db"
+        db.write_text("")
+        monkeypatch.setattr(s.stats.sqlite3, "connect", _denied)
+        with caplog.at_level("WARNING"):
+            for _ in range(4):
+                assert s.stats_overview(str(db))["exists"] is False
+        assert caplog.text.count("cannot read the statistics DB") == 1

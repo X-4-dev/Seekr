@@ -35,7 +35,11 @@ Each cycle:
 
 ```ini
 [Seekr]
-host_url = http://seekr:5000
+# Seekr serves on port 8000 inside its container; use whatever host:port your
+# deployment publishes (the reference topology is a tailnet IP on :8001).
+host_url = http://seekr:8000
+# Required whenever your Seekr instance enforces SEEKR_API_KEY.
+api_key = your_seekr_api_key
 
 [Slskd]
 api_key = your_slskd_api_key
@@ -71,6 +75,12 @@ services:
       # Optional: only needed when [Import] use_beets is on — where beets parks
       # albums it can't confidently match, for a later manual `beet import`
       # - /path/to/needs_review:/needs_review
+      # Optional: where albums beets refused because the library ALREADY has
+      # them are filed, so they don't bury the real review queue
+      # - /path/to/duplicates:/duplicates
+      # Optional: where the pre-import staging guard moves surplus audio it
+      # removes from a staged album (moved, never deleted)
+      # - /path/to/dupes:/data/dupes
     image: registry.example/soularr:latest
 ```
 
@@ -116,6 +126,8 @@ python -m soularr.api --config-dir /path/to/config --var-dir /path/to/data
 | `--daemon` | off | Run as a long-lived daemon instead of once-and-exit. |
 | `--no-lock-file` | off | Disable the single-instance lock (not needed in Docker daemon mode). |
 
+The parser also accepts `--summary`, `--divert-duplicates` and `--apply`. These belong to the **review tool** (`import-missing` / `python -m soularr.review`), not to a normal run, which ignores them — see [Import backend (beets)](#import-backend-beets).
+
 ---
 
 ## Environment variables
@@ -154,6 +166,11 @@ use_beets = false
 # Where beets parks unmatched albums. Required when use_beets is true. Docker: add
 # a volume mount at this path.
 needs_review_dir = /needs_review
+# Where albums beets refused because the library ALREADY has them are filed. Those
+# are not metadata problems and have nothing to review, so keeping them out of
+# needs_review_dir is what stops the review queue filling with work that does not
+# exist. Optional: unset falls back to needs_review_dir. Docker: add a volume mount.
+duplicates_dir = /duplicates
 # Beets config dir (passed as BEETSDIR). Holds config.yaml and the beets library
 # db; seeded from the image on first boot and persisted on /data.
 beets_config_dir = /data/beets
@@ -170,6 +187,19 @@ host_url = http://localhost:5030
 download_dir = /path/to/slskd/downloads
 url_base = /
 delete_searches = true
+
+# Seconds before an slskd HTTP call is abandoned. Do not remove this: slskd_api
+# defaults to NO timeout, and the adapter it installs discards any timeout a
+# call site passes — so with this unset, an slskd that accepts the connection
+# and then stops answering blocks the caller forever. Every stall and retry
+# budget in Soularr sits ABOVE the HTTP call, so a hang underneath stops the
+# monitor's poll loop, holds the directory-fetch semaphore against every other
+# worker, and prevents a clean shutdown. Generous on purpose — a peer browse is
+# proxied through slskd and can be slow, and a timeout counts as a transient
+# fetch error (retried, then negative-cached), so too low a value quietly costs
+# matches. 0 disables it entirely; only do that if you know you need an
+# unbounded call. Not hot-reloaded (see "Reloading Configuration").
+timeout = 300
 
 # Optional. After an album is fully downloaded, validated, and tagged, move
 # its folder out of download_dir into this directory. A downstream importer
@@ -189,6 +219,14 @@ stalled_speed_polls = 12
 # (HTTP 404 — removed manually or lost in a slskd restart) before the album
 # is failed and re-queued for re-search. Default 6 (~30 s).
 vanished_transfer_polls = 6
+
+# Soularr confirms slskd is answering before it processes the queue, and never
+# removes an album from Seekr's wanted list while it isn't — an outage would
+# otherwise look like a run of empty searches and drop every album it touched.
+# health_check_interval is how many seconds that answer is cached before slskd
+# is re-probed, i.e. how long an outage (or a recovery) can go unnoticed.
+# 0 = probe on every check (one HTTP call per failed album). Default 15.
+health_check_interval = 15
 
 # Peer directory listings are cached to folder_cache.json. Entries older
 # than folder_cache_ttl_hours are discarded on load; entries beyond
@@ -246,7 +284,9 @@ rejection_decay_hours = 168
 rejection_ban_decay_hours = 720
 
 # remove_wanted_on_failure: remove an album from Seekr's wanted list after
-# repeated failures (see max_search_failures / max_download_failures).
+# repeated failures (see max_search_failures / max_download_failures). No
+# removal ever happens while slskd is unavailable, whatever these are set to —
+# see health_check_interval above.
 # enable_search_denylist: track per-album search-failure counts; skip an
 # album once it hits max_search_failures until it ages out after
 # denylist_decay_hours (0 = never expire). With the denylist off, failed
@@ -396,17 +436,46 @@ renames the album into `processed_dir` itself.
 - **Confidently matches it** → beets tags and files it into `processed_dir`; Soularr
   records it `imported` and removes it from Seekr's wanted list (same as the
   built-in path).
-- **Can't confidently match it** (`quiet_fallback: skip`), or it's a **duplicate** →
-  beets leaves it untagged and records the reason (`skip` / `duplicate` / error) in
-  the needs-review log (`<beets_config_dir>/needs_review.log`, written via `beet`'s
-  `-l` flag — beets logs only unimported albums, never successful ones). Soularr moves
-  it to `needs_review_dir`, records it `needs_review`, and **still removes it from the
-  wanted list** — the download itself succeeded, so re-downloading can't improve the
-  match. The review folder is the to-do queue, not the wanted list.
+- **Can't confidently match it** (`quiet_fallback: skip`) → beets leaves it untagged
+  and records the reason in the needs-review log (`<beets_config_dir>/needs_review.log`,
+  written via `beet`'s `-l` flag — beets logs only unimported albums, never successful
+  ones). Soularr moves it to `needs_review_dir`, records it `needs_review`, and
+  **still removes it from the wanted list** — the download itself succeeded, so
+  re-downloading can't improve the match. The review folder is the to-do queue, not
+  the wanted list.
+- **Finds the album already in its library** → beets imports **nothing**. In quiet
+  mode it answers its own duplicate prompt with "Skip new", so no second copy is
+  written; the audio is simply left in staging, looking exactly like a weak match.
+  Soularr tells the two apart by the tag beets wrote for that run (`duplicate-*`
+  vs `skip`) and files this one in `duplicates_dir` instead, recording it
+  `duplicate`. There is nothing to review: you already have the album. Delete the
+  folder once you've confirmed the library copy.
+
+  Note the log tag reads `duplicate-keep` even though nothing was kept — beets logs
+  on the *match* choice before it consults the duplicate decision. Trust the
+  behaviour, not the word.
+
+  **Duplicates arriving steadily means something upstream is wrong**: Seekr is
+  marking albums wanted that it already owns, usually because its scan never bound
+  the collection folder to the artist. The download is pure waste. Check with
+  `seekr-diag albums` / `diagnose_resolution.py` on the artists that keep appearing.
 
 A hard beets error (non-zero exit, timeout, or `beet` missing) is **not** treated as
 either outcome: the album stays journaled and is retried on the next start, exactly
 like an interrupted import.
+
+**A failed relocation is a failure, not a quiet success.** All three outcomes above end
+in moving the album folder somewhere — `processed_dir`, `needs_review_dir` or
+`duplicates_dir` — and if that move fails (the classic cause is a bind-mounted host
+directory left `root`-owned against Soularr's uid 1000), the album is **not** recorded,
+**not** removed from Seekr's wanted list, and is re-driven on the next start. The import
+tail has exactly one failure channel: a raised error is recoverable, a normal return is
+terminal. This mattered because the move is under a hidden `.staging/<album_id>/`
+directory that no collection scan reads, so an album reported `imported` after a failed
+move could never become owned — it ended up in neither the library, the wanted list, nor
+the review queue. If you see audio accumulating in `.staging`, check the ownership of
+your `/media` subdirectories first (`prepare-env.sh` in the test environment fixes exactly
+this).
 
 **What never reaches review.** beets weights both `unmatched_tracks` and
 `missing_tracks` at 99.0 against a 0.18 threshold, so a single surplus file — or a
@@ -449,6 +518,19 @@ and runs an **interactive** `beet import` on each against the container's beets 
 **you** delete `needs_review.log` when the session is done — the tool never deletes
 anything. (You can still run a bare `BEETSDIR=/data/beets beet import <folder>` by hand
 for a one-off.)
+
+**Clearing duplicates out of an existing queue.** New duplicates are diverted at
+import time, but a queue that predates `duplicates_dir` still holds them — and they
+can easily outnumber the real work. Move them out with:
+
+```sh
+docker exec -it soularr import-missing --divert-duplicates          # list only
+docker exec -it soularr import-missing --divert-duplicates --apply  # move them
+```
+
+It lists every folder still in `needs_review_dir` that beets tagged `duplicate-*`
+and moves nothing without `--apply`. A folder with no log entry is left alone —
+unknown is not duplicate. Nothing is ever deleted.
 
 **Cleaning up existing litter.** The guards above stop new surplus accumulating, but
 do nothing about what is already on disk — orphans beside tracked files in the
@@ -518,6 +600,17 @@ best-candidate distance, data source and top penalties. It is read-only and neve
 invokes `beet`, so — unlike the interactive `import-missing` — it is safe to run
 while Soularr is busy.
 
+**Imported vs parked is decided by the log tag, not the verdict.** The plugin
+listens on `import_task_choice`, which beets fires *before* it resolves
+duplicates — so an album beets then refused as a duplicate is recorded
+`action=apply, rec=strong` and looks like a clean import. Any album named in
+`needs_review.log` was left unimported, whatever its verdict claims, and that is
+what the rate counts. The `duplicate` class is reachable only through the tag.
+
+Duplicates are excluded from the best-candidate data-source tally: they were
+matched perfectly and refused for an unrelated reason, so counting them there
+says nothing about metadata quality.
+
 The file is rotated to `verdicts.jsonl.1` past 5 MB and one generation is kept.
 The plugin changes no matching behaviour and never raises into an import.
 
@@ -548,7 +641,7 @@ In Docker this is the recommended mode. Set `DAEMON_MODE=true` in the container 
 
 **Continuous/windowed mode (optional):** Set `max_active_albums` (or the split `max_transferring_albums` + `max_admitted_albums`) to a positive value. Soularr then admits albums incrementally — keeping the window full as slots free — and runs one continuous monitor loop. With `wanted_refresh_interval > 0`, a background thread re-fetches the Seekr wanted list and merges new albums into the live backlog as they become wanted. Each refresh also resolves failures from earlier in the stream that are still wanted: albums past the give-up thresholds are removed from the wanted list right then, and the rest are re-queued for retry — the continuous equivalent of the discrete mode's "retried next run".
 
-**Hot reload:** The daemon re-reads `config.ini` whenever it detects a change on disk. Settings that are **not** hot-reloaded and require a container restart: SLSKD connection parameters (`host_url`, `api_key`, `url_base`), `max_concurrent_fetches`, and logging.
+**Hot reload:** The daemon re-reads `config.ini` whenever it detects a change on disk. Settings that are **not** hot-reloaded and require a container restart: SLSKD connection parameters (`host_url`, `api_key`, `url_base`, `timeout`), `max_concurrent_fetches`, and logging.
 
 **Docker health check:** When running with `DAEMON_MODE=true`, the Dockerfile includes a commented-out `HEALTHCHECK` that marks the container unhealthy if the daemon heartbeat in `status.json` goes stale. Uncomment it and set the staleness threshold to ~2× your `daemon_poll_interval`:
 
@@ -574,13 +667,65 @@ python -m soularr.api --config-dir /data --var-dir /data
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/status` | open | Daemon heartbeat, state, and window counts |
-| `GET` | `/api/stats` | open | Stats DB overview (requires `enable_stats = true`) |
-| `GET` | `/stream` | open | Live SSE tail of `soularr.log` |
+| `GET` | `/api/queue` | key¹ | Live per-album download state (**new in this version**) |
+| `GET` | `/api/stats` | key¹ | Stats DB overview — windowed totals plus `quality`, `peers`, `runs` (the per-run history, including the in-progress run), `imports`, `review` and `failures`. Requires `enable_stats = true`; reports `exists: false` with empty sections when the DB isn't there, rather than erroring. |
+| `GET` | `/stream` | key¹ | Live SSE tail of `soularr.log` |
 | `POST` | `/api/run` | key | Trigger an immediate cycle |
 | `POST` | `/api/pause` | key | Suspend admission of new albums |
 | `POST` | `/api/resume` | key | Resume admission |
 
-**Authentication:** Read-only endpoints are open. Mutating endpoints require an `X-API-Key` header matching `[API] api_key` (or the `SOULARR_API_KEY` env var) unless `allow_unauthenticated_control = true`. Expose the API server only on a trusted network or tailnet.
+¹ **key when one is configured, open when one is not.** These read endpoints
+require a matching `X-API-Key` whenever `[API] api_key` is set, and are open
+when it is not — no key configured means no secret to enforce. `/api/status` is
+the exception and is always open: it carries only counts and a heartbeat, which
+is what makes it usable as a health probe. The mutating endpoints marked `key`
+are refused outright when no key is configured, unless
+`allow_unauthenticated_control` opts in. (Earlier revisions of this table described `/api/stats` and `/stream` as
+open; that has not been true since they were gated, and `/api/queue` is gated
+for the same reason — it carries artist and album titles.)
+
+**`GET /api/queue`** — the live per-album queue snapshot, for a consumer that wants to
+show *which* album is doing what rather than only how many are admitted. The daemon
+writes it once per poll cycle; the API server only reads the file, so it is cheap and
+never touches daemon internals.
+
+```json
+{
+  "exists": true,
+  "updated_at": "2026-07-30T12:00:00+00:00",
+  "albums": [
+    {"album_id": 4211, "artist": "Radiohead", "title": "Kid A",
+     "state": "downloading", "files": 10,
+     "bytes_done": 51200, "bytes_total": 402653184}
+  ]
+}
+```
+
+- `album_id` is the **Seekr album id** — the same id Soularr is handed in the wanted
+  list and posts back when it clears an album — so a consumer joins on an id and needs
+  no name matching.
+- `state` is `not_started`, `downloading`, `stalled`, or `null` when the album's state
+  is genuinely unknown this cycle (its slskd status could not be read, or its import is
+  in flight). Treat any unrecognised value as "waiting" rather than an error; more
+  states may be added.
+- `{"exists": false}` means no daemon has written a snapshot yet (run-once mode, or no
+  poll cycle has completed). It is a normal state, not an error.
+- **Consumers must treat a `404` as "older Soularr" and degrade** — show their own
+  records without live state rather than reporting a failure. This endpoint was
+  introduced in this version and earlier releases do not have it.
+- **`updated_at` is the snapshot's age, and consumers must check it.** The daemon
+  writes this file and the API server only serves it, so a daemon that has died or
+  wedged leaves the last snapshot being served indefinitely — the endpoint keeps
+  answering `200` with `exists: true` and stale contents. Treat a snapshot older than
+  roughly three poll intervals as unusable and show no live state, rather than
+  reporting a transfer that stopped hours ago as current.
+
+**Authentication:** `/api/status` is always open. The other read endpoints
+(`/api/queue`, `/api/stats`, `/stream`) require an `X-API-Key` header matching
+`[API] api_key` (or the `SOULARR_API_KEY` env var) whenever one is configured, and are
+open when one is not. Mutating endpoints require the key and are refused when none is
+set, unless `allow_unauthenticated_control = true`. Expose the API server only on a
+trusted network or tailnet.
 
 ---
 
@@ -588,7 +733,7 @@ python -m soularr.api --config-dir /data --var-dir /data
 
 **Run-once mode:** Each `SCRIPT_INTERVAL` cycle spawns a fresh `python -m soularr` process that reads `config.ini` from disk on startup. Config changes take effect on the next cycle automatically.
 
-**Daemon mode:** `config.ini` is hot-reloaded whenever its mtime changes. A write that happens mid-cycle is picked up at the start of the next cycle. Settings that are **not** hot-reloaded (require a restart): SLSKD connection parameters (`host_url`, `api_key`, `url_base`), `max_concurrent_fetches`, and logging.
+**Daemon mode:** `config.ini` is hot-reloaded whenever its mtime changes. A write that happens mid-cycle is picked up at the start of the next cycle. Settings that are **not** hot-reloaded (require a restart): SLSKD connection parameters (`host_url`, `api_key`, `url_base`, `timeout`), `max_concurrent_fetches`, and logging.
 
 In either mode, `SCRIPT_INTERVAL` and any `${VAR}` interpolations inside `config.ini` are fixed at container start — they come from the container's environment, which is frozen until restart. If you need a value to be tunable without a restart, set it as a literal in `config.ini` rather than via an environment variable.
 
@@ -611,6 +756,7 @@ All written to `--var-dir` (`/data` in Docker, otherwise the working directory).
 | `soularr.log` | Persistent rotating log file (~5 MB, 3 backups). Written alongside console output on every run. Location overridable via `[Logging] filename`. Tailed by the API server via `/stream`. |
 | `stats.db` | SQLite statistics database. Only written when `enable_stats = true`. Served by the API server via `/api/stats`. |
 | `status.json` | Daemon heartbeat and live window counts. Written only in daemon mode; read by the API server via `/api/status` and the optional Docker health check. |
+| `queue.json` | Live per-album download state, rewritten every poll cycle. Written only in daemon mode; read by the API server via `/api/queue`. Kept separate from `status.json` so the frequent health poll stays cheap while this list grows with the admitted window. |
 | `control.json` | Daemon control commands (pause/resume/run-now). Written by the API server; read by the daemon at the top of each cycle and each poll. |
 | `beets/config.yaml` | Beets configuration (only with `[Import] use_beets = true`). Seeded from the image on first boot; edit in place. Path set by `[Import] beets_config_dir` / `BEETSDIR` (default `/data/beets`). |
 | `musiclibrary.db` | Beets library database. Only written when `use_beets = true`. Part of the backup surface. |

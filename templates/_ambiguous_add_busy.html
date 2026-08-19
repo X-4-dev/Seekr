@@ -1,0 +1,14 @@
+{# A one-click add refused because another one is still running.
+
+   The add panel has a single lock, like every importer panel. What makes
+   this case different from theirs is the target: their response lands in the
+   panel, this one replaces the individual Add button that was clicked. So it
+   re-renders THAT button -- the operator retries when the running add
+   finishes -- and names the candidate they actually chose.
+
+   It deliberately does not poll. A polling element here would resolve to the
+   OTHER add's outcome in this candidate's place, reporting an artist as
+   added that was never added at all. #}
+{% from "_import_result_row.html" import add_form with context %}
+{{ add_form(mb_id, add_name, candidate_label,
+            "Another add is still running — try this one again in a moment.") }}

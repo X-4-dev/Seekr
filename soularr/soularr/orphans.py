@@ -49,15 +49,31 @@ logger = logging.getLogger("soularr")
 def _keeper_rank(path):
     """
     Sort key picking the best file to keep from a redundant group: prefer a name with
-    no collision suffix (i.e. one that normalises to itself), then the oldest copy --
-    the original download, before the retries that collided with it.
+    no collision suffix (i.e. one that normalises to itself), then a file whose age
+    we could actually read, then the oldest copy -- the original download, before the
+    retries that collided with it. The group's first entry is kept; every other entry
+    is quarantined.
+
+    An unreadable mtime used to be recorded as float("inf"), which sorted the file
+    LAST and so made it the one quarantined -- moving the file we know least about,
+    on the strength of a stat we could not perform. It ranks first now: keep what
+    cannot be assessed, move what can. (Quarantine is recoverable, so this was never
+    destructive, only backwards.)
+
+    `known` is a separate component rather than a sentinel mtime deliberately.
+    Writing float("-inf") would rank it the same way, but by claiming the file is
+    the oldest -- encoding "unknown" as a plausible value, which is the shape of
+    every real defect found in this codebase. Unknown-ness outranking age is the
+    actual rule, so the tuple says so.
     """
     name = os.path.basename(path)
     try:
-        mtime = os.path.getmtime(path)
+        mtime, known = os.path.getmtime(path), True
     except OSError:
-        mtime = float("inf")
-    return (_normalise(name) != name, mtime, name)
+        mtime, known = 0.0, False
+    # Ascending sort: False (0) before True (1), so unassessable files rank first
+    # within their suffix class; among assessable ones, mtime still decides.
+    return (_normalise(name) != name, known, mtime, name)
 
 
 def find_redundant(folder):
@@ -68,10 +84,15 @@ def find_redundant(folder):
     something to remove. Groups are formed by normalised name first, then by content
     digest, so two copies under unrelated names are still caught. Folders with
     nothing redundant yield an empty list.
+
+    Raises OSError when the folder exists but cannot be listed; a folder that is
+    simply absent yields []. sweep_folders converts the former into a visible
+    count, because "[] — nothing redundant here" is otherwise indistinguishable
+    from "this folder was never actually looked at".
     """
     try:
         names = os.listdir(folder)
-    except OSError:
+    except FileNotFoundError:
         return []
     paths = [os.path.join(folder, n) for n in sorted(names)
              if _is_audio(n) and os.path.isfile(os.path.join(folder, n))]
@@ -146,10 +167,16 @@ def sweep_folders(roots, quarantine_dir, apply=False):
     `roots` are directories whose immediate children are album folders (the slskd
     download dir, needs_review_dir); each root is also scanned itself, since loose
     downloads land directly in the download dir. Returns a report dict with
-    "folders", "redundant" (files identified) and "moved" (files actually
-    quarantined -- always 0 when apply is False).
+    "folders", "redundant" (files identified), "moved" (files actually
+    quarantined -- always 0 when apply is False) and "unreadable" (folders that
+    could not be listed, so were never examined).
+
+    A folder that cannot be read is counted, logged and skipped rather than
+    silently treated as clean: the whole output of this tool is "here is what is
+    left to clean up", and a folder nobody could look at must not be reported as
+    having nothing in it.
     """
-    report = {"folders": 0, "redundant": 0, "moved": 0}
+    report = {"folders": 0, "redundant": 0, "moved": 0, "unreadable": 0}
     seen = set()
     for root in roots:
         if not root or not os.path.isdir(root):
@@ -159,13 +186,22 @@ def sweep_folders(roots, quarantine_dir, apply=False):
             candidates += [os.path.join(root, n) for n in sorted(os.listdir(root))
                            if os.path.isdir(os.path.join(root, n))]
         except OSError:
-            pass
+            # Not counted here: `candidates` still holds the root itself, and
+            # find_redundant(root) below fails on the same os.listdir, which is
+            # where this root gets its single entry in the tally.
+            logger.warning("Could not list %s; its album folders were not swept.",
+                           root, exc_info=True)
         for folder in candidates:
             real = os.path.realpath(folder)
             if real in seen:
                 continue
             seen.add(real)
-            groups = find_redundant(folder)
+            try:
+                groups = find_redundant(folder)
+            except OSError:
+                logger.warning("Could not read %s; skipping it.", folder, exc_info=True)
+                report["unreadable"] += 1
+                continue
             if not groups:
                 continue
             report["folders"] += 1
@@ -220,6 +256,14 @@ def main():
         "%d folder(s) with redundant audio, %d file(s) identified, %d moved.",
         report["folders"], report["redundant"], report["moved"],
     )
+    if report["unreadable"]:
+        # Not an all-clear: these were never examined, so the counts above are a
+        # lower bound, not the answer.
+        logger.warning(
+            "%d folder(s) could not be read and were NOT swept — the counts above "
+            "are a lower bound. See the warnings for which.", report["unreadable"],
+        )
+        return 1
     return 0
 
 

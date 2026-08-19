@@ -9,10 +9,14 @@ keeping the suite dependency-free for CI.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
 import tempfile
+import threading
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -166,6 +170,14 @@ class ArtistReadTest(_MainFixture):
 
 
 class AddArtistTest(_MainFixture):
+    def setUp(self):
+        super().setUp()
+        # POST /artists' name-resolution behaviour, which is the gate-OFF
+        # path: `SEEKR_PROVE_IDENTITY` is on by default since v2 and skips
+        # the name search entirely. Pinned so these keep testing what they
+        # were written to test — the fallback an operator can still select.
+        self.db.set_setting("config.SEEKR_PROVE_IDENTITY", "0")
+
     def _body(self, **kw):
         base = dict(source="discogs", source_artist_id="100",
                     name="New", discogs_id=100)
@@ -182,6 +194,20 @@ class AddArtistTest(_MainFixture):
         with self.assertRaises(HTTPException) as cm:
             main.add_artist(self._body())
         self.assertEqual(cm.exception.status_code, 409)
+
+    def test_cross_ref_409_still_backfills_and_still_carries_the_artist_id(self):
+        # The 409 branch raises before the result dict is read, so the backfill
+        # is only ever a side effect here — and the scan's _add_resolved_artist
+        # parses artist_id out of this body, so its shape must not drift.
+        mb = "aabb1d9f-be12-45b3-a84d-a1fc3e8181fd"
+        existing = self._add_artist("DJ Tiësto", sid="6197", discogs_id=6197)
+        with self.assertRaises(HTTPException) as cm:
+            main.add_artist(self._body(
+                source="musicbrainz", source_artist_id=mb, name="Tiësto",
+                discogs_id=6197, mb_id=mb))
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(cm.exception.detail["artist_id"], existing)
+        self.assertEqual(self.db.get_artist(existing)["mb_id"], mb)
 
     def test_ok_path_triggers_sync(self):
         # The initial sync now runs inside sync.add_and_sync_artist, so patch
@@ -212,6 +238,14 @@ class AddArtistTest(_MainFixture):
                 seen.append(name)
                 return None
 
+            def search_artist_candidates(self, name):
+                # The MB half of the resolve chain goes through the guard
+                # now, which searches instead of resolving. Same question
+                # being asked, so the same recording — no candidates keeps
+                # the outcome ("nothing attached") identical.
+                seen.append(name)
+                return []
+
         main.sources = _FakeSources(
             musicbrainz=_RecordingClient(), deezer=_RecordingClient(),
         )
@@ -224,6 +258,57 @@ class AddArtistTest(_MainFixture):
         self.assertEqual(
             self.db.get_artist(res["artist_id"])["name"], "Dubstar (2)"
         )
+
+
+class AddArtistOriginsTest(_MainFixture):
+    """POST /artists' `origins`. Without it every id posted to this endpoint
+    is recorded 'supplied', which is right for the UI Add page but wrong for
+    the `seekr` scan's Discogs NAME-search fallback — the one client that
+    posts a guess. A guess stored as a fact is the defect the origin columns
+    exist to prevent."""
+
+    def _sync_report(self):
+        return SimpleNamespace(albums_synced=1, tracks_fetched=0,
+                               artist_name="New", errors=[])
+
+    def _add(self, **kw):
+        body = main.ArtistAddRequest(
+            source="discogs", source_artist_id="100", name="New",
+            discogs_id=100, **kw)
+        with patch.object(sync, "sync_artist", return_value=self._sync_report()):
+            return main.add_artist(body)
+
+    def _origin(self, artist_id, column):
+        with self.db._ro() as conn:
+            return conn.execute(
+                f"SELECT {column}_origin AS o FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()["o"]
+
+    def test_omitted_origins_means_supplied(self):
+        res = self._add()
+        self.assertEqual(self._origin(res["artist_id"], "discogs_id"),
+                         "supplied")
+
+    def test_a_name_resolved_id_is_recorded_as_a_guess(self):
+        res = self._add(origins={"discogs_id": "name"})
+        self.assertEqual(self._origin(res["artist_id"], "discogs_id"), "name")
+
+    def test_an_unknown_origin_is_rejected_at_the_boundary(self):
+        # A Literal, so pydantic answers this with a 422 rather than letting
+        # an unvalidated word reach a column name interpolated into SQL.
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="discogs", source_artist_id="100", name="New",
+                discogs_id=100, origins={"discogs_id": "vibes"})
+
+    def test_an_unknown_column_is_rejected_at_the_boundary(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="discogs", source_artist_id="100", name="New",
+                discogs_id=100, origins={"profile": "name"})
 
 
 class AddArtistWantScopeTest(_MainFixture):
@@ -474,6 +559,245 @@ class SourceLookupTest(_MainFixture):
         self.assertEqual(cm.exception.status_code, 404)
 
 
+class MusicBrainzReleaseGroupXrefTest(_MainFixture):
+    """The cross-namespace bridge the scan uses when a collection folder's
+    MusicBrainz id can't match a Seekr row sourced from Deezer or Discogs.
+    MB carries the links; this exposes them as the ids Seekr stores."""
+
+    UUID = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+
+    def _rg(self, *urls):
+        return {
+            "id": self.UUID, "title": "Forever",
+            "relations": [{"type": "free streaming", "url": {"resource": u}}
+                          for u in urls],
+        }
+
+    def test_extracts_deezer_and_discogs_ids(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.deezer.com/album/8244766",
+            "https://www.discogs.com/master/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["deezer_album_id"], 8244766)
+        self.assertEqual(got["discogs_master_id"], 751852)
+        self.assertEqual(got["title"], "Forever")
+
+    def test_tolerates_locale_prefixes_and_slugs(self):
+        # MB stores whatever URL the editor pasted: Deezer localises the path
+        # and Discogs appends a title slug.
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.deezer.com/en/album/8244766",
+            "https://www.discogs.com/de/master/751852-Alesso-Forever",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["deezer_album_id"], 8244766)
+        self.assertEqual(got["discogs_master_id"], 751852)
+
+    def test_a_discogs_release_link_is_not_a_master(self):
+        # The id spaces are different, so a /release/ link must never reach
+        # discogs_master_id. It is now reported separately instead.
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/release/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertIsNone(got["discogs_master_id"])
+        self.assertEqual(got["discogs_release_id"], 751852)
+
+    def test_release_link_tolerates_locale_and_slug(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/de/release/751852-Alesso-Forever",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["discogs_release_id"], 751852)
+
+    def test_master_link_does_not_populate_the_release_id(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg(
+            "https://www.discogs.com/master/751852",
+        )))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(got["discogs_master_id"], 751852)
+        self.assertIsNone(got["discogs_release_id"])
+
+    def test_no_links_yields_nulls_not_404(self):
+        # A release group with no external links is a valid answer: the bridge
+        # simply can't help this album. 404 would read as "bad id".
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=self._rg()))
+        got = main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertIsNone(got["deezer_album_id"])
+        self.assertIsNone(got["discogs_master_id"])
+        self.assertIsNone(got["discogs_release_id"])
+
+    def test_invalid_uuid_400(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group("../etc/passwd")
+        self.assertEqual(cm.exception.status_code, 400)
+
+    def test_unknown_release_group_404(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_body=None))
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_upstream_failure_502(self):
+        main.sources = _FakeSources(musicbrainz=_FakeClient(get_raises=True))
+        with self.assertRaises(HTTPException) as cm:
+            main.lookup_musicbrainz_release_group(self.UUID)
+        self.assertEqual(cm.exception.status_code, 502)
+
+
+class ReleaseGroupBackfillTest(_MainFixture):
+    """The scan writes back the release-group id it had to resolve through the
+    bridge, so the next scan binds on the id tier directly instead of paying the
+    lookup again. Riding on the own POST it already sends keeps it free."""
+
+    RG = "84e0fefe-ab7e-414c-a7d1-707ef357f3a4"
+
+    def setUp(self):
+        super().setUp()
+        self.aid = self._add_artist(monitor_mode="all")
+        # Deezer-sourced rows: no mb_release_group_id, which is exactly the
+        # shape the bridge exists for (half the production library looks like
+        # this).
+        self.db.upsert_albums(self.aid, [
+            {"title": "Forever", "year": 2015, "thumb": None,
+             "release_type": "Album", "source": "deezer", "source_priority": 2,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": 8244766},
+            {"title": "Other", "year": 2016, "thumb": None,
+             "release_type": "Album", "source": "deezer", "source_priority": 2,
+             "discogs_master_id": None, "mb_release_group_id": None,
+             "deezer_album_id": 999},
+        ])
+        rows = self.db.get_albums_for_artist(self.aid)
+        self.album = next(a for a in rows if a["title"] == "Forever")
+        self.other = next(a for a in rows if a["title"] == "Other")
+
+    def test_own_persists_the_release_group_id(self):
+        main.mark_owned(self.album["id"],
+                        main.AlbumOwnRequest(mb_release_group_id=self.RG))
+        got = self.db.get_album(self.album["id"])
+        self.assertEqual(got["mb_release_group_id"], self.RG)
+        self.assertEqual(got["owned"], 1)
+
+    def test_bulk_own_persists_the_release_group_id(self):
+        main.mark_owned_bulk(main.AlbumOwnBulkRequest(items=[
+            main.AlbumOwnBulkItem(album_id=self.album["id"],
+                                  mb_release_group_id=self.RG),
+        ]))
+        self.assertEqual(
+            self.db.get_album(self.album["id"])["mb_release_group_id"], self.RG)
+
+    def test_an_existing_release_group_id_is_never_overwritten(self):
+        # The row's own sync-time id is authoritative; a bridge-resolved one is
+        # an inference. Never let the inference win.
+        self.db.set_album_release_group_id(self.album["id"], "aaaaaaaa-bbbb-"
+                                           "cccc-dddd-eeeeeeeeeeee")
+        main.mark_owned(self.album["id"],
+                        main.AlbumOwnRequest(mb_release_group_id=self.RG))
+        self.assertEqual(self.db.get_album(self.album["id"])["mb_release_group_id"],
+                         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+    def test_a_release_group_already_held_by_a_sibling_is_refused(self):
+        # Two rows of one artist claiming the same release group makes the id
+        # tier ambiguous — it would bind whichever the query returned first.
+        self.db.set_album_release_group_id(self.other["id"], self.RG)
+        ok = self.db.set_album_release_group_id(self.album["id"], self.RG)
+        self.assertFalse(ok)
+        self.assertIsNone(self.db.get_album(self.album["id"])["mb_release_group_id"])
+
+    def test_own_without_a_release_group_id_is_unchanged(self):
+        main.mark_owned(self.album["id"], main.AlbumOwnRequest(path="A/B (2015)"))
+        got = self.db.get_album(self.album["id"])
+        self.assertIsNone(got["mb_release_group_id"])
+        self.assertEqual(got["path"], "A/B (2015)")
+
+    def test_a_malformed_release_group_id_is_rejected(self):
+        with self.assertRaises(HTTPException) as cm:
+            main.mark_owned(self.album["id"],
+                            main.AlbumOwnRequest(mb_release_group_id="not-a-uuid"))
+        self.assertEqual(cm.exception.status_code, 422)
+
+
+class GlobalIdTierWireContractTest(_MainFixture):
+    """Server and CLI halves of the global id tier, joined.
+
+    Both halves are unit-tested against fakes, which proves neither speaks
+    the other's language. This drives the REAL scan tier against the REAL
+    endpoint and the REAL database, so a drift in a query-parameter name, a
+    type coercion, or the response shape fails here rather than in
+    production. It is the cheapest stand-in for a live server.
+    """
+
+    def setUp(self):
+        super().setUp()
+        loader = SourceFileLoader(
+            "_seekr_cli_wire", str(Path(__file__).resolve().parent.parent / "seekr"))
+        spec = importlib.util.spec_from_loader("_seekr_cli_wire", loader)
+        self.cli = importlib.util.module_from_spec(spec)
+        sys.modules["_seekr_cli_wire"] = self.cli
+        loader.exec_module(self.cli)
+
+        # The release is filed under artist B; the folder bound to artist A.
+        self.a = self._add_artist(name="Captain Hook")
+        self.b = self._add_artist(name="Freedom Fighters", sid="2")
+        self.db.upsert_albums(self.b, [{
+            "title": "Marshmallows", "year": 2016, "thumb": None,
+            "release_type": "Album", "source": "deezer", "source_priority": 0,
+            "discogs_master_id": None, "mb_release_group_id": None,
+            "deezer_album_id": 555,
+        }])
+
+    def _ctx(self):
+        outer = self
+
+        class _RealServerClient:
+            """get() goes straight into the FastAPI handler."""
+
+            def get(self, path, *, tolerate=(), **params):
+                assert path == "/albums/by-source-id", path
+                try:
+                    return main.albums_by_source_id(**params)
+                except HTTPException as exc:
+                    return outer.cli._RequestFailed(exc.status_code, exc.detail)
+
+        return self.cli._CollectionCtx(
+            client=_RealServerClient(), dry_run=False, monitor_mode="none",
+            monitored_by_discogs={}, monitored_by_mb={}, monitored_by_deezer={},
+            monitored_by_name={}, monitored_lock=threading.Lock(), stats={},
+            stats_lock=threading.Lock(), unmatched=[],
+            unmatched_lock=threading.Lock(),
+        )
+
+    def test_the_tier_finds_the_row_through_the_real_endpoint(self):
+        meta = self.cli.AlbumMeta(
+            title="Marshmallows", year=2016, path="x", tag_album_ids=["555"])
+        found = self.cli._match_album_via_global_id(self._ctx(), meta)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["title"], "Marshmallows")
+        # The response must carry everything _record_match reads.
+        for key in ("id", "title", "owned", "artist_id"):
+            self.assertIn(key, found[0])
+
+    def test_a_discogs_shaped_release_group_does_not_500(self):
+        # beets sends the Discogs master id and the literal "0" in the
+        # MusicBrainz-named field constantly. The CLI must never put those on
+        # the wire, and if it ever does the server must 422, not blow up.
+        meta = self.cli.AlbumMeta(
+            title="Marshmallows", year=2016, path="x",
+            mb_release_group_ids=["0", "981863"])
+        ctx = self._ctx()
+        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
+        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+
+    def test_an_unknown_id_is_a_clean_miss_not_an_error(self):
+        meta = self.cli.AlbumMeta(
+            title="Nothing", year=2000, path="x", tag_album_ids=["999999"])
+        ctx = self._ctx()
+        self.assertEqual(self.cli._match_album_via_global_id(ctx, meta), [])
+        self.assertIsNone(ctx.stats.get("album_global_id_api_failures"))
+
+
 class AlbumEndpointsTest(_MainFixture):
     def setUp(self):
         super().setUp()
@@ -484,6 +808,28 @@ class AlbumEndpointsTest(_MainFixture):
             "mb_release_group_id": None, "deezer_album_id": None,
         }])
         self.album_id = self.db.get_albums_for_artist(self.aid)[0]["id"]
+
+    def test_albums_by_source_id_finds_it_regardless_of_artist(self):
+        rows = main.albums_by_source_id(discogs_master_id=1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "A")
+        self.assertEqual(rows[0]["artist_id"], self.aid)
+
+    def test_albums_by_source_id_unknown_returns_empty(self):
+        self.assertEqual(main.albums_by_source_id(deezer_album_id=42), [])
+
+    def test_albums_by_source_id_requires_at_least_one_id(self):
+        # Without this a bare call would return a slice of the whole library.
+        with self.assertRaises(HTTPException) as cm:
+            main.albums_by_source_id()
+        self.assertEqual(cm.exception.status_code, 422)
+
+    def test_albums_by_source_id_rejects_a_non_uuid_release_group(self):
+        # beets writes the Discogs master id (or "0") into its
+        # MusicBrainz-named field, so junk reaches this endpoint routinely.
+        with self.assertRaises(HTTPException) as cm:
+            main.albums_by_source_id(mb_release_group_id="981863")
+        self.assertEqual(cm.exception.status_code, 422)
 
     def test_artist_albums_404(self):
         with self.assertRaises(HTTPException):
@@ -901,5 +1247,126 @@ class DownloaderRouteTest(_MainFixture):
         self.assertEqual(resp.status_code, 502)
 
 
+class ReferenceSetAcceptanceTest(unittest.TestCase):
+    """A3/D12: POST /artists is where identity is decided, so it is where the
+    evidence has to arrive. Threaded through and logged here; A5 is what will
+    actually consult it."""
+
+    def _post(self, **body):
+        payload = {"source": "musicbrainz", "source_artist_id": "mb-1",
+                   "name": "Videoclub"}
+        payload.update(body)
+        with patch.object(main, "add_and_sync_artist") as add:
+            add.return_value = {"status": "added", "artist_id": 7,
+                                "albums_synced": 0}
+            main.add_artist(main.ArtistAddRequest(**payload))
+        return add.call_args.kwargs
+
+    def test_a_reference_set_reaches_add_and_sync_artist(self):
+        kwargs = self._post(reference_set={
+            "version": 1, "origin": "files",
+            "releases": [{"title": "Euphories", "barcode": "724384960629"}],
+        })
+        self.assertEqual(
+            kwargs["reference_set"]["releases"][0]["barcode"], "724384960629")
+
+    def test_absent_reference_set_passes_none(self):
+        """Every existing caller omits it; they must be unaffected."""
+        self.assertIsNone(self._post()["reference_set"])
+
+    def test_none_valued_fields_are_stripped_before_the_hop(self):
+        """exclude_none keeps the payload the shape referenceset.normalize
+        produces -- a key present-but-null is not the same as absent, and A5
+        reads presence."""
+        kwargs = self._post(reference_set={
+            "version": 1, "origin": "files",
+            "releases": [{"title": "X", "isrc": "GBDUW0000059"}],
+        })
+        release = kwargs["reference_set"]["releases"][0]
+        self.assertNotIn("barcode", release)
+        self.assertEqual(release["isrc"], "GBDUW0000059")
+
+    def test_a_junk_reference_set_is_rejected_by_validation(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError):
+            main.ArtistAddRequest(
+                source="musicbrainz", source_artist_id="mb-1", name="V",
+                reference_set={"releases": "not-a-list"})
+
+
+class ReferenceSetThreadingTest(unittest.TestCase):
+    """add_and_sync_artist accepts the parameter without consulting it."""
+
+    def test_signature_accepts_reference_set(self):
+        import inspect
+        params = inspect.signature(sync.add_and_sync_artist).parameters
+        self.assertIn("reference_set", params)
+        self.assertIsNone(params["reference_set"].default,
+                          "must default to None so existing callers are safe")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class DropIfEmptyAcceptanceTest(_MainFixture):
+    """C70: the guard that drops an artist whose sync found no releases at all
+    is opt-in, and until now `POST /artists` was the one door that could not
+    ask for it. The 2026-08-05 production scan created 64 rows and 17 of them
+    are empty shells; the whole rest of the database holds none.
+
+    Opt-in stays opt-in. sync.py's recorded reason is that "found nothing"
+    only means "wrong artist" when something GUESSED the identity -- the scan
+    resolves folder names in bulk and is a guesser, the Add page was handed an
+    artist a human picked. So the flag is per-request and defaults False.
+    """
+
+    def _post(self, *, result=None, **body):
+        payload = {"source": "musicbrainz", "source_artist_id": "mb-1",
+                   "name": "Videoclub"}
+        payload.update(body)
+        with patch.object(main, "add_and_sync_artist") as add:
+            add.return_value = result or {
+                "status": "ok", "existed_by": None, "artist_id": 7,
+                "albums_synced": 3, "tracks_fetched": 0,
+            }
+            response = main.add_artist(main.ArtistAddRequest(**payload))
+        return add.call_args.kwargs, response
+
+    def test_drop_if_empty_reaches_add_and_sync_artist(self):
+        kwargs, _ = self._post(drop_if_empty=True)
+        self.assertIs(kwargs["drop_if_empty"], True)
+
+    def test_absent_drop_if_empty_defaults_false(self):
+        """Every existing caller omits it, and the Add page must keep the
+        artist a human picked. Refusing that is a separate decision."""
+        kwargs, _ = self._post()
+        self.assertIs(kwargs["drop_if_empty"], False)
+
+    def test_an_empty_verdict_is_reported_as_status_empty(self):
+        _, response = self._post(drop_if_empty=True, result={
+            "status": "empty", "existed_by": None, "artist_id": 4242,
+            "albums_synced": 0, "tracks_fetched": 0, "cross_refs_written": {},
+        })
+        self.assertEqual(response["status"], "empty")
+
+    def test_an_empty_verdict_reports_no_artist_id(self):
+        """sync returns the id the row briefly held, for logging only -- it no
+        longer exists. Handing it to a client invites a write against a
+        deleted row."""
+        _, response = self._post(drop_if_empty=True, result={
+            "status": "empty", "existed_by": None, "artist_id": 4242,
+            "albums_synced": 0, "tracks_fetched": 0, "cross_refs_written": {},
+        })
+        self.assertIsNone(response["artist_id"])
+
+    def test_an_empty_verdict_never_reaches_the_want_scope(self):
+        """_apply_want_scope dereferences artist_id and would want albums on a
+        row that was just deleted."""
+        with patch.object(main, "_apply_want_scope") as want:
+            self._post(drop_if_empty=True, want="all", result={
+                "status": "empty", "existed_by": None, "artist_id": 4242,
+                "albums_synced": 0, "tracks_fetched": 0,
+                "cross_refs_written": {},
+            })
+        want.assert_not_called()

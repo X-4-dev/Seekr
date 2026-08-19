@@ -1,6 +1,29 @@
 {% extends "base.html" %}
 {% block title %}Empty artists — seekr{% endblock %}
 {% block content %}
+{# Every bucket carries the same header furniture — a live "n selected" tally
+   and the show/hide toggle — so it lives in one macro rather than four copies.
+   `slug` only has to be unique on the page; it wires the button's
+   aria-controls to its own collapsible body. #}
+{% macro bucket_head(title, count, slug) -%}
+<header class="env-section__head">
+  <h2>{{ title }} ({{ count }})</h2>
+  {%- if count %}
+  <div class="bucket__head-actions">
+    {# Every row renders checked, so the server-side tally is already correct;
+       the change handler below keeps it honest from there. It matters because
+       a collapsed list is acted on by buttons the operator can't see until
+       they expand it. #}
+    <span class="env-count js-select-count">{{ count }} selected</span>
+    <button type="button" class="link bucket-toggle" aria-expanded="false"
+            aria-controls="{{ slug }}-body" title="Show or hide this list">
+      <span class="bucket-caret" aria-hidden="true"></span>
+      <span class="bucket-toggle__label">Show list</span>
+    </button>
+  </div>
+  {%- endif %}
+</header>
+{%- endmacro %}
 <h1>Empty artists</h1>
 <p class="lead">
   Artists carrying no useful albums, split by the remedy that fits. Re-syncable
@@ -12,12 +35,17 @@
 
 {% include "_empty_sweep_status.html" %}
 
-<section class="env-section">
-  <header class="env-section__head"><h2>Re-syncable ({{ resyncable|length }})</h2></header>
+{# Each bucket starts collapsed: these lists run to hundreds of rows and the
+   page is a switchboard, not a report. The collapsible body holds the whole
+   form — table AND action buttons — so "Delete selected" can never be pressed
+   against a list that hasn't been opened. #}
+<section class="env-section bucket collapsed">
+  {{ bucket_head("Re-syncable", resyncable|length, "resyncable") }}
   <p class="muted">Zero albums and linked to a source, but not yet successfully
     synced — a sync sweep pulls the discography and marks the popular releases
     wanted.</p>
   {% if resyncable %}
+  <div class="bucket__body" id="resyncable-body">
   {# Native action is the delete (plain POST -> 303 -> clean browser nav, the
      same convention as artist_detail/users delete). The sweep button carries
      its own hx-post so htmx handles it as a partial swap; a delete instead
@@ -27,95 +55,124 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <thead><tr><th class="pick"><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
       <tbody>
         {% for a in resyncable %}
         <tr>
-          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
           <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
           <td class="muted">
             {% if a.discogs_id %}Discogs {% endif %}
             {% if a.mb_id %}MusicBrainz {% endif %}
             {% if a.deezer_id %}Deezer{% endif %}
           </td>
-          <td class="muted">{{ a.synced_at or '—' }}</td>
+          {# Date only, the same slice the users table takes off created_at.
+             The stored value is a full ISO timestamp; rendering it whole put
+             microseconds and an offset in a column scanned for "when". #}
+          <td class="muted date" title="{{ a.synced_at or '' }}">{{ a.synced_at[:10] if a.synced_at else '—' }}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
-    <button type="submit" formaction="/ui/empty-artists/sync-sweep"
-            hx-post="/ui/empty-artists/sync-sweep"
-            hx-target="#empty-sweep-status" hx-swap="outerHTML">Sync sweep (selected)</button>
-    <button type="submit" class="danger"
-            onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+    <div class="sweep-controls">
+      <button type="submit" formaction="/ui/empty-artists/sync-sweep"
+              hx-post="/ui/empty-artists/sync-sweep"
+              hx-target="#empty-sweep-status" hx-swap="outerHTML">Sync sweep (selected)</button>
+      {# data-confirm sits on the BUTTON, not the form: this form carries two
+         submit buttons (sync sweep, delete) and only the delete needs
+         confirming. base.html reads the submitter's attribute first. #}
+      <button type="submit" class="danger"
+              data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
+    </div>
   </form>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  </div>
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
-<section class="env-section">
-  <header class="env-section__head"><h2>Dead at source ({{ dead|length }})</h2></header>
+<section class="env-section bucket collapsed">
+  {{ bucket_head("Dead at source", dead|length, "dead") }}
   <p class="muted">A completed sync returned no releases from the source — usually
     a wrong or empty artist link (e.g. a name bound to the wrong MusicBrainz
     entity). Re-syncing won't help; delete them.</p>
   {% if dead %}
+  <div class="bucket__body" id="dead-body">
   <form method="post" action="/ui/empty-artists/delete">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
+      <thead><tr><th class="pick"><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Sources</th><th>Last synced</th></tr></thead>
       <tbody>
         {% for a in dead %}
         <tr>
-          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
           <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
           <td class="muted">
             {% if a.discogs_id %}Discogs {% endif %}
             {% if a.mb_id %}MusicBrainz {% endif %}
             {% if a.deezer_id %}Deezer{% endif %}
           </td>
-          <td class="muted">{{ a.synced_at or '—' }}</td>
+          {# Date only, the same slice the users table takes off created_at.
+             The stored value is a full ISO timestamp; rendering it whole put
+             microseconds and an offset in a column scanned for "when". #}
+          <td class="muted date" title="{{ a.synced_at or '' }}">{{ a.synced_at[:10] if a.synced_at else '—' }}</td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
-    <button type="submit" class="danger" onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+    <div class="sweep-controls">
+      <button type="submit" class="danger" data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
+    </div>
   </form>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  </div>
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
-<section class="env-section">
-  <header class="env-section__head"><h2>Phantom ({{ phantom|length }})</h2></header>
+<section class="env-section bucket collapsed">
+  {{ bucket_head("Phantom", phantom|length, "phantom") }}
   <p class="muted">Zero albums and no source link — re-syncing can't help.</p>
   {% if phantom %}
+  <div class="bucket__body" id="phantom-body">
   <form method="post" action="/ui/empty-artists/delete">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th></tr></thead>
+      <thead><tr><th class="pick"><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th></tr></thead>
       <tbody>
         {% for a in phantom %}
         <tr>
-          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
           <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
     </div>
-    <button type="submit" class="danger" onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+    <div class="sweep-controls">
+      <button type="submit" class="danger" data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
+    </div>
   </form>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  </div>
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
-<section class="env-section">
-  <header class="env-section__head"><h2>Empty shells ({{ shells|length }})</h2></header>
+<section class="env-section bucket collapsed">
+  {{ bucket_head("Empty shells", shells|length, "shells") }}
   <p class="muted">Has releases but you own none — add them to the Wanted list.
     <em>Want</em> chooses how much: the popular releases only, or the whole
-    unowned discography. Tick <em>Resync discography first</em> to refresh the
-    release list from the source before marking anything.</p>
+    unowned discography. <em>Top tracks</em> sets how many of an artist's
+    most-streamed tracks decide what counts as popular. Tick <em>Resync
+    discography first</em> to refresh the release list from the source before
+    marking anything.</p>
   {% if shells %}
+  <div class="bucket__body" id="shells-body">
   {# Native action is the delete (plain POST -> 303 -> clean browser nav); the
      add-to-Wanted button carries its own hx-post for the partial swap. See the
      re-syncable form above for the rationale. #}
@@ -123,11 +180,11 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="table-scroll">
     <table class="albums">
-      <thead><tr><th><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Releases</th></tr></thead>
+      <thead><tr><th class="pick"><input type="checkbox" class="js-select-all" checked aria-label="Select or deselect all in this list" title="Select/deselect all"></th><th>Artist</th><th>Releases</th></tr></thead>
       <tbody>
         {% for a in shells %}
         <tr>
-          <td><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
+          <td class="pick"><input type="checkbox" name="ids" value="{{ a.id }}" checked></td>
           <td><a href="/ui/artists/{{ a.id }}">{{ a.name }}</a></td>
           <td class="muted">{{ a.release_count }}</td>
         </tr>
@@ -135,26 +192,47 @@
       </tbody>
     </table>
     </div>
-    {# Both controls sit inside this form, so htmx serialises them alongside
-       the row ids — no extra JS needed to get them onto the POST. #}
-    <label class="sweep-option" title="What to mark Wanted for each selected artist">
-      <span>Want</span>
-      <select name="want_scope">
-        <option value="popular" selected>Popular releases only</option>
-        <option value="all">Whole discography</option>
-      </select>
-    </label>
-    <label class="sweep-option" title="Pull each artist's discography from its source before marking releases wanted (spends extra source calls)">
-      <input type="checkbox" name="resync" value="on">
-      <span>Resync discography first</span>
-    </label>
-    <button type="submit" formaction="/ui/empty-artists/want"
-            hx-post="/ui/empty-artists/want"
-            hx-target="#empty-sweep-status" hx-swap="outerHTML">Add selected to Wanted</button>
-    <button type="submit" class="danger"
-            onclick="return confirm('Delete the selected artists?')">Delete selected</button>
+    {# All of these sit inside the form, so htmx serialises them alongside the
+       row ids — no extra JS needed to get them onto the POST. The flex row is
+       what keeps labels and buttons on one line: as bare inline siblings the
+       taller select/number inputs pushed their labels off the buttons' text
+       baseline. #}
+    <div class="sweep-controls">
+      <label class="sweep-option" title="What to mark Wanted for each selected artist">
+        <span>Want</span>
+        <select name="want_scope">
+          <option value="popular" selected>Popular releases only</option>
+          <option value="all">Whole discography</option>
+        </select>
+      </label>
+      {# The importers' top-N control, same 1-100 range and same prefill from
+         SEEKR_POPULAR_TRACKS_DEFAULT. Only the popular scope consults it, so
+         it disables itself when Want is set to the whole discography. #}
+      <label class="sweep-option js-top-n" title="How many of the artist's top tracks decide what counts as popular — their albums are the ones marked wanted">
+        <span>Top tracks</span>
+        <input type="number" name="popular_top_n"
+               value="{{ popular_default }}" min="1" max="100">
+      </label>
+      <label class="sweep-option" title="Pull each artist's discography from its source before marking releases wanted (spends extra source calls)">
+        <input type="checkbox" name="resync" value="on">
+        <span>Resync discography first</span>
+      </label>
+      {# Grouped so the pair wraps together: this row is wide enough that the
+         two buttons would otherwise split across lines, stranding the
+         destructive one on its own. #}
+      <div class="sweep-actions">
+        <button type="submit" formaction="/ui/empty-artists/want"
+                hx-post="/ui/empty-artists/want"
+                hx-target="#empty-sweep-status" hx-swap="outerHTML">Add selected to Wanted</button>
+        <button type="submit" class="danger"
+                data-confirm="Delete the selected artists? This cannot be undone.">Delete selected</button>
+      </div>
+    </div>
   </form>
-  {% else %}<p class="muted">None.</p>{% endif %}
+  </div>
+  {# A `.empty` box, not bare prose: this page is four buckets and the eye
+     needs to see at a glance which of them have nothing in them. #}
+  {% else %}<div class="empty">Nothing in this bucket.</div>{% endif %}
 </section>
 
 <script>
@@ -175,17 +253,63 @@
       head.checked = rows.length > 0 && checked === rows.length;
       head.indeterminate = checked > 0 && checked < rows.length;
     }
+    // The section header's running tally. A collapsed list is still submitted
+    // in full, so this is the only on-screen answer to "how many will that
+    // button touch?" without expanding.
+    function syncCount(table) {
+      var section = table.closest(".bucket");
+      var out = section && section.querySelector(".js-select-count");
+      if (!out) return;
+      var rows = rowsIn(table);
+      var checked = rows.filter(function (r) { return r.checked; }).length;
+      out.textContent = checked + " selected";
+    }
+    // Top-N only means anything for the popular scope; leaving it live under
+    // "Whole discography" would imply it still had a say.
+    function syncTopN(form) {
+      var scope = form.querySelector('select[name="want_scope"]');
+      var opt = form.querySelector(".js-top-n");
+      if (!scope || !opt) return;
+      var off = scope.value === "all";
+      opt.classList.toggle("disabled", off);
+      var input = opt.querySelector('input[type="number"]');
+      if (input) input.disabled = off;
+    }
+
+    document.addEventListener("click", function (e) {
+      var t = e.target;
+      if (!t || !t.closest) return;
+      var btn = t.closest(".bucket-toggle");
+      if (!btn) return;
+      var section = btn.closest(".bucket");
+      if (!section) return;
+      var collapsed = section.classList.toggle("collapsed");
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      var label = btn.querySelector(".bucket-toggle__label");
+      if (label) label.textContent = collapsed ? "Show list" : "Hide list";
+    });
+
     document.addEventListener("change", function (e) {
       var t = e.target;
       if (!t || !t.closest) return;
       if (t.classList.contains("js-select-all")) {
         var table = t.closest("table");
-        if (table) rowsIn(table).forEach(function (r) { r.checked = t.checked; });
+        if (table) {
+          rowsIn(table).forEach(function (r) { r.checked = t.checked; });
+          syncCount(table);
+        }
       } else if (t.type === "checkbox" && t.name === "ids") {
         var owner = t.closest("table");
-        if (owner) syncHeader(owner);
+        if (owner) { syncHeader(owner); syncCount(owner); }
+      } else if (t.name === "want_scope") {
+        var form = t.closest("form");
+        if (form) syncTopN(form);
       }
     });
+
+    // The scope select can be restored by the browser on a back/reload, so
+    // settle the top-N control against whatever it actually reads now.
+    document.querySelectorAll(".bucket form").forEach(syncTopN);
   })();
 </script>
 {% endblock %}

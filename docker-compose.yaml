@@ -44,7 +44,16 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      # Must cover schema migrations, which run on every boot before the app
+      # listens. Measured 2026-07-29 on the production catalogue (1.41M albums,
+      # 2 GB file): m019+m020+m021 together took 29 s, and the m021 FTS backfill
+      # alone indexes 1.41M rows. 10 s did not cover that at all.
+      #
+      # start_period only suppresses *early* failures — it does not delay the
+      # first check (interval does) — so a generous value costs nothing but the
+      # time to notice a genuinely dead boot, which interval x retries already
+      # dominates. 90 s leaves room for a slower disk or a future backfill.
+      start_period: 90s
     # Drop all Linux capabilities — the app runs as non-root and binds a
     # high port (8000), so it needs none of them.
     cap_drop:

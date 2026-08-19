@@ -62,15 +62,18 @@ class _PendingImport:
 
     `done` is set by whichever thread ran the batch containing this album; `error`
     carries the RuntimeError that thread hit, to be re-raised on the owning thread
-    so the caller's contract is unchanged.
+    so the caller's contract is unchanged. `tag` is the line beets wrote about this
+    album in the `-l` log during that run ("skip", "duplicate-keep", ...) or None if
+    it wrote none — the only thing that distinguishes a duplicate from a weak match.
     """
 
-    __slots__ = ("folder", "done", "error")
+    __slots__ = ("folder", "done", "error", "tag")
 
     def __init__(self, folder):
         self.folder = folder
         self.done = threading.Event()
         self.error = None
+        self.tag = None
 
 # Image-baked beets config (copied in by the Dockerfile). The wrapper seeds it into
 # beets_config_dir on demand so `beet` always runs against a configured dir even
@@ -275,9 +278,81 @@ def review_queue_snapshot(review_dir):
     return result
 
 
-def _invoke_beets(folders, config_dir, budget=None):
+def _log_size(log_path):
+    """Byte offset of the end of the needs-review log, or None when it can't be read.
+
+    0 means "the log does not exist yet" — a real answer, and the usual one on a
+    first run. An OS error is NOT that answer, and must not share its value:
+    reporting 0 for a log that exists but could not be sized makes _assign_tags
+    read the whole append-only file from byte 0 and apply a line from an EARLIER
+    run as this run's verdict (see its docstring — reading only the bytes this run
+    appended is the entire point). That verdict decides whether an album is
+    diverted to duplicates_dir, where an operator never reviews it again, or
+    parked in needs_review_dir.
+
+    None means "offset unknown", which _assign_tags degrades to assigning no tags
+    at all — the outcome the module already documents as safe.
     """
-    Run one `beet import -q` over `folders` and return the CompletedProcess.
+    try:
+        return os.path.getsize(log_path)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        logger.warning(
+            "beets: could not size %s; this run's import tags will be skipped "
+            "rather than risk reading an earlier run's verdict.",
+            log_path, exc_info=True,
+        )
+        return None
+
+
+def _assign_tags(entries, log_path, offset):
+    """Record on each entry the tag beets wrote for it after byte `offset`.
+
+    The log is append-only and deliberately never pruned, so the same album can
+    appear in it from earlier runs with a different outcome. Reading only the bytes
+    THIS run appended is what keeps a stale line from being read as today's verdict.
+
+    Matching is by exact path first and folder basename second: beets logs the path
+    it was handed, so the exact match is the normal case, and the basename fallback
+    absorbs any normalising it may do without needing to predict it. A line that is
+    not about an album (beets' "import started ..." banner) yields a key no staging
+    folder matches, so it costs nothing to leave in.
+
+    Best-effort — a log that cannot be read leaves every tag None, which classifies
+    as it did before any of this existed. `offset` is None when _log_size could not
+    determine where this run's lines start; reading from 0 in that case would
+    resurrect an earlier run's tag, so no tag is assigned at all.
+    """
+    if offset is None:
+        return
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+    except OSError:
+        logger.debug("beets: could not read %s for import tags", log_path, exc_info=True)
+        return
+    by_path, by_base = {}, {}
+    for raw in chunk.decode("utf-8", "replace").splitlines():
+        tag, _, path = raw.strip().partition(" ")
+        path = path.strip()
+        if not path:
+            continue
+        by_path[path] = tag
+        by_base[os.path.basename(os.path.normpath(path))] = tag
+    for entry in entries:
+        entry.tag = by_path.get(entry.folder) or by_base.get(
+            os.path.basename(os.path.normpath(entry.folder)))
+
+
+def _invoke_beets(entries, config_dir, budget=None):
+    """
+    Run one `beet import -q` over `entries`' folders and return the CompletedProcess.
+
+    Also records each entry's `-l` log tag for the run (see _assign_tags), which is
+    how a duplicate — an album beets skipped because the library already has it — is
+    told apart from a weak match. Both leave the audio sitting in staging.
 
     `budget` further caps the timeout (seconds). The per-album retries that follow a
     failed batch share one deadline, so their combined lock hold stays inside
@@ -287,17 +362,20 @@ def _invoke_beets(folders, config_dir, budget=None):
     rather than about any one album (`beet` missing, or the whole run hanging), so
     the caller can apply them to every album in the batch without retrying.
     """
+    folders = [e.folder for e in entries]
     # `-l` records WHY each album is left unimported (skip / duplicate / error) into
     # the needs-review log, which the on-demand `soularr.review` tool later walks to
     # drive a manual `beet import`. The CLI flag overrides config.yaml's `log:` so the
     # location is guaranteed even against an already-seeded, unedited config.
-    cmd = ["beet", "import", "-q", "-l", needs_review_log_path()] + list(folders)
+    log_path = needs_review_log_path()
+    cmd = ["beet", "import", "-q", "-l", log_path] + folders
     env = {**os.environ, "BEETSDIR": config_dir}
     timeout = min(BEET_IMPORT_TIMEOUT * len(folders), BEET_BATCH_TIMEOUT_MAX)
     if budget is not None:
         timeout = min(timeout, budget)
+    offset = _log_size(log_path)
     try:
-        return soularr.subprocess.run(
+        result = soularr.subprocess.run(
             cmd, env=env, capture_output=True, text=True, timeout=timeout,
         )
     except FileNotFoundError as exc:
@@ -308,6 +386,8 @@ def _invoke_beets(folders, config_dir, budget=None):
         raise RuntimeError(
             f"beets import timed out after {timeout}s: {', '.join(folders)}"
         ) from exc
+    _assign_tags(entries, log_path, offset)
+    return result
 
 
 def _log_beets_output(result):
@@ -333,7 +413,7 @@ def _run_beets_batch(entries, config_dir):
     for folder in folders:
         logger.info("beets: importing %s", folder)
     try:
-        result = _invoke_beets(folders, config_dir)
+        result = _invoke_beets(entries, config_dir)
     except RuntimeError as exc:
         # `beet` missing or the run hung: nothing distinguishes the albums, and
         # retrying them individually would just multiply the same wait. Fail them
@@ -410,7 +490,7 @@ def _run_beets_single(entry, config_dir, deadline=None):
             entry.done.set()
             return
     try:
-        result = _invoke_beets([entry.folder], config_dir, budget=budget)
+        result = _invoke_beets([entry], config_dir, budget=budget)
     except RuntimeError as exc:
         entry.error = exc
         entry.done.set()
@@ -434,6 +514,11 @@ def beets_import_album(staging_folder):
       "needs_review" - beets could not confidently match it (quiet_fallback: skip),
                        so the audio is still in staging for the caller to park in
                        needs_review_dir.
+      "duplicate"    - beets matched it confidently but the library ALREADY has the
+                       album, so it imported nothing (in quiet mode beets answers its
+                       own duplicate prompt with "Skip new"). The audio is still in
+                       staging, exactly as for needs_review — but this is not a
+                       metadata problem and does not belong in the review queue.
 
     Raises RuntimeError on a hard beets failure (non-zero exit, timeout, or `beet`
     not found) so the caller leaves the album journaled "importing" for recovery
@@ -495,8 +580,17 @@ def beets_import_album(staging_folder):
         raise entry.error
 
     # beets (move: yes) relocates a matched album's tracks out of staging. Audio
-    # still present => it was skipped (quiet_fallback: skip) and needs review.
+    # still present => it was left unimported, for one of two reasons that want
+    # opposite handling. The folder looks identical either way; only the `-l` log
+    # tag tells them apart, which is why the run captured it.
     if _audio_files_present(staging_folder):
+        if (entry.tag or "").startswith("duplicate"):
+            logger.info(
+                "beets: %s is already in the beets library; it was NOT imported "
+                "again (quiet mode answers the duplicate prompt with \"Skip new\").",
+                staging_folder,
+            )
+            return "duplicate"
         logger.warning(
             "beets: no confident MusicBrainz match for %s; needs manual review.",
             staging_folder,

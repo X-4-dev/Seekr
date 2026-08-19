@@ -1,0 +1,79 @@
+{% if error %}
+<div class="error-box">{{ error }}</div>
+{% else %}
+<form method="post" action="/ui/merge-split-artists/split" class="split-preview">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="artist_id" value="{{ artist.id }}">
+  <input type="hidden" name="move_xrefs" value="{{ move_xref }}">
+
+  <h3>Move the {{ move_source }} releases to</h3>
+  {% if same_named %}
+  <label><input type="radio" name="target_kind" value="existing"> an existing row:
+    <select name="target_artist_id">
+      {% for r in same_named %}
+      <option value="{{ r.id }}">{{ r.id }} — {{ r.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {# A title the chosen row already holds is merged into its copy rather than
+     moved, and the moving album's row goes away. Nothing is lost — files, ids
+     and genres are absorbed and the title becomes an alias — but this page
+     promises a split deletes nothing, so the exception is named up front. #}
+  {% if held_by_target %}
+  <ul class="warn collision-warning">
+    {% for target_id, titles in held_by_target.items() %}
+    <li>Row {{ target_id }} already has {{ titles | join(", ") }} — merged into
+      its copy rather than moved.</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% endif %}
+  <label><input type="radio" name="target_kind" value="new" checked>
+    a new row from MusicBrainz</label>
+  <input type="hidden" name="target_name" value="{{ artist.name }}">
+  <ul class="candidates">
+    {% for c in candidates %}
+    <li><label>
+      <input type="radio" name="target_mb_id" value="{{ c.mb_id }}"
+             {{ "checked" if loop.first else "" }}>
+      <a href="https://musicbrainz.org/artist/{{ c.mb_id }}" target="_blank"
+         rel="noopener noreferrer">{{ c.name }}</a>
+      {% if c.disambiguation %}<em>({{ c.disambiguation }})</em>{% endif %}
+    </label></li>
+    {% endfor %}
+  </ul>
+
+  <h3>Releases moving ({{ proposal.move | length }})</h3>
+  {% if owned_moving %}
+  <p class="warn">{{ owned_moving | length }} of these you own; the files stay
+    where they are and the next scan re-binds them.</p>
+  {% endif %}
+  <ul class="albums">
+    {% for a in proposal.move %}
+    <li><label><input type="checkbox" name="album_ids" value="{{ a.id }}" checked>
+      {{ a.title }}</label></li>
+    {% endfor %}
+  </ul>
+
+  {% if proposal.unsettled %}
+  {# Albums carrying ids from BOTH sides: upsert_albums COALESCEs each
+     source's id onto one row, so the evidence cannot say whose release this
+     is. They stay unless the operator ticks them — keeping a release is
+     recoverable, moving the wrong one silently is not. #}
+  <h3>The evidence can't settle these ({{ proposal.unsettled | length }})</h3>
+  <p class="muted">These carry ids from both artists. They stay unless you
+    tick them.</p>
+  <ul class="albums unsettled">
+    {% for a in proposal.unsettled %}
+    <li><label><input type="checkbox" name="album_ids" value="{{ a.id }}">
+      {{ a.title }} <span class="muted">— {{ a.carries | join(" + ") }}</span>
+    </label></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <p class="muted">{{ proposal.stay | length }} release(s) stay with
+    {{ artist.name }}. Neither artist is deleted.</p>
+  <button type="submit">Split</button>
+</form>
+{% endif %}

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import db as db_module
+from matching import normalize_title
 import migrations
 from db import VALID_RELEASE_TYPES, Database
 from matching import normalize_title
@@ -26,6 +27,7 @@ def _album_record(
     source: str = "discogs",
     source_priority: int = 0,
     discogs_master_id: int | None = None,
+    discogs_release_id: int | None = None,
     mb_release_group_id: str | None = None,
     deezer_album_id: int | None = None,
     thumb: str | None = None,
@@ -39,6 +41,7 @@ def _album_record(
         "source": source,
         "source_priority": source_priority,
         "discogs_master_id": discogs_master_id,
+        "discogs_release_id": discogs_release_id,
         "mb_release_group_id": mb_release_group_id,
         "deezer_album_id": deezer_album_id,
     }
@@ -243,6 +246,88 @@ class FindByCrossRefTest(_DBFixture):
         )
 
 
+class SetArtistCrossRefsTest(_DBFixture):
+    """Backfilling a cross-ref onto an artist row that lacks one.
+
+    A Discogs-sourced row stores Discogs' disambiguated name ("Dubstar (2)")
+    and carries no mb_id, so the scan can reach it by neither name, path fold
+    nor MB tag — it re-resolves the artist upstream on every run and the result
+    is thrown away. Persisting it makes the next scan bind on the tag, and
+    gives _resolve_distinct the mb_id it needs to refuse a same-named fusion.
+
+    The guards mirror set_album_release_group_id: never overwrite, never take
+    a value another row claims.
+    """
+
+    MB = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    OTHER_MB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+    def _discogs_row(self, sid="6197", name="DJ Tiësto", **kw):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=sid, name=name,
+            discogs_id=int(sid), **kw)
+        return aid
+
+    def test_fills_a_null_column(self):
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": True})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.MB)
+
+    def test_fills_several_columns_at_once(self):
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB, deezer_id=434)
+        self.assertEqual(wrote, {"mb_id": True, "deezer_id": True})
+        row = self.db.get_artist(aid)
+        self.assertEqual(row["mb_id"], self.MB)
+        self.assertEqual(row["deezer_id"], 434)
+
+    def test_never_overwrites_a_column_that_is_already_set(self):
+        # The stored value came from the row's own anchor and is a fact; ours
+        # is inferred from a folder's tags. An inference must not win.
+        aid = self._discogs_row(mb_id=self.OTHER_MB)
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": False})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.OTHER_MB)
+
+    def test_refuses_a_value_another_row_claims(self):
+        # The cross-ref columns carry unique partial indexes, so writing this
+        # would raise; refusing keeps the caller's "ensure monitored" intact.
+        other = self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
+        aid = self._discogs_row()
+        with self.assertLogs("db", level="INFO") as caught:
+            wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB)
+        self.assertEqual(wrote, {"mb_id": False})
+        self.assertIsNone(self.db.get_artist(aid)["mb_id"])
+        # Silent refusal here is undebuggable from a log — two rows resolving
+        # to one cross-ref is a real anomaly and must name the other row.
+        self.assertTrue(any("already claims it" in m and str(other) in m
+                            for m in caught.output), caught.output)
+
+    def test_writes_the_accepted_half_of_a_partial_refusal(self):
+        self._discogs_row(sid="1", name="Someone Else", mb_id=self.MB)
+        aid = self._discogs_row()
+        wrote = self.db.set_artist_cross_refs(aid, mb_id=self.MB, deezer_id=434)
+        self.assertEqual(wrote, {"mb_id": False, "deezer_id": True})
+        row = self.db.get_artist(aid)
+        self.assertIsNone(row["mb_id"])
+        self.assertEqual(row["deezer_id"], 434)
+
+    def test_a_value_the_row_already_holds_itself_is_a_no_op_not_a_clash(self):
+        aid = self._discogs_row(mb_id=self.MB)
+        self.assertEqual(self.db.set_artist_cross_refs(aid, mb_id=self.MB),
+                         {"mb_id": False})
+        self.assertEqual(self.db.get_artist(aid)["mb_id"], self.MB)
+
+    def test_nothing_supplied_writes_nothing(self):
+        aid = self._discogs_row()
+        self.assertEqual(self.db.set_artist_cross_refs(aid), {})
+
+    def test_unknown_artist_writes_nothing(self):
+        self.assertEqual(
+            self.db.set_artist_cross_refs(999999, mb_id=self.MB), {})
+
+
 class AlbumFilesManifestTest(_DBFixture):
     """The per-album file manifest (album_files) that backs remote-collection
     listings: bulk replace semantics, missing-id reporting, ordering, cascade."""
@@ -326,6 +411,45 @@ class UpsertAlbumsTest(_DBFixture):
             albums[0]["mb_release_group_id"],
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
         )
+
+    def test_discogs_release_id_persisted_and_coalesced(self):
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_release_id=1469870),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(albums[0]["discogs_release_id"], 1469870)
+        self.assertIsNone(albums[0]["discogs_master_id"])
+
+        # A later pass that learns the master must not erase the release id.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_master_id=100),
+        ])
+        albums = self.db.get_albums_for_artist(self.aid)
+        self.assertEqual(len(albums), 1)
+        self.assertEqual(albums[0]["discogs_master_id"], 100)
+        self.assertEqual(albums[0]["discogs_release_id"], 1469870)
+
+    def test_discogs_known_types_only_reports_typed_rows(self):
+        # Only a row carrying a discogs_release_id has been through the
+        # collector that types masters; anything else has never been asked,
+        # and reusing its default 'Album' would freeze the wrong answer in.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Typed", 1984, discogs_release_id=424930,
+                          release_type="Single"),
+            _album_record("Untyped", 1985, release_type="Album"),
+        ])
+        known = self.db.discogs_known_types(self.aid)
+        self.assertEqual(known, {normalize_title("Typed"): "Single"})
+
+    def test_discogs_known_types_scoped_to_the_artist(self):
+        other, _ = self.db.add_artist(
+            source="discogs", source_artist_id="999", name="Other",
+        )
+        self.db.upsert_albums(other, [
+            _album_record("Theirs", 1990, discogs_release_id=1,
+                          release_type="EP"),
+        ])
+        self.assertEqual(self.db.discogs_known_types(self.aid), {})
 
     def test_year_validation_drops_non_numeric(self):
         # The hardening from PR1 #7: a non-numeric `year` must drop
@@ -852,9 +976,112 @@ class UpdateAlbumSourceIdTest(_DBFixture):
         self.db.update_album_source_id(self.album_id, "deezer_album_id", 999)
         self.assertEqual(self.db.get_album(self.album_id)["deezer_album_id"], 999)
 
+    def test_sets_discogs_release_id(self):
+        self.db.update_album_source_id(
+            self.album_id, "discogs_release_id", 1469870,
+        )
+        self.assertEqual(
+            self.db.get_album(self.album_id)["discogs_release_id"], 1469870,
+        )
+
     def test_rejects_unknown_column(self):
         with self.assertRaises(ValueError):
             self.db.update_album_source_id(self.album_id, "evil_column", 1)
+
+
+class FindAlbumsByDiscogsReleaseIdTest(_DBFixture):
+    def setUp(self):
+        super().setUp()
+        self.aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Test",
+        )
+        self.db.upsert_albums(self.aid, [
+            _album_record("Single", 1984, discogs_release_id=424930),
+            _album_record("Other", 1985, discogs_release_id=999),
+        ])
+
+    def test_finds_by_release_id(self):
+        rows = self.db.find_albums_by_source_id(discogs_release_id=424930)
+        self.assertEqual([r["title"] for r in rows], ["Single"])
+
+    def test_release_id_is_not_matched_against_the_master_column(self):
+        # The two id spaces overlap: master 21070 and release 21070 are
+        # unrelated records. Matching across them would bind the wrong row.
+        self.db.upsert_albums(self.aid, [
+            _album_record("Master-keyed", 1990, discogs_master_id=21070),
+        ])
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_release_id=21070), [])
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_master_id=424930), [])
+
+    def test_ored_with_the_other_criteria(self):
+        rows = self.db.find_albums_by_source_id(
+            discogs_release_id=424930, deezer_album_id=None,
+        )
+        self.assertEqual(len(rows), 1)
+
+
+class FindAlbumsBySourceIdTest(_DBFixture):
+    """Global album lookup by source id, with NO artist binding.
+
+    The scan's per-artist tiers only ever see the bound artist's rows, so a
+    release filed under a different contributor -- the normal case for a
+    collaboration or a multi-composer compilation -- is invisible to them even
+    though the files' tags carry an exact id for it. 31 of the 2026-07-29
+    scan's 157 no-match albums were in this state, 27 of them unowned.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.a1, _ = self.db.add_artist(
+            source="deezer", source_artist_id="1", name="Captain Hook")
+        self.a2, _ = self.db.add_artist(
+            source="deezer", source_artist_id="2", name="Freedom Fighters")
+        self.db.upsert_albums(self.a1, [_album_record("Something Else")])
+        self.db.upsert_albums(self.a2, [
+            _album_record("Marshmallows", deezer_album_id=555),
+            _album_record("Other", discogs_master_id=777),
+            _album_record("Third", mb_release_group_id="rg-uuid"),
+        ])
+
+    def test_finds_an_album_under_a_different_artist(self):
+        got = self.db.find_albums_by_source_id(deezer_album_id=555)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["title"], "Marshmallows")
+        self.assertEqual(got[0]["artist_id"], self.a2)
+
+    def test_finds_by_discogs_master_and_release_group(self):
+        self.assertEqual(
+            self.db.find_albums_by_source_id(discogs_master_id=777)[0]["title"],
+            "Other")
+        self.assertEqual(
+            self.db.find_albums_by_source_id(
+                mb_release_group_id="rg-uuid")[0]["title"],
+            "Third")
+
+    def test_unknown_id_returns_empty(self):
+        self.assertEqual(self.db.find_albums_by_source_id(deezer_album_id=1), [])
+
+    def test_no_criteria_returns_empty_rather_than_the_whole_table(self):
+        # A caller that forgot its arguments must not be handed 1.4M rows.
+        self.assertEqual(self.db.find_albums_by_source_id(), [])
+
+    def test_returns_every_row_carrying_the_id(self):
+        # A release duplicated across two contributor rows must return BOTH,
+        # so the scan can own it on each. Owning only one leaves the twin
+        # unowned and re-wantable -- the §5a duplicate-row class.
+        self.db.upsert_albums(self.a1, [
+            _album_record("Marshmallows", deezer_album_id=555)])
+        got = self.db.find_albums_by_source_id(deezer_album_id=555)
+        self.assertEqual(len(got), 2)
+        self.assertEqual({r["artist_id"] for r in got}, {self.a1, self.a2})
+
+    def test_criteria_are_ored_not_anded(self):
+        # The scan may hold several ids for one album; any hit is a hit.
+        got = self.db.find_albums_by_source_id(
+            deezer_album_id=555, discogs_master_id=777)
+        self.assertEqual({r["title"] for r in got}, {"Marshmallows", "Other"})
 
 
 class SetOwnedForceMonitorTest(_DBFixture):
@@ -1391,6 +1618,91 @@ class CollectionStatsTest(_DBFixture):
         self.assertEqual(self.db.collection_stats()["albums"], 0)
 
 
+class CollectionStatsDedupTest(_DBFixture):
+    """The masthead counts releases, not rows. A collaboration album is filed
+    once per credited artist, so counting rows double-counts it — the tallies
+    collapse rows that carry the same source release id."""
+
+    def setUp(self):
+        super().setUp()
+        self.a1, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Seven Lions",
+        )
+        self.a2, _ = self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Blastoyz",
+        )
+
+    def _own_all(self):
+        for aid in (self.a1, self.a2):
+            for album in self.db.get_albums_for_artist(aid):
+                self.db.set_owned(album["id"], True)
+
+    def test_same_release_group_under_two_artists_counts_once(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 1},
+        )
+
+    def test_collapses_on_discogs_and_deezer_ids_too(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Discogs Split", discogs_master_id=55),
+                _album_record("Deezer Split", deezer_album_id=77),
+            ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 2, "owned": 2},
+        )
+
+    def test_rows_without_any_source_id_stay_distinct(self):
+        # No release id to collapse on: two rows, two releases. Identical
+        # titles must NOT merge — same-titled albums by different artists
+        # are different releases.
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [_album_record("Untitled")])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 2, "owned": 2},
+        )
+
+    def test_partly_owned_collaboration_counts_as_owned_once(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        # Only one side's row is flagged owned (the scan binds the folder to
+        # one artist), but the release is owned.
+        first = self.db.get_albums_for_artist(self.a1)[0]["id"]
+        self.db.set_owned(first, True)
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 1},
+        )
+
+    def test_unowned_collaboration_is_not_counted_as_owned(self):
+        for aid in (self.a1, self.a2):
+            self.db.upsert_albums(aid, [
+                _album_record("Pantheon", mb_release_group_id="rg-1"),
+            ])
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 1, "owned": 0},
+        )
+
+    def test_distinct_releases_by_one_artist_still_count_separately(self):
+        self.db.upsert_albums(self.a1, [
+            _album_record("Album One", mb_release_group_id="rg-1"),
+            _album_record("Album Two", mb_release_group_id="rg-2"),
+            _album_record("Album Three"),
+        ])
+        self._own_all()
+        self.assertEqual(
+            self.db.collection_stats(), {"albums": 3, "owned": 3},
+        )
+
+
 class SettingsTest(_DBFixture):
     """The m003 generic key/value settings store."""
 
@@ -1795,5 +2107,293 @@ class EmptyArtistsTest(_DBFixture):
         self.assertEqual(remaining, {a})
 
 
+class CountDeadAtSourceTest(_DBFixture):
+    """count_dead_at_source(): the cheap tally behind the library status strip.
+
+    It must agree with empty_artists()['dead'] on which artists qualify, while
+    costing an index probe per artist instead of a grouped scan of every album
+    — the strip runs on every library page view, empty_artists() does not.
+    """
+
+    def _artist(self, name, **ids):
+        aid, _ = self.db.add_artist(
+            source="discogs", source_artist_id=name, name=name, **ids,
+        )
+        return aid
+
+    def test_artist_with_albums_is_not_counted(self):
+        aid = self._artist("HasReleases", mb_id="mb-1")
+        self.db.update_artist_synced_at(aid)
+        self.db.upsert_albums(aid, [_album_record("A Record")])
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_synced_with_a_source_id_and_no_albums_is_counted(self):
+        aid = self._artist("Dead", mb_id="mb-2")
+        self.db.update_artist_synced_at(aid)
+        self.assertEqual(self.db.count_dead_at_source(), 1)
+
+    def test_never_synced_is_not_counted(self):
+        # Zero albums but no sync has completed: a re-sync can still pull a
+        # discography, so this is the resyncable bucket, not an alert.
+        self._artist("Fresh", mb_id="mb-3")
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_artist_without_any_source_id_is_not_counted(self):
+        # The phantom bucket. A re-sync cannot help it and it is not an alert,
+        # so the strip must not report it.
+        aid = self._artist("Phantom")
+        with self.db._tx() as conn:
+            conn.execute(
+                "UPDATE artists SET discogs_id = NULL, mb_id = NULL, "
+                "deezer_id = NULL WHERE id = ?", (aid,),
+            )
+        self.db.update_artist_synced_at(aid)
+        self.assertEqual(self.db.count_dead_at_source(), 0)
+
+    def test_the_query_uses_the_partial_index(self):
+        """The whole point of m022, and the one thing a unit test can pin.
+
+        SQLite uses a partial index only when the statement's WHERE implies the
+        index's WHERE. Reword count_dead_at_source()'s conditions and SQLite
+        silently falls back to a full scan of `artists` — which is ~31 MiB of
+        bio text on the real catalogue, 65-88 ms instead of 27 ms. That failure
+        is invisible to every other test here, because the answers stay correct.
+        """
+        # db_module.DEAD_AT_SOURCE_SQL, not a copy of it: a copy could keep
+        # passing while the query production runs regressed.
+        with self.db._ro() as conn:
+            plan = "\n".join(
+                str(r[-1]) for r in conn.execute(
+                    "EXPLAIN QUERY PLAN " + db_module.DEAD_AT_SOURCE_SQL)
+            )
+        self.assertIn("idx_artists_dead_probe", plan,
+                      f"count_dead_at_source() stopped using the partial "
+                      f"index; plan was:\n{plan}")
+        self.assertNotIn("SCAN artists", plan, f"plan was:\n{plan}")
+
+    def test_the_index_exists_after_migration(self):
+        with self.db._ro() as conn:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND name='idx_artists_dead_probe'").fetchone()
+        self.assertIsNotNone(row, "m022 did not create idx_artists_dead_probe")
+
+    def test_agrees_with_the_empty_artists_dead_bucket(self):
+        # The two queries derive the same condition by different means; if they
+        # ever disagree the strip is lying about a page the operator will open.
+        dead = self._artist("Dead", mb_id="mb-4")
+        self.db.update_artist_synced_at(dead)
+        fresh = self._artist("Fresh", mb_id="mb-5")
+        has = self._artist("Has", mb_id="mb-6")
+        self.db.update_artist_synced_at(has)
+        self.db.upsert_albums(has, [_album_record("Something")])
+
+        self.assertEqual(
+            self.db.count_dead_at_source(),
+            len(self.db.empty_artists()["dead"]),
+        )
+
+
+class SearchCatalogueTest(_DBFixture):
+    """db.search_catalogue — the topbar search. Artists come from the
+    normalized_name index (15k rows), albums from the m021 FTS5 index."""
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="Radiohead",
+        )
+        self.db.upsert_albums(
+            self.artist_id,
+            [_album_record("Kid A", 2000), _album_record("OK Computer", 1997)],
+        )
+
+    def test_finds_album_by_title(self):
+        out = self.db.search_catalogue("kid")
+        self.assertEqual([a["title"] for a in out["albums"]], ["Kid A"])
+
+    def test_album_rows_carry_their_artist(self):
+        album = self.db.search_catalogue("kid")["albums"][0]
+        self.assertEqual(album["artist_name"], "Radiohead")
+        self.assertEqual(album["artist_id"], self.artist_id)
+
+    def test_finds_artist_by_name(self):
+        out = self.db.search_catalogue("radio")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Radiohead"])
+
+    def test_artist_match_is_substring_not_just_prefix(self):
+        # The library filter already matches mid-name ("head" -> Radiohead);
+        # the topbar must not be stricter than the filter it supersedes.
+        out = self.db.search_catalogue("diohea")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Radiohead"])
+
+    def test_word_order_independent(self):
+        out = self.db.search_catalogue("computer ok")
+        self.assertEqual([a["title"] for a in out["albums"]], ["OK Computer"])
+
+    def test_blank_query_returns_nothing(self):
+        self.assertEqual(
+            self.db.search_catalogue("   "), {"artists": [], "albums": []}
+        )
+
+    def test_no_match_returns_empty_lists(self):
+        self.assertEqual(
+            self.db.search_catalogue("zzzznothing"),
+            {"artists": [], "albums": []},
+        )
+
+    def test_limit_is_respected(self):
+        out = self.db.search_catalogue("radiohead", limit=1)
+        self.assertEqual(len(out["albums"]), 1)
+
+    def test_fts_punctuation_does_not_raise(self):
+        # A bare quote, paren or bare operator word is an FTS5 syntax error
+        # unless the term is quoted; a user typing one must get results, not
+        # a 500.
+        for term in ['kid"', "kid (", "AND", "*", "NEAR", "^", "-kid"]:
+            with self.subTest(term=term):
+                self.db.search_catalogue(term)  # must not raise
+
+    def test_prefix_artist_matches_rank_before_mid_name_ones(self):
+        # Searching "radio" should surface Radiohead before an artist that
+        # merely contains the word. The artist half runs the prefix query
+        # first (an index range scan) and only fills from the substring query
+        # if the prefix under-fills, which is both faster and better ranked
+        # than one sorted substring scan.
+        self.db.add_artist(
+            source="discogs", source_artist_id="3", name="The Radio Dept.",
+        )
+        names = [a["name"] for a in self.db.search_catalogue("radio")["artists"]]
+        self.assertEqual(names[0], "Radiohead")
+        self.assertIn("The Radio Dept.", names)
+
+    def test_substring_only_match_still_found(self):
+        # Nothing prefix-matches "diohea", so the fill query must supply it.
+        names = [a["name"] for a in self.db.search_catalogue("diohea")["artists"]]
+        self.assertEqual(names, ["Radiohead"])
+
+    def test_artist_limit_respected_across_both_queries(self):
+        for i, name in enumerate(["Radio One", "Radio Two", "Big Radio"]):
+            self.db.add_artist(
+                source="discogs", source_artist_id=f"1{i}", name=name,
+            )
+        out = self.db.search_catalogue("radio", limit=2)
+        self.assertEqual(len(out["artists"]), 2)
+
+    def test_no_duplicate_artist_across_prefix_and_fill(self):
+        # A prefix match also satisfies the substring pattern; it must not be
+        # returned twice.
+        names = [a["name"] for a in self.db.search_catalogue("radio")["artists"]]
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_album_candidate_cap_does_not_break_small_results(self):
+        # The album half bounds how many FTS matches it scores. Well under the
+        # cap, behaviour must be unchanged.
+        out = self.db.search_catalogue("kid")
+        self.assertEqual([a["title"] for a in out["albums"]], ["Kid A"])
+
+    def test_owned_albums_rank_before_unowned(self):
+        # With a bounded candidate set, a broad term's 8 shown rows are picked
+        # from the first N matches — "best of an arbitrary slice". Ranking
+        # owned/wanted first makes that slice useful instead of arbitrary:
+        # in a personal library, an album you have is the more likely target.
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Live At Wembley", 1990),
+            _album_record("Live At Reading", 1991),
+            _album_record("Live In Paris", 1992),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_owned(rows["Live In Paris"], True)
+        titles = [a["title"] for a in self.db.search_catalogue("live")["albums"]]
+        self.assertEqual(titles[0], "Live In Paris")
+
+    def test_wanted_albums_rank_before_plain_ones(self):
+        self.db.upsert_albums(self.artist_id, [
+            _album_record("Tour A", 1990), _album_record("Tour B", 1991),
+        ])
+        rows = {a["title"]: a["id"]
+                for a in self.db.get_albums_for_artist(self.artist_id)}
+        self.db.set_album_wanted(rows["Tour B"], True)
+        titles = [a["title"] for a in self.db.search_catalogue("tour")["albums"]]
+        self.assertEqual(titles[0], "Tour B")
+
+    def test_accent_folded_artist_match(self):
+        # normalized_name folds accents, so the topbar must fold its needle
+        # the same way the library filter does.
+        self.db.add_artist(
+            source="discogs", source_artist_id="2", name="Sigur Rós",
+        )
+        out = self.db.search_catalogue("sigur ros")
+        self.assertEqual([a["name"] for a in out["artists"]], ["Sigur Rós"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaveTracksDurationTest(_DBFixture):
+    """save_tracks persists the duration the parsers now read.
+
+    The dict key is optional on purpose: three call sites build these dicts
+    and a required key would make an older caller raise rather than simply
+    store nothing.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.artist_id, _ = self.db.add_artist(
+            source="discogs", source_artist_id="1", name="A")
+        self.db.upsert_albums(self.artist_id, [_album_record("T")])
+        self.album_id = self.db.get_albums_for_artist(self.artist_id)[0]["id"]
+
+    def _tracks(self):
+        with self.db._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT title, duration_s FROM tracks WHERE album_id = ? "
+                "ORDER BY position", (self.album_id,))]
+
+    def test_it_stores_the_duration(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One",
+             "duration_s": 320},
+        ])
+        self.assertEqual(self._tracks()[0]["duration_s"], 320)
+
+    def test_a_caller_that_omits_it_stores_NULL(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One"},
+        ])
+        self.assertIsNone(self._tracks()[0]["duration_s"])
+
+    def test_an_explicit_None_stores_NULL(self):
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 1, "title": "One",
+             "duration_s": None},
+        ])
+        self.assertIsNone(self._tracks()[0]["duration_s"])
+
+    def test_the_duration_survives_renumbering(self):
+        """Renumbering rebuilds the insert tuples. A duration read from the
+        wrong index would attach one track's length to another's title —
+        which is the pairing hazard `tracks_from_release` documents."""
+        self.db.save_tracks(self.album_id, [
+            {"medium_number": 1, "position": 0, "title": "One",
+             "duration_s": 111},
+            {"medium_number": 1, "position": 0, "title": "Two",
+             "duration_s": 222},
+        ])
+        self.assertEqual(
+            [(t["title"], t["duration_s"]) for t in self._tracks()],
+            [("One", 111), ("Two", 222)])
+
+    def test_the_row_shape_comes_from_RemoteTrack_itself(self):
+        """The three call sites built this dict by hand and identically. The
+        conversion now lives on the dataclass so a fourth field cannot be
+        added to two of them and forgotten in the third."""
+        from sources import RemoteTrack
+        self.db.save_tracks(self.album_id, [
+            RemoteTrack(medium_number=1, position=1, title="One",
+                        duration_s=320).as_row(),
+        ])
+        self.assertEqual(self._tracks(), [{"title": "One", "duration_s": 320}])

@@ -55,6 +55,11 @@ use_beets = None
 # Directory where beets parks albums it can't confidently match (quiet_fallback:
 # skip). Required when use_beets is True.
 needs_review_dir = None
+# Directory for albums beets refused because the library ALREADY has them. Those
+# are not metadata problems and would otherwise swamp the needs-review queue with
+# work that doesn't exist. Optional: unset falls back to needs_review_dir, the
+# behaviour before this key existed.
+duplicates_dir = None
 # Beets config dir passed as BEETSDIR when invoking `beet` (holds config.yaml; the
 # library db path is set inside it, default /data/musiclibrary.db). Default
 # /data/beets, seeded from the image by run.sh.
@@ -75,6 +80,14 @@ stalled_speed_threshold = None
 stalled_speed_polls = None
 vanished_transfer_polls = None
 slskd_url_base = None
+# Seconds per slskd HTTP call. None means unbounded, which is what
+# slskd_api defaults to and why this must be set explicitly — see
+# config_loader's `timeout` setting.
+slskd_timeout = None
+# Seconds an availability answer from slskd_available() stays cached. See
+# slskd_client.slskd_available: the gate that stops an slskd outage being read as
+# a run of empty searches (and emptying the Seekr wanted list).
+slskd_health_interval = 15
 ignored_users = []
 download_filtering = None
 use_extension_whitelist = None
@@ -323,6 +336,18 @@ search_failure_lock = threading.Lock()
 # than only reacting to them with backoff. _last_search_time is a monotonic
 # timestamp, so it is never compared against wall-clock time.
 search_throttle_lock = threading.Lock()
+# Guards download_blocklist against concurrent mutation and serialisation. The
+# monitor thread (block_failing_peers) and the import threads it launches
+# (_coverage_ok, via process_completed_album) both increment album+peer counters
+# and then save the whole dict, and the search side counts entries while they do.
+# Unguarded that lost increments outright, and json.dump(..., indent=2) — the
+# pure-Python encoder, which yields the GIL mid-iteration unlike the C one —
+# raised "dictionary changed size during iteration" into save_download_blocklist's
+# except, silently dropping the save. Held inside the persistence helpers rather
+# than at the call sites, so every reader and writer is covered without each one
+# remembering to. RLock so a future caller that wraps a mutate+save sequence in it
+# cannot deadlock against the helpers' own acquisition.
+download_blocklist_lock = threading.RLock()
 _last_search_time = 0.0
 rejected_users_path = None
 rejections_path = None
@@ -357,6 +382,7 @@ from soularr.daemon import *  # noqa: E402,F401,F403
 
 # `from x import *` skips underscore names, but several modules call these as
 # soularr._name (and the tests reference some directly), so re-export explicitly.
+from soularr.slskd_client import _probe_slskd  # noqa: E402,F401
 from soularr.utils import _pid_running  # noqa: E402,F401
 from soularr.status import _resolve_version  # noqa: E402,F401
 from soularr.backlog import _backlog_refresher, _refresh_backlog_once, _resolve_stale_failures  # noqa: E402,F401

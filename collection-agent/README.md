@@ -14,8 +14,32 @@ from the files. This one container does two jobs against the same read-only
    the Seekr server; Seekr then answers listings and size previews from its own
    DB and only asks this agent for bytes.
 
-Seekr reaches this agent with `SEEKR_COLLECTION_MODE=remote` +
-`SEEKR_COLLECTION_URL` / `SEEKR_COLLECTION_KEY` (Phase 4).
+## Configuring the Seekr server side
+
+The agent is only half of it — the server has to be told to use it. Set these on
+the **seekr** service, not here:
+
+| Setting | Value | Notes |
+| --- | --- | --- |
+| `SEEKR_COLLECTION_MODE` | `remote` | Default is `local` (read the files from a mount). **Restart required** — the mode is snapshotted at boot so no in-flight request can switch backends mid-stream. |
+| `SEEKR_COLLECTION_URL` | `http://<agent-tailnet-ip>:8266` | Blank disables remote mode even when the mode is `remote`, falling back to local. |
+| `SEEKR_COLLECTION_KEY` | the shared secret | Must match the agent's `SEEKR_COLLECTION_KEY`. Sent as `X-API-Key` on every `/read` and `/stat`. Held as a secret: env-only, never stored in the DB, and masked in the Settings UI. |
+
+The two keys point in **opposite directions** and are easy to transpose:
+`SEEKR_COLLECTION_KEY` authenticates *Seekr → agent* (byte reads), while
+`SEEKR_API_KEY` authenticates *agent → Seekr* (the CLI's scan pushes). Getting
+them the wrong way round fails at the first download with a `403`, not at
+startup.
+
+Seekr keeps answering **listings and size previews from its own DB**, so an
+album with no `album_files` manifest is invisible to downloads no matter how
+healthy the agent is — see [Troubleshooting](#downloadsaudition-404-in-the-ui-get-uialbumsiddownloadpreview--404).
+
+> **Rehearse it locally first.** `test-environment/` has a ready-made overlay
+> (`docker-compose.agent.yml`) that runs Seekr in remote mode against this agent
+> on one box, with copy-pasteable verification for Range streams and ZIP
+> downloads, plus teardown that returns the stack to local mode. See
+> [§12 Remote-collection mode](../test-environment/README.md#12-remote-collection-mode-the-collection-agent).
 
 ## Topology
 
@@ -94,6 +118,7 @@ the bundled CLI uses. Server-side commands (`proxy`, `sync`, `albums`, `db`,
 | `SEEKR_URL` | `http://localhost:8000` | Seekr server base URL the CLI pushes to (use the tailnet IP, e.g. `http://100.64.0.x:8001`). |
 | `SEEKR_API_KEY` | *(unset)* | Seekr server API key for the CLI's pushes (the reverse direction from `SEEKR_COLLECTION_KEY`). |
 | `SEEKR_MUSIC_ROOT` | `/music` | Scan root for the CLI (so `seekr scan` needs no path arg). |
+| `SEEKR_HTTP_TIMEOUT` | `300` | Per-request timeout for the CLI's calls, seconds (floor 60). **Raise it if a scan reports `artists_add_recovered`** — that counter means the server finished an add after the client had given up. `POST /artists` makes the server add *and* initial-sync the artist inline, and POST is never retried. Measured in production: one add took the server **771s**. The scan now recovers such an add by asking what the server holds and matching on the cross-reference it sent, so the folder still gets owned; the counter is the signal that the budget is too tight. |
 | `XDG_CACHE_HOME` | `/data` | Where the incremental-scan signature cache persists (mount `/data`). |
 
 ## Endpoints
@@ -122,13 +147,15 @@ most often **after a DB rebuild or restore**, or when only
 `seekr scan --incremental` has run (incremental skips unchanged dirs, so it never
 re-walks them to rebuild the manifest).
 
-Confirm it's the manifest, against the **Seekr server's** DB (not this agent):
+Confirm it's the manifest, against the **Seekr server's** DB (not this agent).
+Open it **read-only** — these are diagnostic reads against a live WAL database,
+and `file:…?mode=ro` keeps them from taking a write lock or creating sidecars:
 
 ```sh
 # one album (id from the 404 URL):
-sqlite3 seekr.db "SELECT count(*) FROM album_files WHERE album_id=<id>;"
+sqlite3 "file:seekr.db?mode=ro" "SELECT count(*) FROM album_files WHERE album_id=<id>;"
 # library-wide — owned albums vs. those missing a manifest (equal == all empty):
-sqlite3 seekr.db "SELECT
+sqlite3 "file:seekr.db?mode=ro" "SELECT
   (SELECT count(*) FROM albums WHERE owned=1 AND path IS NOT NULL),
   (SELECT count(*) FROM albums a WHERE a.owned=1 AND a.path IS NOT NULL
      AND NOT EXISTS (SELECT 1 FROM album_files f WHERE f.album_id=a.id));"

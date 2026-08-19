@@ -20,6 +20,10 @@
 <body{% if csrf %} hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
   <div id="loadbar" aria-hidden="true"></div>
   <div id="hx-error" role="alert" aria-live="assertive" hidden></div>
+  {# Quiet marker that survives the toast's 7s auto-hide, so a failure the
+     operator looked away from still leaves a trace. Reopens the most recent
+     message; the full list is in its tooltip. #}
+  <button id="hx-error-log" class="hx-error-log" type="button" hidden></button>
   {# Host for HTMX-swapped modals (e.g. the download-size confirmation). Empty
      until a preview fragment is swapped in; closing just empties it. #}
   <div id="modal"></div>
@@ -30,48 +34,90 @@
         <span class="brand__word">seekr</span>
       </a>
       {% if nav_active is defined %}
-      <nav class="nav">
+      {# Catalogue search. Lives in the topbar because it is the only route to
+         an album — the library index filters artist names only, and at 1.27M
+         albums "which artist was that on" is not a question the operator can
+         answer by browsing. Debounced so a fast typist sends one request per
+         pause, not per keystroke. #}
+      <form class="topsearch" role="search" onsubmit="return false">
+        <input type="search" name="q" id="topsearch-input"
+               class="topsearch__input"
+               {# Short placeholder because the field is narrow by necessity
+                  (see .topsearch in app.css); the full description lives in
+                  the accessible name and the tooltip. #}
+               placeholder="Search…"
+               title="Search artists and albums (press /)"
+               autocomplete="off"
+               aria-label="Search artists and albums"
+               aria-controls="topsearch-results"
+               hx-get="/ui/partials/search"
+               hx-trigger="input changed delay:250ms, search"
+               hx-target="#topsearch-results">
+        {# aria-live so results arriving after a pause are announced, not
+           silently swapped in. #}
+        <div id="topsearch-results" class="search-panel" aria-live="polite"
+             hidden></div>
+      </form>
+      {# Compact-bar disclosure. Below the nav's wrap point the full bar is
+         three rows, which is why it goes static there; collapsing the nav
+         behind this button makes it one row again so it can stay sticky.
+         display:none above that point, where the nav is simply the nav. Sits
+         before the nav in the DOM so focus goes button -> menu. #}
+      <button type="button" class="nav-toggle" aria-expanded="false"
+              aria-controls="topnav" aria-label="Menu">
+        <span aria-hidden="true">☰</span>
+      </button>
+      <nav class="nav" id="topnav">
         <a href="/ui" class="{{ 'active' if nav_active == 'library' else '' }}">Library</a>
-        {# Every "get more music in" source sits behind one disclosure. Flat,
-           the admin row ran to 11 items, and .nav wraps rather than clipping —
-           so the extra rows lived inside the sticky topbar and ate viewport on
-           every scroll. Labels get more descriptive here than they were in the
-           row, since the menu has the width to spare. #}
-        {% if can_add or can_lastfm or can_spotify %}
-        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'spotify'] %}
+        {# One entry for the whole pipeline. Wanted and Activity described the
+           same queue from two ends and neither knew about the other; Queue is
+           the join, and the import *log* is a link from it rather than a
+           top-level slot of its own. #}
+        {% if can_wanted %}<a href="/ui/queue" class="{{ 'active' if nav_active in ['queue', 'imports'] else '' }}">Queue</a>{% endif %}
+        {# Every "find more music" surface sits behind one disclosure — the
+           sources that pull artists in, plus Discover, which is where you go
+           looking for the next thing to import. Flat, the admin row ran to 11
+           items, and .nav wraps rather than clipping — so the extra rows lived
+           inside the sticky topbar and ate viewport on every scroll. Labels get
+           more descriptive here than they were in the row, since the menu has
+           the width to spare, and the entries are alphabetical so a growing
+           list stays scannable. #}
+        {% if can_add or can_lastfm or can_spotify or can_recommendations %}
+        {% set import_active = nav_active in ['add', 'lastfm', 'lastfm-similar', 'listenbrainz', 'recommendations', 'spotify'] %}
         <details class="nav-group">
           <summary class="{{ 'active' if import_active else '' }}">Import</summary>
           <div class="nav-group__menu">
             {% if can_add %}<a href="/ui/add" class="{{ 'active' if nav_active == 'add' else '' }}">Add artist</a>{% endif %}
+            {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
             {% if can_lastfm %}<a href="/ui/lastfm" class="{{ 'active' if nav_active == 'lastfm' else '' }}">Last.fm tag</a>{% endif %}
-            {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar artists</a>{% endif %}
             {% if can_lastfm %}<a href="/ui/listenbrainz" class="{{ 'active' if nav_active == 'listenbrainz' else '' }}">ListenBrainz</a>{% endif %}
+            {% if can_lastfm %}<a href="/ui/lastfm-similar" class="{{ 'active' if nav_active == 'lastfm-similar' else '' }}">Similar artists</a>{% endif %}
             {% if can_spotify %}<a href="/ui/spotify" class="{{ 'active' if nav_active == 'spotify' else '' }}">Spotify playlist</a>{% endif %}
           </div>
         </details>
         {% endif %}
-        {% if can_recommendations %}<a href="/ui/recommendations" class="{{ 'active' if nav_active == 'recommendations' else '' }}">Discover</a>{% endif %}
-        {% if can_wanted %}<a href="/ui/wanted" class="{{ 'active' if nav_active == 'wanted' else '' }}">Wanted</a>{% endif %}
-        {# "Activity", not "Imports": this is the downloader's import *log*, and
-           sitting beside an Import menu the old label read as another source. #}
-        {% if can_imports %}<a href="/ui/imports" class="{{ 'active' if nav_active == 'imports' else '' }}">Activity</a>{% endif %}
         {% if is_admin %}
-        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists'] %}
+        {% set admin_active = nav_active in ['sync', 'downloader', 'settings', 'users', 'download-log', 'empty-artists', 'identity', 'merge-split-artists'] %}
         <details class="nav-group nav-group--end">
           <summary class="{{ 'active' if admin_active else '' }}">Admin</summary>
+          {# Alphabetical: eight tools with no natural running order, so the
+             only orderings that survive someone adding a ninth are the ones
+             a reader can predict. #}
           <div class="nav-group__menu">
-            <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
             <a href="/ui/downloader" class="{{ 'active' if nav_active == 'downloader' else '' }}">Downloader</a>
-            <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
-            <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
             <a href="/ui/download-log" class="{{ 'active' if nav_active == 'download-log' else '' }}">Downloads</a>
             <a href="/ui/empty-artists" class="{{ 'active' if nav_active == 'empty-artists' else '' }}">Empty artists</a>
+            <a href="/ui/identity" class="{{ 'active' if nav_active == 'identity' else '' }}">Identity</a>
+            <a href="/ui/merge-split-artists" class="{{ 'active' if nav_active == 'merge-split-artists' else '' }}">Merge / split artists</a>
+            <a href="/ui/settings" class="{{ 'active' if nav_active == 'settings' else '' }}">Settings</a>
+            <a href="/ui/sync" class="{{ 'active' if nav_active == 'sync' else '' }}">Sync</a>
+            <a href="/ui/users" class="{{ 'active' if nav_active == 'users' else '' }}">Users</a>
           </div>
         </details>
         {% endif %}
         <form method="post" action="/logout" class="logout">
           <input type="hidden" name="csrf" value="{{ csrf }}">
-          <button type="submit" class="link">Sign out</button>
+          <button type="submit" class="link">Sign Out</button>
         </form>
       </nav>
       {% endif %}
@@ -308,6 +354,127 @@
       });
     })();
 
+    // One confirmation language. Anything carrying data-confirm (a form, or a
+    // submit button inside one) and anything carrying hx-confirm resolves
+    // through the same #modal dialog the download-size preview uses, instead
+    // of the browser's native confirm() — which cannot be styled, cannot be
+    // keyboard-trapped consistently, and reads as a browser warning rather
+    // than part of the app. Cancel, backdrop click and Escape are already
+    // handled by the #modal IIFE above; cancelling here just means the
+    // deferred action never runs.
+    (function () {
+      var host = document.getElementById("modal");
+      if (!host) return;
+
+      function ask(message, proceed) {
+        host.innerHTML =
+          '<div class="modal-overlay" data-modal>' +
+          '<div class="modal" role="dialog" aria-modal="true" ' +
+          'aria-labelledby="confirm-title">' +
+          '<h2 class="modal__title" id="confirm-title">Are you sure?</h2>' +
+          '<p class="modal__body"></p>' +
+          '<div class="modal__actions">' +
+          '<button type="button" class="ghost" data-modal-close>Cancel</button>' +
+          '<button type="button" class="danger" data-confirm-go>Continue</button>' +
+          '</div></div></div>';
+        // textContent, never string concatenation: these messages carry artist
+        // and user names, which contain quotes and angle brackets. This is what
+        // retires the |tojson escaping the old inline handlers needed.
+        host.querySelector(".modal__body").textContent = message;
+        var go = host.querySelector("[data-confirm-go]");
+        var cancel = host.querySelector("[data-modal-close]");
+        // Focus Cancel, not Continue. This dialog exists to interrupt a
+        // destructive action, and the keystroke that opened it (Enter or Space
+        // on the submit button) is often still travelling — focusing the
+        // confirm button means a stray repeat carries out the deletion the
+        // dialog was raised to question. The safe option takes focus; the
+        // destructive one has to be chosen deliberately.
+        cancel.focus();
+        go.addEventListener("click", function () {
+          host.replaceChildren();
+          proceed();
+        });
+        // aria-modal="true" tells assistive tech that everything behind this
+        // is inert, which is a lie unless focus actually stays inside. Two
+        // buttons is a small enough trap to write by hand.
+        host.addEventListener("keydown", function (e) {
+          if (e.key !== "Tab") return;
+          var stops = [cancel, go];
+          var i = stops.indexOf(document.activeElement);
+          e.preventDefault();
+          var next = e.shiftKey ? i - 1 : i + 1;
+          if (next < 0) next = stops.length - 1;
+          if (next >= stops.length) next = 0;
+          stops[i === -1 ? 0 : next].focus();
+        });
+      }
+
+      // Native forms. data-confirm is read off the submit button first, then
+      // the form: the empty-artists forms carry several submit buttons and only
+      // the delete needs confirming.
+      var pending = null;
+      document.addEventListener("submit", function (e) {
+        var form = e.target;
+        if (form === pending) { pending = null; return; }
+        var submitter = e.submitter;
+        var source = (submitter && submitter.closest("[data-confirm]")) ||
+                     (form.matches("[data-confirm]") ? form : null);
+        if (!source) return;
+        e.preventDefault();
+        // Capture phase + stopPropagation so htmx's own submit handler never
+        // sees this one either. The re-submit below is let through by the guard
+        // above and reaches every listener normally, so an hx-post form still
+        // goes out as a swap rather than a page load.
+        e.stopPropagation();
+        ask(source.getAttribute("data-confirm"), function () {
+          pending = form;
+          // requestSubmit runs validation and fires submit; passing the
+          // original submitter preserves its formaction/formmethod.
+          if (form.requestSubmit) {
+            submitter ? form.requestSubmit(submitter) : form.requestSubmit();
+          } else {
+            form.submit();
+          }
+          pending = null;
+        });
+      }, true);
+
+      // htmx. `question` is unset when the element has no hx-confirm (or
+      // unsets an inherited one), and issueRequest(true) re-issues the request
+      // with htmx's own native confirm() skipped.
+      document.body.addEventListener("htmx:confirm", function (e) {
+        if (!e.detail || !e.detail.question) return;
+        e.preventDefault();
+        ask(e.detail.question, function () { e.detail.issueRequest(true); });
+      });
+    })();
+
+    // Compact nav toggle (below the nav's wrap point). Above it the button is
+    // display:none, so this only ever runs meaningfully on a narrow viewport.
+    (function () {
+      var btn = document.querySelector(".nav-toggle");
+      var bar = document.querySelector(".topbar");
+      if (!btn || !bar) return;
+      function close() {
+        bar.classList.remove("nav-open");
+        btn.setAttribute("aria-expanded", "false");
+      }
+      btn.addEventListener("click", function () {
+        var open = bar.classList.toggle("nav-open");
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+      document.addEventListener("click", function (e) {
+        // Outside click dismisses, the same manners the nav dropdowns have.
+        // The toggle's own click is handled above and must not be undone here.
+        if (!bar.classList.contains("nav-open")) return;
+        if (btn.contains(e.target) || e.target.closest(".nav")) return;
+        close();
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && bar.classList.contains("nav-open")) close();
+      });
+    })();
+
     // Nav dropdowns (Import, Admin): native <details> disclosures. Close one
     // when the user clicks anywhere outside it (native <details> only toggles
     // on its own summary) and on Escape, so they behave like proper menus.
@@ -337,6 +504,55 @@
       });
     })();
 
+    // Topbar search panel. The results host is hidden until it has content,
+    // so an empty box never hangs under the field. `/` focuses the field from
+    // anywhere (unless the user is already typing somewhere), Escape closes
+    // and returns focus, and a click outside dismisses — the same manners the
+    // nav dropdowns have.
+    (function () {
+      var input = document.getElementById("topsearch-input");
+      var panel = document.getElementById("topsearch-results");
+      if (!input || !panel) return;
+      // Escape and outside-click are explicit dismissals, and they have to
+      // survive the swap that follows. A native <input type="search"> clears
+      // itself on Escape, which fires `input`, which sends a q="" request,
+      // whose resting-prompt response is non-empty — so without this flag the
+      // panel reopened the instant it was dismissed. Typing or refocusing the
+      // field is the user asking for it again, and clears the flag.
+      var dismissed = false;
+      function open() {
+        if (!dismissed && panel.firstElementChild) panel.hidden = false;
+      }
+      function close() { panel.hidden = true; }
+      document.body.addEventListener("htmx:afterSwap", function (e) {
+        if (e.target !== panel) return;
+        if (panel.firstElementChild) open(); else close();
+      });
+      input.addEventListener("focus", function () { dismissed = false; open(); });
+      input.addEventListener("input", function () { dismissed = false; });
+      document.addEventListener("click", function (e) {
+        if (!panel.hidden && !e.target.closest(".topsearch")) {
+          dismissed = true;
+          close();
+        }
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && !panel.hidden) {
+          dismissed = true;
+          close();
+          input.blur();
+          return;
+        }
+        if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
+        var el = document.activeElement;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" ||
+                   el.tagName === "SELECT" || el.isContentEditable)) return;
+        e.preventDefault();
+        input.focus();
+        input.select();
+      });
+    })();
+
     // Surface failed HTMX swaps. htmx ignores 4xx/5xx responses and network
     // errors silently, so without this a failed own/want/sort/search just
     // looks like nothing happened. Show a dismissible banner instead.
@@ -344,12 +560,34 @@
       var box = document.getElementById("hx-error");
       if (!box) return;
       var timer;
-      function show(msg) {
+      function display(msg) {
         box.textContent = msg;
         box.hidden = false;
         clearTimeout(timer);
         timer = setTimeout(function () { box.hidden = true; }, 7000);
       }
+      // Errors used to vanish after 7s with no trace, so a failure the operator
+      // looked away from was simply lost. Keep the last few and let the toast be
+      // reopened from a quiet marker; the full list rides in its tooltip.
+      var history = [];
+      var mark = document.getElementById("hx-error-log");
+      function remember(msg) {
+        history.push(new Date().toLocaleTimeString() + " — " + msg);
+        if (history.length > 10) history.shift();
+        if (!mark) return;
+        mark.hidden = false;
+        mark.title = history.join("\n");
+        mark.textContent = history.length + " recent error" +
+                           (history.length === 1 ? "" : "s");
+      }
+      if (mark) {
+        // display(), not show(): reopening a remembered error must not record
+        // it a second time.
+        mark.addEventListener("click", function () {
+          if (history.length) display(history[history.length - 1]);
+        });
+      }
+      function show(msg) { display(msg); remember(msg); }
       box.addEventListener("click", function () { box.hidden = true; });
       document.body.addEventListener("htmx:responseError", function (e) {
         show("Request failed (" + e.detail.xhr.status + "). Nothing changed — try again.");

@@ -1,0 +1,37 @@
+{# Topbar search results. Three states: resting (no query typed), no-match,
+   and results. Artists lead because "take me to an artist" is the more common
+   intent; albums follow with the artist they belong to, since an album title
+   alone is ambiguous across a 1.27M-row catalogue. #}
+{% if not q %}
+<p class="search-panel__hint">Search artists and albums. Type at least one character.</p>
+{% elif not artists and not albums %}
+<p class="search-panel__hint">No matches for “{{ q }}”.</p>
+{% else %}
+{% if artists %}
+<h2 class="search-panel__heading">Artists</h2>
+<ul class="search-hits">
+  {% for a in artists %}
+  <li><a class="search-hit" href="/ui/artists/{{ a.id }}">
+    <span class="search-hit__name">{{ a.name }}</span>
+  </a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% if albums %}
+<h2 class="search-panel__heading">Albums</h2>
+<ul class="search-hits">
+  {% for al in albums %}
+  {# Deep-links to the album's row on its artist page; the row ids are
+     `album-<id>`, as rendered by _album_row.html. #}
+  <li><a class="search-hit" href="/ui/artists/{{ al.artist_id }}#album-{{ al.id }}">
+    <span class="search-hit__name">{{ al.title }}</span>
+    <span class="search-hit__meta">
+      {{ al.artist_name }}{% if al.year %} · {{ al.year }}{% endif %}
+    </span>
+    {% if al.owned %}<span class="badge owned">Owned</span>
+    {% elif al.wanted %}<span class="badge wanted">Wanted ✓</span>{% endif %}
+  </a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endif %}

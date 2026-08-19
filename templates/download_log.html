@@ -18,9 +18,9 @@
     <thead>
       <tr>
         <th>User</th>
-        <th>Distinct IPs</th>
-        <th>Downloads</th>
-        <th>Total data</th>
+        <th class="num">Distinct IPs</th>
+        <th class="num">Downloads</th>
+        <th class="num">Total data</th>
       </tr>
     </thead>
     <tbody>
@@ -30,13 +30,13 @@
           {{ s.username or '—' }}
           {% if s.user_id is none %}<span class="muted">(deleted)</span>{% endif %}
         </td>
-        <td>
+        <td class="num">
           {% if s.distinct_ips > share_threshold %}
           <strong class="danger" title="More than {{ share_threshold }} distinct IPs — possible account sharing">{{ s.distinct_ips }}</strong>
           {% else %}{{ s.distinct_ips }}{% endif %}
         </td>
-        <td>{{ s.download_count }}</td>
-        <td>{{ human_bytes(s.total_bytes) }}</td>
+        <td class="num">{{ s.download_count }}</td>
+        <td class="num">{{ human_bytes(s.total_bytes) }}</td>
       </tr>
       {% else %}
       <tr><td colspan="4" class="muted">No downloads in this window.</td></tr>
@@ -60,7 +60,7 @@
         <th>User</th>
         <th>Role</th>
         <th>What</th>
-        <th>Data</th>
+        <th class="num">Data</th>
         <th>Status</th>
         <th>IP</th>
         <th>Device</th>
@@ -69,7 +69,9 @@
     <tbody>
       {% for r in rows %}
       <tr>
-        <td class="muted">{{ r.started_at[:16]|replace('T', ' ') }}</td>
+        {# .date pins the column and forbids the wrap that split a timestamp
+           across two lines; the mono digits also line up with the row above. #}
+        <td class="muted date">{{ r.started_at[:16]|replace('T', ' ') }}</td>
         <td>
           {{ r.username or '—' }}
           {% if r.user_id is none %}<span class="muted">(deleted)</span>{% endif %}
@@ -78,7 +80,7 @@
         <td>
           <span class="muted">{{ r.kind }}</span> {{ r.title }}
         </td>
-        <td title="{{ r.file_count }} file(s); planned {{ human_bytes(r.planned_bytes) }}">{{ human_bytes(r.bytes_sent) }}</td>
+        <td class="num" title="{{ r.file_count }} file(s); planned {{ human_bytes(r.planned_bytes) }}">{{ human_bytes(r.bytes_sent) }}</td>
         <td class="{{ 'danger' if r.status in ('aborted', 'error') else '' }}">{{ r.status }}</td>
         <td>{{ r.ip or '—' }}</td>
         <td class="muted" title="{{ r.user_agent }}">{{ r.user_agent[:40] or '—' }}</td>

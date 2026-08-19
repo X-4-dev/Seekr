@@ -9,6 +9,7 @@ directly.
 import json
 import os
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from soularr import review
 
@@ -222,6 +223,105 @@ class TestRunReview:
         assert imp.calls == []  # audioless leftover is skipped, beets never invoked
 
 
+def _parked(review_dir, name, audio="01 Song.flac"):
+    folder = review_dir / name
+    folder.mkdir(parents=True)
+    (folder / audio).write_text("audio-bytes")
+    return folder
+
+
+class TestDivertDuplicates:
+    """The one-shot that empties an EXISTING review queue of albums the library
+    already has. Everything after it lands there via the import path instead."""
+
+    def _dirs(self, tmp_path):
+        review = tmp_path / "to_review"
+        review.mkdir()
+        return review, tmp_path / "dupes", tmp_path / "needs_review.log"
+
+    def test_dry_run_by_default_moves_nothing(self, s, tmp_path, capsys):
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        log.write_text("duplicate-keep /downloads/.staging/1/A - One (2020)\n")
+        rc = review.run_divert_duplicates(str(log), str(review_dir), str(dupes))
+        assert rc == 0
+        assert (review_dir / "A - One (2020)").is_dir()
+        assert not dupes.exists()
+        out = capsys.readouterr().out
+        assert "A - One (2020)" in out
+        assert "--apply" in out
+
+    def test_apply_moves_only_the_duplicates(self, s, tmp_path):
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        _parked(review_dir, "B - Two (2020)")
+        log.write_text(
+            "duplicate-keep /downloads/.staging/1/A - One (2020)\n"
+            "skip /downloads/.staging/2/B - Two (2020)\n"
+        )
+        rc = review.run_divert_duplicates(
+            str(log), str(review_dir), str(dupes), apply=True)
+        assert rc == 0
+        assert (dupes / "A - One (2020)" / "01 Song.flac").exists()
+        assert not (review_dir / "A - One (2020)").exists()
+        # The real queue is untouched.
+        assert (review_dir / "B - Two (2020)" / "01 Song.flac").exists()
+
+    def test_a_folder_absent_from_the_log_is_left_alone(self, s, tmp_path):
+        # Manually-placed folders, or ones parked before the log was rotated, have
+        # no tag. Unknown is not duplicate.
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "Mystery - Album (2020)")
+        log.write_text("duplicate-keep /downloads/.staging/1/Other - Album (2020)\n")
+        review.run_divert_duplicates(str(log), str(review_dir), str(dupes), apply=True)
+        assert (review_dir / "Mystery - Album (2020)").is_dir()
+
+    def test_unconfigured_duplicates_dir_returns_one_and_moves_nothing(
+            self, s, tmp_path, capsys):
+        review_dir, _dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        log.write_text("duplicate-keep /downloads/.staging/1/A - One (2020)\n")
+        rc = review.run_divert_duplicates(str(log), str(review_dir), None, apply=True)
+        assert rc == 1
+        assert (review_dir / "A - One (2020)").is_dir()
+        assert "duplicates_dir" in capsys.readouterr().out
+
+    def test_a_failed_move_is_not_counted_as_diverted(self, s, tmp_path, capsys,
+                                                      monkeypatch):
+        # _relocate_album_folder reports a failure as None, and `None != source`,
+        # so a naive "did the path change?" test counts a move that never happened.
+        # The operator reads that count to decide the queue is clear.
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        log.write_text("duplicate-keep /downloads/.staging/1/A - One (2020)\n")
+        monkeypatch.setattr(s.shutil, "move",
+                            MagicMock(side_effect=OSError("no space")))
+        review.run_divert_duplicates(str(log), str(review_dir), str(dupes),
+                                     apply=True)
+        assert "Moved 0 of 1" in capsys.readouterr().out
+        # And the album is still in the queue, where it can be retried.
+        assert (review_dir / "A - One (2020)").is_dir()
+
+    def test_a_disambiguated_sibling_is_diverted_too(self, s, tmp_path):
+        # Two albums whose folder names collide are parked as "<name>" and
+        # "<name> (2)" (see _relocate_album_folder); both were logged under the one
+        # basename, so the suffixed one must not be stranded.
+        review_dir, dupes, log = self._dirs(tmp_path)
+        _parked(review_dir, "A - One (2020)")
+        _parked(review_dir, "A - One (2020) (2)")
+        log.write_text("duplicate-keep /downloads/.staging/1/A - One (2020)\n")
+        review.run_divert_duplicates(str(log), str(review_dir), str(dupes), apply=True)
+        assert (dupes / "A - One (2020)").is_dir()
+        assert (dupes / "A - One (2020) (2)").is_dir()
+
+    def test_an_empty_queue_reports_nothing_to_do(self, s, tmp_path, capsys):
+        review_dir, dupes, log = self._dirs(tmp_path)
+        log.write_text("skip /downloads/.staging/1/A - One (2020)\n")
+        rc = review.run_divert_duplicates(str(log), str(review_dir), str(dupes))
+        assert rc == 0
+        assert "No duplicates" in capsys.readouterr().out
+
+
 class TestDefaultImporter:
     def test_run_beet_import_forces_interactive(self, s, monkeypatch, tmp_path):
         calls = []
@@ -393,6 +493,29 @@ class TestSummarizeVerdicts:
         assert summary["classes"] == {
             "no_candidates": 1, "track_count": 1, "distance": 1, "duplicate": 1}
 
+    def test_a_duplicate_is_parked_not_imported(self):
+        # beets resolves duplicates AFTER the import_task_choice event the plugin
+        # records, and only logs "duplicate-keep" when the choice WAS apply — so a
+        # duplicate always arrives here as action="apply". In quiet mode that album
+        # is skipped, not imported (beets asks, gets no answer, and takes "s"), so
+        # counting it as an auto-import both inflates the rate and hides the class.
+        verdicts = {
+            "a": _verdict(folder="a", action="apply"),
+            "b": _verdict(folder="b", action="apply"),
+        }
+        summary = review.summarize_verdicts(verdicts, {"b": "duplicate-keep"})
+        assert summary["applied"] == 1
+        assert summary["rate"] == 0.5
+        assert summary["classes"] == {"duplicate": 1}
+
+    def test_a_skip_tagged_album_that_recorded_apply_is_still_parked(self):
+        # Same ordering hazard without the duplicate: whatever the verdict claims,
+        # an album beets wrote to the needs-review log did not get imported.
+        summary = review.summarize_verdicts(
+            {"a": _verdict(folder="a", action="apply")}, {"a": "skip"})
+        assert summary["applied"] == 0
+        assert summary["classes"] == {"distance": 1}
+
     def test_tallies_best_candidate_data_sources(self):
         verdicts = {
             "a": _verdict(folder="a", action="skip", data_source="MusicBrainz"),
@@ -402,6 +525,19 @@ class TestSummarizeVerdicts:
         }
         assert review.summarize_verdicts(verdicts, {})["sources"] == {
             "Deezer": 2, "MusicBrainz": 1}
+
+    def test_duplicates_are_left_out_of_the_data_source_tally(self):
+        # The tally answers "which source is producing the candidates we keep
+        # rejecting" — a question about metadata quality. A duplicate was matched
+        # perfectly and rejected for an unrelated reason, so counting it there
+        # describes nothing, and duplicates outnumber real parks 3:1 in practice.
+        verdicts = {
+            "a": _verdict(folder="a", action="skip", data_source="MusicBrainz"),
+            "b": _verdict(folder="b", action="apply", data_source="Deezer"),
+        }
+        summary = review.summarize_verdicts(verdicts, {"b": "duplicate-keep"})
+        assert summary["classes"]["duplicate"] == 1
+        assert summary["sources"] == {"MusicBrainz": 1}
 
     def test_empty_input_reports_a_zero_rate_without_dividing(self):
         summary = review.summarize_verdicts({}, {})
@@ -462,6 +598,40 @@ class TestRunSummary:
         review.run_summary(str(v), str(log))
         assert "duplicate" in capsys.readouterr().out
 
+    def test_the_last_tag_for_a_folder_wins(self, tmp_path, capsys):
+        # load_verdicts is last-wins (a re-driven import describes where the album
+        # actually ended up), so the tag map must agree or the two disagree about
+        # the same album. parse_review_log is first-wins for run_review's ordering.
+        v = tmp_path / "v.jsonl"
+        log = tmp_path / "needs_review.log"
+        _write_verdicts(v, [_verdict(folder="A - One (2020)", action="apply")])
+        log.write_text(
+            "skip /downloads/.staging/1/A - One (2020)\n"
+            "duplicate-keep /downloads/.staging/1/A - One (2020)\n",
+            encoding="utf-8",
+        )
+        review.run_summary(str(v), str(log))
+        assert "duplicate" in capsys.readouterr().out
+
+    def test_reports_duplicates_separately_from_the_real_queue(self, tmp_path, capsys):
+        v = tmp_path / "v.jsonl"
+        log = tmp_path / "needs_review.log"
+        _write_verdicts(v, [
+            _verdict(folder="A - One (2020)", action="apply"),
+            _verdict(folder="B - Two (2020)", action="apply"),
+            _verdict(folder="C - Three (2020)", action="skip"),
+        ])
+        log.write_text(
+            "duplicate-keep /downloads/.staging/1/B - Two (2020)\n"
+            "skip /downloads/.staging/1/C - Three (2020)\n",
+            encoding="utf-8",
+        )
+        review.run_summary(str(v), str(log))
+        out = capsys.readouterr().out
+        assert "1 of 3" in out
+        # The operator's actual to-do list is the queue MINUS the duplicates.
+        assert "1 album(s) needing metadata review" in out
+
     def test_lists_each_parked_album_with_its_class(self, tmp_path, capsys):
         v = tmp_path / "v.jsonl"
         _write_verdicts(v, [_verdict(folder="A - One (2020)", action="skip", missing=1)])
@@ -489,3 +659,67 @@ class TestSummaryFlagRouting:
         review.run_summary(str(v), str(log))
         assert called == []
         assert "A - One (2020)" in capsys.readouterr().out
+
+
+class TestUnreadableStateIsNotAnEmptyQueue:
+    """A log or directory that EXISTS but cannot be read is not the same answer as
+    one that is absent. Returning the empty answer for it told the operator the
+    review queue was clear about a queue nobody managed to look at."""
+
+    def _unreadable(self, monkeypatch, target):
+        real_open = open
+
+        def boom(path, *a, **k):
+            if str(path) == target:
+                raise PermissionError(13, "Permission denied", target)
+            return real_open(path, *a, **k)
+
+        monkeypatch.setattr("builtins.open", boom)
+
+    def test_read_log_tags_missing_log_is_no_tags(self, tmp_path):
+        assert review.read_log_tags(str(tmp_path / "absent.log")) == {}
+
+    def test_read_log_tags_unreadable_log_raises(self, tmp_path, monkeypatch):
+        path = tmp_path / "needs_review.log"
+        path.write_text("skip /downloads/A - One (2020)\n")
+        self._unreadable(monkeypatch, str(path))
+        try:
+            review.read_log_tags(str(path))
+        except RuntimeError as ex:
+            assert "Could not read the needs-review log" in str(ex)
+        else:
+            raise AssertionError("expected RuntimeError")
+
+    def test_duplicate_folders_missing_dir_is_empty(self, tmp_path):
+        assert review._duplicate_folders(str(tmp_path / "log"),
+                                        str(tmp_path / "absent")) == []
+
+    def test_divert_reports_an_unlistable_dir_instead_of_no_duplicates(
+            self, tmp_path, monkeypatch, capsys):
+        review_dir = tmp_path / "needs_review"
+        review_dir.mkdir()
+        log = tmp_path / "needs_review.log"
+        log.write_text(f"duplicate-keep {review_dir}/A - One (2020)\n")
+
+        def boom(path):
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(os, "listdir", boom)
+        rc = review.run_divert_duplicates(str(log), str(review_dir),
+                                          str(tmp_path / "dupes"), apply=True)
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "No duplicates parked" not in out
+        assert "Could not list the needs-review directory" in out
+
+    def test_run_review_reports_an_unreadable_log_instead_of_an_empty_queue(
+            self, tmp_path, monkeypatch, capsys):
+        log = tmp_path / "needs_review.log"
+        log.write_text("skip /downloads/A - One (2020)\n")
+        self._unreadable(monkeypatch, str(log))
+        rc = review.run_review(str(tmp_path / "needs_review"), str(tmp_path),
+                               str(log), import_fn=lambda *a, **k: None)
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "nothing has been parked" not in out
+        assert "Could not read the review log" in out

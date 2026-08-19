@@ -1,0 +1,85 @@
+{% if error %}
+<div class="error-box">{{ error }}</div>
+{% else %}
+{#- An id the row only ever GUESSED, marked so the operator does not keep it.
+
+    'name' means a bare name search picked it, and MusicBrainz deliberately
+    holds distinct artists of one name — so that id is exactly as likely to
+    belong to the namesake as to this row. It is the only piece of evidence
+    the retired /ui/duplicate-artists page carried that was not a comparison
+    between two Seekr rows, so it is the piece worth keeping. Display only: it
+    changes nothing about what a merge does.
+
+    NULL origin is every row added before m023, and prints unmarked — absence
+    of provenance is not evidence of a guess. -#}
+{% macro guess_mark(origin) -%}
+{%- if origin == "name" %} <abbr class="badge guess" title="Resolved from a name search and never confirmed. MusicBrainz holds distinct artists of this name, so this id may belong to the other one.">guessed</abbr>{% endif %}
+{%- endmacro %}
+<form method="post" action="/ui/merge-split-artists/merge" class="merge-preview">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="survivor_id" value="{{ plan.survivor.id }}">
+  {% for v in plan.victims %}
+    <input type="hidden" name="victim_ids" value="{{ v.id }}">
+  {% endfor %}
+
+  <p><strong>Keeping</strong> {{ plan.survivor.name }} (artist {{ plan.survivor.id }});
+     deleting {% for v in plan.victims %}{{ v.id }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+
+  <fieldset>
+    <legend>Identity of the merged row</legend>
+    {# Which row's value is pre-checked, per column. A genuine conflict
+       (both rows carry a value) defaults to the survivor's, per spec — the
+       operator picks per id from there. But when the SURVIVOR has no value
+       and a victim does, that is not a conflict, it's a gap: an unchecked
+       radio group submits nothing, keep_ids gets no entry for the column,
+       and build_plan falls back to the survivor's NULL — silently dropping
+       the one id this page exists to keep. classify() buckets a group
+       "likely" precisely when exactly one row carries the Deezer/Discogs id,
+       so this is the common case (61 of 73 groups), not a corner case.
+       Pre-checking the first victim that has the value closes that gap
+       without touching genuine conflicts. #}
+    {% set mb_default = plan.survivor.id if plan.survivor.mb_id
+       else (plan.victims | selectattr("mb_id") | map(attribute="id") | list | first) %}
+    {% for row in [plan.survivor] + plan.victims if row.mb_id %}
+      <label>
+        <input type="radio" name="mb_id" value="{{ row.mb_id }}"
+               {% if row.id == mb_default %}checked{% endif %}>
+        {{ row.mb_id }}{{ guess_mark(row.mb_id_origin) }}
+        {% if disambiguation.get(row.id) %}
+          — <em>{{ disambiguation[row.id] }}</em>
+        {% endif %}
+      </label>
+    {% endfor %}
+    {% set deezer_default = plan.survivor.id if plan.survivor.deezer_id
+       else (plan.victims | selectattr("deezer_id") | map(attribute="id") | list | first) %}
+    {% for row in [plan.survivor] + plan.victims if row.deezer_id %}
+      <label>
+        <input type="radio" name="deezer_id" value="{{ row.deezer_id }}"
+               {% if row.id == deezer_default %}checked{% endif %}>
+        Deezer {{ row.deezer_id }}{{ guess_mark(row.deezer_id_origin) }}
+      </label>
+    {% endfor %}
+    {% set discogs_default = plan.survivor.id if plan.survivor.discogs_id
+       else (plan.victims | selectattr("discogs_id") | map(attribute="id") | list | first) %}
+    {% for row in [plan.survivor] + plan.victims if row.discogs_id %}
+      <label>
+        <input type="radio" name="discogs_id" value="{{ row.discogs_id }}"
+               {% if row.id == discogs_default %}checked{% endif %}>
+        Discogs {{ row.discogs_id }}{{ guess_mark(row.discogs_id_origin) }}
+      </label>
+    {% endfor %}
+  </fieldset>
+
+  <p>{{ plan.moves|length }} album(s) move,
+     {{ plan.collisions|length }} collapse into an existing row.</p>
+  {% if plan.collisions %}
+  <ul class="muted">
+    {% for c in plan.collisions %}<li>{{ c.title }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% for w in plan.warnings %}<p class="notice">{{ w }}</p>{% endfor %}
+
+  <button type="submit" class="danger"
+          data-confirm="Merge these rows? This deletes {{ plan.victims|length }} artist row(s) and cannot be undone.">Merge</button>
+</form>
+{% endif %}

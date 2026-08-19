@@ -38,6 +38,7 @@ import lock does not cover it — a concurrent automated import can fail with
 available) but does not block; the operator is responsible for timing.
 """
 import os
+import re
 import sys
 import json
 import logging
@@ -190,6 +191,38 @@ def load_verdicts(path):
     return verdicts
 
 
+def read_log_tags(log_path):
+    """{folder basename -> beets tag} from the needs-review log, LAST occurrence wins.
+
+    Deliberately not parse_review_log, which is first-wins because run_review needs
+    a stable queue order. Here the opposite is right, for the same reason
+    load_verdicts keeps the last record: an album re-driven after a restart is
+    described by its most recent outcome, not its first. Reading first-wins against
+    a last-wins verdict map makes the two disagree about the same album.
+
+    A MISSING log = no tags, which is a valid answer (nothing has ever been
+    parked). An UNREADABLE log is not that answer and must not return it: empty
+    tags make every parked album look untagged, and _duplicate_folders then tells
+    the operator "no duplicates parked" about a queue that may be full of them.
+    """
+    tags = {}
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return tags
+    except OSError as ex:
+        raise RuntimeError(
+            f"Could not read the needs-review log at {log_path}: {ex}"
+        ) from ex
+    for raw in text.splitlines():
+        tag, _, path = raw.strip().partition(" ")
+        path = path.strip()
+        if path.startswith("/"):
+            tags[os.path.basename(os.path.normpath(path))] = tag
+    return tags
+
+
 def classify_verdict(record, tag):
     """Which failure class a parked album belongs to. `tag` is its needs_review.log
     tag (or None) — beets resolves duplicates AFTER the import_task_choice event
@@ -205,6 +238,22 @@ def classify_verdict(record, tag):
     return "distance"
 
 
+def was_imported(record, tag):
+    """True if beets actually filed this album into the library.
+
+    Two signals, and the log tag is the authoritative one. The verdict records
+    `import_task_choice`, which fires BEFORE duplicate resolution — so an album
+    beets then skipped as a duplicate still carries action="apply", and beets only
+    writes the "duplicate-keep" tag when the choice WAS apply (importer/session.py
+    logs on choice_flag before it consults task.skip). Trusting the action alone
+    therefore counts every duplicate as an auto-import, inflating the rate and
+    emptying the class that exists to catch them.
+
+    beets logs ONLY albums it left unimported, so any tag at all means parked.
+    """
+    return record.get("action") == "apply" and not tag
+
+
 def summarize_verdicts(verdicts, tags):
     """Aggregate loaded verdicts into the summary payload.
 
@@ -212,20 +261,26 @@ def summarize_verdicts(verdicts, tags):
     rate, per-class counts over the albums beets did NOT import, a tally of the
     data source each parked album's best candidate came from, and a per-album
     detail list ordered by class then folder.
+
+    The source tally EXCLUDES duplicates. It exists to answer "which source keeps
+    producing candidates we reject", which is a question about metadata quality — a
+    duplicate was matched perfectly and refused for an unrelated reason, and in
+    practice duplicates outnumber real parks enough to drown the signal.
     """
     total = len(verdicts)
-    applied = sum(1 for r in verdicts.values() if r.get("action") == "apply")
+    applied = sum(1 for f, r in verdicts.items() if was_imported(r, tags.get(f)))
     classes = {name: 0 for name in VERDICT_CLASSES}
     sources = {}
     albums = []
     for folder, record in verdicts.items():
-        if record.get("action") == "apply":
+        tag = tags.get(folder)
+        if was_imported(record, tag):
             continue
-        klass = classify_verdict(record, tags.get(folder))
+        klass = classify_verdict(record, tag)
         classes[klass] += 1
         best = (record.get("candidates") or [{}])[0]
         source = best.get("data_source")
-        if source:
+        if source and klass != "duplicate":
             sources[source] = sources.get(source, 0) + 1
         albums.append({
             "folder": folder,
@@ -263,13 +318,16 @@ def run_summary(verdicts_path, log_path):
         )
         return 0
 
-    tags = {}
     try:
-        with open(log_path, encoding="utf-8") as fh:
-            tags = {os.path.basename(os.path.normpath(path)): tag
-                    for tag, path in parse_review_log(fh.read())}
-    except OSError:
-        pass
+        tags = read_log_tags(log_path)
+    except RuntimeError as ex:
+        # Without the tags, duplicates are indistinguishable from weak matches and
+        # `was_imported` misreads every parked album as auto-imported — an
+        # inflated success rate with an empty parked list. Say so instead.
+        print(f"[Import] {ex}")
+        print("  The tags decide duplicate vs. weak match, so the summary would "
+              "be wrong. Fix the log and re-run.")
+        return 1
 
     summary = summarize_verdicts(verdicts, tags)
     print(f"beets import verdicts — {summary['total']} album(s) recorded, "
@@ -288,6 +346,14 @@ def run_summary(verdicts_path, log_path):
         if not count:
             continue
         print(f"    {name:<15} {count:>4}  ({count / parked * 100:.0f}%)")
+
+    # Duplicates are already in the library: nothing to review, nothing to fix.
+    # Stating the remainder separately keeps the parked count from reading as a
+    # to-do list that is mostly noise.
+    dupes = summary["classes"].get("duplicate", 0)
+    if dupes:
+        print(f"\n  {parked - dupes} album(s) needing metadata review "
+              f"({dupes} of the {parked} parked are already in the library)")
 
     if summary["sources"]:
         tally = ", ".join(f"{src} {n}" for src, n in summary["sources"].items())
@@ -339,7 +405,7 @@ def _run_beet_import(folder, beets_config_dir):
     env = {**os.environ, "BEETSDIR": beets_config_dir}
     fd, overlay = tempfile.mkstemp(prefix="soularr-review-", suffix=".yaml")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(_INTERACTIVE_OVERLAY)
         return soularr.subprocess.run(
             ["beet", "-c", overlay, "import", folder], env=env
@@ -366,7 +432,7 @@ def _print_activity_advisory(status_file_path):
     if not status_file_path:
         return
     try:
-        with open(status_file_path) as f:
+        with open(status_file_path, encoding="utf-8") as f:
             status = json.load(f)
     except (OSError, ValueError):
         return
@@ -391,11 +457,16 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
         print("[Import] needs_review_dir is not configured; nothing to review.")
         return 1
     try:
-        with open(log_path) as f:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
-    except OSError:
+    except FileNotFoundError:
         print(f"No review log at {log_path}; nothing has been parked for review.")
         return 0
+    except OSError as ex:
+        # The log exists but could not be read. Saying "nothing has been parked"
+        # here would send the operator away from a queue that was never inspected.
+        print(f"Could not read the review log at {log_path}: {ex}")
+        return 1
 
     resolved = resolve_candidates(parse_review_log(text), needs_review_dir)
     # Partition into three buckets:
@@ -452,6 +523,99 @@ def run_review(needs_review_dir, beets_config_dir, log_path, status_file_path=No
     return 0
 
 
+def _duplicate_folders(log_path, needs_review_dir):
+    """Folder names in `needs_review_dir` that beets tagged duplicate-*.
+
+    Driven from the directory rather than the log: only folders that are actually
+    still parked can be moved, and a log entry for an album long since handled must
+    not become a phantom. A folder with NO tag is left alone — unknown is not
+    duplicate, and this tool only ever moves what beets explicitly called a
+    duplicate.
+
+    A "<name> (2)" sibling (two albums whose sanitized names collided, see
+    _relocate_album_folder) carries the tag of its base name: both were logged under
+    the one basename, so the suffixed one would otherwise be stranded forever.
+    """
+    tags = read_log_tags(log_path)
+    try:
+        entries = sorted(os.listdir(needs_review_dir))
+    except FileNotFoundError:
+        # The directory does not exist, so nothing is parked in it — a real answer.
+        return []
+    except OSError as ex:
+        # It exists but could not be listed. "No duplicates parked" would be a
+        # false all-clear about a queue nobody looked at.
+        raise RuntimeError(
+            f"Could not list the needs-review directory {needs_review_dir}: {ex}"
+        ) from ex
+    found = []
+    for name in entries:
+        if not os.path.isdir(os.path.join(needs_review_dir, name)):
+            continue
+        tag = tags.get(name)
+        if tag is None:
+            base = re.sub(r" \(\d+\)$", "", name)
+            tag = tags.get(base) if base != name else None
+        if (tag or "").startswith("duplicate"):
+            found.append(name)
+    return found
+
+
+def run_divert_duplicates(log_path, needs_review_dir, duplicates_dir, apply=False):
+    """
+    Move already-in-library albums out of the review queue into `duplicates_dir`.
+
+    One-shot cleanup for a queue that accumulated duplicates before the import path
+    started diverting them. Lists what it would move and changes nothing unless
+    `apply` is true — this moves real folders, so seeing the list first is the
+    difference between a cleanup and a surprise.
+
+    Returns a process exit code: 0 normally, 1 when a directory it needs is not
+    configured.
+    """
+    if not needs_review_dir:
+        print("[Import] needs_review_dir is not configured; nothing to divert.")
+        return 1
+
+    try:
+        names = _duplicate_folders(log_path, needs_review_dir)
+    except RuntimeError as ex:
+        # Report the failure rather than an empty list — an operator reading "no
+        # duplicates parked" would take it as an all-clear and stop looking.
+        print(f"[Import] {ex}")
+        return 1
+    if not names:
+        print(f"No duplicates parked in {needs_review_dir}.")
+        return 0
+
+    print(f"{len(names)} album(s) in {needs_review_dir} are already in the beets "
+          f"library:")
+    for name in names:
+        print(f"    {name}")
+
+    if not duplicates_dir:
+        print("\n[Import] duplicates_dir is not configured — set it in config.ini "
+              "to divert these out of the review queue.")
+        return 1
+    if not apply:
+        print(f"\nDry run. Re-run with --apply to move them to {duplicates_dir}.")
+        return 0
+
+    moved = 0
+    for name in names:
+        source = os.path.join(needs_review_dir, name)
+        final = soularr._relocate_album_folder(source, duplicates_dir, "duplicates")
+        # None is a FAILED move, not a moved-somewhere-else path — and `None !=
+        # source`, so testing only for a changed path would report an album as
+        # diverted when it is still sitting in the queue. The operator reads this
+        # count to decide the queue is clear.
+        if final is not None and final != source:
+            moved += 1
+    print(f"\nMoved {moved} of {len(names)} to {duplicates_dir}. "
+          f"Nothing was deleted — confirm the library copies, then remove them.")
+    return 0
+
+
 def main():
     """Entry point for `python -m soularr.review`. Loads config.ini exactly as the
     daemon does (so needs_review_dir / beets_config_dir cannot drift), then reviews."""
@@ -463,6 +627,13 @@ def main():
         return run_summary(
             verdicts_path=soularr.verdicts_log_path(),
             log_path=soularr.needs_review_log_path(),
+        )
+    if getattr(args, "divert_duplicates", False):
+        return run_divert_duplicates(
+            log_path=soularr.needs_review_log_path(),
+            needs_review_dir=soularr.needs_review_dir,
+            duplicates_dir=soularr.duplicates_dir,
+            apply=getattr(args, "apply", False),
         )
     return run_review(
         needs_review_dir=soularr.needs_review_dir,

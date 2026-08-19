@@ -1,0 +1,24 @@
+{# The running importer's artist counter, shared by every import panel.
+
+   A slow import and a wedged one look identical without it: the panel says
+   "Importing…" either way, and the operator's only recourse is to wait hours
+   to find out which. The count answers "is it still moving".
+
+   Hidden for a one-artist import (the one-click add from an ambiguity
+   report): "1 of 1" is noise, and the panel is already named after the single
+   artist it is adding. Hidden too before the importer reports anything, which
+   is the pre-phase — the playlist scrape or chart fetch — where there is no
+   total to count against yet. #}
+{% macro progress_line(progress) -%}
+{% if progress and progress.total > 1 %}
+    <p class="muted import-progress">{{ progress.done }} of {{ progress.total }} artists</p>
+{% endif %}
+{%- endmacro %}
+
+{# The poll URL's `seen` value: the count this render is showing, handed back
+   so the next poll can answer 204 while nothing has changed. -1 means "no
+   count rendered", which is also the route's default, so a panel that has
+   reported nothing yet polls exactly as it did before the counter existed. #}
+{% macro seen_param(progress) -%}
+{{ progress.done if progress else -1 }}
+{%- endmacro %}

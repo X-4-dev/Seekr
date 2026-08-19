@@ -22,6 +22,18 @@ from sources import RemoteTopTrack
 from sources.listenbrainz import ListenBrainzClient
 
 
+def _ids(entries):
+    """Project importer entries to the fields these tests are about.
+
+    A4 widened the entry dicts with `tags` and `seed_artist` (the reference
+    set the importers used to discard). These tests are about name/mbid
+    parsing, offsets and null tolerance -- the new keys have their own
+    coverage in tests/test_importer_reference_sets.py -- so they compare the
+    projection rather than the whole dict.
+    """
+    return [{"name": e["name"], "mbid": e["mbid"]} for e in entries]
+
+
 def _rec(name, listens, users=0):
     """One popularity/top-recordings-for-artist entry."""
     return {
@@ -135,7 +147,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
                    _sim("Low", "l", 10)]
         with patch.object(c, "get_json", return_value=payload):
             out = c.similar_artists("seed-mbid", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Top", "mbid": "t"},
             {"name": "Mid", "mbid": "m"},
             {"name": "Low", "mbid": "l"},
@@ -151,7 +163,7 @@ class SimilarArtistsParseTest(unittest.TestCase):
         c = self._client()
         payload = [_sim("NoMbid", "", 5)]
         with patch.object(c, "get_json", return_value=payload):
-            self.assertEqual(c.similar_artists("seed"),
+            self.assertEqual(_ids(c.similar_artists("seed")),
                              [{"name": "NoMbid", "mbid": None}])
 
     def test_offset_and_limit_window(self):
@@ -528,7 +540,7 @@ class TopArtistsSitewideParseTest(unittest.TestCase):
         payload = _stats_payload(("Radiohead", "rh", 100), ("Muse", "mu", 50))
         with patch.object(c, "get_json", return_value=payload):
             out = c.top_artists_sitewide("all_time", 25)
-        self.assertEqual(out, [
+        self.assertEqual(_ids(out), [
             {"name": "Radiohead", "mbid": "rh"},
             {"name": "Muse", "mbid": "mu"},
         ])
@@ -537,7 +549,7 @@ class TopArtistsSitewideParseTest(unittest.TestCase):
         c = self._client()
         payload = _stats_payload(("NoMbid", "", 5))
         with patch.object(c, "get_json", return_value=payload):
-            self.assertEqual(c.top_artists_sitewide(),
+            self.assertEqual(_ids(c.top_artists_sitewide()),
                              [{"name": "NoMbid", "mbid": None}])
 
     def test_offset_and_limit_window(self):
@@ -757,6 +769,69 @@ class ImportChartTest(unittest.TestCase):
         cap = self._run(SimpleNamespace(listenbrainz=lb), count=5,
                         fetch_genres=True)
         self.assertTrue(cap["kw"]["fetch_genres"])
+
+
+class _RecordingDB:
+    """Captures record_import_drop, which is all R19 asks of the db here."""
+
+    def __init__(self):
+        self.drops = []
+
+    def record_import_drop(self, *, name, door, identifiers_tried):
+        self.drops.append({"name": name, "door": door,
+                           "identifiers_tried": list(identifiers_tried)})
+
+
+class ChartSkipIsRecordedTest(unittest.TestCase):
+    """R19: an R17 skip is a DROP, and every drop is recorded.
+
+    These entries are filtered out before ``_import_artist_list``, so the
+    one call site that records a drop never sees them. Without this they
+    reach the operator only as a log line and a per-run count, both of which
+    die with the process -- leaving the one residue section 5.10 cannot
+    escalate as the only class with no persistent evidence.
+    """
+
+    def _run(self, lb, db):
+        def _fake_import(sources_, db_, artists, **kw):
+            return {"requested": len(artists)}
+
+        with patch.object(sync, "_import_artist_list",
+                          side_effect=_fake_import):
+            return sync.import_listenbrainz_chart(
+                SimpleNamespace(listenbrainz=lb), db, count=10)
+
+    def test_entry_with_no_mbid_is_recorded_as_a_drop(self):
+        db = _RecordingDB()
+        self._run(_FakeChartLB([_a("Placed", "mbid-1"), _a("Nameless")]), db)
+        self.assertEqual([d["name"] for d in db.drops], ["Nameless"])
+        self.assertEqual(db.drops[0]["door"], "chart")
+        self.assertEqual(db.drops[0]["identifiers_tried"],
+                         ["listenbrainz:no artist_mbid"])
+
+    def test_a_placed_entry_is_not_recorded(self):
+        db = _RecordingDB()
+        self._run(_FakeChartLB([_a("Placed", "mbid-1")]), db)
+        self.assertEqual(db.drops, [])
+
+    def test_the_count_the_operator_sees_still_matches_the_records(self):
+        db = _RecordingDB()
+        report = self._run(
+            _FakeChartLB([_a("A"), _a("B"), _a("C", "mbid-c")]), db)
+        self.assertEqual(report["skipped_no_identifier"], 2)
+        self.assertEqual(len(db.drops), 2)
+
+    def test_a_recording_failure_does_not_fail_the_import(self):
+        """The drop record is evidence, not a precondition -- losing it must
+        never cost the operator the import that was otherwise succeeding."""
+
+        class _BrokenDB:
+            def record_import_drop(self, **kw):
+                raise RuntimeError("disk full")
+
+        report = self._run(_FakeChartLB([_a("A"), _a("B", "mbid-b")]),
+                           _BrokenDB())
+        self.assertEqual(report["skipped_no_identifier"], 1)
 
 
 # ---------------------------------------------------------------------------

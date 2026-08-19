@@ -13,6 +13,8 @@ from typing import Iterator, Optional
 
 from matching import normalize_title
 
+from .lookupcache import cached_lookup
+
 from . import (
     BaseClient,
     RateLimiter,
@@ -20,6 +22,7 @@ from . import (
     RemoteArtistMeta,
     RemoteTopTrack,
     RemoteTrack,
+    SourceUnavailable,
 )
 
 log = logging.getLogger(__name__)
@@ -49,6 +52,20 @@ class DeezerError(RuntimeError):
 # discography, not a transport fault, so it must not raise.
 _DEEZER_DATA_NOT_FOUND = 800
 
+# Deezer fronts the API with an edge/WAF that answers an IP-reputation or
+# burst block with `403 Access Denied` + an HTML body — NOT 429, and not the
+# 200-OK error envelope the application itself uses (see the note above:
+# every app-level fault, including quota, arrives as 200 + {"error": ...}).
+# So a 403 from api.deezer.com is never an authorization failure we could fix
+# by changing the request; it means "this exit IP is blocked right now", which
+# is transient and worth retrying after a backoff.
+#
+# This matters most mid-pagination. A block on page 2+ used to abort the whole
+# discography via DeezerError, and only artists with >100 releases paginate at
+# all — so the artists who lost their catalogs were the prolific ones, and the
+# failure looked like it correlated with whatever those artists had in common.
+_DEEZER_THROTTLE_STATUSES = (429, 403)
+
 # Per-IP floor: Deezer documents ~50 req/5sec = 10 req/sec PER IP. Probe
 # results suggest the real ceiling is higher but we stay close to docs to
 # avoid surprises. 0.1s per-IP keeps us at ~10/sec/IP.
@@ -61,6 +78,44 @@ _DEEZER_PER_IP_FLOOR = 0.1
 # proxy, so there is no division by IP count.
 _RATE_PROFILE_DEFAULT = dict(min_sleep=0.2, max_sleep=1.0, headroom=0)
 _RATE_PROFILE_PER_LANE = dict(min_sleep=_DEEZER_PER_IP_FLOOR, max_sleep=1.0, headroom=0)
+
+
+def _normalize_track(raw: Optional[dict]) -> Optional[dict]:
+    """Flatten one Deezer track object into the shape identification uses.
+
+    Returns None for a row carrying no id or no artist. The bridge's entire
+    output is an artist, so a track that cannot name one is not a candidate —
+    and one malformed row in a search page must not lose the good ones.
+    """
+    if not raw or not raw.get("id"):
+        return None
+    artist = raw.get("artist") or {}
+    if not artist.get("id"):
+        return None
+    album = raw.get("album") or {}
+    return {
+        "track_id": int(raw["id"]),
+        "isrc": raw.get("isrc"),
+        "title": raw.get("title"),
+        "duration": int(raw.get("duration") or 0),
+        "artist_id": int(artist["id"]),
+        "artist_name": artist.get("name"),
+        "album_id": int(album["id"]) if album.get("id") else None,
+    }
+
+
+def _duration_seconds(value) -> Optional[int]:
+    """Deezer's per-track `duration`, in whole seconds.
+
+    Already an integer count in the payload, so this only guards the shape.
+    Returns None for anything unusable — never 0, which is a duration and
+    would compare equal to every other unusable track.
+    """
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 class DeezerClient(BaseClient):
@@ -83,6 +138,7 @@ class DeezerClient(BaseClient):
             "rate_limiter_factory": lambda: RateLimiter(**cfg),
             "lane_count": lane_count,
             "proxy_url": proxy_url,
+            "throttle_statuses": _DEEZER_THROTTLE_STATUSES,
         }
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
@@ -292,25 +348,92 @@ class DeezerClient(BaseClient):
         (box set, big compilation) spans multiple pages. A failure on any
         page returns None rather than a partial list — a truncated result
         would be saved and stamped tracks_synced_at, never to be retried.
+        That covers both ways Deezer reports a fault: a transport failure
+        (get returns None) and the 200-OK error envelope it uses for
+        app-level errors such as quota exhaustion. The envelope carries no
+        "data" and no "next", so without an explicit check it would end
+        pagination quietly and pass off the pages fetched so far as the
+        whole tracklist. Unlike list_albums_with_catalog there is no code-800
+        special case: for a tracklist "unknown album" and "request failed"
+        are both just "no tracks", which is what None already means.
         """
         url: Optional[str] = f"/album/{deezer_album_id}/tracks"
         params: Optional[dict] = {"limit": 200}
         tracks: list[RemoteTrack] = []
 
+        first_page = True
         while url:
             data = self.get(url, params=params)
             if not data:
-                return None
+                # A failure on page 1 has collected nothing, so the album
+                # payload's capped tracklist cannot truncate anything. Later
+                # pages already hold a partial list — see the fallback's own
+                # docstring for why it must not be used there.
+                return self._inline_tracks(deezer_album_id) if first_page else None
+            err = data.get("error")
+            if isinstance(err, dict):
+                log.warning(
+                    "Deezer /album/%s/tracks returned an error: %s",
+                    deezer_album_id, err.get("message") or err,
+                )
+                return self._inline_tracks(deezer_album_id) if first_page else None
+            first_page = False
             for item in data.get("data") or []:
                 tracks.append(RemoteTrack(
                     medium_number=int(item.get("disk_number") or 1),
                     position=int(item.get("track_position") or 0),
                     title=item.get("title", "Unknown"),
+                    duration_s=_duration_seconds(item.get("duration")),
                 ))
             url = data.get("next")
             params = None
 
-        return tracks if tracks else None
+        # A well-formed but empty page is the other way Deezer withholds a
+        # tracklist it will still serve inline.
+        return tracks if tracks else self._inline_tracks(deezer_album_id)
+
+    def _inline_tracks(
+        self, deezer_album_id: int,
+    ) -> Optional[list[RemoteTrack]]:
+        """Tracks from the album payload, when /album/{id}/tracks gave none.
+
+        Deezer answers the tracks endpoint with a DataException for albums
+        whose tracklist it nonetheless hands over inline on /album/{id}
+        (album 10543632, 'Touched', 5 tracks). Without this those albums
+        never got tracks, so `tracks_synced_at` stayed NULL and their artist
+        could never stamp `synced_at`.
+
+        Only used when nothing has been collected yet. The inline list is
+        capped by Deezer and carries no `next`, so applying it after a
+        mid-pagination failure would swap a known-partial list for a
+        differently-partial one and stamp it as complete.
+
+        The inline items carry no disk_number or track_position, so tracks
+        are numbered sequentially on one medium. `db.save_tracks` renumbers
+        anyway; doing it here keeps the source data honest.
+        """
+        album = self.get(f"/album/{deezer_album_id}")
+        if not album:
+            return None
+        err = album.get("error")
+        if isinstance(err, dict):
+            log.warning(
+                "Deezer /album/%s returned an error: %s",
+                deezer_album_id, err.get("message") or err,
+            )
+            return None
+
+        items = (album.get("tracks") or {}).get("data") or []
+        tracks = [
+            RemoteTrack(
+                medium_number=int(item.get("disk_number") or 1),
+                position=int(item.get("track_position") or 0) or i,
+                title=item.get("title", "Unknown"),
+                duration_s=_duration_seconds(item.get("duration")),
+            )
+            for i, item in enumerate(items, start=1)
+        ]
+        return tracks or None
 
     def top_tracks(
         self, deezer_artist_id: int, limit: int = 10,
@@ -356,3 +479,105 @@ class DeezerClient(BaseClient):
             params = None
 
         return out[:limit]
+
+    # ------------------------------------------------------------------
+    # Stage 1 / the track bridge — identifier-first lookups
+    # ------------------------------------------------------------------
+
+    def _answered(self, data: Optional[dict], what: str) -> Optional[dict]:
+        """Separate "no such item" from "Deezer did not answer".
+
+        Deezer reports every application-level fault as HTTP 200 with an
+        `error` envelope, so `get` hands them back looking like data. Code
+        800 (DataException) genuinely means the item does not exist — an
+        answer. Every other code is a fault, quota exhaustion being the
+        common one, and must NOT be read as "this identifier is unknown":
+        identification records a refusal and may drop the artist, so an
+        outage mistaken for evidence deletes something real.
+
+        Returns None for a clean not-found, the body when it is usable, and
+        raises otherwise.
+        """
+        if data is None:
+            raise SourceUnavailable(f"deezer: {what} did not answer")
+        err = data.get("error")
+        if isinstance(err, dict):
+            if err.get("code") == _DEEZER_DATA_NOT_FOUND:
+                return None
+            raise SourceUnavailable(
+                f"deezer: {what} returned an error: "
+                f"{err.get('message') or err}"
+            )
+        return data
+
+    @cached_lookup()
+    def track_by_isrc(self, isrc: str) -> Optional[dict]:
+        """The Deezer track carrying this ISRC, or None if it holds none.
+
+        Deezer's only Stage 1 key: P0.1 dropped `/album/upc:` at 46.7%,
+        while this route answered 100% of 30 real keys.
+        """
+        key = (isrc or "").strip().upper().replace("-", "")
+        if not key:
+            return None
+        body = self._answered(
+            self.get(f"/track/isrc:{key}"), f"ISRC lookup {key}")
+        return _normalize_track(body)
+
+    @cached_lookup()
+    def get_track(self, track_id: int) -> Optional[dict]:
+        """One track by id — the second half of the bridge, which searches by
+        title and duration and then reads the ISRC off the matched track."""
+        body = self._answered(
+            self.get(f"/track/{int(track_id)}"), f"track {track_id}")
+        return _normalize_track(body)
+
+    @cached_lookup()
+    def search_track(
+        self, title: str, artist: str, limit: int = 10, *,
+        fielded: bool = True,
+    ) -> list[dict]:
+        """Candidate tracks for a title + artist credit, most relevant first.
+
+        Deliberately returns *candidates*, not a decision. The caller accepts
+        one only if its duration is within tolerance, which is what keeps the
+        bridge a countable threshold rather than a name judgement — and the
+        measured precision of that gate is ~100% (106/106 on ground truth).
+
+        Quotes in either term are neutralized: an unescaped quote breaks the
+        fielded query and Deezer answers with unrelated results rather than
+        an error, which is a wrong answer instead of a visible failure.
+        """
+        title = (title or "").strip()
+        artist = (artist or "").strip()
+        if not title or not artist:
+            return []
+        safe_title = title.replace('"', " ").strip()
+        safe_artist = artist.replace('"', " ").strip()
+        # `fielded` picks the query shape, and BOTH are needed. Deezer's
+        # fielded syntax is exact and brittle: measured live,
+        # artist:"Radiohead" track:"Creep" answers 3 while
+        # artist:"Daft Punk" track:"One More Time" answers ZERO -- for a
+        # track Deezer plainly has, which the unfielded form returns first
+        # with the right duration. Fielded is the precise shape and is tried
+        # first; the caller falls back to unfielded rather than concluding
+        # the track does not exist.
+        if fielded:
+            query = f'artist:"{safe_artist}" track:"{safe_title}"'
+        else:
+            query = f"{safe_artist} {safe_title}"
+        body = self._answered(
+            self.get(
+                "/search/track",
+                params={"q": query, "limit": limit},
+            ),
+            "track search",
+        )
+        if not body:
+            return []
+        out = []
+        for raw in body.get("data") or []:
+            normalized = _normalize_track(raw)
+            if normalized:
+                out.append(normalized)
+        return out

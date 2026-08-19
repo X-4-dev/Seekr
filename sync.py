@@ -14,6 +14,7 @@ list wins.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import logging
 import os
 import re
@@ -22,14 +23,23 @@ import threading
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, NamedTuple
 
 import art_cache
+import artistresolve
+import identityproof
+import referenceset
 import settings
+import trackbridge
 from db import Database
 from matching import normalize_title, strip_disambiguation
 from settings import MAX_PARALLEL_ARTISTS
-from sources import RemoteAlbum, RemoteTrack, probe_exit_ips
+from sources import (
+    RemoteAlbum,
+    RemoteTrack,
+    SourceUnavailable,
+    probe_exit_ips,
+)
 from sources.deezer import DeezerClient
 from sources.discogs import DiscogsClient
 from sources.lastfm import LastfmClient
@@ -254,13 +264,33 @@ def summarize_sync_reports(reports: list[SyncReport], duration_s: float) -> dict
     }
 
 
+def _int_or_none(value) -> Optional[int]:
+    """RemoteAlbum.source_album_id is a str for uniformity across sources;
+    the Discogs id columns are INTEGER. Junk becomes None rather than
+    poisoning the row."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _collect_discogs(
     sources: SourceRegistry,
     discogs_id: int,
+    *,
+    known_types: Optional[Mapping[str, str]] = None,
 ) -> list[dict]:
     priority = sources.priority("discogs")
     out: list[dict] = []
-    for album, master_id in sources.discogs.list_albums(discogs_id):
+    for album, master_id in sources.discogs.list_albums(
+        discogs_id, known_types=known_types,
+    ):
+        # Both Discogs ids are kept. master_id is None for standalone
+        # releases (type='release'), which is roughly half a large artist's
+        # catalogue, and the release id is then the only handle the track
+        # fetch has — see _fetch_tracks_for_album and m025.
         out.append({
             "title": album.title,
             "year": album.year,
@@ -269,6 +299,7 @@ def _collect_discogs(
             "source": "discogs",
             "source_priority": priority,
             "discogs_master_id": master_id,
+            "discogs_release_id": _int_or_none(album.source_album_id),
             "mb_release_group_id": None,
             "deezer_album_id": None,
         })
@@ -290,6 +321,7 @@ def _collect_musicbrainz(
             "source": "musicbrainz",
             "source_priority": priority,
             "discogs_master_id": None,
+            "discogs_release_id": None,
             "mb_release_group_id": album.source_album_id,
             "deezer_album_id": None,
         })
@@ -313,6 +345,7 @@ def _collect_deezer(
             "source": "deezer",
             "source_priority": priority,
             "discogs_master_id": None,
+            "discogs_release_id": None,
             "mb_release_group_id": None,
             "deezer_album_id": deezer_album_id,
         })
@@ -357,9 +390,19 @@ def _fetch_tracks_for_album(
                 tracks = sources.deezer.fetch_tracks(int(deezer_album_id))
 
         elif source_name == "discogs":
+            # The master's merged tracklist is preferred. A standalone
+            # release has no master at all, and a master can still come back
+            # empty, so the release page is the fallback in both cases —
+            # without it those albums produced no tracks and, because no
+            # request was ever made, no failure to log either.
             master_id = album.get("discogs_master_id")
             if master_id:
                 tracks = sources.discogs.fetch_tracks(int(master_id))
+            release_id = album.get("discogs_release_id")
+            if not tracks and release_id:
+                tracks = sources.discogs.fetch_tracks_for_release(
+                    int(release_id),
+                )
 
         elif source_name == "musicbrainz":
             mb_rg_id = album.get("mb_release_group_id")
@@ -394,11 +437,7 @@ def _fetch_one_album_tracks(
             return False
         db.save_tracks(
             album["id"],
-            [{
-                "medium_number": t.medium_number,
-                "position": t.position,
-                "title": t.title,
-            } for t in tracks],
+            [x.as_row() for x in tracks],
         )
         return True
     except Exception:
@@ -656,20 +695,34 @@ def _dedupe_artist_safe(db: Database, artist_id: int) -> int:
     Gated by SEEKR_DEDUPE_ALBUMS (default on) and best-effort: a dedup failure
     must never block the synced_at stamp, so it logs and returns 0. Cheap when
     there's nothing to do — one tracks read per artist (see db.dedupe_artist).
+
+    Runs across same-named artist rows unless SEEKR_DEDUPE_ACROSS_SAME_NAMED is
+    off. Syncing a twin is precisely when its copy of a release the other row
+    already holds becomes visible, so this is the moment to collapse it —
+    otherwise the duplicate persists at owned = 0 and every artist-level want
+    re-targets it. The victim's alias is recorded under its own artist, so the
+    twin's next sync redirects rather than re-creating the row. It has its own
+    switch because it deletes rows belonging to an artist this sync is not even
+    for, and that is worth being able to stop without also giving up the
+    per-artist dedup.
     """
     if not settings.resolve_typed(db, "SEEKR_DEDUPE_ALBUMS"):
         return 0
+    across = settings.resolve_typed(db, "SEEKR_DEDUPE_ACROSS_SAME_NAMED")
     try:
-        plans = db.dedupe_artist(artist_id)
+        plans = db.dedupe_artist(artist_id, across_same_named=across)
     except Exception:
         log.exception("album dedup failed for artist %d", artist_id)
         return 0
     removed = sum(len(p["victims"]) for p in plans)
     for p in plans:
+        # Name the artist each victim came from: a cross-twin merge deletes a
+        # row belonging to an artist this sync was not even for, and that must
+        # not be invisible in the log.
         log.info(
             "dedupe: merged %s into %r (artist %d)",
-            [v["title"] for v in p["victims"]],
-            p["survivor"]["title"], artist_id,
+            ["%r (artist %d)" % (v["title"], v["artist_id"]) for v in p["victims"]],
+            p["survivor"]["title"], p["survivor"]["artist_id"],
         )
     return removed
 
@@ -807,8 +860,16 @@ def sync_artist(
     # therefore always present.
     if artist.get("discogs_id"):
         try:
-            discogs_records = _collect_discogs(sources, artist["discogs_id"])
-            db.upsert_albums(artist_id, discogs_records)
+            # Types already resolved for this artist, so a master's type
+            # lookup is paid once per album instead of on every sync.
+            discogs_records = _collect_discogs(
+                sources, artist["discogs_id"],
+                known_types=db.discogs_known_types(artist_id),
+            )
+            db.upsert_albums(
+                artist_id, discogs_records,
+                source_artist_id=str(artist["discogs_id"]),
+            )
             report.albums_synced += len(discogs_records)
         except Exception as exc:
             log.exception("discogs sync failed for %s", artist["name"])
@@ -818,7 +879,10 @@ def sync_artist(
     if artist.get("mb_id"):
         try:
             mb_records = _collect_musicbrainz(sources, artist["mb_id"])
-            db.upsert_albums(artist_id, mb_records)
+            db.upsert_albums(
+                artist_id, mb_records,
+                source_artist_id=str(artist["mb_id"]),
+            )
             report.albums_synced += len(mb_records)
             # A real artist with a valid mb_id virtually always has at least
             # one release group. Zero here is a strong signal of a config or
@@ -841,7 +905,10 @@ def sync_artist(
             dz_records, deezer_catalog = _collect_deezer(
                 sources, artist["deezer_id"],
             )
-            db.upsert_albums(artist_id, dz_records)
+            db.upsert_albums(
+                artist_id, dz_records,
+                source_artist_id=str(artist["deezer_id"]),
+            )
             report.albums_synced += len(dz_records)
         except Exception as exc:
             log.exception("deezer sync failed for %s", artist["name"])
@@ -1238,6 +1305,607 @@ def _resolve_distinct(
     return resolved
 
 
+# How many ambiguous MB candidates are probed before giving up. Each probe is
+# one request at MB's 1 req/sec floor, so this is a latency cap on the rare
+# ambiguous add — five same-named entities is already far beyond what a real
+# name search returns as plausible.
+_MB_CANDIDATE_PROBE_CAP = 5
+
+# How many of the anchor's own releases are fetched to compare against. One
+# page is the point: this only has to find whether ANY titles coincide, and
+# list_albums paginates to completion.
+_ANCHOR_TITLE_PROBE = 100
+
+
+def _anchor_titles(sources, source: str, source_artist_id: str) -> set[str]:
+    """Normalized titles from the artist's own catalogue at its anchor source.
+
+    Evidence for deciding which of several same-named MB entities this artist
+    is. Bounded to one page via islice — the iterator is lazy, so stopping
+    early genuinely does not request the next page.
+
+    Best-effort by design: any failure returns an empty set, which
+    `artistresolve.choose_by_overlap` reads as "no evidence" and refuses on.
+    A probe that cannot answer must not break the add it is advising.
+    """
+    client = getattr(sources, source, None)
+    if client is None:
+        return set()
+    # Only titles are wanted here. Discogs otherwise pays a release lookup
+    # per master to type it (see DiscogsClient.list_albums), which would turn
+    # this bounded probe into up to _ANCHOR_TITLE_PROBE extra requests on the
+    # add path. Source-specific because Deezer's list_albums has no such
+    # parameter — and no such cost.
+    kwargs = {"classify": False} if source == "discogs" else {}
+    try:
+        titles = set()
+        for item in itertools.islice(
+            client.list_albums(int(source_artist_id), **kwargs),
+            _ANCHOR_TITLE_PROBE,
+        ):
+            # Discogs yields (album, master_id); Deezer yields the album.
+            album = item[0] if isinstance(item, tuple) else item
+            norm = normalize_title(getattr(album, "title", "") or "")
+            if norm:
+                titles.add(norm)
+        return titles
+    except Exception:
+        log.exception(
+            "anchor catalogue probe failed for %s artist %s",
+            source, source_artist_id,
+        )
+        return set()
+
+
+def _resolve_mb_guarded(
+    sources, source: str, source_artist_id: str, resolve_name: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve an MB id for an artist anchored elsewhere. Returns (id, origin).
+
+    `MusicBrainzClient.resolve_artist` answers a name search with the
+    highest-scoring exact-name entity. MusicBrainz deliberately holds distinct
+    entities of the same name, so whenever more than one exact match exists
+    that answer is a coin flip — and picking wrong both splits one artist
+    across two rows and steals the id from the artist it belongs to. That is
+    how the library came to hold 73 same-named groups with overlapping
+    catalogues.
+
+    So an ambiguous name is settled by catalogue instead: probe each
+    candidate's release groups and keep the one whose titles overlap this
+    artist's own. Same evidence `artistmerge` uses to judge two rows are one
+    artist, one step earlier. With no clear winner nothing is attached — a row
+    with no MBID is recoverable, a row with the wrong one is the defect.
+
+    Cost: unambiguous names pay exactly what they always did, one search.
+    Only ambiguity probes, and only up to _MB_CANDIDATE_PROBE_CAP candidates.
+    """
+    try:
+        candidates = sources.musicbrainz.search_artist_candidates(resolve_name)
+    except Exception:
+        log.exception("MB search failed for %s", resolve_name)
+        return None, None
+    if not candidates:
+        return None, None
+
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
+    if not exact:
+        # No name match at all: the top hit is a guess either way, which is
+        # resolve_artist's long-standing behaviour. Kept, and kept logged.
+        best = candidates[0]
+        log.warning(
+            "MB resolve: no normalized name match for %r; best-effort pick "
+            "%r (id=%s, score=%s)",
+            resolve_name, best["name"], best["mb_id"], best["score"],
+        )
+        return best["mb_id"], artistresolve.ORIGIN_NAME
+    if len(exact) == 1:
+        return exact[0]["mb_id"], artistresolve.ORIGIN_NAME
+
+    probed = exact[:_MB_CANDIDATE_PROBE_CAP]
+    anchor = _anchor_titles(sources, source, source_artist_id)
+    candidate_titles = {}
+    for candidate in probed:
+        try:
+            candidate_titles[candidate["mb_id"]] = (
+                sources.musicbrainz.release_group_titles(candidate["mb_id"])
+            )
+        except Exception:
+            log.exception(
+                "MB release-group probe failed for %s", candidate["mb_id"])
+            candidate_titles[candidate["mb_id"]] = set()
+
+    winner, evidence = artistresolve.choose_by_overlap(anchor, candidate_titles)
+    if winner is None:
+        # The refusal writes nothing, so this line is its only trace. Name
+        # every candidate with its disambiguation comment — that is what an
+        # operator needs to resolve it by hand.
+        log.warning(
+            "MB resolve refused for %r (%s): %d same-named entities, none "
+            "settled by catalogue overlap (%s anchor titles). Candidates: %s",
+            resolve_name, evidence["reason"], len(exact), len(anchor),
+            "; ".join(
+                f"{c['mb_id']} {c['name']!r}"
+                f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+                f" overlap={evidence['overlaps'].get(c['mb_id'], 0)}"
+                for c in probed
+            ),
+        )
+        return None, None
+    log.info(
+        "MB resolve for %r settled by catalogue overlap: %s (%d shared "
+        "titles, %d candidates)",
+        resolve_name, winner, evidence["overlaps"][winner], len(exact),
+    )
+    return winner, artistresolve.ORIGIN_OVERLAP
+
+
+def _resolve_mb_anchor(sources, db, resolve_name: str) -> tuple:
+    """Resolve a name to an MB id to ANCHOR a new row on.
+
+    Returns `(id, refusal, namesakes)`.
+
+    Different problem from `_resolve_mb_guarded`, and a worse failure. There
+    the artist already exists and a wrong MBID is a bad cross-reference; here
+    the winner becomes the row itself, and the importers that reach this
+    (Last.fm tags and similar artists, the three ListenBrainz flows, Spotify
+    playlists) supply only a name — `sources/lastfm.py` returns
+    `{"name", "mbid"}` and leaves `mbid` empty for many artists. There is no
+    catalogue to disambiguate against, because the artist does not exist yet.
+
+    So ambiguity is not resolved, it is reported. Two ways this went wrong:
+
+    - **Pollution.** The name the operator asked for gets bound to the wrong
+      entity, and a row appears carrying a namesake's discography.
+    - **Fusion, which is worse.** Two genuinely different artists imported by
+      name both resolve to the same most-popular MBID. The first creates the
+      row; the second's cross-ref pre-check finds it and returns "exists", so
+      **the second artist is never added at all** — data loss reported as a
+      success.
+
+    `refusal` is None when the name resolved, else a dict naming every
+    candidate with its MB disambiguation comment, which is what an operator
+    needs to add the right one by MBID.
+
+    `namesakes` is the mirror of that, for the case where the name DID
+    resolve: the other same-named entities that are real artists in their own
+    right. Without it the quiet half of this function is a silent one — a
+    catalogue-settled name imports the winner and says nothing about the
+    rival, so an operator who holds both never learns the second exists.
+    Fragments (a parody upload, a one-single act) are left out; the rule's
+    own `CATALOGUE_FLOOR` decides which is which, so this reports only what
+    is worth an operator's attention.
+    """
+    try:
+        candidates = sources.musicbrainz.search_artist_candidates(resolve_name)
+    except Exception:
+        log.exception("MB search failed for %s", resolve_name)
+        return None, None, None
+    exact = artistresolve.narrow_by_punctuation(
+        resolve_name, [c for c in candidates if c["exact"]])
+    if len(exact) < 2:
+        # Unchanged: one exact match wins, and with none the best-scoring hit
+        # is resolve_artist's long-standing best-effort guess. No namesakes
+        # either way — MusicBrainz holds nobody else by this name.
+        if exact:
+            return exact[0]["mb_id"], None, None
+        return (candidates[0]["mb_id"] if candidates else None), None, None
+
+    # Several entities share the name. Ask each what it has actually
+    # released: a parody upload or a one-single local act sharing a famous
+    # name is not a rival, and refusing "The Beatles" because a 1960s
+    # doo-wop group exists would make the guard useless on a mainstream
+    # import (measured: 27% of popular names refused without this).
+    #
+    # This is NOT the overlap test — there is nothing local to overlap with
+    # at anchor time. It asks a weaker but available question: which of these
+    # is an artist at all. When two of them are, it still refuses, because
+    # that is the case where the name genuinely belongs to both.
+    probed = exact[:_MB_CANDIDATE_PROBE_CAP]
+    counts = {
+        c["mb_id"]: sources.musicbrainz.release_group_count(c["mb_id"])
+        for c in probed
+    }
+    winner, size_evidence = artistresolve.choose_by_catalogue_size(counts)
+    if winner is not None:
+        log.info(
+            "MB anchor for %r settled by catalogue size: %s (%d release "
+            "groups; rivals %s)",
+            resolve_name, winner, counts[winner],
+            ", ".join(f"{c['name']!r}={counts[c['mb_id']]}"
+                      for c in probed if c["mb_id"] != winner) or "none",
+        )
+        notable = set(size_evidence["notable_rivals"])
+        if not notable:
+            return winner, None, None
+        return winner, None, {
+            "name": resolve_name,
+            "chosen": next(
+                {**c, "release_groups": counts.get(c["mb_id"])}
+                for c in probed if c["mb_id"] == winner),
+            "others": [{**c, "release_groups": counts.get(c["mb_id"])}
+                       for c in probed if c["mb_id"] in notable],
+        }
+
+    # Reporting only — deliberately NOT part of the decision. Binding to an
+    # existing same-named row would silently attach one artist's import
+    # intent to another, which is the fusion this guard exists to stop. One
+    # indexed lookup on idx_artists_normalized_name, no API call.
+    try:
+        existing = db.artists_by_normalized_name(normalize_title(resolve_name))
+    except Exception:
+        log.exception("same-name lookup failed for %s", resolve_name)
+        existing = []
+    report = {
+        "name": resolve_name,
+        # Carries each candidate's release-group count, so the operator is
+        # choosing between "83 releases" and "47 releases" rather than
+        # between two identical names.
+        "candidates": [{**c, "release_groups": counts.get(c["mb_id"])}
+                       for c in exact],
+        "existing": existing,
+    }
+    log.warning(
+        "MB anchor refused for %r: %d same-named entities, %s. Candidates: "
+        "%s. Already in the library: %s",
+        resolve_name, len(exact),
+        "both hold real catalogues"
+        if size_evidence["reason"] == artistresolve.REASON_RIVAL_CATALOGUES
+        else "none of them has released anything",
+        "; ".join(
+            f"{c['mb_id']} {c['name']!r}"
+            f"{' — ' + c['disambiguation'] if c['disambiguation'] else ''}"
+            f" ({counts.get(c['mb_id'], 0)} release groups)"
+            for c in exact
+        ),
+        ", ".join(f"artist {r['id']} ({r['source']})" for r in existing)
+        or "nothing",
+    )
+    return None, report, None
+
+
+def _backfill_cross_refs(
+    db: Database,
+    artist_id: int,
+    name: str,
+    via: str,
+    *,
+    discogs_id: Optional[int] = None,
+    mb_id: Optional[str] = None,
+    deezer_id: Optional[int] = None,
+    origins: Optional[dict] = None,
+) -> dict[str, bool]:
+    """Leave the cross-refs of a deduped add on the row it deduped into.
+
+    Without this the ids are simply dropped, so the caller re-resolves them
+    upstream on its next run and drops them again — see
+    db.set_artist_cross_refs for why a Discogs-anchored row never acquires an
+    mb_id on its own, and what that costs. The write is guarded there (never
+    overwrite, never steal another row's value); this only logs the outcome,
+    which is the sole record that an inferred id became a stored one.
+
+    `origins` travels with the ids because this is a *writing* path: an id
+    that lands here without its origin is exactly the untrustworthy column
+    m023 exists to avoid. set_artist_cross_refs stages an origin only for a
+    column it actually wrote, so a refused id cannot relabel one already
+    stored.
+    """
+    written = db.set_artist_cross_refs(
+        artist_id, mb_id=mb_id, discogs_id=discogs_id, deezer_id=deezer_id,
+        origins=origins)
+    filled = sorted(c for c, ok in written.items() if ok)
+    if filled:
+        log.info("backfilled %s onto existing artist %s (id=%d) via %s",
+                 ", ".join(filled), name, artist_id, via)
+    refused = sorted(c for c, ok in written.items() if not ok)
+    if refused:
+        # Usually just "the row already has one", which is the common and
+        # correct outcome — hence debug. set_artist_cross_refs logs the one
+        # case worth noticing (another row claims the value) at info.
+        log.debug("left %s alone on artist %s (id=%d) — already set, or "
+                  "claimed elsewhere", ", ".join(refused), name, artist_id)
+    return written
+
+
+#: Cross-ref column -> the source that answers for it.
+_CROSS_REF_SOURCES = (("mb_id", "musicbrainz"), ("deezer_id", "deezer"),
+                      ("discogs_id", "discogs"))
+
+
+def reprove_existing_artist(sources, db: Database, artist: Mapping,
+                            reference_set, *, name: str,
+                            report_name_origin: bool = False,
+                            report_only: bool = False) -> dict:
+    """Re-run identification for an artist we already hold (A8, R11).
+
+    §5.11 step 5: *"when a download completes and the scan runs, the artist
+    gains an owned record and §5 re-runs with a proof-grade reference set,
+    promoting or discarding."* It did not re-run. `add_and_sync_artist`
+    returns "exists" from its cross-ref pre-check and "exact" from the
+    not-created branch, **both before `prove_identity` is ever called**, so a
+    re-POST carrying a newly proof-grade reference set was discarded — and a
+    refusal, recoverable by design, was permanent in practice.
+
+    This is deliberately the narrowest thing that satisfies R11:
+
+    - **Only PROVED ids are attached.** A provisional id may only be attached
+      where the sync that fetches its catalogue is followed by the quarantine
+      that flags it, which is the add path. Attaching one here would leave a
+      hypothesis' catalogue unflagged at the next sync.
+    - **A provisional id whose re-proof AGREES is promoted** — same id,
+      stronger evidence — and its quarantine is cleared.
+    - **Nothing is overwritten.** A contradicted provisional id is reported
+      and left: acting on it means retracting a catalogue (D8, A1's
+      machinery), and doing that silently on a re-POST is the cleverness
+      §0.5 forbids. A `supplied`, `proved` or `overlap` id is a fact and is
+      not re-proved at all; an id whose origin is `name` OR ABSENT is the
+      old path's guess (`artistresolve.GUESS_ORIGINS`), and replacing it is
+      B-phase work.
+
+    **`report_name_origin` opens the one population nothing has ever
+    re-examined**, and opens it read-only. The population is
+    `artistresolve.GUESS_ORIGINS` — `name` AND `NULL` — because the ids the
+    old path guessed predate the origin column and carry NULL: filtering on
+    `name` alone matched 4 columns in the whole library (C121). Until now
+    such an id was skipped outright — so the *contaminated* bucket, the
+    whole reason B2′ exists, was the one bucket A8 never looked at. With the
+    flag on, those columns are re-proved and the verdict is REPORTED under
+    `name_origin`; nothing is written, promoted or retracted.
+
+    Two properties make that safe to run over the whole library:
+
+    - **It is off by default.** The add path must not silently take on a
+      full `prove_identity` per source for most of the library. Report mode
+      is a caller's decision (B2′'s driver), not a side effect of a re-POST.
+    - **It never changes what is attached** — including indirectly. A
+      name-origin `mb_id` re-proved here does not seed `proved_mb_id` for
+      the sources below it, because it was not attached; otherwise turning
+      the report on would move deezer's verdict, and a report that moves
+      writes is not a report.
+
+    **`report_only` makes the second property structural.** It skips every
+    column outside `artistresolve.GUESS_ORIGINS` *before* `prove_identity`,
+    so the fill, promote and contradict branches below are unreachable and
+    `db` is never touched at all. That is what lets B2′'s driver hand this
+    function a stub database that raises on any access: "it does not write"
+    stops being a claim about the code and becomes an assertion the run
+    makes once per artist. It requires `report_name_origin`; without it
+    nothing would be examined and the empty result would read as a clean
+    one, which is the exact failure C121 produced.
+
+    `name_origin` is kept apart from `contradicted` deliberately. They are
+    different populations: `contradicted` is a provisional id we *attached*
+    being refuted, `name_origin` is the old path's guess. C81 measures the
+    second at 64% / 80% precision against a 4.2% / 10.3% base rate, and that
+    figure needs its own denominator — which is why agreements are reported
+    too, rather than only the overturns.
+
+    `SourceUnavailable` propagates, for the same reason it does everywhere
+    else: an outage is not a refusal.
+    """
+    filled: list[str] = []
+    promoted: list[str] = []
+    contradicted: list[dict] = []
+    name_origin: list[dict] = []
+    if report_only and not report_name_origin:
+        raise ValueError(
+            "report_only requires report_name_origin: with the report off "
+            "nothing is examined, and an empty result is indistinguishable "
+            "from a clean one (C121)")
+    #: Columns that entered prove_identity under the report gate. A refusal
+    #: reports nothing -- deliberately, it is not an overturn -- so without
+    #: this the caller cannot tell "examined, all agreed" from "examined
+    #: nothing", and the second is what a broken filter looks like.
+    examined: list[str] = []
+    if not reference_set or referenceset.is_empty(reference_set):
+        return {"filled": filled, "promoted": promoted,
+                "contradicted": contradicted, "name_origin": name_origin,
+                "examined": examined}
+
+    artist_id = artist["id"]
+    proved_mb_id = (artist["mb_id"] if artist["mb_id"]
+                    and artist["mb_id_origin"] in artistresolve.VERIFIED_ORIGINS
+                    else None)
+
+    for column, source in _CROSS_REF_SOURCES:
+        held = artist[column]
+        origin = artist[f"{column}_origin"]
+        reporting = (report_name_origin and held is not None
+                     and artistresolve.is_guess_origin(origin))
+        if report_only and not reporting:
+            # The guess population is the whole job. Skipping everything
+            # else here, ahead of the proof, is what makes this mode unable
+            # to write: the branches below that call db are not merely
+            # unused, they are unreachable.
+            continue
+        if (held is not None
+                and origin != artistresolve.ORIGIN_PROVISIONAL
+                and not reporting):
+            # A fact, or -- without the report flag -- the old path's guess.
+            # Neither is ours to re-decide.
+            continue
+
+        if reporting:
+            examined.append(column)
+        verdict = prove_identity(sources, reference_set, source, name=name,
+                                 proved_mb_id=proved_mb_id)
+        if not verdict.is_proved:
+            continue
+
+        if reporting:
+            # Read-only. A refusal never lands here (it is not `is_proved`),
+            # because a refusal is not an overturn -- counting one as
+            # evidence against the held id would let a refusal rate
+            # masquerade as a contamination rate.
+            agrees = str(held) == str(verdict.artist_id)
+            name_origin.append({"column": column, "held": str(held),
+                                "proved": str(verdict.artist_id),
+                                "agrees": agrees, "origin": origin})
+            log.info(
+                "B2' report: %s holds name-origin %s=%s; the reference set "
+                "proves %s (%s) — reporting only",
+                name, column, held, verdict.artist_id,
+                "agrees" if agrees else "OVERTURN")
+            # Deliberately does NOT seed proved_mb_id: see the docstring.
+            continue
+
+        if held is None:
+            written = db.set_artist_cross_refs(
+                artist_id, **{column: (verdict.artist_id if column == "mb_id"
+                                       else int(verdict.artist_id))},
+                origins={column: artistresolve.ORIGIN_PROVED})
+            if written.get(column):
+                filled.append(column)
+                log.info("A8: proved %s=%s for %s against a grown reference "
+                         "set", column, verdict.artist_id, name)
+        elif str(held) == str(verdict.artist_id):
+            db.set_cross_ref_origin(artist_id, column,
+                                    artistresolve.ORIGIN_PROVED)
+            cleared = db.promote_provenance(source, verdict.artist_id)
+            promoted.append(column)
+            log.info("A8: promoted provisional %s=%s for %s and cleared %d "
+                     "quarantined row(s)", column, verdict.artist_id, name,
+                     cleared)
+        else:
+            contradicted.append({"column": column, "held": str(held),
+                                 "proved": str(verdict.artist_id)})
+            log.warning(
+                "A8: %s holds provisional %s=%s but the reference set now "
+                "proves %s — reporting, not retracting (D8)",
+                name, column, held, verdict.artist_id)
+
+        if column == "mb_id" and verdict.is_proved and proved_mb_id is None:
+            # Newly proved, so stage 1b can follow it for the two sources
+            # below — the same order the add path uses, and for the same
+            # reason (it is most of Deezer's reach).
+            proved_mb_id = verdict.artist_id
+
+    return {"filled": filled, "promoted": promoted,
+            "contradicted": contradicted, "name_origin": name_origin,
+            "examined": examined}
+
+
+def reverify_proved_ids(sources, db: Database, *, limit: int = 500) -> dict:
+    """Report a proved id whose catalogue no longer holds a reference release
+    (A8, R14).
+
+    D3 trusts a proved id **wholesale** — once proved, its catalogue is
+    ingested whole and nothing questions it again. R14 is what makes that
+    trust revocable, and this is the pass that exercises it.
+
+    The signal is catalogue overlap against the artist's **owned** albums,
+    and both halves are load-bearing:
+
+    - *Owned* albums are backed by audio on disk, so they are not downstream
+      of the cross-reference being tested. §13's recurring trap is that every
+      signal derived from a mis-resolved id agrees with the contamination; a
+      file existing is not an opinion, so it cannot.
+    - *Overlap* is an established tier here (`artistresolve.choose_by_overlap`
+      and `ORIGIN_OVERLAP`), not the forbidden "who is the artist called X?".
+      The question is whether a catalogue contains records we hold — not
+      whether two names look alike.
+
+    **Reports; never acts.** Retracting a catalogue on an automated overlap
+    check would fire D8's machinery from a weaker signal than D8 requires,
+    and §0.5 forbids that kind of initiative. The finding is the output.
+
+    **Bounded.** One catalogue fetch per proved id, and 18k artists' worth is
+    not a background job, it is an outage — hence `limit`.
+
+    A `SourceUnavailable` is counted and skipped rather than propagated: this
+    pass is unattended and reports rather than deciding, so one flaky source
+    must not abort the sweep — but it must never become a finding either,
+    which would be §13.26 with consequences.
+    """
+    findings: list[dict] = []
+    checked = 0
+    errors = 0
+    if limit <= 0:
+        return {"checked": 0, "findings": findings, "errors": 0}
+
+    for artist in db.artists_with_proved_ids_and_owned_albums(limit=limit):
+        owned = db.owned_album_titles(artist["id"])
+        if not owned:
+            continue
+        for column, source in _CROSS_REF_SOURCES:
+            if artist[f"{column}_origin"] != artistresolve.ORIGIN_PROVED:
+                continue
+            value = artist[column]
+            if value is None:
+                continue
+            client = getattr(sources, source, None)
+            if client is None:
+                continue
+            checked += 1
+            try:
+                catalogue = {normalize_title(album.title)
+                             for album in client.list_albums(value)
+                             if album.title}
+            except SourceUnavailable as exc:
+                errors += 1
+                log.warning("R14: %s catalogue for %s did not answer: %s",
+                            source, artist["name"], exc)
+                continue
+            if owned & catalogue:
+                continue
+            findings.append({
+                "artist_id": artist["id"], "name": artist["name"],
+                "column": column, "value": str(value),
+                "owned_titles": len(owned), "catalogue_titles": len(catalogue),
+            })
+            log.warning(
+                "R14: %s holds a PROVED %s=%s whose catalogue (%d releases) "
+                "contains none of its %d owned albums — reporting, not "
+                "retracting", artist["name"], column, value,
+                len(catalogue), len(owned))
+
+    return {"checked": checked, "findings": findings, "errors": errors}
+
+
+def _maybe_reprove(sources, db: Database, artist, reference_set, *,
+                   name: str) -> dict:
+    """`reprove_existing_artist` behind the gate, for the two exists-paths.
+
+    Gated by SEEKR_PROVE_IDENTITY like everything else in A5: with it off,
+    behaviour is what it was, and no request is spent.
+    """
+    empty = {"filled": [], "promoted": [], "contradicted": [],
+             "name_origin": [], "examined": []}
+    if artist is None:
+        return empty
+    if not settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"):
+        return empty
+    # B2′'s report rides the add path because that is the only place a
+    # reference set exists: nothing persists one (A8), and the server has no
+    # tag reading, so it cannot rebuild one for a row it already holds (C45).
+    # The CLI sends one on both bulk paths since A3/A3b, which makes a scan
+    # or import-collection run the driver for the report.
+    return reprove_existing_artist(
+        sources, db, artist, reference_set,
+        name=strip_disambiguation(name),
+        report_name_origin=settings.resolve_typed(
+            db, "SEEKR_B2_REPORT_NAME_ORIGIN"))
+
+
+def _origin_for(verdict) -> str:
+    """A provisional id must not be stamped 'proved'. The origin column is
+    the only place a later reader can tell a verified id from a hypothesis
+    that happened to be worth fetching.
+
+    Nor may an OVERLAP-decided id be stamped 'proved'. Both are verified and
+    both sit in `artistresolve.VERIFIED_ORIGINS`, but they are different
+    evidence -- 'proved' means two independent reference releases resolved to
+    the id, 'overlap' means its catalogue holds releases we already attribute
+    here. Collapsing them would make the column unable to answer the question
+    it exists for, and would silently redefine every figure measured against
+    `origin = 'proved'`.
+    """
+    if verdict.is_overlap:
+        return artistresolve.ORIGIN_OVERLAP
+    return (artistresolve.ORIGIN_PROVED if verdict.is_proved
+            else artistresolve.ORIGIN_PROVISIONAL)
+
+
 def add_and_sync_artist(
     sources: SourceRegistry,
     db: Database,
@@ -1252,6 +1920,9 @@ def add_and_sync_artist(
     deezer_id: Optional[int] = None,
     monitor_mode: str = "all",
     resolve_cross_refs: bool = True,
+    origins: Optional[dict] = None,
+    drop_if_empty: bool = False,
+    reference_set: Optional[dict] = None,
 ) -> dict:
     """Dedup → resolve missing cross-refs by name → add → initial sync.
 
@@ -1263,6 +1934,10 @@ def add_and_sync_artist(
         HTTP contract use this to choose 409 vs 200.
       - ``"ok"`` after a fresh add + successful initial sync (``existed_by`` is
         ``None``).
+      - ``"empty"`` when ``drop_if_empty`` is set and the initial sync completed
+        cleanly but found no releases at all. The row is removed again and the
+        caller should treat it as a failed resolution, not an add. ``artist_id``
+        is the id the row briefly held, for logging only — it no longer exists.
 
     The result also carries ``artist_id`` and (for ``"ok"``) ``albums_synced``
     / ``tracks_fetched``. On a sync failure the freshly-added artist is rolled
@@ -1273,7 +1948,45 @@ def add_and_sync_artist(
     May raise ValueError (via find_artist_by_any_cross_ref) when the supplied
     cross-refs point at conflicting existing rows — callers decide how to
     surface that.
+
+    `origins` overrides where a *supplied* cross-ref id came from (see
+    artistresolve.ORIGINS). Anything passed as an argument defaults to
+    `'supplied'`, because that is what the word means: POST /artists and the
+    Add page were genuinely handed these ids. `_import_artist_list._do`
+    name-resolves its own ids moments before calling and overrides to
+    `'name'`. The origin must come from the caller and never be inferred here
+    from `source == "musicbrainz"` — that inference is the defect (a guess
+    arriving indistinguishable from a fact), not a shortcut around it.
+
+    `reference_set` is the evidence the caller holds for this artist —
+    releases, tracks and tags attributable to it by something other than our
+    own name search. Shape: `referenceset.SCHEMA_VERSION` / `origin` /
+    `releases[]`.
+
+    **A5 consults it, when `SEEKR_PROVE_IDENTITY` is on** (on by
+    default since v2). It
+    governs three things, in this order:
+
+    1. the **anchor** (`source`/`source_artist_id`), which was previously
+       taken as declared — R1's door two;
+    2. which **cross-references** get attached at all, replacing the
+       name-resolution block below — R1's door one;
+    3. for an artist that ALREADY exists, whether ids it is missing or holds
+       provisionally can now be proved — R11 / §5.11 step 5, which is what
+       makes a refusal recoverable rather than permanent.
+
+    With the gate off, none of that runs and no request is spent.
     """
+    # Every id present as an argument is 'supplied' unless the caller says
+    # otherwise; ids resolved further down add their own origin as they are
+    # found. Caller keys are kept verbatim rather than filtered, so db's
+    # validation still sees (and rejects) a bogus column name.
+    cross_ref_origins: dict[str, str] = dict(origins or {})
+    for _col, _val in (("mb_id", mb_id), ("discogs_id", discogs_id),
+                       ("deezer_id", deezer_id)):
+        if _val is not None:
+            cross_ref_origins.setdefault(_col, artistresolve.ORIGIN_SUPPLIED)
+
     existing = db.find_artist_by_any_cross_ref(
         discogs_id=discogs_id,
         mb_id=mb_id,
@@ -1286,17 +1999,174 @@ def add_and_sync_artist(
             "artist_id": existing["id"],
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # A8/R11: the caller may be re-POSTing an artist we already hold
+            # with a reference set that has GROWN since — §5.11 step 5's
+            # "§5 re-runs with a proof-grade reference set". This return used
+            # to happen before prove_identity was ever reached, so that
+            # re-run never occurred and a refusal was permanent in practice.
+            "reproved": _maybe_reprove(sources, db, existing, reference_set,
+                                       name=name),
+            # Every cross-ref here was supplied by the caller, so this is a
+            # fact-to-fact backfill: one id found the row, the others are what
+            # the same caller knows about the same artist. Note the clash guard
+            # inside set_artist_cross_refs cannot fire on this path —
+            # find_artist_by_any_cross_ref has already raised if the supplied
+            # ids point at different rows. It earns its keep below, where an id
+            # resolved by name can belong to a row other than the one the
+            # INSERT collided with.
+            "cross_refs_written": _backfill_cross_refs(
+                db, existing["id"], name, "supplied cross-ref",
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
+
+    # The evidence the caller holds for this artist (A3/D12). Logged whether
+    # or not the gate is on, because "what evidence arrived" and "what was
+    # decided from it" are different questions and the first one is the only
+    # way to tell a refusal apart from an empty-handed caller.
+    if reference_set is not None and not referenceset.is_empty(reference_set):
+        log.info(
+            "reference set for %s: %d releases (origin=%s)",
+            name, len(reference_set.get("releases") or []),
+            reference_set.get("origin"),
+        )
 
     # If the caller didn't supply cross-refs for the other sources, fall back
     # to name-based resolution so the initial sync has IDs to work with — and
     # so the artist's detail page can link out to every source. Resolve by the
     # de-disambiguated name: the stored name keeps the Discogs "(2)" suffix,
     # but the source catalogs don't know about it, so searching with it misses.
-    if resolve_cross_refs:
+    #: Ids attached on ONE reference release, whose catalogues are quarantined
+    #: after the initial sync (D4). (source, source_artist_id) pairs.
+    provisional_ids: list[tuple] = []
+    #: Ids A5 PROVED, so a later collision on one is evidence rather than a
+    #: guess disagreeing. {column: value}.
+    proved_ids: dict[str, str] = {}
+
+    gate_on = bool(settings.resolve_typed(db, "SEEKR_PROVE_IDENTITY"))
+
+    # R1, door two — the anchor the row is CREATED under, which task 6's
+    # cross-reference door does not touch. add_and_sync_artist has never
+    # validated the incoming source/source_artist_id; it is taken as
+    # declared, and the collection importer reaches it with a guessed anchor
+    # whenever tag resolution fails, because _resolve_or_add_for_album falls
+    # through to _resolve_from_name — a bare Discogs name search whose top
+    # hit becomes the artist's identity (§1.2).
+    if gate_on and reference_set and not referenceset.is_empty(reference_set):
+        anchor = prove_identity(
+            sources, reference_set, source, name=strip_disambiguation(name))
+        # ONLY a proved DISAGREEMENT is a contradiction. Silence is not:
+        # 6.6% of owned artists carry no release key at all, and refusing
+        # every anchor A5 cannot prove would refuse most adds. A PROVISIONAL
+        # disagreement is not one either — refusing an import on one
+        # reference release is the guessing this design removes.
+        if anchor.is_proved and str(anchor.artist_id) != str(source_artist_id):
+            db.record_anchor_dispute(
+                name=name, source=source, declared=str(source_artist_id),
+                proved=str(anchor.artist_id), evidence=anchor.evidence)
+            if drop_if_empty:
+                # An import: refuse. A row created under a guessed anchor
+                # would carry someone else's discography, and drop_if_empty
+                # is what marks the caller as an importer rather than a
+                # human who picked this artist.
+                log.warning(
+                    "A5 refused the anchor for %s: declared %s:%s but the "
+                    "reference set proves %s",
+                    name, source, source_artist_id, anchor.artist_id)
+                return {"status": "anchor_refused", "existed_by": None,
+                        "artist_id": None, "albums_synced": 0,
+                        "tracks_fetched": 0, "cross_refs_written": {}}
+            # An owned artist is never dropped: it owns files, so the row
+            # must exist. The dispute is recorded rather than acted on.
+            log.warning(
+                "anchor dispute for %s (declared %s:%s, proved %s) — keeping "
+                "the row because it may own albums",
+                name, source, source_artist_id, anchor.artist_id)
+
+    if resolve_cross_refs and settings.resolve_typed(
+            db, "SEEKR_PROVE_IDENTITY"):
+        # A5: an id is attached only when the reference set proves it (R1).
+        # Runs BEFORE db.add_artist, so the row is created holding only proved
+        # ids and the cross-ref UNIQUE indexes unify namespaces for free --
+        # that is section 4's component rule, executed by an index (D10). No
+        # component pass is needed.
+        #
+        # MUSICBRAINZ FIRST, and the order is load-bearing: stage 1b follows a
+        # PROVED MBID to its sibling Deezer and Discogs ids, and it is most of
+        # Deezer's reach (67.6% from stage 1 alone against 82.5% with it).
+        # Resolving MusicBrainz last would leave proved_mb_id None for the two
+        # sources that need it, so stage 1b would never fire.
+        resolve_name = strip_disambiguation(name)
+        # A supplied MBID is already authoritative (the 2026-08-01 ruling), so
+        # it may be followed to its siblings without being re-proved.
+        proved_mb_id = mb_id if mb_id else None
+
+        if source != "musicbrainz" and mb_id is None:
+            verdict = prove_identity(
+                sources, reference_set, "musicbrainz", name=resolve_name)
+            if verdict.status == identityproof.REFUSED:
+                log.info("A5 refused mb_id for %s: %s", name, verdict.reason)
+            else:
+                mb_id = verdict.artist_id
+                cross_ref_origins["mb_id"] = _origin_for(verdict)
+                if verdict.is_overlap:
+                    # NOT promoted to `proved_mb_id`. Stage 1b follows a
+                    # PROVED MBID by rule, because following anything weaker
+                    # launders one judgement into three -- and this build
+                    # changes what stage 2 can decide, not what stage 1b is
+                    # allowed to follow. The id is attached; it just does not
+                    # get to choose the other two sources' ids.
+                    pass
+                elif verdict.is_proved:
+                    proved_mb_id = verdict.artist_id
+                    proved_ids["mb_id"] = str(verdict.artist_id)
+                else:
+                    # NOT followed to its siblings: laundering one hypothesis
+                    # into three is the fusion this design removes.
+                    provisional_ids.append(("musicbrainz", verdict.artist_id))
+
+        for column, target in (("deezer_id", "deezer"),
+                               ("discogs_id", "discogs")):
+            if source == target:
+                continue
+            if (deezer_id if target == "deezer" else discogs_id) is not None:
+                # Supplied by the caller. A5 governs what gets ATTACHED; an id
+                # already in hand is not ours to take away.
+                continue
+            verdict = prove_identity(
+                sources, reference_set, target, name=resolve_name,
+                proved_mb_id=proved_mb_id)
+            if verdict.status == identityproof.REFUSED:
+                log.info("A5 refused %s for %s: %s",
+                         column, name, verdict.reason)
+                continue
+            value = int(verdict.artist_id)
+            if target == "deezer":
+                deezer_id = value
+            else:
+                discogs_id = value
+            cross_ref_origins[column] = _origin_for(verdict)
+            if verdict.is_overlap:
+                # Attached and NOT quarantined -- ORIGIN_OVERLAP is in
+                # VERIFIED_ORIGINS. Deliberately kept out of `proved_ids`:
+                # that dict feeds `record_proved_collision`, and m028's whole
+                # purpose is to make the A5-PROVED population countable so
+                # R20-vs-A9 can be settled from data rather than argument.
+                # Mixing a second kind of evidence into it corrupts the one
+                # number that decision rests on.
+                pass
+            elif verdict.is_proved:
+                proved_ids[column] = str(verdict.artist_id)
+            else:
+                # D4: attached so its catalogue is FETCHED, then quarantined.
+                # Withholding the id would discard the catalogue, which is
+                # what section 0.3 forbids.
+                provisional_ids.append((target, verdict.artist_id))
+    elif resolve_cross_refs:
         resolve_name = strip_disambiguation(name)
         # The supplied MB id (when the caller anchors on MusicBrainz) is the
-        # authoritative identity. A *name* search for the other sources returns
+        # authoritative identity; below, an overlap-verified one joins it. A
+        # *name* search for the other sources returns
         # the most popular namesake, which for a same-named-but-distinct artist
         # is the wrong entity — and attaching its id fuses the two into one row
         # (Portuguese "Mísia" collapsing into Japanese "MISIA"). _resolve_distinct
@@ -1305,18 +2175,41 @@ def add_and_sync_artist(
         # discography. See add_artist's cross-ref UNIQUE dedup.
         authoritative_mb_id = mb_id
         if source != "musicbrainz" and mb_id is None:
-            try:
-                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("MB resolve_artist failed for %s", resolve_name)
+            # Guarded: a bare name search here is what attached a namesake's
+            # MBID to a row anchored elsewhere, splitting one artist in two
+            # and stealing the id from the artist that owned it.
+            mb_id, origin = _resolve_mb_guarded(
+                sources, source, source_artist_id, resolve_name)
+            if origin:
+                cross_ref_origins["mb_id"] = origin
+            if origin in artistresolve.VERIFIED_ORIGINS:
+                # This branch is the one place authoritative_mb_id was
+                # unconditionally None — the anchor is not MusicBrainz and the
+                # caller supplied no MBID — so both _resolve_distinct calls
+                # below could refuse nothing, on precisely the path that mints
+                # duplicates. An MBID settled by catalogue overlap is evidence,
+                # not a guess, so handing it over only ever turns "never
+                # refuses" into "refuses when it can prove a conflict".
+                #
+                # Deliberately narrower than a supplied id's authority: a
+                # merely name-resolved MBID is NOT promoted here. It keeps the
+                # authority it already has when a caller passes it in (the
+                # 2026-08-01 ruling — demoting there would switch the guard
+                # off and invite fusion), but granting brand-new authority to
+                # a coin flip is a different act, and one nothing here needs.
+                authoritative_mb_id = mb_id
         if source != "deezer" and deezer_id is None:
             deezer_id = _resolve_distinct(
                 sources.deezer, db, resolve_name, "deezer_id",
                 authoritative_mb_id)
+            if deezer_id is not None:
+                cross_ref_origins["deezer_id"] = artistresolve.ORIGIN_NAME
         if source != "discogs" and discogs_id is None:
             discogs_id = _resolve_distinct(
                 sources.discogs, db, resolve_name, "discogs_id",
                 authoritative_mb_id)
+            if discogs_id is not None:
+                cross_ref_origins["discogs_id"] = artistresolve.ORIGIN_NAME
 
     artist_id, created = db.add_artist(
         source=source,
@@ -1328,6 +2221,7 @@ def add_and_sync_artist(
         mb_id=mb_id,
         deezer_id=deezer_id,
         monitor_mode=monitor_mode,
+        origins=cross_ref_origins,
     )
 
     # An artist re-added by its exact (source, source_artist_id) with no
@@ -1335,12 +2229,60 @@ def add_and_sync_artist(
     # recognises the existing row and reports created=False. The discography is
     # already present, so re-running sync would just burn rate-limited calls.
     if not created:
+        # A5: this is also where a PROVED id collides with another row, and
+        # it is worth recording precisely because it does not look like a
+        # failure. add_artist catches the UNIQUE violation and hands back the
+        # conflicting row (verified against real sqlite — it does NOT raise),
+        # so the new artist is silently bound to the existing one and the
+        # caller is told "already known".
+        #
+        # Under the old rules that was two guesses disagreeing and there was
+        # nothing to learn from it. Under A5 a proved id landing on another
+        # row is evidence the two rows are ONE artist.
+        #
+        # Nothing is merged here on purpose. R20 says merge; A9 says report
+        # when both rows own albums; those contradict for exactly the
+        # population with the strongest evidence. m028 makes that population
+        # countable so the rule can be chosen from a number.
+        #
+        # Only PROVED ids are recorded. A provisional id is a hypothesis that
+        # was worth fetching, and counting its collisions would fill the
+        # table with the weakest evidence — the opposite of its purpose.
+        for _column, _value in proved_ids.items():
+            db.record_proved_collision(
+                name=name, column=_column, value=_value,
+                held_by_artist_id=artist_id,
+                evidence=[f"{_column}={_value} proved by A5"],
+            )
         return {
             "status": "exists",
             "existed_by": "exact",
             "artist_id": artist_id,
             "albums_synced": 0,
             "tracks_fetched": 0,
+            # A8/R11, as above. This branch is reached by a bare re-add and by
+            # a cross-ref index collision, and both can carry new evidence.
+            "reproved": _maybe_reprove(
+                sources, db, db.get_artist(artist_id), reference_set,
+                name=name),
+            # This row was found by a cross-ref index collision, and some of
+            # the ids that caused it were name-resolved just above rather than
+            # supplied — an inference. We persist it anyway, because it is the
+            # same inference this function already redraws identically on every
+            # call: storing it changes what the work costs and whether anyone
+            # can see it, not which row the caller ends up bound to. Hence the
+            # log line — it is the whole audit trail for a durable guess.
+            #
+            # What bounds the risk is _resolve_distinct above: when the row a
+            # name-resolved id belongs to carries a *different* mb_id, it drops
+            # the id and no collision happens at all. So this path is only ever
+            # reached for a row with no mb_id to contradict — which is exactly
+            # the row that can never defend itself against a later fusion, and
+            # the reason to give it one.
+            "cross_refs_written": _backfill_cross_refs(
+                db, artist_id, name, "dedup on add",
+                discogs_id=discogs_id, mb_id=mb_id, deezer_id=deezer_id,
+                origins=cross_ref_origins),
         }
 
     try:
@@ -1350,12 +2292,86 @@ def add_and_sync_artist(
         log.exception("initial sync failed for %s, rolled back", name)
         raise
 
+    # A sync that SUCCEEDED and found nothing did not fail — it resolved the
+    # wrong identity. Rolling back only on an exception left those rows behind:
+    # an MB entity carrying the right name and no release groups produces a
+    # shell artist with nothing to want and nothing to own, and because the
+    # sync had no errors synced_at is stamped, which puts the row permanently
+    # outside --skip-synced-within. Nothing ever revisits it.
+    #
+    # Both conditions matter. Zero albums WITH errors is a source outage, not a
+    # bad identity: sync_artist withholds synced_at in that case precisely so a
+    # later pass fills the row in, and dropping it would discard a real artist
+    # over a transient failure.
+    #
+    # Opt-in, because "found nothing" only means "wrong artist" when something
+    # guessed the identity. The importers resolve names in bulk and are where
+    # the shells came from; POST /artists and the Add page were handed an
+    # artist a human picked, and refusing that is a separate decision.
+    if drop_if_empty and not report.albums_synced and not report.errors:
+        # An owned artist is never dropped: the row is backed by audio on
+        # disk, and deleting one is the single thing this design must never
+        # do. import-collection does not pass drop_if_empty today, so this
+        # changes no behaviour — it makes an invariant out of a convention,
+        # before A5 gives something new the power to return "nothing proved".
+        #
+        # Inside the empty-sync branch on purpose: asking on every add would
+        # spend a query per artist answering a question nobody asked.
+        if db.artist_has_owned_albums(artist_id):
+            log.warning(
+                "not dropping %s despite an empty sync: it owns albums", name)
+            return {
+                "status": "ok",
+                "existed_by": None,
+                "artist_id": artist_id,
+                "albums_synced": report.albums_synced,
+                "tracks_fetched": report.tracks_fetched,
+                "cross_refs_written": {},
+            }
+        db.remove_artist(artist_id)
+        log.warning(
+            "Not adding %s: its sources returned no releases at all "
+            "(mb=%s deezer=%s discogs=%s). The name resolved to an identity "
+            "with no catalogue, so the row was dropped rather than left as an "
+            "empty artist.",
+            name, mb_id, deezer_id, discogs_id,
+        )
+        return {
+            "status": "empty",
+            "existed_by": None,
+            "artist_id": artist_id,
+            "albums_synced": 0,
+            "tracks_fetched": 0,
+            "cross_refs_written": {},
+        }
+
+    # D4: a catalogue fetched under a hypothesis. Every row it produced is
+    # flagged -- visible and wantable, contributing no evidence to any later
+    # identity decision. Withholding the id instead would never fetch the
+    # catalogue at all, which is discarding it, and P0.2 measured that both
+    # stage 1 lookups answer only 77% of the time.
+    #
+    # AFTER the sync, because upsert_albums is what creates the provenance
+    # rows -- flagging before it would update an empty set and silently do
+    # nothing. After the drop too: a dropped row's provenance has cascaded
+    # away, and this flags by (source, source_artist_id) across the whole
+    # table, so running it then would reach rows belonging to whatever else
+    # shares that id.
+    for prov_source, prov_id in provisional_ids:
+        flagged = db.quarantine_provenance(prov_source, prov_id)
+        log.info("quarantined %d album(s) for %s under provisional %s:%s",
+                 flagged, name, prov_source, prov_id)
+
     return {
         "status": "ok",
         "existed_by": None,
         "artist_id": artist_id,
         "albums_synced": report.albums_synced,
         "tracks_fetched": report.tracks_fetched,
+        # A fresh row was inserted with these ids already on it, so there is
+        # nothing to backfill. Reported for a uniform shape across all three
+        # exits — callers can read the key without checking status first.
+        "cross_refs_written": {},
     }
 
 
@@ -1376,6 +2392,7 @@ def import_lastfm_tag(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Import `count` artists of a Last.fm tag, skipping the first `offset`.
 
@@ -1399,6 +2416,49 @@ def import_lastfm_tag(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
+    )
+
+
+def import_chosen_artist(
+    sources: SourceRegistry,
+    db: Database,
+    *,
+    name: str,
+    mb_id: str,
+    monitor_mode: str = "all",
+    want_scope: str = "none",
+    popular_top_n: Optional[int] = None,
+    fetch_genres: bool = False,
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> dict:
+    """Import one artist the operator picked out of an ambiguity report.
+
+    `_resolve_mb_anchor` refuses a name MusicBrainz holds several real artists
+    for, and reports the candidates instead. This is the other half: the
+    operator has chosen, so the choice is honoured directly.
+
+    Routed through `_import_artist_list` rather than `add_and_sync_artist` so
+    the result is the import that would have happened anyway — same anchor,
+    same monitor mode, same want scope, same summary shape. `_do` takes the
+    supplied-mbid branch, which means **the ambiguous name is never resolved
+    again**: the guard cannot refuse a decision the operator has already made.
+
+    The MBID's origin is left at `add_and_sync_artist`'s 'supplied' default,
+    which is the truth — a human picked it off a list of candidates.
+
+    `fetch_genres` rides along for the same reason the monitor/want settings
+    do: four of the ListenBrainz importers can enrich genres, and an add that
+    dropped the flag would land an artist visibly unlike every peer that came
+    out of the same run.
+    """
+    return _import_artist_list(
+        sources, db, [{"name": name, "mbid": mb_id}],
+        seed_key="artist", seed_value=name,
+        monitor_mode=monitor_mode,
+        want_scope=want_scope, popular_top_n=popular_top_n,
+        fetch_genres=fetch_genres,
+        progress=progress,
     )
 
 
@@ -1419,6 +2479,7 @@ def import_listenbrainz_chart(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import the `count` most-scrobbled artists sitewide on ListenBrainz,
@@ -1440,7 +2501,38 @@ def import_listenbrainz_chart(
     artists = (
         lb.top_artists_sitewide(range_, count, offset=offset) if lb else []
     )
-    return _import_artist_list(
+    # R17: this chart is a popularity ranking, and an entry without an MBID
+    # carries no tag, no seed and no track to fall back on. Name-resolving one
+    # is the exact path that produces fusion, so it is skipped and counted
+    # instead. Measured cost: 2.8% of entries.
+    artists, skipped_no_mbid = _partition_by_identifier(
+        artists, require_mbid=True)
+    if skipped_no_mbid:
+        log.info(
+            "R17: skipped %d ListenBrainz chart entries with no artist_mbid "
+            "(a popularity rank is not identity): %s",
+            len(skipped_no_mbid),
+            ", ".join(sorted(e.get("name", "?") for e in skipped_no_mbid)),
+        )
+        # R19: these are drops under R18 and were reaching the operator only
+        # as a log line and a per-run count, both of which die with the
+        # process. They are filtered out BEFORE _import_artist_list, so the
+        # one call site that records a drop never sees them -- which left the
+        # one residue section 5.10 says it cannot escalate as the one class
+        # with no persistent evidence. The identifier tried is the absence
+        # itself: LB's popularity API is MBID-only, so "no artist_mbid" IS
+        # the whole ladder for this door.
+        for entry in skipped_no_mbid:
+            try:
+                db.record_import_drop(
+                    name=entry.get("name") or "?", door="chart",
+                    identifiers_tried=["listenbrainz:no artist_mbid"],
+                )
+            except Exception:
+                log.exception("could not record import drop for %s",
+                              entry.get("name"))
+
+    report = _import_artist_list(
         sources, db, artists,
         seed_key="chart", seed_value=range_,
         monitor_mode=monitor_mode,
@@ -1448,8 +2540,14 @@ def import_listenbrainz_chart(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
+    # A count plus a log, never a work queue (R18/R19). The operator can see
+    # what the rule cost without being handed anything to act on.
+    if skipped_no_mbid:
+        report["skipped_no_identifier"] = len(skipped_no_mbid)
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -1547,6 +2645,7 @@ def import_listenbrainz_fresh(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import artists behind ListenBrainz's fresh releases and want those
@@ -1572,6 +2671,7 @@ def import_listenbrainz_fresh(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
 
@@ -1588,6 +2688,7 @@ def import_listenbrainz_releases_chart(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Import the `count` most-listened albums sitewide on ListenBrainz for the
@@ -1620,6 +2721,7 @@ def import_listenbrainz_releases_chart(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
 
@@ -1636,6 +2738,7 @@ def _import_release_feed(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Add the artists behind a list of releases and want those specific albums.
@@ -1780,6 +2883,7 @@ def _import_release_feed(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         per_artist_hook=_hook,
         fetch_genres=fetch_genres,
     )
@@ -1848,6 +2952,7 @@ def import_lastfm_similar(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     include_listenbrainz: bool = True,
     seed_mbid: Optional[str] = None,
 ) -> dict:
@@ -1900,6 +3005,7 @@ def import_lastfm_similar(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
     )
 
 
@@ -1914,6 +3020,7 @@ def import_listenbrainz_similar_from_library(
     popular_top_n: Optional[int] = None,
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
     fetch_genres: bool = False,
 ) -> dict:
     """Grow the library from the artists you already own.
@@ -2001,6 +3108,7 @@ def import_listenbrainz_similar_from_library(
         popular_top_n=popular_top_n,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         fetch_genres=fetch_genres,
     )
     summary["seeds_considered"] = len(seeds)
@@ -2211,6 +3319,7 @@ def import_spotify_playlist(
     monitor_mode: str = "all",
     resync_existing: bool = False,
     max_workers: Optional[int] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Import a public Spotify playlist's artists (no account needed).
 
@@ -2248,15 +3357,34 @@ def import_spotify_playlist(
     # user's own curation order), first-seen casing wins. In tracks mode each
     # artist dict also accumulates the titles it must match afterwards.
     by_key: dict[str, dict] = {}
-    for artist_names, title in pl.tracks:
+    for track in pl.tracks:
+        artist_names = track.artist_names
         names = artist_names if mode == "artists" else artist_names[:1]
-        for name in names:
+        for i, name in enumerate(names):
             key = normalize_title(name) or name.casefold()
-            entry = by_key.setdefault(
-                key, {"name": name, "mbid": None, "track_titles": []}
-            )
+            entry = by_key.setdefault(key, {
+                "name": name, "mbid": None, "track_titles": [],
+                "tags": [], "seed_artist": None,
+                # A4: the identifiers the playlist response carries. The
+                # spotify artist id is what resolves 85.7% of a playlist to
+                # an MBID with no name search; the tracks are what the 5.10
+                # bridge rescues the rest with.
+                "spotify_artist_ids": [],
+                "reference_tracks": [],
+            })
+            uris = track.artist_ids
+            if i < len(uris) and uris[i] not in entry["spotify_artist_ids"]:
+                entry["spotify_artist_ids"].append(uris[i])
+            # Every track this artist appears on, for the bridge. Kept in
+            # both modes: 'artists' mode still needs them if the artist
+            # cannot be resolved by id.
+            entry["reference_tracks"].append({
+                "title": track.title,
+                "artist": name,
+                "duration_s": track.duration_s,
+            })
             if mode == "tracks":
-                entry["track_titles"].append(title)
+                entry["track_titles"].append(track.title)
     artist_dicts = list(by_key.values())
 
     tally_lock = threading.Lock()
@@ -2296,6 +3424,7 @@ def import_spotify_playlist(
         monitor_mode="all" if mode == "tracks" else monitor_mode,
         resync_existing=resync_existing,
         max_workers=max_workers,
+        progress=progress,
         # Tracks mode wants specific albums via the hook; it must not also
         # run a per-artist whole-or-popular wanting pass.
         want_scope=(want_scope if mode == "artists" else "none"),
@@ -2536,6 +3665,1025 @@ def enrich_library_genres(
     return summary
 
 
+def _reference_tracks_for(sources, artist: dict) -> list:
+    """Tracks the bridge can try for one feed entry.
+
+    Spotify already carries them (the playlist response has a title, an
+    artist credit and a duration per entry, all of which used to be
+    discarded). Last.fm does not, but exposes `top_tracks`, so they are
+    fetched — ten of them, of which one resolving track settles the artist.
+
+    ListenBrainz has nothing to offer here: its popularity API is MBID-only,
+    which is why R17 skips a chart entry with no MBID rather than trying to
+    rescue it.
+    """
+    supplied = artist.get("reference_tracks")
+    if supplied:
+        return list(supplied)
+
+    # MEASURED WHILE BUILDING THIS, and it corrects the spec's section 5.10
+    # table: Last.fm's `top_tracks` returns RemoteTopTrack(title, rank) with
+    # NO DURATION, and duration is the bridge's entire guard. Fetching ten
+    # titles would buy nothing — accepting a Deezer hit on title + artist
+    # alone, with no reference duration to compare against, IS a name search,
+    # which rule 2 forbids however it is dressed up.
+    #
+    # So a Last.fm entry with no MBID is not bridgeable today. It is dropped
+    # and recorded (R18/R19) rather than name-resolved, and the drop record
+    # is what makes the gap visible instead of silent. Closing it needs a
+    # duration source for those tracks, not a looser acceptance rule.
+    return []
+
+
+def bridge_artist_from_tracks(sources, tracks: list) -> Optional[tuple]:
+    """Resolve an artist from its tracks — the section 5.10 bridge.
+
+    Takes ``[{"title", "artist", "duration_s"}]`` and returns
+    ``("musicbrainz", mbid)`` or ``("deezer", id)``, or None.
+
+    A named track answers the release-first question of section 5.1 without
+    ever asking "who is the artist called X": the title finds candidates, the
+    duration decides between them, and the matched track's ISRC is a global
+    identifier that resolves to an artist. Nothing here compares names.
+
+    Reach compounds per artist: an artist normally offers several tracks and
+    one resolving track settles it, so every usable track is tried rather
+    than the first. The measured per-TRACK rates are therefore a floor on the
+    per-artist rate.
+
+    A SourceUnavailable is allowed to propagate. The caller must not read an
+    outage as "cannot be placed" -- that turns a transient 503 into a dropped
+    artist, which is the most dangerous confusion in this phase.
+    """
+    for track in tracks or []:
+        if not trackbridge.is_usable_track(track):
+            continue
+        want = track["duration_s"]
+        for title in trackbridge.title_variants(track["title"]):
+            # Fielded first (precise), then unfielded. Deezer's fielded
+            # syntax answers zero for tracks it plainly has -- measured live:
+            # artist:"Daft Punk" track:"One More Time" returns nothing while
+            # the unfielded form returns the exact recording, duration and
+            # all. Treating the fielded miss as "not on Deezer" would have
+            # silently halved the bridge's reach.
+            hits = sources.deezer.search_track(
+                title=title, artist=track["artist"],
+            ) or sources.deezer.search_track(
+                title=title, artist=track["artist"], fielded=False,
+            )
+            for hit in hits or []:
+                if not trackbridge.accept_candidate(want, hit.get("duration")):
+                    continue
+                # A0 normalizes a search hit to
+                # {track_id, isrc, title, duration, artist_id, artist_name,
+                #  album_id} -- the ISRC is ALREADY THERE. Fetching the track
+                # again to read it is a wasted request per candidate; only a
+                # hit that somehow lacks one needs get_track.
+                isrc = hit.get("isrc")
+                dz_artist = hit.get("artist_id")
+                if not isrc and hit.get("track_id"):
+                    full = sources.deezer.get_track(hit["track_id"]) or {}
+                    isrc = full.get("isrc")
+                    dz_artist = dz_artist or full.get("artist_id")
+                if not isrc:
+                    continue
+                # MusicBrainz first: an MBID is the anchor every other path
+                # produces, so preferring it keeps one artist from landing
+                # under two different source anchors depending on the door.
+                credited = sources.musicbrainz.release_by_isrc(isrc)
+                mb_artist = (credited or {}).get("artist_id")
+                if mb_artist:
+                    return ("musicbrainz", str(mb_artist))
+                if dz_artist:
+                    return ("deezer", str(dz_artist))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# A5 — prove an artist id against a reference set (the IO half)
+# ---------------------------------------------------------------------------
+
+
+def _stage1_lookups(sources, release: dict, target_source: str) -> list:
+    """(callable,) entries worth asking the target about for one release.
+
+    ISRC and barcode are GLOBAL identifiers and may be asked of any source.
+    A catalogue number is NOT: it is a key only inside the namespace that
+    issued its spelling -- MusicBrainz writes Daft Punk's Discovery as
+    '7243 8496062 9' and Discogs as '7243 8 49606 1 4', and each returns
+    nothing for the other's. Fanning one at all three sources spends requests
+    to learn nothing and can only mislead (13.28).
+
+    Every argument is bound as a DEFAULT rather than closed over. A closure
+    would capture the name, and the barcode and catno branches below would
+    otherwise share one `method` binding -- so a release carrying both would
+    call the catno lookup with a barcode and get a confident nothing.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return []
+    out = []
+
+    isrc = release.get("isrc")
+    if isrc:
+        if target_source == "musicbrainz":
+            out.append(lambda i=isrc: client.release_by_isrc(i))
+        elif target_source == "deezer":
+            # Deezer's ONLY stage 1 key: P0.1 dropped /album/upc: at 46.7%.
+            out.append(lambda i=isrc: client.track_by_isrc(i))
+
+    barcode = release.get("barcode")
+    if barcode and target_source in ("musicbrainz", "discogs"):
+        barcode_lookup = (client.release_by_barcode
+                          if target_source == "musicbrainz"
+                          else client.search_by_barcode)
+        out.append(lambda b=barcode, f=barcode_lookup: f(b))
+
+    catno, label = release.get("catalognum"), release.get("label")
+    if catno and label and release.get("source") == target_source:
+        catno_lookup = (client.release_by_catno_label
+                        if target_source == "musicbrainz"
+                        else getattr(client, "search_by_catno_label", None))
+        if catno_lookup is not None:
+            out.append(lambda c=catno, la=label, f=catno_lookup: f(c, la))
+    return out
+
+
+#: Stages whose answer is "which artist did the SOURCE lead this release
+#: with" -- a fact about the release, not about this row. Stage 1c belongs
+#: here for a sharper reason than stage 1: it reads
+#: `get_release(N).artists[0]`, which IS the lead credit rather than merely
+#: being derived from it.
+_LEAD_CREDIT_STAGES = frozenset({"stage1", "stage1c"})
+
+
+def _non_composite_answers(releases: list, answers: list):
+    """`answers` with lead-credit evidence from composite releases removed,
+    or None when nothing changed.
+
+    Extracted so `prove_identity` can ask what SURVIVED without restating the
+    filter. A second copy of this rule is a second thing to drift, and the
+    verdict cap depends on getting exactly the same set.
+    """
+    composite_keys = {
+        identityproof.release_key(r) for r in releases
+        if len(r.get("credited_artist_ids") or []) > 1
+    }
+    if not composite_keys:
+        return None
+    kept = [a for a in answers
+            if not (a[3] in _LEAD_CREDIT_STAGES and a[2] in composite_keys)]
+    if len(kept) == len(answers) or not kept:
+        return None
+    return kept
+
+
+def _stage2c_composite_credit(releases: list, answers: list):
+    """Drop participation-only evidence from a composite credit (P0.6).
+
+    **The rule this implements is P0.6's, unchanged: identity comes from the
+    tag; names and credits test PARTICIPATION only.** A release whose own
+    credit names several artists -- `Moby & The Void Pacific Choir`,
+    `Edvard Grieg; Leif Ove Andsnes`, `Vangelis & Irene Papas` -- resolves at
+    a source to whichever of them that source chose to lead with. That is a
+    fact about the release. It is not evidence about which of them THIS ROW
+    is, and stage 2 was weighing it as though it were.
+
+    The row's identity is `artist_id`, the first entry of the credit, which is
+    what beets writes as the album artist and what every other stage is
+    anchored on. So a LEAD-CREDIT answer keyed on a composite release is
+    dropped here -- stage 1, and stage 1c for a sharper version of the same
+    reason, since `get_release(N).artists[0]` IS the lead credit, and what remains -- stage 0's tagged ids, stage 1 on single-artist
+    releases, and stage 1b's sibling of the row's own MBID -- is re-weighed by
+    the unchanged `corroborate`.
+
+    **It removes a rival; it never adds evidence.** The verdict that comes
+    back is whatever `corroborate` makes of what is left, which for the
+    commonest shape is PROVISIONAL: the id is attached and its catalogue is
+    quarantined. That is the right strength for this -- the measured cost of
+    refusing a composite credit is a 5.4% wrong-id rate against 19.5% for
+    single-name refusals, so the evidence is usually good and the quarantine
+    is the safety net for when it is not.
+
+    Returns a Verdict, or None when nothing changed -- no composite release,
+    nothing dropped, or nothing left to weigh. **Never returns a REFUSED
+    verdict**: leaving the caller's own refusal in place keeps its reason,
+    and replacing "two candidates tied" with "no candidate answered" would
+    lose why.
+    """
+    kept = _non_composite_answers(releases, answers)
+    if kept is None:
+        return None
+
+    verdict = identityproof.corroborate(identityproof.collect(kept))
+    if verdict.status == identityproof.REFUSED:
+        return None
+    log.info(
+        "stage 2c: %d stage-1 answer(s) came from composite credits and say "
+        "which artist the RELEASE leads with, not which one this row is — "
+        "%s=%s on the remaining evidence",
+        len(answers) - len(kept), verdict.source, verdict.artist_id,
+    )
+    return verdict
+
+
+#: Candidates whose discography stage 2b will fetch to break one tie. Every
+#: one is a full catalogue fetch, and a big reference set can produce many
+#: candidates, so an uncapped loop turns a single add into an outage. Four is
+#: enough for every tie measured (they are 2- and 3-way) and bounds the worst
+#: case at four fetches on a path that today spends none.
+_OVERLAP_CANDIDATE_CAP = 4
+
+#: Albums read per candidate. Same bound and same reason as
+#: `_ANCHOR_TITLE_PROBE`: the iterator is lazy, so stopping early genuinely
+#: does not request the next page.
+_OVERLAP_TITLE_PROBE = 100
+
+#: How deep a BLINDED LOSER is re-read before its count is trusted (6.1).
+#: Not a second cap on the ordinary path -- only the one rival whose floor
+#: decides the tie is ever paged this far, and only on the ties that need it
+#: (61 of 670 measured).
+#:
+#: 500 is derived, not chosen. A tie is decidable at bound B only if every
+#: blinded rival EXHAUSTED within B, which is computable offline from stored
+#: reads, so the curve cost nothing to sweep: Deezer is 64.7% decidable at
+#: 250 and **82.4% at 500, where it saturates** -- worst case 485 items, and
+#: 1,000 / 2,000 / 5,000 all buy exactly zero more (C107).
+_OVERLAP_DEEP_PROBE = 500
+
+#: Sources whose blinded loser is worth paging deeper ON THE ADD PATH. The
+#: asymmetry is measured, not incidental: over the same 60 ties Deezer costs
+#: a mean 1.8 s and reads 2.1x a shallow probe, while Discogs costs a mean
+#: **306 s** (worst 1,077 s) for 15.1x the items, is only 61.5% decidable,
+#: and NEVER saturates -- roughly four points per doubling, so there is no
+#: natural bound, only a cost/yield trade. Five minutes a tie is
+#: disqualifying on an add path before any accuracy argument is reached.
+#: If Discogs is ever wanted it belongs in an offline pass at ~1,000.
+_DEEP_PROBE_SOURCES = frozenset({"deezer"})
+
+
+class _ProbedCatalogue(NamedTuple):
+    """What one candidate's catalogue probe actually learned.
+
+    Two facts, and stage 2b is unsafe without either:
+
+    `titles` -- the normalized release titles read.
+
+    `truncated` -- whether the read stopped at `_OVERLAP_TITLE_PROBE` with
+    more possibly behind it. A truncated count is a LOWER BOUND, and the
+    difference matters because rivals are not the same size: Elton John has
+    12,756 Discogs releases against 395 for Brandi Carlile, so the same
+    hundred-album probe reads 0.8% of one catalogue and 100% of the other.
+    Treating both counts as measurements makes `choose_by_overlap` read that
+    asymmetry as evidence, and it does so in one direction -- toward whichever
+    artist has released less.
+    """
+    titles: set
+    truncated: bool
+    #: normalized title -> the id `fetch_tracks` wants for that release on
+    #: this source. Kept while the catalogue is already being walked so stage
+    #: 3 can target the ONE release a tie turns on, instead of walking again.
+    #: Required rather than defaulted: a NamedTuple default would be ONE dict
+    #: shared by every instance, and the only constructor already supplies it.
+    album_ids: dict
+
+
+def _catalogue_titles(sources, target_source: str, artist_id, *,
+                      cap: int = _OVERLAP_TITLE_PROBE):
+    """A candidate's catalogue as a `_ProbedCatalogue`, or **None if the
+    source did not answer**.
+
+    `cap` is how many ITEMS to read before calling the result truncated.
+    6.1's deeper re-read of a blinded loser is this same probe at
+    `_OVERLAP_DEEP_PROBE` rather than a second implementation of paging --
+    the shipped probe at a different bound, which is exactly how
+    `probe_truncated_paging.py` measured the bound in the first place.
+
+    That return type is the whole point. `choose_by_overlap` scores a
+    candidate by how many anchor titles its catalogue contains, so an empty
+    set is a zero -- and a zero says "we asked, and this catalogue holds none
+    of our releases". A probe that FAILED says nothing at all, and returning
+    an empty set for it makes an outage look like a tested-and-rejected
+    candidate. Its rival then wins strictly, on the add path, and a wrong
+    cross-ref id is written. Everywhere else in `prove_identity` a
+    SourceUnavailable propagates for exactly this reason; this is the one
+    place that swallowed it.
+
+    All three clients draw the distinction: an artist the source does not
+    know yields NOTHING without raising (Deezer's code-800 envelope, a
+    Discogs/MusicBrainz 404), and only a transport or quota fault raises. So
+    an id that does not resolve at all remains the free discriminator 5.7.2
+    names, while an id we could not reach abstains.
+
+    **That was an assertion, not a fact, until 2026-08-08.** Discogs and MB
+    both read their listing pages through the lossy `get_json`, which maps
+    404, 500 and a read timeout all to None, and then raised on the None --
+    so a rival that provably is not an artist BLOCKED the tie instead of
+    losing it. Measured over the finished verdict census that cost 19 of 169
+    Discogs `tie` refusals (11.2%), 18 of which were left with exactly one
+    live rival, and Discogs artist `194` -- a merged-or-deleted entity stale
+    release credits still point at -- accounted for 8 of them on its own.
+    Both clients now read the listing through `get_strict`. Deezer was
+    correct throughout, which is why the sentence above survived review: it
+    is true of the source anyone checks first.
+
+    A partial page counts as unanswered too: pagination raising at page
+    three leaves a truncated catalogue, which understates overlap in exactly
+    the direction that loses the tie.
+
+    `classify=False` on Discogs for the reason `_anchor_titles` records: with
+    it on, Discogs pays a release lookup PER MASTER to type it, which turns a
+    bounded probe into a hundred extra requests. Titles are all this needs.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        # Not a catalogue of zero releases -- a question nobody was asked.
+        return None
+    kwargs = {"classify": False} if target_source == "discogs" else {}
+    # Deezer and Discogs artist ids are integers; MusicBrainz's is a UUID.
+    # `int()` on a UUID raises, the except below swallowed it as "the source
+    # did not answer", and no request was ever made -- so stage 2b abstained
+    # on EVERY MusicBrainz tie, for free, and the log line said the probe
+    # failed. reprove_existing_artist walks _CROSS_REF_SOURCES, which
+    # includes musicbrainz, so that path is live.
+    try:
+        probe_id = (str(artist_id) if target_source == "musicbrainz"
+                    else int(artist_id))
+        titles = set()
+        album_ids: dict = {}
+        read = 0
+        for item in itertools.islice(
+            client.list_albums(probe_id, **kwargs),
+            cap,
+        ):
+            read += 1
+            # Discogs yields (album, master_id); Deezer yields the album.
+            album = item[0] if isinstance(item, tuple) else item
+            norm = normalize_title(getattr(album, "title", "") or "")
+            if norm:
+                titles.add(norm)
+                # Discogs' fetch_tracks takes the MASTER id, which is the
+                # second element of the tuple; source_album_id is the RELEASE
+                # and the two id spaces overlap on unrelated records
+                # (DiscogsClient.list_albums says so). Deezer's takes the
+                # album id, which is source_album_id. Getting this pair the
+                # wrong way round would fetch another artist's tracklist and
+                # compare it in good faith.
+                ident = (item[1] if isinstance(item, tuple)
+                         else getattr(album, "source_album_id", None))
+                if ident is not None:
+                    album_ids.setdefault(norm, ident)
+        # ITEMS read, not distinct titles. A back catalogue of a hundred
+        # reissues under three names is still a truncated read, and counting
+        # titles would call it complete -- reintroducing the bias on exactly
+        # the reissue-heavy discographies where it bites hardest. Reading
+        # exactly the cap is treated as truncated without spending a request
+        # to find out: the iterator is lazy, so asking for one more item
+        # fetches the next page, and an artist with exactly `cap` releases is
+        # rare enough that abstaining on it costs less than that page.
+        return _ProbedCatalogue(titles, read >= cap, album_ids)
+    except Exception:
+        log.info("stage 2b: catalogue probe failed for %s:%s",
+                 target_source, artist_id, exc_info=True)
+        return None
+
+
+#: Shared titles tried per candidate before stage 3 gives up. Each one is a
+#: tracklist fetch. A rival sharing ten titles must not cost ten requests, and
+#: the first comparable one is as good as the tenth -- they are all releases
+#: we already attribute here.
+_STAGE3_TITLE_PROBE = 3
+
+
+def _candidate_tracks(sources, target_source: str, album_id):
+    """A candidate release's tracklist, or None if the source did not answer.
+
+    Same contract and same reason as `_catalogue_titles`: None means we could
+    not look, and the caller must abstain rather than let the rival that DID
+    answer win by default. An empty tracklist is not evidence of disagreement
+    either -- it is a release the source holds no tracks for -- so it also
+    returns None rather than an empty list that would compare as a mismatch.
+    """
+    client = getattr(sources, target_source, None)
+    if client is None:
+        return None
+    try:
+        tracks = client.fetch_tracks(album_id)
+    except Exception:
+        log.info("stage 3: tracklist probe failed for %s:%s",
+                 target_source, album_id, exc_info=True)
+        return None
+    if not tracks:
+        return None
+    return [{"title": t.title, "duration_s": t.duration_s} for t in tracks]
+
+
+def _comparable_reference_tracklists(releases: list) -> dict:
+    """Our OWN releases that carry enough durationed tracks to compare, by
+    normalized title.
+
+    Extracted so `_stage3_tracklists` and `_stage3_lone_provisional` share one
+    definition. The lone-provisional gate needs it BEFORE deciding whether to
+    spend a discography fetch, and a second copy of "what counts as
+    comparable" is the drift this codebase has already paid for twice
+    (matching.py, diagnose_resolution.py).
+
+    `_durationed` drops a track carrying no duration, so a title-only release
+    can never reach the floor -- level 2 is 68.4% precision against level 3's
+    97.3% (C95) and must not ship as a cheaper level 3.
+    """
+    out: dict = {}
+    for release in releases:
+        title = normalize_title(release.get("title") or "")
+        if not title:
+            continue
+        tracks = identityproof.tracks_from_release(release)
+        if len(identityproof._durationed(tracks)) >= identityproof.MIN_TRACKS_TO_COMPARE:
+            out.setdefault(title, tracks)
+    return out
+
+
+def _stage3_lone_provisional(sources, target_source: str, releases: list,
+                             candidate_id):
+    """Level 3 against the ONE candidate a single reference release named.
+
+    5.6 accepts an id on two independent reference releases **or on one plus a
+    tracklist that agrees with ours**, and calls that second path "a primary
+    route, not a fallback" for two populations, one of which is **the
+    single-album owned artist**. 5.7.2's gating table agrees from the other
+    direction: `provisional` "needs a catalogue comparison -- one fact, and
+    stage 1b can never supply a second". Neither had a call site until now.
+
+    **Why this is not the thing stage 2b declined.** That comment defers the
+    lone provisional because un-quarantining it "rests on a signal measured at
+    80.9% for exactly that thin-catalogue population" -- and 80.9% is LEVEL 1
+    on a one-album row (C80b). This spends level 3, measured at 97.3% (C95),
+    so the objection is satisfied rather than waived.
+
+    Returns a Verdict or None. **None leaves the PROVISIONAL standing** -- it
+    is never converted into a refusal, because the one fact that earned it is
+    unchanged and D4 keeps that catalogue deliberately wantable.
+
+    The floor is checked BEFORE the discography fetch: a reference set that
+    cannot reach `MIN_TRACKS_TO_COMPARE` has already decided the outcome, and
+    paying a request to rediscover that is waste. 28.7% of the single-album
+    population sits below it.
+    """
+    if not _comparable_reference_tracklists(releases):
+        log.info("stage 3 (lone provisional) skipped for %s: no reference "
+                 "release carries %d durationed tracks", target_source,
+                 identityproof.MIN_TRACKS_TO_COMPARE)
+        return None
+    probe = _catalogue_titles(sources, target_source, candidate_id)
+    if probe is None:
+        # C86's rule one level up: a catalogue we could not read has not
+        # disagreed, and an outage must not decide in either direction.
+        log.info("stage 3 (lone provisional) abstained for %s: %s did not "
+                 "answer", target_source, candidate_id)
+        return None
+    return _stage3_tracklists(sources, target_source, releases,
+                              {str(candidate_id): probe}, [str(candidate_id)])
+
+
+def _stage3_tracklists(sources, target_source: str, releases: list,
+                       catalogues: dict, tied: list):
+    """Break an EQUAL-overlap tie on tracklists (5.7.2 level 3).
+
+    The question is unchanged and it is still not about names: does this
+    candidate's catalogue contain OUR record? Level 1 asked it of titles and
+    both rivals answered yes, which is no evidence. This asks it of the
+    tracklist, where P0.3 measured 97.3% precision against 68.4% for titles
+    alone (C94/C95) -- durations are the whole difference, which is why
+    `_durationed` drops a track that carries none.
+
+    Returns a Verdict or None. **Two survivors returns None**, not a pick:
+    5.8's "never a silent pick" applies here exactly as it does above, and a
+    record both artists really do carry -- a split single, a shared live set
+    -- must leave the refusal standing.
+
+    An unanswered probe abstains for the whole comparison rather than
+    conceding, for the reason C86 records one level down: a rival we could not
+    read has not been beaten.
+    """
+    ours_by_title = _comparable_reference_tracklists(releases)
+    if not ours_by_title:
+        # The reference set carries no comparable tracklist. Until the
+        # 2026-08-07 change to `_fill_track_signals` this was EVERY tie
+        # (C96), so the guard is also the regression test for that.
+        log.info("stage 3 skipped for %s: no reference release carries %d "
+                 "durationed tracks", target_source,
+                 identityproof.MIN_TRACKS_TO_COMPARE)
+        return None
+
+    survivors: list = []
+    for cid in tied:
+        probe = catalogues.get(cid)
+        if probe is None:
+            continue
+        shared = sorted(probe.titles & set(ours_by_title))[:_STAGE3_TITLE_PROBE]
+        for title in shared:
+            album_id = probe.album_ids.get(title)
+            if album_id is None:
+                continue
+            theirs = _candidate_tracks(sources, target_source, album_id)
+            if theirs is None:
+                log.info("stage 3 abstained for %s: %s did not answer for "
+                         "%r, so the tie is undecided rather than decided by "
+                         "an outage", target_source, cid, title)
+                return None
+            ours = ours_by_title[title]
+            if identityproof.tracklists_agree(ours, theirs):
+                survivors.append((cid, title, len(theirs), len(ours)))
+                break
+
+    if len(survivors) != 1:
+        log.info("stage 3 refused for %s: %d of %d tied candidates match our "
+                 "tracklist", target_source, len(survivors), len(tied))
+        return None
+    cid, title, matched, of = survivors[0]
+    log.info("stage 3 broke a tie for %s: %s holds our %r tracklist",
+             target_source, cid, title)
+    return identityproof.tracklist_verdict(
+        target_source, cid, title, matched, of)
+
+
+def _deep_read_losers(sources, target_source: str, anchor: set,
+                      shallow: dict, blinded: list, winner_overlap: int):
+    """6.1: re-read each blinded loser to `_OVERLAP_DEEP_PROBE`.
+
+    Returns catalogues with the blinded losers replaced by their deeper
+    reads, or **None to keep the abstention**. It does not decide anything --
+    `choose_by_overlap` runs again on what this returns, so the rule stays in
+    one place and the deeper read can only turn a truncation abstention into
+    a decision, a tie (which stage 3 already breaks), or an honest continued
+    abstention. Never into a wrong answer.
+
+    Two things keep the abstention, and both are the shallow guard's own
+    argument applied one level up:
+
+    - **The deep read did not answer.** An outage is not a zero here for the
+      same reason it is not a zero in the shallow probe.
+    - **The deep read is STILL truncated and has not caught up.** 500 items
+      and not exhausted means the count remains a floor. A floor that has
+      already reached the winner's count is enough to unseat it -- the tie is
+      then real and gets recomputed -- but a floor BELOW the winner's says
+      nothing, which is the original defect reproduced one level up. No fixed
+      bound retires that case, so it is carried rather than assumed away (3
+      of 60 measured, all Discogs).
+    """
+    deepened = dict(shallow)
+    for cid in blinded:
+        probe = _catalogue_titles(sources, target_source, cid,
+                                  cap=_OVERLAP_DEEP_PROBE)
+        if probe is None:
+            log.info(
+                "stage 2b abstained for %s: the deeper read of %s did not "
+                "answer, so its count is still not a measurement",
+                target_source, cid,
+            )
+            return None
+        if probe.truncated and len(anchor & probe.titles) < winner_overlap:
+            log.info(
+                "stage 2b abstained for %s: %s was read to the %d-album "
+                "deep bound and STILL not exhausted, so its count remains a "
+                "floor below the winner's %d",
+                target_source, cid, _OVERLAP_DEEP_PROBE, winner_overlap,
+            )
+            return None
+        deepened[cid] = probe
+    return deepened
+
+
+def _stage2b_overlap(sources, target_source: str, releases: list,
+                     candidates: list):
+    """Break a tie by asking whose CATALOGUE holds our releases (5.7.2 L1).
+
+    Runs only on a refusal with two or more candidates -- the case where
+    evidence exists, nothing leads, and today the id is simply dropped. So the
+    worst outcome here is the refusal we already had.
+
+    The anchor is the reference set's own titles, which come from FILE TAGS
+    and cost no request: our name search had no hand in them, which is what
+    makes this evidence rather than a second opinion about a name (rule 2).
+
+    The rule is `artistresolve.choose_by_overlap`'s, unchanged: at least one
+    shared title AND a strict win. Two artists sharing "Greatest Hits" is
+    precisely the case that must not resolve, and a tie on overlap is evidence
+    against both rather than weak evidence for the first.
+
+    Returns a Verdict or None. None means "nothing decided" -- the caller
+    keeps its refusal.
+    """
+    anchor = {t for t in (normalize_title(r.get("title") or "")
+                          for r in releases) if t}
+    if not anchor or len(candidates) < 2:
+        return None
+
+    probed = candidates[:_OVERLAP_CANDIDATE_CAP]
+    candidate_titles = {
+        str(cid): _catalogue_titles(sources, target_source, cid)
+        for cid in probed
+    }
+    # ANY unanswered rival ends it. Not "drop that one and judge the rest":
+    # the catalogue we could not see is the one that might have held more of
+    # our releases, so a win over it is not a strict win over anything. The
+    # tie exists because two ids each carry a fact, and a rival that has not
+    # been looked at has not been beaten.
+    unanswered = sorted(cid for cid, titles in candidate_titles.items()
+                        if titles is None)
+    if unanswered:
+        log.info(
+            "stage 2b abstained for %s: %s did not answer, so the tie is "
+            "undecided rather than decided by an outage",
+            target_source, ", ".join(unanswered),
+        )
+        return None
+
+    winner, evidence = artistresolve.choose_by_overlap(
+        anchor, {cid: probe.titles for cid, probe in candidate_titles.items()})
+
+    # A LOSER read only to the cap has not been beaten -- its count is a lower
+    # bound, and the releases the probe never reached are precisely where a
+    # collaboration or a deep-catalogue record sits. A truncated WINNER is
+    # fine: reading further can only raise the count that already won, and
+    # every rival was read to the same depth or exhausted.
+    #
+    # 6.1: the guard is right, and being right costs it 25 correct
+    # decisions. The principled way to recover them is to spend requests on
+    # the one rival whose floor is load-bearing -- not to relax the rule --
+    # so the blinded loser is paged deeper and the tie decided only if it
+    # STILL loses. Ordering matters: this runs BEFORE the tie/stage-3 branch,
+    # because a deeper read is what turns a truncation abstention into the
+    # equal overlap stage 3 exists to break (13 of 60 measured land there).
+    if winner is not None:
+        blinded = sorted(cid for cid, probe in candidate_titles.items()
+                         if cid != winner and probe.truncated)
+        if blinded and target_source not in _DEEP_PROBE_SOURCES:
+            log.info(
+                "stage 2b abstained for %s: %s wins %s but %s was read only "
+                "to the %d-album cap, so its count is a floor and not a "
+                "loss (deep paging is off for this source: a mean 306s a "
+                "tie against 1.8s for deezer)",
+                target_source, winner, evidence["overlaps"],
+                ", ".join(blinded), _OVERLAP_TITLE_PROBE,
+            )
+            return None
+        if blinded:
+            deepened = _deep_read_losers(
+                sources, target_source, anchor, candidate_titles, blinded,
+                evidence["overlaps"].get(winner, 0))
+            if deepened is None:
+                return None
+            candidate_titles = deepened
+            winner, evidence = artistresolve.choose_by_overlap(
+                anchor,
+                {cid: probe.titles
+                 for cid, probe in candidate_titles.items()})
+            log.info(
+                "stage 2b paged %s deeper for %s: overlaps are now %s",
+                ", ".join(blinded), target_source, evidence["overlaps"],
+            )
+
+    # Level 3 (5.7.2, 5.7.6): an EQUAL overlap means both rivals hold a
+    # release with one of our titles, so titles have said all they can say.
+    # That is the one refusal a tracklist can turn into an answer, and the
+    # only one it is offered: with NO shared title there is no release to
+    # fetch and finding one would be a name search.
+    if winner is None and evidence["reason"] == artistresolve.REASON_TIE:
+        decided = _stage3_tracklists(
+            sources, target_source, releases, candidate_titles,
+            [cid for cid, n in evidence["overlaps"].items()
+             if n == max(evidence["overlaps"].values())])
+        if decided is not None:
+            return decided
+
+    if winner is None:
+        log.info(
+            "stage 2b refused for %s: %s (%d anchor titles, overlaps %s)",
+            target_source, evidence["reason"], len(anchor),
+            evidence["overlaps"],
+        )
+        return None
+    log.info(
+        "stage 2b broke a tie for %s: %s wins on catalogue overlap (%s)",
+        target_source, winner, evidence["overlaps"],
+    )
+    return identityproof.overlap_verdict(
+        target_source, winner, evidence["overlaps"])
+
+
+def prove_identity(sources, reference_set, target_source: str, *,
+                   name: Optional[str] = None,
+                   proved_mb_id: Optional[str] = None):
+    """Prove ONE source's artist id against a reference set (A5).
+
+    Returns an identityproof.Verdict. Never picks silently, never compares
+    names to decide, and never converts a source outage into a refusal --
+    SourceUnavailable propagates, because add_and_sync_artist's drop_if_empty
+    deletes a row that synced zero albums without errors, and a refusal
+    derived from a 503 would delete a real artist.
+
+    Evidence is keyed on the RELEASE, not on the lookup that answered. One
+    record carrying both an ISRC and a barcode answers two routes, and
+    counting those as two facts would prove an id off a single release --
+    defeating R9's two-release rule one level above the guard that enforces
+    it. identityproof.release_key gives stage 0 and stage 1 the same spelling
+    for one release, so a tag and a lookup agreeing about it also count once.
+    """
+    if not reference_set or referenceset.is_empty(reference_set):
+        return identityproof.refuse("no reference set")
+
+    releases = [r for r in (reference_set.get("releases") or [])
+                if isinstance(r, dict)]
+    answers: list[tuple] = []
+
+    # Stage 0: free. An id already in the target's namespace.
+    stage0 = identityproof.stage0(reference_set, target_source)
+    if stage0 is not None:
+        verdict = identityproof.corroborate([stage0])
+        if verdict.is_proved:
+            # Two tagged releases agreeing is proof, and no request can
+            # improve on it. Anything short of proof falls through instead of
+            # short-circuiting: a single tagged release is exactly the case
+            # stage 1 exists to corroborate, and returning PROVISIONAL here
+            # would spend nothing and learn nothing.
+            return verdict
+        for key in stage0.evidence:
+            answers.append((target_source, stage0.artist_id, key, "stage0"))
+
+    # Stage 1: ask the target who made a release we already attribute here.
+    for release in releases:
+        key = identityproof.release_key(release)
+        for lookup in _stage1_lookups(sources, release, target_source):
+            found = lookup()      # SourceUnavailable propagates. Deliberate.
+            artist_id = (found or {}).get("artist_id")
+            if artist_id:
+                answers.append((target_source, artist_id, key, "stage1"))
+
+    verdict = identityproof.corroborate(identityproof.collect(answers))
+
+    # Stage 1b: a proved MBID's sibling ids, when stage 1 fell short.
+    if not verdict.is_proved and proved_mb_id:
+        sibling = _stage1b(sources, proved_mb_id, target_source)
+        if sibling is not None:
+            answers.append((sibling[0], sibling[1], sibling[2], "stage1b"))
+            verdict = identityproof.corroborate(
+                identityproof.collect(answers))
+
+    # Stage 1c: a second global key for Discogs, and the only one that is not
+    # the barcode this collection largely lacks. Second-line like stage 1b --
+    # a proved id is not improved by two more requests a release.
+    if not verdict.is_proved and target_source == "discogs":
+        found = _stage1c_release_urlrel(sources, releases, target_source)
+        if found is not None:
+            answers.append(found)
+            verdict = identityproof.corroborate(
+                identityproof.collect(answers))
+
+    # Stage 2c: a credit naming several artists makes a stage-1 answer a fact
+    # about the RELEASE, not about this row. Run BEFORE stage 2b, because it
+    # costs no request and because a tie it dissolves is one stage 2b must
+    # not then decide on catalogue size (C88's bias runs straight through
+    # this population).
+    if verdict.status == identityproof.REFUSED:
+        dissolved = _stage2c_composite_credit(releases, answers)
+        if dissolved is not None:
+            verdict = dissolved
+
+    # Stage 2b: a tie is two ids holding one fact each, and stage 2 refuses it
+    # because nothing leads. Catalogue overlap asks a different question of the
+    # same candidates -- whose discography holds the releases our TAGS already
+    # attribute here -- and 63% of real ties have a strict winner (C85).
+    #
+    # Only on a refusal, and only with rivals: a proved id is not improved by a
+    # discography fetch, and a lone provisional is a different decision that
+    # this build deliberately does not make (its catalogue is quarantined, and
+    # un-quarantining it rests on a signal measured at 80.9% for exactly that
+    # thin-catalogue population).
+    if verdict.status == identityproof.REFUSED:
+        collected = identityproof.collect(answers)
+        # A TIE only -- never a COLLISION. Two ids each holding one fact is
+        # nothing proved and nothing leading, and today the id is simply
+        # dropped. Two ids each CORROBORATED is §5.8 and R15's "a name that
+        # genuinely resolves to two verified artists -- not a refusal, and
+        # never a silent pick": choosing between them on title overlap would
+        # fuse two artists into one row, which is the defect this design
+        # exists to remove. Not merely left undecided -- left UNASKED, because
+        # the requests would buy a conclusion we may not act on.
+        if not any(c.corroboration >= identityproof.MIN_CORROBORATION
+                   for c in collected):
+            overlap = _stage2b_overlap(
+                sources, target_source, releases,
+                [str(c.artist_id) for c in collected])
+            if overlap is not None:
+                verdict = overlap
+
+    # Level 3 on a LONE PROVISIONAL (5.6, 5.7.2). `corroborate` returns
+    # PROVISIONAL only when exactly ONE candidate answered exactly once and
+    # nothing rivals it, so the status alone identifies the case and
+    # `verdict.artist_id` is the id to probe -- no extra state is needed.
+    #
+    # Deliberately AFTER stage 2b and reachable only from PROVISIONAL: a
+    # PROVED id is not improved by a discography fetch, and a REFUSAL is
+    # stage 2b/2c/3's territory, where the question is which of several
+    # candidates leads rather than whether the only one is right.
+    if verdict.status == identityproof.PROVISIONAL:
+        confirmed = _stage3_lone_provisional(
+            sources, target_source, releases, verdict.artist_id)
+        if confirmed is not None:
+            verdict = confirmed
+
+    return verdict
+
+
+def _stage1b(sources, proved_mb_id: Optional[str], target_source: str):
+    """A proved MBID's sibling ids, via MusicBrainz URL relationships.
+
+    Name-free: it follows a PROVED id to an editor-curated link. That word is
+    load-bearing -- following an unproved MBID here would launder one guess
+    into three, which is precisely the fusion this design removes.
+
+    Second-line, not load-bearing on its own: if stage 1 already proved the
+    id, this buys nothing. But it is most of Deezer's reach -- stage 1 gets
+    Deezer for 67.6% of owned artists, and this measures 82.5%, cutting the
+    residue from ~5,275 artists to ~900.
+
+    Still subject to stage 2. A sibling id is a hypothesis like any other,
+    and it counts as ONE fact: an editor's link corroborates a lone stage 1
+    answer into a proof, but on its own it leaves the id provisional.
+
+    Never asked of MusicBrainz itself -- the MBID is the input, and asking MB
+    for its own sibling id would corroborate a fact with itself.
+    """
+    if not proved_mb_id or target_source == "musicbrainz":
+        return None
+    client = getattr(sources, "musicbrainz", None)
+    if client is None:
+        return None
+    rels = client.artist_url_rels(proved_mb_id) or {}
+    sibling = rels.get(f"{target_source}_id")
+    if not sibling:
+        return None
+    return (target_source, str(sibling), f"urlrel:{proved_mb_id}")
+
+
+#: Releases stage 1c will probe before giving up on an artist. ONE link is
+#: enough -- stage 1b supplies the other fact -- so this bounds how hard the
+#: route looks, not how many facts it would use. 3 is the depth C106's 36.2%
+#: was measured at; probing deeper here would make the shipped yield
+#: incomparable with the figure that justified building it. Each release costs
+#: two requests (MB, then Discogs), so the worst case is six.
+_STAGE1C_RELEASE_PROBE = 3
+
+#: A MusicBrainz release id is a UUID. beets stores a Discogs or Deezer release
+#: id in the same column for albums imported from those sources, and asking
+#: MusicBrainz about one produces an error that would be tallied as an outage
+#: rather than as "no such release" -- the pilot run did exactly this with
+#: ARTIST ids, which is why `reference_set_for_albums` refuses to guess a
+#: source from a numeric id.
+_MB_RELEASE_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE)
+
+
+def _stage1c_release_urlrel(sources, releases: list, target_source: str):
+    """A second global key for Discogs: what does one of OUR releases link to?
+
+        our tags -> MB RELEASE id -> MB /release?inc=url-rels
+                 -> discogs.com/release/N -> get_release(N).artist_id
+
+    Returns one `(source, artist_id, release_key, "stage1c")` answer, or None.
+    Nothing in the route is a name search (§0.5 rule 2).
+
+    **Why it exists.** `_stage1b` is worth exactly one fact -- its key is the
+    artist -- while `MIN_CORROBORATION` is 2, and Discogs' only other stage-1
+    global key is the barcode. This collection's barcodes are largely digital
+    distribution UPCs a physical-media database never carried, so **5,257 rows
+    (99.5% of Discogs' provisional bucket) could never be proved however much
+    catalogue they gained.** More albums do not help; only a second key does.
+
+    **How well it works, and the control that makes that readable (C106):**
+    36.2% of the stuck population has at least one such link, against **82.5%
+    on a control of releases carrying a physical barcode**. Without the
+    control, "the route does not work" and "this population has no physical
+    releases" are indistinguishable and call for opposite decisions. The
+    remaining ~64% is structurally absent from Discogs, and no key conjures a
+    release that is not there.
+
+    **The key is the RELEASE**, so a record whose barcode Discogs already
+    knows and whose MB page also carries a Discogs link counts ONCE. Counting
+    it twice would prove an id off a single record, defeating R9's two-release
+    rule one level above the guard that enforces it.
+
+    **Stops at the first link.** One is enough, and each further release costs
+    two requests.
+
+    Discogs only: the route yields a Discogs artist id, and stage 1b is the
+    artist-level equivalent everywhere else. A `SourceUnavailable` propagates,
+    as it does at every other step -- a refusal derived from an outage deletes
+    a real artist further up the add path.
+
+    **Its answer is a fact like any other, and stage 1b + stage 1c PROVE an
+    id.** It shipped capped at PROVISIONAL for one day (D14) on the ground
+    that both are MusicBrainz editor assertions and so are not the two
+    INDEPENDENT facts §0.5 rule 5 asks for. **D15 dropped the cap on its own
+    reversal condition**: C114 measured it leaving 99.5% of the population
+    exactly where it was (8,780 of 8,822 Discogs provisionals are
+    stage1b-only), while the safety it was meant to buy never appeared --
+    stage 1c disagreed with the held stage-1b id 0 times in 25. What it
+    concedes is real and small: a bad or stale MusicBrainz edit can now carry
+    an id to proof through two of its own assertions, and 25/25 agreement is
+    evidence that this is rare rather than proof it cannot happen.
+    """
+    if target_source != "discogs":
+        return None
+    mb = getattr(sources, "musicbrainz", None)
+    discogs = getattr(sources, "discogs", None)
+    if mb is None or discogs is None:
+        return None
+
+    probed = 0
+    for release in releases:
+        if probed >= _STAGE1C_RELEASE_PROBE:
+            return None
+        mb_release_id = (release.get("release_id") or "").strip()
+        if not _MB_RELEASE_ID_RE.match(mb_release_id):
+            # Not an MBID, so not a question MusicBrainz can answer. Skipped
+            # WITHOUT spending the probe budget: an artist whose first three
+            # releases are Discogs-imported would otherwise exhaust it having
+            # asked nothing.
+            continue
+        probed += 1
+        rels = mb.release_url_rels(mb_release_id) or {}
+        discogs_release_id = rels.get("discogs_release_id")
+        if not discogs_release_id:
+            # A master link is NOT followed. `get_release` takes a release id,
+            # and Discogs' two id spaces overlap onto unrelated records, so
+            # following a master here would read another artist's credit.
+            continue
+        found = discogs.get_release(int(discogs_release_id))
+        artist_id = (found or {}).get("artist_id")
+        if artist_id:
+            log.info(
+                "stage 1c: MB links our release %s to discogs release %s, "
+                "credited to discogs artist %s",
+                mb_release_id, discogs_release_id, artist_id,
+            )
+            return ("discogs", str(artist_id),
+                    identityproof.release_key(release), "stage1c")
+    return None
+
+
+def _mb_artist_from_spotify_id(sources, spotify_artist_id: str):
+    """Spotify artist id -> MusicBrainz artist id, via A0's artist_by_url.
+
+    One request, name-free, authoritative: MusicBrainz editors link streaming
+    services on ARTIST pages far more consistently than on releases (measured
+    85.7% and 75.3% on two real playlists, against 26.7% for the album-level
+    route, which is why the album route is not used).
+
+    Returns None when MB holds no such link. A SourceUnavailable propagates:
+    the caller must not read an outage as "no link", because that turns a
+    transient 503 into a dropped artist.
+    """
+    spotify_artist_id = (spotify_artist_id or "").strip()
+    if not spotify_artist_id:
+        return None
+    url = f"https://open.spotify.com/artist/{spotify_artist_id}"
+    # artist_by_url returns {"artist_id", "artist_name"} -- NOT {"id"}.
+    # Reading the wrong key returns None for every artist MusicBrainz does
+    # link, which looks exactly like "no editor linked this one".
+    artist = sources.musicbrainz.artist_by_url(url)
+    return (artist or {}).get("artist_id") or None
+
+
+def _partition_by_identifier(
+    entries: list[dict], *, require_mbid: bool,
+) -> tuple[list[dict], list[dict]]:
+    """Split feed entries into (resolvable, skipped) — R17.
+
+    A ListenBrainz sitewide-chart entry with no ``artist_mbid`` is skipped and
+    reported, never name-resolved. A popularity rank is not identity, and
+    name-resolving a chart entry is the exact path that produces *fusion*:
+    two genuinely different artists both resolve to the same most-popular
+    MBID, the second is never added at all, and the loss is reported as a
+    success. Measured cost of the rule: 2.8% of chart entries.
+
+    LB's popularity API is MBID-only, so there is nothing to bridge these to
+    either — this is the one residue section 5.10 cannot escalate. Every other
+    import path carries a tag, a seed or a track, so `require_mbid` is False
+    for them and they keep their fallbacks.
+    """
+    if not require_mbid:
+        return list(entries), []
+    keep: list[dict] = []
+    skipped: list[dict] = []
+    for entry in entries:
+        target = keep if (entry.get("mbid") or "").strip() else skipped
+        target.append(entry)
+    return keep, skipped
+
+
 def _import_artist_list(
     sources: SourceRegistry,
     db: Database,
@@ -2550,6 +4698,7 @@ def _import_artist_list(
     popular_top_n: Optional[int] = None,  # None -> SEEKR_POPULAR_TRACKS_DEFAULT
     per_artist_hook: Optional[Callable[[dict, dict], None]] = None,
     fetch_genres: bool = False,
+    progress: Optional[Callable[[int, int], None]] = None,
 ) -> dict:
     """Add (and initial-sync) each discovered artist.
 
@@ -2580,6 +4729,16 @@ def _import_artist_list(
     flooded onto the Wanted page (the Spotify importer's track-level mode
     wants specific albums itself instead).
 
+    `progress(done, total)`, when given, is called once with ``done=0``
+    before the pool starts and once per artist as their futures complete. The
+    leading zero is load-bearing: it is the first moment the caller learns the
+    importer's pre-phase (playlist scrape, chart fetch) finished, which is
+    otherwise invisible. Calls are made from the single-threaded collection
+    loop, never the pool, so the callback needs no locking of its own.
+    Failures are logged and swallowed — a counter is a display detail, and an
+    import that did the work must not be reported as failed because the panel
+    went away.
+
     `per_artist_hook(artist, result)`, when given, runs on the pool thread for
     every artist that was added or already existed (after the want step).
     `artist` is the caller's own dict, so extra keys (e.g. the playlist
@@ -2603,6 +4762,26 @@ def _import_artist_list(
         "added": 0,
         "already_existing": 0,
         "no_mbid": 0,
+        # Names MusicBrainz holds more than one distinct artist for, with no
+        # catalogue yet to tell them apart. Not a failure and not "not found":
+        # a decision only the operator can make, so it is tallied separately
+        # rather than folded into no_mbid.
+        "ambiguous": 0,
+        # Names that DID resolve, to an identity whose sources hold no releases
+        # at all. Its own bucket for the same reason as `ambiguous`: counting it
+        # as added claims an artist the operator did not gain, and folding it
+        # into no_mbid says nothing resolved when something did. The row is not
+        # kept (see add_and_sync_artist's drop_if_empty), so this is the only
+        # record that the name was tried.
+        "empty": 0,
+        # Names whose declared anchor the reference set PROVED wrong (A5,
+        # R1 door two). Its own bucket for the same reason as `empty`: the
+        # name resolved to something, and adding it would have created a row
+        # carrying another artist's discography. Counting it as
+        # already_existing — where the catch-all below used to send it —
+        # would report a refusal as a success, which is the exact shape of
+        # loss §1.3 is about. Only ever non-zero with SEEKR_PROVE_IDENTITY on.
+        "anchor_refused": 0,
         "failed": 0,
         "errors": [],
         "resync_existing": resync_existing,
@@ -2612,6 +4791,27 @@ def _import_artist_list(
         "added_names": [],
         "already_existing_names": [],
         "no_mbid_names": [],
+        "ambiguous_names": [],
+        "empty_names": [],
+        "anchor_refused_names": [],
+        # Full evidence per ambiguous name (candidates with their MB
+        # disambiguation comments, plus any same-named rows already held), so
+        # the UI can show what the operator has to choose between.
+        "ambiguous_details": [],
+        # Names that DID import, but where MusicBrainz holds another real
+        # artist of the same name that was passed over. Not a problem and not
+        # a bucket of skipped work — the import succeeded — but the operator
+        # is entitled to know a second one exists, which is the only way they
+        # can decide to hold both. Fragments are excluded upstream, so this
+        # lists artists, not parody uploads.
+        "namesakes": 0,
+        "namesake_details": [],
+        # Compilation credits refused before the pool (see below). Its own
+        # bucket for the same reason `empty` and `anchor_refused` have one:
+        # `requested` counts these, so folding them into nothing would leave
+        # the buckets silently failing to account for every entry.
+        "various_artists": 0,
+        "various_artists_names": [],
     }
     if want_scope == "popular":
         # Resolve N once, before the pool: one value covers the whole
@@ -2632,7 +4832,40 @@ def _import_artist_list(
     if fetch_genres:
         summary["genres_albums_tagged"] = 0
 
-    addable = artists
+    # A compilation credit is not an artist, and letting one through is what
+    # makes an import look hung. The cost is not in resolving it — the entity
+    # is real and the supplied id is usually correct — it is in syncing it:
+    # MusicBrainz's "Various Artists" holds 289,533 release groups, and
+    # sync_artist enumerates a catalogue in full, 100 per page, sequentially
+    # on one thread. Measured 2026-08-15: 2,896 pages, ~1.2–2.1 hours, while
+    # the `as_completed` loop below withholds the whole run's summary until it
+    # lands. The other 50 of that playlist's 56 artists finished in 35
+    # seconds.
+    #
+    # Refused here rather than in each importer because every door can carry
+    # one: a Last.fm tag, a ListenBrainz release feed and a Spotify playlist
+    # all credit compilations this way.
+    #
+    # The predicate stays trackbridge's. The bridge already had to solve this
+    # (5.8 trap 1) and a second name set here would drift from that one.
+    addable = []
+    for entry in artists:
+        if trackbridge.is_various_artists(entry.get("name")):
+            summary["various_artists"] += 1
+            summary["various_artists_names"].append(entry.get("name") or "")
+        else:
+            addable.append(entry)
+    # Sorted here, not with the other buckets at the end of the function: a
+    # list that is ENTIRELY compilation credits returns early below, and would
+    # otherwise be the one case that skipped it.
+    summary["various_artists_names"].sort()
+    if summary["various_artists"]:
+        log.info(
+            "import: refused %d compilation credit(s) — not artists: %s",
+            summary["various_artists"],
+            ", ".join(sorted(set(summary["various_artists_names"]))),
+        )
+
     if not addable:
         return summary
 
@@ -2683,7 +4916,16 @@ def _import_artist_list(
         )
 
     def _do(artist: dict) -> dict:
+        # Other real artists MusicBrainz holds under this same name, when the
+        # catalogue rule settled it rather than refusing. Stays None on every
+        # other path, including a feed-supplied MBID: nothing searched the
+        # name, so nothing knows whether anyone shares it.
+        namesakes = None
         if artist.get("mbid"):
+            # No origins override: the feed handed us this MBID, so it is
+            # 'supplied' in the only sense the column claims — we did not
+            # guess it. Whether Last.fm guessed it is Last.fm's business and
+            # not something this row can honestly assert either way.
             result = add_and_sync_artist(
                 sources, db,
                 source="musicbrainz",
@@ -2691,6 +4933,7 @@ def _import_artist_list(
                 name=artist["name"],
                 mb_id=artist["mbid"],
                 monitor_mode=monitor_mode,
+                drop_if_empty=True,
             )
         else:
             # LastFM didn't supply an MBID — try name-based resolution across
@@ -2700,11 +4943,23 @@ def _import_artist_list(
             # falls back to a best-effort pick, keeping mismatches auditable.
             resolve_name = strip_disambiguation(artist["name"])
             mb_id = deezer_id = discogs_id = None
-            try:
-                mb_id = sources.musicbrainz.resolve_artist(resolve_name)
-            except Exception:
-                log.exception("MB resolve_artist failed for %s", resolve_name)
+            mb_id, ambiguous, namesakes = _resolve_mb_anchor(
+                sources, db, resolve_name)
+            if ambiguous is not None:
+                # Short-circuit: do NOT fall through to Deezer or Discogs.
+                # The *name* is what is ambiguous, so the next source is no
+                # more trustworthy — and anchoring there would produce a row
+                # of unknown identity whose MBID _resolve_mb_guarded then
+                # correctly refuses to fill, leaving it permanently
+                # identity-less. A line in a report the operator can act on
+                # is better than a row nobody can.
+                return {"status": "ambiguous", "ambiguous": ambiguous}
             if mb_id:
+                # Name-resolved a line ago, so it arrives at
+                # add_and_sync_artist looking exactly like an operator-supplied
+                # MBID. Saying so is the whole of Defect C: the row records
+                # that its identity is an inference, and the merge page can
+                # show an operator which ids to distrust.
                 result = add_and_sync_artist(
                     sources, db,
                     source="musicbrainz",
@@ -2712,38 +4967,95 @@ def _import_artist_list(
                     name=artist["name"],
                     mb_id=mb_id,
                     monitor_mode=monitor_mode,
+                    origins={"mb_id": artistresolve.ORIGIN_NAME},
+                    drop_if_empty=True,
                 )
             else:
-                try:
-                    deezer_id = sources.deezer.resolve_artist(resolve_name)
-                except Exception:
-                    log.exception("Deezer resolve_artist failed for %s", resolve_name)
-                if deezer_id:
-                    result = add_and_sync_artist(
-                        sources, db,
-                        source="deezer",
-                        source_artist_id=str(deezer_id),
-                        name=artist["name"],
-                        deezer_id=deezer_id,
-                        monitor_mode=monitor_mode,
-                    )
-                else:
-                    try:
-                        discogs_id = sources.discogs.resolve_artist(resolve_name)
-                    except Exception:
-                        log.exception("Discogs resolve_artist failed for %s", resolve_name)
-                    if discogs_id:
-                        result = add_and_sync_artist(
-                            sources, db,
-                            source="discogs",
-                            source_artist_id=str(discogs_id),
-                            name=artist["name"],
-                            discogs_id=discogs_id,
-                            monitor_mode=monitor_mode,
-                        )
-                    else:
-                        return {"status": "unresolved"}
+                # A4b replaces what used to stand here: bare Deezer-then-
+                # Discogs NAME searches, section 1.3's third door and the
+                # worst of the three. A name search returns the most popular
+                # namesake, so it either pollutes the row with someone else's
+                # discography or fuses two real artists into one.
+                #
+                # The entry is still holding tracks, and a track answers the
+                # release-first question without ever asking who an artist
+                # called X is.
+                tried = [f"name:{resolve_name}"]
+                spotify_ids = artist.get("spotify_artist_ids") or []
+                tried += [f"spotify_artist:{s}" for s in spotify_ids]
 
+                bridged = None
+                try:
+                    # Route A: the Spotify artist id, when the door supplied
+                    # one. One MB request, name-free, and it resolves ~75-86%
+                    # of a real playlist on its own.
+                    for spotify_id in spotify_ids:
+                        mb_from_spotify = _mb_artist_from_spotify_id(
+                            sources, spotify_id)
+                        if mb_from_spotify:
+                            bridged = ("musicbrainz", mb_from_spotify)
+                            break
+                    # Route B: the track bridge. It rescues ~93% of route A's
+                    # residue, because the two fail for unrelated reasons.
+                    if bridged is None:
+                        reference_tracks = _reference_tracks_for(
+                            sources, artist)
+                        tried += [
+                            f"track:{t.get('title')}"
+                            for t in reference_tracks[:5]
+                        ]
+                        bridged = bridge_artist_from_tracks(
+                            sources, reference_tracks)
+                except SourceUnavailable as exc:
+                    # An outage is NOT a refusal. Reporting it as an error
+                    # keeps the entry out of the drop record and lets a later
+                    # run retry it; swallowing it here would turn a transient
+                    # 503 into a permanently dropped artist.
+                    log.warning("bridge unavailable for %s: %s",
+                                artist["name"], exc)
+                    return {"status": "source_unavailable"}
+
+                if bridged is None:
+                    # R18: dropped, not queued. An artist no source can place
+                    # has no discography to fetch, and a row with no releases
+                    # is an empty shell the operator must delete by hand.
+                    # R19: but recorded, so the rule stays falsifiable.
+                    try:
+                        db.record_import_drop(
+                            name=artist["name"], door=seed_key,
+                            identifiers_tried=tried,
+                        )
+                    except Exception:
+                        log.exception("could not record import drop for %s",
+                                      artist["name"])
+                    return {"status": "unresolved"}
+
+                bridged_source, bridged_id = bridged
+                result = add_and_sync_artist(
+                    sources, db,
+                    source=bridged_source,
+                    source_artist_id=bridged_id,
+                    name=artist["name"],
+                    mb_id=(bridged_id if bridged_source == "musicbrainz"
+                           else None),
+                    deezer_id=(int(bridged_id)
+                               if bridged_source == "deezer" else None),
+                    monitor_mode=monitor_mode,
+                    drop_if_empty=True,
+                )
+
+        if result["status"] in ("empty", "anchor_refused"):
+            # The row was rolled back or never created, so artist_id names
+            # nothing. Everything below this point works on that id — the
+            # resync branch would raise "artist not found" (landing the name
+            # in `failed`, which is the wrong story) and the want branches
+            # would mark albums on a row that no longer exists. Report it and
+            # stop.
+            #
+            # anchor_refused joins it because A5 returns artist_id=None: the
+            # add was refused before db.add_artist, so there is even less of a
+            # row here than in the empty case.
+            return {"status": result["status"], "namesakes": namesakes}
         is_new = result["status"] == "ok"
         # add_and_sync_artist deliberately skips the sync for an artist that
         # already exists. When asked to, refresh its discography so releases
@@ -2794,15 +5106,34 @@ def _import_artist_list(
                 log.exception(
                     "genre-gap scan failed for %s", artist["name"]
                 )
+        if namesakes is not None:
+            result = {**result, "namesakes": namesakes}
         return result
 
     genre_gaps: dict[int, str] = {}
+    done = 0
+
+    def _report_progress() -> None:
+        if progress is None:
+            return
+        try:
+            progress(done, len(addable))
+        except Exception:
+            log.exception("import progress callback failed")
+
+    _report_progress()
     with ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="lastfm",
     ) as ex:
         futures = {ex.submit(_do, a): a for a in addable}
         for fut in as_completed(futures):
             artist = futures[fut]
+            # Counted at the top of the body, before the tally: the future is
+            # already complete here, and the failure branch below `continue`s
+            # past the rest of the loop — an artist that raised has still
+            # finished, and must still move the counter.
+            done += 1
+            _report_progress()
             try:
                 result = fut.result()
             except Exception as exc:
@@ -2810,15 +5141,49 @@ def _import_artist_list(
                 summary["errors"].append(f"{artist['name']}: {exc}")
                 log.exception("Last.fm import failed for %s", artist["name"])
                 continue
-            if result["status"] == "unresolved":
+            if result["status"] == "ambiguous":
+                summary["ambiguous"] += 1
+                summary["ambiguous_names"].append(artist["name"])
+                summary["ambiguous_details"].append(result["ambiguous"])
+            elif result["status"] == "unresolved":
                 summary["no_mbid"] += 1
                 summary["no_mbid_names"].append(artist["name"])
+            elif result["status"] == "empty":
+                summary["empty"] += 1
+                summary["empty_names"].append(artist["name"])
+            elif result["status"] == "anchor_refused":
+                summary["anchor_refused"] += 1
+                summary["anchor_refused_names"].append(artist["name"])
+            elif result["status"] == "source_unavailable":
+                # An outage, not an outcome for this artist. The bridge could
+                # not be consulted, so nothing was added and — unlike
+                # `unresolved` — nothing was recorded as a drop either,
+                # because a later run has to retry the name. Tallied as a
+                # failure with its own error line so it stays visibly
+                # outstanding. Without this branch it fell through to the
+                # catch-all below and was counted as `already_existing`,
+                # which reports an artist the operator neither gained nor
+                # already had — the same shape of loss the `anchor_refused`
+                # bucket exists to prevent.
+                summary["failed"] += 1
+                summary["errors"].append(
+                    f"{artist['name']}: source unavailable — not imported, "
+                    f"retry later"
+                )
             elif result["status"] == "ok":
                 summary["added"] += 1
                 summary["added_names"].append(artist["name"])
             else:  # "exists"
                 summary["already_existing"] += 1
                 summary["already_existing_names"].append(artist["name"])
+            # Orthogonal to the buckets above: this artist imported fine, and
+            # separately MusicBrainz holds another real artist of the same
+            # name. Tallied after the if/elif rather than inside "ok" because
+            # it is not an outcome, it is a note about one.
+            namesakes = result.get("namesakes")
+            if namesakes:
+                summary["namesakes"] += 1
+                summary["namesake_details"].append(namesakes)
             # Only artists that reached the want step carry a "popular"
             # stats dict (unresolved ones never do). This loop is
             # single-threaded, so the sums need no lock.
@@ -2849,6 +5214,7 @@ def _import_artist_list(
     summary["added_names"].sort()
     summary["already_existing_names"].sort()
     summary["no_mbid_names"].sort()
+    summary["empty_names"].sort()
     if want_scope == "popular":
         summary["popular_no_data_names"].sort()
     return summary

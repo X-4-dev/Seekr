@@ -19,8 +19,11 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Optional
+from typing import Iterator, Mapping, Optional
 
+import artistmerge
+import artistresolve
+import artistsplit
 import dedupe
 import migrations
 import settings as settings_catalog
@@ -37,6 +40,15 @@ VALID_RELEASE_TYPES = {
 VALID_SOURCES = {"discogs", "musicbrainz", "deezer"}
 
 _write_lock = threading.Lock()
+
+# How many FTS matches the catalogue search scores before ranking. Bounds the
+# worst case: bm25 ordering has no early termination, so an unbounded
+# `ORDER BY bm25(...)` costs time proportional to the match set — 561 ms for a
+# single common token at 1.41M albums, against 33 ms for the same match with no
+# ordering. 500 is comfortably more than the 8 rows shown, so ranking quality
+# only degrades for terms broad enough to exceed it (where any ordering is
+# fairly arbitrary anyway).
+_SEARCH_CANDIDATES = 500
 
 # --- Artist genre aggregation ------------------------------------------------
 #
@@ -128,6 +140,24 @@ _ARTIST_GENRE_PAIRS_ONE_ARTIST_SQL = _ARTIST_GENRE_PAIRS_TEMPLATE.format(
     scope="WHERE al.artist_id = ?"
 )
 
+# The "dead at source" count behind the library status strip. Module-level, and
+# public, for one reason: its WHERE clause has to keep implying m022's partial
+# index `idx_artists_dead_probe`, or SQLite drops to a full scan of `artists`
+# (~31 MiB of bio text; 65-88 ms instead of 27 ms) while still returning the
+# right answer. Tests assert EXPLAIN QUERY PLAN on this exact string, which only
+# means anything if production executes the same string. See
+# Database.count_dead_at_source and migrations._m022_artists_dead_probe_index.
+DEAD_AT_SOURCE_SQL = """
+    SELECT COUNT(*) FROM artists ar
+     WHERE ar.synced_at IS NOT NULL
+       AND (ar.discogs_id IS NOT NULL
+            OR ar.mb_id IS NOT NULL
+            OR ar.deezer_id IS NOT NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM albums al WHERE al.artist_id = ar.id
+       )
+"""
+
 
 def _normalize_search(value: Optional[str]) -> Optional[str]:
     """Accent/ligature/case folding for artist-name storage and search.
@@ -142,6 +172,43 @@ def _normalize_search(value: Optional[str]) -> Optional[str]:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _choose_survivor_keeping_catalogue(
+    group: list[dict], catalogue: dict[int, int],
+) -> dict:
+    """dedupe.choose_survivor, but a cluster spanning two artist rows stays on
+    whichever row holds the artist's catalogue.
+
+    choose_survivor breaks ties on source_priority. With the default
+    discogs,musicbrainz,deezer that lets a MusicBrainz album on a sparse,
+    freshly-added twin outrank a Deezer album on the established row — measured
+    on the operator's library, it moved 1,176 of 1,328 albums onto the twins.
+    The duplicates still collapse either way and ownership is unaffected, but
+    the artist's catalogue ends up split across two rows for no gain.
+
+    An owned copy still outranks an unowned one: it carries the on-disk path,
+    and losing that orphans the library link. But when *every* copy is owned,
+    ownership no longer discriminates and the old rule falls through to
+    source_priority — which is how 'Culture Shock' moved 26 albums off its
+    established row (89 albums) onto its sparse twin (48). So narrow to the
+    owned copies first, then let the catalogue decide among them. Carrying the
+    path across is already handled by _merge_album_group, and owned_conflict
+    guarantees at most one distinct owned path per cluster.
+
+    `catalogue` is empty for the single-artist case, which therefore behaves
+    exactly as it always has.
+    """
+    if len({a["artist_id"] for a in group}) < 2:
+        return dedupe.choose_survivor(group)
+    pool = [a for a in group if a.get("owned")] or group
+    homes = {a["artist_id"] for a in pool}
+    if len(homes) < 2:
+        return dedupe.choose_survivor(pool)
+    # Most albums wins; oldest row breaks a tie, so the choice never depends on
+    # which of the twins happened to trigger this run.
+    home = min(homes, key=lambda i: (-catalogue.get(i, 0), i))
+    return dedupe.choose_survivor([a for a in pool if a["artist_id"] == home])
 
 
 # Columns of the artists table — the allowlist for get_artists(columns=...),
@@ -336,6 +403,7 @@ class Database:
         mb_id: Optional[str] = None,
         deezer_id: Optional[int] = None,
         monitor_mode: str = "all",
+        origins: Optional[dict] = None,
     ) -> tuple[int, bool]:
         """Insert an artist anchored on one of the three sources.
 
@@ -349,6 +417,11 @@ class Database:
 
         `source_artist_id` is TEXT so it can hold both UUIDs (MB) and
         integer IDs (Discogs, Deezer) in the same column.
+
+        `origins` maps a cross-ref column to where its value came from (see
+        artistresolve.ORIGINS). An origin for a column being inserted as NULL
+        is dropped rather than written, so a caller can pass one dict without
+        first working out which ids it actually has.
         """
         if monitor_mode not in VALID_MONITOR_MODES:
             raise ValueError(f"invalid monitor_mode: {monitor_mode}")
@@ -356,6 +429,10 @@ class Database:
             raise ValueError(f"invalid source: {source}")
         if not source_artist_id:
             raise ValueError("source_artist_id is required")
+        origin_cols = self._origin_columns(
+            origins, {"mb_id": mb_id, "discogs_id": discogs_id,
+                      "deezer_id": deezer_id},
+        )
 
         with self._tx() as conn:
             # Idempotency: if a row with this (source, source_artist_id)
@@ -373,18 +450,24 @@ class Database:
                 return existing["id"], False
 
             try:
+                # Origin columns are appended rather than named inline so the
+                # fixed column list stays readable; _origin_columns has already
+                # proved every key is one of _ARTIST_CROSS_REFS, which is what
+                # makes interpolating them here safe.
+                extra = "".join(f", {c}" for c in origin_cols)
+                extra_ph = ", ?" * len(origin_cols)
                 cur = conn.execute(
-                    """
+                    f"""
                     INSERT INTO artists
                         (source, source_artist_id, name, normalized_name,
                          profile, thumb, discogs_id, mb_id, deezer_id,
-                         monitor_mode, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         monitor_mode, added_at{extra})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{extra_ph})
                     """,
                     (source, source_artist_id, name,
                      _normalize_search(name) or "", profile, thumb,
                      discogs_id, mb_id, deezer_id,
-                     monitor_mode, _now()),
+                     monitor_mode, _now(), *origin_cols.values()),
                 )
                 return cur.lastrowid, True
             except sqlite3.IntegrityError:
@@ -562,6 +645,126 @@ class Database:
             sql += " WHERE " + " AND ".join(where)
         with self._ro() as conn:
             return conn.execute(sql, params).fetchone()["n"]
+
+    @staticmethod
+    def _fts_query(query: str) -> str:
+        """Turn free user input into a safe FTS5 MATCH expression.
+
+        FTS5's query language treats `"`, `(`, `*`, `^`, `-`, `AND`, `OR` and
+        `NEAR` as syntax, so raw user text raises OperationalError on a stray
+        quote or on someone searching for the word "and". Every token is
+        therefore double-quoted — a quoted token is a literal phrase, and an
+        embedded `"` is escaped by doubling it — and the last token gets a
+        trailing `*` so the search behaves like a prefix match as you type.
+
+        A query that is only punctuation folds to nothing and returns "",
+        which the caller reads as "no searchable terms".
+        """
+        tokens = [t for t in (query or "").replace('"', '""').split() if t]
+        if not tokens:
+            return ""
+        quoted = [f'"{t}"' for t in tokens]
+        # A trailing '*' on a quoted phrase is FTS5's prefix operator; it is
+        # only valid outside the quotes.
+        quoted[-1] = quoted[-1] + "*"
+        return " ".join(quoted)
+
+    def search_catalogue(self, query: str, *, limit: int = 10) -> dict:
+        """Artists and albums matching `query`, for the topbar search.
+
+        Two different mechanisms on purpose. Artists reuse the same
+        accent-folded substring match the library filter uses
+        (:func:`_normalize_search` against ``normalized_name``) — 15k rows
+        scan fine, and the topbar must not be stricter than the filter it
+        supersedes. Albums go through the m021 FTS5 index, because a
+        substring scan of 1.27M rows is a full table scan.
+
+        Returns ``{"artists": [...], "albums": [...]}``; album rows carry
+        their artist so a title alone is never ambiguous.
+        """
+        term = (query or "").strip()
+        if not term:
+            return {"artists": [], "albums": []}
+        match = self._fts_query(term)
+        needle = _normalize_search(term)
+        if not match and not needle:
+            return {"artists": [], "albums": []}
+        with self._ro() as conn:
+            artists = []
+            if needle:
+                # Prefix bucket first: `normalized_name LIKE 'x%'` is sargable,
+                # so this is an index range scan over
+                # idx_artists_normalized_name and the shortest-name sort only
+                # orders that small range. It is also the better-ranked half —
+                # "radio" should reach Radiohead before The Radio Dept.
+                artists = conn.execute(
+                    """
+                    SELECT id, name FROM artists
+                     WHERE normalized_name LIKE ?
+                     ORDER BY length(name), name COLLATE NOCASE
+                     LIMIT ?
+                    """,
+                    (f"{needle}%", limit),
+                ).fetchall()
+                # Then fill from mid-name matches. A leading wildcard is not
+                # sargable, but ordering by the indexed column lets SQLite walk
+                # the index and stop at LIMIT instead of sorting every match —
+                # the sort was measured at 71 ms over 18k artists for a common
+                # substring, which alone nearly spent the whole latency budget.
+                if len(artists) < limit:
+                    artists = list(artists) + conn.execute(
+                        """
+                        SELECT id, name FROM artists
+                         WHERE normalized_name LIKE ?
+                           AND normalized_name NOT LIKE ?
+                         ORDER BY normalized_name
+                         LIMIT ?
+                        """,
+                        (f"%{needle}%", f"{needle}%", limit - len(artists)),
+                    ).fetchall()
+            albums = []
+            if match:
+                # Ordered owned, then wanted, then bm25. The candidate cap below
+                # means a broad term's 8 shown rows come from an arbitrary slice
+                # of its matches; ranking the albums you already have (or have
+                # asked for) first makes that slice useful rather than arbitrary,
+                # and in a personal library it is the likelier target. It costs
+                # nothing: both columns are already joined, and the sort runs
+                # over the capped candidate set, not over every match.
+                #
+                # Bounded candidate set. `ORDER BY bm25(...)` has to score every
+                # match before LIMIT can apply, so on a common token like "the"
+                # — a prefix term matching a large share of 1.41M albums — it
+                # cost 561 ms against 33 ms for the same query without the
+                # ORDER BY. Taking a capped slice first (no ORDER BY, so FTS5
+                # stops early) and ranking only those bounds the work for any
+                # term. The trade is real: this ranks the best of the first
+                # _SEARCH_CANDIDATES matches by rowid, not the best overall.
+                albums = conn.execute(
+                    """
+                    WITH candidates AS (
+                        SELECT rowid AS album_id,
+                               bm25(album_search) AS score
+                          FROM album_search
+                         WHERE album_search MATCH ?
+                         LIMIT ?
+                    )
+                    SELECT a.id        AS id,
+                           a.title     AS title,
+                           a.year      AS year,
+                           a.owned     AS owned,
+                           a.wanted    AS wanted,
+                           a.artist_id AS artist_id,
+                           ar.name     AS artist_name
+                      FROM candidates c
+                      JOIN albums  a  ON a.id  = c.album_id
+                      JOIN artists ar ON ar.id = a.artist_id
+                     ORDER BY a.owned DESC, a.wanted DESC, c.score, a.year
+                     LIMIT ?
+                    """,
+                    (match, _SEARCH_CANDIDATES, limit),
+                ).fetchall()
+        return {"artists": list(artists), "albums": list(albums)}
 
     def get_artists(
         self,
@@ -741,23 +944,96 @@ class Database:
                     out["shells"].append(row)
         return out
 
-    def collection_stats(self) -> dict:
-        """Headline tallies for the library masthead: total albums and owned
-        albums (artist + genre counts are already to hand in the view).
+    def artists_by_normalized_name(self, normalized_name: str) -> list[dict]:
+        """Rows already holding this folded name, for an importer's ambiguity
+        report — "you already have two of these" is what turns a refusal into
+        something an operator can act on.
 
-        Cached: the COUNT/SUM scans walk the whole albums table, which is
-        wasted work on every library page load when nothing changed. The
-        writers that can move either number (upsert_albums, set_owned,
-        remove_artist) invalidate the cache. A copy is returned so a caller
-        can't mutate the cached dict."""
+        Names its columns and **must never select `profile`** (~31 MiB of bio
+        text across the table); an index-only seek on
+        idx_artists_normalized_name otherwise.
+        """
+        if not (normalized_name or "").strip():
+            return []
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, name, source, source_artist_id, mb_id"
+                "  FROM artists WHERE normalized_name = ? ORDER BY id",
+                (normalized_name,),
+            )]
+
+    def count_dead_at_source(self) -> int:
+        """How many monitored artists completed a sync and still have no
+        releases — the "dead at source" condition the Empty Artists page
+        explains in full.
+
+        Deliberately NOT empty_artists(): that query LEFT JOINs and GROUP BYs
+        the entire albums table, which is right for an on-demand maintenance
+        page and far too expensive for the library status strip, which runs on
+        every page view. NOT EXISTS probes the albums(artist_id) index once per
+        artist (~15k probes) and never touches the other 1.27M rows.
+
+        Must stay in agreement with empty_artists()'s `dead` bucket: same three
+        conditions, derived the cheap way.
+
+        **The WHERE clause below must keep matching m022's partial index
+        `idx_artists_dead_probe` verbatim in meaning.** SQLite only uses a
+        partial index when the statement's WHERE implies the index's WHERE, and
+        without it this is a full scan of `artists` — a table carrying ~31 MiB
+        of `profile` bio text, so the scan pages all of it in. Measured on the
+        real catalogue (1.41M albums / 18,165 artists):
+
+            full table scan          65.5 ms
+            with idx_artists_dead_probe  26.8 ms
+
+        and for scale, the empty_artists() grouped scan this replaces is 283 ms.
+        Reword these conditions and the strip silently gets slow rather than
+        wrong, so the SQL lives in the module-level DEAD_AT_SOURCE_SQL and
+        tests/test_db.py asserts EXPLAIN QUERY PLAN on that exact string still
+        names the index.
+        """
+        with self._ro() as conn:
+            return conn.execute(DEAD_AT_SOURCE_SQL).fetchone()[0]
+
+    def collection_stats(self) -> dict:
+        """Headline tallies for the library masthead: total releases and owned
+        releases (artist + genre counts are already to hand in the view).
+
+        Counts *releases*, not rows. An album is stored once per credited
+        artist so it shows on each of their pages, so a collaboration occupies
+        one row per contributor and a plain COUNT(*) over-reports — on the
+        production library by ~7.8k of 76.6k owned. Rows are collapsed on the
+        m020 ``release_key`` (first source release id the row carries, else the
+        row's own id, so id-less rows stay distinct). A release counts as owned
+        when *any* of its rows is owned: the scan binds a folder to a single
+        artist, so only one contributor's row gets the flag.
+
+        The GROUP BYs ride the m020 indexes as ordered index-only scans — the
+        equivalent COUNT(DISTINCT) would build a temp b-tree over 1.4M rows and
+        take ~35s instead of ~0.5s.
+
+        Cached: still ~0.5s of scanning that is wasted on every library page
+        load when nothing changed. The writers that can move either number
+        (upsert_albums, set_owned, remove_artist) invalidate the cache, and
+        startup pre-warms it off the request path. A copy is returned so a
+        caller can't mutate the cached dict."""
         cached = self._stats_cache
         if cached is not None:
             return dict(cached)
         with self._ro() as conn:
             row = conn.execute(
                 """
-                SELECT (SELECT COUNT(*) FROM albums) AS albums,
-                       (SELECT COALESCE(SUM(owned), 0) FROM albums) AS owned
+                SELECT (
+                           SELECT COUNT(*) FROM (
+                               SELECT 1 FROM albums GROUP BY release_key
+                           )
+                       ) AS albums,
+                       (
+                           SELECT COUNT(*) FROM (
+                               SELECT 1 FROM albums WHERE owned = 1
+                               GROUP BY release_key
+                           )
+                       ) AS owned
                 """
             ).fetchone()
         result = {"albums": row["albums"], "owned": row["owned"]}
@@ -856,7 +1132,10 @@ class Database:
                 (_now(), artist_id),
             )
 
-    def set_artist_discogs_id(self, artist_id: int, discogs_id: int) -> bool:
+    def set_artist_discogs_id(
+        self, artist_id: int, discogs_id: int,
+        origin: str = artistresolve.ORIGIN_NAME,
+    ) -> bool:
         """Attach a Discogs id to an artist that doesn't have one yet.
 
         Used by the Discogs back-fill (see sync.backfill_discogs_ids) to give
@@ -867,12 +1146,22 @@ class Database:
         discogs_id carries a UNIQUE constraint, so a value already claimed by
         another artist would raise IntegrityError — callers pre-check via
         find_artist_by_any_cross_ref and skip such collisions.
+
+        `origin` defaults to 'name' because that is the only way this method
+        is reached: the back-fill's whole job is resolving a Discogs id from
+        an artist's name. A default of 'supplied' would be the one mistake
+        that matters here — silently promoting a guess to a fact — so the
+        honest default is the pessimistic one, and a caller with better
+        knowledge says so explicitly. Written in the same statement as the
+        id, and only when the id lands.
         """
+        if origin not in artistresolve.ORIGINS:
+            raise ValueError(f"unknown origin: {origin!r}")
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE artists SET discogs_id = ? "
+                "UPDATE artists SET discogs_id = ?, discogs_id_origin = ? "
                 "WHERE id = ? AND discogs_id IS NULL",
-                (discogs_id, artist_id),
+                (discogs_id, origin, artist_id),
             )
             return cur.rowcount > 0
 
@@ -933,7 +1222,6 @@ class Database:
         if monitor_mode not in VALID_MONITOR_MODES:
             raise ValueError(f"invalid monitor_mode: {monitor_mode}")
 
-        new_monitored = 1 if monitor_mode == "all" else 0
         with self._tx() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM artists WHERE id = ?",
@@ -942,19 +1230,32 @@ class Database:
             if not exists:
                 return False
 
-            now = _now()
-            conn.execute(
-                "UPDATE artists SET monitor_mode = ? WHERE id = ?",
-                (monitor_mode, artist_id),
-            )
-            conn.execute(
-                """
-                UPDATE albums SET monitored = ?, updated_at = ?
-                WHERE artist_id = ? AND monitor_override = 0
-                """,
-                (new_monitored, now, artist_id),
-            )
+            self._write_monitor_mode(conn, artist_id, monitor_mode, _now())
             return True
+
+    def _write_monitor_mode(self, conn, artist_id: int, monitor_mode: str,
+                            now: str) -> None:
+        """Set `artists.monitor_mode` and backfill `albums.monitored` to match.
+
+        The two columns must move together — see set_monitor_mode's
+        docstring for the 'all'/monitor_override rule — so this is the one
+        place either of them is written. merge_artists also calls this
+        (after its album moves land the victims' albums on the survivor)
+        rather than duplicating the backfill, because a merge changes both
+        the effective mode and which albums it applies to.
+        """
+        new_monitored = 1 if monitor_mode == "all" else 0
+        conn.execute(
+            "UPDATE artists SET monitor_mode = ? WHERE id = ?",
+            (monitor_mode, artist_id),
+        )
+        conn.execute(
+            """
+            UPDATE albums SET monitored = ?, updated_at = ?
+            WHERE artist_id = ? AND monitor_override = 0
+            """,
+            (new_monitored, now, artist_id),
+        )
 
     # ------------------------------------------------------------------
     # Album upsert (batched)
@@ -964,6 +1265,9 @@ class Database:
         self,
         artist_id: int,
         records: list[dict],
+        *,
+        source_artist_id: Optional[str] = None,
+        origin: str = "sync",
     ) -> None:
         """
         Upsert a batch of albums in a single transaction.
@@ -971,14 +1275,25 @@ class Database:
         Each record must have the keys:
             title, year (or None), thumb (or None), release_type,
             source, source_priority,
-            discogs_master_id (or None), mb_release_group_id (or None),
-            deezer_album_id (or None)
+            discogs_master_id (or None), discogs_release_id (or None),
+            mb_release_group_id (or None), deezer_album_id (or None)
+
+        Discogs contributes two ids because its listing has two item types:
+        a master (canonical, de-duplicated tracklist) and a standalone
+        release with no master page. Both are stored — see m025.
+
+        `source_artist_id` is the id on the artist row that fetched this
+        batch — every record in one call comes from a single source, which is
+        how the three call sites in sync.py are shaped. Supplying it records
+        provenance (m026); omitting it keeps the old behaviour, so existing
+        callers and tests are unaffected.
         """
         if not records:
             return
 
         rows = []
         aliased: list[tuple] = []
+        aliased_album_ids: list[int] = []
         now = _now()
 
         with self._ro() as conn:
@@ -1021,8 +1336,10 @@ class Database:
                 # Known duplicate title: don't create a second row. Just fold
                 # this source's cross-ref id into the canonical album so its
                 # track sync can use it; the canonical title/metadata stand.
+                aliased_album_ids.append(canonical_id)
                 aliased.append((
                     rec.get("discogs_master_id"),
+                    rec.get("discogs_release_id"),
                     rec.get("mb_release_group_id"),
                     rec.get("deezer_album_id"),
                     now,
@@ -1043,6 +1360,7 @@ class Database:
                 now,
                 now,
                 rec.get("discogs_master_id"),
+                rec.get("discogs_release_id"),
                 rec.get("mb_release_group_id"),
                 rec.get("deezer_album_id"),
             ))
@@ -1057,6 +1375,8 @@ class Database:
                     UPDATE albums SET
                         discogs_master_id =
                             COALESCE(discogs_master_id, ?),
+                        discogs_release_id =
+                            COALESCE(discogs_release_id, ?),
                         mb_release_group_id =
                             COALESCE(mb_release_group_id, ?),
                         deezer_album_id =
@@ -1078,9 +1398,10 @@ class Database:
                     owned, monitored, monitor_override,
                     added_at, updated_at,
                     tracks_synced_at,
-                    discogs_master_id, mb_release_group_id, deezer_album_id
+                    discogs_master_id, discogs_release_id,
+                    mb_release_group_id, deezer_album_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?, ?)
 
                 ON CONFLICT(artist_id, normalized_title) DO UPDATE SET
                     title = CASE
@@ -1112,6 +1433,8 @@ class Database:
                         MIN(albums.source_priority, excluded.source_priority),
                     discogs_master_id =
                         COALESCE(excluded.discogs_master_id, albums.discogs_master_id),
+                    discogs_release_id =
+                        COALESCE(excluded.discogs_release_id, albums.discogs_release_id),
                     mb_release_group_id =
                         COALESCE(excluded.mb_release_group_id, albums.mb_release_group_id),
                     deezer_album_id =
@@ -1120,11 +1443,762 @@ class Database:
                     """,
                     rows,
                 )
+            if source_artist_id is not None:
+                self._record_provenance(
+                    conn,
+                    self._provenance_rows_for_batch(
+                        conn, artist_id, rows, aliased_album_ids, records,
+                        source_artist_id,
+                    ),
+                    origin=origin,
+                    now=now,
+                )
         # New rows move the masthead's album tally (conflict-updates never
         # touch `owned`, but they don't change the count either — only the
         # insert arm matters, and telling them apart costs more than the
         # recompute).
         self._stats_cache = None
+
+    # ------------------------------------------------------------------
+    # Album provenance (m026)
+    # ------------------------------------------------------------------
+
+    # Precedence for R4: a fact from the audio outranks an import's claim,
+    # which outranks a sync's. The PK does not encode this — it allows one row
+    # per (album, source, source_artist_id) regardless of origin — so the
+    # writer enforces it explicitly or a later sync silently demotes a fact.
+    _PROVENANCE_RANK = {"sync": 0, "import": 1, "files": 2}
+
+    def _provenance_rows_for_batch(
+        self,
+        conn: sqlite3.Connection,
+        artist_id: int,
+        rows: list[tuple],
+        aliased_album_ids: list[int],
+        records: list[dict],
+        source_artist_id: str,
+    ) -> list[tuple]:
+        """Resolve the album ids this batch just wrote, for provenance.
+
+        executemany returns no row ids — no lastrowid, no usable RETURNING —
+        so the ids are recovered with one indexed SELECT per chunk on
+        UNIQUE(artist_id, normalized_title), the same index the upsert itself
+        used. A per-row INSERT ... RETURNING loop would give them directly and
+        was rejected: this path carries 1.77M rows and the loop would add a
+        Python round trip to each one.
+
+        Every record in one call comes from a single source — that is how the
+        three sync.py call sites are shaped — so one source_artist_id covers
+        the batch.
+        """
+        source = records[0]["source"] if records else None
+        if source is None:
+            return []
+
+        # rows[] holds the insert/conflict arm; index 2 is normalized_title.
+        titles = [r[2] for r in rows]
+        found: list[tuple] = []
+        for start in range(0, len(titles), 500):
+            chunk = titles[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            found.extend(
+                (r["id"], source, source_artist_id)
+                for r in conn.execute(
+                    f"SELECT id FROM albums WHERE artist_id = ? "
+                    f"AND normalized_title IN ({placeholders})",
+                    [artist_id, *chunk],
+                )
+            )
+        found.extend(
+            (aid, source, source_artist_id) for aid in aliased_album_ids)
+        return found
+
+    def _record_provenance(
+        self,
+        conn: sqlite3.Connection,
+        rows: list[tuple],
+        *,
+        origin: str,
+        now: str,
+    ) -> None:
+        """Write provenance for (album_id, source, source_artist_id) triples
+        inside the caller's transaction.
+
+        Re-recording an existing key keeps its first_seen — that timestamp is
+        when the album first arrived under this id, and a re-sync is not a new
+        arrival. The origin only ever moves UP the precedence ladder.
+        """
+        if not rows:
+            return
+        rank = self._PROVENANCE_RANK.get(origin, 0)
+        conn.executemany(
+            """
+            INSERT INTO album_provenance (
+                album_id, source, source_artist_id, origin, quarantined,
+                first_seen
+            )
+            VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT(album_id, source, source_artist_id) DO UPDATE SET
+                origin = CASE
+                    WHEN ? > (
+                        CASE album_provenance.origin
+                            WHEN 'files'  THEN 2
+                            WHEN 'import' THEN 1
+                            ELSE 0
+                        END
+                    ) THEN excluded.origin
+                    ELSE album_provenance.origin
+                END
+            """,
+            [(a, s, str(sid), origin, now, rank) for (a, s, sid) in rows],
+        )
+
+    def get_album_provenance(self, album_id: int) -> list[dict]:
+        """Every (source, source_artist_id) this album has arrived under."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM album_provenance WHERE album_id = ? "
+                "ORDER BY source, source_artist_id",
+                (album_id,),
+            )]
+
+    def record_import_drop(
+        self, *, name: str, door: str, identifiers_tried: list,
+    ) -> None:
+        """Record an entry no source could place (R19).
+
+        Keyed on (name, door) so a recurring import does not multiply rows --
+        the record is evidence that this entry cannot be placed, not a tally
+        of how often we retried it. times_seen still counts, because an entry
+        that keeps reappearing is a stronger argument the drop rule is wrong.
+
+        first_seen never moves: it is when this entry first defeated us.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO import_drops
+                    (name, door, identifiers_tried, first_seen, last_seen,
+                     times_seen)
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(name, door) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = import_drops.times_seen + 1,
+                    identifiers_tried = excluded.identifiers_tried
+                """,
+                (name, door, "\n".join(identifiers_tried or []), now, now),
+            )
+
+    def import_drop_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded drop, most recent first. A log, not a queue —
+        deliberately without a status or dismissed column (R18)."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, door, identifiers_tried, first_seen, last_seen,"
+                " times_seen FROM import_drops "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
+    def record_anchor_dispute(
+        self, *, name: str, source: str, declared: str, proved: str,
+        evidence: list,
+    ) -> None:
+        """The reference set proves an anchor id other than the declared one.
+
+        R1's door two. An import is refused outright; an owned artist keeps
+        its row -- it is backed by files on disk -- and the contradiction is
+        recorded here instead, so a later pass and any human reader can see
+        that the row's identity is disputed.
+
+        Keyed on (source, declared, proved) so a recurring import does not
+        multiply rows. Both ids are kept because WHICH id was proved is the
+        evidence; a record saying only "these disagreed" could not be checked
+        against anything. Two different proved answers for one declared
+        anchor are two findings, not one seen twice.
+        """
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO anchor_disputes
+                    (name, source, declared, proved, evidence, first_seen,
+                     last_seen, times_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(source, declared, proved) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = anchor_disputes.times_seen + 1,
+                    evidence = excluded.evidence,
+                    name = excluded.name
+                """,
+                (name, source, str(declared), str(proved),
+                 "\n".join(evidence or []), now, now),
+            )
+
+    def anchor_dispute_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded anchor dispute, most recent first. A log, not a
+        queue — deliberately without a status or dismissed column (R18)."""
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, source, declared, proved, evidence, first_seen,"
+                " last_seen, times_seen FROM anchor_disputes "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
+    def record_proved_collision(
+        self, *, name: str, column: str, value: str,
+        held_by_artist_id: Optional[int], evidence: list,
+    ) -> None:
+        """An id A5 proved is already held by another row.
+
+        Under the old rules this was two guesses disagreeing. Under A5 it is
+        evidence the two rows are one artist — which is why it is worth
+        counting, and why nothing is merged on it here. R20 says merge; A9
+        says report when both rows own albums; those contradict for exactly
+        the population with the strongest evidence, so this makes the
+        population countable and the rule gets chosen from data.
+
+        Note what a collision actually looks like: `add_artist` catches the
+        UNIQUE violation and returns the conflicting row with created=False,
+        so the second artist is silently bound to the first and the caller is
+        told "already known". This table is the only trace that it happened.
+
+        `column` is validated against the fixed cross-ref tuple rather than
+        trusted. It is stored, not interpolated, so this is not an injection
+        guard — it is a counting guard: a junk column name makes the tally
+        this table exists to produce meaningless.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        now = _now()
+        with self._tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO proved_collisions
+                    (name, column_name, value, held_by_artist_id, evidence,
+                     first_seen, last_seen, times_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(column_name, value) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    times_seen = proved_collisions.times_seen + 1,
+                    evidence = excluded.evidence,
+                    name = excluded.name,
+                    held_by_artist_id = excluded.held_by_artist_id
+                """,
+                (name, column, str(value), held_by_artist_id,
+                 "\n".join(evidence or []), now, now),
+            )
+
+    def proved_collision_summary(self, *, limit: int = 500) -> list[dict]:
+        """Every recorded proved-id collision, most recent first. A log, not
+        a queue — deliberately without a status or dismissed column (R18).
+
+        `column_name` is aliased back to `column` because that is the word
+        every caller and the spec use; the table spells it differently only
+        because `column` is a reserved-ish word in SQL and reads badly.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT name, column_name AS \"column\", value, "
+                " held_by_artist_id, evidence, first_seen, last_seen, "
+                " times_seen FROM proved_collisions "
+                "ORDER BY last_seen DESC, name ASC LIMIT ?",
+                (limit,),
+            )]
+
+    def quarantined_provenance_summary(
+        self, *, limit: int = 500,
+    ) -> list[dict]:
+        """Catalogue attached under a PROVISIONAL id, grouped by that id.
+
+        A5 attaches a provisional id so its catalogue is fetched -- refusing
+        would discard real, downloadable releases -- and then flags every row
+        it produced, so the catalogue contributes no evidence to any later
+        identity decision. Nothing has ever shown an operator that this
+        happened; the flag was readable only from sqlite3.
+
+        Grouped by (source, source_artist_id) rather than listed per album
+        because the id is what was quarantined. One id typically covers a
+        whole discography, so a per-album list would be thousands of rows
+        restating one fact.
+
+        `owned_albums` is the column worth reading. A quarantined row that is
+        OWNED is backed by audio on disk, so the identity behind it is about
+        to be re-proved from a files reference set at the next scan (R11) --
+        those resolve themselves. A quarantined row that is not owned is
+        catalogue held on one release's word and nothing more.
+
+        Joined through `albums` to reach the artist rather than mapping
+        source -> cross-ref column: the album already carries `artist_id`, so
+        the join is exact where a column mapping would have to assume the id
+        still sits where it was attached.
+
+        A LOG, NOT A QUEUE (R18). Ordered by size because that is a fact
+        about the rows, and deliberately carrying no status, dismissal or
+        suggested action.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                self._QUARANTINE_SUMMARY_SQL, (limit,))]
+
+    #: Hoisted so the test can EXPLAIN the SHIPPED string rather than a copy.
+    #: m031's index is PARTIAL, and SQLite silently abandons a partial index
+    #: the moment a query's WHERE stops provably implying the index's -- which
+    #: an innocent-looking edit here can do without changing a single result.
+    #: The 2.4M-row scan it falls back to costs 3.1 s a page view (measured);
+    #: a duplicated string in the test would keep passing through exactly that.
+    _QUARANTINE_SUMMARY_SQL = """
+                SELECT p.source,
+                       p.source_artist_id,
+                       COUNT(*)                              AS albums,
+                       SUM(CASE WHEN a.owned = 1 THEN 1 ELSE 0 END)
+                                                             AS owned_albums,
+                       COUNT(DISTINCT a.artist_id)           AS artists,
+                       GROUP_CONCAT(DISTINCT ar.name)        AS artist_names,
+                       MIN(p.first_seen)                     AS first_seen
+                  FROM album_provenance p
+                  JOIN albums  a  ON a.id  = p.album_id
+             LEFT JOIN artists ar ON ar.id = a.artist_id
+                 WHERE p.quarantined = 1
+              GROUP BY p.source, p.source_artist_id
+              ORDER BY albums DESC, p.source ASC, p.source_artist_id ASC
+                 LIMIT ?
+                """
+
+    def identity_overview(self) -> dict:
+        """Total counts behind the identity page's four logs.
+
+        Separate from the four `*_summary` readers because those are CAPPED
+        (500 by default) so a page render cannot pull an unbounded table into
+        memory. `len()` of a capped list is not a total, and a page that
+        showed one as a total would understate the very thing it exists to
+        report the moment a library passed the cap.
+
+        `quarantined_ids` counts the distinct (source, source_artist_id)
+        pairs -- the rows the summary above groups into -- while
+        `quarantined_albums` counts the album rows they cover. Both are
+        reported because one provisional id can carry a whole discography,
+        so either number alone tells a misleading story about the size of it.
+        """
+        with self._ro() as conn:
+            def _scalar(sql: str) -> int:
+                return int(conn.execute(sql).fetchone()[0] or 0)
+
+            return {
+                "import_drops": _scalar("SELECT COUNT(*) FROM import_drops"),
+                "anchor_disputes": _scalar(
+                    "SELECT COUNT(*) FROM anchor_disputes"),
+                "proved_collisions": _scalar(
+                    "SELECT COUNT(*) FROM proved_collisions"),
+                "quarantined_albums": _scalar(
+                    self._QUARANTINE_COUNT_SQL),
+                "quarantined_ids": _scalar(self._QUARANTINE_IDS_SQL),
+            }
+
+    #: Same partial-index dependency as _QUARANTINE_SUMMARY_SQL, and the same
+    #: reason for living out here: these two scanned 2.4M rows to count 46
+    #: (502 ms and 1,328 ms) before m031.
+    _QUARANTINE_COUNT_SQL = (
+        "SELECT COUNT(*) FROM album_provenance WHERE quarantined = 1"
+    )
+    _QUARANTINE_IDS_SQL = (
+        "SELECT COUNT(*) FROM ("
+        " SELECT 1 FROM album_provenance WHERE quarantined = 1"
+        " GROUP BY source, source_artist_id)"
+    )
+
+    def albums_under_provenance(
+        self, source: str, source_artist_id: str,
+    ) -> list[int]:
+        """Album ids that arrived under this (source, source_artist_id)."""
+        with self._ro() as conn:
+            return [r["album_id"] for r in conn.execute(
+                "SELECT album_id FROM album_provenance "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )]
+
+    def artist_has_owned_albums(self, artist_id: int) -> bool:
+        """Does this artist own any audio on disk?
+
+        The guard on `drop_if_empty`. A row backed by files must never be
+        deleted for having synced nothing — the sync failing to find a
+        catalogue says something about the sources, not about whether the
+        music exists.
+        """
+        with self._ro() as conn:
+            return conn.execute(
+                "SELECT 1 FROM albums WHERE artist_id = ? AND owned = 1 "
+                "LIMIT 1",
+                (artist_id,),
+            ).fetchone() is not None
+
+    def quarantine_provenance(self, source: str, source_artist_id: str) -> int:
+        """Flag every provenance row that arrived under this id (R3/D4).
+
+        The bulk form of set_provenance_quarantined, for A5: a provisional id
+        is attached so its catalogue is FETCHED -- refusing would discard real
+        downloadable catalogue -- and then every row it produced is flagged so
+        it contributes no evidence to any identity decision.
+
+        Uses idx_album_provenance_artist, the same index the retraction keys
+        on. Returns the row count so the caller can report it.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE album_provenance SET quarantined = 1 "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )
+            return cur.rowcount
+
+    def artists_with_proved_ids_and_owned_albums(
+        self, *, limit: int = 500,
+    ) -> list[dict]:
+        """Rows holding a `proved` cross-ref AND at least one owned album.
+
+        The population R14's re-verification can say anything about. Both
+        halves are required: an unproved id was never given D3's wholesale
+        trust, and an artist owning nothing offers no files-backed reference
+        to overlap a catalogue against — checking those would spend a request
+        each to learn nothing and would drown the result in 95.7% of the
+        library.
+        """
+        with self._ro() as conn:
+            return [dict(r) for r in conn.execute(
+                f"""
+                SELECT id, name, mb_id, mb_id_origin, deezer_id,
+                       deezer_id_origin, discogs_id, discogs_id_origin
+                  FROM artists
+                 WHERE ({" OR ".join(f"{c}_origin = ?"
+                                     for c in self._ARTIST_CROSS_REFS)})
+                   AND EXISTS (SELECT 1 FROM albums a
+                                WHERE a.artist_id = artists.id AND a.owned = 1)
+                 ORDER BY id
+                 LIMIT ?
+                """,
+                (*([artistresolve.ORIGIN_PROVED] * len(self._ARTIST_CROSS_REFS)),
+                 limit),
+            )]
+
+    # `+owned` is deliberate and load-bearing — do not "tidy" it away.
+    #
+    # Without it SQLite picks idx_albums_owned_release_key and searches on
+    # `owned = 1` alone, which scans every owned album in the library (76,595
+    # of them on the production snapshot) once PER ARTIST and then filters by
+    # artist_id. Measured on real data: 256 ms per artist, so
+    # reverify_proved_ids' default limit of 500 would spend ~128 seconds in
+    # SQLite before making a single request.
+    #
+    # The unary `+` makes `owned` a plain expression rather than an indexable
+    # term, so the planner is left with artist_id and uses
+    # idx_albums_artist_owned_monitored. An artist has ~97 albums; filtering
+    # `owned` over those is free.
+    _OWNED_TITLES_SQL = (
+        "SELECT normalized_title FROM albums "
+        "WHERE artist_id = ? AND +owned = 1"
+    )
+
+    def owned_album_titles(self, artist_id: int) -> set:
+        """Normalized titles of the albums this artist owns on disk.
+
+        `normalized_title` is already stored, so this compares what
+        `upsert_albums` compares rather than re-normalizing at read time —
+        two spellings of one normalization would make a real overlap look
+        like none.
+
+        The SQL is a named constant so the query-plan test asserts the string
+        this method actually runs: an index choice regresses silently, and a
+        plan checked against a hand-retyped query proves nothing about this
+        one.
+        """
+        with self._ro() as conn:
+            return {r["normalized_title"] for r in conn.execute(
+                self._OWNED_TITLES_SQL, (artist_id,),
+            ) if r["normalized_title"]}
+
+    def promote_provenance(self, source: str, source_artist_id: str) -> int:
+        """Clear the quarantine on every row that arrived under this id.
+
+        The inverse of `quarantine_provenance`, for §5.11 step 5's
+        *promoting*: the catalogue was flagged because the id was a
+        hypothesis, and re-proof against a grown reference set has settled
+        it. A flag nothing can clear is a permanent one, and a permanent
+        quarantine on a correct id is the completeness cost §0.3 forbids.
+        """
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE album_provenance SET quarantined = 0 "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, str(source_artist_id)),
+            )
+            return cur.rowcount
+
+    def set_cross_ref_origin(
+        self, artist_id: int, column: str, origin: str,
+    ) -> None:
+        """Restate where a cross-ref id came from, without touching the id.
+
+        Only used to PROMOTE: a provisional id whose re-proof agreed is the
+        same id with stronger evidence, so the value does not move and the
+        origin does. `set_artist_cross_refs` cannot do this — it refuses a
+        column that already holds a value, deliberately, because an inference
+        must never overwrite a fact.
+
+        Column and origin are both validated against fixed tuples; the column
+        reaches the SQL by interpolation, so it is provably a literal set
+        rather than caller data.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        if origin not in artistresolve.ORIGINS:
+            raise ValueError(f"unknown origin: {origin!r}")
+        with self._tx() as conn:
+            conn.execute(
+                f"UPDATE artists SET {column}_origin = ? "
+                f"WHERE id = ? AND {column} IS NOT NULL",
+                (origin, artist_id),
+            )
+
+    def set_provenance_quarantined(
+        self, album_id: int, source: str, source_artist_id: str,
+        *, quarantined: bool,
+    ) -> None:
+        """Flag or clear one provenance row (R3)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE album_provenance SET quarantined = ? "
+                "WHERE album_id = ? AND source = ? AND source_artist_id = ?",
+                (1 if quarantined else 0, album_id, source,
+                 str(source_artist_id)),
+            )
+
+    # Which cross-ref column on `albums` each source populates. A retraction
+    # must clear the refuted source's id from a surviving row, or track sync
+    # keeps fetching from an id we have just declared wrong.
+    _SOURCE_ALBUM_ID_COLUMNS = {
+        "musicbrainz": ("mb_release_group_id",),
+        "deezer": ("deezer_album_id",),
+        "discogs": ("discogs_master_id", "discogs_release_id"),
+    }
+
+    # The retraction's entry query, and the reason idx_album_provenance_artist
+    # exists. Named so the query-plan test asserts on the string the method
+    # actually runs — a partial or composite index regresses silently, and a
+    # plan checked against a hand-simplified query proves nothing about this
+    # one. album_provenance is the order of `albums` itself (~1.9M rows), so a
+    # SCAN here is not a slow path, it is an unusable one.
+    _RETRACTION_CANDIDATES_SQL = (
+        "SELECT album_id FROM album_provenance "
+        "WHERE source = ? AND source_artist_id = ?"
+    )
+
+    def retract_provenance(
+        self,
+        source: str,
+        source_artist_id: str,
+        *,
+        priorities: Mapping[str, int],
+        dry_run: bool = False,
+    ) -> dict:
+        """Remove what arrived under a refuted (source, source_artist_id).
+
+        NOT "delete every album carrying this provenance": upsert_albums
+        COALESCEs several sources' ids onto one row, and 23.0% of album rows
+        carry ids from two or more sources. Deleting those would take out
+        albums still legitimately in a proved source's catalogue.
+
+        An album is deleted only when the refuted id is its SOLE surviving
+        non-quarantined provenance AND it is not owned. An owned album is
+        backed by audio on disk and is never deleted. Everything else keeps
+        its row, loses the refuted source's cross-ref id, and has its
+        source/source_priority recomputed from the provenance that remains.
+
+        `priorities` maps source -> rank, lower = better, as SourceRegistry
+        builds it from SOURCE_PRIORITY. It has to be supplied: priority is
+        user-configured at runtime, and albums.source_priority is already
+        MIN-ed across sources so it cannot be decomposed back into one here.
+        """
+        source_artist_id = str(source_artist_id)
+        with self._tx() as conn:
+            candidates = [r["album_id"] for r in conn.execute(
+                self._RETRACTION_CANDIDATES_SQL,
+                (source, source_artist_id),
+            )]
+            if not candidates:
+                # Same keys as every other return: a caller that reads
+                # deleted_album_ids must not have to know that "nothing
+                # matched" is shaped differently from "nothing was deleted".
+                return {"albums_deleted": 0, "albums_kept": 0,
+                        "provenance_rows_removed": 0, "artists_touched": [],
+                        "deleted_album_ids": [], "kept_album_ids": []}
+
+            placeholders = ",".join("?" * len(candidates))
+            doomed = [r["id"] for r in conn.execute(
+                f"""
+                SELECT a.id FROM albums a
+                WHERE a.id IN ({placeholders})
+                  AND a.owned = 0
+                  AND NOT EXISTS (
+                    SELECT 1 FROM album_provenance q
+                    WHERE q.album_id = a.id
+                      AND NOT (q.source = ? AND q.source_artist_id = ?)
+                      AND q.quarantined = 0
+                  )
+                """,
+                [*candidates, source, source_artist_id],
+            )]
+            kept = [aid for aid in candidates if aid not in set(doomed)]
+
+            # Collected before the delete — afterwards the rows are gone.
+            artists = [r["artist_id"] for r in conn.execute(
+                f"SELECT DISTINCT artist_id FROM albums "
+                f"WHERE id IN ({placeholders})", candidates,
+            )]
+
+            if dry_run:
+                return {
+                    "albums_deleted": len(doomed),
+                    "albums_kept": len(kept),
+                    "provenance_rows_removed": len(candidates),
+                    "artists_touched": artists,
+                    # The ids, not just the counts, because a caller that has
+                    # to be able to UNDO this must snapshot the rows before
+                    # they are deleted, and it cannot ask afterwards. A dry
+                    # run is the only chance to see them.
+                    "deleted_album_ids": list(doomed),
+                    "kept_album_ids": list(kept),
+                }
+
+            if doomed:
+                doomed_ph = ",".join("?" * len(doomed))
+                # tracks, album_genres, album_aliases and album_files cascade;
+                # m021's album_search_ad trigger clears the FTS row.
+                conn.execute(
+                    f"DELETE FROM albums WHERE id IN ({doomed_ph})", doomed)
+
+            # Delete the refuted provenance BEFORE recomputing the survivors'
+            # labels, so "the provenance that survives" is literally what the
+            # table holds. Recomputing first would let the subquery below pick
+            # the refuted source as the new label, since its row is still
+            # there. This also runs whether or not the album survived.
+            conn.execute(
+                "DELETE FROM album_provenance "
+                "WHERE source = ? AND source_artist_id = ?",
+                (source, source_artist_id),
+            )
+
+            if kept:
+                kept_ph = ",".join("?" * len(kept))
+                for column in self._SOURCE_ALBUM_ID_COLUMNS.get(source, ()):
+                    conn.execute(
+                        f"UPDATE albums SET {column} = NULL "
+                        f"WHERE id IN ({kept_ph})", kept)
+
+                # The row's source label and its priority rank are written as
+                # a pair on every upsert arm, so they are recomputed as a pair
+                # here. Ordering is by the caller's configured priority, NOT
+                # by first_seen: first_seen is arrival order, while
+                # source_priority is a preference ranking, and sorting a
+                # preference by arrival time silently inverts it.
+                #
+                # Source names are bound, not interpolated: they arrive from a
+                # caller-supplied mapping, and this is the one place here that
+                # would otherwise build SQL from a dict key.
+                ranked = sorted(priorities.items(), key=lambda kv: kv[1])
+                case_sql = (
+                    "CASE p.source "
+                    + " ".join("WHEN ? THEN ?" for _ in ranked)
+                    + " ELSE 99 END"
+                )
+                case_params = [
+                    value for src, rank in ranked for value in (src, rank)]
+                conn.execute(
+                    f"""
+                    UPDATE albums SET
+                        source = COALESCE((
+                            SELECT p.source FROM album_provenance p
+                             WHERE p.album_id = albums.id
+                               AND p.quarantined = 0
+                             ORDER BY {case_sql} LIMIT 1
+                        ), albums.source),
+                        source_priority = COALESCE((
+                            SELECT {case_sql} FROM album_provenance p
+                             WHERE p.album_id = albums.id
+                               AND p.quarantined = 0
+                             ORDER BY {case_sql} LIMIT 1
+                        ), albums.source_priority)
+                    WHERE id IN ({kept_ph}) AND source = ?
+                    """,
+                    # Three copies: the first subquery's ORDER BY, then the
+                    # second's SELECT and its ORDER BY, in textual order.
+                    [*case_params, *case_params, *case_params,
+                     *kept, source],
+                )
+
+            # artist_genres is materialised and nothing refreshes it when an
+            # album's genre links cascade away. Done INSIDE the transaction,
+            # matching every existing caller — so the deletion and the
+            # re-derivation commit together and a crash between them cannot
+            # leave the table describing albums that no longer exist.
+            for artist_id in artists:
+                self._refresh_artist_genres_for(conn, artist_id)
+
+        # Album rows and their genre links moved, so both caches are stale.
+        self._genre_cache = None
+        self._stats_cache = None
+
+        return {
+            "albums_deleted": len(doomed),
+            "albums_kept": len(kept),
+            "provenance_rows_removed": len(candidates),
+            "artists_touched": artists,
+            "deleted_album_ids": list(doomed),
+            "kept_album_ids": list(kept),
+        }
+
+    def _rehome_provenance(
+        self,
+        conn: sqlite3.Connection,
+        survivor_id: int,
+        victim_ids: list[int],
+    ) -> None:
+        """Move the victims' provenance onto the survivor before they are
+        deleted, inside the caller's transaction.
+
+        m026 cascades on album delete and _merge_album_group has the survivor
+        absorb the victims' source ids just before deleting them — so without
+        this the survivor ends up holding an id whose provenance no longer
+        exists, and a later retraction of that id finds nothing. The id
+        outlives the evidence for it. Same failure the `quarantined` flag would
+        have had if it lived on `albums`; this is that argument applied to the
+        merge path.
+
+        DO NOTHING on conflict: when both rows arrived under the same id the
+        survivor's row already says so, and it holds the older first_seen.
+        `quarantined` is carried across per row rather than promoted — a
+        quarantined provenance landing on a proved album is the coexistence
+        the design defines, not evidence.
+        """
+        if not victim_ids:
+            return
+        placeholders = ",".join("?" * len(victim_ids))
+        conn.execute(
+            f"""
+            INSERT INTO album_provenance (
+                album_id, source, source_artist_id, origin, quarantined,
+                first_seen
+            )
+            SELECT ?, source, source_artist_id, origin, quarantined,
+                   first_seen
+            FROM album_provenance
+            WHERE album_id IN ({placeholders})
+            ON CONFLICT(album_id, source, source_artist_id) DO NOTHING
+            """,
+            [survivor_id, *victim_ids],
+        )
 
     # ------------------------------------------------------------------
     # Album reads
@@ -1161,6 +2235,66 @@ class Database:
                 ORDER BY year ASC, title ASC
                 """,
                 (artist_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # Columns the global lookup will search. Fixed allow-list, never
+    # interpolated from caller input — these names go straight into SQL.
+    _SOURCE_ID_COLUMNS = (
+        "mb_release_group_id", "discogs_master_id", "discogs_release_id",
+        "deezer_album_id",
+    )
+
+    def find_albums_by_source_id(
+        self,
+        *,
+        mb_release_group_id: Optional[str] = None,
+        discogs_master_id: Optional[int] = None,
+        discogs_release_id: Optional[int] = None,
+        deezer_album_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Find albums by source id across the WHOLE library, unbound by artist.
+
+        The scan matches an album against the discography of the artist its
+        folder bound to. A release credited to several artists is filed under
+        whichever one the sync saw it as, which is routinely NOT the one the
+        folder names — so a collaboration or multi-composer compilation reads
+        back as "not in discography" while its exact id sits in the files'
+        tags. This is the lookup that finds it.
+
+        Criteria are OR-ed: any supplied id that hits is a hit. **Every** row
+        carrying the id is returned, not just the first — the same release is
+        often duplicated across contributor rows, and owning only one of them
+        leaves the other unowned and re-wantable.
+
+        Supplying no criteria returns [] rather than the whole table.
+        Read-only.
+        """
+        clauses, params = [], []
+        if mb_release_group_id:
+            clauses.append("mb_release_group_id = ?")
+            params.append(mb_release_group_id)
+        if discogs_master_id is not None:
+            clauses.append("discogs_master_id = ?")
+            params.append(int(discogs_master_id))
+        # Deliberately its own column, never OR-ed against the master one:
+        # the two Discogs id spaces overlap and resolve to unrelated records.
+        if discogs_release_id is not None:
+            clauses.append("discogs_release_id = ?")
+            params.append(int(discogs_release_id))
+        if deezer_album_id is not None:
+            clauses.append("deezer_album_id = ?")
+            params.append(int(deezer_album_id))
+        if not clauses:
+            return []
+
+        params.append(int(limit))
+        with self._ro() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM albums WHERE {' OR '.join(clauses)} "
+                f"ORDER BY owned DESC, id ASC LIMIT ?",
+                params,
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1244,6 +2378,31 @@ class Database:
                 (artist_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def discogs_known_types(self, artist_id: int) -> dict[str, str]:
+        """{normalized_title: release_type} for this artist's typed Discogs rows.
+
+        Feeds DiscogsClient.list_albums so a master's type lookup is paid once
+        per album rather than on every sync. Restricted to rows carrying a
+        discogs_release_id, which is the marker that the row has been through
+        the collector that types masters: a row without one has never been
+        asked, and replaying its default 'Album' would freeze the wrong
+        answer in permanently.
+
+        A lookup that failed transiently leaves 'Album' stored and, having
+        set the release id, will not be retried. That is the accepted cost of
+        not re-fetching the whole catalogue every sync; a re-sync of a
+        recreated row still resolves it. Read-only.
+        """
+        with self._ro() as conn:
+            rows = conn.execute(
+                """
+                SELECT normalized_title, release_type FROM albums
+                WHERE artist_id = ? AND discogs_release_id IS NOT NULL
+                """,
+                (artist_id,),
+            ).fetchall()
+            return {r["normalized_title"]: r["release_type"] for r in rows}
 
     def get_missing_albums_raw(self, artist_id: int) -> list[dict]:
         return self.get_track_candidates(artist_id, "missing")
@@ -1410,6 +2569,257 @@ class Database:
                 "UPDATE albums SET path = ?, updated_at = ? WHERE id = ?",
                 (path, _now(), album_id),
             )
+
+    def set_album_release_group_id(self, album_id: int, rg_id: str) -> bool:
+        """Backfill an album's MusicBrainz release-group id. Returns whether it
+        was written.
+
+        The scan's album matching binds on this column first, and half the
+        library's rows never get one — they were supplied by Deezer or Discogs,
+        which don't carry MB ids. Those rows can only be matched by folder
+        title, which fails often enough that they are effectively never marked
+        owned, and an unowned album is re-wanted by every artist-level sweep.
+        The scan resolves the link through MusicBrainz once and writes it here,
+        so the next scan binds on the id instead of paying that lookup again.
+
+        Refused in two cases, both of which would make things worse:
+
+        - The album already has a release-group id. That one came from its own
+          sync and is authoritative; this one is inferred from a folder's tags.
+          An inference must never overwrite a fact.
+        - Another album of the same artist already claims it. Two rows sharing a
+          release group makes the id tier ambiguous — it would bind whichever
+          the candidate query happened to return first, which is worse than
+          falling back to the title tier.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT artist_id, mb_release_group_id FROM albums WHERE id = ?",
+                (album_id,),
+            ).fetchone()
+            if row is None or row["mb_release_group_id"]:
+                return False
+            clash = conn.execute(
+                """
+                SELECT 1 FROM albums
+                WHERE artist_id = ? AND id != ? AND mb_release_group_id = ?
+                LIMIT 1
+                """,
+                (row["artist_id"], album_id, rg_id),
+            ).fetchone()
+            if clash:
+                return False
+            conn.execute(
+                "UPDATE albums SET mb_release_group_id = ?, updated_at = ? "
+                "WHERE id = ?",
+                (rg_id, _now(), album_id),
+            )
+        return True
+
+    # The cross-ref columns a backfill may touch, in the order they are
+    # reported. `source`/`source_artist_id` are the row's anchor and are
+    # deliberately not backfillable — changing them would change its identity.
+    _ARTIST_CROSS_REFS = ("mb_id", "discogs_id", "deezer_id")
+
+    @classmethod
+    def _origin_columns(
+        cls, origins: Optional[dict], values: dict,
+    ) -> "dict[str, str]":
+        """Validate an `origins` mapping into `{origin_column: origin}`.
+
+        Both the column names and the origin values are checked against fixed
+        tuples rather than trusted, because the column names are interpolated
+        into SQL — the same rule merge_artists applies to `keep_ids`.
+
+        An origin whose column is being written as NULL is dropped: recording
+        "this id was supplied" beside no id would be a lie, and dropping it
+        lets a caller pass one dict without first working out which ids it
+        actually has.
+        """
+        if not origins:
+            return {}
+        bad_cols = set(origins) - set(cls._ARTIST_CROSS_REFS)
+        if bad_cols:
+            raise ValueError(f"unknown cross-ref column(s): {sorted(bad_cols)}")
+        bad_values = {v for v in origins.values()
+                      if v not in artistresolve.ORIGINS}
+        if bad_values:
+            raise ValueError(f"unknown origin(s): {sorted(bad_values)}")
+        return {
+            f"{col}_origin": origin
+            for col, origin in origins.items()
+            if values.get(col) is not None
+        }
+
+    def set_artist_cross_refs(
+        self,
+        artist_id: int,
+        *,
+        mb_id: Optional[str] = None,
+        discogs_id: Optional[int] = None,
+        deezer_id: Optional[int] = None,
+        origins: Optional[dict] = None,
+    ) -> dict[str, bool]:
+        """Backfill the cross-references an artist row is missing. Returns
+        {column: written} for each cross-ref supplied.
+
+        A row anchored on Discogs stores Discogs' *disambiguated* name —
+        "Dubstar (2)", "DJ Tiësto", "Fool's Garden" — and carries no mb_id. The
+        scan can reach such a row by none of its cheap tiers: the folder is
+        named from beets so the name misses, the difference isn't a
+        filesystem-replaced character so the path fold misses, there is no
+        mb_id for the MB tag to match, and `_cache_hit_for_tag_id`'s numeric
+        hit is rejected by the name guard. So it re-resolves the artist
+        upstream on every single scan and throws the answer away. Storing it
+        lets the next scan bind straight off the tag, and hands
+        `_resolve_distinct` the mb_id it needs to prove a same-named artist
+        distinct — a row without one can never be protected from fusion.
+
+        Refused in two cases, mirroring set_album_release_group_id:
+
+        - The column already holds a value. That one came from the row's own
+          anchor or sync and is a fact; this one is inferred from a folder's
+          tags. An inference must never overwrite a fact.
+        - Another artist row already claims the value. Each cross-ref column
+          carries a unique partial index, so writing it would raise — and the
+          caller only ever wanted "make sure this artist is monitored", which
+          is already true. Skip the column and keep the rest.
+        """
+        # Column names reach the SQL below by interpolation, so they are taken
+        # from _ARTIST_CROSS_REFS rather than from the argument names — the
+        # identifiers are then provably a fixed literal set, never caller data.
+        by_name = {"mb_id": mb_id, "discogs_id": discogs_id,
+                   "deezer_id": deezer_id}
+        supplied = {c: by_name[c] for c in self._ARTIST_CROSS_REFS
+                    if by_name[c] is not None}
+        if not supplied:
+            return {}
+
+        written = {k: False for k in supplied}
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT mb_id, discogs_id, deezer_id FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            if row is None:
+                return {}
+            staged: dict[str, Any] = {}
+            for col, val in supplied.items():
+                if row[col] is not None:
+                    continue
+                claimed = conn.execute(
+                    f"SELECT id FROM artists WHERE {col} = ? AND id != ? LIMIT 1",
+                    (val, artist_id),
+                ).fetchone()
+                if claimed:
+                    # Two rows resolving to one cross-ref is a genuine data
+                    # anomaly and the likeliest reason a backfill "did nothing",
+                    # so say it at INFO rather than leaving it silent.
+                    log.info(
+                        "artist %d: not backfilling %s=%r — artist %d already "
+                        "claims it", artist_id, col, val, claimed["id"],
+                    )
+                    continue
+                staged[col] = val
+                written[col] = True
+            if staged:
+                # Origins are staged for exactly the columns that were
+                # written, never for the ones skipped above: a column the
+                # backfill refused still holds the value (and the origin) it
+                # already had, and overwriting the origin alone would
+                # mislabel it.
+                staged.update(self._origin_columns(origins, staged))
+                assigns = ", ".join(f"{c} = ?" for c in staged)
+                conn.execute(
+                    f"UPDATE artists SET {assigns} WHERE id = ?",
+                    (*staged.values(), artist_id),
+                )
+        return written
+
+    def replace_artist_cross_ref(
+        self,
+        artist_id: int,
+        column: str,
+        new_value,
+        *,
+        origin: str,
+        expected_current,
+    ) -> dict:
+        """Swap one cross-ref id for another, guarded on what it holds now.
+
+        `set_artist_cross_refs` is a BACKFILL and refuses a column that
+        already holds a value — "an inference must never overwrite a fact".
+        Replacing a refuted id is the opposite operation and needs its own
+        door, so this one is deliberately narrow: it is a compare-and-swap,
+        and it refuses rather than guesses.
+
+        Refused, with a reason, in three cases:
+
+        - `held_moved`: the column no longer holds `expected_current`. The
+          work list was computed against a snapshot, and a merge, a split or
+          a re-add can move an id out from under it. Acting on a stale
+          expectation would overwrite whatever arrived since.
+        - `target_claimed`: another artist row already holds `new_value` in
+          this column. Each cross-ref carries a unique partial index, so the
+          write would raise — and this is not a rare accident here: B2′'s
+          known false-overturn class is several rows proving the SAME id
+          (C125), so this refusal is load-bearing, not defensive padding.
+        - `missing`: no such artist row.
+
+        Returns `{"ok": bool, "reason": str|None, "old_origin": str|None}`.
+        Nothing is written unless `ok` is True.
+        """
+        if column not in self._ARTIST_CROSS_REFS:
+            raise ValueError(f"unknown cross-ref column: {column!r}")
+        origin_column = f"{column}_origin"
+        with self._tx() as conn:
+            row = conn.execute(
+                f"SELECT {column} AS held, {origin_column} AS held_origin "
+                f"FROM artists WHERE id = ?",
+                (artist_id,),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "reason": "missing", "old_origin": None}
+
+            held = row["held"]
+            if held is None or str(held) != str(expected_current):
+                return {"ok": False, "reason": "held_moved",
+                        "old_origin": row["held_origin"]}
+
+            claimed = conn.execute(
+                f"SELECT id FROM artists WHERE {column} = ? AND id != ? LIMIT 1",
+                (new_value, artist_id),
+            ).fetchone()
+            if claimed:
+                log.info(
+                    "artist %d: not replacing %s=%r with %r — artist %d "
+                    "already claims it", artist_id, column, held,
+                    new_value, claimed["id"],
+                )
+                return {"ok": False, "reason": "target_claimed",
+                        "old_origin": row["held_origin"]}
+
+            # The origin is written in the same statement as the id it
+            # describes. Writing them apart leaves a window where the column
+            # holds a new id under the old id's origin, which is precisely
+            # the mislabelling _origin_columns exists to prevent.
+            #
+            # `origin=None` writes NULL rather than being dropped: NULL is a
+            # real origin here (it is the pre-gate guess, 99.7% of the
+            # library), so an undo restoring a column to what it held must be
+            # able to restore NULL too. _origin_columns cannot express that —
+            # it drops origins for absent VALUES, a different question.
+            if origin is None:
+                staged = {origin_column: None}
+            else:
+                staged = self._origin_columns(
+                    {column: origin}, {column: new_value})
+            assigns = ", ".join(f"{c} = ?" for c in (column, *staged))
+            conn.execute(
+                f"UPDATE artists SET {assigns} WHERE id = ?",
+                (new_value, *staged.values(), artist_id),
+            )
+        return {"ok": True, "reason": None, "old_origin": row["held_origin"]}
 
     def set_wanted_for_artist(self, artist_id: int, wanted: bool) -> None:
         with self._tx() as conn:
@@ -2421,6 +3831,11 @@ class Database:
         Renumbering preserves input order and only kicks in for a medium
         that actually has a collision or a non-positive position — a
         clean tracklist keeps its source positions verbatim.
+
+        `duration_s` is read with `.get`, not indexed: it arrives from three
+        call sites and one of them predating the key must store NULL rather
+        than raise. NULL is also what an absent duration MEANS — 0 is a
+        duration, and would compare equal to every other missing one (m029).
         """
         # Group by medium, preserving input order within each medium.
         by_medium: dict[int, list[dict]] = {}
@@ -2436,7 +3851,8 @@ class Database:
             )
             for i, t in enumerate(items, start=1):
                 pos = i if needs_renumber else t["position"]
-                normalized.append((album_id, medium, pos, t["title"]))
+                normalized.append((album_id, medium, pos, t["title"],
+                                   t.get("duration_s")))
 
         with self._tx() as conn:
             conn.execute("DELETE FROM tracks WHERE album_id = ?", (album_id,))
@@ -2444,8 +3860,8 @@ class Database:
                 conn.executemany(
                     """
                     INSERT INTO tracks
-                        (album_id, medium_number, position, title)
-                    VALUES (?, ?, ?, ?)
+                        (album_id, medium_number, position, title, duration_s)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
                     normalized,
                 )
@@ -2462,7 +3878,10 @@ class Database:
         column: str,
         value,
     ) -> None:
-        valid = {"discogs_master_id", "mb_release_group_id", "deezer_album_id"}
+        valid = {
+            "discogs_master_id", "discogs_release_id",
+            "mb_release_group_id", "deezer_album_id",
+        }
         if column not in valid:
             raise ValueError(f"invalid column: {column}")
         with self._tx() as conn:
@@ -2482,8 +3901,118 @@ class Database:
     # redirects it instead of re-creating the duplicate.
     # ------------------------------------------------------------------
 
+    # A cross-row merge needs a shared release at least this deep to prove the
+    # two rows are one artist. What it must exclude is the one-track release,
+    # whose signature is just the single's title: the tracklist test degenerates
+    # there and only the title gate is left, and two genuinely different
+    # same-named artists can each have a single of the same name. Measured on
+    # the operator's library: 11 same-named pairs share nothing but one-track
+    # singles, and 54 of 171 pairs are genuinely distinct artists.
+    #
+    # Two is the operator's setting. It keeps the pairs whose deepest shared
+    # release is 2-3 tracks (14 of them) — two tracks in the same order under
+    # the same normalized titles is still a real fingerprint, just a shorter
+    # one. Raising it to 4 drops those 14 pairs; the one-track exclusion, which
+    # is the part that actually guards against distinct namesakes, holds at any
+    # value above 1.
+    _PAIR_PROOF_MIN_TRACKS = 2
+
+    @staticmethod
+    def _same_named_artist_ids(
+        conn: sqlite3.Connection, artist_id: int,
+    ) -> list[int]:
+        """`artist_id` plus every other row sharing its normalized name.
+
+        MusicBrainz carries duplicate entities for one artist and the discovery
+        importers add them by MBID, so a library accumulates same-named twins
+        whose catalogues overlap. Rows with a blank normalized_name are excluded
+        rather than collapsed into one pseudo-artist (a few production rows
+        predate the column being populated).
+        """
+        row = conn.execute(
+            "SELECT normalized_name FROM artists WHERE id = ?", (artist_id,),
+        ).fetchone()
+        if row is None or not (row["normalized_name"] or "").strip():
+            return [artist_id]
+        return [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM artists WHERE normalized_name = ?"
+                " ORDER BY id", (row["normalized_name"],),
+            )
+        ]
+
+    def _drop_unproven_partners(
+        self,
+        conn: sqlite3.Connection,
+        artist_id: int,
+        album_rows: list,
+    ) -> list:
+        """Keep only the same-named rows that share a *substantial* release
+        with `artist_id`, plus `artist_id`'s own albums.
+
+        Identical tracklists prove two rows hold the same release; they prove
+        the two rows are the same ARTIST only when the tracklist is long enough
+        to be a fingerprint. So each partner row must earn its place once, with
+        a shared release of at least _PAIR_PROOF_MIN_TRACKS tracks. After that
+        its singles merge on the ordinary rule. A partner that shares nothing
+        but one-track singles is dropped: the pair may well be two different
+        artists who each released a song of the same name.
+
+        Proof is per pair, and deliberately not transitive — a deep match with
+        one twin says nothing about a third row.
+        """
+        by_artist: dict[int, list] = {}
+        for r in album_rows:
+            by_artist.setdefault(r["artist_id"], []).append(r)
+        anchor = by_artist.get(artist_id, [])
+        if not anchor or len(by_artist) < 2:
+            return album_rows
+
+        ids = [r["id"] for r in album_rows]
+        tracks: dict[int, list] = {i: [] for i in ids}
+        ph = ",".join("?" * len(ids))
+        for t in conn.execute(
+            f"""
+            SELECT album_id, medium_number, position, title
+            FROM tracks WHERE album_id IN ({ph})
+            """,
+            ids,
+        ):
+            tracks[t["album_id"]].append(dict(t))
+
+        def deep_sig(row):
+            sig = dedupe.track_signature(tracks[row["id"]])
+            return sig if len(sig) >= self._PAIR_PROOF_MIN_TRACKS else None
+
+        anchor_deep: dict[tuple, list] = {}
+        for r in anchor:
+            sig = deep_sig(r)
+            if sig:
+                anchor_deep.setdefault(sig, []).append(r)
+
+        kept = list(anchor)
+        for other, rows in by_artist.items():
+            if other == artist_id:
+                continue
+            proven = any(
+                (sig := deep_sig(r)) in anchor_deep
+                and any(dedupe.titles_match(r["title"], a["title"])
+                        for a in anchor_deep[sig])
+                for r in rows
+            )
+            if proven:
+                kept.extend(rows)
+            else:
+                log.debug(
+                    "dedupe: artist %d shares no %d+ track release with "
+                    "same-named artist %d — not pairing them",
+                    artist_id, self._PAIR_PROOF_MIN_TRACKS, other,
+                )
+        return kept
+
     def dedupe_artist(
         self, artist_id: int, *, dry_run: bool = False,
+        across_same_named: bool = False,
     ) -> list[dict]:
         """Find and (unless dry_run) merge same-release duplicate albums for
         one artist.
@@ -2496,15 +4025,44 @@ class Database:
 
         Safe to call after every track sync: when no cluster is found it does a
         single tracks read and returns ``[]``.
+
+        With ``across_same_named`` the candidate pool widens to every artist row
+        sharing this one's normalized name. That is what catches the same
+        release held under a same-named twin — the largest identified cause of
+        albums the collection owns still reading ``owned = 0``, and therefore of
+        albums being re-wanted and re-downloaded. It stays sound even when the
+        two rows are genuinely different artists, because the merge rule tests
+        the *release* (identical tracklist plus a title match), not the artist;
+        merging the artist rows themselves would not be sound, since a third of
+        same-named pairs share no release at all.
         """
         with self._ro() as conn:
+            artist_ids = (
+                self._same_named_artist_ids(conn, artist_id)
+                if across_same_named else [artist_id]
+            )
+            ph = ",".join("?" * len(artist_ids))
             album_rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM albums
-                WHERE artist_id = ? AND tracks_synced_at IS NOT NULL
+                WHERE artist_id IN ({ph}) AND tracks_synced_at IS NOT NULL
                 """,
-                (artist_id,),
+                artist_ids,
             ).fetchall()
+            catalogue: dict[int, int] = {}
+            if len(artist_ids) > 1:
+                album_rows = self._drop_unproven_partners(
+                    conn, artist_id, album_rows)
+                # Full catalogue size per row (not just the track-synced albums
+                # above) — the tie-break below keeps a cluster on whichever row
+                # actually holds the artist's catalogue.
+                catalogue = {
+                    r["artist_id"]: r["n"] for r in conn.execute(
+                        f"SELECT artist_id, count(*) AS n FROM albums"
+                        f" WHERE artist_id IN ({ph}) GROUP BY artist_id",
+                        artist_ids,
+                    )
+                }
             if len(album_rows) < 2:
                 return []
             albums = {r["id"]: dict(r) for r in album_rows}
@@ -2534,7 +4092,7 @@ class Database:
                     [a["title"] for a in group],
                 )
                 continue
-            survivor = dedupe.choose_survivor(group)
+            survivor = _choose_survivor_keeping_catalogue(group, catalogue)
             victims = [a for a in group if a["id"] != survivor["id"]]
             plans.append({
                 "survivor": survivor,
@@ -2547,11 +4105,15 @@ class Database:
 
         now = _now()
         with self._tx() as conn:
+            touched = {artist_id}
             for plan in plans:
                 self._merge_album_group(
-                    conn, artist_id, plan["survivor"], plan["victims"], now,
+                    conn, plan["survivor"], plan["victims"], now,
                 )
-            self._refresh_artist_genres_for(conn, artist_id)
+                touched.add(plan["survivor"]["artist_id"])
+                touched.update(v["artist_id"] for v in plan["victims"])
+            for aid in sorted(touched):
+                self._refresh_artist_genres_for(conn, aid)
         # Victims were deleted (their album_genres links cascaded away) and the
         # survivor absorbed their genres, so the per-genre artist tally and the
         # album count both moved — mirror remove_artist and drop both caches.
@@ -2562,7 +4124,6 @@ class Database:
     def _merge_album_group(
         self,
         conn: sqlite3.Connection,
-        artist_id: int,
         survivor: dict,
         victims: list[dict],
         now: str,
@@ -2574,7 +4135,12 @@ class Database:
         highest-priority source label, any owned/monitored/wanted flag, filled
         gaps in year/thumb, and every source cross-ref id and genre. Each
         victim's normalized title is recorded as an alias before the victim is
-        deleted (its tracks and genre links cascade away)."""
+        deleted (its tracks and genre links cascade away).
+
+        A victim may belong to a *different* artist row than the survivor when
+        the caller deduped across same-named twins, so each alias is written
+        under the victim's own artist_id — that is the artist whose next sync
+        would otherwise re-create the row, which would undo the merge."""
         members = [survivor, *victims]
 
         # Best source = lowest source_priority number; ties keep the survivor.
@@ -2627,6 +4193,7 @@ class Database:
                 monitor_override    = ?,
                 path                = ?,
                 discogs_master_id   = ?,
+                discogs_release_id  = ?,
                 mb_release_group_id = ?,
                 deezer_album_id     = ?,
                 updated_at          = ?
@@ -2645,6 +4212,7 @@ class Database:
                 1 if any(a.get("monitor_override") for a in members) else 0,
                 merged_path,
                 first("discogs_master_id"),
+                first("discogs_release_id"),
                 first("mb_release_group_id"),
                 first("deezer_album_id"),
                 now,
@@ -2690,7 +4258,7 @@ class Database:
                 DO UPDATE SET album_id = excluded.album_id,
                               created_at = excluded.created_at
             """,
-            [(artist_id, v["normalized_title"], survivor["id"], now)
+            [(v["artist_id"], v["normalized_title"], survivor["id"], now)
              for v in victims],
         )
         conn.execute(
@@ -2699,6 +4267,613 @@ class Database:
             [survivor["id"], *victim_ids],
         )
 
+        # Provenance moves before the delete, or m026's cascade destroys it
+        # while the survivor keeps the source ids absorbed above.
+        self._rehome_provenance(conn, survivor["id"], victim_ids)
+
         conn.execute(
             f"DELETE FROM albums WHERE id IN ({placeholders})", victim_ids,
         )
+
+    def merge_artists(
+        self,
+        survivor_id: int,
+        victim_ids: list[int],
+        *,
+        keep_ids: Optional[dict] = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Collapse `victim_ids` into `survivor_id` — one artist, one row.
+
+        Authorised by the operator, not by a release-level proof. dedupe_artist
+        merges same *releases* and needs an identical tracklist to do it; that
+        proof cannot decide whether two ROWS are one artist, because
+        cross-source tracklists differ cosmetically (Deezer folds featured
+        credits into track titles). So an operator decides from evidence
+        Seekr does not hold — a source catalogue, the file tags,
+        MusicBrainz's own disambiguation — and this method executes that
+        decision. Nothing in Seekr picks the rows: the page that ranked
+        same-named groups for it was retired by B5 of the provenance work,
+        because comparing two Seekr rows to each other is the question that
+        failed four times.
+
+        The ordering below is load-bearing. idx_artists_mb_id,
+        idx_artists_deezer_id and idx_artists_discogs_id are UNIQUE partial
+        indexes, so the survivor cannot take a victim's id until the victim row
+        is gone — hence identity is written last, after the deletes.
+
+        `keep_ids` maps a cross-ref column to the value the merged row keeps;
+        an omitted column keeps the survivor's. With `dry_run` nothing is
+        written and the plan is returned for preview — the same plan the real
+        run executes, built by the same call.
+        """
+        keep_ids = dict(keep_ids or {})
+        bad = set(keep_ids) - set(artistmerge.XREF_COLUMNS)
+        if bad:
+            # Column names are interpolated into SQL below, so they are checked
+            # against the fixed tuple rather than trusted from the caller.
+            raise ValueError(f"unknown cross-ref column(s): {sorted(bad)}")
+        # Omitting a column already means "keep the survivor's value", so a
+        # None here cannot be an intentional request — but build_plan reads a
+        # present None as "clear this id", which this method never exposes.
+        # Refuse rather than silently clearing a cross-ref id the caller most
+        # likely meant to leave alone.
+        none_cols = [col for col, value in keep_ids.items() if value is None]
+        if none_cols:
+            raise ValueError(f"keep_ids cannot be None: {sorted(none_cols)}")
+        victim_ids = list(dict.fromkeys(victim_ids))
+        if survivor_id in victim_ids:
+            raise ValueError(
+                f"artist {survivor_id} cannot be both survivor and victim")
+        if not victim_ids:
+            raise ValueError("a merge needs at least one victim row")
+
+        all_ids = [survivor_id, *victim_ids]
+        with self._ro() as conn:
+            ph = ",".join("?" * len(all_ids))
+            rows = {
+                r["id"]: dict(r) for r in conn.execute(
+                    f"SELECT * FROM artists WHERE id IN ({ph})", all_ids)
+            }
+            missing = [i for i in all_ids if i not in rows]
+            if missing:
+                raise ValueError(f"no such artist(s): {missing}")
+
+            for col, value in keep_ids.items():
+                owner = conn.execute(
+                    f"SELECT id FROM artists WHERE {col} = ?", (value,),
+                ).fetchone()
+                if owner is not None and owner["id"] not in rows:
+                    # Refuse here rather than letting the UNIQUE index raise
+                    # mid-transaction, so the operator learns which row holds it.
+                    raise ValueError(
+                        f"{col}={value!r} belongs to artist {owner['id']}, "
+                        f"which is not part of this merge"
+                    )
+
+            survivor_albums = [dict(r) for r in conn.execute(
+                "SELECT * FROM albums WHERE artist_id = ?", (survivor_id,))]
+            vph = ",".join("?" * len(victim_ids))
+            victim_albums = [dict(r) for r in conn.execute(
+                f"SELECT * FROM albums WHERE artist_id IN ({vph})",
+                victim_ids)]
+            # An alias is only usable as a collision target when it points at an
+            # album the SURVIVOR holds. A redirect aimed at a victim's album
+            # would make that album its own collision target and delete it; one
+            # aimed at a third artist's album cannot be resolved at all. Both
+            # are ordinary states — dedupe_artist writes the first shape
+            # whenever a shared release stayed on the sparse twin. Dropping them
+            # loses nothing: an alias pointing at a victim album is redundant,
+            # because that album claims its own title when it is walked.
+            survivor_album_ids = {a["id"] for a in survivor_albums}
+            alias_titles = {
+                r["normalized_title"]: r["album_id"] for r in conn.execute(
+                    "SELECT normalized_title, album_id FROM album_aliases"
+                    " WHERE artist_id = ?", (survivor_id,))
+                if r["album_id"] in survivor_album_ids
+            }
+
+        plan = artistmerge.build_plan(
+            rows[survivor_id], [rows[i] for i in victim_ids],
+            survivor_albums, alias_titles, victim_albums, keep_ids,
+        )
+        if plan["source_artist_id"] is not None:
+            # The keep_ids ownership check above only guards the cross-ref
+            # column itself. Moving the anchor also re-points
+            # UNIQUE(source, source_artist_id), and a row from migration 002
+            # (mb_id/deezer_id/discogs_id NULLed, source_artist_id left
+            # intact — migrations.py:208-234) can already occupy that pair.
+            # Refuse here, before dry_run even hands back a preview, rather
+            # than let the identity UPDATE raise mid-transaction.
+            with self._ro() as conn:
+                owner = conn.execute(
+                    "SELECT id FROM artists WHERE source = ?"
+                    " AND source_artist_id = ?",
+                    (rows[survivor_id]["source"], plan["source_artist_id"]),
+                ).fetchone()
+            if owner is not None and owner["id"] not in rows:
+                raise ValueError(
+                    f"source_artist_id={plan['source_artist_id']!r} for "
+                    f"source={rows[survivor_id]['source']!r} belongs to "
+                    f"artist {owner['id']}, which is not part of this merge"
+                )
+        if dry_run:
+            return plan
+
+        by_album_id = {a["id"]: a for a in (*survivor_albums, *victim_albums)}
+        now = _now()
+        with self._tx() as conn:
+            # 1. Collisions first, so the UPDATE below can never violate
+            #    UNIQUE(artist_id, normalized_title).
+            #
+            #    Grouped by target: two victims can both collide with one
+            #    survivor album, and _merge_album_group reads its survivor dict
+            #    to decide the merged flags. Calling it twice would hand it a
+            #    snapshot taken before the first call's write, so an `owned`
+            #    picked up from the first victim would be overwritten by the
+            #    second call's `owned = 0`. One call per surviving album, with
+            #    all its victims, is also what the function's signature asks
+            #    for.
+            grouped: dict[int, list[dict]] = {}
+            for coll in plan["collisions"]:
+                grouped.setdefault(coll["survivor_album_id"], []).append(
+                    by_album_id[coll["victim_album_id"]])
+            for target_id, victim_albums_for_target in grouped.items():
+                self._merge_album_group(
+                    conn, by_album_id[target_id], victim_albums_for_target, now,
+                )
+
+            # 2. Move the rest. UPDATE (not delete+insert) keeps each album id,
+            #    so tracks/genres/files/aliases stay attached, and naming
+            #    artist_id in the SET list fires m021's album_search_au trigger
+            #    to reindex the row under the survivor's name.
+            move_ids = [m["album_id"] for m in plan["moves"]]
+            for i in range(0, len(move_ids), 500):
+                chunk = move_ids[i:i + 500]
+                cph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"UPDATE albums SET artist_id = ?, updated_at = ?"
+                    f" WHERE id IN ({cph})",
+                    [survivor_id, now, *chunk],
+                )
+
+            # 3. Re-home the aliases _merge_album_group wrote under each
+            #    victim's artist_id. They would cascade away with the victim,
+            #    and the redirect that stops the next sync re-creating the
+            #    merged-away album would go with them. OR IGNORE because a
+            #    colliding key means the survivor already answers that title;
+            #    that row stays on the victim and cascades away as intended.
+            conn.execute(
+                f"UPDATE OR IGNORE album_aliases SET artist_id = ?"
+                f" WHERE artist_id IN ({vph})",
+                [survivor_id, *victim_ids],
+            )
+
+            # Two alias shapes are unusable, and the blind re-home just above
+            # is exactly how both arrive. Every album has reached the survivor
+            # by this point, so this sees the final set.
+            #
+            # (a) Shadowing a real album of the same artist: the upsert
+            #     consults aliases, so a redirect sitting on a title the
+            #     survivor genuinely holds — and pointing at a DIFFERENT album
+            #     — would misroute every future sync of that release. An alias
+            #     pointing AT the album that owns the title is merely redundant
+            #     (the upsert's ON CONFLICT would do the same) and is left
+            #     alone.
+            # (b) Redirecting to an album some OTHER artist owns. dedupe_artist
+            #     merges albums across same-named twins and writes the alias
+            #     under the victim's artist_id, so a victim can carry a
+            #     redirect onto a third row's album; re-homing it hands the
+            #     survivor a redirect it cannot resolve. This is the same row
+            #     shape alias_titles refuses to READ above — and the cost of
+            #     keeping it is worse than losing it: upsert_albums folds the
+            #     incoming release into that third artist's album and never
+            #     creates it under the survivor, so the merged artist silently
+            #     loses the release for good. Dropping it only risks a
+            #     duplicate row the ordinary dedup can still collapse.
+            conn.execute(
+                """
+                DELETE FROM album_aliases AS al
+                 WHERE al.artist_id = ?
+                   AND (
+                       EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.artist_id = al.artist_id
+                              AND a.normalized_title = al.normalized_title
+                              AND a.id <> al.album_id
+                       )
+                       OR NOT EXISTS (
+                           SELECT 1 FROM albums a
+                            WHERE a.id = al.album_id
+                              AND a.artist_id = al.artist_id
+                       )
+                   )
+                """,
+                (survivor_id,),
+            )
+
+            # 4. artist_similar is keyed (artist_id, rank), so a blind move
+            #    collides. Only the unambiguous case is worth handling: the
+            #    survivor has no edges and exactly one victim does. Otherwise
+            #    keep the survivor's and let the rest cascade — the next sync's
+            #    refresh hook rebuilds them.
+            #
+            #    `neighbor_name != ''` excludes replace_artist_similar's blank
+            #    marker row, which records "fetched, sources had nothing". It is
+            #    not an edge, and counting it would make a survivor that merely
+            #    came up empty refuse a victim's real neighbours.
+            edge_probe = (
+                "SELECT 1 FROM artist_similar"
+                " WHERE artist_id = ? AND neighbor_name != '' LIMIT 1"
+            )
+            if conn.execute(edge_probe, (survivor_id,)).fetchone() is None:
+                donors = [
+                    vid for vid in victim_ids
+                    if conn.execute(edge_probe, (vid,)).fetchone() is not None
+                ]
+                if len(donors) == 1:
+                    # Delete any marker row first: it holds rank 0, which the
+                    # donor's best neighbour also holds.
+                    conn.execute(
+                        "DELETE FROM artist_similar WHERE artist_id = ?",
+                        (survivor_id,),
+                    )
+                    conn.execute(
+                        "UPDATE artist_similar SET artist_id = ?"
+                        " WHERE artist_id = ?", (survivor_id, donors[0]),
+                    )
+
+            # Everything the plan accounted for has moved or been merged away by
+            # now, so a victim still holding albums means rows appeared after the
+            # plan was built — the cascade below would delete them with no error.
+            # Refuse instead; the operator re-runs against a fresh plan.
+            leftover = conn.execute(
+                f"SELECT COUNT(*) AS n FROM albums WHERE artist_id IN ({vph})",
+                victim_ids,
+            ).fetchone()["n"]
+            if leftover:
+                raise RuntimeError(
+                    f"{leftover} album(s) appeared under the merged rows after "
+                    f"the merge was planned; nothing was changed — re-run it"
+                )
+
+            # 5. Now cascade-safe: no albums and no aliases left under them.
+            conn.execute(
+                f"DELETE FROM artists WHERE id IN ({vph})", victim_ids)
+
+            # 6. Identity, only now that the unique cross-ref indexes are free.
+            #    Metadata is gap-filled — the survivor's value always wins where
+            #    it has one, so a merge never overwrites what is already there.
+            survivor_row = rows[survivor_id]
+            victim_rows = [rows[i] for i in victim_ids]
+            assignments = {
+                col: plan["ids"][col] for col in artistmerge.XREF_COLUMNS
+            }
+            # An origin describes the id sitting beside it, so it has to travel
+            # with that id. A merge is the one place a cross-ref column changes
+            # to a value from ANOTHER row: keep_ids lets the operator take a
+            # victim's mb_id precisely because the survivor's was a guess. Leave
+            # the origin behind and the column starts lying in both directions —
+            # a kept guess labelled 'supplied', or a fact labelled 'name' — on
+            # the same page that renders it. A column whose value did not change
+            # keeps the origin it already had, which falls out of the lookup:
+            # the row that holds the value is then the survivor itself. Each
+            # cross-ref column is UNIQUE, so at most one row can match.
+            for col in artistmerge.XREF_COLUMNS:
+                value = assignments[col]
+                assignments[f"{col}_origin"] = None if value is None else next(
+                    (row.get(f"{col}_origin") for row in
+                     (survivor_row, *victim_rows) if row.get(col) == value),
+                    None,
+                )
+            if plan["source_artist_id"] is not None:
+                assignments["source_artist_id"] = plan["source_artist_id"]
+            # bio_source names which source produced `profile`'s text, so the
+            # two can only travel together — gap-filling them independently
+            # can leave bio_source naming a source that never supplied the
+            # survivor's actual bio, which sync.py:553-557 trusts to decide
+            # whether the bio needs refetching. If the survivor already has a
+            # profile, its own bio_source stands even when that is NULL.
+            if not str(survivor_row.get("profile") or "").strip():
+                for victim in victim_rows:
+                    value = victim.get("profile")
+                    if value is not None and str(value).strip():
+                        assignments["profile"] = value
+                        assignments["bio_source"] = victim.get("bio_source")
+                        break
+            # meta_synced_at is deliberately NOT gap-filled: adopting a
+            # victim's timestamp would make sync._meta_is_fresh
+            # (sync.py:531-543) treat a still-missing image/bio as freshly
+            # checked and skip the refetch that would actually fill it in.
+            # Leaving it unfilled means the merged artist re-syncs its
+            # metadata on the next pass, which is the right outcome here.
+            for col in ("thumb", "image", "priority"):
+                current = survivor_row.get(col)
+                if current is not None and str(current).strip():
+                    continue
+                for victim in victim_rows:
+                    value = victim.get(col)
+                    if value is not None and str(value).strip():
+                        assignments[col] = value
+                        break
+            sets = ", ".join(f"{col} = ?" for col in assignments)
+            conn.execute(
+                f"UPDATE artists SET {sets} WHERE id = ?",
+                [*assignments.values(), survivor_id],
+            )
+
+            # Monitor mode and albums.monitored must move together (see
+            # _write_monitor_mode) and this must run even when the mode is
+            # unchanged, because the albums that just moved in step 2 arrive
+            # carrying the victims' monitored state, not the survivor's.
+            self._write_monitor_mode(
+                conn, survivor_id, plan["monitor_mode"], now)
+
+            self._refresh_artist_genres_for(conn, survivor_id)
+
+        # Albums moved and merged, so the per-genre artist tally and the album
+        # counts both shifted — same invalidation as dedupe_artist.
+        self._genre_cache = None
+        self._stats_cache = None
+        return plan
+
+    def split_artist(
+        self,
+        artist_id: int,
+        *,
+        move_xrefs: list[str],
+        move_album_ids: list[int],
+        target: dict,
+        dry_run: bool = False,
+    ) -> dict:
+        """Move a namesake's releases and ids off `artist_id` onto their own row.
+
+        The mirror of merge_artists, and the remedy merge_artists cannot
+        provide: a row that holds two artists needs separating, not collapsing.
+        Neither artist is ever deleted — the source keeps every album and id
+        not named here, which is why a split that would move *everything* is
+        refused rather than silently emptying a row.
+
+        `move_xrefs` names the `artists` columns moving across; `target` is
+        either {"artist_id": int} for an existing row or
+        {"source", "source_artist_id", "name"} to create one.
+
+        **The ordering is load-bearing.** idx_artists_mb_id,
+        idx_artists_deezer_id and idx_artists_discogs_id are UNIQUE partial
+        indexes, so the source must release an id before the target can take
+        it — identity moves last, and in that order.
+
+        With `dry_run` nothing is written and the plan is returned, built by
+        this same call so a caller that already knows its target and its albums
+        cannot drift from what the write would do. The merge/split page's
+        split preview is NOT such a caller — it renders before the operator
+        has chosen either — so it derives its own view from artistsplit and
+        warns about collisions per candidate target instead.
+        """
+        bad = set(move_xrefs) - set(artistmerge.XREF_COLUMNS)
+        if bad:
+            # Interpolated into SQL below, so validated rather than trusted.
+            raise ValueError(f"unknown cross-reference column(s): {sorted(bad)}")
+
+        source_row = self.get_artist(artist_id)
+        if source_row is None:
+            raise ValueError(f"artist {artist_id} not found")
+
+        for col in move_xrefs:
+            if not source_row.get(col):
+                raise ValueError(
+                    f"{col} cannot move: artist {artist_id} does not hold one")
+
+        album_ids = list(dict.fromkeys(move_album_ids))
+        all_albums = self.get_albums_for_artist(artist_id)
+        by_id = {a["id"]: a for a in all_albums}
+        for aid in album_ids:
+            if aid not in by_id:
+                raise ValueError(
+                    f"album {aid} does not belong to artist {artist_id}")
+
+        moving_set = set(album_ids)
+        remaining_albums = [a for a in all_albums if a["id"] not in moving_set]
+        remaining_xrefs = [
+            c for c in artistmerge.XREF_COLUMNS
+            if source_row.get(c) and c not in move_xrefs
+        ]
+        if not remaining_albums and not remaining_xrefs:
+            raise ValueError(
+                "this split would leave nothing behind — every album and every "
+                "cross-reference id would move. Use the merge page if the two "
+                "rows are one artist, or move fewer releases.")
+
+        existing_target_id = target.get("artist_id")
+        if existing_target_id == artist_id:
+            raise ValueError("an artist cannot be split into itself")
+
+        plan: dict = {
+            "source": source_row,
+            "target": None,
+            "moves": [{"album_id": i, "title": by_id[i]["title"]}
+                      for i in album_ids],
+            "collisions": [],
+            # What step 2 below actually collapsed, filled by the write.
+            # `collisions` is the prediction; this is the record, and it is
+            # what the operator must be told -- a collapsed album is the one
+            # case where a "split" removes an album row.
+            "collapsed": [],
+            "xrefs": [{"column": c, "value": source_row[c]} for c in move_xrefs],
+            "created": existing_target_id is None,
+            "warnings": [],
+        }
+
+        # Collisions are computed against the target's current titles, so the
+        # preview names them before anything is written.
+        if existing_target_id is not None:
+            target_row = self.get_artist(existing_target_id)
+            if target_row is None:
+                raise ValueError(f"artist {existing_target_id} not found")
+            for col in move_xrefs:
+                if target_row.get(col) and target_row[col] != source_row[col]:
+                    raise ValueError(
+                        f"{col} cannot move: artist {existing_target_id} "
+                        f"already holds {target_row[col]!r}")
+            plan["target"] = target_row
+            target_titles = {
+                a["normalized_title"]: a
+                for a in self.get_albums_for_artist(existing_target_id)
+            }
+            plan["collisions"] = [
+                {"source_album": by_id[i],
+                 "target_album": target_titles[by_id[i]["normalized_title"]]}
+                for i in album_ids
+                if by_id[i]["normalized_title"] in target_titles
+            ]
+        else:
+            # A new row is anchored on target["source_artist_id"]. When that
+            # same source's artist id is ALSO moving across, the two have to be
+            # the same id: step 5 stamps the source row's value onto the target
+            # afterwards, so a different anchor leaves a row whose provenance
+            # names one entity while every sync fetches another. Both are
+            # namesakes by construction here, so nothing downstream would look
+            # wrong — which is exactly why it must be refused rather than
+            # resolved.
+            anchor = artistsplit.XREF_OF_SOURCE.get(target["source"])
+            if anchor in move_xrefs and (
+                str(source_row[anchor]) != str(target["source_artist_id"])
+            ):
+                raise ValueError(
+                    f"the chosen {target['source']} artist "
+                    f"{target['source_artist_id']!r} is not the id being moved "
+                    f"({source_row[anchor]!r}). Pick the artist that id belongs "
+                    f"to, or leave {anchor} where it is.")
+            plan["target"] = {
+                "id": None,
+                "name": target["name"],
+                "source": target["source"],
+                "source_artist_id": target["source_artist_id"],
+            }
+
+        owned_moving = [i for i in album_ids if by_id[i].get("owned")]
+        if owned_moving:
+            plan["warnings"].append(
+                f"{len(owned_moving)} release(s) you own are moving; the files "
+                "stay where they are and the next scan re-binds them.")
+
+        if dry_run:
+            return plan
+
+        now = _now()
+        with self._tx() as conn:
+            # 1. Create the target row if needed. monitor_mode is inherited so
+            #    the moved albums keep behaving as they did.
+            monitor_mode = source_row.get("monitor_mode") or "all"
+            if existing_target_id is None:
+                # Anchor the row on its own source's cross-ref column as well
+                # as source_artist_id. Writing only the latter left the row
+                # invisible to everything keyed on mb_id/deezer_id/discogs_id
+                # — the merge page's identity display and disambiguation
+                # fetch, and cross-source resolution — and made it a prime
+                # candidate to have that id GUESSED onto it by name later,
+                # which is the hazard fix/mb-resolution-guard exists to
+                # prevent. In production it produced the only MB-sourced row
+                # of 17,430 with a NULL mb_id.
+                #
+                # Skipped when the same column is moving: step 5 stamps the
+                # source row's value on afterwards, and it must release the id
+                # first because the cross-ref indexes are UNIQUE partial ones.
+                # The guard above has already refused the case where the two
+                # ids disagree, so both paths land the same value.
+                anchor = artistsplit.XREF_OF_SOURCE.get(target["source"])
+                anchor_cols = {}
+                if anchor and anchor not in move_xrefs:
+                    raw = target["source_artist_id"]
+                    anchor_cols[anchor] = (
+                        str(raw) if anchor == "mb_id" else int(raw))
+                extra = "".join(f", {c}" for c in anchor_cols)
+                extra_ph = ", ?" * len(anchor_cols)
+                cur = conn.execute(
+                    f"""
+                    INSERT INTO artists
+                        (source, source_artist_id, name, normalized_name,
+                         monitor_mode, added_at{extra})
+                    VALUES (?, ?, ?, ?, ?, ?{extra_ph})
+                    """,
+                    (target["source"], str(target["source_artist_id"]),
+                     target["name"], _normalize_search(target["name"]) or "",
+                     monitor_mode, now, *anchor_cols.values()),
+                )
+                target_id = cur.lastrowid
+            else:
+                target_id = existing_target_id
+                monitor_mode = (
+                    plan["target"].get("monitor_mode") or "all")
+
+            # 2. Collapse colliding titles first, so the UPDATE below can never
+            #    violate UNIQUE(artist_id, normalized_title).
+            moving = [by_id[i] for i in album_ids]
+            target_titles = {
+                r["normalized_title"]: dict(r) for r in conn.execute(
+                    "SELECT * FROM albums WHERE artist_id = ?", (target_id,))
+            }
+            collapsed: set[int] = set()
+            for album in moving:
+                twin = target_titles.get(album["normalized_title"])
+                if twin is None:
+                    continue
+                self._merge_album_group(conn, twin, [album], now)
+                collapsed.add(album["id"])
+                plan["collapsed"].append(
+                    {"album_id": album["id"], "title": album["title"]})
+
+            # 3. Move what is left, by UPDATE. Never delete-and-insert: the
+            #    album id is the album_search FTS rowid and the parent of
+            #    album_files, album_genres, tracks and album_aliases. The m021
+            #    album_search_au trigger fires on UPDATE OF artist_id, so the
+            #    moved rows reindex under the target's name automatically.
+            remaining_ids = [a["id"] for a in moving if a["id"] not in collapsed]
+            if remaining_ids:
+                ph = ",".join("?" * len(remaining_ids))
+                conn.execute(
+                    f"UPDATE albums SET artist_id = ?, updated_at = ? "
+                    f"WHERE id IN ({ph})",
+                    [target_id, now, *remaining_ids],
+                )
+
+                # 4. Aliases follow their album, or the source's next sync
+                #    recreates the release it just gave away. UPDATE OR IGNORE
+                #    because the target may already answer that title; the
+                #    loser stays under the source, which is the intended
+                #    outcome — the target already has an answer.
+                conn.execute(
+                    f"UPDATE OR IGNORE album_aliases SET artist_id = ? "
+                    f"WHERE album_id IN ({ph})",
+                    [target_id, *remaining_ids],
+                )
+
+            # 5. Identity last — the source releases each id before the target
+            #    takes it, because the unique partial indexes forbid overlap.
+            #    The origin is 'supplied': an operator chose this id, which is
+            #    a stronger claim than anything a name search produces.
+            for col in move_xrefs:
+                value = source_row[col]
+                conn.execute(
+                    f"UPDATE artists SET {col} = NULL WHERE id = ?",
+                    (artist_id,),
+                )
+                conn.execute(
+                    f"UPDATE artists SET {col} = ?, {col}_origin = ? "
+                    f"WHERE id = ?",
+                    (value, artistresolve.ORIGIN_SUPPLIED, target_id),
+                )
+
+            # Monitor mode and albums.monitored move together (see
+            # _write_monitor_mode). This must run even when the mode is
+            # unchanged: albums that just arrived carry the SOURCE's monitored
+            # state, which is wrong the moment the target's mode differs.
+            self._write_monitor_mode(conn, target_id, monitor_mode, now)
+
+            self._refresh_artist_genres_for(conn, artist_id)
+            self._refresh_artist_genres_for(conn, target_id)
+
+        self._genre_cache = None
+        self._stats_cache = None
+        plan["target"] = self.get_artist(target_id)
+        return plan

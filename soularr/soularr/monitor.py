@@ -2,6 +2,7 @@
 Download monitoring: classifying per-album download state (stalled/started) and
 the main polling loop that retries, requeues, imports and removes albums.
 """
+import copy
 import time
 import threading
 import logging
@@ -140,6 +141,9 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                         album per cycle).
     """
     def threaded_import(album_data):
+        # album_data is this thread's PRIVATE copy of the journaled entry, never the
+        # object in grab_list — the importer mutates it without holding
+        # grab_list_lock, which would race the journal snapshot. See the call site.
         # Phase 4.8: the album is still in grab_list (marked import_state="importing")
         # when this thread starts — it is removed only once the import FINISHES, so a
         # crash/shutdown mid-move leaves it journaled for recovery instead of lost.
@@ -587,9 +591,34 @@ def _poll_cycle(grab_list, failed_grab, import_threads, failed_grab_lock):
                 album_data["import_state"] = "importing"
                 album_data["import_started_at"] = soularr.time.time()
                 soularr.save_grab_list_locked(soularr.grab_list_file_path, grab_list)
+                # Hand the worker its OWN copy, never the journaled object. The
+                # importer adds keys to the entry (import_folder) and to every file
+                # dict (import_path, beets_consumed) as it runs, and it holds no
+                # lock while doing so — grab_list_lock only ever excluded the admit
+                # path (Phase 4.4, which predates this journaling and assumes admit
+                # workers "only INSERT new keys, never touch existing entries").
+                # Sharing the live entry broke that assumption: a poll-thread
+                # save_grab_list_locked deep-copying the journal would iterate a file
+                # dict while the import thread inserted into it, raising
+                # "dictionary changed size during iteration" out of the snapshot and
+                # killing the continuous daemon. With a copy the journaled entry is
+                # frozen from here until threaded_import's pop, so nothing can change
+                # size underneath the snapshot.
+                #
+                # Nothing is lost by not journaling the worker's writes: import_path
+                # and beets_consumed are recomputed from scratch on every recovery
+                # pass, and the only field ever read back across a restart is
+                # import_folder, at the legacy-staging branch in
+                # process_completed_album — which is a migration shim for entries
+                # written before staging became album-id-scoped. Freezing the entry
+                # also stops the importer's LATE import_folder rewrites (the
+                # processed / needs-review / duplicates destination, and for a beets
+                # import the processed_dir ROOT) from reaching the journal, where a
+                # crash in that window would have pointed the next recovery pass's
+                # staging folder at an already-relocated album.
                 t = threading.Thread(
                     target=threaded_import,
-                    args=(album_data,),
+                    args=(copy.deepcopy(album_data),),
                     daemon=True
                 )
                 t.start()
@@ -758,7 +787,7 @@ def monitor_downloads(grab_list, failed_grab):
             poll_count += 1
             if poll_count % 60 == 0:
                 soularr.trim_memory()
-            any_downloading, read_failed_ids, _state = soularr._poll_cycle(
+            any_downloading, read_failed_ids, state_by_id = soularr._poll_cycle(
                 grab_list, failed_grab, import_threads, failed_grab_lock
             )
             # Same reason as the trim above: a daemon batch run can sit here for
@@ -773,6 +802,13 @@ def monitor_downloads(grab_list, failed_grab):
             # would go stale here and a staleness healthcheck would flag a live
             # daemon as hung.
             soularr.update_status(admitted=len(grab_list))
+            # Publish the per-album view alongside the aggregate count, so Seekr's
+            # Queue page can show which album is doing what rather than only how
+            # many are admitted. A no-op outside daemon mode. This cycle's
+            # classifications are reused rather than recomputed: classify_album_state
+            # mutates each album's stall counter and must run exactly once per album
+            # per cycle.
+            soularr.update_queue(grab_list, state_by_id)
             # Exit once no album is actively downloading, OR a shutdown was
             # requested. not_started/still-queued albums that survived are persisted
             # to grab_list.json and resumed on the next run.
@@ -1064,6 +1100,8 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
     transferring = 0
     # Latch so the import-backlog valve logs its transitions, not every 5s poll.
     import_backlog_warned = False
+    # Same, for the slskd availability gate below.
+    slskd_down_warned = False
     # Separates imports THIS run launched from residuals a prior run left journaled
     # (see the valve below). Read before the first poll so every launch this run
     # stamps a later import_started_at.
@@ -1088,6 +1126,24 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # running continuous stream rather than only on a restart.
             window = soularr._resolve_window()
             ceiling, target = window if window is not None else (0, 0)
+            # Does slskd answer? Re-checked every poll (cached for
+            # slskd_health_interval), so a continuous stream keeps polling for slskd
+            # to come back rather than grinding the backlog through a dead service.
+            # Admission is what has to stop: a search against a dead slskd returns
+            # nothing, which is indistinguishable from an album with no results, and
+            # that is what used to drop albums from the wanted list. In-flight
+            # downloads keep being polled below — _poll_cycle already treats an
+            # unreadable transfer as transient and defers the album.
+            slskd_down = not soularr.slskd_available()
+            if slskd_down and not slskd_down_warned:
+                logger.warning(
+                    "slskd is not answering; pausing admission of new albums until "
+                    "it returns. Nothing is being removed from the wanted list."
+                )
+                slskd_down_warned = True
+            elif not slskd_down and slskd_down_warned:
+                logger.info("slskd is answering again; resuming admission.")
+                slskd_down_warned = False
             # Account for any pooled admit tasks that finished since last cycle before
             # computing free slots, so a completed miss frees its window slot promptly.
             _drain_admit_futures()
@@ -1096,7 +1152,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # albums are admitted, but in-flight downloads below keep polling to
             # completion — mirroring how shutdown_event stops admission yet lets
             # transfers finish.
-            if not shutting_down and not paused:
+            if not shutting_down and not paused and not slskd_down:
                 # Admitted = albums already in grab_list PLUS admit tasks in flight
                 # (popped, not yet inserted/accounted), read atomically under the lock
                 # so the ceiling never over-admits while background enqueues run.
@@ -1208,7 +1264,20 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 state="paused" if paused else "running", admitted=admitted_now,
                 transferring=transferring, pending=len(backlog),
                 importing=importing_now,
+                # Republished every poll, not just at daemon startup. A continuous
+                # stream never returns to run_daemon's loop, so without this the
+                # startup's slskd_healthy=True stands for the life of the process —
+                # and Seekr's downloader panel renders this field verbatim as
+                # "slskd up"/"slskd down", so an outage showed as "up" while
+                # admission was in fact paused for it.
+                slskd_healthy=not slskd_down,
             )
+            # Publish the per-album view alongside the aggregate counts, so Seekr's
+            # Queue page can show which album is doing what rather than only how
+            # many are admitted. This cycle's classifications are reused rather than
+            # recomputed: classify_album_state mutates each album's stall counter and
+            # must run exactly once per album per cycle.
+            soularr.update_queue(grab_list, state_by_id)
             # Completed albums clear their own transfers from slskd as they import
             # (threaded_import -> _remove_album_downloads), so a continuous stream no
             # longer needs a mid-loop bulk sweep — and never risks wiping the succeeded
@@ -1274,6 +1343,11 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
             # condition: with it engaged and no import thread left to drain it (only
             # orphaned residuals that survived startup recovery), nothing this cycle
             # can ever admit the backlog, so it must not hold the cycle open either.
+            # An unavailable slskd is a third: without it a discrete cycle would spin
+            # at 5s forever on a backlog it is never allowed to admit. The backlog is
+            # left un-admitted and still wanted in Seekr, and the next cycle's health
+            # gate decides whether to try again. Continuous mode still never exits on
+            # drain, so it is the one that keeps polling for slskd to come back.
             #
             # Re-evaluated from POST-poll counts, never from the top-up's
             # `import_backlogged`. That was computed before the poll, and a batched
@@ -1285,6 +1359,7 @@ def monitor_downloads_windowed(grab_list, backlog_pending, failed_grab, failed_s
                 active_importing_now, ceiling)
             backlog_blocks_exit = (
                 bool(backlog) and not paused and not exit_blocked_by_imports
+                and not slskd_down
             )
             if not continuous and not backlog_blocks_exit and not active and not admit_futures:
                 break

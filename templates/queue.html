@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Queue — seekr{% endblock %}
+{% block content %}
+<h1>Queue</h1>
+<p class="lead">
+  Everything you have marked wanted, and what the downloader is doing about it.
+  Live state comes from Soularr; it keeps working from seekr's own records when
+  the downloader is unreachable.
+  <a href="/ui/imports">Import history &rarr;</a>
+</p>
+{# Stable aria-live wrapper: the inner list is swapped by the full refresh, so
+   the live region must sit outside it to announce state changes. #}
+<div aria-live="polite">
+  {# Two cadences on purpose. The badges advance every 15s from
+     /ui/partials/queue-states, which is a downloader call and no database work
+     — see the route. Replacing the whole list re-runs the unpaged wanted query
+     and rebuilds every row, so it happens every 5 minutes instead, plus
+     immediately whenever the cheap poll notices an album has left the
+     downloader (it has probably finished and dropped off the wanted list). #}
+  <div id="queue-list" hx-get="/ui/partials/queue"
+       hx-trigger="every 300s, queue-stale" hx-swap="innerHTML">
+    {% include "_queue_list.html" %}
+  </div>
+</div>
+{% include "_queue_scripts.html" %}
+{% endblock %}

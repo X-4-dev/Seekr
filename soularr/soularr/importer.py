@@ -404,11 +404,28 @@ def cleanup_source_dirs(rm_dirs, import_folder_fullpath):
 
 def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
     """
-    Relocate a staged album folder flat into dest_dir/<same folder name> and return
-    the final path. Best-effort: a relocation failure logs and leaves the folder in
-    place (returns the original path) rather than failing the album. `purpose` names
-    the destination in the logs ("processed" / "needs-review"). A falsy dest_dir is
-    a no-op (returns the original path).
+    Relocate a staged album folder flat into dest_dir/<same folder name>.
+
+    Returns the final path on success, and **None if the move failed** — never the
+    original path. That distinction is the whole contract. This helper began life
+    inside move_album_to_processed, where returning the original path on failure
+    was safe *because the album was already complete and tagged in place*, so the
+    relocation was cosmetic. When the body was shared with park_album_for_review
+    and divert_duplicate_album that precondition stopped holding (there the move
+    IS the operation), and it later stopped holding for the original caller too,
+    once staging moved under a hidden .staging/<album_id>/ that no collection scan
+    reads. A failure returning the same shape of value as a success let every
+    caller run its terminal accounting — stats + delete_from_wanted — on an album
+    that had gone nowhere, leaving it in neither the library, the wanted list, nor
+    the review queue.
+
+    Callers decide what a failure means for them; only they know whether the album
+    is still at risk. The folder is always left untouched, so nothing is destroyed
+    either way.
+
+    A falsy dest_dir is a configured no-op, NOT a failure: it returns the original
+    path, because staying put is the correct outcome and the caller must carry on.
+    `purpose` names the destination in the logs ("processed" / "needs-review").
     """
     if not dest_dir:
         return import_folder_fullpath
@@ -438,18 +455,23 @@ def _relocate_album_folder(import_folder_fullpath, dest_dir, purpose):
     except Exception:
         logger.exception(
             f"Could not move staged album to {purpose} dir ({import_folder_fullpath} "
-            f"-> {dst}); leaving it in the download directory."
+            f"-> {dst}); it is still staged at {import_folder_fullpath}."
         )
-        return import_folder_fullpath
+        return None
 
 
 def move_album_to_processed(album_data, import_folder_fullpath):
     """
     Relocate a fully staged+tagged album folder from the download directory into
     soularr.processed_dir (flat: processed_dir/<same folder name>). Returns the
-    final folder path. Best-effort: the album is already complete and tagged, so
-    a relocation failure logs and leaves the folder in place. Legacy (music_tag)
-    path only — the beets path lets beets file the album into processed_dir itself.
+    final folder path, or None if the move failed (see _relocate_album_folder).
+    Legacy (music_tag) path only — the beets path lets beets file the album into
+    processed_dir itself.
+
+    A failure here is NOT cosmetic, despite the album being tagged already: the
+    staging dir is hidden and outside the collection root, so an album left there
+    is never scanned and never becomes owned. The caller must not account it
+    imported.
 
     With processed_dir unset the album still has to leave the staging area, which is
     an internal working directory; it goes to download_dir/<folder name>, the
@@ -462,12 +484,36 @@ def move_album_to_processed(album_data, import_folder_fullpath):
     )
 
 
+def divert_duplicate_album(album_data, import_folder_fullpath):
+    """
+    Move an album beets refused as a duplicate out of the download dir into
+    duplicates_dir. Returns the final path.
+
+    Separate from park_album_for_review because the two are different problems: a
+    parked album needs a human to resolve its metadata, while this one is already in
+    the library and needs nothing except deleting once the operator trusts the call.
+    Mixing them buries the queue that does need work.
+
+    Falls back to needs_review_dir when duplicates_dir is unset — an install that
+    predates the key must keep the album somewhere rather than lose it.
+
+    Returns the final path, or None if the move failed. Unlike a failed park, that
+    is not a lost album: the library already holds it, and this copy is surplus.
+    """
+    destination = soularr.duplicates_dir or soularr.needs_review_dir
+    purpose = "duplicates" if soularr.duplicates_dir else "needs-review"
+    return soularr._relocate_album_folder(import_folder_fullpath, destination, purpose)
+
+
 def park_album_for_review(album_data, import_folder_fullpath):
     """
     Move a beets-unmatched album out of the download dir into needs_review_dir for a
     later manual `beet import`, so it isn't lost or re-downloaded. Returns the final
-    path. Best-effort (see _relocate_album_folder): a move failure leaves the folder
-    in the download dir but the album is still accounted as needs_review.
+    path, or **None if the move failed** (see _relocate_album_folder).
+
+    None means the album never reached the review queue, and the review queue is the
+    only place it would have been findable — so the caller must not account it
+    needs_review or drop it from the wanted list.
     """
     return soularr._relocate_album_folder(import_folder_fullpath, soularr.needs_review_dir, "needs-review")
 
@@ -570,6 +616,20 @@ def _import_with_music_tag(album_data, import_folder_fullpath, release_type):
     # dir (no-op when processed_dir is unset). Tagging happened above while the album
     # was still in the download dir; we move the whole folder once.
     final_folder = soularr.move_album_to_processed(album_data, import_folder_fullpath)
+    if final_folder is None:
+        # The album is tagged but stranded in the hidden staging dir, which no
+        # collection scan reads — so it would never become owned. Raising leaves it
+        # journaled import_state="importing" for recover_pending_imports and skips
+        # the accounting below, so it is neither reported imported nor dropped from
+        # the wanted list. Retrying is safe: write_audio_tags is idempotent and the
+        # relocation is re-attempted from the same staging folder.
+        raise RuntimeError(
+            f"{album_data['artist']} - {album_data['title']} could not be moved out "
+            f"of staging ({import_folder_fullpath}); it is tagged but not filed, so "
+            f"it stays wanted and journaled for retry. Fix the destination "
+            f"({soularr.processed_dir or soularr.slskd_download_dir}) — check "
+            f"permissions, free space and that the volume is mounted."
+        )
     if final_folder != import_folder_fullpath:
         album_data["import_folder"] = final_folder
         for file in album_data["files"]:
@@ -607,8 +667,58 @@ def _import_with_beets(album_data, import_folder_fullpath, release_type):
     # explicitly rather than leaving the operator hunting for absent tracks.
     consumed = [f for f in album_data["files"] if f.get("beets_consumed")]
     outcome = soularr.beets_import_album(import_folder_fullpath)
+    if outcome == "duplicate":
+        # beets matched it confidently and then found the album already in its
+        # library, so it imported nothing. Not a metadata problem: it goes to
+        # duplicates_dir, NOT the review queue. Dropped from wanted like every other
+        # terminal outcome — we have the album, the download just told us so late.
+        diverted = soularr.divert_duplicate_album(album_data, import_folder_fullpath)
+        if diverted is None:
+            # Deliberately unlike the park below: beets refused this album because
+            # the library ALREADY has it, so the copy we could not move is surplus
+            # and nothing is at risk. Keeping it wanted would re-download it every
+            # cycle forever. Drop it as usual and report the residue, which is a
+            # disk leak for the operator to clear, not a lost album.
+            logger.warning(
+                "Could not move the duplicate copy of %s - %s out of staging; it is "
+                "still at %s. The library already has this album, so it is dropped "
+                "from the wanted list as normal — delete the staged copy by hand.",
+                album_data["artist"], album_data["title"], import_folder_fullpath,
+            )
+        else:
+            album_data["import_folder"] = diverted
+        logger.info(
+            f"Already in the beets library: {album_data['artist']} - "
+            f"{album_data['title']} ({release_type}) was downloaded but not imported; "
+            f"it is at {diverted or import_folder_fullpath}. Nothing to review — "
+            f"delete it once you have confirmed the library copy. Repeats here mean "
+            f"Seekr is re-wanting albums it already owns."
+        )
+        soularr.stats_record_grab(album_data, "duplicate")
+        soularr.clear_search_denylist_entry(album_data["album_id"])
+        soularr.delete_from_wanted(album_data["album_id"])
+        return
     if outcome == "needs_review":
         parked = soularr.park_album_for_review(album_data, import_folder_fullpath)
+        if parked is None:
+            # The album reached neither the library nor the review queue, and the
+            # review queue is the only place it would have been findable. Running
+            # the accounting below would drop it from the wanted list and record it
+            # as parked — leaving it nowhere at all, with its audio in a hidden
+            # staging dir nothing sweeps.
+            #
+            # Raising is what saves it: process_completed_album's callers leave a
+            # raised album marked import_state="importing" (monitor.py, and
+            # recover_pending_imports), so it is re-driven on the next pass and
+            # stays wanted meanwhile. Re-driving is safe — the staged audio is
+            # untouched, and beets_import_album is idempotent over it.
+            raise RuntimeError(
+                f"{album_data['artist']} - {album_data['title']} could not be parked "
+                f"for review; it is still staged at {import_folder_fullpath} and "
+                f"stays wanted and journaled for retry. Fix "
+                f"{soularr.needs_review_dir} — check permissions (soularr runs as "
+                f"the container's uid), free space and that the volume is mounted."
+            )
         album_data["import_folder"] = parked
         if consumed:
             logger.warning(

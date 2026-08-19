@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Merge / split artists — seekr{% endblock %}
+{% block content %}
+<h1>Merge / split artists</h1>
+
+{# This page takes ids and does not look for them.
+
+   Two pages used to: /ui/duplicate-artists bucketed same-named groups by how
+   much of a catalogue they shared, and /ui/mixed-discography listed rows whose
+   sources returned disjoint catalogues. Both decided identity by comparing two
+   Seekr rows to each other, which the provenance work forbids — it is the
+   question that failed four times, and in August 2026 the two pages were found
+   contradicting each other about the same artists. Nothing here ranks or
+   suggests a pair. What survives is the preview, which shows exactly what the
+   write will do before it does it. #}
+<p class="lead">
+  Fold one artist row into another, or move a namesake's releases off a row
+  that holds two artists. Both take the row ids, which you bring from the
+  evidence — a source catalogue, the file tags, MusicBrainz's own
+  disambiguation. Nothing on this page suggests which rows to act on: no
+  comparison between two Seekr rows can settle that, and the ranked pages that
+  used to try were retired for getting it wrong.
+</p>
+
+{% if notice %}
+<p class="notice">{{ notice }}
+  {% if changed_artist_id %}
+    <a href="/ui/artists/{{ changed_artist_id }}">Open the artist</a>.
+  {% endif %}
+</p>
+{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="env-section">
+  <h2>Merge rows into one</h2>
+  <p class="muted">Every album moves to the row you keep; the others are
+    deleted. Review first — the preview names each album that moves, each one
+    that collapses into a release the kept row already has, and lets you choose
+    which row's MusicBrainz, Deezer and Discogs ids the merged row carries.</p>
+
+  <form hx-post="/ui/merge-split-artists/merge-preview"
+        hx-target="#merge-preview" hx-swap="innerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Artist ids to merge
+      <input type="text" name="artist_ids" required
+             placeholder="e.g. 1204, 8871"
+             aria-describedby="merge-ids-help">
+    </label>
+    <p id="merge-ids-help" class="muted">Two or more, separated by commas or
+      spaces.</p>
+    <label>Row to keep <span class="muted">(optional)</span>
+      <input type="text" name="survivor_id" inputmode="numeric"
+             aria-describedby="merge-keep-help">
+    </label>
+    <p id="merge-keep-help" class="muted">Leave blank to keep whichever of
+      those rows holds the most albums. This is not a judgement about which
+      rows are one artist — you have already made that by naming them.</p>
+    <button type="submit">Review merge…</button>
+  </form>
+
+  <div id="merge-preview"></div>
+</section>
+
+<section class="env-section">
+  <h2>Split a row holding two artists</h2>
+  <p class="muted">Moves the releases carrying one source's ids onto their own
+    row. Neither artist is deleted, and albums carrying ids from both sides
+    stay put unless you tick them.</p>
+
+  <form hx-post="/ui/merge-split-artists/split-preview"
+        hx-target="#split-preview" hx-swap="innerHTML">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Artist id
+      <input type="text" name="artist_id" inputmode="numeric" required>
+    </label>
+    <label>Move the releases of
+      <select name="move_source">
+        <option value="musicbrainz">musicbrainz</option>
+        <option value="deezer">deezer</option>
+        <option value="discogs">discogs</option>
+      </select>
+    </label>
+    <button type="submit">Review split…</button>
+  </form>
+
+  <div id="split-preview"></div>
+</section>
+{% endblock %}

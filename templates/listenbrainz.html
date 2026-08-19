@@ -27,38 +27,43 @@
     <span>Skip</span>
     <input type="number" name="skip" value="0" min="0" max="999">
   </label>
-  {% if can_monitor %}
-  <label class="field">
-    <span>Monitor mode</span>
-    <select name="monitor_mode">
-      {% for m in monitor_modes %}
-      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  {% endif %}
-  <label class="field" title="What to mark Wanted for each imported artist">
-    <span>Want</span>
-    <select name="want_scope">
-      <option value="all">Whole discography</option>
-      <option value="popular" selected>Popular releases only</option>
-      <option value="none">Nothing</option>
-    </select>
-  </label>
-  <label class="field"
-         title="How many top tracks decide 'popular' — their albums are marked wanted">
-    <span>Top tracks</span>
-    <input type="number" name="popular_top_n"
-           value="{{ popular_default }}" min="1" max="100">
-  </label>
-  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
-    <input type="checkbox" name="resync_existing" value="on">
-    <span>Resync existing artists</span>
-  </label>
-  <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
-    <input type="checkbox" name="fetch_genres" value="on" checked>
-    <span>Fetch genres</span>
-  </label>
+  {# The options every importer shares become one labelled group, so the row
+     reads as "what to import" then "how" rather than eight peers. #}
+  <fieldset class="import-options">
+    <legend>Options</legend>
+    {% if can_monitor %}
+    <label class="field">
+      <span>Monitor mode</span>
+      <select name="monitor_mode">
+        {% for m in monitor_modes %}
+        <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <label class="field" title="What to mark Wanted for each imported artist">
+      <span>Want</span>
+      <select name="want_scope">
+        <option value="all">Whole discography</option>
+        <option value="popular" selected>Popular releases only</option>
+        <option value="none">Nothing</option>
+      </select>
+    </label>
+    <label class="field"
+           title="How many top tracks decide 'popular' — their albums are marked wanted">
+      <span>Top tracks</span>
+      <input type="number" name="popular_top_n"
+             value="{{ popular_default }}" min="1" max="100">
+    </label>
+    <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+      <input type="checkbox" name="resync_existing" value="on">
+      <span>Resync existing artists</span>
+    </label>
+    <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
+      <input type="checkbox" name="fetch_genres" value="on" checked>
+      <span>Fetch genres</span>
+    </label>
+  </fieldset>
   <button type="submit">Import</button>
 </form>
 
@@ -99,38 +104,41 @@
     <span>Skip</span>
     <input type="number" name="skip" value="0" min="0" max="999">
   </label>
-  {% if can_monitor %}
-  <label class="field">
-    <span>Monitor mode</span>
-    <select name="monitor_mode">
-      {% for m in monitor_modes %}
-      <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
-      {% endfor %}
-    </select>
-  </label>
-  {% endif %}
-  <label class="field" title="What to mark Wanted for each imported artist. 'Just the charting albums' wants only the charting release-groups; the others also want the discography">
-    <span>Want</span>
-    <select name="want_scope">
-      <option value="none" selected>Just the charting albums</option>
-      <option value="all">Charting albums + whole discography</option>
-      <option value="popular">Charting albums + popular</option>
-    </select>
-  </label>
-  <label class="field"
-         title="How many top tracks decide 'popular' — only used when Want includes popular">
-    <span>Top tracks</span>
-    <input type="number" name="popular_top_n"
-           value="{{ popular_default }}" min="1" max="100">
-  </label>
-  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
-    <input type="checkbox" name="resync_existing" value="on">
-    <span>Resync existing artists</span>
-  </label>
-  <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
-    <input type="checkbox" name="fetch_genres" value="on" checked>
-    <span>Fetch genres</span>
-  </label>
+  <fieldset class="import-options">
+    <legend>Options</legend>
+    {% if can_monitor %}
+    <label class="field">
+      <span>Monitor mode</span>
+      <select name="monitor_mode">
+        {% for m in monitor_modes %}
+        <option value="{{ m }}"{% if m == 'all' %} selected{% endif %}>{{ m }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <label class="field" title="What to mark Wanted for each imported artist. 'Just the charting albums' wants only the charting release-groups; the others also want the discography">
+      <span>Want</span>
+      <select name="want_scope">
+        <option value="none" selected>Just the charting albums</option>
+        <option value="all">Charting albums + whole discography</option>
+        <option value="popular">Charting albums + popular</option>
+      </select>
+    </label>
+    <label class="field"
+           title="How many top tracks decide 'popular' — only used when Want includes popular">
+      <span>Top tracks</span>
+      <input type="number" name="popular_top_n"
+             value="{{ popular_default }}" min="1" max="100">
+    </label>
+    <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+      <input type="checkbox" name="resync_existing" value="on">
+      <span>Resync existing artists</span>
+    </label>
+    <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
+      <input type="checkbox" name="fetch_genres" value="on" checked>
+      <span>Fetch genres</span>
+    </label>
+  </fieldset>
   <button type="submit">Import</button>
 </form>
 
@@ -165,32 +173,35 @@
       {% endfor %}
     </select>
   </label>
-  <label class="field" title="What to mark Wanted for each imported artist. 'Just the new releases' wants only the fresh release-groups; the others also want the discography">
-    <span>Want</span>
-    <select name="want_scope">
-      <option value="none" selected>Just the new releases</option>
-      <option value="all">New releases + whole discography</option>
-      <option value="popular">New releases + popular</option>
-    </select>
-  </label>
-  <label class="field"
-         title="How many top tracks decide 'popular' — only used when Want includes popular">
-    <span>Top tracks</span>
-    <input type="number" name="popular_top_n"
-           value="{{ popular_default }}" min="1" max="100">
-  </label>
-  <label class="field field-check" title="Also include upcoming (not-yet-released) albums">
-    <input type="checkbox" name="future" value="on">
-    <span>Include upcoming</span>
-  </label>
-  <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
-    <input type="checkbox" name="resync_existing" value="on">
-    <span>Resync existing artists</span>
-  </label>
-  <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
-    <input type="checkbox" name="fetch_genres" value="on" checked>
-    <span>Fetch genres</span>
-  </label>
+  <fieldset class="import-options">
+    <legend>Options</legend>
+    <label class="field" title="What to mark Wanted for each imported artist. 'Just the new releases' wants only the fresh release-groups; the others also want the discography">
+      <span>Want</span>
+      <select name="want_scope">
+        <option value="none" selected>Just the new releases</option>
+        <option value="all">New releases + whole discography</option>
+        <option value="popular">New releases + popular</option>
+      </select>
+    </label>
+    <label class="field"
+           title="How many top tracks decide 'popular' — only used when Want includes popular">
+      <span>Top tracks</span>
+      <input type="number" name="popular_top_n"
+             value="{{ popular_default }}" min="1" max="100">
+    </label>
+    <label class="field field-check" title="Also include upcoming (not-yet-released) albums">
+      <input type="checkbox" name="future" value="on">
+      <span>Include upcoming</span>
+    </label>
+    <label class="field field-check" title="Refresh the discography of artists already in your library (spends extra source calls)">
+      <input type="checkbox" name="resync_existing" value="on">
+      <span>Resync existing artists</span>
+    </label>
+    <label class="field field-check" title="Fill in ListenBrainz genre tags for each artist's unowned (wanted) albums — owned albums keep their scanned genres">
+      <input type="checkbox" name="fetch_genres" value="on" checked>
+      <span>Fetch genres</span>
+    </label>
+  </fieldset>
   <button type="submit">Import</button>
 </form>
 

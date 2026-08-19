@@ -21,9 +21,15 @@ with no master releases still yields nothing without raising.
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from unittest.mock import patch
 
+import requests
+
+from matching import normalize_title
+from sources import SourceUnavailable
+from sources.lookupcache import clear_all_caches
 from sources.discogs import (
     DiscogsClient,
     DiscogsError,
@@ -38,8 +44,8 @@ def _make_client() -> DiscogsClient:
     return DiscogsClient(token="", user_agent="seekr-test/1.0 ( test@example.com )")
 
 
-def _master(id_, title, year=2000, role="Main", formats=None):
-    return {
+def _master(id_, title, year=2000, role="Main", formats=None, main_release=None):
+    item = {
         "id": id_,
         "title": title,
         "year": year,
@@ -47,6 +53,9 @@ def _master(id_, title, year=2000, role="Main", formats=None):
         "role": role,
         "formats": formats or [],
     }
+    if main_release is not None:
+        item["main_release"] = main_release
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -54,16 +63,164 @@ def _master(id_, title, year=2000, role="Main", formats=None):
 # ---------------------------------------------------------------------------
 
 
+class _FakeResp:
+    """Minimal requests.Response stand-in, mirroring test_base_client's."""
+
+    def __init__(self, status_code=200, body=None, *, text="", headers=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {}
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+class _FakeSession:
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def close(self):
+        pass
+
+
+def _client_over_http(outcomes) -> DiscogsClient:
+    """A client whose HTTP layer is faked at the SESSION, not at get().
+
+    Patching `get` presupposes the very mapping under test -- a 404 is only a
+    404 once it has been through the response handling. These tests drive the
+    whole path so the status code itself is the input.
+    """
+    client = _make_client()
+    client._pool._lanes[0].session = _FakeSession(outcomes)
+    return client
+
+
+class NonexistentArtistTest(unittest.TestCase):
+    """A Discogs artist id that 404s does not exist, and that is an ANSWER.
+
+    `sync._catalogue_titles` abstains from a stage 2b tie whenever a rival's
+    catalogue could not be read, because an outage must never let the rival
+    that *did* answer win by default. It justifies that rule by asserting
+    that all three clients already draw the distinction -- "an artist the
+    source does not know yields NOTHING without raising (Deezer's code-800
+    envelope, a Discogs/MusicBrainz 404)". Discogs did not: `get` is the
+    lossy `get_json`, which maps 404, 500 and a read timeout all to None, and
+    `list_albums` raised on the None. So a rival that provably is not an
+    artist blocked the decision instead of losing it.
+
+    Measured over the finished verdict census: 19 of 169 Discogs `tie`
+    refusals (11.2%) carry at least one nonexistent rival, and 18 of those
+    would be left with exactly one live rival. Discogs artist `194` alone
+    accounts for 8 of them.
+    """
+
+    def test_404_on_the_first_page_yields_nothing_without_raising(self):
+        client = _client_over_http([_FakeResp(404, text="not found")])
+        self.assertEqual(list(client.list_albums(194)), [])
+
+    def test_404_partway_through_pagination_still_raises(self):
+        """Page 1 answered, so the artist exists. A 404 after that cannot
+        mean "no such artist" -- it is a truncated read, and yielding the
+        first page as if it were the whole discography is the bias the
+        raise-on-partial-page rule exists to prevent."""
+        page1 = _FakeResp(200, {
+            "releases": [_master(1, "A")], "pagination": {"pages": 2},
+        })
+        client = _client_over_http([page1, _FakeResp(404, text="gone")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_500_still_raises(self):
+        """The narrow point is 404 vs everything else. A server error is
+        still an outage and must still abstain."""
+        client = _client_over_http([_FakeResp(500, text="boom")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_read_timeout_still_raises(self):
+        client = _client_over_http(
+            [requests.exceptions.ReadTimeout("slow")])
+        with self.assertRaises(DiscogsError):
+            list(client.list_albums(123))
+
+    def test_the_release_classify_lookup_stays_lossy(self):
+        """A master's format lookup degrades to 'Album' on failure rather
+        than raising -- unlike a listing page it is not evidence of a
+        truncated discography -- so it must NOT be moved onto the strict path
+        along with the listing."""
+        listing = _FakeResp(200, {
+            "releases": [_master(1, "A", main_release=9)],
+            "pagination": {"pages": 1},
+        })
+        client = _client_over_http([listing, _FakeResp(500, text="boom")])
+        result = list(client.list_albums(1, classify=True))
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][0].release_type, "Album")
+
+
+#: Discogs answered 404. Distinct from None, which is a request that failed:
+#: telling those two apart is what `get_strict` is for, so a fake that
+#: conflated them could not test the thing under test.
+_NOT_FOUND = object()
+
+
+class _Responses:
+    """Serves ONE queue to both `get` and `get_strict`.
+
+    A test here is describing what Discogs returns, in order — not which
+    wrapper asked for it. `list_albums` reads its listing pages through
+    `get_strict` (a 404 is an answer) and a master's format lookup through
+    `get` (a failure there degrades to 'Album'), so a queue bound to one
+    method could no longer express a run that uses both.
+    """
+
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+        self.call_count = 0
+
+    def _next(self):
+        self.call_count += 1
+        if not self._outcomes:
+            raise AssertionError("unexpected extra Discogs request")
+        return self._outcomes.pop(0)
+
+    def get(self, path, params=None):
+        outcome = self._next()
+        return None if outcome is _NOT_FOUND else outcome
+
+    def get_strict(self, path, params=None):
+        outcome = self._next()
+        if outcome is _NOT_FOUND:
+            return None
+        if outcome is None:
+            raise SourceUnavailable("discogs: request did not answer")
+        return outcome
+
+
+@contextlib.contextmanager
+def _responses(client, outcomes):
+    served = _Responses(outcomes)
+    with patch.object(client, "get", side_effect=served.get),          patch.object(client, "get_strict", side_effect=served.get_strict):
+        yield served
+
+
 class ListAlbumsTest(unittest.TestCase):
     def _list(self, pages):
-        """pages: list of response dicts returned in sequence by get()."""
+        """pages: what Discogs returns, in sequence. See _Responses."""
         client = _make_client()
-        with patch.object(client, "get", side_effect=pages):
+        with _responses(client, pages):
             return list(client.list_albums(123))
 
     def test_raises_on_transport_failure(self):
         client = _make_client()
-        with patch.object(client, "get", return_value=None):
+        with _responses(client, [None]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
 
@@ -72,9 +229,35 @@ class ListAlbumsTest(unittest.TestCase):
         discography after page 1's results."""
         page1 = {"releases": [_master(1, "A")], "pagination": {"pages": 2}}
         client = _make_client()
-        with patch.object(client, "get", side_effect=[page1, None]):
+        with _responses(client, [page1, None]):
             with self.assertRaises(DiscogsError):
                 list(client.list_albums(123))
+
+    def test_missing_pagination_block_raises(self):
+        """`pages` is what tells "that was everything" apart from "that was
+        page 1 of 9". Defaulting a missing count to 1 ended pagination
+        immediately, so the discography was truncated to the first 100
+        releases, no error was raised, and sync stamped synced_at on the
+        truncated result."""
+        page = {"releases": [_master(i, f"R{i}") for i in range(100)]}
+        client = _make_client()
+        with _responses(client, [page]):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_non_integer_pages_raises(self):
+        page = {"releases": [_master(1, "A")], "pagination": {"pages": None}}
+        client = _make_client()
+        with _responses(client, [page]):
+            with self.assertRaises(DiscogsError):
+                list(client.list_albums(123))
+
+    def test_empty_releases_without_pagination_does_not_raise(self):
+        """An empty page has nothing to truncate, so a missing pagination
+        block there is not evidence of a lost discography — it must stay the
+        'artist has no releases' path rather than becoming an error that
+        blocks synced_at forever."""
+        self.assertEqual(self._list([{"releases": []}]), [])
 
     def test_empty_releases_does_not_raise(self):
         """A legitimate 200-OK with no master releases yields nothing."""
@@ -91,7 +274,11 @@ class ListAlbumsTest(unittest.TestCase):
         self.assertEqual(master_id, 555)
         self.assertEqual(album.title, "The Record")
         self.assertEqual(album.year, 1999)
-        self.assertEqual(album.source_album_id, "555")
+        # source_album_id is the RELEASE this album maps to, which for a
+        # master is its main_release. A master id is NOT a release id — the
+        # two id spaces overlap and resolve to unrelated records — so a
+        # master with no main_release has no release id at all.
+        self.assertIsNone(album.source_album_id)
 
     def test_skips_non_main_role(self):
         # Standalone releases (type="release") with role=Main ARE now included;
@@ -123,6 +310,172 @@ class ListAlbumsTest(unittest.TestCase):
         self.assertIsNone(master_id)
         self.assertEqual(album.title, "Old Single")
         self.assertEqual(album.source_album_id, "99")
+
+    def _standalone_type(self, fmt):
+        """release_type of a type='release' listing item carrying `format`."""
+        result = self._list([{
+            "releases": [
+                {"id": 99, "title": "R", "type": "release", "role": "Main",
+                 "format": fmt},
+            ],
+            "pagination": {"pages": 1},
+        }])
+        return result[0][0].release_type
+
+    def test_standalone_release_typed_from_its_format_string(self):
+        # type='release' listing items carry a flat `format` STRING, never
+        # the `formats` list the classifier used to read — which is why every
+        # Discogs-sourced album in the library came out as 'Album'. No extra
+        # request is needed for these.
+        self.assertEqual(self._standalone_type('7", 45 RPM, Single'), "Single")
+        self.assertEqual(self._standalone_type('12", 33 ⅓ RPM, EP'), "EP")
+        self.assertEqual(self._standalone_type("CD, Album, Compilation"),
+                         "Compilation")
+        self.assertEqual(self._standalone_type("CD, Album"), "Album")
+
+    def test_format_string_promo_single_still_reads_as_single(self):
+        # The real shape of Discogs release 10477295.
+        self.assertEqual(self._standalone_type('7", Promo, Smplr, Single'),
+                         "Single")
+
+    def test_missing_format_string_falls_back_to_album(self):
+        self.assertEqual(self._standalone_type(None), "Album")
+
+    def test_format_string_abbreviations(self):
+        # The flat string abbreviates: 'Comp' is the second most common
+        # descriptor in a real catalogue after 'Promo'.
+        self.assertEqual(self._standalone_type("CD, Comp, Promo"),
+                         "Compilation")
+        self.assertEqual(self._standalone_type('12", Maxi-Single'), "Single")
+
+    def test_medium_alone_does_not_imply_a_type(self):
+        # A 7" is usually a single but Discogs says so explicitly when it is;
+        # guessing from the medium would mistype EPs and one-sided oddities.
+        self.assertEqual(self._standalone_type('7", Promo'), "Album")
+
+    def test_ep_matches_whole_tokens_only(self):
+        self.assertEqual(self._standalone_type("CD, Deep Listening"), "Album")
+
+    def test_master_maps_to_its_main_release_not_its_own_id(self):
+        # Discogs master ids and release ids are separate spaces that
+        # overlap: master 21070 is The Cure's 'Killing An Arab' while
+        # release 21070 is an unrelated Maas record. Storing a master id as
+        # a release id would fetch another artist's tracklist.
+        result = self._list([
+            {"releases": [_master(21070, "Killing An Arab", main_release=424930)],
+             "pagination": {"pages": 1}},
+            {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]},
+        ])
+        album, master_id = result[0]
+        self.assertEqual(master_id, 21070)
+        self.assertEqual(album.source_album_id, "424930")
+
+    def test_master_type_comes_from_its_main_release(self):
+        # The listing carries no format data for masters, and the master page
+        # has no `formats` either — only the release page does.
+        result = self._list([
+            {"releases": [_master(1, "Single Record", main_release=99)],
+             "pagination": {"pages": 1}},
+            {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]},
+        ])
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_classify_false_skips_the_detail_request(self):
+        # _anchor_titles islices 100 items purely for their titles. Paying a
+        # release lookup per master there would turn a bounded probe into up
+        # to 100 extra requests on the artist-add path.
+        client = _make_client()
+        page = {
+            "releases": [_master(i, f"R{i}", main_release=900 + i)
+                         for i in range(5)],
+            "pagination": {"pages": 1},
+        }
+        with _responses(client, [page]) as g:
+            result = list(client.list_albums(123, classify=False))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(len(result), 5)
+        # The release id is still resolved — it costs nothing and callers
+        # that store it must not get a different answer.
+        self.assertEqual(result[0][0].source_album_id, "900")
+        self.assertTrue(all(a.release_type == "Album" for a, _ in result))
+
+    def test_known_type_skips_the_master_lookup(self):
+        # The typing lookup is one request per master on EVERY sync. Once a
+        # row has been typed, the stored answer is reused instead.
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "Killing An Arab", main_release=424930)],
+            "pagination": {"pages": 1},
+        }
+        with _responses(client, [page]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Killing An Arab"): "Single"},
+            ))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_known_type_is_replayed_not_downgraded(self):
+        # upsert_albums lets Discogs overwrite release_type, so a skipped
+        # lookup must re-send the stored value. Yielding the 'Album' default
+        # would clobber a correct Single on every sync.
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "Comp", main_release=5)],
+            "pagination": {"pages": 1},
+        }
+        with _responses(client, [page]):
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Comp"): "Compilation"},
+            ))
+        self.assertEqual(result[0][0].release_type, "Compilation")
+
+    def test_unknown_title_still_pays_for_the_lookup(self):
+        client = _make_client()
+        page = {
+            "releases": [_master(1, "New Record", main_release=7)],
+            "pagination": {"pages": 1},
+        }
+        detail = {"formats": [{"name": "Vinyl", "descriptions": ["7\"", "Single"]}]}
+        with _responses(client, [page, detail]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("Other"): "Single"},
+            ))
+        self.assertEqual(g.call_count, 2)
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_known_type_does_not_suppress_free_standalone_typing(self):
+        # A standalone release costs nothing to type, and its live `format`
+        # string is more current than whatever was stored.
+        client = _make_client()
+        page = {
+            "releases": [{"id": 9, "title": "S", "type": "release",
+                          "role": "Main", "format": '7", Single'}],
+            "pagination": {"pages": 1},
+        }
+        with _responses(client, [page]) as g:
+            result = list(client.list_albums(
+                123, known_types={normalize_title("S"): "Album"},
+            ))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Single")
+
+    def test_master_without_main_release_makes_no_extra_request(self):
+        client = _make_client()
+        page = {"releases": [_master(1, "A")], "pagination": {"pages": 1}}
+        with _responses(client, [page]) as g:
+            result = list(client.list_albums(123))
+        self.assertEqual(g.call_count, 1)
+        self.assertEqual(result[0][0].release_type, "Album")
+
+    def test_master_detail_failure_falls_back_to_album(self):
+        # Enrichment must never raise: a failed detail fetch is not evidence
+        # of a truncated discography, unlike a failed listing page.
+        result = self._list([
+            {"releases": [_master(1, "A", main_release=99)],
+             "pagination": {"pages": 1}},
+            None,
+        ])
+        self.assertEqual(result[0][0].release_type, "Album")
 
     def test_bad_year_clamped_to_none(self):
         result = self._list([{
@@ -255,6 +608,72 @@ class ParseTracklistTest(unittest.TestCase):
         self.assertEqual([t.position for t in tracks], [1, 2])
         self.assertTrue(all(t.medium_number == 1 for t in tracks))
 
+    def test_index_sub_tracks_are_parsed(self):
+        # Real shape of Discogs master 1000017 (Mahler 8): the whole album
+        # lives in sub_tracks under 'index' entries. Skipping the index
+        # without descending yields zero tracks, so the album is never
+        # stamped and its artist reports incomplete_tracks forever.
+        tl = [
+            {"type_": "heading", "title": "Symphonie No. 8", "position": ""},
+            {
+                "type_": "index", "title": "Erster Teil", "position": "",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Veni", "position": "1-1"},
+                    {"type_": "track", "title": "Imple", "position": "1-2"},
+                ],
+            },
+            {
+                "type_": "index", "title": "Zweiter Teil", "position": "",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Poco Adagio", "position": "2-1"},
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual(
+            [(t.medium_number, t.position, t.title) for t in tracks],
+            [(1, 1, "Veni"), (1, 2, "Imple"), (2, 1, "Poco Adagio")],
+        )
+
+    def test_track_with_sub_tracks_counted_once(self):
+        # A playable track that also carries sub_tracks (movement break-down)
+        # must not be emitted twice — once for itself and once per child.
+        tl = [
+            {
+                "type_": "track", "title": "Suite", "position": "1",
+                "sub_tracks": [
+                    {"type_": "track", "title": "Movement I", "position": ""},
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Suite"])
+
+    def test_nested_index_sub_tracks_are_parsed(self):
+        tl = [
+            {
+                "type_": "index", "title": "Act I", "position": "",
+                "sub_tracks": [
+                    {
+                        "type_": "index", "title": "Scene 1", "position": "",
+                        "sub_tracks": [
+                            {"type_": "track", "title": "Aria", "position": "1-1"},
+                        ],
+                    },
+                ],
+            },
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Aria"])
+
+    def test_index_without_sub_tracks_still_skipped(self):
+        tl = [
+            {"type_": "index", "title": "Untracked section", "position": ""},
+            {"type_": "track", "title": "Song", "position": "1"},
+        ]
+        tracks = _parse_tracklist(tl)
+        self.assertEqual([t.title for t in tracks], ["Song"])
+
 
 # ---------------------------------------------------------------------------
 # fetch_tracks
@@ -279,6 +698,48 @@ class FetchTracksTest(unittest.TestCase):
             {"type_": "track", "title": "Outro", "position": "2"},
         ]})
         self.assertEqual([t.title for t in tracks], ["Intro", "Outro"])
+
+    def test_master_endpoint(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"tracklist": []}) as g:
+            client.fetch_tracks(42)
+        self.assertEqual(g.call_args.args[0], "/masters/42")
+
+
+class FetchTracksForReleaseTest(unittest.TestCase):
+    """Standalone Discogs releases (type='release') have no master page, so
+    /masters/{id} cannot serve them. They are a large share of any artist's
+    catalogue — singles, splits, promos — and their tracklists live at
+    /releases/{id}."""
+
+    def _fetch(self, response):
+        client = _make_client()
+        with patch.object(client, "get", return_value=response) as g:
+            tracks = client.fetch_tracks_for_release(1469870)
+        return tracks, g
+
+    def test_uses_release_endpoint(self):
+        _, g = self._fetch({"tracklist": []})
+        self.assertEqual(g.call_args.args[0], "/releases/1469870")
+
+    def test_none_on_transport_failure(self):
+        tracks, _ = self._fetch(None)
+        self.assertIsNone(tracks)
+
+    def test_none_on_empty_tracklist(self):
+        tracks, _ = self._fetch({"tracklist": []})
+        self.assertIsNone(tracks)
+
+    def test_parses_tracklist(self):
+        # Real shape of Discogs release 1469870 ('Shake Dog Shake'): a 7"
+        # single whose sides carry the medium.
+        tracks, _ = self._fetch({"tracklist": [
+            {"type_": "track", "title": "Shake Dog Shake", "position": "A"},
+            {"type_": "track", "title": "The Top", "position": "B"},
+        ]})
+        self.assertEqual([t.title for t in tracks],
+                         ["Shake Dog Shake", "The Top"])
+        self.assertTrue(all(t.medium_number == 1 for t in tracks))
 
 
 # ---------------------------------------------------------------------------
@@ -420,5 +881,335 @@ class ResolveArtistTest(unittest.TestCase):
             self.assertIsNone(client.resolve_artist("Anyone"))
 
 
+_SEARCH_HIT = {"results": [{"id": 249504, "master_id": 96559,
+                            "title": "Daft Punk - Discovery"}]}
+
+# A Discogs release. The identifiers/labels shape is what A2b will compare;
+# `artists` is the only place an artist ID appears -- search results carry
+# just an "Artist - Title" string.
+_RELEASE_BODY = {
+    "id": 249504,
+    "master_id": 96559,
+    "title": "Discovery",
+    "artists": [{"id": 1289, "name": "Daft Punk"}],
+    "labels": [{"name": "Virgin", "catno": "7243 8 49606 1 4"}],
+    "identifiers": [
+        {"type": "Barcode", "value": "7 24384 96061 4"},
+        {"type": "Matrix / Runout", "value": "irrelevant"},
+    ],
+}
+
+
+class _CacheIsolated(unittest.TestCase):
+    """Base for tests of the cached identifier lookups.
+
+    Lookup results are cached process-wide (sources/lookupcache.py), so a
+    value cached by one test would be served to the next and the fake `get`
+    would never run -- making a test pass while asserting nothing. Clearing
+    per test keeps each one honest about the requests it actually makes.
+    """
+
+    def setUp(self):
+        clear_all_caches()
+
+
+class GetReleaseTest(_CacheIsolated):
+    """Discogs search results name an artist only as text inside
+    "Artist - Title". Stage 1's entire output is an artist ID, so the release
+    itself has to be fetched -- which is exactly what the probe did to score
+    agreement ("resolve the release to its artist ids (not names)")."""
+
+    def test_returns_ids_and_identifiers(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=_RELEASE_BODY):
+            self.assertEqual(client.get_release(249504), {
+                "release_id": 249504,
+                "master_id": 96559,
+                "artist_id": 1289,
+                "artist_name": "Daft Punk",
+                "title": "Discovery",
+                "label": "Virgin",
+                "catno": "7243 8 49606 1 4",
+                "barcode": "7 24384 96061 4",
+            })
+
+    def test_master_id_zero_becomes_none(self):
+        """Discogs writes 0 for "no master", which is not an id."""
+        client = _make_client()
+        body = dict(_RELEASE_BODY, master_id=0)
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1)["master_id"])
+
+    def test_release_without_artists_returns_none(self):
+        client = _make_client()
+        body = dict(_RELEASE_BODY, artists=[])
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1))
+
+    def test_only_barcode_identifiers_are_read(self):
+        """Matrix/runout strings live in the same list and are not barcodes."""
+        client = _make_client()
+        body = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Matrix / Runout", "value": "ABC-123"}])
+        with patch.object(client, "get", return_value=body):
+            self.assertIsNone(client.get_release(1)["barcode"])
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.get_release(1)
+
+
+class SearchByBarcodeTest(_CacheIsolated):
+    """Measured 63.3% answered at n=30 -- the weakest route kept, and kept
+    because Discogs has only two."""
+
+    def test_tries_each_padding_variant(self):
+        client = _make_client()
+        seen = []
+        # The release must actually carry the barcode, or the verification
+        # added after Discogs was found not to filter will refuse it.
+        matching = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "0075678164125"}])
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return matching
+            seen.append(params["barcode"])
+            if params["barcode"] == "75678164125":
+                return _SEARCH_HIT
+            return {"results": []}
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0075678164125")
+        self.assertEqual(seen, ["0075678164125", "75678164125"])
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_resolves_the_release_for_its_artist_id(self):
+        client = _make_client()
+        calls = []
+
+        def fake(path, params=None):
+            calls.append(path)
+            return _RELEASE_BODY if path.startswith("/releases/") \
+                else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("724384960614")
+        self.assertEqual(calls, ["/database/search", "/releases/249504"])
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_searches_releases_only(self):
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return _RELEASE_BODY
+            seen.update(params)
+            return _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_by_barcode("724384960614")
+        self.assertEqual(seen["type"], "release")
+
+    def test_no_results_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"results": []}):
+            self.assertIsNone(client.search_by_barcode("724384960614"))
+
+    def test_release_not_carrying_the_barcode_is_refused(self):
+        """Discogs' barcode= parameter does NOT filter. Verified live against
+        the API: searching barcode=000000000000 returns three real releases
+        whose own barcodes are '0 56775 09082 1', None and '886979846029'.
+
+        Accepting the top hit would attribute an artist from a release we
+        never matched -- the "silence means yes" inversion this whole design
+        exists to remove. The release is fetched anyway for its artist id, so
+        checking its barcode costs nothing.
+        """
+        client = _make_client()
+        wrong = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "886979846029"}])
+
+        def fake(path, params=None):
+            return wrong if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            self.assertIsNone(client.search_by_barcode("000000000000"))
+
+    def test_release_with_no_barcode_at_all_is_refused(self):
+        """Unverifiable is not the same as matching. Discogs returned exactly
+        this shape live."""
+        client = _make_client()
+        no_barcode = dict(_RELEASE_BODY, identifiers=[])
+
+        def fake(path, params=None):
+            return no_barcode if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            self.assertIsNone(client.search_by_barcode("724384960614"))
+
+    def test_padding_differences_still_match(self):
+        """The release's own barcode is spaced and the search key is not;
+        they are the same barcode and must not be refused."""
+        client = _make_client()
+        spaced = dict(_RELEASE_BODY, identifiers=[
+            {"type": "Barcode", "value": "7 24384 96061 4"}])
+
+        def fake(path, params=None):
+            return spaced if path.startswith("/releases/") else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0724384960614")
+        self.assertEqual(got["artist_id"], 1289)
+
+    def test_keeps_searching_variants_after_refusing_a_mismatch(self):
+        """A refusal on one padding variant must not end the lookup.
+
+        The two variants must resolve to DIFFERENT releases, as they would
+        in reality -- get_release is cached, so asking twice for the same id
+        correctly returns the same answer both times.
+        """
+        client = _make_client()
+        wrong = dict(_RELEASE_BODY, id=999, identifiers=[
+            {"type": "Barcode", "value": "111111111111"}])
+        good = dict(_RELEASE_BODY, id=249504, identifiers=[
+            {"type": "Barcode", "value": "75678164125"}])
+        seen = []
+
+        def fake(path, params=None):
+            if path == "/releases/999":
+                return wrong
+            if path == "/releases/249504":
+                return good
+            seen.append(params["barcode"])
+            hit_id = 999 if params["barcode"] == "0075678164125" else 249504
+            return {"results": [{"id": hit_id, "master_id": 0, "title": "A - B"}]}
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_barcode("0075678164125")
+        self.assertIsNotNone(got)
+        self.assertEqual(got["release_id"], 249504)
+        self.assertEqual(seen, ["0075678164125", "75678164125"])
+
+    def test_unusable_barcode_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.search_by_barcode("none"))
+        get.assert_not_called()
+
+    def test_transport_failure_raises(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value=None):
+            with self.assertRaises(SourceUnavailable):
+                client.search_by_barcode("724384960614")
+
+
+class SearchByCatnoLabelTest(_CacheIsolated):
+    """Measured 90.0% answered at n=30 -- Discogs' strongest Stage 1 route."""
+
+    def test_sends_both_as_real_fields(self):
+        """Discogs takes catno= and label= as search fields, so this narrows
+        at search time rather than after."""
+        client = _make_client()
+        seen = {}
+
+        def fake(path, params=None):
+            if path.startswith("/releases/"):
+                return _RELEASE_BODY
+            seen.update(params)
+            return _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            client.search_by_catno_label("7243 8 49606 1 4", "Virgin")
+        self.assertEqual(seen["catno"], "7243 8 49606 1 4")
+        self.assertEqual(seen["label"], "Virgin")
+        self.assertEqual(seen["type"], "release")
+
+    def test_returns_the_resolved_artist(self):
+        client = _make_client()
+
+        def fake(path, params=None):
+            return _RELEASE_BODY if path.startswith("/releases/") \
+                else _SEARCH_HIT
+
+        with patch.object(client, "get", side_effect=fake):
+            got = client.search_by_catno_label("CAT1", "Virgin")
+        self.assertEqual(got["artist_id"], 1289)
+        self.assertEqual(got["master_id"], 96559)
+
+    def test_missing_either_term_makes_no_request(self):
+        client = _make_client()
+        with patch.object(client, "get") as get:
+            self.assertIsNone(client.search_by_catno_label("", "Virgin"))
+            self.assertIsNone(client.search_by_catno_label("CAT1", ""))
+        get.assert_not_called()
+
+    def test_no_results_returns_none(self):
+        client = _make_client()
+        with patch.object(client, "get", return_value={"results": []}):
+            self.assertIsNone(client.search_by_catno_label("CAT1", "Virgin"))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrackDurationTest(unittest.TestCase):
+    """Discogs writes a duration as "m:ss", which is a string and not a count.
+
+    The parser read `position` and `title` out of each entry and left this
+    behind. Unlike Deezer's integer seconds it needs parsing, and the formats
+    in real data are "4:32", "1:02:33" and "" — the last is a track Discogs
+    holds no duration for, which must not become 0.
+    """
+
+    def test_minutes_and_seconds(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": "4:32"}])
+        self.assertEqual(tracks[0].duration_s, 272)
+
+    def test_hours_minutes_and_seconds(self):
+        """A DJ mix or a live set runs past an hour. Parsed as m:ss it would
+        read as 62 seconds and agree with nothing."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "Set", "duration": "1:02:33"}])
+        self.assertEqual(tracks[0].duration_s, 3753)
+
+    def test_an_empty_duration_is_None_not_zero(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": ""}])
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_a_missing_duration_is_None(self):
+        tracks = _parse_tracklist([{"type_": "track", "position": "1", "title": "A"}])
+        self.assertIsNone(tracks[0].duration_s)
+
+    def test_junk_is_None_rather_than_an_exception(self):
+        for junk in ("?", "n/a", "4:", ":32", "4:xx", "-1:00"):
+            with self.subTest(junk=junk):
+                tracks = _parse_tracklist(
+                    [{"type_": "track", "position": "1", "title": "A", "duration": junk}])
+                self.assertIsNone(tracks[0].duration_s)
+
+    def test_whitespace_is_tolerated(self):
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": " 3:07 "}])
+        self.assertEqual(tracks[0].duration_s, 187)
+
+    def test_seconds_past_59_are_still_read(self):
+        """Real Discogs data carries "0:75". It is sloppy but unambiguous,
+        and refusing it loses a comparable track for nothing."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A", "duration": "0:75"}])
+        self.assertEqual(tracks[0].duration_s, 75)
+
+    def test_a_zero_length_duration_is_None(self):
+        """"0:00" parses cleanly to 0, which is the one value that must not
+        survive as a number: it would agree with every other zero."""
+        tracks = _parse_tracklist(
+            [{"type_": "track", "position": "1", "title": "A",
+              "duration": "0:00"}])
+        self.assertIsNone(tracks[0].duration_s)
