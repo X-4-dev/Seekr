@@ -7,6 +7,8 @@ import os
 import json
 import threading
 
+import pytest
+
 
 class TestRequestForceImport:
     def test_request_moves_idle_to_queued(self, s):
@@ -318,3 +320,84 @@ class TestDiscovery:
         self._album(tmp_path, "Artist - Album")
         monkeypatch.setattr(s, "fetch_downloads_index", lambda: None)
         assert s.tasks.discover_untracked_folders({}) == []
+
+
+class TestImportUntrackedFolder:
+    def test_a_confident_match_reports_imported(self, s, monkeypatch, tmp_path):
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "imported")
+        moved = []
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: moved.append((f, d, p)))
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "imported"
+        # beets moved the audio itself; nothing to relocate.
+        assert moved == []
+
+    def test_a_weak_match_is_parked_for_review(self, s, monkeypatch, tmp_path):
+        s.needs_review_dir = "/review"
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "needs_review")
+        moved = []
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: moved.append((f, d, p)) or "/review/x")
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "parked"
+        assert moved == [(str(tmp_path), "/review", "needs-review")]
+
+    def test_a_duplicate_goes_to_duplicates_dir(self, s, monkeypatch, tmp_path):
+        s.needs_review_dir = "/review"
+        s.duplicates_dir = "/dupes"
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        moved = []
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: moved.append((f, d, p)) or "/dupes/x")
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "duplicate"
+        assert moved == [(str(tmp_path), "/dupes", "duplicate")]
+
+    def test_a_duplicate_falls_back_to_review_when_no_duplicates_dir(
+            self, s, monkeypatch, tmp_path):
+        s.needs_review_dir = "/review"
+        s.duplicates_dir = None
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "duplicate")
+        moved = []
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: moved.append((f, d, p)) or "/review/x")
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "duplicate"
+        assert moved[0][1] == "/review"
+
+    def test_a_beets_failure_reports_failed_and_leaves_the_folder(
+            self, s, monkeypatch, tmp_path):
+        def boom(folder):
+            raise RuntimeError("beet exited 1")
+
+        monkeypatch.setattr(s, "beets_import_album", boom)
+        monkeypatch.setattr(s, "_relocate_album_folder",
+                            lambda f, d, p: pytest.fail("must not relocate"))
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "failed"
+
+    def test_a_failed_relocation_reports_failed(self, s, monkeypatch, tmp_path):
+        s.needs_review_dir = "/review"
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "needs_review")
+        # _relocate_album_folder returns None on failure — never the original
+        # path — so the folder went nowhere and must not be reported as parked.
+        monkeypatch.setattr(s, "_relocate_album_folder", lambda f, d, p: None)
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "failed"
+
+    def test_redundant_files_are_quarantined_before_beets(
+            self, s, monkeypatch, tmp_path):
+        # A single surplus "_<Ticks>" file weighs 99.0 against a 0.18 threshold,
+        # so without this sweep beets parks nearly everything it is handed.
+        s.dupe_quarantine_dir = "/dupes-quarantine"
+        order = []
+        monkeypatch.setattr(s.tasks.orphans, "sweep_folders",
+                            lambda roots, q, apply=False: order.append("sweep")
+                            or {"moved": 1})
+        monkeypatch.setattr(s, "beets_import_album",
+                            lambda f: order.append("beets") or "imported")
+        s.tasks.import_untracked_folder(str(tmp_path))
+        assert order == ["sweep", "beets"]
+
+    def test_the_sweep_is_skipped_when_no_quarantine_dir_is_set(
+            self, s, monkeypatch, tmp_path):
+        s.dupe_quarantine_dir = ""
+        monkeypatch.setattr(s.tasks.orphans, "sweep_folders",
+                            lambda *a, **k: pytest.fail("must not sweep"))
+        monkeypatch.setattr(s, "beets_import_album", lambda f: "imported")
+        assert s.tasks.import_untracked_folder(str(tmp_path)) == "imported"

@@ -23,6 +23,10 @@ import logging
 import threading
 
 import soularr
+# orphans is NOT re-exported by soularr/__init__.py (unlike monitor, importer and
+# beets_import), so it has to be imported by name or `soularr.orphans` raises
+# AttributeError at the first sweep.
+from soularr import orphans
 
 logger = logging.getLogger("soularr")
 
@@ -421,3 +425,73 @@ def discover_untracked_folders(grab_list, now=None):
             continue
         found.append(folder)
     return found
+
+
+def import_untracked_folder(folder):
+    """
+    Hand one unclaimed album folder to beets and file the outcome.
+
+    Returns "imported", "parked", "duplicate", or "failed".
+
+    Two differences from the normal import path, both forced by the folder being
+    untracked:
+
+    1. It is swept for redundant audio FIRST, via orphans.find_redundant (behind
+       sweep_folders). This is not a nicety. beets weights unmatched_tracks at
+       99.0 against a strong_rec_thresh of 0.18, so one surplus "_<Ticks>" file —
+       slskd's write-conflict rename, and a common cause of these folders
+       existing at all — forces quiet_fallback: skip and parks the whole album.
+       staging_guard cannot be used here: it identifies surplus files EXACTLY by
+       diffing against album_data["files"], the tracked set an untracked folder
+       by definition does not have. orphans' heuristic is the one built for this.
+    2. Nothing is accounted back to Seekr. There is no album id, so no
+       delete_from_wanted, no stats_record_grab, no denylist clear. The album
+       reaches the library (or the review queue) but the wanted list never learns
+       — a deliberate, documented limitation of the disk half.
+
+    A hard beets failure leaves the folder exactly where it was, to be retried by
+    the next pass.
+    """
+    if soularr.dupe_quarantine_dir:
+        try:
+            report = orphans.sweep_folders(
+                [folder], soularr.dupe_quarantine_dir, apply=True)
+            if report.get("moved"):
+                logger.info(
+                    "Force import: quarantined %d redundant file(s) from %s "
+                    "before importing.", report["moved"], folder,
+                )
+        except Exception:
+            # A sweep failure is not a reason to skip the album — beets may
+            # still match it. Log and carry on.
+            logger.exception("Force import: redundant-file sweep failed for %s", folder)
+    try:
+        outcome = soularr.beets_import_album(folder)
+    except Exception:
+        logger.exception(
+            "Force import: beets failed on %s; leaving it in place to retry.", folder
+        )
+        return "failed"
+    if outcome == "imported":
+        logger.info("Force import: imported %s into the library.", folder)
+        return "imported"
+    if outcome == "duplicate":
+        # beets matched it confidently and found the library already has it. Not
+        # a metadata problem, so it goes to duplicates_dir, not the review queue.
+        dest = soularr.duplicates_dir or soularr.needs_review_dir
+        if soularr._relocate_album_folder(folder, dest, "duplicate") is None:
+            logger.warning(
+                "Force import: %s is already in the library but could not be "
+                "moved out of the download dir; delete it by hand.", folder,
+            )
+            return "failed"
+        return "duplicate"
+    # needs_review: beets could not confidently match it.
+    if soularr._relocate_album_folder(
+            folder, soularr.needs_review_dir, "needs-review") is None:
+        logger.warning(
+            "Force import: %s could not be parked for review; it is still in "
+            "the download dir.", folder,
+        )
+        return "failed"
+    return "parked"
