@@ -30,9 +30,9 @@ import requests
 # admin page behind the source clients' more generous (10, 30) budget.
 _TIMEOUT = (3.05, 5)
 
-# The three mutating actions Soularr accepts. The route validates the path
+# The four mutating actions Soularr accepts. The route validates the path
 # segment against this set, so command() trusts its `action` argument.
-COMMANDS = ("run", "pause", "resume")
+COMMANDS = ("run", "pause", "resume", "import")
 
 # A daemon is "down" when its heartbeat is older than this. Generous by
 # design: a discrete-mode idle daemon only refreshes its heartbeat once per

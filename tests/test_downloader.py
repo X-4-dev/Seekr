@@ -162,6 +162,19 @@ class CommandTest(unittest.TestCase):
         self.assertIn("SOULARR_API_KEY", body["error"])
         self.assertEqual(http.calls, [])
 
+    def test_import_posts_to_the_import_endpoint(self):
+        http = _FakeHttp(_FakeResponse(200, {"ok": True, "command": "import"}))
+        code, body = downloader.command(_BASE, "sekret", "import", http=http)
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"ok": True, "command": "import"})
+        method, url, headers, timeout = http.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, "http://100.64.0.5:8265/api/import")
+        self.assertEqual(headers, {"X-API-Key": "sekret"})
+
+    def test_import_is_in_the_command_allowlist(self):
+        self.assertIn("import", downloader.COMMANDS)
+
     def test_success_passes_through_and_sends_key(self):
         http = _FakeHttp(_FakeResponse(200, {"ok": True, "command": "run",
                                              "signalled": True}))
